@@ -11,8 +11,9 @@
 //! This invariant closes that class directly with a PROCESS-WIDE observability
 //! surface: [`crate::test_tracing`] captures every ERROR-level tracing EVENT
 //! and every PANIC on any thread (spawned workers included) into the global
-//! span collector, reset per transition by the same metrics lifecycle. The read
-//! cap drains them at check time and the invariant asserts the set is empty.
+//! span collector. The read cap hands a check the problems no check read yet,
+//! and the per-transition reset drops only what a check read, so a problem
+//! logged after its transition's check fails the next one.
 //!
 //! Ref-less (mirrors [`crate::pbt::composed::span_metrics::ComposedBudget`]):
 //! the problems live in the global collector, not the reference `CapMap`.
@@ -24,30 +25,64 @@ use holon_pbt_core::invariant::InvariantResult;
 
 use crate::test_tracing::SpanCollector;
 
-/// Read cap: the swallowable problems (ERROR events + panics) captured since
-/// the last per-transition reset, pre-formatted for the failure message.
+/// What one check reads: the problems no earlier check read, pre-formatted
+/// for the failure message.
+#[derive(Debug, Default)]
+pub struct Observed {
+    pub problems: Vec<String>,
+    /// Problems logged after the check of an earlier transition had read the
+    /// window.
+    pub carried: Vec<String>,
+    /// The files the model held armed at the checks of the transition the
+    /// `carried` problems were logged in.
+    pub held_when_carried: std::collections::BTreeSet<String>,
+}
+
+/// Read cap: the swallowable problems (ERROR events + panics) no check has
+/// read yet, given the files the model holds armed now.
 #[holon_macros::capmap_adapter]
 pub trait ObservedProblems {
-    fn observed_problems(&self) -> Vec<String>;
+    fn observed_problems(&self, held: &std::collections::BTreeSet<String>) -> Observed;
 }
 
 /// Provider reading the process-global [`SpanCollector`].
 #[derive(Default)]
-pub struct ComposedObservedErrors;
+pub struct ComposedObservedErrors {
+    held: std::sync::Mutex<HeldByTransition>,
+}
+
+/// The files held at the checks of the current transition and of the one
+/// before it.
+#[derive(Default)]
+struct HeldByTransition {
+    transition: u64,
+    current: std::collections::BTreeSet<String>,
+    previous: std::collections::BTreeSet<String>,
+}
 
 impl ComposedObservedErrors {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
 impl ObservedProblems for ComposedObservedErrors {
-    fn observed_problems(&self) -> Vec<String> {
-        SpanCollector::global()
-            .captured_problems()
-            .iter()
-            .map(|p| p.to_string())
-            .collect()
+    fn observed_problems(&self, held: &std::collections::BTreeSet<String>) -> Observed {
+        let read = SpanCollector::global().problems_for_judge();
+        let mut by_transition = self.held.lock().expect("held files poisoned");
+        if by_transition.transition != read.transition {
+            by_transition.previous = std::mem::take(&mut by_transition.current);
+            by_transition.transition = read.transition;
+        }
+        by_transition.current.extend(held.iter().cloned());
+        let text = |problems: Vec<crate::test_tracing::CapturedProblem>| {
+            problems.iter().map(|p| p.to_string()).collect()
+        };
+        Observed {
+            problems: text(read.fresh),
+            carried: text(read.carried),
+            held_when_carried: by_transition.previous.clone(),
+        }
     }
 }
 
@@ -85,11 +120,23 @@ impl Invariant<CapMap, CapMap> for InvNoObservedErrors {
             .get::<dyn holon_pbt_core::capabilities::RefCopies>()
             .map(|r| r.write_held().files)
             .unwrap_or_default();
-        let problems: Vec<String> = sut
-            .observed_problems()
-            .into_iter()
-            .filter(|p| !is_an_armed_write_refusal(p, &held))
-            .filter(|p| !is_irohs_refused_redundant_path_close(p))
+        let observed = sut.observed_problems(&held);
+        let unallowed = |p: &String, held: &std::collections::BTreeSet<String>| {
+            !is_an_armed_write_refusal(p, held) && !is_irohs_refused_redundant_path_close(p)
+        };
+        let held_when_carried = &observed.held_when_carried | &held;
+        let problems: Vec<String> = observed
+            .carried
+            .iter()
+            .filter(|p| unallowed(p, &held_when_carried))
+            .map(|p| format!("{p} (logged after an earlier transition's check)"))
+            .chain(
+                observed
+                    .problems
+                    .iter()
+                    .filter(|p| unallowed(p, &held))
+                    .cloned(),
+            )
             .collect();
         if problems.is_empty() {
             InvariantResult::Ok
@@ -115,8 +162,12 @@ mod tests {
     /// of these tests fell into).
     struct FixtureProblems(Vec<String>);
     impl ObservedProblems for FixtureProblems {
-        fn observed_problems(&self) -> Vec<String> {
-            self.0.clone()
+        fn observed_problems(&self, held: &std::collections::BTreeSet<String>) -> Observed {
+            Observed {
+                problems: self.0.clone(),
+                carried: Vec::new(),
+                held_when_carried: held.clone(),
+            }
         }
     }
 

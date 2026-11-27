@@ -71,6 +71,15 @@ pub enum StorageError {
     #[error("Database error: Actor channel closed")]
     ActorGone,
 
+    /// The request reached the database actor, which dropped it without a
+    /// reply: the request may or may not have taken effect. Unlike
+    /// [`Self::ActorGone`], a caller may treat this as harmless only when both
+    /// outcomes are. The message keeps the text that the fault suites match.
+    #[error(
+        "Database error: Actor response channel closed after {request} was sent; its outcome is unknown"
+    )]
+    OutcomeUnknown { request: String },
+
     /// DDL naming resources that no schema provider registers. Distinct from a
     /// dependency *timeout*: nothing is coming, so the caller must disclose it
     /// now instead of parking.

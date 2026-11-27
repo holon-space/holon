@@ -75,8 +75,29 @@ impl std::fmt::Display for CapturedProblem {
     }
 }
 
+/// Captured problems: the first `carried` survived the last
+/// [`SpanCollector::reset_transition`] unread, the first `judged` a judge has
+/// read.
+#[derive(Default)]
+struct ProblemWindow {
+    problems: Vec<CapturedProblem>,
+    carried: usize,
+    judged: usize,
+    /// Counts [`SpanCollector::reset_transition`]s.
+    transition: u64,
+}
+
+/// What [`SpanCollector::problems_for_judge`] returns.
+pub struct ProblemsForJudge {
+    /// Logged after the last judge before the transition reset read the window.
+    pub carried: Vec<CapturedProblem>,
+    pub fresh: Vec<CapturedProblem>,
+    /// Which transition reset the read follows.
+    pub transition: u64,
+}
+
 /// Shared, resettable sink for captured problems.
-type ProblemSink = Arc<Mutex<Vec<CapturedProblem>>>;
+type ProblemSink = Arc<Mutex<ProblemWindow>>;
 
 /// Shared, resettable sink for finished spans — one per [`TestScope`].
 type SpanSink = Arc<Mutex<Vec<SpanData>>>;
@@ -227,8 +248,8 @@ pub fn begin_test_scope() -> TestScope {
         }
         reg.next_id += 1;
         let scope = TestScope(reg.next_id);
-        reg.sinks.insert(scope, Arc::new(Mutex::new(Vec::new())));
-        reg.warns.insert(scope, Arc::new(Mutex::new(Vec::new())));
+        reg.sinks.insert(scope, ProblemSink::default());
+        reg.warns.insert(scope, ProblemSink::default());
         reg.spans.insert(scope, Arc::new(Mutex::new(Vec::new())));
         reg.threads.insert(me, ThreadRole::Driver(scope));
         bump_registry_generation();
@@ -375,6 +396,7 @@ fn route_problem(problem: CapturedProblem) {
     if let Some(sink) = sink {
         sink.lock()
             .expect("problem sink lock poisoned")
+            .problems
             .push(problem);
     }
 }
@@ -771,24 +793,40 @@ impl SpanCollector {
         })
     }
 
-    /// Clear the CALLING THREAD's scope's spans and captured problems. Call at
-    /// the start of each transition (per-transition isolation for both spans
-    /// and error/panic capture). A concurrently-running test's window is
-    /// untouched.
+    /// Clear the CALLING THREAD's scope's spans and captured problems, read
+    /// or not. A concurrently-running test's window is untouched.
     pub fn reset(&self) {
         let scope = current_scope();
         scope_spans(scope)
             .lock()
             .expect("span window lock poisoned")
             .clear();
-        scope_sink(scope)
+        *scope_sink(scope)
             .lock()
-            .expect("problem sink lock poisoned")
-            .clear();
-        scope_warns(scope)
+            .expect("problem sink lock poisoned") = ProblemWindow::default();
+        *scope_warns(scope)
             .lock()
-            .expect("warning window lock poisoned")
+            .expect("warning window lock poisoned") = ProblemWindow::default();
+    }
+
+    /// [`Self::reset`] for the start of a transition: the problems no
+    /// [`Self::problems_for_judge`] read yet stay, so work that logs after its
+    /// transition was judged is judged with the next one.
+    pub fn reset_transition(&self) {
+        let scope = current_scope();
+        scope_spans(scope)
+            .lock()
+            .expect("span window lock poisoned")
             .clear();
+        let sink = scope_sink(scope);
+        let mut sink = sink.lock().expect("problem sink lock poisoned");
+        let judged = std::mem::take(&mut sink.judged);
+        sink.problems.drain(..judged);
+        sink.carried = sink.problems.len();
+        sink.transition += 1;
+        *scope_warns(scope)
+            .lock()
+            .expect("warning window lock poisoned") = ProblemWindow::default();
     }
 
     /// Problems (ERROR-level tracing events + panics on this scope's threads)
@@ -799,7 +837,22 @@ impl SpanCollector {
         scope_sink(current_scope())
             .lock()
             .expect("problem sink lock poisoned")
+            .problems
             .clone()
+    }
+
+    /// [`Self::captured_problems`], read by a judge: the next
+    /// [`Self::reset_transition`] drops what this returns, and only that.
+    pub fn problems_for_judge(&self) -> ProblemsForJudge {
+        let sink = scope_sink(current_scope());
+        let mut sink = sink.lock().expect("problem sink lock poisoned");
+        sink.judged = sink.problems.len();
+        let (carried, fresh) = sink.problems.split_at(sink.carried);
+        ProblemsForJudge {
+            carried: carried.to_vec(),
+            fresh: fresh.to_vec(),
+            transition: sink.transition,
+        }
     }
 
     /// Remove the one captured panic whose payload is `message`: a panic the
@@ -807,13 +860,26 @@ impl SpanCollector {
     pub fn take_injected_panic(&self, message: &str) {
         let sink = scope_sink(current_scope());
         let mut sink = sink.lock().expect("problem sink lock poisoned");
-        let before = sink.len();
-        sink.retain(|p| !(p.kind == ProblemKind::Panic && p.message == message));
-        assert_eq!(
-            before - sink.len(),
-            1,
-            "expected exactly one captured panic {message:?}; remaining problems: {sink:?}"
-        );
+        let matching: Vec<usize> = (0..sink.problems.len())
+            .filter(|&i| {
+                let p = &sink.problems[i];
+                p.kind == ProblemKind::Panic && p.message == message
+            })
+            .collect();
+        let [at] = matching[..] else {
+            panic!(
+                "expected exactly one captured panic {message:?}, found {}; problems: {:?}",
+                matching.len(),
+                sink.problems
+            )
+        };
+        sink.problems.remove(at);
+        if at < sink.judged {
+            sink.judged -= 1;
+        }
+        if at < sink.carried {
+            sink.carried -= 1;
+        }
     }
 
     /// Count of problems captured since the last [`SpanCollector::reset`].
@@ -834,6 +900,7 @@ impl SpanCollector {
         scope_warns(current_scope())
             .lock()
             .expect("warning window lock poisoned")
+            .problems
             .clone()
     }
 

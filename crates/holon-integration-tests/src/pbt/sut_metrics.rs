@@ -142,7 +142,7 @@ impl MetricsSut {
     /// metric isolation. No-op without `otel-testing`.
     #[cfg(feature = "otel-testing")]
     pub(super) fn on_transition_start(&mut self) {
-        self.span_collector.reset();
+        self.span_collector.reset_transition();
         self.unattributed_before = crate::test_tracing::unattributed_span_count();
         *self.frozen_at_check.borrow_mut() = None;
         self.last_transition_start = Some(std::time::Instant::now());
@@ -427,6 +427,190 @@ impl MetricsSut {
             observed_statements: metrics.sql_read_count
                 + metrics.sql_write_count()
                 + metrics.sql_ddl_count,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "otel-testing"))]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use holon_pbt_core::capabilities::RefCopies;
+    use holon_pbt_core::capabilities::WriteHeld;
+    use holon_pbt_core::composition::CapMap;
+    use holon_pbt_core::invariant::Invariant;
+    use holon_pbt_core::invariant::InvariantResult;
+    use proptest::prelude::*;
+
+    use super::MetricsSut;
+    use crate::pbt::composed::observed_errors::ComposedObservedErrors;
+    use crate::pbt::composed::observed_errors::InvNoObservedErrors;
+    use crate::pbt::composed::observed_errors::ObservedProblems;
+
+    /// When a transition's background work logs its ERROR: relative to that
+    /// transition's check and to the reset that starts the next transition.
+    #[derive(Clone, Copy, Debug)]
+    enum LogsAt {
+        BeforeCheck,
+        BetweenCheckAndNextReset,
+        AfterNextReset,
+    }
+
+    /// One transition's late log, and whether it is the refusal of a write
+    /// the model holds armed during that transition only.
+    type Draw = (LogsAt, bool);
+
+    /// Every class at least once, then any number more, in any order.
+    fn schedules() -> impl Strategy<Value = Vec<Draw>> {
+        let class = prop_oneof![
+            Just(LogsAt::BeforeCheck),
+            Just(LogsAt::BetweenCheckAndNextReset),
+            Just(LogsAt::AfterNextReset),
+        ];
+        let every_class = Just(vec![
+            LogsAt::BeforeCheck,
+            LogsAt::BetweenCheckAndNextReset,
+            LogsAt::AfterNextReset,
+        ]);
+        (every_class, prop::collection::vec(class, 0..4))
+            .prop_flat_map(|(mut all, extra)| {
+                all.extend(extra);
+                let n = all.len();
+                (
+                    Just(all).prop_shuffle(),
+                    prop::collection::vec(any::<bool>(), n),
+                )
+            })
+            .prop_map(|(at, armed)| at.into_iter().zip(armed).collect())
+    }
+
+    struct HeldRef(BTreeSet<String>);
+
+    impl RefCopies for HeldRef {
+        fn model_copies(&self) -> Vec<holon_pbt_core::capabilities::ModelCopy> {
+            Vec::new()
+        }
+
+        fn write_held(&self) -> WriteHeld {
+            WriteHeld {
+                files: self.0.clone(),
+                blocks: BTreeSet::new(),
+            }
+        }
+
+        fn crash_restore_copies(&self) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+            Default::default()
+        }
+    }
+
+    /// A task on a scope's worker that logs `message` once released.
+    struct LateLog {
+        release: tokio::sync::oneshot::Sender<()>,
+        logged: tokio::task::JoinHandle<()>,
+    }
+
+    impl LateLog {
+        fn spawn(rt: &tokio::runtime::Runtime, message: String) -> Self {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let logged = rt.spawn(async move {
+                released.await.expect("the test releases every late log");
+                tracing::error!("{message}");
+            });
+            Self { release, logged }
+        }
+
+        fn log_now(self, rt: &tokio::runtime::Runtime) {
+            self.release.send(()).expect("the late log task is waiting");
+            rt.block_on(self.logged).expect("the late log task ends");
+        }
+    }
+
+    /// The check's failure text, empty when it passes.
+    fn check(rt: &tokio::runtime::Runtime, held: Option<String>, sut: &CapMap) -> String {
+        let mut reference = CapMap::new();
+        reference.insert(Arc::new(HeldRef(held.into_iter().collect())) as Arc<dyn RefCopies>);
+        match rt.block_on(InvNoObservedErrors.check(&reference, sut)) {
+            InvariantResult::Ok => String::new(),
+            InvariantResult::Fail(text) => text,
+            other => panic!("inv-no-observed-errors answered {other:?}"),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+        /// An ERROR a transition's background work logs fails exactly one
+        /// check, whether it lands before that transition's check, between the
+        /// check and the next transition's reset, or after that reset; the
+        /// refusal of a write the model held armed fails none when it lands
+        /// before the next transition's reset; and a case's start drops what
+        /// its scope held before.
+        #[test]
+        fn every_error_a_transition_logs_fails_one_check(schedule in schedules()) {
+            let scope = crate::test_tracing::begin_test_scope();
+            tracing::error!("an error from before the case started");
+            crate::test_tracing::SpanCollector::global().reset();
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(1).enable_all();
+            crate::test_tracing::attach_scope_to_runtime(&mut builder, scope);
+            let rt = builder.build().expect("build the runtime");
+            let mut metrics = MetricsSut::new();
+            let mut sut = CapMap::new();
+            sut.insert(Arc::new(ComposedObservedErrors::new()) as Arc<dyn ObservedProblems>);
+
+            let logged: Vec<(String, Option<String>)> = schedule
+                .iter()
+                .enumerate()
+                .map(|(i, (_, armed))| {
+                    let file = format!("held-{i}.org");
+                    if *armed {
+                        let refusal = format!("injected failure between temp write and rename of {file}");
+                        (refusal, Some(file))
+                    } else {
+                        (format!("transition {i}'s late error"), None)
+                    }
+                })
+                .collect();
+            let mut failures = String::new();
+            let mut after_next_reset: Option<LateLog> = None;
+            for ((at, _), (message, held)) in schedule.iter().zip(&logged) {
+                metrics.on_transition_start();
+                if let Some(log) = after_next_reset.take() {
+                    log.log_now(&rt);
+                }
+                let log = LateLog::spawn(&rt, message.clone());
+                let log = match at {
+                    LogsAt::BeforeCheck => {
+                        log.log_now(&rt);
+                        None
+                    }
+                    _ => Some(log),
+                };
+                failures += &check(&rt, held.clone(), &sut);
+                match (at, log) {
+                    (LogsAt::BetweenCheckAndNextReset, Some(log)) => log.log_now(&rt),
+                    (LogsAt::AfterNextReset, Some(log)) => after_next_reset = Some(log),
+                    (LogsAt::BeforeCheck, None) => {}
+                    (at, log) => unreachable!("{at:?} with a pending log: {}", log.is_some()),
+                }
+            }
+            metrics.on_transition_start();
+            if let Some(log) = after_next_reset.take() {
+                log.log_now(&rt);
+            }
+            failures += &check(&rt, None, &sut);
+
+            for ((at, _), (message, held)) in schedule.iter().zip(&logged) {
+                let times = failures.matches(message.as_str()).count();
+                let allowed = held.is_some() && !matches!(at, LogsAt::AfterNextReset);
+                let expected = usize::from(!allowed);
+                prop_assert_eq!(times, expected, "{} failed {} checks: {}", message, times, failures);
+            }
+            prop_assert!(
+                !failures.contains("before the case started"),
+                "a case judged an error from before it started: {failures}"
+            );
         }
     }
 }

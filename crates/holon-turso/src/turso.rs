@@ -997,7 +997,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "Query".to_string(),
+            })?
     }
 
     /// Execute a query (SELECT) with positional parameters and return results
@@ -1018,7 +1020,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "QueryPositional".to_string(),
+            })?
     }
 
     /// Execute a statement (INSERT, UPDATE, DELETE) with positional
@@ -1046,7 +1050,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "Execute".to_string(),
+            })?
     }
 
     /// Execute DDL WITHOUT the `ON CONFLICT REPLACE` screen.
@@ -1067,7 +1073,9 @@ impl DbHandle {
             .map_err(|_| StorageError::ActorGone)?;
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "ExecuteDdlUnscreened".to_string(),
+            })?
     }
 
     /// Execute DDL (CREATE TABLE, CREATE VIEW, etc.)
@@ -1084,7 +1092,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "ExecuteDdl".to_string(),
+            })?
     }
 
     /// Register a foreign data wrapper as a virtual table.
@@ -1107,7 +1117,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "RegisterForeignTable".to_string(),
+            })?
     }
 
     /// Execute a write WITHOUT the REPLACE screen.
@@ -1136,7 +1148,9 @@ impl DbHandle {
             .map_err(|_| StorageError::ActorGone)?;
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "ExecuteUnscreened".to_string(),
+            })?
     }
 
     /// Execute multiple statements in a transaction.
@@ -1170,7 +1184,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "Transaction".to_string(),
+            })?
     }
 
     /// Subscribe to CDC events for a specific relation
@@ -1189,7 +1205,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "SubscribeCdc".to_string(),
+            })?
     }
 
     /// Calls `on_event` with every relation's events of every later commit,
@@ -1215,7 +1233,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "ListenFromSnapshot".to_string(),
+            })?
     }
 
     /// No commit after this returns reaches the listener `id`.
@@ -1231,7 +1251,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "StopListening".to_string(),
+            })?
     }
 
     /// Transition to Ready phase
@@ -1249,7 +1271,9 @@ impl DbHandle {
 
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "TransitionToReady".to_string(),
+            })?
     }
 
     /// Get current database phase
@@ -1262,9 +1286,9 @@ impl DbHandle {
             .await
             .map_err(|_| StorageError::ActorGone)?;
 
-        response_rx
-            .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))
+        response_rx.await.map_err(|_| StorageError::OutcomeUnknown {
+            request: "GetPhase".to_string(),
+        })
     }
 
     /// Graceful shutdown
@@ -1277,9 +1301,11 @@ impl DbHandle {
             .await
             .map_err(|_| StorageError::ActorGone)?;
 
-        response_rx.await.map_err(|_| {
-            StorageError::DatabaseError("Actor response channel closed".to_string())
-        })?;
+        response_rx
+            .await
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "Shutdown".to_string(),
+            })?;
         Ok(())
     }
 
@@ -1327,9 +1353,9 @@ impl DbHandle {
             const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::DatabaseError(
-                    "Actor response channel closed".to_string(),
-                )),
+                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
+                    request: "ExecuteDdlWithDeps".to_string(),
+                }),
                 Err(_elapsed) => {
                     let missing_resources: Vec<String> = requires_for_error
                         .iter()
@@ -1350,9 +1376,9 @@ impl DbHandle {
             let _ = (requires_for_error, sql_preview);
             match response_rx.await {
                 Ok(result) => result,
-                Err(_) => Err(StorageError::DatabaseError(
-                    "Actor response channel closed".to_string(),
-                )),
+                Err(_) => Err(StorageError::OutcomeUnknown {
+                    request: "ExecuteDdlWithDeps".to_string(),
+                }),
             }
         }
     }
@@ -1380,9 +1406,9 @@ impl DbHandle {
             const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::DatabaseError(
-                    "Actor response channel closed".to_string(),
-                )),
+                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
+                    request: "ExecuteDdlAuto".to_string(),
+                }),
                 Err(_elapsed) => {
                     let inferred_deps = parse_sql(sql)
                         .map(|stmts| extract_table_refs(&stmts))
@@ -1404,9 +1430,9 @@ impl DbHandle {
             let _ = sql_preview;
             match response_rx.await {
                 Ok(result) => result,
-                Err(_) => Err(StorageError::DatabaseError(
-                    "Actor response channel closed".to_string(),
-                )),
+                Err(_) => Err(StorageError::OutcomeUnknown {
+                    request: "ExecuteDdlAuto".to_string(),
+                }),
             }
         }
     }
@@ -1435,9 +1461,9 @@ impl DbHandle {
             .await
             .map_err(|_| StorageError::ActorGone)?;
 
-        response_rx
-            .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))
+        response_rx.await.map_err(|_| StorageError::OutcomeUnknown {
+            request: "ResourceExists".to_string(),
+        })
     }
 
     // --- Matview leases ---
@@ -1527,7 +1553,9 @@ impl DbHandle {
             .map_err(|_| StorageError::ActorGone)?;
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "ResetWatchViews".to_string(),
+            })?
     }
 
     /// Drop `view_name` and, if `listened` says a subscriber listens to it,
@@ -1555,7 +1583,9 @@ impl DbHandle {
             .map_err(|_| StorageError::ActorGone)?;
         response_rx
             .await
-            .map_err(|_| StorageError::DatabaseError("Actor response channel closed".to_string()))?
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "RebuildWatchView".to_string(),
+            })?
     }
 
     /// Current matview lease counters.
@@ -1592,9 +1622,9 @@ impl DbHandle {
             const DEPENDENCY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
             match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
                 Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::DatabaseError(format!(
-                    "{op}('{view_name}'): actor response channel closed"
-                ))),
+                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
+                    request: format!("{op}('{view_name}')"),
+                }),
                 Err(_elapsed) => Err(StorageError::DatabaseError(format!(
                     "{op}('{view_name}') timed out after {DEPENDENCY_TIMEOUT:?} — its CREATE is \
                      still waiting for base tables. Call mark_available() for resources created \
@@ -1606,9 +1636,9 @@ impl DbHandle {
         {
             match response_rx.await {
                 Ok(result) => result,
-                Err(_) => Err(StorageError::DatabaseError(format!(
-                    "{op}('{view_name}'): actor response channel closed"
-                ))),
+                Err(_) => Err(StorageError::OutcomeUnknown {
+                    request: format!("{op}('{view_name}')"),
+                }),
             }
         }
     }

@@ -12,6 +12,7 @@ use std::panic::AssertUnwindSafe;
 use hand_authored_fakes::CountingRef;
 use hand_authored_fakes::four_transition_case;
 use holon_integration_tests::pbt::composed::observed_errors::InvNoObservedErrors;
+use holon_integration_tests::pbt::composed::observed_errors::Observed;
 use holon_integration_tests::pbt::composed::observed_errors::ObservedProblems;
 use holon_integration_tests::pbt::hand_authored::Boot;
 use holon_integration_tests::pbt::hand_authored::CapturedInitialState;
@@ -193,8 +194,12 @@ impl RefCopies for ArmedRef {
 struct Logged(Vec<String>);
 
 impl ObservedProblems for Logged {
-    fn observed_problems(&self) -> Vec<String> {
-        self.0.clone()
+    fn observed_problems(&self, held: &BTreeSet<String>) -> Observed {
+        Observed {
+            problems: self.0.clone(),
+            carried: Vec::new(),
+            held_when_carried: held.clone(),
+        }
     }
 }
 

@@ -885,4 +885,268 @@ mod tests {
         .await
         .unwrap_or_else(|gave_up| panic!("the pass ended, yet {gave_up}"));
     }
+
+    /// The write-back windows a render can sit in that a test can hold from
+    /// outside the controller. A queued render cannot: only the controller's
+    /// own consumer queues one.
+    #[derive(Clone, Copy, Debug)]
+    enum Window {
+        Pass,
+        BulkDebounce,
+        Fold,
+        BehindItsStore,
+    }
+
+    /// An authority whose every read waits until `open`, so the fold over it
+    /// stays mid-burst. `entered` fires at the first read.
+    struct GatedAuthority {
+        entered: Arc<tokio::sync::Notify>,
+        open: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl GatedAuthority {
+        async fn gate(&self) {
+            self.entered.notify_one();
+            self.open
+                .clone()
+                .wait_for(|open| *open)
+                .await
+                .expect("the gate's sender outlives the fold");
+        }
+
+        fn placement() -> holon_api::live_data::home_by::Placement<String> {
+            holon_api::live_data::home_by::Placement {
+                doc: "doc".to_string(),
+                parent: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl holon_api::live_data::home_by::HomeAuthority<String> for GatedAuthority {
+        type Memo = ();
+
+        async fn locate(
+            &self,
+            _: &str,
+            _: &mut (),
+        ) -> anyhow::Result<Option<holon_api::live_data::home_by::Placement<String>>> {
+            self.gate().await;
+            Ok(Some(Self::placement()))
+        }
+        async fn children_of(&self, _: Option<&str>, _: &mut ()) -> anyhow::Result<Vec<String>> {
+            self.gate().await;
+            Ok(Vec::new())
+        }
+        async fn prev_sibling(&self, _: &str, _: &mut ()) -> anyhow::Result<Option<String>> {
+            self.gate().await;
+            Ok(None)
+        }
+        async fn subtree_of(&self, _: &str, _: &mut ()) -> anyhow::Result<Vec<String>> {
+            self.gate().await;
+            Ok(Vec::new())
+        }
+        async fn locate_batch(
+            &self,
+            ids: &[String],
+            _: &mut (),
+        ) -> anyhow::Result<
+            std::collections::BTreeMap<String, holon_api::live_data::home_by::Placement<String>>,
+        > {
+            self.gate().await;
+            Ok(ids
+                .iter()
+                .map(|id| (id.clone(), Self::placement()))
+                .collect())
+        }
+    }
+
+    const DOC: &str = "/vault/doc.org";
+
+    /// A render held in `window`. [`Self::release`] writes it to disk and only
+    /// then leaves the window, the order the write-back loop keeps.
+    enum Held {
+        Pass(holon_orgmode::di::PassGuard),
+        BulkDebounce,
+        Fold {
+            open: tokio::sync::watch::Sender<bool>,
+            /// The fold's source: dropping it ends the stream.
+            _feed: Arc<holon_api::live_data::LiveData<String>>,
+        },
+        BehindItsStore,
+    }
+
+    async fn hold(window: Window, idle: &Arc<OrgSyncIdleSignal>) -> Held {
+        match window {
+            Window::Pass => Held::Pass(idle.enter_pass()),
+            Window::BulkDebounce => {
+                idle.set_bulk_pending(true);
+                Held::BulkDebounce
+            }
+            Window::Fold => {
+                let progress = Arc::new(holon_api::live_data::home_by::HomeByProgress::default());
+                idle.attach_writeback_fold(progress.clone());
+                let feed = holon_api::live_data::LiveData::<String>::new(
+                    Vec::new(),
+                    |_| unreachable!("the feed is filled by insert"),
+                    |_| unreachable!("the feed is filled by insert"),
+                );
+                feed.insert("b1".to_string(), Arc::new("b1".to_string()));
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let (open, gate) = tokio::sync::watch::channel(false);
+                let authority = Arc::new(GatedAuthority {
+                    entered: entered.clone(),
+                    open: gate,
+                });
+                let mut homed =
+                    Box::pin(feed.home_by_with_progress::<String, _>(authority, progress));
+                // Polling on is what ends the burst.
+                tokio::spawn(async move {
+                    while let Some(item) = futures::StreamExt::next(&mut homed).await {
+                        item.expect("the gated authority answers");
+                    }
+                });
+                entered.notified().await;
+                Held::Fold { open, _feed: feed }
+            }
+            Window::BehindItsStore => {
+                idle.writeback_net().write(
+                    writeback_net::AUTHORITY,
+                    "doc",
+                    writeback_net::content([("hash", "a2")]),
+                );
+                Held::BehindItsStore
+            }
+        }
+    }
+
+    async fn write_render(fs: &InMemoryFileSystem, idle: &OrgSyncIdleSignal, render: &str) {
+        holon_filesystem::FileSystem::write(fs, std::path::Path::new(DOC), render.as_bytes())
+            .await
+            .expect("write the render");
+        idle.advance_change_seq(fs.last_change_seq());
+        idle.advance_polled_change_seq(fs.last_change_seq());
+    }
+
+    impl Held {
+        async fn release(
+            self,
+            idle: &Arc<OrgSyncIdleSignal>,
+            fs: &InMemoryFileSystem,
+            render: &str,
+        ) {
+            match self {
+                Held::Pass(pass) => {
+                    write_render(fs, idle, render).await;
+                    drop(pass);
+                }
+                Held::BulkDebounce => {
+                    write_render(fs, idle, render).await;
+                    idle.set_bulk_pending(false);
+                }
+                Held::Fold { open, .. } => {
+                    write_render(fs, idle, render).await;
+                    open.send(true).expect("the fold waits at the gate");
+                }
+                Held::BehindItsStore => {
+                    let net = idle.writeback_net();
+                    let requests = net.step().expect("the write-back net steps");
+                    let [write] = &requests[..] else {
+                        panic!("one catch-up write is owed, got {requests:?}")
+                    };
+                    assert_eq!(&*write.transition, writeback_net::CATCH_UP_WRITE);
+                    write_render(fs, idle, render).await;
+                    let doc = holon_net::exec::Subject::new("doc");
+                    net.complete(
+                        write,
+                        holon_net::exec::EffectResult::Done(vec![
+                            writeback_net::output(
+                                writeback_net::BASE,
+                                &doc,
+                                [("hash", "h2"), ("authority", "a2")],
+                            ),
+                            writeback_net::output(writeback_net::ON_DISK, &doc, [("hash", "h2")]),
+                        ]),
+                    )
+                    .expect("the catch-up write completes");
+                }
+            }
+        }
+    }
+
+    /// `step`, failing loud when it hangs.
+    async fn guarded<T>(step: String, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .unwrap_or_else(|_| panic!("{step} did not end within 5 s"))
+    }
+
+    fn windows() -> impl Strategy<Value = Window> {
+        prop_oneof![
+            Just(Window::Pass),
+            Just(Window::BulkDebounce),
+            Just(Window::Fold),
+            Just(Window::BehindItsStore),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 16, ..ProptestConfig::default() })]
+
+        /// A render held in a write-back window holds the settle on stage
+        /// org-writeback alone, and a disk read right after the settle that
+        /// follows its release reads that render.
+        #[test]
+        fn a_disk_read_after_the_settle_reads_the_render_a_window_held(
+            window in windows(),
+            render in "\\* [a-z]{1,12}\n",
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build the runtime");
+            rt.block_on(async {
+                let fs = Arc::new(InMemoryFileSystem::new());
+                holon_filesystem::FileSystem::create_dir_all(&*fs, std::path::Path::new("/vault"))
+                    .await
+                    .expect("create /vault");
+                holon_filesystem::FileSystem::write(&*fs, std::path::Path::new(DOC), b"* older\n")
+                    .await
+                    .expect("write the older render");
+                let emitted = EmittedChanges::watch(&fs);
+                let scanned_through = fs.last_change_seq();
+                let idle = OrgSyncIdleSignal::new();
+                let net = idle.writeback_net();
+                net.write(writeback_net::ON_DISK, "doc", writeback_net::content([("hash", "h1")]));
+                net.write(
+                    writeback_net::BASE,
+                    "doc",
+                    writeback_net::content([("hash", "h1"), ("authority", "a1")]),
+                );
+                net.write(writeback_net::AUTHORITY, "doc", writeback_net::content([("hash", "a1")]));
+                assert_eq!(owed(&org_signals(&idle, &emitted, scanned_through).progress().await), vec![]);
+
+                let held = guarded(format!("holding {window:?}"), hold(window, &idle)).await;
+                let owing = owed(&org_signals(&idle, &emitted, scanned_through).progress().await);
+                assert_eq!(
+                    owing.iter().map(|o| o.stage()).collect::<Vec<_>>(),
+                    vec!["org-writeback"],
+                    "{window:?} held: {owing:?}"
+                );
+
+                let (settled, ()) = tokio::join!(
+                    converge_signals(
+                        org_signals(&idle, &emitted, scanned_through),
+                        Patience::Budget(Duration::from_secs(5)),
+                    ),
+                    guarded(format!("releasing {window:?}"), held.release(&idle, &fs, &render)),
+                );
+                settled.unwrap_or_else(|gave_up| panic!("{window:?} released, yet {gave_up}"));
+                let read = holon_filesystem::FileSystem::read_to_string(&*fs, std::path::Path::new(DOC))
+                    .await
+                    .expect("read the render");
+                assert_eq!(read, render, "{window:?}");
+            });
+        }
+    }
 }

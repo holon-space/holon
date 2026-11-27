@@ -1669,8 +1669,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
             .caps
             .get::<dyn holon_pbt_core::capabilities::SutDispatchHold>()
             .map_or(0, |hold| hold.parked_dispatch_names().len());
-        // Swallowed errors are still judged on this tick: the next transition
-        // resets their window.
+        // Swallowed errors are still judged on this tick.
         if parked > 0 {
             let problems: Vec<String> = crate::test_tracing::SpanCollector::global()
                 .captured_problems()

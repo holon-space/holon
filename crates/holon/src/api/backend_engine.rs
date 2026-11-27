@@ -231,6 +231,15 @@ impl Drop for WatchContextGuard {
                          stays until the next boot truncates it"
                     );
                 }
+                // Harmless either way: the next boot truncates the row if the
+                // delete did not land.
+                Err(e @ StorageError::OutcomeUnknown { .. }) => {
+                    tracing::warn!(
+                        watch_key = %watch_key,
+                        "the membership row of a finished watch stays until the next boot \
+                         truncates it, unless the delete landed: {e}"
+                    );
+                }
                 Err(e) => {
                     releases
                         .failed
