@@ -4,7 +4,8 @@
 //! a repeated or zero seq), profile, template and space changes, and view
 //! starts and drops, some of them while every tokio worker is held, must leave
 //! `owed()` empty with no further input, and an empty `owed()` must mean the
-//! items already show the rows.
+//! items already show the rows. A partitioned view (`columns`) does the same
+//! for drawn resizes of its parent space.
 //!
 //! Run: `cargo nextest run -p holon-frontend driver_settle_schedule::`
 
@@ -29,6 +30,7 @@ use holon_api::wake_witness::WakeWitness;
 use holon_api::widget_spec::DataRow;
 use holon_api::widget_spec::EnrichedRow;
 use holon_frontend::AvailableSpace;
+use holon_frontend::LayoutHint;
 use holon_frontend::ReactiveViewModel;
 use holon_frontend::RenderContext;
 use holon_frontend::reactive::BuilderServices;
@@ -1762,5 +1764,222 @@ proptest! {
     #[test]
     fn a_tree_view_shows_each_settled_focus_move(case in tree_focus_moves_case()) {
         run_case(&case, Oracle::Full).map_err(TestCaseError::fail)?;
+    }
+}
+
+// ── Partitioned views ───────────────────────────────────────────────────
+
+/// One `columns` child: its layout hint and the width below which it reads
+/// "narrow".
+#[derive(Clone, Copy, Debug)]
+struct Column {
+    hint: LayoutHint,
+    narrow_below: u16,
+}
+
+impl Column {
+    fn expr(self, index: usize) -> RenderExpr {
+        let literal = |text: String| {
+            text_of(RenderExpr::Literal {
+                value: Value::String(text),
+            })
+        };
+        call(
+            "if_space",
+            vec![
+                RenderExpr::Literal {
+                    value: Value::Float(f64::from(self.narrow_below)),
+                },
+                literal(format!("{index} narrow")),
+                literal(format!("{index} wide")),
+            ],
+        )
+    }
+}
+
+/// The texts the columns show for a parent `width`: the partition rule of
+/// `columns` (fixed widths first, flex weights share the rest after the gaps
+/// between the children that take space).
+fn column_texts(columns: &[Column], gap: f32, width: Option<u16>) -> Vec<String> {
+    let widths: Vec<Option<f32>> = match width {
+        None => vec![None; columns.len()],
+        Some(width) => {
+            let takes_space = columns
+                .iter()
+                .filter(|c| !matches!(c.hint, LayoutHint::Fixed { px } if px == 0.0))
+                .count();
+            let gaps = gap * takes_space.saturating_sub(1) as f32;
+            let fixed: f32 = columns.iter().filter_map(|c| c.hint.fixed_px()).sum();
+            let weights: f32 = columns.iter().filter_map(|c| c.hint.flex_weight()).sum();
+            let remaining = (f32::from(width) - fixed - gaps).max(0.0);
+            columns
+                .iter()
+                .map(|c| match c.hint {
+                    LayoutHint::Flex { weight } => Some(remaining * weight / weights),
+                    LayoutHint::Fixed { px } => Some(px),
+                    other => unreachable!("the generator draws no {other:?}"),
+                })
+                .collect()
+        }
+    };
+    columns
+        .iter()
+        .zip(widths)
+        .enumerate()
+        .map(|(i, (c, w))| match w {
+            Some(w) if w < f32::from(c.narrow_below) => format!("{i} narrow"),
+            _ => format!("{i} wide"),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Resize {
+    width: Option<u16>,
+    /// Every tokio worker is held from before the write until the check that
+    /// the watermark owes it.
+    held: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PartitionedCase {
+    workers: usize,
+    interpret_delay: Duration,
+    gap: f32,
+    columns: Vec<Column>,
+    initial: Option<u16>,
+    resizes: Vec<Resize>,
+}
+
+fn column() -> impl Strategy<Value = Column> {
+    (
+        prop_oneof![
+            prop::sample::select(vec![0.0f32, 40.0, 150.0]).prop_map(|px| LayoutHint::Fixed { px }),
+            prop::sample::select(vec![1.0f32, 2.0]).prop_map(|weight| LayoutHint::Flex { weight }),
+        ],
+        prop::sample::select(vec![60u16, 200, 500]),
+    )
+        .prop_map(|(hint, narrow_below)| Column { hint, narrow_below })
+}
+
+fn partition_width() -> impl Strategy<Value = Option<u16>> {
+    prop::option::of(prop::sample::select(vec![120u16, 300, 700, 1400]))
+}
+
+fn partitioned_case() -> impl Strategy<Value = PartitionedCase> {
+    (
+        1usize..=2,
+        0u64..=3,
+        prop::sample::select(vec![0.0f32, 16.0]),
+        prop::collection::vec(column(), 1..=4),
+        partition_width(),
+        prop::collection::vec(
+            (partition_width(), any::<bool>()).prop_map(|(width, held)| Resize { width, held }),
+            1..=5,
+        ),
+    )
+        .prop_map(
+            |(workers, delay_ms, gap, columns, initial, resizes)| PartitionedCase {
+                workers,
+                interpret_delay: Duration::from_millis(delay_ms),
+                gap,
+                columns,
+                initial,
+                resizes,
+            },
+        )
+}
+
+/// Each resize of a started partitioned view: while the driver cannot run,
+/// the watermark owes the new space; once `owed()` empties, the columns show
+/// the partition for it, and the next turn of every worker replaces nothing.
+fn run_partitioned(case: &PartitionedCase) -> Result<(), String> {
+    let carrier = Case {
+        workers: case.workers,
+        interpret_delay: case.interpret_delay,
+        views: Vec::new(),
+        steps: Vec::new(),
+    };
+    let mut run = Run::new(&carrier, Oracle::Full);
+    let services: Arc<dyn BuilderServices> = Arc::new(run.services.clone());
+    let config: Vec<(RenderExpr, LayoutHint)> = case
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.expr(i), c.hint))
+        .collect();
+    let initial_texts = column_texts(&case.columns, case.gap, case.initial);
+    let initial_items = config
+        .iter()
+        .zip(&initial_texts)
+        .map(|((_, _), text)| {
+            services.interpret(
+                &text_of(RenderExpr::Literal {
+                    value: Value::String(text.clone()),
+                }),
+                &RenderContext::default(),
+            )
+        })
+        .collect();
+    let view = ReactiveView::new_partitioned_static(
+        initial_items,
+        config,
+        case.gap,
+        case.initial.map(space),
+        CollectionVariant::from_name("columns", case.gap).expect("`columns` is a registered layout"),
+    );
+    view.start(services, run.rt.handle());
+    let shown = |view: &ReactiveView| -> Vec<String> {
+        view.items.lock_ref().iter().flat_map(|c| texts(c)).collect()
+    };
+    let mut width = case.initial;
+    for (i, resize) in case.resizes.iter().enumerate() {
+        let when = format!("resize {i} {resize:?}");
+        if resize.held {
+            run.hold = Some(Hold::all_workers(&run.rt, run.workers));
+        }
+        let changed = resize.width != width;
+        width = resize.width;
+        view.set_space(width.map(space));
+        if resize.held && changed && run.services.watermark.owed().is_empty() {
+            return Err(format!(
+                "{when}: the space changed while no worker can rebuild the columns, \
+                 yet owed() is empty"
+            ));
+        }
+        run.hold = None;
+        run.settled(&when)?;
+        let expected = column_texts(&case.columns, case.gap, width);
+        let settled = shown(&view);
+        if settled != expected {
+            return Err(format!(
+                "{when}: owed() is empty, but the columns show {settled:?}, not {expected:?}"
+            ));
+        }
+        let items: Vec<*const ReactiveViewModel> =
+            view.items.lock_ref().iter().map(Arc::as_ptr).collect();
+        drop(Hold::all_workers(&run.rt, run.workers));
+        let after: Vec<*const ReactiveViewModel> =
+            view.items.lock_ref().iter().map(Arc::as_ptr).collect();
+        if after != items {
+            return Err(format!(
+                "{when}: the columns were replaced after owed() emptied: now {:?}",
+                shown(&view)
+            ));
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_partitioned_view_settles_on_each_resize(case in partitioned_case()) {
+        run_partitioned(&case).map_err(TestCaseError::fail)?;
     }
 }

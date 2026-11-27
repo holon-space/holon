@@ -1149,4 +1149,94 @@ mod tests {
             });
         }
     }
+
+    /// Only detects a hang, as the session settle's own deadline does.
+    const HANG: Duration = Duration::from_secs(60);
+
+    async fn a_queued_render_holds_the_settle_until_the_loop_writes_it(
+        runtime: Arc<tokio::runtime::Runtime>,
+        titles: Vec<String>,
+    ) {
+        let env = crate::TestEnvironmentBuilder::new()
+            .with_org_file("doc.org", "* Fixture Heading\n:PROPERTIES:\n:ID: b-1\n:END:\n")
+            .build(runtime)
+            .await
+            .expect("build the environment");
+        env.settle().await;
+        let idle = env
+            .injector()
+            .expect("the app is running")
+            .resolve::<OrgSyncIdleSignal>();
+        let emitted = EmittedChanges::watch(&env.org_fs);
+        let scanned_through = env.org_fs.last_change_seq();
+
+        // The loop parks in its discovery scan, so it drains no render.
+        env.org_fs.hold_scans();
+        tokio::time::timeout(HANG, env.org_fs.scan_parked())
+            .await
+            .expect("the loop's discovery scan parks within the settle hang deadline");
+        for title in &titles {
+            env.update_block_content("b-1", title)
+                .await
+                .expect("edit the block");
+        }
+        crate::polling::wait_until(
+            "the feed queues the render",
+            HANG,
+            || {
+            let queued = idle.queued_renders().documents();
+            async move {
+                if queued.is_empty() {
+                    crate::polling::Probe::NotYet(format!("{queued:?}"))
+                } else {
+                    crate::polling::Probe::Reached(())
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
+        let owing = owed(&org_signals(&idle, &emitted, scanned_through).progress().await);
+        let [Owed::Stage { stage: "org-writeback", value, .. }] = &owing[..] else {
+            panic!("a queued render must be owed to org-writeback alone, got {owing:?}")
+        };
+        assert!(
+            value.starts_with("re-renders of ") && value.ends_with(" are queued") && !value.contains(", "),
+            "a queued render is owed as queued, not as {value:?}"
+        );
+
+        env.org_fs.release_scans();
+        env.settle().await;
+        let file =
+            holon_filesystem::FileSystem::read_to_string(&*env.org_fs, &env.org_file_path("doc.org"))
+                .await
+                .expect("read doc.org");
+        let newest = titles.last().expect("at least one edit");
+        assert!(
+            file.contains(&format!("* {newest}\n")),
+            "the write-back loop left doc.org without the newest render {newest:?}:\n{file}"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 4, max_shrink_iters: 4, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// A render the write-back loop has queued but not drained holds the
+        /// settle on stage org-writeback alone, and after the loop resumes a
+        /// disk read right after the settle reads the render the loop wrote.
+        #[test]
+        fn a_disk_read_after_the_settle_reads_the_render_the_loop_drained(
+            titles in proptest::collection::vec("[a-z]{3,10}", 1..4),
+        ) {
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build the runtime"),
+            );
+            runtime.block_on(a_queued_render_holds_the_settle_until_the_loop_writes_it(
+                runtime.clone(),
+                titles,
+            ));
+        }
+    }
 }

@@ -61,7 +61,6 @@ use pbt_harness::windowed_wide::real_text_system;
 use crate::pbt_harness;
 use crate::pbt_harness::settle::hold_tokio_workers;
 use crate::pbt_harness::settle::settle_window;
-use crate::pbt_harness::settle::settle_window_until;
 
 fn settle_frame(
     app: &HeadlessAppContext,
@@ -274,8 +273,7 @@ fn run_at(window: &str, window_w: f32, window_h: f32) {
 
     settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
 
-    // The toasts reach the window through a tokio task, which the watermark
-    // does not count.
+    // A loaded host's tokio hop: the settle must wait for the toasts anyway.
     hold_tokio_workers(&runtime, Duration::from_millis(500));
 
     // The reason every real load refusal uses, with the loader's own words, and
@@ -305,18 +303,7 @@ fn run_at(window: &str, window_w: f32, window_h: f32) {
         });
     }
 
-    settle_window_until(
-        &app,
-        &bounds,
-        engine.ui_watermark(),
-        &|b| {
-            b.all_elements()
-                .iter()
-                .any(|(id, _)| id.starts_with(TOAST_LINE))
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap_or_else(|e| panic!("window settle: {e}"));
+    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
 
     let lines: Vec<(String, ElementInfo)> = bounds
         .all_elements()

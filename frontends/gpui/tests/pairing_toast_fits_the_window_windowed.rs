@@ -35,7 +35,6 @@ use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
-use crate::pbt_harness::settle::settle_window_until;
 
 const WINDOW: &str = "1512x900";
 const WINDOW_W: f32 = 1512.0;
@@ -124,24 +123,24 @@ fn every_pairing_toast_line_is_inside_the_window() {
     });
 
     let query = holon_loro::device_pairing_op::conflict_copies_query();
-    // The bus condition reaches the toast stack over a tokio hop the watermark
-    // does not count.
-    settle_window_until(
+    settle_window(
         &app,
         &bounds,
         engine.ui_watermark(),
-        &|b| {
-            b.all_elements().iter().any(|(id, info)| {
-                id.starts_with(TOAST_LINE)
-                    && info
-                        .displayed_text
-                        .as_deref()
-                        .is_some_and(|t| t.contains(&query))
-            })
-        },
+        &mut || {},
         Duration::from_secs(30),
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
+    assert!(
+        bounds.all_elements().iter().any(|(id, info)| {
+            id.starts_with(TOAST_LINE)
+                && info
+                    .displayed_text
+                    .as_deref()
+                    .is_some_and(|t| t.contains(&query))
+        }),
+        "the settled window paints no toast line naming {query:?}"
+    );
 
     let lines: Vec<(String, ElementInfo)> = bounds
         .all_elements()

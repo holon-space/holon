@@ -857,6 +857,31 @@ mod tests {
         assert!(attributed(&problems, LORO_FAULT_SIGNATURES).is_empty());
     }
 
+    fn outcome_unknown_is_attributed(request: &str) -> bool {
+        let error = holon_core::storage::StorageError::OutcomeUnknown {
+            request: request.to_string(),
+        };
+        let problems = vec![problem(
+            "holon_loro::loro_sync_controller",
+            &format!("holon_tree snapshot sink write failed: {error}"),
+        )];
+        !attributed(&problems, LORO_FAULT_SIGNATURES).is_empty()
+    }
+
+    proptest::proptest! {
+        /// A request the actor dropped after it was sent is shutdown noise
+        /// too, whatever request it names, even one naming the artifact.
+        #[test]
+        fn an_outcome_unknown_reply_is_never_attributed(
+            request in "[A-Za-z_('):]{0,24}",
+        ) {
+            for fixed in ["Execute", "Query", "snapshot('holon_tree')"] {
+                proptest::prop_assert!(!outcome_unknown_is_attributed(fixed), "{fixed}");
+            }
+            proptest::prop_assert!(!outcome_unknown_is_attributed(&request), "{request}");
+        }
+    }
+
     /// Pins the MECHANISM: a token present ONLY in the module path must not
     /// match. `CapturedProblem` interpolates the target into its `Display`, so
     /// reading the rendered form makes every `holon_loro::*` site answer to

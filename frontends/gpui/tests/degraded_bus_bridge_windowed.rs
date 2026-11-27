@@ -33,6 +33,8 @@ use holon_conditions::ConditionKind;
 use holon_gpui::launch_holon_window_with_engine_and_share;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::hold_tokio_workers;
+
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
 }
@@ -86,7 +88,6 @@ fn shipped_window_launch_subscribes_to_the_degraded_bus_in_sql_only_mode() {
             cx,
         )
     });
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
     app.run_until_parked();
 
     assert!(
@@ -98,7 +99,9 @@ fn shipped_window_launch_subscribes_to_the_degraded_bus_in_sql_only_mode() {
         bus.subscriber_count()
     );
 
-    // The subscriber must survive delivery, not unsubscribe on the first event.
+    // The subscriber must survive delivery, not unsubscribe on the first event,
+    // also when a loaded host delays every tokio task.
+    hold_tokio_workers(&runtime, Duration::from_millis(500));
     bus.emit(Condition {
         subject: "integration:probe".to_string(),
         reason: ConditionKind::IntegrationConnectFailed {
@@ -106,7 +109,6 @@ fn shipped_window_launch_subscribes_to_the_degraded_bus_in_sql_only_mode() {
             error: "sidecar not found".to_string(),
         },
     });
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
     app.run_until_parked();
     assert!(
         bus.subscriber_count() > before_launch,

@@ -372,8 +372,7 @@ fn settle_window_poked(
 }
 
 /// [`settle_window`] until `delivered` holds: for a change that reaches the
-/// window over a hop the watermark does not count, such as a condition on the
-/// session bus that a tokio task turns into a toast.
+/// window over a hop the watermark does not count.
 #[allow(clippy::result_large_err)]
 pub fn settle_window_until(
     app: &impl Pump,

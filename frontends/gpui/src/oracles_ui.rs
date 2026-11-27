@@ -8,8 +8,7 @@
 //!   same concurrency-safe SQL read path the embedded MCP server uses).
 //! - [`spawn_oracle_runner`] — starts the background cheap-tier loop on the
 //!   tokio runtime (called from `main.rs`, off the GPUI thread).
-//! - [`spawn_oracle_bridge`] — global-status → GPUI-entity pump, mirroring
-//!   `share_ui::spawn_degraded_bus_bridge`.
+//! - [`spawn_oracle_bridge`] — global-status → GPUI-entity pump.
 //! - [`render_banner`] — the impossible-to-miss top banner (fail loud, never
 //!   fake): red for violations, amber when every finding is a warning.
 
@@ -137,36 +136,30 @@ pub struct OracleUiState {
 pub struct NotifyOracleUi;
 impl EventEmitter<NotifyOracleUi> for OracleUiState {}
 
-/// Spawn the global-status → GPUI-entity pump (mirrors
-/// `share_ui::spawn_degraded_bus_bridge`): a tokio task awaits the status
-/// watch channel and forwards snapshots through an unbounded mpsc to a pump
-/// on GPUI's executor, which mutates the entity and notifies.
+/// Spawn the global-status → GPUI-entity pump: a task on GPUI's executor
+/// awaits the status watch channel, handed off to `watermark`, and mutates the
+/// entity with each snapshot.
 pub fn spawn_oracle_bridge(
-    rt_handle: &tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     oracle_state: Entity<OracleUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
 ) {
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<Finding>>();
+    use futures::StreamExt;
 
-    rt_handle.spawn(async move {
-        let mut watch = OracleStatus::global().watch();
-        loop {
-            if watch.changed().await.is_err() {
-                return; // status dropped (process exit)
-            }
-            if tx
-                .unbounded_send(OracleStatus::global().snapshot())
-                .is_err()
-            {
-                return; // pump gone
-            }
-        }
+    let snapshots = futures::stream::unfold(OracleStatus::global().watch(), |mut watch| async move {
+        // An error is the status dropped at process exit.
+        watch.changed().await.ok()?;
+        Some((OracleStatus::global().snapshot(), watch))
     });
+    let mut rx = holon_frontend::render_epoch::hand_off(
+        Some(watermark),
+        "oracle status",
+        Box::pin(snapshots),
+    );
 
     async_cx
         .spawn(async move |cx| {
-            use futures::StreamExt;
             while let Some(violations) = rx.next().await {
                 let updated = cx.update_window(window_handle, |_, window, cx| {
                     oracle_state.update(cx, |s, cx| {
@@ -192,12 +185,16 @@ pub fn spawn_oracle_bridge(
 
 // ─── Banner ─────────────────────────────────────────────────────────────────
 
+/// The element id the oracle banner records in the bounds registry.
+pub const ORACLE_BANNER: &str = "oracle-banner";
+
 /// Render the oracle banner: a full-width bar pinned to the top of the window,
 /// red when any finding is a violation and amber when all are warnings.
 /// Returns `None` when there is nothing to report.
 pub fn render_banner(
     state: &OracleUiState,
     oracle_state: Entity<OracleUiState>,
+    bounds: crate::geometry::BoundsRegistry,
 ) -> Option<AnyElement> {
     if state.violations.is_empty() {
         return None;
@@ -245,7 +242,7 @@ pub fn render_banner(
     }
 
     let banner = div()
-        .id(SharedString::from("oracle-banner"))
+        .id(SharedString::from(ORACLE_BANNER))
         .absolute()
         .top_0()
         .left_0()
@@ -298,7 +295,15 @@ pub fn render_banner(
                 }),
         );
 
-    Some(banner.into_any_element())
+    Some(
+        crate::geometry::TransparentTracker::new(
+            ORACLE_BANNER.to_string(),
+            "oracle_banner",
+            bounds,
+            banner.into_any_element(),
+        )
+        .into_any_element(),
+    )
 }
 
 fn plural(n: usize) -> &'static str {

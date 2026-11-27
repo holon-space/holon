@@ -1800,7 +1800,8 @@ impl<S: ComposedSlice> ComposedSut<S> {
     }
 
     /// The end of a case shared by every check scope: no run may stay parked,
-    /// and an armed churn ends so `check` judges its file once more.
+    /// an armed churn ends so `check` judges its file once more, and what the
+    /// SUT logged after the last check is judged.
     fn end_case(
         sut: Self,
         ref_state: ReferenceState,
@@ -1836,7 +1837,29 @@ impl<S: ComposedSlice> ComposedSut<S> {
                     (sut, ref_state)
                 });
         super::schedule_signature::assert_coverage();
+        sut.judge_after_last_check(&ref_state);
         (sut, ref_state)
+    }
+
+    /// Fails on a problem the SUT's work logged after the case's last check
+    /// and before the SUT drained once more, so the next case's start clears
+    /// only what was judged. What the SUT's shutdown itself logs is not judged.
+    fn judge_after_last_check(&self, ref_state: &ReferenceState) {
+        let Some(observed) = self
+            .caps
+            .get::<dyn super::observed_errors::ObservedProblems>()
+        else {
+            return;
+        };
+        self.rt
+            .block_on(S::settle_after_apply(&self.handle, &self.caps));
+        crate::test_tracing::SpanCollector::global().reset_transition();
+        let held = holon_pbt_core::capabilities::RefCopies::write_held(ref_state).files;
+        if let InvariantResult::Fail(text) =
+            super::observed_errors::InvNoObservedErrors::judge(&*observed, &held)
+        {
+            panic!("after the case's last check: {text}");
+        }
     }
 }
 
@@ -1969,10 +1992,8 @@ pub fn default_engagement_floor() -> Vec<&'static str> {
     ENGAGEMENT_FLOOR.to_vec()
 }
 
-/// The engagement floor's pure decision (extracted so it is unit-testable
-/// without booting a full slice — the `teardown` hook that calls it never runs
-/// under the shipped keystone gate, which short-circuits on the journals RED in
-/// `check_invariants` before any sequence reaches teardown). Returns the
+/// The engagement floor's pure decision, unit-testable without booting a full
+/// slice. Returns the
 /// [`ENGAGEMENT_FLOOR`] ids that this draw SELECTED (`required`) but that never
 /// produced a non-`Skipped` verdict (`engaged`) — i.e. selected-but-vacuous.
 fn engagement_floor_violations(
@@ -2497,9 +2518,7 @@ mod engagement_floor_tests {
     /// `required`) but that only ever returned `Skipped` (absent from
     /// `engaged`) MUST violate the floor. Without this, the un-blinded F1
     /// invariants could early-return `Skipped` on every tick and still pass —
-    /// the vacuity the floor exists to catch. (The `teardown` hook that calls
-    /// this never runs under the standard keystone, which reds on the journals
-    /// baseline in `check_invariants` first, so this pure check is the guard.)
+    /// the vacuity the floor exists to catch.
     #[test]
     fn floor_fails_when_selected_but_never_engaged() {
         let id = ENGAGEMENT_FLOOR[0];

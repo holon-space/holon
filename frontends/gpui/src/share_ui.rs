@@ -13,12 +13,11 @@
 //!   `LoroShareBackend::degraded_bus()` and renders toasts / a red modal for
 //!   `SnapshotSaveFailed`, `SnapshotLoadFailed`, `RehydrationFailed`.
 //!
-//! Bridge from the tokio broadcast into GPUI's reactive model:
-//! `rt_handle.spawn` runs the `recv().await` loop inside the tokio runtime
-//! and forwards events through a `futures::channel::mpsc::unbounded` channel
-//! to a pump running on GPUI's executor (`cx.spawn`). The pump calls
-//! `cx.update_window` to mutate the `ShareUiState` entity, which emits a
-//! `NotifyShareUi` event that triggers the main `HolonApp`'s re-render.
+//! Bridge from the tokio broadcast into GPUI's reactive model: a task on
+//! GPUI's executor (`cx.spawn`) reads the broadcast receiver through
+//! `render_epoch::hand_off` and calls `cx.update_window` to mutate the
+//! `ShareUiState` entity, which emits a `NotifyShareUi` event that triggers the
+//! main `HolonApp`'s re-render.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -247,6 +246,12 @@ pub enum LocalToastKind {
     /// (post-dispatch failure / lost ack). Fail-loud: it is NOT auto-retried;
     /// the human must verify on the remote before resending.
     ConnectorWriteOutcomeUnknown,
+    /// The condition bridge fell behind the bus and lost changes, so the shown
+    /// conditions may be stale.
+    ConditionChangesLost,
+    /// The pending-write bridge fell behind its bus and lost events, among
+    /// them possibly an outcome-unknown notice.
+    ConnectorWriteEventsLost,
     /// A plain info notice (used for "ticket copied").
     Info,
 }
@@ -279,6 +284,16 @@ impl LocalToastKind {
                 ConditionSeverity::Error,
                 icons::BLOCKED,
                 "Connector write outcome unknown",
+            ),
+            Self::ConditionChangesLost => (
+                ConditionSeverity::Error,
+                icons::BLOCKED,
+                "Condition changes lost",
+            ),
+            Self::ConnectorWriteEventsLost => (
+                ConditionSeverity::Error,
+                icons::BLOCKED,
+                "Connector write events lost",
             ),
             Self::Info => (ConditionSeverity::Info, icons::INFO, "Info"),
         }
@@ -646,67 +661,76 @@ impl gpui::Global for DegradedToastSink {}
 
 // ─── Degraded bus bridge ────────────────────────────────────────────────────
 
-/// Spawn the tokio-broadcast → GPUI-entity bridge.
+/// What the condition bridge applies: a change, or how many changes the bus
+/// dropped because the bridge fell behind.
+#[derive(Clone)]
+enum BusItem {
+    Change(ConditionChange),
+    Lost(u64),
+}
+
+/// Spawn the condition-bus → GPUI-entity bridge.
 ///
-/// The `recv()` loop runs inside the tokio runtime (`rt_handle.spawn`). Each
-/// received `Condition` is forwarded through an unbounded `mpsc` channel
-/// to a pump running on GPUI's executor, which calls `cx.update_window` to
-/// mutate the `ShareUiState`.
+/// A task on GPUI's executor reads the bus receiver itself and calls
+/// `cx.update_window` to mutate the `ShareUiState`. The read is handed off to
+/// `watermark`, so a settle waits for a condition still in the bus.
 /// Takes the bus itself, NOT the share backend: degraded conditions are raised
 /// by MCP integrations and org ingest as well as by shares, so the subscriber
 /// must exist in every consolidator mode — keying it off a Loro-only handle
 /// left the shipped SqlOnly build raising conditions nobody listened to.
 pub fn spawn_degraded_bus_bridge(
     bus: Arc<holon_conditions::ConditionBus>,
-    rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
 ) {
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<ConditionChange>();
+    use futures::StreamExt;
 
     // Subscribe SYNCHRONOUSLY, before the pump task is scheduled: a condition
     // raised between this call and the task's first poll would otherwise be
     // lost, and "is anyone listening?" must be true the moment wiring returns.
     let subscription = bus.subscribe();
 
-    // Tokio side: replay the conditions already in effect (they may have been
-    // raised during boot DI, long before this window existed), then pump live
-    // changes.
-    rt_handle.spawn(async move {
-        let mut bus_rx = subscription.changes;
-        for event in subscription.current {
-            if tx.unbounded_send(ConditionChange::Raised(event)).is_err() {
-                return;
-            }
-        }
-        loop {
-            match bus_rx.recv().await {
-                Ok(change) => {
-                    if tx.unbounded_send(change).is_err() {
-                        return; // pump gone, exit
+    // Replay the conditions already in effect (they may have been raised during
+    // boot DI, long before this window existed), then the live changes.
+    let changes = futures::stream::iter(
+        subscription
+            .current
+            .into_iter()
+            .map(|event| BusItem::Change(ConditionChange::Raised(event))),
+    )
+    .chain(futures::stream::unfold(
+        subscription.changes,
+        |mut bus_rx| async move {
+            loop {
+                match bus_rx.recv().await {
+                    Ok(change) => return Some((BusItem::Change(change), bus_rx)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!("[share-ui] degraded bus lagged by {n} events");
+                        return Some((BusItem::Lost(n), bus_rx));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        tracing::info!("[share-ui] degraded bus closed; bridge exiting");
+                        return None;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("[share-ui] degraded bus lagged by {n} events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    tracing::info!("[share-ui] degraded bus closed; bridge exiting");
-                    return;
-                }
             }
-        }
-    });
+        },
+    ));
+    let mut rx = holon_frontend::render_epoch::hand_off(
+        Some(watermark),
+        "condition bus",
+        Box::pin(changes),
+    );
 
-    // GPUI side: drain mpsc, mutate state entity.
     async_cx
         .spawn(async move |cx| {
-            use futures::StreamExt;
             while let Some(change) = rx.next().await {
                 let _ = cx.update_window(window_handle, |_, _window, cx| {
                     share_state.update(cx, |s, cx| {
                         match change.clone() {
-                            ConditionChange::Raised(event) => {
+                            BusItem::Change(ConditionChange::Raised(event)) => {
                                 if event.reason.condition_kind()
                                     == ConditionKind::PREVIOUS_RUN_PANICKED
                                 {
@@ -714,7 +738,19 @@ pub fn spawn_degraded_bus_bridge(
                                 }
                                 s.apply_degraded(event)
                             }
-                            ConditionChange::Cleared(key) => s.apply_degraded_cleared(&key),
+                            BusItem::Change(ConditionChange::Cleared(key)) => {
+                                s.apply_degraded_cleared(&key)
+                            }
+                            BusItem::Lost(n) => s.push_toast(DegradedToast {
+                                kind: ToastKind::Local(LocalToastKind::ConditionChangesLost),
+                                subject: "condition bus".to_string(),
+                                detail: format!(
+                                    "{n} condition changes were lost; the shown conditions may be stale"
+                                )
+                                .into(),
+                                condition: None,
+                                refusals: None,
+                            }),
                         }
                         cx.emit(NotifyShareUi);
                         cx.notify();
@@ -781,44 +817,43 @@ pub struct PendingWritesGlobal(pub Arc<PendingWriteStore>);
 
 impl gpui::Global for PendingWritesGlobal {}
 
-/// Spawn the pending-write bus → GPUI bridge (mirror of
-/// [`spawn_degraded_bus_bridge`]). Each [`PendingWriteEvent`] pushes a
+/// Spawn the pending-write bus → GPUI bridge, read like
+/// [`spawn_degraded_bus_bridge`]. Each [`PendingWriteEvent`] pushes a
 /// disclosure toast and triggers a re-render; the panel itself reads live state
 /// via [`PendingWriteStore::list`], so the event only needs to nudge the UI.
 pub fn spawn_pending_writes_bridge(
     store: Arc<PendingWriteStore>,
-    rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
 ) {
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<PendingWriteEvent>();
+    use futures::StreamExt;
 
-    rt_handle.spawn(async move {
-        let mut bus_rx = store.subscribe();
+    let events = futures::stream::unfold(store.subscribe(), |mut bus_rx| async move {
         loop {
             match bus_rx.recv().await {
-                Ok(event) => {
-                    if tx.unbounded_send(event).is_err() {
-                        return;
-                    }
-                }
+                Ok(event) => return Some((pending_event_toast(&event), bus_rx)),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!("[pending-writes] bus lagged by {n} events");
+                    return Some((pending_events_lost_toast(n), bus_rx));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     tracing::info!("[pending-writes] bus closed; bridge exiting");
-                    return;
+                    return None;
                 }
             }
         }
     });
+    let mut rx = holon_frontend::render_epoch::hand_off(
+        Some(watermark),
+        "pending-write bus",
+        Box::pin(events),
+    );
 
     async_cx
         .spawn(async move |cx| {
-            use futures::StreamExt;
-            while let Some(event) = rx.next().await {
-                let toast = pending_event_toast(&event);
+            while let Some(toast) = rx.next().await {
                 let _ = cx.update_window(window_handle, |_, _window, cx| {
                     share_state.update(cx, |s, cx| {
                         s.push_toast(toast.clone());
@@ -829,6 +864,21 @@ pub fn spawn_pending_writes_bridge(
             }
         })
         .detach();
+}
+
+/// Discloses pending-write events the bridge could not read: a lost
+/// outcome-unknown notice must not vanish silently.
+fn pending_events_lost_toast(n: u64) -> DegradedToast {
+    DegradedToast {
+        kind: ToastKind::Local(LocalToastKind::ConnectorWriteEventsLost),
+        subject: "pending-write bus".to_string(),
+        detail: format!(
+            "{n} connector write events were lost; check the pending panel and verify outcomes on the remote"
+        )
+        .into(),
+        condition: None,
+        refusals: None,
+    }
 }
 
 /// Build the disclosure toast for a pending-write event.

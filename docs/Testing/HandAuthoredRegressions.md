@@ -260,8 +260,8 @@ other checked invariants judge every sweep.
 After every transition that runs no check, the replay still judges
 `inv-no-observed-errors` alone (the same predicate as in the catalog), because
 the next transition's start drops from the problem sink what a check read. A
-problem logged after its transition's check stays for the next check, which
-names it "logged after an earlier transition's check". A logged ERROR or
+problem logged after its transition's check stays for the next check, whose
+failure starts with "logged after an earlier transition's check". A logged ERROR or
 swallowed panic is therefore caught at any transition and the failure names it.
 
 **Trade-off:** every other divergence at a transition that is not swept, and

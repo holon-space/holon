@@ -2565,9 +2565,17 @@ impl ReactiveView {
         let target = self.items.clone();
         let config: Vec<(RenderExpr, LayoutHint)> = children_config.to_vec();
         let space_signal = parent_space.signal();
+        // The first emission replaces the rows the view was built with.
+        let report = InputReport::register(
+            parent_space,
+            &services,
+            "space of a partitioned view".into(),
+        )
+        .owe_rows();
 
-        let driver = space_signal.for_each(move |parent_space| {
-            let new_items: Vec<Arc<ReactiveViewModel>> = match parent_space {
+        let driver = space_signal.for_each(move |_| {
+            let mut pass = report.pass();
+            let new_items: Vec<Arc<ReactiveViewModel>> = pass.row(|parent_space| match parent_space {
                 Some(parent) => {
                     let hints: Vec<LayoutHint> = config.iter().map(|(_, h)| *h).collect();
 
@@ -2611,13 +2619,13 @@ impl ReactiveView {
                         Arc::new(services.interpret(expr, &ctx))
                     })
                     .collect(),
-            };
+            });
             tracing::trace!(
-                "[ReactiveView::partitioned_driver] rebuilt, len={}, parent_space={:?}",
+                "[ReactiveView::partitioned_driver] rebuilt, len={}",
                 new_items.len(),
-                parent_space,
             );
             target.lock_mut().replace_cloned(new_items);
+            pass.finish();
             async {}
         });
         Box::pin(driver)
@@ -2869,6 +2877,12 @@ impl<T: Clone + Send + Sync + 'static> InputReport<T> {
             watermark,
             _check: check,
         }
+    }
+
+    /// The rows were not interpreted for the input yet: owed until a pass.
+    fn owe_rows(self) -> Self {
+        self.state.lock().unwrap().shown = None;
+        self
     }
 
     fn generation(&self) -> u64 {

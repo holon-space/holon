@@ -613,4 +613,208 @@ mod tests {
             );
         }
     }
+
+    /// The slice of [`every_late_error_fails_the_case`]: a transition spawns
+    /// SUT work that logs one ERROR when the test releases it.
+    struct LateErrorSlice;
+
+    #[derive(Clone, Debug)]
+    struct SpawnLateError(String);
+
+    /// Stands in for a model the test does not draw from: the test drives
+    /// [`crate::pbt::composed::harness::ComposedSut`] call by call.
+    struct NoModel;
+
+    impl proptest_state_machine::ReferenceStateMachine for NoModel {
+        type State = crate::pbt::reference_state::ReferenceState;
+        type Transition = SpawnLateError;
+
+        fn init_state() -> BoxedStrategy<Self::State> {
+            unreachable!("the test seeds the reference itself")
+        }
+
+        fn transitions(_: &Self::State) -> BoxedStrategy<SpawnLateError> {
+            unreachable!("the test draws the transitions itself")
+        }
+
+        fn apply(state: Self::State, _: &SpawnLateError) -> Self::State {
+            state
+        }
+    }
+
+    /// A spawned late log: its release (`true` logs, `false` ends the task
+    /// without a log), and the signal that it logged.
+    type Pending = (
+        tokio::sync::oneshot::Sender<bool>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
+    thread_local! {
+        /// The late logs `apply_transition` spawned on this driver thread.
+        static SPAWNED: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn release_and_wait(pending: Pending) {
+        let (release, logged) = pending;
+        release.send(true).expect("the late log task is waiting");
+        logged.recv().expect("the late log task logs");
+    }
+
+    fn release_silent(pending: Pending) {
+        pending.0.send(false).expect("the late log task is waiting");
+    }
+
+    impl crate::pbt::composed::harness::ComposedSlice for LateErrorSlice {
+        type Transition = SpawnLateError;
+        type Machine = NoModel;
+        type Handle = ();
+        const REQUIRED_INVARIANTS: &'static [&'static str] = &["inv-no-observed-errors"];
+        const SETTLE: std::time::Duration = std::time::Duration::ZERO;
+        const MULTI_THREAD: bool = true;
+
+        fn engagement_floor() -> Vec<&'static str> {
+            Vec::new()
+        }
+
+        async fn build(
+            _: &crate::pbt::op_write_cap::IdResolver,
+            _: &crate::pbt::reference_state::ReferenceState,
+        ) -> (CapMap, (), BTreeSet<holon_api::EntityUri>) {
+            let mut caps = CapMap::new();
+            caps.insert(Arc::new(ComposedObservedErrors::new()) as Arc<dyn ObservedProblems>);
+            // The harness reads the SUT's block ids around every apply.
+            caps.insert(Arc::new(crate::pbt::composed::fixtures::FixtureBackend { blocks: Vec::new() })
+                as Arc<dyn holon_pbt_core::capabilities::SutBackend>);
+            (caps, (), BTreeSet::new())
+        }
+
+        async fn apply_transition(
+            transition: &SpawnLateError,
+            _: &crate::pbt::reference_state::ReferenceState,
+            _: &mut CapMap,
+        ) {
+            MetricsSut::new().on_transition_start();
+            let (release, released) = tokio::sync::oneshot::channel::<bool>();
+            let (logged, on_logged) = std::sync::mpsc::channel();
+            let message = transition.0.clone();
+            tokio::spawn(async move {
+                if released.await.expect("the test releases every late log") {
+                    tracing::error!("{message}");
+                    logged.send(()).expect("the test waits for the log");
+                }
+            });
+            SPAWNED.with(|spawned| spawned.borrow_mut().push((release, on_logged)));
+        }
+    }
+
+    type LateSut = crate::pbt::composed::harness::ComposedSut<LateErrorSlice>;
+
+    /// Drives `transitions` transitions in the composed harness order (apply
+    /// with its reset and settle, check, the next apply) and teardown; the
+    /// transition `late.0` logs its ERROR at `late.1`. Returns the panic text
+    /// of the case, empty when it passed.
+    fn drive(transitions: usize, late: Option<(usize, LogsAt)>) -> String {
+        use proptest_state_machine::StateMachineTest;
+        let ref_state = crate::pbt::composed::subsystem_seed::seed_ref(Vec::new());
+        let run = std::panic::AssertUnwindSafe(|| {
+            let mut sut = LateSut::init_test(&ref_state);
+            let mut after_next_reset: Option<Pending> = None;
+            for i in 0..transitions {
+                sut = LateSut::apply(sut, &ref_state, SpawnLateError(format!("transition {i}'s late error")));
+                if let Some(pending) = after_next_reset.take() {
+                    release_and_wait(pending);
+                }
+                let spawned = SPAWNED.with(|spawned| spawned.borrow_mut().pop())
+                    .expect("the transition spawned its late log");
+                let at = late.filter(|(t, _)| *t == i).map(|(_, at)| at);
+                let spawned = match at {
+                    Some(LogsAt::BeforeCheck) => {
+                        release_and_wait(spawned);
+                        None
+                    }
+                    Some(_) => Some(spawned),
+                    None => {
+                        release_silent(spawned);
+                        None
+                    }
+                };
+                LateSut::check_invariants(&sut, &ref_state);
+                match (at, spawned) {
+                    (Some(LogsAt::BetweenCheckAndNextReset), Some(pending)) => release_and_wait(pending),
+                    (Some(LogsAt::AfterNextReset), Some(pending)) => after_next_reset = Some(pending),
+                    _ => {}
+                }
+            }
+            if let Some(pending) = after_next_reset.take() {
+                release_and_wait(pending);
+            }
+            LateSut::teardown(sut, ref_state.clone());
+        });
+        match std::panic::catch_unwind(run) {
+            Ok(()) => String::new(),
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .expect("a case fails with a text"),
+        }
+    }
+
+    /// The verdict's header and the line that names `message`, in the raw
+    /// or the `{:?}`-escaped panic text.
+    fn verdict_lines<'a>(failure: &'a str, message: &str) -> (&'a str, &'a str) {
+        let at = failure.find(message).expect("the failure names the message");
+        let before = &failure[..at];
+        let line_start = before.rfind('\n').max(before.rfind("\\n")).expect("the message has its own line");
+        let header_start = before[..line_start]
+            .rfind("[inv-no-observed-errors]")
+            .expect("the verdict has its header");
+        (&before[header_start..line_start], &before[line_start..])
+    }
+
+    fn logs_at() -> impl Strategy<Value = LogsAt> {
+        prop_oneof![
+            Just(LogsAt::BeforeCheck),
+            Just(LogsAt::BetweenCheckAndNextReset),
+            Just(LogsAt::AfterNextReset),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// In the composed harness order, an ERROR that a transition's SUT
+        /// work logs fails the case and names it, whether it lands before the
+        /// check, between the check and the next transition's reset, after
+        /// that reset, or after the case's last check; a case whose work
+        /// logs nothing passes.
+        #[test]
+        fn every_late_error_fails_the_case(
+            (transitions, late) in (1usize..5).prop_flat_map(|n| (Just(n), proptest::option::weighted(0.8, (0..n, logs_at())))),
+        ) {
+            let failure = drive(transitions, late);
+            match late {
+                None => prop_assert_eq!(failure, String::new()),
+                Some((t, at)) => {
+                    let message = format!("transition {t}'s late error");
+                    prop_assert!(
+                        failure.contains(&message),
+                        "{:?} at transition {} of {}: the case did not fail on it: {:?}",
+                        at, t, transitions, failure
+                    );
+                    // Logged after a check read the window and before the
+                    // next transition began; the last transition has none.
+                    let carried = match at {
+                        LogsAt::BeforeCheck => false,
+                        LogsAt::BetweenCheckAndNextReset => true,
+                        LogsAt::AfterNextReset => t + 1 == transitions,
+                    };
+                    let (header, line) = verdict_lines(&failure, &message);
+                    let carried_mark = crate::pbt::composed::observed_errors::CARRIED;
+                    prop_assert_eq!(header.contains(carried_mark), carried, "{:?} header: {:?}", at, failure);
+                    prop_assert_eq!(line.contains(carried_mark), carried, "{:?} line: {:?}", at, failure);
+                }
+            }
+        }
+    }
 }

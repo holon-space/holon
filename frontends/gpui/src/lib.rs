@@ -1983,7 +1983,11 @@ impl Render for HolonApp {
         {
             let oracle_state_read = self.oracle_ui.read(cx);
             if let Some(banner) =
-                oracles_ui::render_banner(oracle_state_read, self.oracle_ui.clone())
+                oracles_ui::render_banner(
+                    oracle_state_read,
+                    self.oracle_ui.clone(),
+                    self.bounds_registry.clone(),
+                )
             {
                 page = page.child(banner);
             }
@@ -3310,7 +3314,7 @@ fn launch_holon_window_impl(
             .expect("oracle entity slot must be populated by the window closure")
             .clone();
         oracles_ui::spawn_oracle_bridge(
-            &rt_handle,
+            engine.ui_watermark().clone(),
             oracle_ui_entity,
             window_handle.into(),
             &async_cx,
@@ -3362,7 +3366,7 @@ fn launch_holon_window_impl(
         let pending_ui_entity = app_model.read(cx).share_ui.clone();
         share_ui::spawn_pending_writes_bridge(
             pending.0.clone(),
-            rt_handle.clone(),
+            engine.ui_watermark().clone(),
             pending_ui_entity,
             window_handle.into(),
             &async_cx,
@@ -3385,7 +3389,7 @@ fn launch_holon_window_impl(
         let share_ui_entity = app_model.read(cx).share_ui.clone();
         share_ui::spawn_degraded_bus_bridge(
             bus,
-            rt_handle.clone(),
+            engine.ui_watermark().clone(),
             share_ui_entity,
             window_handle.into(),
             &async_cx,

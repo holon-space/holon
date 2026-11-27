@@ -54,8 +54,8 @@ use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::settle::settle_window_until;
 
-/// Settle until `delivered` holds: the banner and the toasts reach the window
-/// from the degraded bus, a hop the watermark does not count.
+/// Settle until `delivered` holds: the retry's outcome reaches the window from
+/// a tokio dispatch (`dispatch_retry_reimport`) the watermark does not count.
 fn settle_until(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
@@ -328,9 +328,18 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
     };
     assert_eq!(orphans.len(), OWED_BLOCKS, "owed: {orphans:?}");
 
-    settle_until(&app, &bounds, &engine, &|b| {
-        b.element_info(DEFERRED_REIMPORT_RETRY).is_some()
-    });
+    settle_window(
+        &app,
+        &bounds,
+        engine.ui_watermark(),
+        &mut || {},
+        Duration::from_secs(30),
+    )
+    .unwrap_or_else(|e| panic!("window settle: {e}"));
+    assert!(
+        bounds.element_info(DEFERRED_REIMPORT_RETRY).is_some(),
+        "the settled window does not paint {DEFERRED_REIMPORT_RETRY} after the bus raised the deferred re-import"
+    );
 
     let texts = painted_texts(&bounds);
     let banner = bounds.element_info(DEFERRED_REIMPORT_BANNER).unwrap_or_else(|| {

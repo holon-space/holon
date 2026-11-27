@@ -151,6 +151,8 @@ pub struct InMemoryFileSystem {
     tx: broadcast::Sender<FileChange>,
     /// `true` while [`InMemoryFileSystem::hold_scans`] parks every scan.
     scans_held: watch::Sender<bool>,
+    /// How many scans [`InMemoryFileSystem::hold_scans`] parks right now.
+    scans_parked: watch::Sender<usize>,
     /// Extensions whose reads [`InMemoryFileSystem::hold_reads_with_extension`]
     /// parks.
     reads_held: watch::Sender<BTreeSet<String>>,
@@ -184,6 +186,7 @@ impl InMemoryFileSystem {
             }),
             tx,
             scans_held: watch::Sender::new(false),
+            scans_parked: watch::Sender::new(0),
             reads_held: watch::Sender::new(BTreeSet::new()),
         }
     }
@@ -223,6 +226,15 @@ impl InMemoryFileSystem {
 
     pub fn release_scans(&self) {
         self.scans_held.send_replace(false);
+    }
+
+    /// Resolves once a scan is parked by [`Self::hold_scans`].
+    pub async fn scan_parked(&self) {
+        self.scans_parked
+            .subscribe()
+            .wait_for(|parked| *parked > 0)
+            .await
+            .expect("the file system owns the scan-parked sender");
     }
 
     /// Until [`Self::disarm_write_churn`], some process rewrites `path` with
@@ -686,11 +698,20 @@ impl FileSystem for InMemoryFileSystem {
     }
 
     async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
-        self.scans_held
-            .subscribe()
-            .wait_for(|held| !held)
-            .await
-            .expect("the file system owns the scan-hold sender");
+        let mut held = self.scans_held.subscribe();
+        if *held.borrow_and_update() {
+            struct Parked<'a>(&'a watch::Sender<usize>);
+            impl Drop for Parked<'_> {
+                fn drop(&mut self) {
+                    self.0.send_modify(|parked| *parked -= 1);
+                }
+            }
+            self.scans_parked.send_modify(|parked| *parked += 1);
+            let _parked = Parked(&self.scans_parked);
+            held.wait_for(|held| !held)
+                .await
+                .expect("the file system owns the scan-hold sender");
+        }
         let st = self.lock();
         let root = st.spelled(&normalize(root));
         if !st.dirs.contains(&root) {

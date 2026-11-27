@@ -24,6 +24,8 @@ use holon_gpui::launch_holon_window_with_engine_and_share;
 use holon_gpui::share_ui::DEGRADED_TOAST_STACK;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::hold_tokio_workers;
+
 fn banner_conditions() -> Vec<Condition> {
     vec![
         Condition {
@@ -56,8 +58,7 @@ fn banner_conditions() -> Vec<Condition> {
     ]
 }
 
-fn draw(app: &mut TestApp, runtime: &tokio::runtime::Runtime, bounds: &BoundsRegistry) {
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+fn draw(app: &mut TestApp, bounds: &BoundsRegistry) {
     app.run_until_parked();
     app.update(|cx| {
         for window in cx.windows() {
@@ -106,12 +107,14 @@ fn banner_conditions_without_a_banner_surface_are_painted_as_one_toast_each() {
             error: "sidecar not found".to_string(),
         },
     };
+    // A loaded host's tokio hop: the toasts must reach the window anyway.
+    hold_tokio_workers(&runtime, Duration::from_millis(500));
     bus.emit(toast.clone());
     for condition in banner_conditions() {
         bus.emit(condition.clone());
         bus.emit(condition);
     }
-    draw(&mut app, &runtime, &bounds);
+    draw(&mut app, &bounds);
 
     let painted = bounds
         .element_info(DEGRADED_TOAST_STACK)

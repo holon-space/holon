@@ -120,36 +120,53 @@ impl Invariant<CapMap, CapMap> for InvNoObservedErrors {
             .get::<dyn holon_pbt_core::capabilities::RefCopies>()
             .map(|r| r.write_held().files)
             .unwrap_or_default();
-        let observed = sut.observed_problems(&held);
+        Self::judge(&*sut, &held)
+    }
+}
+
+impl InvNoObservedErrors {
+    /// The verdict on what `sut` observed, given the files the model holds
+    /// armed now.
+    pub fn judge(
+        sut: &dyn ObservedProblems,
+        held: &std::collections::BTreeSet<String>,
+    ) -> InvariantResult {
+        let observed = sut.observed_problems(held);
         let unallowed = |p: &String, held: &std::collections::BTreeSet<String>| {
             !is_an_armed_write_refusal(p, held) && !is_irohs_refused_redundant_path_close(p)
         };
-        let held_when_carried = &observed.held_when_carried | &held;
-        let problems: Vec<String> = observed
+        let held_when_carried = &observed.held_when_carried | held;
+        let carried: Vec<String> = observed
             .carried
             .iter()
             .filter(|p| unallowed(p, &held_when_carried))
-            .map(|p| format!("{p} (logged after an earlier transition's check)"))
-            .chain(
-                observed
-                    .problems
-                    .iter()
-                    .filter(|p| unallowed(p, &held))
-                    .cloned(),
-            )
+            .map(|p| format!("{CARRIED}: {p}"))
             .collect();
-        if problems.is_empty() {
-            InvariantResult::Ok
-        } else {
-            InvariantResult::Fail(format!(
-                "[inv-no-observed-errors] {} swallowed problem(s) (ERROR log / panic) during this \
+        let fresh: Vec<String> = observed
+            .problems
+            .iter()
+            .filter(|p| unallowed(p, held))
+            .cloned()
+            .collect();
+        match (carried.len(), fresh.len()) {
+            (0, 0) => InvariantResult::Ok,
+            (0, n) => InvariantResult::Fail(format!(
+                "[inv-no-observed-errors] {n} swallowed problem(s) (ERROR log / panic) during this \
                  transition — a green run is hiding a real failure:\n  {}",
-                problems.len(),
-                problems.join("\n  "),
-            ))
+                fresh.join("\n  "),
+            )),
+            (c, n) => InvariantResult::Fail(format!(
+                "[inv-no-observed-errors] {CARRIED}: {c} swallowed problem(s) (ERROR log / \
+                 panic), and {n} during this transition — a green run is hiding a real failure:\n  {}",
+                carried.into_iter().chain(fresh).collect::<Vec<_>>().join("\n  "),
+            )),
         }
     }
 }
+
+/// Marks a problem logged after the check of an earlier transition had read
+/// the window.
+pub const CARRIED: &str = "logged after an earlier transition's check";
 
 #[cfg(test)]
 mod tests {

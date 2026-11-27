@@ -42,6 +42,7 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::hold_tokio_workers;
 use crate::pbt_harness::settle::settle_window;
 
 fn settle_frame(
@@ -170,6 +171,8 @@ fn an_in_memory_secret_session_paints_the_banner_that_admits_it() {
          that a window paints a banner nobody sent"
     );
 
+    // A loaded host's tokio hop: the window must replay the condition anyway.
+    hold_tokio_workers(&runtime, Duration::from_millis(500));
     let bounds = BoundsRegistry::new();
     let rebind = app
         .update(|cx| {
