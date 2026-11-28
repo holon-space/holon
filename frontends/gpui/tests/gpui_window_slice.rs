@@ -87,6 +87,18 @@ use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::settle_window;
 
+/// `probe`, read after the window's tasks ran: they run only when this thread
+/// pumps them, and a check blocks it.
+fn pumping(
+    app: *const HeadlessAppContext,
+    probe: holon_integration_tests::pbt::invariants::fixed_point::OwedProbe,
+) -> holon_integration_tests::pbt::invariants::fixed_point::OwedProbe {
+    holon_integration_tests::pbt::invariants::fixed_point::pumped(
+        std::rc::Rc::new(move || unsafe { &*app }.run_until_parked()),
+        probe,
+    )
+}
+
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
 }
@@ -120,6 +132,7 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     let mut app = HeadlessAppContext::with_platform(text_system, assets, || {
         gpui_platform::current_headless_renderer()
     });
+    let app_ptr: *const HeadlessAppContext = &app;
 
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let env = runtime
@@ -225,9 +238,12 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     let ref_caps = window_ref_caps();
     let report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &sut, &ref_caps),
         ),
@@ -341,9 +357,12 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     let seeded = window_ref_caps_seeded();
     let seeded_report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &sut, &seeded),
         ),
@@ -369,9 +388,12 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     let planted = window_ref_caps_planted();
     let planted_report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &sut, &planted),
         ),
@@ -413,7 +435,6 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
         .get()
         .expect("interaction_tx set by the window interaction pump")
         .clone();
-    let app_ptr: *const HeadlessAppContext = &app;
     let driver = SimUserDriver::new(
         app_ptr,
         _rebind.window(),
@@ -460,9 +481,12 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     let focus_sut = window_focus_wide(Box::new(bounds.clone()), engine.clone());
     let focus_report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &focus_sut, &seeded),
         ),
@@ -490,9 +514,12 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     );
     let planted_focus_report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &planted_focus_sut, &seeded),
         ),

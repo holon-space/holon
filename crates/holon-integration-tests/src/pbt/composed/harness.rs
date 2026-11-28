@@ -780,6 +780,10 @@ fn pending_since(
 /// called on the gpui thread that owns the window.
 pub type SettleHook = Box<dyn Fn() + Send>;
 
+/// Runs a frontend executor that only runs when its owner pumps it, on the
+/// thread an invariant check blocks; a no-op where the UI runs on its own.
+pub type UiPump = std::rc::Rc<dyn Fn()>;
+
 /// Synthetic→real pairs the reconcile map once held and the SUT has since
 /// destroyed (`UndoLastMutation` deletes the real block; a later `Redo`
 /// re-creates it under a FRESH uuid — prod burns block ids). The live resolver
@@ -894,6 +898,9 @@ pub struct ComposedSut<S: ComposedSlice> {
     /// `check_invariants` read; a no-op for the headless path. See
     /// [`SettleHook`].
     settle: SettleHook,
+    /// Pumped before every owed-work read of a check, so the UI applies its
+    /// hand-offs while the check waits for them.
+    ui_pump: UiPump,
     /// Engagement ledger (F2 + vacuity-dashboard sweep): a per-invariant tally
     /// of how many ticks produced a NON-`Skipped` (gate-passed) verdict vs a
     /// `Skipped` one, over THIS sequence, for EVERY invariant that ran (not
@@ -1003,6 +1010,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
             rt: SutRuntime(Some(rt)),
             delivery_delay: Some(delivery_delay),
             settle: Box::new(|| {}),
+            ui_pump: std::rc::Rc::new(|| {}),
             engaged: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             telemetry: std::cell::RefCell::new(super::telemetry::new_case()),
             tick: std::cell::Cell::new(0),
@@ -1417,6 +1425,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
             rt,
             delivery_delay,
             settle,
+            ui_pump,
             engaged,
             telemetry,
             tick,
@@ -1506,6 +1515,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
             rt,
             delivery_delay,
             settle,
+            ui_pump,
             engaged,
             telemetry,
             tick,
@@ -1568,6 +1578,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
             rt: SutRuntime(Some(rt)),
             delivery_delay: None,
             settle,
+            ui_pump: std::rc::Rc::new(|| {}),
             engaged: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             telemetry: std::cell::RefCell::new(super::telemetry::new_case()),
             tick: std::cell::Cell::new(0),
@@ -1620,6 +1631,19 @@ impl<S: ComposedSlice> ComposedSut<S> {
             .collect()
     }
 
+    /// Pumps `pump` before each owed-work read of a check.
+    pub fn with_ui_pump(mut self, pump: UiPump) -> Self {
+        self.ui_pump = pump;
+        self
+    }
+
+    fn owed_probe(&self) -> OwedProbe {
+        crate::pbt::invariants::fixed_point::pumped(
+            self.ui_pump.clone(),
+            S::owed_probe(&self.handle),
+        )
+    }
+
     /// Produce the catalog run report over the current SUT/oracle state — the
     /// SAME report [`StateMachineTest::check_invariants`] asserts over. Lets a
     /// deterministic test prove an invariant actually RAN (present in
@@ -1629,7 +1653,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
         (self.settle)();
         let unmodeled = self.unmodeled_ids();
         self.rt.block_on(S::run_report(
-            S::owed_probe(&self.handle),
+            self.owed_probe(),
             &self.caps,
             &self.resolver,
             &self.burned,
@@ -1898,7 +1922,7 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
         );
         let Some(report) = Self::judge(self, ref_state, |sut, unmodeled| {
             let mut report = sut.rt.block_on(catalog_report(
-                <super::wide_e2e::WideE2E as ComposedSlice>::owed_probe(&sut.handle),
+                sut.owed_probe(),
                 &catalog,
                 &sut.caps,
                 &sut.resolver,
@@ -1935,7 +1959,7 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
     pub fn judge_problems(&self, ref_state: &ReferenceState) -> Result<(), String> {
         let catalog = vec![super::invariants::observed_errors::wire()];
         let report = self.rt.block_on(catalog_report(
-            <super::wide_e2e::WideE2E as ComposedSlice>::owed_probe(&self.handle),
+            self.owed_probe(),
             &catalog,
             &self.caps,
             &self.resolver,
@@ -2044,7 +2068,7 @@ impl<S: ComposedSlice> StateMachineTest for ComposedSut<S> {
     fn check_invariants(sut: &Self, ref_state: &ReferenceState) {
         let Some(report) = Self::judge(sut, ref_state, |sut, unmodeled| {
             sut.rt.block_on(S::run_report(
-                S::owed_probe(&sut.handle),
+                sut.owed_probe(),
                 &sut.caps,
                 &sut.resolver,
                 &sut.burned,

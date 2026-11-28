@@ -42,6 +42,18 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
 
+/// `probe`, read after the window's tasks ran: they run only when this thread
+/// pumps them, and a check blocks it.
+fn pumping(
+    app: *const HeadlessAppContext,
+    probe: holon_integration_tests::pbt::invariants::fixed_point::OwedProbe,
+) -> holon_integration_tests::pbt::invariants::fixed_point::OwedProbe {
+    holon_integration_tests::pbt::invariants::fixed_point::pumped(
+        std::rc::Rc::new(move || unsafe { &*app }.run_until_parked()),
+        probe,
+    )
+}
+
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
 }
@@ -309,9 +321,12 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
     let ref_caps = window_ref_caps_journal_feed(&days);
     let report = runtime.block_on(
         holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
-                env.engine().clone(),
-                engine.ui_watermark().clone(),
+            pumping(
+                app_ptr,
+                holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                    env.engine().clone(),
+                    engine.ui_watermark().clone(),
+                ),
             ),
             run_selected(&composed_invariant_catalog(), &sut, &ref_caps),
         ),

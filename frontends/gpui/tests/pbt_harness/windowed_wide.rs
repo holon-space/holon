@@ -43,8 +43,11 @@ use holon_integration_tests::pbt::window_slice::builders::WindowMountConvention;
 use holon_integration_tests::pbt::window_slice::builders::overlay_windowed_caps;
 
 use super::capture::FrameSink;
+use super::settle::PUMP_TICKS;
+use super::settle::Pump;
 use super::settle::SettleError;
 use super::settle::SettleTimeout;
+use super::settle::pump_parks;
 use super::settle::settle_window;
 use super::sim_windowed_replay::SimUserDriver;
 
@@ -313,7 +316,8 @@ pub fn with_windowed_wide_sut_live(
     // A dedicated runtime drives the apply/check leaf futures; the booted
     // backend keeps running on `runtime`'s worker threads (kept alive by the
     // outer Arc). The gpui thread is NOT runtime-entered, so `rt.block_on`
-    // inside the harness is legal here.
+    // inside the harness is legal here; the window tasks a step or a check
+    // pumps run inside that `block_on`, so none of them may block on tokio.
     let composed_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -322,7 +326,16 @@ pub fn with_windowed_wide_sut_live(
     // Assemble the windowed SUT (the initial page-root focus is already
     // established on the base by `boot_and_seed_wide_windowed_base` via the
     // engine's `dispatch_intent_sync`).
-    let sut = windowed_composed_sut(overlaid, handle, resolver, scaffold, composed_rt, settle);
+    let pump_app = SendApp(app_ptr);
+    let pump_bounds = bounds.clone();
+    let sut = windowed_composed_sut(overlaid, handle, resolver, scaffold, composed_rt, settle)
+        .with_ui_pump(std::rc::Rc::new(move || {
+            assert!(
+                pump_parks(|go_on| Pump::run_until_parked(pump_app.app(), go_on)),
+                "window tasks still runnable after {PUMP_TICKS} ticks of a check's pump"
+            );
+            pump_bounds.flush();
+        }));
 
     // Pixel-capture sink: enabled only when HOLON_CAPTURE_DIR is set. Created
     // here (after the window exists + has settled) and handed to `run` so

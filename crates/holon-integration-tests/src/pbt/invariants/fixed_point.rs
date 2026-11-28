@@ -45,6 +45,20 @@ pub fn ui_watermark_owed(
     })
 }
 
+/// Runs `pump` before each read of `probe`: a UI executor that runs only when
+/// pumped, on the thread the fixed point blocks, applies its hand-offs only so.
+/// Unconstrained, so the tasks it runs are not starved of the tokio budget of
+/// the poll that pumps them.
+pub fn pumped(pump: Rc<dyn Fn()>, probe: OwedProbe) -> OwedProbe {
+    Rc::new(move || {
+        let (pump, probe) = (pump.clone(), probe.clone());
+        Box::pin(tokio::task::unconstrained(async move {
+            pump();
+            probe().await
+        }))
+    })
+}
+
 /// Owes what any of `probes` owes.
 pub fn owed_by_any(probes: Vec<OwedProbe>) -> OwedProbe {
     Rc::new(move || {
