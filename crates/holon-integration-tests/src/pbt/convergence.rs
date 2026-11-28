@@ -1188,11 +1188,16 @@ mod tests {
                 .await
                 .expect("edit the block");
         }
-        crate::polling::wait_until("the feed queues the render", HANG, || {
+        // The edits also start the home_by fold, which is owed on its own.
+        crate::polling::wait_until("the feed queues the render, the fold ends", HANG, || {
             let queued = idle.queued_renders().documents();
+            let fold = idle.writeback_fold_in_flight();
+            let pass = idle.pass_in_flight();
             async move {
-                if queued.is_empty() {
-                    crate::polling::Probe::NotYet(format!("{queued:?}"))
+                if queued.is_empty() || fold || pass {
+                    crate::polling::Probe::NotYet(format!(
+                        "queued {queued:?}, fold in flight {fold}, pass in flight {pass}"
+                    ))
                 } else {
                     crate::polling::Probe::Reached(())
                 }

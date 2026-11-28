@@ -78,6 +78,11 @@ state its write must reach instead:
 - Any other condition polls with `polling::wait_until` and a `Probe`. On its
   deadline it fails with `WaitHung`, which names the target, the stage and the
   last value it read.
+- An invariant body that reads derived state judges at a fixed point
+  (`fixed_point`, `crates/holon-integration-tests/src/pbt/invariants/fixed_point.rs`):
+  two equal samples an engine turn apart while the scope's `OwedProbe` names
+  no owed stage. Its hang guard (`HANG_GUARD`) fails with what changed and
+  what is owed.
 - A windowed test settles with `settle_window`
   (`frontends/gpui/tests/pbt_harness/settle.rs`): it pumps the window until a
   committed frame's `RenderEpoch` reflects the seq the engine emitted and the

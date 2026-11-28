@@ -19,17 +19,27 @@ Three refinements that make this precise:
 1. **Convergence, not instantaneous equality.** Mid-flight frames may lag
    (IVM maintenance, debounced renders). The standard is equality at
    quiescence; oracles therefore wait for a signal that names the reached
-   state, never a quiet period and never a one-shot strict snapshot
-   (`inv-org-render-fixed-point`, `inv-matview-consistent-with-recompute`).
+   state, never a quiet period and never a one-shot strict snapshot.
+   An invariant body judges at a fixed point
+   (`crates/holon-integration-tests/src/pbt/invariants/fixed_point.rs`):
+   two equal samples an engine turn apart while no stage owes work
+   (`inv-matview-consistent-with-recompute`). `inv-org-render-fixed-point`
+   still waits for a 200 ms quiet floor.
    The engine owes nothing (`delivery_owed` is empty), and a GPUI frame's
    `RenderEpoch` reflects the emitted CDC seq; a hang deadline only turns a
    missing signal into an error. The hop from a provider's rows to a view's
    items (a started `ReactiveView` driver on tokio) reports to the
    `UiWatermark`: the tree, flat and grouped drivers owe each provider batch
    (`RowDelivery`) until they wrote it; the tree and flat drivers owe a focus
-   change, and the flat driver a space, profile-cache or item-template
-   change, until they re-interpreted their rows for the input's current
-   value. `UiWatermark::owed()` names every such entry by key.
+   change, the flat and grouped drivers a space change, the flat driver a
+   profile-cache or item-template change, and the partitioned driver each
+   `parent_space` change, until they re-interpreted their rows for the
+   input's current value. A bridge that paints bus content (conditions,
+   pending writes, oracle status) reads its receiver on GPUI's executor
+   through `render_epoch::hand_off`; a one-shot dispatch (a tokio call whose
+   answer a GPUI task applies) holds a `UiWatermark::register_check` entry
+   from the dispatch until the apply. `UiWatermark::owed()` names every such
+   entry by key.
 2. **Applies to every derived holder, not just SQL matviews.** Turso matviews,
    `LiveData` mirrors, stream combinators, per-doc render caches
    (`render_with_cache`'s `doc_blocks`), UI row snapshots

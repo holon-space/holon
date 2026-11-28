@@ -149,7 +149,8 @@ pub fn spawn_oracle_bridge(
 
     let snapshots =
         futures::stream::unfold(OracleStatus::global().watch(), |mut watch| async move {
-            // An error is the status dropped at process exit.
+            // ALLOW(ok): the status sender drops only at process exit, which
+            // ends the stream.
             watch.changed().await.ok()?;
             Some((OracleStatus::global().snapshot(), watch))
         });

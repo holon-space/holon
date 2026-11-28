@@ -32,6 +32,8 @@ use std::sync::Mutex;
 use futures::FutureExt;
 use holon_integration_tests::pbt::composed::builder::compose_sut;
 use holon_integration_tests::pbt::composed::catalog::composed_invariant_catalog;
+use holon_integration_tests::pbt::composed::wide_e2e::frontend_owed;
+use holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_pbt_core::ComponentSet;
 use holon_pbt_core::composition::CapId;
@@ -125,6 +127,11 @@ async fn classify() -> Classification {
     let ref_ = null_ref_caps();
     let have_sut = sut.caps.cap_set();
     let have_ref = ref_.cap_set();
+    let owed = frontend_owed(
+        sut.frontend
+            .as_ref()
+            .expect("ComponentSet::full_headless boots the frontend arm"),
+    );
 
     let mut out = Classification {
         all: BTreeSet::new(),
@@ -153,9 +160,12 @@ async fn classify() -> Classification {
             out.deselected.insert(id);
             continue;
         }
-        match AssertUnwindSafe(inv.check_boxed(&sut.caps, &ref_))
-            .catch_unwind()
-            .await
+        match AssertUnwindSafe(with_owed_probe(
+            owed.clone(),
+            inv.check_boxed(&sut.caps, &ref_),
+        ))
+        .catch_unwind()
+        .await
         {
             Ok(_) => {
                 out.completed.insert(id);

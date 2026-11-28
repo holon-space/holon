@@ -120,7 +120,7 @@ impl Invariant<CapMap, CapMap> for InvNoObservedErrors {
             .get::<dyn holon_pbt_core::capabilities::RefCopies>()
             .map(|r| r.write_held().files)
             .unwrap_or_default();
-        Self::judge(&*sut, &held)
+        Self::judge(sut, &held)
     }
 }
 
@@ -158,7 +158,11 @@ impl InvNoObservedErrors {
             (c, n) => InvariantResult::Fail(format!(
                 "[inv-no-observed-errors] {CARRIED}: {c} swallowed problem(s) (ERROR log / \
                  panic), and {n} during this transition — a green run is hiding a real failure:\n  {}",
-                carried.into_iter().chain(fresh).collect::<Vec<_>>().join("\n  "),
+                carried
+                    .into_iter()
+                    .chain(fresh)
+                    .collect::<Vec<_>>()
+                    .join("\n  "),
             )),
         }
     }

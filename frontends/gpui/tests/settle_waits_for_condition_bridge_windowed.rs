@@ -32,14 +32,14 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::oracles_ui::ORACLE_BANNER;
 use holon_gpui::share_ui::DEGRADED_TOAST_STACK;
 use holon_gpui::share_ui::PendingWritesGlobal;
+use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
+use holon_integration_tests::pbt::composed::case_budget::cases_or;
+use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_mcp_client::PendingWriteStore;
 use holon_mcp_client::write_authorization::PendingState;
 use holon_mcp_client::write_authorization::PendingWrite;
 use holon_oracles::status::Finding;
 use holon_oracles::status::OracleStatus;
-use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
-use holon_integration_tests::pbt::composed::case_budget::cases_or;
-use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_pbt_core::ComponentSet;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -129,7 +129,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
     let mut app = HeadlessAppContext::with_platform(
         real_text_system(),
         Arc::new(()) as Arc<dyn AssetSource>,
-        || gpui_platform::current_headless_renderer(),
+        gpui_platform::current_headless_renderer,
     );
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));

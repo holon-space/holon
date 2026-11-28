@@ -703,17 +703,15 @@ pub fn spawn_degraded_bus_bridge(
     .chain(futures::stream::unfold(
         subscription.changes,
         |mut bus_rx| async move {
-            loop {
-                match bus_rx.recv().await {
-                    Ok(change) => return Some((BusItem::Change(change), bus_rx)),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("[share-ui] degraded bus lagged by {n} events");
-                        return Some((BusItem::Lost(n), bus_rx));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::info!("[share-ui] degraded bus closed; bridge exiting");
-                        return None;
-                    }
+            match bus_rx.recv().await {
+                Ok(change) => Some((BusItem::Change(change), bus_rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("[share-ui] degraded bus lagged by {n} events");
+                    Some((BusItem::Lost(n), bus_rx))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    tracing::info!("[share-ui] degraded bus closed; bridge exiting");
+                    None
                 }
             }
         },
@@ -828,17 +826,15 @@ pub fn spawn_pending_writes_bridge(
     use futures::StreamExt;
 
     let events = futures::stream::unfold(store.subscribe(), |mut bus_rx| async move {
-        loop {
-            match bus_rx.recv().await {
-                Ok(event) => return Some((pending_event_toast(&event), bus_rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("[pending-writes] bus lagged by {n} events");
-                    return Some((pending_events_lost_toast(n), bus_rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    tracing::info!("[pending-writes] bus closed; bridge exiting");
-                    return None;
-                }
+        match bus_rx.recv().await {
+            Ok(event) => Some((pending_event_toast(&event), bus_rx)),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!("[pending-writes] bus lagged by {n} events");
+                Some((pending_events_lost_toast(n), bus_rx))
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                tracing::info!("[pending-writes] bus closed; bridge exiting");
+                None
             }
         }
     });
@@ -911,6 +907,7 @@ fn pending_event_toast(event: &PendingWriteEvent) -> DegradedToast {
 /// `session.execute_operation` — the SAME chokepoint — with the stored call.
 /// Only the single winning approval re-dispatches (the store's `confirm` is a
 /// one-shot); a failed re-dispatch surfaces a loud toast.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_approve(
     session: Arc<FrontendSession>,
     store: Arc<PendingWriteStore>,
@@ -1034,6 +1031,7 @@ pub fn dispatch_share(
         .detach();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_accept(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
@@ -1226,6 +1224,7 @@ fn dispatch_undo_redo(
         .detach();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_undo(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
@@ -1249,6 +1248,7 @@ pub fn dispatch_undo(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_redo(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,

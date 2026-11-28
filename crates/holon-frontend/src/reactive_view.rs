@@ -2591,51 +2591,53 @@ impl ReactiveView {
 
         let driver = space_signal.for_each(move |_| {
             let mut pass = report.pass();
-            let new_items: Vec<Arc<ReactiveViewModel>> = pass.row(|parent_space| match parent_space {
-                Some(parent) => {
-                    let hints: Vec<LayoutHint> = config.iter().map(|(_, h)| *h).collect();
+            let new_items: Vec<Arc<ReactiveViewModel>> =
+                pass.row(|parent_space| match parent_space {
+                    Some(parent) => {
+                        let hints: Vec<LayoutHint> = config.iter().map(|(_, h)| *h).collect();
 
-                    let flow_count = hints
+                        let flow_count = hints
+                            .iter()
+                            .filter(|h| !matches!(h, LayoutHint::Fixed { px } if *px == 0.0))
+                            .count();
+                        let gap_total = gap * flow_count.saturating_sub(1) as f32;
+
+                        let fixed_total: f32 = hints.iter().filter_map(|h| h.fixed_px()).sum();
+                        let flex_weight_total: f32 =
+                            hints.iter().filter_map(|h| h.flex_weight()).sum();
+
+                        let remaining = (parent.width_px - fixed_total - gap_total).max(0.0);
+
+                        config
+                            .iter()
+                            .map(|(expr, hint)| {
+                                let width = match hint.flex_weight() {
+                                    Some(weight) => {
+                                        remaining * weight / flex_weight_total.max(f32::EPSILON)
+                                    }
+                                    None => hint.fixed_px().expect("a hint is fixed or flex"),
+                                };
+                                let child_space = AvailableSpace {
+                                    width_px: width,
+                                    width_physical_px: width * parent.scale_factor,
+                                    ..parent
+                                };
+                                let ctx = crate::RenderContext {
+                                    available_space: Some(child_space),
+                                    ..Default::default()
+                                };
+                                Arc::new(services.interpret(expr, &ctx))
+                            })
+                            .collect()
+                    }
+                    None => config
                         .iter()
-                        .filter(|h| !matches!(h, LayoutHint::Fixed { px } if *px == 0.0))
-                        .count();
-                    let gap_total = gap * flow_count.saturating_sub(1) as f32;
-
-                    let fixed_total: f32 = hints.iter().filter_map(|h| h.fixed_px()).sum();
-                    let flex_weight_total: f32 = hints.iter().filter_map(|h| h.flex_weight()).sum();
-
-                    let remaining = (parent.width_px - fixed_total - gap_total).max(0.0);
-
-                    config
-                        .iter()
-                        .map(|(expr, hint)| {
-                            let width = match hint.flex_weight() {
-                                Some(weight) => {
-                                    remaining * weight / flex_weight_total.max(f32::EPSILON)
-                                }
-                                None => hint.fixed_px().expect("a hint is fixed or flex"),
-                            };
-                            let child_space = AvailableSpace {
-                                width_px: width,
-                                width_physical_px: width * parent.scale_factor,
-                                ..parent
-                            };
-                            let ctx = crate::RenderContext {
-                                available_space: Some(child_space),
-                                ..Default::default()
-                            };
+                        .map(|(expr, _)| {
+                            let ctx = crate::RenderContext::default();
                             Arc::new(services.interpret(expr, &ctx))
                         })
-                        .collect()
-                }
-                None => config
-                    .iter()
-                    .map(|(expr, _)| {
-                        let ctx = crate::RenderContext::default();
-                        Arc::new(services.interpret(expr, &ctx))
-                    })
-                    .collect(),
-            });
+                        .collect(),
+                });
             tracing::trace!(
                 "[ReactiveView::partitioned_driver] rebuilt, len={}",
                 new_items.len(),

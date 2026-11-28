@@ -577,11 +577,7 @@ mod teeth {
         let pinnable = EntityUri::parse(PINNABLE_ID).unwrap();
         ref_state.domain.block_state.blocks.insert(
             pinnable.clone(),
-            holon_api::Block::new_text(
-                pinnable.clone(),
-                doc0.clone(),
-                "First pinnable paragraph",
-            ),
+            holon_api::Block::new_text(pinnable.clone(), doc0.clone(), "First pinnable paragraph"),
         );
         ref_state
             .domain

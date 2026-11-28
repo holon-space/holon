@@ -234,6 +234,7 @@ pub fn clamp_selection(current: usize, delta: isize, total: usize) -> usize {
 /// the result is routed back onto GPUI's executor (`async_cx`). Fails loud —
 /// a missing query backend or a query error lands in `state.error`, which the
 /// overlay renders instead of silently showing no results.
+#[allow(clippy::too_many_arguments)]
 pub fn run_search(
     query: String,
     generation: u64,

@@ -23,13 +23,13 @@ use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
+use holon_frontend::dispatch_journal::WINDOW_REGISTRY;
+use holon_frontend::geometry::GeometryProvider;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::search_ui::run_search;
 use holon_gpui::share_ui::DEGRADED_TOAST_STACK;
-use holon_frontend::dispatch_journal::WINDOW_REGISTRY;
-use holon_frontend::geometry::GeometryProvider;
 use holon_gpui::share_ui::dispatch_accept;
 use holon_gpui::share_ui::dispatch_approve;
 use holon_gpui::share_ui::dispatch_redo;
@@ -75,7 +75,7 @@ fn case(dispatches: &[Dispatch], hold_ms: u64) -> Result<(), TestCaseError> {
     let mut app = HeadlessAppContext::with_platform(
         real_text_system(),
         Arc::new(()) as Arc<dyn AssetSource>,
-        || gpui_platform::current_headless_renderer(),
+        gpui_platform::current_headless_renderer,
     );
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));

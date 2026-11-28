@@ -57,6 +57,7 @@ pub struct BlockQueryFrontendComponent {
 }
 
 impl BlockQueryFrontendComponent {
+    #[cfg(test)]
     pub(crate) fn reactive(&self) -> Arc<ReactiveEngine> {
         self.reactive.clone()
     }
