@@ -63,15 +63,6 @@ enum DbState {
     PreviousFormatFile,
 }
 
-const ALL_STATES: [DbState; 6] = [
-    DbState::Fresh,
-    DbState::Current,
-    DbState::PreviousFormatRecord,
-    DbState::Unopenable,
-    DbState::DroppedNewView,
-    DbState::PreviousFormatFile,
-];
-
 #[derive(Debug, Clone)]
 struct Case {
     /// (depth, content) per block, in document order.
@@ -93,7 +84,7 @@ fn vault_org(blocks: &[(usize, String)]) -> String {
         .collect()
 }
 
-fn case_strategy() -> impl Strategy<Value = Case> {
+fn case_strategy(state: impl Strategy<Value = DbState>) -> impl Strategy<Value = Case> {
     let blocks = prop::collection::vec((0usize..3, "[a-z][a-z ]{0,10}[a-z]"), 1..6).prop_map(
         |mut blocks| {
             let mut previous = 0;
@@ -105,13 +96,11 @@ fn case_strategy() -> impl Strategy<Value = Case> {
             blocks
         },
     );
-    (blocks, prop::sample::select(&ALL_STATES[..]), any::<bool>()).prop_map(
-        |(blocks, state, owned_row)| Case {
-            blocks,
-            state,
-            owned_row,
-        },
-    )
+    (blocks, state, any::<bool>()).prop_map(|(blocks, state, owned_row)| Case {
+        blocks,
+        state,
+        owned_row,
+    })
 }
 
 struct Booted {
@@ -727,30 +716,61 @@ fn run(case: Case) -> Result<(), TestCaseError> {
         .block_on(check(case))
 }
 
-#[test]
-fn every_database_state_boots_to_the_vault_and_keeps_owned_rows() {
-    // The random cases are few, so every state and owned-row value runs here
-    // first.
-    let every_state = ALL_STATES.into_iter().flat_map(|state| {
-        [false, true].map(|owned_row| Case {
-            blocks: vec![(0, "a page".to_string()), (1, "a child".to_string())],
-            state,
-            owned_row,
-        })
+/// The same property with the state fixed, one test per state so they run in
+/// parallel: every owned-row value first, then random vaults.
+fn every_case_on(state: DbState) {
+    let fixed = [false, true].map(|owned_row| Case {
+        blocks: vec![(0, "a page".to_string()), (1, "a child".to_string())],
+        state,
+        owned_row,
     });
     let single_block = Case {
         blocks: vec![(0, "aa".to_string())],
-        state: DbState::Current,
+        state,
         owned_row: true,
     };
-    for case in every_state.chain([single_block]) {
+    let fixed = fixed.into_iter().chain(match state {
+        DbState::Current => Some(single_block),
+        _ => None,
+    });
+    for case in fixed {
         run(case.clone()).unwrap_or_else(|e| panic!("static example {case:?}: {e}"));
     }
     TestRunner::new(ProptestConfig {
-        cases: 6,
+        cases: 1,
         failure_persistence: None,
         ..ProptestConfig::default()
     })
-    .run(&case_strategy(), run)
+    .run(&case_strategy(Just(state)), run)
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn without_a_database_file_boots_to_the_vault() {
+    every_case_on(DbState::Fresh);
+}
+
+#[test]
+fn a_current_database_boots_to_the_vault_and_keeps_owned_rows() {
+    every_case_on(DbState::Current);
+}
+
+#[test]
+fn a_previous_format_record_boots_to_the_vault_and_keeps_owned_rows() {
+    every_case_on(DbState::PreviousFormatRecord);
+}
+
+#[test]
+fn an_unopenable_file_boots_to_the_vault() {
+    every_case_on(DbState::Unopenable);
+}
+
+#[test]
+fn a_dropped_new_view_boots_to_the_vault() {
+    every_case_on(DbState::DroppedNewView);
+}
+
+#[test]
+fn a_previous_format_file_boots_to_the_vault_and_keeps_owned_rows() {
+    every_case_on(DbState::PreviousFormatFile);
 }
