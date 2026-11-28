@@ -3,8 +3,8 @@
 // against a store double, records one spec action per step, and tla-checker
 // replays the recording against the spec in process.
 //
-// The store double does what the set_field arm of SqlOperationProvider does to one
-// text block: it stores the canonical text and updates write_seq only when
+// The store double does what the set_field arm of SqlOperationProvider does to
+// one text block: it stores the canonical text and updates write_seq only when
 // the write carries one. Each row change reaches the editor's subscription.
 
 use std::collections::BTreeMap;
@@ -686,7 +686,9 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
             |drawn| {
                 runs.set(runs.get() + 1);
                 let world = run(spec, external, &drawn, false).map_err(TestCaseError::fail)?;
-                random_cells.borrow_mut().extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
+                random_cells
+                    .borrow_mut()
+                    .extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
                 Ok(())
             },
         );
@@ -695,7 +697,11 @@ fn every_editor_run_is_a_behaviour_of_the_keystroke_spec() {
         }
     }
     let random_cells = random_cells.into_inner();
-    eprintln!("RANDOM_RUNS {} cells reached: {}", runs.get(), random_cells.len());
+    eprintln!(
+        "RANDOM_RUNS {} cells reached: {}",
+        runs.get(),
+        random_cells.len()
+    );
     let beyond: Vec<_> = random_cells.difference(&reachable).collect();
     assert!(
         beyond.is_empty(),
