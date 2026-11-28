@@ -94,12 +94,25 @@ WORK_RUNTIME = {
         "WaitingStarts": ("PROPERTY", False, "property"),
         "NeverReady": ("INVARIANT", True, "witness of WaitingStarts"),
     },
+    "WorkRuntime_execperson": {
+        "BlockedResumes": ("PROPERTY", False, "property"),
+        "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
+        "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
+    },
+    "WorkRuntime_l0person": {
+        "BlockedResumes": ("PROPERTY", False, "property"),
+        "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
+        "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
+    },
 }
-# liveness config -> (property, the auto transition it promises): with that
-# transition never enabled, TLC must find the property violated.
+# liveness config -> (property, what the module lacks, the generated module
+# without what the property promises): on that module TLC must find the
+# property violated.
 WORK_RUNTIME_TEETH = {
-    "WorkRuntime_execlive": ("WaitingStarts", "StartJob"),
-    "WorkRuntime_l0live": ("WaitingStarts", "StartJob"),
+    "WorkRuntime_execlive": ("WaitingStarts", "StartJob never enabled", lambda net: never_enabled(net, "StartJob")),
+    "WorkRuntime_l0live": ("WaitingStarts", "StartJob never enabled", lambda net: never_enabled(net, "StartJob")),
+    "WorkRuntime_execperson": ("BlockedResumes", "no mark clear on a manual firing", lambda net: without_manual_clear(net)),
+    "WorkRuntime_l0person": ("BlockedResumes", "no mark clear on a manual firing", lambda net: without_manual_clear(net)),
 }
 # specs whose violating returns windows.py counts by pipeline stage
 WINDOWS = ["Writeback_prefix", "Writeback_main"]
@@ -455,24 +468,32 @@ def check_work_runtime(jar, out, numbers):
     return mismatches
 
 
-def disabled_enabling(net, transition):
+def never_enabled(net, transition):
     """The generated module with the enabling of one auto transition FALSE."""
+    autos = re.search(r"AutoTransitions == \{([^}]*)\}", net).group(1)
+    assert f'"{transition}"' in autos, f"{transition} is no auto transition"
     old = f"Enabled_{transition}(s) == "
     assert net.count(old) == 1, f"no single enabling of {transition}"
     return net.replace(old, f"Enabled_{transition}(s) == FALSE /\\ ")
 
 
+def without_manual_clear(net):
+    """The generated module whose manual firings (Continue, Handoff) keep the
+    StartJob failure mark."""
+    clear = "StartJob_mark' = [StartJob_mark EXCEPT ![s] = IF StartJob_parked[s] > 0 THEN @ ELSE FALSE]"
+    assert net.count(clear) == 2, f"{net.count(clear)} manual mark clears, expected 2"
+    return net.replace(clear, "StartJob_mark' = StartJob_mark")
+
+
 def check_work_runtime_teeth(jar, out, numbers):
     mismatches = []
     net = (HERE / "WorkRuntimeNet.tla").read_text()
-    autos = re.search(r"AutoTransitions == \{([^}]*)\}", net).group(1)
-    for spec, (prop, promised) in WORK_RUNTIME_TEETH.items():
-        assert f'"{promised}"' in autos, f"{promised} is no auto transition"
+    for spec, (prop, promised, toothless) in WORK_RUNTIME_TEETH.items():
         specs = out / f"teeth-{spec}"
         specs.mkdir(parents=True, exist_ok=True)
         for tla in HERE.glob("*.tla"):
             (specs / tla.name).write_text(tla.read_text())
-        (specs / "WorkRuntimeNet.tla").write_text(disabled_enabling(net, promised))
+        (specs / "WorkRuntimeNet.tla").write_text(toothless(net))
         cfg = f"{spec}-{prop}.cfg"
         (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"PROPERTY {prop}\n")
         log = out / f"teeth-{spec}.{prop}.log"
@@ -488,9 +509,9 @@ def check_work_runtime_teeth(jar, out, numbers):
             verdict = "violated"
         else:
             raise ToolError(f"{log}: TLC exit {code} without a verdict")
-        print(f"{spec}.{prop} without {promised}: {verdict}, log {log}", flush=True)
+        print(f"{spec}.{prop} with {promised}: {verdict}, log {log}", flush=True)
         if verdict != "violated":
-            mismatches.append(f"{spec}.{prop}: holds with {promised} never enabled")
+            mismatches.append(f"{spec}.{prop}: holds with {promised}")
     return mismatches
 
 

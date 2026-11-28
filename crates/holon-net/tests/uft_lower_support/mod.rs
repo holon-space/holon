@@ -334,8 +334,12 @@ impl Model {
                 m.subj[s].situation_changed();
             }
             Op::Saved(s) => {
-                if m.subj[s].refused.take().is_some() {
-                    m.subj[s].situation_changed();
+                let sj = &mut m.subj[s];
+                if sj.refused.take().is_some() {
+                    sj.situation_changed();
+                    if sj.parked.is_none() {
+                        sj.mark = None;
+                    }
                 }
             }
             Op::Reappear(s) => m.subj[s].refused = Some(tick),

@@ -11,6 +11,7 @@ mod error_texts;
 mod exec_answer;
 mod exec_cas;
 mod exec_isolation;
+mod exec_manual_clear;
 mod exec_marks;
 mod exec_order;
 mod exec_pool;

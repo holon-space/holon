@@ -59,9 +59,25 @@ WaitingStarts == \A s \in Subj : Ready(s) ~> (StartJob_running[s] \/ ~Ready(s))
 \* Witness: a subject is ready.
 NeverReady == \A s \in Subj : ~Ready(s)
 
+\* A definite failure with no retry left holds back a waiting token: the
+\* failure mark is set and no attempt runs, waits for a retry or is parked.
+Blocked(s) ==
+  /\ StartJob_mark[s] /\ ~StartJob_retry[s] /\ StartJob_parked[s] = 0 /\ ~StartJob_running[s]
+  /\ Waiting[s] > 0
+\* Liveness: a blocked subject whose stall token a person acts on starts its
+\* job or stops being ready. A manual firing clears the subject's failure marks.
+BlockedResumes ==
+  \A s \in Subj : (Blocked(s) /\ Stalled[s]) ~> (StartJob_running[s] \/ ~(Budget[s] /\ Cpu > 0 /\ ~Job[s]))
+\* Witness: a subject gets blocked with its stall token.
+NeverBlocked == \A s \in Subj : ~(Blocked(s) /\ Stalled[s])
+\* Witness: a blocked subject does not stay blocked.
+StaysBlocked == [][\A s \in Subj : Blocked(s) => Blocked(s)']_vars
+
 TimerFairness ==
   \A s \in Subj :
     /\ WF_vars(RunTimeout_StartJob(s)) /\ WF_vars(RetryDue_StartJob(s)) /\ WF_vars(Abandon_StartJob(s))
     /\ WF_vars(RunTimeout_Handoff(s)) /\ WF_vars(RetryDue_Handoff(s))
 LiveSpec == Spec /\ AutoFairness /\ TimerFairness
+\* A person eventually continues a stalled subject.
+PersonSpec == LiveSpec /\ \A s \in Subj : WF_vars(Fire_Continue(s))
 ====

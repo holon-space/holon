@@ -163,6 +163,16 @@ the run settles failed, `on_timeout` when the `run` timer ends a run that
 never settled. Without them a failure is invisible to the net, so nothing can
 be modelled on it.
 
+A definite failure also sets the executor's failure mark on the transition
+and subject, keyed by what the run read: an auto transition does not fire
+again on the same input (net revision 2 retires the mark, ADR 0032 §9.3).
+In every net a manual firing on a subject clears that subject's failure
+marks, so a failed subject stays stopped, and shown as stopped, until a
+person acts (`Continue`, `Handoff` in the work-runtime net). Two
+marks stay: the mark of a parked attempt, whose effect may have happened,
+and every mark when the firing is an ask's answer, whose id already gives
+its work a new mark key.
+
 `receiver` is what makes an unknown outcome resolvable (ADR 0032 §9.2), so a
 transition with an `effect` declares one and a pure transition declares none.
 `keyed` means the receiver dedups by occurrence id, so the effect runs again —

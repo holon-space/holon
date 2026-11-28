@@ -1235,17 +1235,28 @@ impl Model {
                 field: field.clone(),
             });
         }
-        if let Some(work) = self
+        match self
             .spec
             .asks
             .keys()
             .find(|w| answer_transition(w) == transition)
         {
-            let OccurrenceId::Caller(id) = &occurrence else {
-                panic!("an answer with the occurrence {occurrence}");
-            };
-            self.answers
-                .insert(id.to_string(), (work.clone(), subject.to_string()));
+            Some(work) => {
+                let OccurrenceId::Caller(id) = &occurrence else {
+                    panic!("an answer with the occurrence {occurrence}");
+                };
+                self.answers
+                    .insert(id.to_string(), (work.clone(), subject.to_string()));
+            }
+            None => {
+                let occs = &self.occs;
+                self.marks.retain(|(t, s), _| {
+                    s.as_str() != subject
+                        || occs
+                            .values()
+                            .any(|o| &o.transition == t && &o.subject == s && o.parked.is_some())
+                });
+            }
         }
         input.extend(value);
         let id = self.start(&t, subject, occurrence.clone(), trace, input, now);

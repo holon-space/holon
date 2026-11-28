@@ -3082,7 +3082,11 @@ impl<V: Clone + PartialEq + fmt::Debug> Executor<V> {
                 field: field.clone(),
             });
         }
-        if let Some(work) = self.net.work_of_answer(transition) {
+        let work = self.net.work_of_answer(transition);
+        if work.is_none() {
+            self.clear_marks(&subject);
+        }
+        if let Some(work) = work {
             let answer = match &occurrence {
                 OccurrenceId::Caller(id)
                     if value
@@ -4277,6 +4281,28 @@ impl<V: Clone + PartialEq + fmt::Debug> Executor<V> {
             }
         }
         self.release_running(&a.transition, &a.subject);
+    }
+
+    /// A manual firing on `subject` lifts its failure marks (NET-mark.a), so
+    /// a definite failure stops the subject until a person acts. The mark of
+    /// a parked attempt stays: its effect may have happened.
+    fn clear_marks(&mut self, subject: &Subject) {
+        let lifted: Vec<_> = self
+            .marks
+            .keys()
+            .filter(|(t, s)| {
+                s == subject
+                    && !self
+                        .parked
+                        .values()
+                        .any(|a| &a.transition == t && &a.subject == s)
+            })
+            .cloned()
+            .collect();
+        for key in lifted {
+            self.marks.remove(&key);
+            self.redecide(&key);
+        }
     }
 
     fn set_mark(&mut self, a: &Attempt<V>, cause: &Cause) {

@@ -117,20 +117,24 @@ Fire_Continue(s) ==
   /\ Enabled_Continue(s)
   /\ Quiescent
   /\ "Continue" \in Manual
+  /\ Handoff_mark' = [Handoff_mark EXCEPT ![s] = IF Handoff_parked[s] > 0 THEN @ ELSE FALSE]
   /\ Stalled' = [Stalled EXCEPT ![s] = FALSE]
+  /\ StartJob_mark' = [StartJob_mark EXCEPT ![s] = IF StartJob_parked[s] > 0 THEN @ ELSE FALSE]
   /\ Waiting' = [Waiting EXCEPT ![s] = @ + 1]
-  /\ UNCHANGED <<Agent, Budget, Card, Cpu, Disk, Host, Job, JobRecord, Process, StartJob_running, StartJob_parked, StartJob_attempts, StartJob_moved, StartJob_mark, StartJob_retry, StartJob_unk, Handoff_running, Handoff_parked, Handoff_attempts, Handoff_moved, Handoff_mark, Handoff_retry, Handoff_unk>>
+  /\ UNCHANGED <<Agent, Budget, Card, Cpu, Disk, Host, Job, JobRecord, Process, StartJob_running, StartJob_parked, StartJob_attempts, StartJob_moved, StartJob_retry, StartJob_unk, Handoff_running, Handoff_parked, Handoff_attempts, Handoff_moved, Handoff_retry, Handoff_unk>>
 
 Start_Handoff(s) ==
   /\ Enabled_Handoff(s)
   /\ Quiescent
   /\ "Handoff" \in Manual
   /\ Handoff_attempts' = [Handoff_attempts EXCEPT ![s] = @ + 1]
+  /\ Handoff_mark' = [Handoff_mark EXCEPT ![s] = IF Handoff_parked[s] > 0 THEN @ ELSE FALSE]
   /\ Handoff_moved' = [Handoff_moved EXCEPT ![s] = {}]
   /\ Handoff_running' = [Handoff_running EXCEPT ![s] = TRUE]
   /\ Handoff_unk' = [Handoff_unk EXCEPT ![s] = FALSE]
   /\ Stalled' = [Stalled EXCEPT ![s] = FALSE]
-  /\ UNCHANGED <<Agent, Budget, Card, Cpu, Disk, Host, Job, JobRecord, Process, Waiting, StartJob_running, StartJob_parked, StartJob_attempts, StartJob_moved, StartJob_mark, StartJob_retry, StartJob_unk, Handoff_parked, Handoff_mark, Handoff_retry>>
+  /\ StartJob_mark' = [StartJob_mark EXCEPT ![s] = IF StartJob_parked[s] > 0 THEN @ ELSE FALSE]
+  /\ UNCHANGED <<Agent, Budget, Card, Cpu, Disk, Host, Job, JobRecord, Process, Waiting, StartJob_running, StartJob_parked, StartJob_attempts, StartJob_moved, StartJob_retry, StartJob_unk, Handoff_parked, Handoff_retry>>
 
 \* What the outside world does; WorkRuntimeEnv says which of it may happen.
 Done_StartJob(s) ==
