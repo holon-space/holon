@@ -132,7 +132,7 @@ fn painted_texts(bounds: &BoundsRegistry, entity: &str) -> Vec<String> {
 /// builds its own `HeadlessAppContext` plus its own tokio runtime, and the
 /// engine still reaches `tokio::spawn` from paths that assume the entering
 /// thread's reactor (the task #74 exposure). Under libtest's default
-/// parallelism the three arms start together and the process SIGABRTs before
+/// parallelism the arms start together and the process SIGABRTs before
 /// libtest prints anything.
 ///
 /// A poisoned lock is deliberately taken anyway: the panic that poisoned it is
@@ -140,13 +140,21 @@ fn painted_texts(bounds: &BoundsRegistry, entity: &str) -> Vec<String> {
 /// their real results behind an unrelated arm's red.
 static ONE_WINDOWED_APP_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Longer than the text undo merge interval, so the two keystrokes always
+/// land in separate undo steps.
+const KEY_GAP_PAST_MERGE_WINDOW: Duration = Duration::from_millis(700);
+
 /// One arm of the rung. `loro` picks the storage mode; `suffix` keys the row
-/// ids so the two arms never share a `local_edit_epoch` entry.
+/// ids so the two arms never share a `local_edit_epoch` entry; `key_gap` is
+/// the pause between the typed keys; `expected_presses` is the number of
+/// cmd+z presses the undo takes, where the gap fixes it.
 fn drive_undo_then_blur(
     loro: bool,
     suffix: &str,
     window_title: &'static str,
     rebuild_rowset_first: bool,
+    key_gap: Duration,
+    expected_presses: Option<usize>,
 ) {
     let _serialized = ONE_WINDOWED_APP_AT_A_TIME
         .lock()
@@ -274,13 +282,17 @@ fn drive_undo_then_blur(
     settle_frame(&app, &bounds, &env, Duration::from_secs(30));
     futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
         .expect("caret to the end of the row");
-    for key in ["Q", "Q"] {
+    let keys = ["Q", "Q"];
+    for (i, key) in keys.into_iter().enumerate() {
+        if i > 0 {
+            std::thread::sleep(key_gap);
+        }
         futures::executor::block_on(driver.send_raw_keystroke(key, &[]))
             .unwrap_or_else(|e| panic!("typing {key:?} into the edit target row: {e}"));
     }
     settle_frame(&app, &bounds, &env, Duration::from_secs(30));
 
-    let typed = format!("{UNDO_EDIT_CONTENT}QQ");
+    let typed = format!("{UNDO_EDIT_CONTENT}{}", keys.concat());
     assert_eq!(
         stored_content(&env, &edit_id),
         typed,
@@ -288,23 +300,43 @@ fn drive_undo_then_blur(
          back and every assertion after it is vacuous"
     );
 
-    // ── a REAL Cmd-Z ─────────────────────────────────────────────────────
-    futures::executor::block_on(driver.send_key_chord(
-        &root_id,
-        &root_tree,
-        &edit_target,
-        &KeyChord::new(&[Key::Cmd, Key::Char('z')]),
-        Default::default(),
-    ))
-    .expect("cmd+z pressed into the edited row");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
-
-    // The state the dogfooder saw and trusted: store and render both undone.
-    assert_eq!(
-        stored_content(&env, &edit_id),
-        UNDO_EDIT_CONTENT,
-        "cmd+z must restore the pre-edit content in the store"
-    );
+    // ── REAL Cmd-Z, once per undo step ───────────────────────────────────
+    // Keys typed within the text undo merge interval share one step, so the
+    // step count depends on typing speed; at most one step per key.
+    let mut stored = typed;
+    let mut presses = 0;
+    while stored != UNDO_EDIT_CONTENT {
+        assert!(
+            presses < keys.len(),
+            "{presses} cmd+z presses (one per typed key) must restore the pre-edit content in \
+             the store; it holds {stored:?}"
+        );
+        futures::executor::block_on(driver.send_key_chord(
+            &root_id,
+            &root_tree,
+            &edit_target,
+            &KeyChord::new(&[Key::Cmd, Key::Char('z')]),
+            Default::default(),
+        ))
+        .expect("cmd+z pressed into the edited row");
+        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+        presses += 1;
+        let after = stored_content(&env, &edit_id);
+        assert!(
+            after.len() < stored.len()
+                && stored.starts_with(&after)
+                && after.starts_with(UNDO_EDIT_CONTENT),
+            "cmd+z press {presses} must take back typed keys and nothing else: the store went \
+             from {stored:?} to {after:?}"
+        );
+        stored = after;
+    }
+    if let Some(expected) = expected_presses {
+        assert_eq!(
+            presses, expected,
+            "the undo took {presses} cmd+z presses, the key gap fixes it at {expected}"
+        );
+    }
     let after_undo = painted_texts(&bounds, &edit_element);
     assert!(
         !after_undo.is_empty(),
@@ -357,6 +389,8 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly() {
         "sqlonly",
         "Holon-TestPlatform-UndoBlur-SqlOnly",
         false,
+        Duration::ZERO,
+        None,
     );
 }
 
@@ -370,6 +404,8 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly_after_rebuild() {
         "sqlonly-rebuilt",
         "Holon-TestPlatform-UndoBlur-SqlOnly-Rebuilt",
         true,
+        Duration::ZERO,
+        None,
     );
 }
 
@@ -377,5 +413,38 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly_after_rebuild() {
 /// no row-set rebuild orphans — the dogfood observed this arm behaving.
 #[test]
 fn undone_content_edit_survives_clicking_another_row_loro() {
-    drive_undo_then_blur(true, "loro", "Holon-TestPlatform-UndoBlur-Loro", false);
+    drive_undo_then_blur(
+        true,
+        "loro",
+        "Holon-TestPlatform-UndoBlur-Loro",
+        false,
+        Duration::ZERO,
+        None,
+    );
+}
+
+/// The keys land in separate undo steps.
+#[test]
+fn undone_content_edit_survives_clicking_another_row_loro_keys_past_merge_window() {
+    drive_undo_then_blur(
+        true,
+        "loro-gap",
+        "Holon-TestPlatform-UndoBlur-Loro-Gap",
+        false,
+        KEY_GAP_PAST_MERGE_WINDOW,
+        Some(2),
+    );
+}
+
+/// SqlOnly undo does not group by time: one press takes back both keys.
+#[test]
+fn undone_content_edit_survives_clicking_another_row_sqlonly_keys_past_merge_window() {
+    drive_undo_then_blur(
+        false,
+        "sqlonly-gap",
+        "Holon-TestPlatform-UndoBlur-SqlOnly-Gap",
+        false,
+        KEY_GAP_PAST_MERGE_WINDOW,
+        Some(1),
+    );
 }
