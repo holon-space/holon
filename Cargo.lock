@@ -5404,6 +5404,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "tla-checker",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
