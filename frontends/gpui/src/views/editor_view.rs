@@ -683,9 +683,13 @@ impl EditorView {
         let _ = field_for_subscription;
         let cell_for_remote = controller.lock().unwrap().cell().cloned();
         let _remote_delta_subscription: Option<Task<()>> = cell_for_remote.map(|cell| {
+            let mut stream = holon_frontend::render_epoch::hand_off(
+                services.ui_watermark(),
+                format!("editor remote deltas of {row_uri}"),
+                cell.remote_deltas(),
+            );
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
-                let mut stream = cell.remote_deltas();
                 // Each remote delta is a WAKEUP only. The payload is discarded
                 // STRUCTURALLY — `stream.next().await.is_some()` never binds
                 // the `TextDelta`, so its `ops` are unreachable and cannot be
@@ -1709,7 +1713,11 @@ impl Render for EditorView {
                         let commit = commit.map(|c| services.dispatch_intent_awaitable(c));
                         let outdent = services.dispatch_intent_awaitable(intent);
                         let rt = services.runtime_handle();
+                        let owed = services
+                            .ui_watermark()
+                            .map(|w| w.register_check("outdent result", || true));
                         cx.spawn(async move |cx| {
+                            let _owed = owed;
                             let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
                             rt.spawn(async move {
                                 if let Some(commit) = commit {
@@ -2120,6 +2128,9 @@ fn apply_popup_action(
             let input = input.clone();
             let services_for_dispatch = services.clone();
             let rt = services.runtime_handle();
+            let owed = services
+                .ui_watermark()
+                .map(|w| w.register_check("command result", || true));
             // The strip writes before the dispatch: ops such as
             // `convert_block_to_page` read the origin's content.
             // The awaitable path turns a backend failure into a toast.
@@ -2138,6 +2149,7 @@ fn apply_popup_action(
                     let _ = tx.send(outcome);
                 });
                 cx.spawn(async move |cx| {
+                    let _owed = owed;
                     if let Ok(Some(detail)) = rx.await {
                         let _ = cx.update_window(window_handle, |_, _window, cx| {
                             crate::share_ui::DegradedToastSink::push(

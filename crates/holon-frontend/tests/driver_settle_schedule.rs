@@ -601,9 +601,6 @@ const GROUPED_KEEPS_PROFILE: &str =
 /// The grouped driver re-renders its cards only on a row event.
 const GROUPED_KEEPS_FOCUS: &str =
     "the grouped driver does not re-render its cards when the focused block changes";
-/// The grouped driver reads its space only when a row event re-renders a card.
-const GROUPED_KEEPS_SPACE: &str =
-    "the grouped driver does not re-render its cards when its space changes";
 
 #[derive(Clone, Debug, PartialEq)]
 struct ModelRow {
@@ -947,12 +944,6 @@ impl Run {
                 let v = &mut self.views[i];
                 v.view.set_space(width.map(space));
                 v.width = *width;
-                if v.spec.kind == Kind::Grouped {
-                    if v.spec.template == Template::Width {
-                        v.unjudged.get_or_insert(GROUPED_KEEPS_SPACE);
-                    }
-                    return Ok(());
-                }
                 if self.hold.is_none() {
                     v.rebuilt_width = None;
                 }
@@ -960,7 +951,7 @@ impl Run {
                 let owes = v.rebuilt_width.is_some_and(|rebuilt| rebuilt != *width);
                 let p = v.spec.provider as usize;
                 if owes {
-                    self.require_owed_while_held(p, "a flat view's space changed")?;
+                    self.require_owed_while_held(p, "a view's space changed")?;
                 }
             }
             Step::TripInsideRow { row, to } => {
@@ -1594,12 +1585,42 @@ fn every_owed_driver_settles_on_found_cases() {
             offset: 0,
             gap: Gap::InsideRow(0),
         }),
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Width,
+            }],
+            vec![
+                upsert(0, 0, 0),
+                Step::SetSpace {
+                    view: 0,
+                    width: Some(320),
+                },
+            ],
+        ),
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Width,
+            }],
+            vec![
+                upsert(0, 0, 0),
+                Step::HoldWorkers,
+                Step::SetSpace {
+                    view: 0,
+                    width: Some(320),
+                },
+                Step::ReleaseWorkers,
+            ],
+        ),
     ];
     run_found(&found);
 }
 
 #[test]
-#[ignore = "set_template does not reach a flat driver's later rows and rebuilds or another widget, and the grouped driver keeps the profile and space it rendered with"]
+#[ignore = "set_template does not reach a flat driver's later rows and rebuilds or another widget, and the grouped driver keeps the profile it rendered with"]
 fn every_live_view_shows_its_template_and_profile() {
     let set_template = |template| Step::SetTemplate { view: 0, template };
     let found = [

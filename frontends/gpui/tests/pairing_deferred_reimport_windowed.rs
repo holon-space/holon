@@ -52,21 +52,17 @@ use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
-use crate::pbt_harness::settle::settle_window_until;
 
-/// Settle until `delivered` holds: the retry's outcome reaches the window from
-/// a tokio dispatch (`dispatch_retry_reimport`) the watermark does not count.
-fn settle_until(
+fn settle(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    delivered: &dyn Fn(&BoundsRegistry) -> bool,
 ) {
-    settle_window_until(
+    settle_window(
         app,
         bounds,
         engine.ui_watermark(),
-        delivered,
+        &mut || {},
         Duration::from_secs(30),
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -405,10 +401,7 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
     // standing and say why — a banner that clears on a refusal would tell the
     // user their blocks arrived when they did not.
     click_at(&mut app, window, center_of(&retry), "Retry re-import");
-    settle_until(&app, &bounds, &engine, &|b| {
-        let toasts = tracked_text(b, DEGRADED_TOAST_STACK);
-        toasts.contains(OWED_PAGE) && toasts.contains(OWED_NOTE)
-    });
+    settle(&app, &bounds, &engine);
     assert!(
         bounds.element_info(DEFERRED_REIMPORT_BANNER).is_some(),
         "the blocks still have no parent, so the banner must survive the press"
@@ -450,9 +443,11 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
         center_of(&retry),
         "Retry re-import (satisfiable)",
     );
-    settle_until(&app, &bounds, &engine, &|b| {
-        b.element_info(DEFERRED_REIMPORT_BANNER).is_none()
-    });
+    settle(&app, &bounds, &engine);
+    assert!(
+        bounds.element_info(DEFERRED_REIMPORT_BANNER).is_none(),
+        "a completed re-import owes nothing, so the settled window must not paint the banner"
+    );
 
     assert!(
         holon_loro::pairing_swap::read_marker(&store_dir)

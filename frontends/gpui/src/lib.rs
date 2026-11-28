@@ -1662,9 +1662,13 @@ impl Render for HolonApp {
         // for chords that aren't consumed by an inner editor.
         let content = {
             let nav = self.nav.clone();
-            let (session, rt_handle) = {
+            let (session, rt_handle, watermark) = {
                 let m = self.app_model.read(cx);
-                (m.session.clone(), m.rt_handle.clone())
+                (
+                    m.session.clone(),
+                    m.rt_handle.clone(),
+                    m.engine.ui_watermark().clone(),
+                )
             };
             // Window-registry chords bypass `dispatch_intent`; they journal
             // themselves so a reply can tell "ran" from "nothing ran".
@@ -1695,6 +1699,7 @@ impl Render for HolonApp {
                 .capture_action({
                     let session = session.clone();
                     let rt_handle = rt_handle.clone();
+                    let watermark = watermark.clone();
                     let share_ui = self.share_ui.clone();
                     let journal = journal.clone();
                     let reseed = reseed.clone();
@@ -1703,6 +1708,7 @@ impl Render for HolonApp {
                         share_ui::dispatch_undo(
                             session.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_ui.clone(),
                             window_handle,
                             journal.clone(),
@@ -1715,6 +1721,7 @@ impl Render for HolonApp {
                 .capture_action({
                     let session = session.clone();
                     let rt_handle = rt_handle.clone();
+                    let watermark = watermark.clone();
                     let share_ui = self.share_ui.clone();
                     let journal = journal.clone();
                     let reseed = reseed.clone();
@@ -1723,6 +1730,7 @@ impl Render for HolonApp {
                         share_ui::dispatch_redo(
                             session.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_ui.clone(),
                             window_handle,
                             journal.clone(),
@@ -1735,6 +1743,7 @@ impl Render for HolonApp {
                 .capture_action({
                     let session = session.clone();
                     let rt_handle = rt_handle.clone();
+                    let watermark = watermark.clone();
                     let share_ui = self.share_ui.clone();
                     let journal = journal.clone();
                     let reseed = reseed.clone();
@@ -1743,6 +1752,7 @@ impl Render for HolonApp {
                         share_ui::dispatch_undo(
                             session.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_ui.clone(),
                             window_handle,
                             journal.clone(),
@@ -1755,6 +1765,7 @@ impl Render for HolonApp {
                 .capture_action({
                     let session = session.clone();
                     let rt_handle = rt_handle.clone();
+                    let watermark = watermark.clone();
                     let share_ui = self.share_ui.clone();
                     let journal = journal.clone();
                     let reseed = reseed.clone();
@@ -1763,6 +1774,7 @@ impl Render for HolonApp {
                         share_ui::dispatch_redo(
                             session.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_ui.clone(),
                             window_handle,
                             journal.clone(),
@@ -1849,6 +1861,7 @@ impl Render for HolonApp {
             self.share_ui.read(cx),
             self.session.clone(),
             self.rt_handle.clone(),
+            self.app_model.read(cx).engine.ui_watermark().clone(),
             self.share_ui.clone(),
             window.window_handle(),
             &cx.to_async(),
@@ -1860,6 +1873,7 @@ impl Render for HolonApp {
             self.share_ui.read(cx),
             self.session.clone(),
             self.rt_handle.clone(),
+            self.app_model.read(cx).engine.ui_watermark().clone(),
             self.share_ui.clone(),
             window.window_handle(),
             &cx.to_async(),
@@ -1982,13 +1996,11 @@ impl Render for HolonApp {
         #[cfg(debug_assertions)]
         {
             let oracle_state_read = self.oracle_ui.read(cx);
-            if let Some(banner) =
-                oracles_ui::render_banner(
-                    oracle_state_read,
-                    self.oracle_ui.clone(),
-                    self.bounds_registry.clone(),
-                )
-            {
+            if let Some(banner) = oracles_ui::render_banner(
+                oracle_state_read,
+                self.oracle_ui.clone(),
+                self.bounds_registry.clone(),
+            ) {
                 page = page.child(banner);
             }
         }
@@ -2344,6 +2356,18 @@ impl RebindHandle {
             .expect("the window built a search modal")
             .read(cx)
             .open
+    }
+
+    /// The quick-open modal's state: where a search answer lands.
+    pub fn search_state(&self) -> Entity<search_ui::SearchUiState> {
+        self.search_ui
+            .clone()
+            .expect("the window built a search modal")
+    }
+
+    /// The toast, modal and banner state the share dispatches apply to.
+    pub fn share_state(&self, cx: &App) -> Entity<share_ui::ShareUiState> {
+        self.app_model.read(cx).share_ui.clone()
     }
 
     /// Re-point the window at `session` + `engine`, re-seed the viewport from
@@ -3049,11 +3073,12 @@ fn launch_holon_window_impl(
                         });
                         let session = this.session.clone();
                         let rt_handle = this.rt_handle.clone();
+                        let watermark = this.app_model.read(cx).engine.ui_watermark().clone();
                         let state = this.search_ui.clone();
                         let wh = window.window_handle();
                         let async_cx = cx.to_async();
                         search_ui::run_search(
-                            query, generation, session, rt_handle, state, wh, &async_cx,
+                            query, generation, session, rt_handle, watermark, state, wh, &async_cx,
                         );
                     }
                 },
@@ -3139,6 +3164,7 @@ fn launch_holon_window_impl(
         let journal = app_model.read(cx).engine.ui_state().dispatch_journal();
         let session_for_undo = app_model.read(cx).session.clone();
         let rt_for_undo = rt_handle.clone();
+        let watermark_for_undo = app_model.read(cx).engine.ui_watermark().clone();
         let share_ui_for_undo = app_model.read(cx).share_ui.clone();
         let journal_for_undo = journal.clone();
         let reseed_for_undo = app_model
@@ -3151,6 +3177,7 @@ fn launch_holon_window_impl(
             share_ui::dispatch_undo(
                 session_for_undo.clone(),
                 rt_for_undo.clone(),
+                watermark_for_undo.clone(),
                 share_ui_for_undo.clone(),
                 wh,
                 journal_for_undo.clone(),
@@ -3161,6 +3188,7 @@ fn launch_holon_window_impl(
         });
         let session_for_redo = app_model.read(cx).session.clone();
         let rt_for_redo = rt_handle.clone();
+        let watermark_for_redo = app_model.read(cx).engine.ui_watermark().clone();
         let share_ui_for_redo = app_model.read(cx).share_ui.clone();
         let journal_for_redo = journal.clone();
         let reseed_for_redo = app_model
@@ -3173,6 +3201,7 @@ fn launch_holon_window_impl(
             share_ui::dispatch_redo(
                 session_for_redo.clone(),
                 rt_for_redo.clone(),
+                watermark_for_redo.clone(),
                 share_ui_for_redo.clone(),
                 wh,
                 journal_for_redo.clone(),
@@ -3406,6 +3435,7 @@ fn launch_holon_window_impl(
         let share_ui_entity = app_model.read(cx).share_ui.clone();
         let session_for_trigger = app_model.read(cx).session.clone();
         let rt_handle_for_trigger = rt_handle.clone();
+        let watermark_for_trigger = engine.ui_watermark().clone();
         let window_handle_for_trigger: AnyWindowHandle = window_handle.into();
         cx.set_global(share_ui::ShareTrigger::new(
             move |block_id, cx: &mut App| {
@@ -3413,6 +3443,7 @@ fn launch_holon_window_impl(
                 share_ui::dispatch_share(
                     session_for_trigger.clone(),
                     rt_handle_for_trigger.clone(),
+                    watermark_for_trigger.clone(),
                     share_ui_entity.clone(),
                     window_handle_for_trigger,
                     &async_cx,

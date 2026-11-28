@@ -2501,6 +2501,20 @@ impl ReactiveView {
         };
 
         let initial_rebuild = rebuild.clone();
+        let space_rebuild = rebuild.clone();
+        let space_report = InputReport::register(
+            &space_handle,
+            &svc,
+            format!("space of {}", report.label("grouped")),
+        );
+        let space_driver = space_handle.signal_ref(|_| ()).for_each(move |()| {
+            if space_report.owed() {
+                let mut pass = space_report.pass();
+                pass.row(|_| space_rebuild());
+                pass.finish();
+            }
+            async {}
+        });
 
         let data_driver = report.drive(ds.keyed_rows_signal_vec(), move |diff| {
             match diff {
@@ -2546,7 +2560,9 @@ impl ReactiveView {
         // Trigger an initial rebuild so the first render after `start()`
         // sees lanes (driver futures don't poll until the runtime ticks).
         initial_rebuild();
-        Box::pin(data_driver)
+        Box::pin(async move {
+            futures::future::join(data_driver, space_driver).await;
+        })
     }
 
     /// Partitioned driver for heterogeneous positional children.

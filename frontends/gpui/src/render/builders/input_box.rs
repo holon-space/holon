@@ -144,7 +144,11 @@ impl InputBoxView {
         let window_handle = window.window_handle();
         let sent_text = text;
         let run = services.dispatch_intent_awaitable(intent);
+        let owed = services
+            .ui_watermark()
+            .map(|w| w.register_check("compose send result", || true));
         cx.spawn(async move |this, cx| {
+            let _owed = owed;
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<Delivery, String>>();
             rt.spawn(async move {
                 let outcome = run.await.map_err(|e| format!("{e:#}"));

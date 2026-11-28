@@ -239,6 +239,7 @@ pub fn run_search(
     generation: u64,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     state: Entity<SearchUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -250,6 +251,7 @@ pub fn run_search(
     // exporter). Its LENGTH is what these two failures are diagnosed by — an
     // empty or a pathologically long term — so that is what they carry.
     let query_for_log = query.clone();
+    let owed = watermark.register_check("search result", || true);
     rt_handle.spawn(async move {
         let outcome = match session.query_engine() {
             Some(qe) => qe
@@ -279,6 +281,7 @@ pub fn run_search(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let delivered = cx.update_window(window_handle, |_, _window, cx| {
                 state.update(cx, |s, cx| {

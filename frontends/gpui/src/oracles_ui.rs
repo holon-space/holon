@@ -147,11 +147,12 @@ pub fn spawn_oracle_bridge(
 ) {
     use futures::StreamExt;
 
-    let snapshots = futures::stream::unfold(OracleStatus::global().watch(), |mut watch| async move {
-        // An error is the status dropped at process exit.
-        watch.changed().await.ok()?;
-        Some((OracleStatus::global().snapshot(), watch))
-    });
+    let snapshots =
+        futures::stream::unfold(OracleStatus::global().watch(), |mut watch| async move {
+            // An error is the status dropped at process exit.
+            watch.changed().await.ok()?;
+            Some((OracleStatus::global().snapshot(), watch))
+        });
     let mut rx = holon_frontend::render_epoch::hand_off(
         Some(watermark),
         "oracle status",

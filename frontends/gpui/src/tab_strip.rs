@@ -349,6 +349,9 @@ fn dispatch_tab_op(
             .get_or_insert_with(std::time::Instant::now);
     });
     let settled = services.dispatch_intent_awaitable(intent);
+    let owed = services
+        .ui_watermark()
+        .map(|w| w.register_check(format!("{op} result"), || true));
 
     // Repaint once the write has been outstanding too long, so the button can
     // say so. Without this nothing wakes the window while a write hangs and the
@@ -377,6 +380,7 @@ fn dispatch_tab_op(
 
     let entity = entity.clone();
     cx.spawn(async move |cx| {
+        let _owed = owed;
         let outcome = settled.await;
         entity.update(cx, |s, cx| {
             s.writes_in_flight = s.writes_in_flight.saturating_sub(1);

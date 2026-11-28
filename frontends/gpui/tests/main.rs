@@ -96,6 +96,7 @@ mod settings_seeded_secret_windowed;
 mod settings_setup_column_wraps_windowed;
 mod settings_stored_secret_windowed;
 mod settle_waits_for_condition_bridge_windowed;
+mod settle_waits_for_one_shot_dispatches_windowed;
 #[cfg(feature = "pbt")]
 mod settle_waits_for_late_row_bridge;
 mod settle_window_fixed_point;

@@ -718,11 +718,8 @@ pub fn spawn_degraded_bus_bridge(
             }
         },
     ));
-    let mut rx = holon_frontend::render_epoch::hand_off(
-        Some(watermark),
-        "condition bus",
-        Box::pin(changes),
-    );
+    let mut rx =
+        holon_frontend::render_epoch::hand_off(Some(watermark), "condition bus", Box::pin(changes));
 
     async_cx
         .spawn(async move |cx| {
@@ -918,6 +915,7 @@ pub fn dispatch_approve(
     session: Arc<FrontendSession>,
     store: Arc<PendingWriteStore>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -946,6 +944,7 @@ pub fn dispatch_approve(
             )),
         }
     };
+    let owed = watermark.register_check("approve result", || true);
     rt_handle.spawn(async move {
         let outcome = match run {
             Ok(run) => run.await.map(|_| ()).map_err(|e| format!("{e:#}")),
@@ -956,6 +955,7 @@ pub fn dispatch_approve(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let _ = cx.update_window(window_handle, |_, _window, cx| {
                 share_state.update(cx, |s, cx| {
@@ -983,6 +983,7 @@ pub fn dispatch_approve(
 pub fn dispatch_share(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -997,6 +998,7 @@ pub fn dispatch_share(
     // See docs/Reference/SUBTREE_SHARING.md B1.
     params.insert("retention".to_string(), Value::String("none".to_string()));
     let run = session.execute_operation(&EntityName::new("tree"), "share_subtree", params);
+    let owed = watermark.register_check("share result", || true);
     rt_handle.spawn(async move {
         let result = run.await;
         let outcome = match result.map(|out| out.response) {
@@ -1009,6 +1011,7 @@ pub fn dispatch_share(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let _ = cx.update_window(window_handle, |_, _window, cx| {
                 share_state.update(cx, |s, cx| {
@@ -1034,6 +1037,7 @@ pub fn dispatch_share(
 pub fn dispatch_accept(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -1045,6 +1049,7 @@ pub fn dispatch_accept(
     params.insert("parent_id".to_string(), Value::String(parent_id));
     params.insert("ticket".to_string(), Value::String(ticket));
     let run = session.execute_operation(&EntityName::new("tree"), "accept_shared_subtree", params);
+    let owed = watermark.register_check("accept result", || true);
     rt_handle.spawn(async move {
         let result = run.await;
         let outcome = match result {
@@ -1056,6 +1061,7 @@ pub fn dispatch_accept(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let _ = cx.update_window(window_handle, |_, _window, cx| {
                 share_state.update(cx, |s, cx| {
@@ -1135,6 +1141,7 @@ fn dispatch_undo_redo(
     is_redo: bool,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     journal: Arc<DispatchJournal>,
@@ -1150,6 +1157,14 @@ fn dispatch_undo_redo(
     // the ones the replay acted on.
     let reseed_gesture = reseed.capture();
     let (tx, rx) = futures::channel::oneshot::channel::<Result<holon_api::UndoOutcome, String>>();
+    let owed = watermark.register_check(
+        if is_redo {
+            "redo result"
+        } else {
+            "undo result"
+        },
+        || true,
+    );
     rt_handle.spawn(async move {
         let result = if is_redo {
             session.redo().await
@@ -1161,6 +1176,7 @@ fn dispatch_undo_redo(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let label = if is_redo { "redo" } else { "undo" };
             // The replay rewrote the store under the row that held focus at the
@@ -1213,6 +1229,7 @@ fn dispatch_undo_redo(
 pub fn dispatch_undo(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     journal: Arc<DispatchJournal>,
@@ -1223,6 +1240,7 @@ pub fn dispatch_undo(
         false,
         session,
         rt_handle,
+        watermark,
         share_state,
         window_handle,
         journal,
@@ -1234,6 +1252,7 @@ pub fn dispatch_undo(
 pub fn dispatch_redo(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     journal: Arc<DispatchJournal>,
@@ -1244,6 +1263,7 @@ pub fn dispatch_redo(
         true,
         session,
         rt_handle,
+        watermark,
         share_state,
         window_handle,
         journal,
@@ -1310,6 +1330,7 @@ pub fn render_overlays(
                 session.clone(),
                 store.clone(),
                 rt_handle.clone(),
+                engine.ui_watermark().clone(),
                 window_handle,
                 async_cx.clone(),
                 share_state.clone(),
@@ -1380,6 +1401,7 @@ pub fn render_deferred_reimport_bar(
     state: &ShareUiState,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -1442,6 +1464,7 @@ pub fn render_deferred_reimport_bar(
                         dispatch_retry_reimport(
                             session.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_state.clone(),
                             window_handle,
                             &async_cx,
@@ -1541,6 +1564,7 @@ pub fn render_device_key_bar(
     state: &ShareUiState,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -1566,9 +1590,10 @@ pub fn render_device_key_bar(
     };
     let remedy_state = share_state.clone();
     let remedy = move |op: &'static str| {
-        let (session, rt_handle, share_state, async_cx) = (
+        let (session, rt_handle, watermark, share_state, async_cx) = (
             session.clone(),
             rt_handle.clone(),
+            watermark.clone(),
             remedy_state.clone(),
             async_cx.clone(),
         );
@@ -1577,6 +1602,7 @@ pub fn render_device_key_bar(
                 op,
                 session.clone(),
                 rt_handle.clone(),
+                watermark.clone(),
                 share_state.clone(),
                 window_handle,
                 &async_cx,
@@ -1664,6 +1690,7 @@ pub fn render_device_key_bar(
 pub fn dispatch_retry_reimport(
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -1672,6 +1699,7 @@ pub fn dispatch_retry_reimport(
         "pair_retry_reimport",
         session,
         rt_handle,
+        watermark,
         share_state,
         window_handle,
         async_cx,
@@ -1684,6 +1712,7 @@ fn dispatch_device_remedy(
     op: &'static str,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     share_state: Entity<ShareUiState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
@@ -1694,6 +1723,7 @@ fn dispatch_device_remedy(
         op,
         std::collections::HashMap::new(),
     );
+    let owed = watermark.register_check(format!("{op} result"), || true);
     rt_handle.spawn(async move {
         let result = run.await;
         let _ = tx.send(result.map(|_| ()).map_err(|e| format!("{e:#}")));
@@ -1701,6 +1731,7 @@ fn dispatch_device_remedy(
 
     async_cx
         .spawn(async move |cx| {
+            let _owed = owed;
             let outcome = rx.await;
             let detail = match outcome {
                 Ok(Ok(())) => return,
@@ -1734,6 +1765,7 @@ fn render_pending_writes_panel(
     session: Arc<FrontendSession>,
     store: Arc<PendingWriteStore>,
     rt_handle: tokio::runtime::Handle,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
     window_handle: AnyWindowHandle,
     async_cx: AsyncApp,
     share_state: Entity<ShareUiState>,
@@ -1798,6 +1830,7 @@ fn render_pending_writes_panel(
             let session = session.clone();
             let store = store.clone();
             let rt_handle = rt_handle.clone();
+            let watermark = watermark.clone();
             let share_state = share_state.clone();
             let async_cx = async_cx.clone();
             let key = row.intent_key.clone();
@@ -1818,6 +1851,7 @@ fn render_pending_writes_panel(
                             session.clone(),
                             store.clone(),
                             rt_handle.clone(),
+                            watermark.clone(),
                             share_state.clone(),
                             window_handle,
                             &async_cx,
@@ -2129,6 +2163,7 @@ fn render_accept_modal(
                                     dispatch_accept(
                                         session.clone(),
                                         rt_handle.clone(),
+                                        engine.ui_watermark().clone(),
                                         paste_state.clone(),
                                         window_handle,
                                         &async_cx,
