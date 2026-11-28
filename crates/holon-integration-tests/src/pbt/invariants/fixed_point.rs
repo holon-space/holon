@@ -221,9 +221,10 @@ mod tests {
         }
 
         /// A write queued behind held workers, with no stage tracking it, lands
-        /// before the fixed point: the two samples are an engine turn apart.
-        /// One worker keeps the queue in spawn order; the tasks queued before
-        /// the write let the poll timer fire while the write still waits.
+        /// before the fixed point. The test spawns from the `block_on` thread
+        /// into the one worker's FIFO queue, so the engine turn's empty task
+        /// runs after the write. A fixed point without that turn fails here
+        /// only when the poll timer fires before the worker drains the queue.
         #[test]
         fn the_fixed_point_waits_an_engine_turn(hold_ms in 50u64..400) {
             let rt = tokio::runtime::Builder::new_multi_thread()

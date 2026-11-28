@@ -800,41 +800,81 @@ mod tests {
         ]
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..ProptestConfig::default() })]
+    /// A late error on a transition that is not the last: the next
+    /// transition's reset is the one that could drop it.
+    const LATE_ERROR_FIXED_CASES: &[(usize, Option<(usize, LogsAt)>)] = &[
+        (3, Some((0, LogsAt::BetweenCheckAndNextReset))),
+        (3, Some((1, LogsAt::BetweenCheckAndNextReset))),
+    ];
 
-        /// In the composed harness order, an ERROR that a transition's SUT
-        /// work logs fails the case and names it, whether it lands before the
-        /// check, between the check and the next transition's reset, after
-        /// that reset, or after the case's last check; a case whose work
-        /// logs nothing passes.
-        #[test]
-        fn every_late_error_fails_the_case(
-            (transitions, late) in (1usize..5).prop_flat_map(|n| (Just(n), proptest::option::weighted(0.8, (0..n, logs_at())))),
-        ) {
-            let failure = drive(transitions, late);
-            match late {
-                None => prop_assert_eq!(failure, String::new()),
-                Some((t, at)) => {
-                    let message = format!("transition {t}'s late error");
-                    prop_assert!(
-                        failure.contains(&message),
-                        "{:?} at transition {} of {}: the case did not fail on it: {:?}",
-                        at, t, transitions, failure
-                    );
-                    // Logged after a check read the window and before the
-                    // next transition began; the last transition has none.
-                    let carried = match at {
-                        LogsAt::BeforeCheck => false,
-                        LogsAt::BetweenCheckAndNextReset => true,
-                        LogsAt::AfterNextReset => t + 1 == transitions,
-                    };
-                    let (header, line) = verdict_lines(&failure, &message);
-                    let carried_mark = crate::pbt::composed::observed_errors::CARRIED;
-                    prop_assert_eq!(header.contains(carried_mark), carried, "{:?} header: {:?}", at, failure);
-                    prop_assert_eq!(line.contains(carried_mark), carried, "{:?} line: {:?}", at, failure);
-                }
+    fn a_late_error_fails_the_case(
+        transitions: usize,
+        late: Option<(usize, LogsAt)>,
+    ) -> Result<(), TestCaseError> {
+        let failure = drive(transitions, late);
+        match late {
+            None => prop_assert_eq!(failure, String::new()),
+            Some((t, at)) => {
+                let message = format!("transition {t}'s late error");
+                prop_assert!(
+                    failure.contains(&message),
+                    "{:?} at transition {} of {}: the case did not fail on it: {:?}",
+                    at,
+                    t,
+                    transitions,
+                    failure
+                );
+                // Logged after a check read the window and before the
+                // next transition began; the last transition has none.
+                let carried = match at {
+                    LogsAt::BeforeCheck => false,
+                    LogsAt::BetweenCheckAndNextReset => true,
+                    LogsAt::AfterNextReset => t + 1 == transitions,
+                };
+                let (header, line) = verdict_lines(&failure, &message);
+                let carried_mark = crate::pbt::composed::observed_errors::CARRIED;
+                prop_assert_eq!(
+                    header.contains(carried_mark),
+                    carried,
+                    "{:?} header: {:?}",
+                    at,
+                    failure
+                );
+                prop_assert_eq!(
+                    line.contains(carried_mark),
+                    carried,
+                    "{:?} line: {:?}",
+                    at,
+                    failure
+                );
             }
         }
+        Ok(())
+    }
+
+    /// In the composed harness order, an ERROR that a transition's SUT
+    /// work logs fails the case and names it, whether it lands before the
+    /// check, between the check and the next transition's reset, after
+    /// that reset, or after the case's last check; a case whose work
+    /// logs nothing passes. The fixed cases run before the random ones.
+    #[test]
+    fn every_late_error_fails_the_case() {
+        for &(transitions, late) in LATE_ERROR_FIXED_CASES {
+            a_late_error_fails_the_case(transitions, late)
+                .unwrap_or_else(|e| panic!("fixed case ({transitions}, {late:?}): {e}"));
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        runner
+            .run(
+                &(1usize..5).prop_flat_map(|n| {
+                    (Just(n), proptest::option::weighted(0.8, (0..n, logs_at())))
+                }),
+                |(transitions, late)| a_late_error_fails_the_case(transitions, late),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }

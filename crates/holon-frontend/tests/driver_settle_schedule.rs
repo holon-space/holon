@@ -45,7 +45,8 @@ use proptest::prelude::*;
 const PROVIDERS: usize = 2;
 const ROWS: u8 = 4;
 const CONTENTS: [&str; 3] = ["", "x", "y z"];
-const LANES: [&str; 3] = ["", "todo", "done"];
+/// Status words too, so an `integration_status` row paints a status symbol.
+const LANES: [&str; 3] = ["", "Connected", "Pending"];
 /// Longer than any drawn schedule needs on a loaded host; a driver still owed
 /// after it with no input pending is stuck.
 const QUIET_DEADLINE: Duration = Duration::from_secs(10);
@@ -292,6 +293,16 @@ enum Template {
     /// `if_space(600, text("narrow"), text("wide"))`: the space the row was
     /// interpreted for.
     Width,
+    /// `editable_text(col("content"))`.
+    EditableText,
+    /// `rendered_text(col("content"))`.
+    RenderedText,
+    /// `state_toggle(col("content"))`: the content as its current state word.
+    StateToggle,
+    /// `integration_status(col("lane"))`: the lane's status symbol.
+    Status,
+    /// `expand_toggle(#{header: text(col("content"))})`: the header only.
+    ExpandToggle,
 }
 
 const NARROW_BELOW: u16 = 600;
@@ -321,6 +332,24 @@ impl Template {
                     ],
                 )
             }
+            Template::EditableText => call("editable_text", vec![content_column()]),
+            Template::RenderedText => call("rendered_text", vec![content_column()]),
+            Template::StateToggle => call("state_toggle", vec![content_column()]),
+            Template::Status => call(
+                "integration_status",
+                vec![RenderExpr::ColumnRef {
+                    name: "lane".to_string(),
+                }],
+            ),
+            // Named as production profiles name it; a positional header is
+            // not read, and the toggle shows its empty default header.
+            Template::ExpandToggle => RenderExpr::FunctionCall {
+                name: "expand_toggle".to_string(),
+                args: vec![Arg {
+                    name: Some("header".to_string()),
+                    value: text_of(content_column()),
+                }],
+            },
         }
     }
 
@@ -342,14 +371,27 @@ impl Template {
                 vec!["narrow".to_string()]
             }
             Template::Width => vec!["wide".to_string()],
+            Template::EditableText
+            | Template::RenderedText
+            | Template::StateToggle
+            | Template::ExpandToggle => vec![row.content.to_string()],
+            Template::Status => vec![
+                holon_frontend::shadow_builders::status_symbol_and_color(row.lane)
+                    .map_or("?", |(symbol, _)| symbol)
+                    .to_string(),
+            ],
         }
     }
 
     fn widget(self) -> &'static str {
         match self {
-            Template::Content | Template::Lane => "text",
+            Template::Content | Template::Lane | Template::Status => "text",
             Template::Entity => "row",
             Template::Width => "if_space",
+            Template::EditableText => "editable_text",
+            Template::RenderedText => "rendered_text",
+            Template::StateToggle => "state_toggle",
+            Template::ExpandToggle => "expand_toggle",
         }
     }
 }
@@ -449,7 +491,12 @@ fn template() -> impl Strategy<Value = Template> {
         Just(Template::Content),
         Just(Template::Lane),
         Just(Template::Entity),
-        Just(Template::Width)
+        Just(Template::Width),
+        Just(Template::EditableText),
+        Just(Template::RenderedText),
+        Just(Template::StateToggle),
+        Just(Template::Status),
+        Just(Template::ExpandToggle),
     ]
 }
 
@@ -668,8 +715,12 @@ fn space(width: u16) -> AvailableSpace {
 
 /// Every text leaf under `node`, in tree order.
 fn texts(node: &ReactiveViewModel) -> Vec<String> {
-    if node.widget_name().as_deref() == Some("text") {
-        return vec![node.prop_str("content").unwrap_or_default()];
+    match node.widget_name().as_deref() {
+        Some("text" | "editable_text" | "rendered_text") => {
+            return vec![node.prop_str("content").unwrap_or_default()];
+        }
+        Some("state_toggle") => return vec![node.prop_str("current").unwrap_or_default()],
+        _ => {}
     }
     let mut out: Vec<String> = node.children.iter().flat_map(|c| texts(c)).collect();
     if let Some(view) = &node.collection {
@@ -1947,11 +1998,16 @@ fn run_partitioned(case: &PartitionedCase) -> Result<(), String> {
         config,
         case.gap,
         case.initial.map(space),
-        CollectionVariant::from_name("columns", case.gap).expect("`columns` is a registered layout"),
+        CollectionVariant::from_name("columns", case.gap)
+            .expect("`columns` is a registered layout"),
     );
     view.start(services, run.rt.handle());
     let shown = |view: &ReactiveView| -> Vec<String> {
-        view.items.lock_ref().iter().flat_map(|c| texts(c)).collect()
+        view.items
+            .lock_ref()
+            .iter()
+            .flat_map(|c| texts(c))
+            .collect()
     };
     let mut width = case.initial;
     for (i, resize) in case.resizes.iter().enumerate() {

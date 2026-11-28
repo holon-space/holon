@@ -254,11 +254,25 @@ fn captured_problems() -> Vec<Problem> {
     }
 }
 
-fn reset_problems() {
+/// Fail on any problem the setup logged; else clear the window the scenario
+/// judges, so the reset drops nothing unread.
+fn judge_setup_problems() -> Result<(), SetupFailure> {
+    let problems = captured_problems();
+    if !problems.is_empty() {
+        return Err(SetupFailure(format!(
+            "setup logged {} problem(s): {:?}",
+            problems.len(),
+            problems
+                .iter()
+                .map(|p| p.rendered.as_str())
+                .collect::<Vec<_>>()
+        )));
+    }
     #[cfg(feature = "otel-testing")]
     {
         crate::test_tracing::SpanCollector::global().reset();
     }
+    Ok(())
 }
 
 /// Count rows in a relation, or `Err` text if the read itself failed (e.g. the
@@ -488,7 +502,7 @@ pub async fn run_turso_scenario(
     injected: &AtomicBool,
 ) -> Result<ScenarioReport, SetupFailure> {
     let (pre_raw, pre_ui) = setup_seeded_app(env).await?;
-    reset_problems();
+    judge_setup_problems()?;
 
     let (boot_note, effect) = match timing {
         CorruptionTiming::MidRun => match inject_turso_live(env, shape).await {
@@ -587,7 +601,7 @@ pub async fn run_loro_scenario(
     env.wait_for_loro_quiescence(Duration::from_secs(15)).await;
     // Resolve the snapshot path WHILE RUNNING — `stop_app` clears the store.
     let snap_path = loro_snapshot_path(env).await;
-    reset_problems();
+    judge_setup_problems()?;
 
     let (boot_note, effect) = match timing {
         CorruptionTiming::MidRun => match damage_loro_file(snap_path.as_deref(), shape) {
@@ -758,7 +772,44 @@ fn classify(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 16, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// The setup judge fails, naming each one, iff the setup logged a
+        /// problem; when it passes, the scenario starts on an empty window.
+        #[cfg(feature = "otel-testing")]
+        #[test]
+        fn the_setup_judge_names_every_setup_problem(
+            messages in prop::collection::vec("[a-z]{4,12}", 0..3),
+        ) {
+            crate::test_tracing::SpanCollector::global();
+            crate::test_tracing::begin_test_scope();
+            tracing::warn!("setup warning");
+            for m in &messages {
+                tracing::error!("setup problem {m}");
+            }
+            prop_assert!(!crate::test_tracing::SpanCollector::global().captured_warnings().is_empty());
+            match judge_setup_problems() {
+                Ok(()) => {
+                    prop_assert!(messages.is_empty(), "setup logged {messages:?}, judge passed");
+                    let left = crate::test_tracing::SpanCollector::global().captured_warnings();
+                    prop_assert!(left.is_empty(), "the scenario starts on setup's window: {left:?}");
+                }
+                Err(SetupFailure(text)) => {
+                    prop_assert!(!messages.is_empty(), "no setup problem, judge failed: {text}");
+                    for m in &messages {
+                        prop_assert!(text.contains(&format!("setup problem {m}")), "{m} not named: {text}");
+                    }
+                }
+            }
+            crate::test_tracing::SpanCollector::global().reset();
+            prop_assert!(judge_setup_problems().is_ok());
+        }
+    }
 
     /// Build a problem the way the collector does: the target is interpolated
     /// into `rendered`, so attribution reading the rendered form sees the
