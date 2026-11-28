@@ -305,6 +305,10 @@ impl ComposedSlice for FrontendStructural {
     type Transition = StructTransition;
     type Machine = StructMachine;
     type Handle = Arc<HeadlessFrontendComponent>;
+
+    fn owed_probe(handle: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+        crate::pbt::composed::wide_e2e::frontend_owed(handle)
+    }
     const REQUIRED_INVARIANTS: &'static [&'static str] = REQUIRED_INVARIANTS;
     const SETTLE: Duration = SETTLE;
 
@@ -873,7 +877,11 @@ mod teeth {
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
         let registry: Vec<Box<dyn CapInvariant>> =
             vec![observed_errors::wire(), sidebar_page_tag_preserved::wire()];
-        let report = run_with_seeded_ref(&registry, &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&registry, &caps, resolved),
+        )
+        .await;
 
         let failures = report.failures();
         // The companion must ingest CLEANLY — no quarantine / no swallowed
@@ -972,7 +980,11 @@ mod teeth {
             every_page_has_its_own_file::wire(),
             no_page_under_non_page::wire(),
         ];
-        let report = run_with_seeded_ref(&registry, &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&registry, &caps, resolved),
+        )
+        .await;
 
         assert!(
             report.failures().is_empty(),
@@ -1081,7 +1093,11 @@ mod teeth {
             org_render_fixed_point::wire(),
             companion_has_no_child_page_headings::wire(),
         ];
-        let report = run_with_seeded_ref(&registry, &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_comp),
+            run_with_seeded_ref(&registry, &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "owned-page de-inline must be lossless + fixed-point green: {:?}",
@@ -1510,7 +1526,11 @@ mod teeth {
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold);
 
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         eprintln!(
             "[org-seed] ran {} invariants: {:?}",
             report.ran_ids().len(),
@@ -1745,7 +1765,11 @@ mod teeth {
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold);
 
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         for (id, msg) in report.failures() {
             eprintln!("[org-link-marks] FAIL {id}: {msg}");
         }
@@ -2291,7 +2315,11 @@ entities:
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
 
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep split must stay green over the headless component: {:?}",
@@ -2329,7 +2357,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
 
         let block_raw_failed = report
             .failures()
@@ -2378,7 +2410,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
 
         assert!(
             report
@@ -2420,7 +2456,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep ToggleState must stay green over the composed frontend CapMap: {:?}",
@@ -2487,7 +2527,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report
                 .failures()
@@ -2552,7 +2596,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep SetupWatch must stay green over the composed frontend CapMap: {:?}",
@@ -2596,7 +2644,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report
                 .failures()
@@ -2629,7 +2681,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep TypeChars must stay green over the composed editor CapMap: {:?}",
@@ -2673,7 +2729,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().iter().any(|(id, _)| {
                 *id == "inv-block-content/block_raw" || *id == "inv-editor-text/mirror"
@@ -2742,7 +2802,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&map);
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "split-then-type must stay green (#3 focus-handoff): {:?}",
@@ -2960,7 +3024,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         eprintln!(
             "[full_headless probe] ran {} invariants: {:?}",
             report.ran_ids().len(),
@@ -3421,7 +3489,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&map);
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep CreateDocument must stay green over the composed frontend CapMap (the \
@@ -3456,7 +3528,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report
                 .failures()
@@ -3492,7 +3568,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep PinBlock must stay green over the composed nav-history drive: {:?}",
@@ -3526,7 +3606,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report
                 .failures()
@@ -3567,7 +3651,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "Indent→Outdent roundtrip must stay green (smell #1 stale on the page-rooted tree): \
@@ -3623,7 +3711,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&map);
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "split-of-block-with-children must stay green (smell #2): the new block must be a \
@@ -3660,7 +3752,11 @@ entities:
         let mut resolved = oracle.with_resolved_doc_uris(&BTreeMap::new());
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::owed_probe_of(&handle),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "lockstep SimulateRestart must stay green (id-stable re-parse): {:?}",
@@ -3817,7 +3913,11 @@ entities:
         drop_ref_off_thread(oracle);
         inject_scaffold_seed(&mut resolved, &scaffold_ids);
 
-        let report = run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&composed_invariant_catalog(), &caps, resolved),
+        )
+        .await;
         assert!(
             report.failures().is_empty(),
             "wide-enum split over the composed CapMap must stay green: {:?}",
@@ -3961,7 +4061,11 @@ entities:
             drop_ref_off_thread(oracle);
             resolved
         };
-        let report_a = run_with_seeded_ref(&registry, &caps, resolved_a).await;
+        let report_a = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_comp),
+            run_with_seeded_ref(&registry, &caps, resolved_a),
+        )
+        .await;
         let ran_a: Vec<_> = report_a.ran_ids().into_iter().collect();
         assert!(
             ran_a.contains(&"inv-embedded-page-collapsed-lazy"),
@@ -4015,7 +4119,11 @@ entities:
             drop_ref_off_thread(oracle);
             resolved
         };
-        let report_b = run_with_seeded_ref(&registry, &caps, resolved_b).await;
+        let report_b = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(&registry, &caps, resolved_b),
+        )
+        .await;
         let ran_b: Vec<_> = report_b.ran_ids().into_iter().collect();
         assert!(
             ran_b.contains(&"inv-embedded-page-collapsed-lazy"),
@@ -4247,7 +4355,11 @@ entities:
             drop_ref_off_thread(oracle);
             resolved
         };
-        let report = run_with_seeded_ref(&registry, &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_comp),
+            run_with_seeded_ref(&registry, &caps, resolved),
+        )
+        .await;
         let ran: Vec<_> = report.ran_ids().into_iter().collect();
         assert!(
             ran.contains(&"inv-embedded-page-collapsed-lazy"),
@@ -4395,7 +4507,11 @@ entities:
             resolved
         };
 
-        let report = run_with_seeded_ref(&registry, &caps, resolved).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_comp),
+            run_with_seeded_ref(&registry, &caps, resolved),
+        )
+        .await;
         let ran: Vec<_> = report.ran_ids().into_iter().collect();
         assert!(
             ran.contains(&"inv-main-panel-rows-match-focus"),

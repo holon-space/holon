@@ -340,6 +340,11 @@ impl Signals<'_> {
     }
 }
 
+/// The stages of `signals` short of their targets now.
+pub(crate) async fn owed_now(signals: &Signals<'_>) -> Vec<Owed> {
+    owed(&signals.progress().await)
+}
+
 /// Wait until every stage reached its target: Loro synced to the authority's
 /// frontiers, every CDC batch up to the emitted watermark routed and applied
 /// by each reporting subscriber, the block feed caught up with what was
@@ -1158,7 +1163,10 @@ mod tests {
         titles: Vec<String>,
     ) {
         let env = crate::TestEnvironmentBuilder::new()
-            .with_org_file("doc.org", "* Fixture Heading\n:PROPERTIES:\n:ID: b-1\n:END:\n")
+            .with_org_file(
+                "doc.org",
+                "* Fixture Heading\n:PROPERTIES:\n:ID: b-1\n:END:\n",
+            )
             .build(runtime)
             .await
             .expect("build the environment");
@@ -1180,10 +1188,7 @@ mod tests {
                 .await
                 .expect("edit the block");
         }
-        crate::polling::wait_until(
-            "the feed queues the render",
-            HANG,
-            || {
+        crate::polling::wait_until("the feed queues the render", HANG, || {
             let queued = idle.queued_renders().documents();
             async move {
                 if queued.is_empty() {
@@ -1195,21 +1200,36 @@ mod tests {
         })
         .await
         .unwrap_or_else(|hung| panic!("{hung}"));
-        let owing = owed(&org_signals(&idle, &emitted, scanned_through).progress().await);
-        let [Owed::Stage { stage: "org-writeback", value, .. }] = &owing[..] else {
+        let owing = owed(
+            &org_signals(&idle, &emitted, scanned_through)
+                .progress()
+                .await,
+        );
+        let [
+            Owed::Stage {
+                stage: "org-writeback",
+                value,
+                ..
+            },
+        ] = &owing[..]
+        else {
             panic!("a queued render must be owed to org-writeback alone, got {owing:?}")
         };
         assert!(
-            value.starts_with("re-renders of ") && value.ends_with(" are queued") && !value.contains(", "),
+            value.starts_with("re-renders of ")
+                && value.ends_with(" are queued")
+                && !value.contains(", "),
             "a queued render is owed as queued, not as {value:?}"
         );
 
         env.org_fs.release_scans();
         env.settle().await;
-        let file =
-            holon_filesystem::FileSystem::read_to_string(&*env.org_fs, &env.org_file_path("doc.org"))
-                .await
-                .expect("read doc.org");
+        let file = holon_filesystem::FileSystem::read_to_string(
+            &*env.org_fs,
+            &env.org_file_path("doc.org"),
+        )
+        .await
+        .expect("read doc.org");
         let newest = titles.last().expect("at least one edit");
         assert!(
             file.contains(&format!("* {newest}\n")),

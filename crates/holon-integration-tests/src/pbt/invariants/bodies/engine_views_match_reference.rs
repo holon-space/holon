@@ -9,17 +9,17 @@
 //!   and the loro_* invariants tie the Loro docs, not the engine, to the
 //!   reference
 //!
-//! Bounded wait: the engine releases a version only after the projection fed
-//! it, so a single-shot difference is the ordinary in-flight window.
-
-use std::time::Duration;
-use std::time::Instant;
+//! Judged at a fixed point: the engine releases a version only after the
+//! projection fed it, so a single-shot difference is the ordinary in-flight
+//! window.
 
 use holon_pbt_core::capabilities::EngineViewsObservation;
 use holon_pbt_core::capabilities::SutEngineViews;
 use holon_pbt_core::invariant::Invariant;
 use holon_pbt_core::invariant::InvariantId;
 use holon_pbt_core::invariant::InvariantResult;
+
+use crate::pbt::invariants::fixed_point::fixed_point;
 
 pub struct InvEngineViewsMatchReference;
 
@@ -69,32 +69,18 @@ where
     }
 
     async fn check(&self, _: &R, sut: &S) -> InvariantResult {
-        let budget = Duration::from_secs(5);
-        let stable_for = Duration::from_millis(200);
-        let deadline = Instant::now() + budget;
-        let mut stable_since: Option<Instant> = None;
-        let mut last_fail = String::new();
-        loop {
-            match Self::divergence(&sut.engine_views().await) {
-                None => match stable_since {
-                    None if last_fail.is_empty() => return InvariantResult::Ok,
-                    Some(since) if since.elapsed() >= stable_for => return InvariantResult::Ok,
-                    Some(_) => {}
-                    None => stable_since = Some(Instant::now()),
-                },
-                Some(report) => {
-                    stable_since = None;
-                    last_fail = report;
-                }
-            }
-            if Instant::now() >= deadline {
-                return InvariantResult::Fail(format!(
-                    "[{}] the engine's views differed from the views recomputed from the Loro \
-                     docs and focus_roots for {budget:?}, past the in-flight window.\n{last_fail}",
-                    Self::ID.0
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = sut.engine_views().await;
+        let settled = match fixed_point(Self::ID.0, first, || sut.engine_views()).await {
+            Ok(settled) => settled,
+            Err(still_changing) => return InvariantResult::Fail(still_changing),
+        };
+        match Self::divergence(&settled) {
+            None => InvariantResult::Ok,
+            Some(report) => InvariantResult::Fail(format!(
+                "[{}] at a fixed point the engine's views differ from the views recomputed from \
+                 the Loro docs and focus_roots.\n{report}",
+                Self::ID.0
+            )),
         }
     }
 }

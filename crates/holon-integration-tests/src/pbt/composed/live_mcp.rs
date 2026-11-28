@@ -1240,6 +1240,12 @@ impl ComposedSlice for LiveMcpE2E {
             .expect("refresh_ui after settle failed");
     }
 
+    /// The app is reached only over MCP, whose quiescence is a blocking call
+    /// with no progress to read.
+    fn owed_probe(_: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+        crate::pbt::invariants::fixed_point::no_tracked_stages()
+    }
+
     fn disarm_write_churn(doc: EntityUri) -> E2ETransition {
         crate::pbt::transitions::DisarmWriteChurn { doc }.into()
     }

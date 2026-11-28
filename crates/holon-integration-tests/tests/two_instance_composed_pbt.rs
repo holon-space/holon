@@ -291,13 +291,14 @@ fn one_way_share_converges_over(transport: TransportChoice) {
 fn both_sharing_invariants_are_selected_and_run() {
     let rt = rt();
     let ref_state = wide_e2e_ref();
-    let (caps, _handle, scaffold, resolver) = rt.block_on(async {
+    let (caps, handle, scaffold, resolver) = rt.block_on(async {
         let resolver = IdResolver::default();
         let (caps, handle, scaffold) = boot_two_instances(&resolver, &ref_state).await;
         (caps, handle, scaffold, resolver)
     });
 
-    let report = rt.block_on(
+    let report = rt.block_on(holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+        <TwoInstanceE2E as holon_integration_tests::pbt::composed::harness::ComposedSlice>::owed_probe(&handle),
         <TwoInstanceE2E as holon_integration_tests::pbt::composed::harness::ComposedSlice>::run_report(
             &caps,
             &resolver,
@@ -307,7 +308,7 @@ fn both_sharing_invariants_are_selected_and_run() {
             &scaffold,
             &ref_state,
         ),
-    );
+    ));
     let ran = report.ran_ids();
     for id in ["inv-two-instance-convergence", "inv-boundary-respected"] {
         assert!(

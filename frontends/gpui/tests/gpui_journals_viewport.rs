@@ -307,7 +307,15 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
 
     // THE CLAIM, as the oracle states it (RED until A2's viewport gate).
     let ref_caps = window_ref_caps_journal_feed(&days);
-    let report = runtime.block_on(run_selected(&composed_invariant_catalog(), &sut, &ref_caps));
+    let report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &sut, &ref_caps),
+        ),
+    );
     let inv_id = "inv-journal-feed-viewport-lazy";
     eprintln!(
         "[journals-viewport] {inv_id} => {:?}",

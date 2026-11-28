@@ -455,6 +455,9 @@ pub trait ComposedSlice: 'static {
         None
     }
 
+    /// The owed work every invariant body's fixed point waits for.
+    fn owed_probe(handle: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe;
+
     /// Settle after a transition's write before reading the projections.
     /// Default: a flat `sleep(SETTLE)` (correct for a synchronous store,
     /// ≈0). A slice whose SUT projects asynchronously (`WideE2E`: Turso CDC,
@@ -1619,15 +1622,19 @@ impl<S: ComposedSlice> ComposedSut<S> {
     pub fn run_report_now(&self, ref_state: &ReferenceState) -> RunReport {
         (self.settle)();
         let unmodeled = self.unmodeled_ids();
-        self.rt.block_on(S::run_report(
-            &self.caps,
-            &self.resolver,
-            &self.burned,
-            &self.redo_burned,
-            self.unheld_history.by_current_database,
-            &unmodeled,
-            ref_state,
-        ))
+        self.rt
+            .block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+                S::owed_probe(&self.handle),
+                S::run_report(
+                    &self.caps,
+                    &self.resolver,
+                    &self.burned,
+                    &self.redo_burned,
+                    self.unheld_history.by_current_database,
+                    &unmodeled,
+                    ref_state,
+                ),
+            ))
     }
 
     /// The number of blocks the SUT store currently holds (the same
@@ -2031,15 +2038,19 @@ impl<S: ComposedSlice> StateMachineTest for ComposedSut<S> {
 
     fn check_invariants(sut: &Self, ref_state: &ReferenceState) {
         let Some(report) = Self::judge(sut, ref_state, |sut, unmodeled| {
-            sut.rt.block_on(S::run_report(
-                &sut.caps,
-                &sut.resolver,
-                &sut.burned,
-                &sut.redo_burned,
-                sut.unheld_history.by_current_database,
-                unmodeled,
-                ref_state,
-            ))
+            sut.rt
+                .block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+                    S::owed_probe(&sut.handle),
+                    S::run_report(
+                        &sut.caps,
+                        &sut.resolver,
+                        &sut.burned,
+                        &sut.redo_burned,
+                        sut.unheld_history.by_current_database,
+                        unmodeled,
+                        ref_state,
+                    ),
+                ))
         }) else {
             return;
         };

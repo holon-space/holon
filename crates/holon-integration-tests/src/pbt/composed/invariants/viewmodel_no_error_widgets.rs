@@ -49,7 +49,11 @@ mod tests {
         let sut = viewmodel_map(Some(0));
         let ref_ = no_render_sources_ref();
 
-        let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::invariants::fixed_point::no_tracked_stages(),
+            run_selected(&composed_invariant_catalog(), &sut, &ref_),
+        )
+        .await;
 
         assert!(
             report.ran_ids().contains(&"inv-viewmodel-no-error-widgets"),
@@ -74,7 +78,11 @@ mod tests {
         )]);
         let ref_ = no_render_sources_ref();
 
-        let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::invariants::fixed_point::no_tracked_stages(),
+            run_selected(&composed_invariant_catalog(), &sut, &ref_),
+        )
+        .await;
 
         assert!(
             report
@@ -93,7 +101,11 @@ mod tests {
         let sut = viewmodel_map(Some(2));
         let ref_ = no_render_sources_ref();
 
-        let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::invariants::fixed_point::no_tracked_stages(),
+            run_selected(&composed_invariant_catalog(), &sut, &ref_),
+        )
+        .await;
 
         let failures = report.failures();
         assert!(

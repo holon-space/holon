@@ -8,6 +8,7 @@
 //! supplies — consumed by the composed reference-seeding path.
 
 pub mod bodies;
+pub mod fixed_point;
 pub mod registry;
 pub mod text_compare;
 

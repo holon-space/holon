@@ -8900,10 +8900,13 @@ mod tests {
         {
             let mut oracle = build_started_ref(&BTreeSet::new());
             inject_seed(&mut oracle);
-            let report = run_with_seeded_ref(
-                &crate::pbt::composed::composed_invariant_catalog(),
-                &caps,
-                crate::pbt::reference_state::Resolved::identity(oracle),
+            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+                crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+                run_with_seeded_ref(
+                    &crate::pbt::composed::composed_invariant_catalog(),
+                    &caps,
+                    crate::pbt::reference_state::Resolved::identity(oracle),
+                ),
             )
             .await;
             assert!(
@@ -8968,10 +8971,13 @@ mod tests {
             .join()
             .expect("drop oracle off the async executor");
 
-        let report = run_with_seeded_ref(
-            &crate::pbt::composed::composed_invariant_catalog(),
-            &caps,
-            resolved,
+        let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+            run_with_seeded_ref(
+                &crate::pbt::composed::composed_invariant_catalog(),
+                &caps,
+                resolved,
+            ),
         )
         .await;
         assert!(

@@ -184,7 +184,7 @@ async fn frontend_slice_displayed_text_viewmodel_bites_on_nested_content() {
     comp.create_block(ids.c2.as_str(), ids.parent.as_str(), C2)
         .await;
     let probe = comp.clone();
-    let sut = frontend_wide(comp);
+    let sut = frontend_wide(comp.clone());
 
     let seeded = {
         let mut s = fresh_reference_state(holon_pbt_core::Wiring::full());
@@ -200,10 +200,13 @@ async fn frontend_slice_displayed_text_viewmodel_bites_on_nested_content() {
     // not overall emptiness. `/viewmodel` skips ref-unknown blocks, so the
     // partial ref is fine. (`run_with_seeded_ref` drops the `ReferenceState`'s
     // tokio runtime off-thread.)
-    let report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(seeded),
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(seeded),
+        ),
     )
     .await;
     let vm_result = report
@@ -226,10 +229,13 @@ async fn frontend_slice_displayed_text_viewmodel_bites_on_nested_content() {
         apply_plant(&mut s, Plant::Content);
         s
     };
-    let planted_report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(planted),
+    let planted_report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(planted),
+        ),
     )
     .await;
     let failed: Vec<&str> = planted_report
@@ -298,7 +304,7 @@ async fn frontend_slice_watch_invariants_bite_over_production_watches() {
         },
     };
     comp.register_query_watch(WATCH_ID, &children_query, QueryLanguage::HolonSql);
-    let sut = frontend_wide(comp);
+    let sut = frontend_wide(comp.clone());
 
     let watch_spec = || WatchSpec {
         query: children_query.clone(),
@@ -321,10 +327,13 @@ async fn frontend_slice_watch_invariants_bite_over_production_watches() {
             .insert(WATCH_ID.to_string(), watch_spec());
         s
     };
-    let report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(clean),
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(clean),
+        ),
     )
     .await;
     assert!(
@@ -360,10 +369,13 @@ async fn frontend_slice_watch_invariants_bite_over_production_watches() {
             .insert(WATCH_ID.to_string(), watch_spec());
         s
     };
-    let dropped_report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(dropped_child),
+    let dropped_report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(dropped_child),
+        ),
     )
     .await;
     let dropped_failures: Vec<&str> = dropped_report
@@ -386,10 +398,13 @@ async fn frontend_slice_watch_invariants_bite_over_production_watches() {
             .insert("query-OTHER".to_string(), watch_spec());
         s
     };
-    let wrong_report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(wrong_watch),
+    let wrong_report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(wrong_watch),
+        ),
     )
     .await;
     let wrong_failures: Vec<&str> = wrong_report.failures().iter().map(|(id, _)| *id).collect();
@@ -454,7 +469,7 @@ async fn frontend_slice_setup_watch_via_cap_makes_invariants_bite() {
         },
     };
 
-    let mut sut = frontend_wide(comp);
+    let mut sut = frontend_wide(comp.clone());
     let setup = SetupWatch {
         query_id: WATCH_ID.to_string(),
         query: children_query.clone(),
@@ -492,10 +507,13 @@ async fn frontend_slice_setup_watch_via_cap_makes_invariants_bite() {
     // dropped inline in an async context). The watch persists on the component
     // for the later arm too.
     setup.apply_to_sut(&clean, &mut sut).await;
-    let report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(clean),
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(clean),
+        ),
     )
     .await;
     assert!(
@@ -518,10 +536,13 @@ async fn frontend_slice_setup_watch_via_cap_makes_invariants_bite() {
             .insert(WATCH_ID.to_string(), watch_spec());
         s
     };
-    let dropped_report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(dropped_child),
+    let dropped_report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(dropped_child),
+        ),
     )
     .await;
     let dropped_failures: Vec<&str> = dropped_report
@@ -654,7 +675,11 @@ async fn frontend_slice_org_render_fixed_point_bites() {
     };
 
     // clean: the on-disk seed file == the render from SQL.
-    let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_selected(&composed_invariant_catalog(), &sut, &ref_),
+    )
+    .await;
     assert!(
         matches!(result_of(&report), Some(InvariantResult::Ok)),
         "{wf_id} must reach Ok on the settled seed file; got {:?}; ran={:?}",
@@ -671,7 +696,11 @@ async fn frontend_slice_org_render_fixed_point_bites() {
     // stability window.
     let mut divergent = frontend_wide(comp.clone());
     divergent.replace(Arc::new(DivergentOrgRender(comp.clone())) as Arc<dyn SutOrgRender>);
-    let corrupted = run_selected(&composed_invariant_catalog(), &divergent, &ref_).await;
+    let corrupted = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_selected(&composed_invariant_catalog(), &divergent, &ref_),
+    )
+    .await;
     assert!(
         matches!(result_of(&corrupted), Some(InvariantResult::Fail(_))),
         "a persistent disk/render divergence must make {wf_id} FAIL; got {:?}; ran={:?}",
@@ -726,7 +755,7 @@ async fn frontend_slice_org_blocks_match_ref_bites() {
         .org_block_snapshot(&Default::default(), &Default::default())
         .await;
     assert!(parsed.len() >= 2, "seed org file must parse to ≥2 blocks");
-    let sut = frontend_wide(comp);
+    let sut = frontend_wide(comp.clone());
 
     let result_of = |report: &holon_pbt_core::composition::RunReport| {
         report
@@ -744,10 +773,13 @@ async fn frontend_slice_org_blocks_match_ref_bites() {
         }
         s
     };
-    let report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(clean),
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(clean),
+        ),
     )
     .await;
     assert!(
@@ -771,10 +803,13 @@ async fn frontend_slice_org_blocks_match_ref_bites() {
         }
         s
     };
-    let planted_report = run_with_seeded_ref(
-        &composed_invariant_catalog(),
-        &sut,
-        crate::pbt::reference_state::Resolved::identity(planted),
+    let planted_report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_with_seeded_ref(
+            &composed_invariant_catalog(),
+            &sut,
+            crate::pbt::reference_state::Resolved::identity(planted),
+        ),
     )
     .await;
     let failed: Vec<&str> = planted_report
@@ -797,10 +832,14 @@ async fn frontend_slice_org_blocks_match_ref_bites() {
 #[tokio::test(flavor = "multi_thread")]
 async fn frontend_slice_runs_no_error_widgets_over_real_render() {
     let comp = new_component().await;
-    let sut = frontend_wide(comp);
+    let sut = frontend_wide(comp.clone());
     let ref_ = crate::pbt::composed::fixtures::no_render_sources_ref();
 
-    let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_selected(&composed_invariant_catalog(), &sut, &ref_),
+    )
+    .await;
 
     assert!(
         report.ran_ids().contains(&"inv-viewmodel-no-error-widgets"),
@@ -820,10 +859,14 @@ async fn frontend_slice_runs_no_error_widgets_over_real_render() {
 #[tokio::test(flavor = "multi_thread")]
 async fn frontend_slice_runs_structural_block_invariants() {
     let comp = new_component().await;
-    let sut = frontend_wide(comp);
+    let sut = frontend_wide(comp.clone());
     let ref_ = CapMap::new();
 
-    let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::composed::wide_e2e::frontend_owed(&comp),
+        run_selected(&composed_invariant_catalog(), &sut, &ref_),
+    )
+    .await;
 
     for id in ["inv-no-parent-cycles", "inv-source-language-iff-source"] {
         assert!(
@@ -864,9 +907,15 @@ async fn frontend_slice_degraded_shows_source_twin_selects_and_passes() {
         "the degraded no-Turso block-query frontend must render `source_editor`",
     );
 
-    let sut = block_query_degraded(comp);
+    let sut = block_query_degraded(comp.clone());
     let ref_ = CapMap::new();
-    let report = run_selected(&composed_invariant_catalog(), &sut, &ref_).await;
+    let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+        crate::pbt::invariants::fixed_point::ui_watermark_owed(
+            comp.reactive().ui_watermark().clone(),
+        ),
+        run_selected(&composed_invariant_catalog(), &sut, &ref_),
+    )
+    .await;
 
     let degraded = "inv-viewmodel-shows-source-when-no-query";
     let full = "inv-viewmodel-decompiled-rows-match-query";

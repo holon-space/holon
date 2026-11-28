@@ -101,8 +101,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::time::Duration;
-use std::time::Instant;
 
 use holon_api::EntityUri;
 use holon_pbt_core::capabilities::CapRegion;
@@ -115,6 +113,8 @@ use holon_pbt_core::capabilities::WidgetSnapshot;
 use holon_pbt_core::invariant::Invariant;
 use holon_pbt_core::invariant::InvariantId;
 use holon_pbt_core::invariant::InvariantResult;
+
+use crate::pbt::invariants::fixed_point::fixed_point;
 
 pub struct InvMainPanelRowsMatchFocus;
 
@@ -260,63 +260,24 @@ where
             );
         }
 
-        // Fast path: evaluate the current (cached) snapshot. This is the
-        // overwhelming common case — the panel is settled and the check
-        // passes, so it adds no latency and re-uses the tick-shared recompute.
-        match Self::evaluate(ref_, sut, &sut.widget_tree_snapshot().await).await {
-            InvariantResult::Ok => return InvariantResult::Ok,
-            InvariantResult::Skipped(s) => return InvariantResult::Skipped(s),
-            InvariantResult::Fail(_) => {}
-        }
-
-        // A FAIL here is NOT automatically a real stale row. Re-parenting
-        // (Indent/Outdent) makes a subtree DEPART the Main focus root; the
-        // `focus_descendants` recursive-CTE matview's PRUNE delta lands a
-        // frame AFTER this one-shot snapshot, so a mid-prune frame renders
-        // rows that are already out of the focus subtree in the ref. That
-        // heals within a settle. So model prod like the sibling fixed-point
-        // invariants: bounded-wait for a STABLE pass, re-sampling via the
-        // NON-cached `widget_tree_snapshot_fresh` (the cached snapshot is
-        // frozen per tick and can never observe the heal). Fail only if the
-        // violation PERSISTS — a genuine stale row never heals.
-        let budget = Duration::from_secs(5);
-        let stable_for = Duration::from_millis(200);
-        let deadline = Instant::now() + budget;
-        let mut stable_since: Option<Instant> = None;
-        let mut last_fail = String::new();
-        loop {
-            if Instant::now() >= deadline {
-                let drops = format!(
-                    "{}\n{}\n{}",
-                    holon_frontend::reactive::generation_drops::report(),
-                    holon_frontend::reactive::tree_desync::report(),
-                    holon_frontend::reactive::row_lifecycle::report()
-                );
-                return InvariantResult::Fail(format!(
-                    "[inv-main-panel-rows-match-focus] violation PERSISTED for {budget:?} — not a \
-                     transient focus_descendants prune-delta frame but a real stale or dropped \
-                     row.\n{last_fail}\n{drops}"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match Self::evaluate(ref_, sut, &sut.widget_tree_snapshot_fresh().await).await {
-                InvariantResult::Ok => match stable_since {
-                    Some(t) if t.elapsed() >= stable_for => return InvariantResult::Ok,
-                    Some(_) => {}
-                    None => stable_since = Some(Instant::now()),
-                },
-                // A transient Skip mid-wait (panel dropped out of this frame)
-                // just resets the stability window — keep waiting for a stable
-                // pass rather than treating it as terminal.
-                InvariantResult::Skipped(s) => {
-                    stable_since = None;
-                    last_fail = format!("(transient skip) {s}");
-                }
-                InvariantResult::Fail(f) => {
-                    stable_since = None;
-                    last_fail = f;
-                }
-            }
+        // The cached snapshot is frozen per tick, so the fixed point re-reads
+        // the fresh one: a subtree departing the focus root is pruned a frame
+        // later.
+        let first = sut.widget_tree_snapshot().await;
+        let settled =
+            match fixed_point(Self::ID.0, first, || sut.widget_tree_snapshot_fresh()).await {
+                Ok(settled) => settled,
+                Err(still_changing) => return InvariantResult::Fail(still_changing),
+            };
+        match Self::evaluate(ref_, sut, &settled).await {
+            InvariantResult::Fail(f) => InvariantResult::Fail(format!(
+                "[inv-main-panel-rows-match-focus] at a fixed point: a real stale or dropped \
+                 row.\n{f}\n{}\n{}\n{}",
+                holon_frontend::reactive::generation_drops::report(),
+                holon_frontend::reactive::tree_desync::report(),
+                holon_frontend::reactive::row_lifecycle::report()
+            )),
+            other => other,
         }
     }
 }

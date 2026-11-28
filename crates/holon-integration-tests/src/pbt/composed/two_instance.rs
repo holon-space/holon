@@ -1405,6 +1405,15 @@ impl ComposedSlice for TwoInstanceE2E {
         converge_handle(handle.receiver(), CONVERGE_BUDGET).await;
     }
 
+    fn owed_probe(
+        handle: &Arc<TwoInstanceHandle>,
+    ) -> crate::pbt::invariants::fixed_point::OwedProbe {
+        crate::pbt::invariants::fixed_point::owed_by_any(vec![
+            crate::pbt::composed::wide_e2e::owed_probe_of(handle.owner()),
+            crate::pbt::composed::wide_e2e::owed_probe_of(handle.receiver()),
+        ])
+    }
+
     async fn apply_transition(
         transition: &E2ETransition,
         ref_state: &ReferenceState,

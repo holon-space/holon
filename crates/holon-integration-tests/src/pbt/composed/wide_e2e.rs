@@ -292,10 +292,11 @@ async fn converge_projections(handle: &WideHandle, budget: Duration) {
     converge_projections_until(handle, Patience::Budget(budget.max(CONVERGE_BUDGET))).await
 }
 
-async fn converge_projections_until(handle: &WideHandle, patience: Patience) {
-    // The frontend accessors are queried at settle time, not at boot: the sync
-    // controller / idle signal resolve on a spawned `post_ready_work` task.
-    let signals = match &handle.frontend {
+/// The settle's signals of `handle`. The frontend accessors are queried at
+/// settle time, not at boot: the sync controller / idle signal resolve on a
+/// spawned `post_ready_work` task.
+fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
+    match &handle.frontend {
         Some(comp) => crate::pbt::convergence::Signals {
             engine: handle.engine.as_ref(),
             sync: comp.loro_sync_handle(),
@@ -312,7 +313,60 @@ async fn converge_projections_until(handle: &WideHandle, patience: Patience) {
             org_files: None,
             block_feed: None,
         },
-    };
+    }
+}
+
+/// The stages of `handle` that owe work now, for the invariant bodies' fixed
+/// point.
+pub fn owed_probe_of(handle: &WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+    let stages = stages_owed(handle.clone());
+    match &handle.frontend {
+        Some(frontend) => crate::pbt::invariants::fixed_point::owed_by_any(vec![
+            stages,
+            crate::pbt::invariants::fixed_point::ui_watermark_owed(
+                frontend.reactive().ui_watermark().clone(),
+            ),
+        ]),
+        None => stages,
+    }
+}
+
+/// The owed probe of a backend engine and the frontend watermark over it.
+pub fn engine_owed(
+    engine: Arc<BackendEngine>,
+    watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
+) -> crate::pbt::invariants::fixed_point::OwedProbe {
+    crate::pbt::invariants::fixed_point::owed_by_any(vec![
+        stages_owed(WideHandle {
+            engine: Some(engine),
+            frontend: None,
+        }),
+        crate::pbt::invariants::fixed_point::ui_watermark_owed(watermark),
+    ])
+}
+
+fn stages_owed(handle: WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+    std::rc::Rc::new(move || {
+        let handle = handle.clone();
+        Box::pin(async move {
+            crate::pbt::convergence::owed_now(&signals_of(&handle))
+                .await
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+    })
+}
+
+/// The owed probe of a booted frontend component.
+pub fn frontend_owed(
+    frontend: &Arc<HeadlessFrontendComponent>,
+) -> crate::pbt::invariants::fixed_point::OwedProbe {
+    owed_probe_of(&WideHandle::of_frontend(frontend.clone()))
+}
+
+async fn converge_projections_until(handle: &WideHandle, patience: Patience) {
+    let signals = signals_of(handle);
     let settle_started = std::time::Instant::now();
     if let Err(gave_up) = crate::pbt::convergence::converge_signals(signals, patience).await {
         panic!(
@@ -2613,6 +2667,10 @@ impl ComposedSlice for WideE2E {
         settle_within(handle, crate::pbt::composed::soak_seed::soak_settle()).await;
     }
 
+    fn owed_probe(handle: &WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+        owed_probe_of(handle)
+    }
+
     /// The mask's alphabet is the transition enum's own variant names, not a
     /// string derived from `Debug` — so `HOLON_PBT_SCHED_KINDS=TypeChars` names
     /// exactly `E2ETransition::TypeChars` and a typo cannot silently arm
@@ -3122,14 +3180,17 @@ mod tests {
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (caps, _handle, scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            let report = <WideE2E as ComposedSlice>::run_report(
-                &caps,
-                &resolver,
-                &BurnedPairs::new(),
-                &std::collections::BTreeSet::new(),
-                0,
-                &scaffold,
-                &ref_state,
+            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+                owed_probe_of(&_handle),
+                <WideE2E as ComposedSlice>::run_report(
+                    &caps,
+                    &resolver,
+                    &BurnedPairs::new(),
+                    &std::collections::BTreeSet::new(),
+                    0,
+                    &scaffold,
+                    &ref_state,
+                ),
             )
             .await;
             assert!(
@@ -3586,14 +3647,17 @@ mod tests {
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (caps, _handle, scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            let report = <WideE2E as ComposedSlice>::run_report(
-                &caps,
-                &resolver,
-                &BurnedPairs::new(),
-                &std::collections::BTreeSet::new(),
-                0,
-                &scaffold,
-                &ref_state,
+            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+                owed_probe_of(&_handle),
+                <WideE2E as ComposedSlice>::run_report(
+                    &caps,
+                    &resolver,
+                    &BurnedPairs::new(),
+                    &std::collections::BTreeSet::new(),
+                    0,
+                    &scaffold,
+                    &ref_state,
+                ),
             )
             .await;
             assert!(
@@ -3844,14 +3908,17 @@ mod tests {
                  that mode's `set_field(\"content\")` write path"
             );
 
-            let report = <WideE2E as ComposedSlice>::run_report(
-                &caps,
-                &resolver,
-                &BurnedPairs::new(),
-                &std::collections::BTreeSet::new(),
-                0,
-                &scaffold,
-                &oracle,
+            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+                owed_probe_of(&_handle),
+                <WideE2E as ComposedSlice>::run_report(
+                    &caps,
+                    &resolver,
+                    &BurnedPairs::new(),
+                    &std::collections::BTreeSet::new(),
+                    0,
+                    &scaffold,
+                    &oracle,
+                ),
             )
             .await;
             assert!(

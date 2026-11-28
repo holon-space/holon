@@ -57,6 +57,10 @@ pub struct BlockQueryFrontendComponent {
 }
 
 impl BlockQueryFrontendComponent {
+    pub(crate) fn reactive(&self) -> Arc<ReactiveEngine> {
+        self.reactive.clone()
+    }
+
     /// Boot a no-Turso block-query frontend over a Loro tree seeded with a
     /// single query page (a parent block plus one query-source child). The
     /// child's `source_language` is a query language, so

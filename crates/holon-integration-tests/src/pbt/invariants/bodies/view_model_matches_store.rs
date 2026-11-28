@@ -18,10 +18,9 @@
 //! live != SQL is an index fault, read model != live == SQL is a publish
 //! fault.
 //!
-//! Bounded-wait, mirroring `inv-matview-consistent-with-recompute`: the read
-//! model leads the SQL write by construction, so a single-shot difference is
-//! the ordinary in-flight window, not a bug. Only a divergence that PERSISTS
-//! is a failure.
+//! Judged at a fixed point: the read model leads the SQL write by
+//! construction, so a single-shot difference is the ordinary in-flight
+//! window, not a bug.
 
 use holon_pbt_core::capabilities::ReadModelObservation;
 use holon_pbt_core::capabilities::ReadModelRow;
@@ -29,6 +28,8 @@ use holon_pbt_core::capabilities::SutReadModel;
 use holon_pbt_core::invariant::Invariant;
 use holon_pbt_core::invariant::InvariantId;
 use holon_pbt_core::invariant::InvariantResult;
+
+use crate::pbt::invariants::fixed_point::fixed_point;
 
 pub struct InvViewModelMatchesStore;
 
@@ -132,41 +133,19 @@ where
     }
 
     async fn check(&self, _: &R, sut: &S) -> InvariantResult {
-        let obs = sut.read_model_triple().await;
+        let first = sut.read_model_triple().await;
         COMPARED.store(true, std::sync::atomic::Ordering::SeqCst);
-        if Self::divergence(&obs).is_none() {
-            return InvariantResult::Ok;
-        }
-
-        use std::time::Duration;
-        use std::time::Instant;
-        let budget = Duration::from_secs(5);
-        let stable_for = Duration::from_millis(200);
-        let deadline = Instant::now() + budget;
-        let mut stable_since: Option<Instant> = None;
-        let mut last_fail = String::new();
-        loop {
-            if Instant::now() >= deadline {
-                return InvariantResult::Fail(format!(
-                    "[{}] read model / live / SQL disagreed for {budget:?} — past the in-flight \
-                     window in which the read model legitimately leads the sink write, so this \
-                     is real drift, not lag.\n{last_fail}",
-                    Self::ID.0
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let obs = sut.read_model_triple().await;
-            match Self::divergence(&obs) {
-                None => match stable_since {
-                    Some(since) if since.elapsed() >= stable_for => return InvariantResult::Ok,
-                    Some(_) => {}
-                    None => stable_since = Some(Instant::now()),
-                },
-                Some(report) => {
-                    stable_since = None;
-                    last_fail = report;
-                }
-            }
+        let settled = match fixed_point(Self::ID.0, first, || sut.read_model_triple()).await {
+            Ok(settled) => settled,
+            Err(still_changing) => return InvariantResult::Fail(still_changing),
+        };
+        match Self::divergence(&settled) {
+            None => InvariantResult::Ok,
+            Some(report) => InvariantResult::Fail(format!(
+                "[{}] at a fixed point read model / live / SQL disagree, so this is drift, not \
+                 lag.\n{report}",
+                Self::ID.0
+            )),
         }
     }
 }

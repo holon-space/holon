@@ -223,7 +223,15 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     // real geometry — the composition path, not `E2ESut`.
     let sut = window_wide(Box::new(bounds.clone()), engine.clone());
     let ref_caps = window_ref_caps();
-    let report = runtime.block_on(run_selected(&composed_invariant_catalog(), &sut, &ref_caps));
+    let report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &sut, &ref_caps),
+        ),
+    );
 
     let ran = report.ran_ids();
     eprintln!("[windowed-slice] run_selected ran={ran:?}");
@@ -331,8 +339,15 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     // Clean run: the seeded ref knows parent/c1/c2 with matching content, so
     // BOTH arms COMPARE them (not skip) and must reach `Ok`.
     let seeded = window_ref_caps_seeded();
-    let seeded_report =
-        runtime.block_on(run_selected(&composed_invariant_catalog(), &sut, &seeded));
+    let seeded_report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &sut, &seeded),
+        ),
+    );
     for id in dt_arms {
         assert!(
             matches!(result_of(&seeded_report, id), InvariantResult::Ok),
@@ -352,8 +367,15 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     // BOTH arms MUST now fail on c1 — the negative control proving each layer
     // genuinely compares the grafted content (not a vacuous skip/pass).
     let planted = window_ref_caps_planted();
-    let planted_report =
-        runtime.block_on(run_selected(&composed_invariant_catalog(), &sut, &planted));
+    let planted_report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &sut, &planted),
+        ),
+    );
     let planted_failures = planted_report.failures();
     let failed_ids: Vec<&str> = planted_failures.iter().map(|(id, _)| *id).collect();
     for id in dt_arms {
@@ -436,11 +458,15 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
     // window focus (= c1) — they agree, so the focus invariant reaches Ok over
     // real geometry.
     let focus_sut = window_focus_wide(Box::new(bounds.clone()), engine.clone());
-    let focus_report = runtime.block_on(run_selected(
-        &composed_invariant_catalog(),
-        &focus_sut,
-        &seeded,
-    ));
+    let focus_report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &focus_sut, &seeded),
+        ),
+    );
     assert!(
         focus_report.ran_ids().contains(&wf_id),
         "window_focus must be SELECTED by the full windowed slice (SutDriver+SutLayout); ran={:?}",
@@ -462,11 +488,15 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
         engine.clone(),
         EngineFocus::Focused(holon_api::EntityUri::block("c2")),
     );
-    let planted_focus_report = runtime.block_on(run_selected(
-        &composed_invariant_catalog(),
-        &planted_focus_sut,
-        &seeded,
-    ));
+    let planted_focus_report = runtime.block_on(
+        holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
+            holon_integration_tests::pbt::composed::wide_e2e::engine_owed(
+                env.engine().clone(),
+                engine.ui_watermark().clone(),
+            ),
+            run_selected(&composed_invariant_catalog(), &planted_focus_sut, &seeded),
+        ),
+    );
     let planted_focus_failures: Vec<&str> = planted_focus_report
         .failures()
         .iter()

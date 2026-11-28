@@ -41,6 +41,8 @@ use holon_pbt_core::invariant::Invariant;
 use holon_pbt_core::invariant::InvariantId;
 use holon_pbt_core::invariant::InvariantResult;
 
+use crate::pbt::invariants::fixed_point::fixed_point;
+
 pub struct InvEmbeddedPageCollapsedLazy;
 
 impl InvEmbeddedPageCollapsedLazy {
@@ -69,60 +71,21 @@ where
             );
         }
 
-        // Fast path: evaluate the current (cached) snapshot. This is the
-        // overwhelming common case — the panel is settled and the prong passes,
-        // so it adds no latency and re-uses the tick-shared recompute.
-        match Self::evaluate(ref_, &sut.widget_tree_snapshot().await) {
-            InvariantResult::Ok => return InvariantResult::Ok,
-            InvariantResult::Skipped(s) => return InvariantResult::Skipped(s),
-            InvariantResult::Fail(_) => {}
-        }
-
-        // A FAIL here is NOT automatically a real leak / missing affordance.
-        // After a BlockToPage the one-shot STRICT snapshot can catch a LEGAL
-        // transient frame: the `focus_descendants` recursive-CTE matview's
-        // prune delta (which drops the just-collapsed page's children from the
-        // main panel) lands a frame AFTER the snapshot, and the `expand_toggle`
-        // affordance for the newly-minted page appears on the same async CDC
-        // beat. Both self-heal within a settle. So model prod like the sibling
-        // fixed-point invariants: bounded-wait for a STABLE pass, re-sampling
-        // via the NON-cached `widget_tree_snapshot_fresh` (the cached snapshot
-        // is frozen per tick and can never observe the heal). Fail only if a
-        // violation PERSISTS.
-        use std::time::Duration;
-        use std::time::Instant;
-        let budget = Duration::from_secs(5);
-        let stable_for = Duration::from_millis(200);
-        let deadline = Instant::now() + budget;
-        let mut stable_since: Option<Instant> = None;
-        let mut last_fail = String::new();
-        loop {
-            if Instant::now() >= deadline {
-                return InvariantResult::Fail(format!(
-                    "[inv-embedded-page-collapsed-lazy] violation PERSISTED for {budget:?} — not a \
-                     transient focus_descendants prune-delta / affordance-appearance frame but a \
-                     real leak / missing affordance.\n{last_fail}"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match Self::evaluate(ref_, &sut.widget_tree_snapshot_fresh().await) {
-                InvariantResult::Ok => match stable_since {
-                    Some(t) if t.elapsed() >= stable_for => return InvariantResult::Ok,
-                    Some(_) => {}
-                    None => stable_since = Some(Instant::now()),
-                },
-                // A transient Skip mid-wait (panel dropped out of this frame)
-                // just resets the stability window — keep waiting for a stable
-                // pass rather than treating it as terminal.
-                InvariantResult::Skipped(s) => {
-                    stable_since = None;
-                    last_fail = format!("(transient skip) {s}");
-                }
-                InvariantResult::Fail(f) => {
-                    stable_since = None;
-                    last_fail = f;
-                }
-            }
+        // The cached snapshot is frozen per tick, so the fixed point re-reads
+        // the fresh one: after a BlockToPage the prune delta and the new page's
+        // expand affordance land a frame later.
+        let first = sut.widget_tree_snapshot().await;
+        let settled =
+            match fixed_point(Self::ID.0, first, || sut.widget_tree_snapshot_fresh()).await {
+                Ok(settled) => settled,
+                Err(still_changing) => return InvariantResult::Fail(still_changing),
+            };
+        match Self::evaluate(ref_, &settled) {
+            InvariantResult::Fail(f) => InvariantResult::Fail(format!(
+                "[inv-embedded-page-collapsed-lazy] at a fixed point: a real leak or missing \
+                 affordance.\n{f}"
+            )),
+            other => other,
         }
     }
 }

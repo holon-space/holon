@@ -668,6 +668,10 @@ mod tests {
         type Transition = SpawnLateError;
         type Machine = NoModel;
         type Handle = ();
+
+        fn owed_probe(_: &()) -> crate::pbt::invariants::fixed_point::OwedProbe {
+            crate::pbt::invariants::fixed_point::no_tracked_stages()
+        }
         const REQUIRED_INVARIANTS: &'static [&'static str] = &["inv-no-observed-errors"];
         const SETTLE: std::time::Duration = std::time::Duration::ZERO;
         const MULTI_THREAD: bool = true;
@@ -683,7 +687,9 @@ mod tests {
             let mut caps = CapMap::new();
             caps.insert(Arc::new(ComposedObservedErrors::new()) as Arc<dyn ObservedProblems>);
             // The harness reads the SUT's block ids around every apply.
-            caps.insert(Arc::new(crate::pbt::composed::fixtures::FixtureBackend { blocks: Vec::new() })
+            caps.insert(Arc::new(crate::pbt::composed::fixtures::FixtureBackend {
+                blocks: Vec::new(),
+            })
                 as Arc<dyn holon_pbt_core::capabilities::SutBackend>);
             (caps, (), BTreeSet::new())
         }
@@ -720,11 +726,16 @@ mod tests {
             let mut sut = LateSut::init_test(&ref_state);
             let mut after_next_reset: Option<Pending> = None;
             for i in 0..transitions {
-                sut = LateSut::apply(sut, &ref_state, SpawnLateError(format!("transition {i}'s late error")));
+                sut = LateSut::apply(
+                    sut,
+                    &ref_state,
+                    SpawnLateError(format!("transition {i}'s late error")),
+                );
                 if let Some(pending) = after_next_reset.take() {
                     release_and_wait(pending);
                 }
-                let spawned = SPAWNED.with(|spawned| spawned.borrow_mut().pop())
+                let spawned = SPAWNED
+                    .with(|spawned| spawned.borrow_mut().pop())
                     .expect("the transition spawned its late log");
                 let at = late.filter(|(t, _)| *t == i).map(|(_, at)| at);
                 let spawned = match at {
@@ -740,8 +751,12 @@ mod tests {
                 };
                 LateSut::check_invariants(&sut, &ref_state);
                 match (at, spawned) {
-                    (Some(LogsAt::BetweenCheckAndNextReset), Some(pending)) => release_and_wait(pending),
-                    (Some(LogsAt::AfterNextReset), Some(pending)) => after_next_reset = Some(pending),
+                    (Some(LogsAt::BetweenCheckAndNextReset), Some(pending)) => {
+                        release_and_wait(pending)
+                    }
+                    (Some(LogsAt::AfterNextReset), Some(pending)) => {
+                        after_next_reset = Some(pending)
+                    }
                     _ => {}
                 }
             }
@@ -763,9 +778,14 @@ mod tests {
     /// The verdict's header and the line that names `message`, in the raw
     /// or the `{:?}`-escaped panic text.
     fn verdict_lines<'a>(failure: &'a str, message: &str) -> (&'a str, &'a str) {
-        let at = failure.find(message).expect("the failure names the message");
+        let at = failure
+            .find(message)
+            .expect("the failure names the message");
         let before = &failure[..at];
-        let line_start = before.rfind('\n').max(before.rfind("\\n")).expect("the message has its own line");
+        let line_start = before
+            .rfind('\n')
+            .max(before.rfind("\\n"))
+            .expect("the message has its own line");
         let header_start = before[..line_start]
             .rfind("[inv-no-observed-errors]")
             .expect("the verdict has its header");

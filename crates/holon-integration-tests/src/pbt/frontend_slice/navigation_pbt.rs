@@ -449,6 +449,10 @@ impl ComposedSlice for FrontendNavigation {
     type Transition = NavTransition;
     type Machine = NavMachine;
     type Handle = Arc<HeadlessFrontendComponent>;
+
+    fn owed_probe(handle: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+        crate::pbt::composed::wide_e2e::frontend_owed(handle)
+    }
     const REQUIRED_INVARIANTS: &'static [&'static str] = REQUIRED_INVARIANTS;
     const SETTLE: Duration = Duration::ZERO;
     const MULTI_THREAD: bool = true;
@@ -540,6 +544,110 @@ mod teeth {
         rt.block_on(component.await_main_pin_intent(&EntityUri::parse(PINNABLE_ID).unwrap()));
     }
 
+    /// [`run_focus_only`] with every ref capability, for invariants that read
+    /// more of the ref than its focus.
+    async fn run_with_full_ref(
+        catalog: &[Box<dyn CapInvariant>],
+        sut: &CapMap,
+        ref_state: ReferenceState,
+    ) -> RunReport {
+        let arc = Arc::new(ref_state);
+        let mut ref_caps = CapMap::new();
+        holon_pbt_core::composition::CapProvider::register(arc.clone(), &mut ref_caps);
+        let report = run_selected(catalog, sut, &ref_caps).await;
+        drop(ref_caps);
+        std::thread::spawn(move || drop(arc))
+            .join()
+            .expect("drop ReferenceState (owns a tokio Runtime) off the async executor");
+        report
+    }
+
+    /// The main-panel judgment waits while the frontend owes a focus change.
+    /// The body first reads a panel that agrees with the ref (both on
+    /// journals); only then does a SUT-only focus change to doc0 land, owed
+    /// through a watermark check until it has settled. A body that judges the
+    /// agreeing read without waiting returns a premature Ok; one that waits
+    /// sees doc0's block, which the ref places outside journals, and fails.
+    #[test]
+    fn main_panel_waits_for_a_focus_change_the_frontend_owes() {
+        let rt = rt();
+        let (caps, component) = build_nav_sut(&rt);
+        let mut ref_state = navigation_ref();
+        let doc0 = EntityUri::parse(DOC0_ID).unwrap();
+        let pinnable = EntityUri::parse(PINNABLE_ID).unwrap();
+        ref_state.domain.block_state.blocks.insert(
+            pinnable.clone(),
+            holon_api::Block::new_text(
+                pinnable.clone(),
+                doc0.clone(),
+                "First pinnable paragraph",
+            ),
+        );
+        ref_state
+            .domain
+            .block_state
+            .block_documents
+            .insert(pinnable, doc0.clone());
+        let owed = component
+            .reactive()
+            .ui_watermark()
+            .register_check("SUT-only focus change to ref-doc-0", || true);
+        let polled = std::rc::Rc::new(tokio::sync::Notify::new());
+        // The change starts at the third poll: a fixed point that does not
+        // wait for the watermark ends by the second, before any stage owes.
+        let signals_poll: crate::pbt::invariants::fixed_point::OwedProbe = {
+            let polled = polled.clone();
+            let polls = std::cell::Cell::new(0u32);
+            std::rc::Rc::new(move || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    polled.notify_one();
+                }
+                Box::pin(async { Vec::new() })
+            })
+        };
+        let probe = crate::pbt::invariants::fixed_point::owed_by_any(vec![
+            crate::pbt::composed::wide_e2e::frontend_owed(&component),
+            signals_poll,
+        ]);
+        let mut driver_caps = frontend_navigation_wide(component.clone());
+        let catalog = vec![crate::pbt::composed::invariants::main_panel_rows_match_focus::wire()];
+        let report = rt.block_on(async {
+            let change = async {
+                polled.notified().await;
+                navigate(doc0)
+                    .apply_to_sut(&ref_state, &mut driver_caps)
+                    .await;
+                component.settle().await;
+                drop(owed);
+            };
+            let judge = crate::pbt::invariants::fixed_point::with_owed_probe(
+                probe,
+                run_with_full_ref(&catalog, &caps, ref_state.clone()),
+            );
+            tokio::pin!(change, judge);
+            // Judge first: a judge that never polls the probe ends the run on
+            // its agreeing read instead of waiting for the change.
+            tokio::select! {
+                biased;
+                report = &mut judge => report,
+                () = &mut change => (&mut judge).await,
+            }
+        });
+        let (_, main_panel) = report
+            .ran
+            .iter()
+            .find(|(id, _)| id.0 == "inv-main-panel-rows-match-focus")
+            .expect("the full ref selects the main-panel invariant");
+        let holon_pbt_core::invariant::InvariantResult::Fail(why) = main_panel else {
+            panic!("the judgment must wait for the owed focus change: {main_panel:?}");
+        };
+        assert!(
+            why.contains("at a fixed point") && why.contains("ref-block-0"),
+            "a waiting judgment settles on doc0's block, outside the ref's journals focus: {why}"
+        );
+    }
+
     /// Positive: navigating focus to `ref-doc-1` on BOTH the SUT and the oracle
     /// in lockstep keeps the focus invariants green — the faithful
     /// navigation write path (and non-vacuous: both focus invariants must
@@ -553,10 +661,9 @@ mod teeth {
         t.apply_to_ref(&mut ref_state);
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         assert!(
             report.failures().is_empty(),
@@ -588,10 +695,9 @@ mod teeth {
         let t = navigate(EntityUri::parse(DOC1_ID).unwrap());
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         let failures = report.failures();
         for id in REQUIRED_INVARIANTS {
@@ -620,10 +726,9 @@ mod teeth {
         t.apply_to_ref(&mut ref_state);
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         assert!(
             report.failures().is_empty(),
@@ -656,10 +761,9 @@ mod teeth {
         let t = navigate_home();
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         let failures = report.failures();
         for id in REQUIRED_INVARIANTS {
@@ -692,10 +796,9 @@ mod teeth {
         t.apply_to_ref(&mut ref_state);
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         assert!(
             report.failures().is_empty(),
@@ -727,10 +830,9 @@ mod teeth {
         let t = pin(EntityUri::parse(PINNABLE_ID).unwrap());
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         let failures = report.failures();
         assert!(
@@ -768,10 +870,9 @@ mod teeth {
         lockstep!(nav_back());
         lockstep!(nav_forward());
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         assert!(
             report.failures().is_empty(),
@@ -806,10 +907,9 @@ mod teeth {
         // SUT-only go_back: the oracle stays at d1.
         rt.block_on(nav_back().apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&_component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         let failures = report.failures();
         assert!(
@@ -863,10 +963,9 @@ mod teeth {
         u.apply_to_ref(&mut ref_state);
         rt.block_on(u.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         assert!(
             report.failures().is_empty(),
@@ -899,10 +998,9 @@ mod teeth {
         // SUT-only unpin: the oracle keeps the pin.
         rt.block_on(UnpinBlock { history_id: hid }.apply_to_sut(&ref_state, &mut caps));
 
-        let report = rt.block_on(run_focus_only(
-            &composed_invariant_catalog(),
-            &caps,
-            ref_state,
+        let report = rt.block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
+            crate::pbt::composed::wide_e2e::frontend_owed(&component),
+            run_focus_only(&composed_invariant_catalog(), &caps, ref_state),
         ));
         let failures = report.failures();
         assert!(
