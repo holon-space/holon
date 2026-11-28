@@ -1979,17 +1979,19 @@ impl ReactiveView {
             let svc = services.clone();
             let space = space_handle.clone();
             let ds = data_source.clone();
-            let fast_widget = match item_template {
-                RenderExpr::FunctionCall { name, .. }
-                    if crate::render_interpreter::is_props_only_widget(name) =>
-                {
-                    Some(name.clone())
-                }
-                _ => None,
-            };
+            // The widget comes from `expr`, not the built template: the
+            // template driver passes the template `set_template` gave it.
             Arc::new(move |expr, data| {
                 let parent_space = space.get_cloned();
-                if let Some(fast_widget) = fast_widget.as_ref() {
+                let fast_widget = match expr {
+                    RenderExpr::FunctionCall { name, .. }
+                        if crate::render_interpreter::is_props_only_widget(name) =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                if let Some(fast_widget) = fast_widget {
                     return crate::render_interpreter::resolve_props(
                         fast_widget,
                         expr,

@@ -631,6 +631,24 @@ cut_paste_dup_log "$work/cut-paste-dup-other-files.log" 1 "${cut_paste_dup_probl
 expect_outcome cut-paste-dup/other-files 1 '^\[known-reds\] FAIL: 1 novel panic(s), 0 known-red' "$work/cut-paste-dup-other-files.log"
 cut_paste_dup_log "$work/cut-paste-dup-beside-another-error.log" 2 "$cut_paste_dup_problem\n  [ERROR] holon_filesystem::file_sync_controller (crates/holon-filesystem/src/file_sync_controller.rs:3100): write-back of doc_0.org failed"
 expect_outcome cut-paste-dup/beside-another-error 1 '^\[known-reds\] FAIL: 1 novel panic(s), 0 known-red' "$work/cut-paste-dup-beside-another-error.log"
+# A problem logged after an earlier transition's check carries that mark on the
+# verdict's header and on its line; the rows of such problems take that form too.
+carried="logged after an earlier transition's check"
+carried_log() {
+    local out="$1" problem="$2" known="${3-}"
+    {
+        [ -n "$known" ] && printf '[hand-authored regression] running case "carried" (known red: %s, 2 transitions, Checkpoints({2}), Locks({}))\n' "$known"
+        echo "thread 'hand_authored_regressions::hand_authored_keystone_regressions' (1) panicked at crates/holon-integration-tests/src/pbt/composed/harness.rs:2395:5:"
+        echo "reconciled composed sequence diverged from the oracle: [(\"inv-no-observed-errors\", \"[inv-no-observed-errors] $carried: 1 swallowed problem(s) (ERROR log / panic), and 0 during this transition — a green run is hiding a real failure:\\n  $carried: $problem\")]"
+        [ -n "$known" ] && echo '[hand-authored regression] RED case "carried"'
+        echo "test hand_authored_regressions::hand_authored_keystone_regressions ... FAILED"
+        echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 634 filtered out; finished in 3.68s"
+    } >"$out"
+}
+carried_log "$work/cut-paste-dup-carried.log" "${cut_paste_dup_problem#\\n  }"
+expect_outcome cut-paste-dup/carried 0 '^PRIMARY: \[known-red:cut-paste-duplicate-block-id\]' "$work/cut-paste-dup-carried.log"
+carried_log "$work/org-writeback-carried.log" '[ERROR] holon_api::live_data::supervision (crates/holon-api/src/live_data/supervision.rs:145): [supervisor:org-writeback] stream DIED: home_by locate_batch omitted snapshot entry block:drop-me — feed/authority desync — restarting (restart 1/3 in the last 60s)' org-writeback-stream-dies-at-delete-document
+expect_outcome org-writeback/carried 0 '^PRIMARY: \[known-red:org-writeback-stream-dies-at-delete-document\]' "$work/org-writeback-carried.log"
 # The sample rules (`[keystone-sample]`) belong to the HEADLESS keystone, which
 # is the only test that discloses one. The windowed keystone's name contains the
 # headless name as a substring, so these three cases pin which log each rule

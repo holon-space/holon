@@ -59,7 +59,9 @@ fi
 PROVIDERS="$("${ASK[@]}" list "$DIR")" \
   || die "holon-connection could not list the connections in $DIR"
 
-if ! printf '%s\n' "$PROVIDERS" | grep -qxF "$PROVIDER"; then
+# A here-string, not a pipe: `grep -q` stops at the first match, and under
+# pipefail the writer it leaves behind fails the check.
+if ! grep -qxF "$PROVIDER" <<<"$PROVIDERS"; then
   die "nothing provides an integration '$PROVIDER'. This build admits: $(printf '%s' \
 "$PROVIDERS" | tr '\n' ' '). If you installed '$PROVIDER.yaml' in $DIR and it is not listed, the \
 reason is on the lines above."

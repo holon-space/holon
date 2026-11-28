@@ -75,24 +75,28 @@ impl std::fmt::Display for CapturedProblem {
     }
 }
 
-/// Captured problems: the first `carried` survived the last
-/// [`SpanCollector::reset_transition`] unread, the first `judged` a judge has
-/// read.
+/// Captured problems, each with the transition it was captured in; the first
+/// `judged` a judge has read.
 #[derive(Default)]
 struct ProblemWindow {
-    problems: Vec<CapturedProblem>,
-    carried: usize,
+    problems: Vec<(u64, CapturedProblem)>,
     judged: usize,
-    /// Counts [`SpanCollector::reset_transition`]s.
+    /// Counts [`SpanCollector::open_problem_window`]s.
     transition: u64,
+}
+
+impl ProblemWindow {
+    fn problems(&self) -> Vec<CapturedProblem> {
+        self.problems.iter().map(|(_, p)| p.clone()).collect()
+    }
 }
 
 /// What [`SpanCollector::problems_for_judge`] returns.
 pub struct ProblemsForJudge {
-    /// Logged after the last judge before the transition reset read the window.
-    pub carried: Vec<CapturedProblem>,
+    /// Logged in an earlier transition, with that transition's number.
+    pub carried: Vec<(u64, CapturedProblem)>,
     pub fresh: Vec<CapturedProblem>,
-    /// Which transition reset the read follows.
+    /// The transition the read happens in.
     pub transition: u64,
 }
 
@@ -394,10 +398,9 @@ fn route_problem(problem: CapturedProblem) {
         }
     });
     if let Some(sink) = sink {
-        sink.lock()
-            .expect("problem sink lock poisoned")
-            .problems
-            .push(problem);
+        let mut window = sink.lock().expect("problem sink lock poisoned");
+        let transition = window.transition;
+        window.problems.push((transition, problem));
     }
 }
 
@@ -809,21 +812,26 @@ impl SpanCollector {
             .expect("warning window lock poisoned") = ProblemWindow::default();
     }
 
-    /// [`Self::reset`] for the start of a transition: the problems no
+    /// Starts the next transition's problem window, before any of its work (a
+    /// reboot's shutdown included): the problems no
     /// [`Self::problems_for_judge`] read yet stay, so work that logs after its
-    /// transition was judged is judged with the next one.
+    /// transition was judged is judged with a later one.
+    pub fn open_problem_window(&self) {
+        let sink = scope_sink(current_scope());
+        let mut sink = sink.lock().expect("problem sink lock poisoned");
+        let judged = std::mem::take(&mut sink.judged);
+        sink.problems.drain(..judged);
+        sink.transition += 1;
+    }
+
+    /// [`Self::reset`] of the span and warning windows for the start of a
+    /// transition; the problem window is [`Self::open_problem_window`]'s.
     pub fn reset_transition(&self) {
         let scope = current_scope();
         scope_spans(scope)
             .lock()
             .expect("span window lock poisoned")
             .clear();
-        let sink = scope_sink(scope);
-        let mut sink = sink.lock().expect("problem sink lock poisoned");
-        let judged = std::mem::take(&mut sink.judged);
-        sink.problems.drain(..judged);
-        sink.carried = sink.problems.len();
-        sink.transition += 1;
         *scope_warns(scope)
             .lock()
             .expect("warning window lock poisoned") = ProblemWindow::default();
@@ -837,20 +845,23 @@ impl SpanCollector {
         scope_sink(current_scope())
             .lock()
             .expect("problem sink lock poisoned")
-            .problems
-            .clone()
+            .problems()
     }
 
     /// [`Self::captured_problems`], read by a judge: the next
-    /// [`Self::reset_transition`] drops what this returns, and only that.
+    /// [`Self::open_problem_window`] drops what this returns, and only that.
     pub fn problems_for_judge(&self) -> ProblemsForJudge {
         let sink = scope_sink(current_scope());
         let mut sink = sink.lock().expect("problem sink lock poisoned");
         sink.judged = sink.problems.len();
-        let (carried, fresh) = sink.problems.split_at(sink.carried);
+        let (carried, fresh): (Vec<_>, Vec<_>) = sink
+            .problems
+            .iter()
+            .cloned()
+            .partition(|(transition, _)| *transition < sink.transition);
         ProblemsForJudge {
-            carried: carried.to_vec(),
-            fresh: fresh.to_vec(),
+            carried,
+            fresh: fresh.into_iter().map(|(_, p)| p).collect(),
             transition: sink.transition,
         }
     }
@@ -862,7 +873,7 @@ impl SpanCollector {
         let mut sink = sink.lock().expect("problem sink lock poisoned");
         let matching: Vec<usize> = (0..sink.problems.len())
             .filter(|&i| {
-                let p = &sink.problems[i];
+                let p = &sink.problems[i].1;
                 p.kind == ProblemKind::Panic && p.message == message
             })
             .collect();
@@ -876,9 +887,6 @@ impl SpanCollector {
         sink.problems.remove(at);
         if at < sink.judged {
             sink.judged -= 1;
-        }
-        if at < sink.carried {
-            sink.carried -= 1;
         }
     }
 
@@ -900,8 +908,7 @@ impl SpanCollector {
         scope_warns(current_scope())
             .lock()
             .expect("warning window lock poisoned")
-            .problems
-            .clone()
+            .problems()
     }
 
     /// All spans the CALLING THREAD's scope collected since its last reset.

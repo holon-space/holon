@@ -305,6 +305,44 @@ fn the_enable_script_writes_a_state_file_this_build_accepts() {
     );
 }
 
+/// A provider the binary lists is enabled however long the list is: a list
+/// longer than a pipe buffer, with the provider first, is the input on which a
+/// reader that stops at the first match closes the pipe while the list is
+/// still being written. An example, not a property: the list length past the
+/// pipe buffer is the only axis, and one list past it decides the case.
+#[test]
+fn the_enable_script_finds_a_provider_in_a_list_longer_than_a_pipe_buffer() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("holon-connection");
+    std::fs::write(
+        &bin,
+        "#!/usr/bin/env bash\necho gcal\nfor i in $(seq 1 20000); do echo \"provider-$i\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(enable_script())
+        .arg("gcal")
+        .env("HOLON_MCP_INTEGRATIONS_DIR", dir.path())
+        .env("HOME", dir.path())
+        .env("HOLON_CONNECTION_BIN", &bin)
+        .output()
+        .expect("run the enable script");
+    assert!(
+        out.status.success(),
+        "script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        IntegrationConfigStore::load(dir.path())
+            .expect("the state file the script wrote must parse")
+            .get("gcal")
+            .expect("gcal")
+            .enabled
+    );
+}
+
 /// The path to the script every disclosure names, so a test that runs it is
 /// running what the user is told to run.
 fn enable_script() -> std::path::PathBuf {

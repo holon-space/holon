@@ -455,23 +455,36 @@ mod tests {
         BeforeCheck,
         BetweenCheckAndNextReset,
         AfterNextReset,
+        /// The transition is a reboot whose shutdown or boot logs the ERROR,
+        /// after the transition began and before its span window opens.
+        DuringReboot,
     }
 
-    /// One transition's late log, and whether it is the refusal of a write
-    /// the model holds armed during that transition only.
-    type Draw = (LogsAt, bool);
+    /// One transition: when its late log lands, whether that log is the
+    /// refusal of a write the model holds armed during this transition only,
+    /// and whether a check runs in it.
+    #[derive(Clone, Copy, Debug)]
+    struct Draw {
+        at: LogsAt,
+        armed: bool,
+        checked: bool,
+    }
 
-    /// Every class at least once, then any number more, in any order.
+    /// Every class at least once, then any number more, in any order; any
+    /// transition may run no check, as a chain that steps several times
+    /// before it checks does.
     fn schedules() -> impl Strategy<Value = Vec<Draw>> {
         let class = prop_oneof![
             Just(LogsAt::BeforeCheck),
             Just(LogsAt::BetweenCheckAndNextReset),
             Just(LogsAt::AfterNextReset),
+            Just(LogsAt::DuringReboot),
         ];
         let every_class = Just(vec![
             LogsAt::BeforeCheck,
             LogsAt::BetweenCheckAndNextReset,
             LogsAt::AfterNextReset,
+            LogsAt::DuringReboot,
         ]);
         (every_class, prop::collection::vec(class, 0..4))
             .prop_flat_map(|(mut all, extra)| {
@@ -480,9 +493,16 @@ mod tests {
                 (
                     Just(all).prop_shuffle(),
                     prop::collection::vec(any::<bool>(), n),
+                    prop::collection::vec(any::<bool>(), n),
                 )
             })
-            .prop_map(|(at, armed)| at.into_iter().zip(armed).collect())
+            .prop_map(|(at, armed, checked)| {
+                at.into_iter()
+                    .zip(armed)
+                    .zip(checked)
+                    .map(|((at, armed), checked)| Draw { at, armed, checked })
+                    .collect()
+            })
     }
 
     struct HeldRef(BTreeSet<String>);
@@ -537,81 +557,173 @@ mod tests {
         }
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+    /// Opens the problem window of a transition, before any reboot of it, as
+    /// the composed harness does.
+    fn begin_transition() {
+        crate::test_tracing::SpanCollector::global().open_problem_window();
+    }
 
-        /// An ERROR a transition's background work logs fails exactly one
-        /// check, whether it lands before that transition's check, between the
-        /// check and the next transition's reset, or after that reset; the
-        /// refusal of a write the model held armed fails none when it lands
-        /// before the next transition's reset; and a case's start drops what
-        /// its scope held before.
-        #[test]
-        fn every_error_a_transition_logs_fails_one_check(schedule in schedules()) {
-            let scope = crate::test_tracing::begin_test_scope();
-            tracing::error!("an error from before the case started");
-            crate::test_tracing::SpanCollector::global().reset();
-            let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.worker_threads(1).enable_all();
-            crate::test_tracing::attach_scope_to_runtime(&mut builder, scope);
-            let rt = builder.build().expect("build the runtime");
-            let mut metrics = MetricsSut::new();
-            let mut sut = CapMap::new();
-            sut.insert(Arc::new(ComposedObservedErrors::new()) as Arc<dyn ObservedProblems>);
+    /// The transition draw `i`'s log lands in, and the transition whose check
+    /// first reads it (`schedule.len()` is the closing checked transition).
+    fn logged_and_judged(schedule: &[Draw], i: usize) -> (usize, usize) {
+        let logged = i + usize::from(matches!(schedule[i].at, LogsAt::AfterNextReset));
+        let after = match schedule[i].at {
+            LogsAt::BetweenCheckAndNextReset => i + 1,
+            _ => logged,
+        };
+        let judged = (after..schedule.len())
+            .find(|&t| schedule[t].checked)
+            .unwrap_or(schedule.len());
+        (logged, judged)
+    }
 
-            let logged: Vec<(String, Option<String>)> = schedule
-                .iter()
-                .enumerate()
-                .map(|(i, (_, armed))| {
-                    let file = format!("held-{i}.org");
-                    if *armed {
-                        let refusal = format!("injected failure between temp write and rename of {file}");
-                        (refusal, Some(file))
-                    } else {
-                        (format!("transition {i}'s late error"), None)
-                    }
-                })
-                .collect();
-            let mut failures = String::new();
-            let mut after_next_reset: Option<LateLog> = None;
-            for ((at, _), (message, held)) in schedule.iter().zip(&logged) {
-                metrics.on_transition_start();
-                if let Some(log) = after_next_reset.take() {
+    /// An unchecked transition whose predecessor's armed refusal lands in it,
+    /// and a reboot whose boot logs before its span window opens.
+    fn window_fixed_cases() -> Vec<Vec<Draw>> {
+        let draw = |at, armed, checked| Draw { at, armed, checked };
+        vec![
+            vec![
+                draw(LogsAt::AfterNextReset, true, true),
+                draw(LogsAt::BeforeCheck, false, false),
+            ],
+            vec![draw(LogsAt::DuringReboot, false, true)],
+        ]
+    }
+
+    /// The window property for one schedule.
+    fn every_error_fails_one_check(schedule: &[Draw]) -> Result<(), TestCaseError> {
+        let scope = crate::test_tracing::begin_test_scope();
+        tracing::error!("an error from before the case started");
+        crate::test_tracing::SpanCollector::global().reset();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(1).enable_all();
+        crate::test_tracing::attach_scope_to_runtime(&mut builder, scope);
+        let rt = builder.build().expect("build the runtime");
+        let mut metrics = MetricsSut::new();
+        let mut sut = CapMap::new();
+        sut.insert(Arc::new(ComposedObservedErrors::new()) as Arc<dyn ObservedProblems>);
+
+        let logged: Vec<(String, Option<String>)> = schedule
+            .iter()
+            .enumerate()
+            .map(|(i, draw)| {
+                let file = format!("held-{i}.org");
+                if draw.armed {
+                    let refusal =
+                        format!("injected failure between temp write and rename of {file}");
+                    (refusal, Some(file))
+                } else {
+                    (format!("transition {i}'s late error"), None)
+                }
+            })
+            .collect();
+        let mut failures = String::new();
+        let mut after_next_reset: Option<LateLog> = None;
+        for (draw, (message, held)) in schedule.iter().zip(&logged) {
+            begin_transition();
+            let log = LateLog::spawn(&rt, message.clone());
+            let log = match draw.at {
+                LogsAt::DuringReboot => {
                     log.log_now(&rt);
+                    None
                 }
-                let log = LateLog::spawn(&rt, message.clone());
-                let log = match at {
-                    LogsAt::BeforeCheck => {
-                        log.log_now(&rt);
-                        None
-                    }
-                    _ => Some(log),
-                };
-                failures += &check(&rt, held.clone(), &sut);
-                match (at, log) {
-                    (LogsAt::BetweenCheckAndNextReset, Some(log)) => log.log_now(&rt),
-                    (LogsAt::AfterNextReset, Some(log)) => after_next_reset = Some(log),
-                    (LogsAt::BeforeCheck, None) => {}
-                    (at, log) => unreachable!("{at:?} with a pending log: {}", log.is_some()),
-                }
-            }
+                _ => Some(log),
+            };
             metrics.on_transition_start();
             if let Some(log) = after_next_reset.take() {
                 log.log_now(&rt);
             }
-            failures += &check(&rt, None, &sut);
-
-            for ((at, _), (message, held)) in schedule.iter().zip(&logged) {
-                let times = failures.matches(message.as_str()).count();
-                let allowed = held.is_some() && !matches!(at, LogsAt::AfterNextReset);
-                let expected = usize::from(!allowed);
-                prop_assert_eq!(times, expected, "{} failed {} checks: {}", message, times, failures);
+            let log = match (draw.at, log) {
+                (LogsAt::BeforeCheck, Some(log)) => {
+                    log.log_now(&rt);
+                    None
+                }
+                (_, log) => log,
+            };
+            if draw.checked {
+                failures += &check(&rt, held.clone(), &sut);
+                failures.push('\n');
             }
-            prop_assert!(
-                !failures.contains("before the case started"),
-                "a case judged an error from before it started: {failures}"
+            match (draw.at, log) {
+                (LogsAt::BetweenCheckAndNextReset, Some(log)) => log.log_now(&rt),
+                (LogsAt::AfterNextReset, Some(log)) => after_next_reset = Some(log),
+                (LogsAt::BeforeCheck | LogsAt::DuringReboot, None) => {}
+                (at, log) => unreachable!("{at:?} with a pending log: {}", log.is_some()),
+            }
+        }
+        begin_transition();
+        metrics.on_transition_start();
+        if let Some(log) = after_next_reset.take() {
+            log.log_now(&rt);
+        }
+        failures += &check(&rt, None, &sut);
+
+        let carried_mark = crate::pbt::composed::observed_errors::CARRIED;
+        for (i, (draw, (message, _))) in schedule.iter().zip(&logged).enumerate() {
+            let (logged_in, judged) = logged_and_judged(schedule, i);
+            // The refusal is allowed by the files held at a check of the
+            // transition it was logged in.
+            let allowed = draw.armed && logged_in == i && draw.checked;
+            let lines: Vec<&str> = failures
+                .lines()
+                .filter(|line| line.contains(message.as_str()))
+                .collect();
+            prop_assert_eq!(
+                lines.len(),
+                usize::from(!allowed),
+                "{:?} of transition {} failed {} checks: {}",
+                draw,
+                i,
+                lines.len(),
+                failures
+            );
+            let carried = lines
+                .iter()
+                .filter(|line| line.contains(carried_mark))
+                .count();
+            prop_assert_eq!(
+                carried,
+                usize::from(!allowed && logged_in < judged),
+                "{:?} of transition {} logged in {}, judged in {}: carried {} times: {}",
+                draw,
+                i,
+                logged_in,
+                judged,
+                carried,
+                failures
             );
         }
+        prop_assert!(
+            !failures.contains("before the case started"),
+            "a case judged an error from before it started: {failures}"
+        );
+        Ok(())
+    }
+
+    /// An ERROR a transition's background work logs fails exactly one check,
+    /// whether it lands during the transition's reboot, before its check,
+    /// between the check and the next transition's start, or after that start,
+    /// and whether or not a check runs in that transition; it is marked carried
+    /// exactly when logged in an earlier transition than the check that reads
+    /// it; the refusal of a write the model held armed fails none when logged
+    /// in a checked transition that held it; and a case's start drops what its
+    /// scope held before. The fixed cases run before the random ones.
+    #[test]
+    fn every_error_a_transition_logs_fails_one_check() {
+        for schedule in window_fixed_cases() {
+            every_error_fails_one_check(&schedule)
+                .unwrap_or_else(|e| panic!("fixed case {schedule:?}: {e}"));
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 32,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        runner
+            .run(&schedules(), |schedule| {
+                every_error_fails_one_check(&schedule)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// The slice of [`every_late_error_fails_the_case`]: a transition spawns
@@ -619,7 +731,10 @@ mod tests {
     struct LateErrorSlice;
 
     #[derive(Clone, Debug)]
-    struct SpawnLateError(String);
+    struct SpawnLateError {
+        message: String,
+        reboots: bool,
+    }
 
     /// Stands in for a model the test does not draw from: the test drives
     /// [`crate::pbt::composed::harness::ComposedSut`] call by call.
@@ -694,6 +809,29 @@ mod tests {
             (caps, (), BTreeSet::new())
         }
 
+        fn is_reboot(transition: &SpawnLateError) -> bool {
+            transition.reboots
+        }
+
+        async fn reboot(
+            (): (),
+            _: CapMap,
+            resolver: &crate::pbt::op_write_cap::IdResolver,
+            ref_state: &crate::pbt::reference_state::ReferenceState,
+            transition: &SpawnLateError,
+        ) -> Option<(CapMap, ())> {
+            let message = transition.message.clone();
+            tokio::spawn(async move { tracing::error!("{message}") })
+                .await
+                .expect("the boot's log task ends");
+            let (caps, (), _) = Self::build(resolver, ref_state).await;
+            Some((caps, ()))
+        }
+
+        async fn note_tick_start(_: &SpawnLateError, _: &CapMap) {
+            MetricsSut::new().on_transition_start();
+        }
+
         async fn apply_transition(
             transition: &SpawnLateError,
             _: &crate::pbt::reference_state::ReferenceState,
@@ -702,7 +840,7 @@ mod tests {
             MetricsSut::new().on_transition_start();
             let (release, released) = tokio::sync::oneshot::channel::<bool>();
             let (logged, on_logged) = std::sync::mpsc::channel();
-            let message = transition.0.clone();
+            let message = transition.message.clone();
             tokio::spawn(async move {
                 if released.await.expect("the test releases every late log") {
                     tracing::error!("{message}");
@@ -726,18 +864,26 @@ mod tests {
             let mut sut = LateSut::init_test(&ref_state);
             let mut after_next_reset: Option<Pending> = None;
             for i in 0..transitions {
+                let at = late.filter(|(t, _)| *t == i).map(|(_, at)| at);
+                let reboots = matches!(at, Some(LogsAt::DuringReboot));
                 sut = LateSut::apply(
                     sut,
                     &ref_state,
-                    SpawnLateError(format!("transition {i}'s late error")),
+                    SpawnLateError {
+                        message: format!("transition {i}'s late error"),
+                        reboots,
+                    },
                 );
                 if let Some(pending) = after_next_reset.take() {
                     release_and_wait(pending);
                 }
+                if reboots {
+                    LateSut::check_invariants(&sut, &ref_state);
+                    continue;
+                }
                 let spawned = SPAWNED
                     .with(|spawned| spawned.borrow_mut().pop())
                     .expect("the transition spawned its late log");
-                let at = late.filter(|(t, _)| *t == i).map(|(_, at)| at);
                 let spawned = match at {
                     Some(LogsAt::BeforeCheck) => {
                         release_and_wait(spawned);
@@ -797,6 +943,7 @@ mod tests {
             Just(LogsAt::BeforeCheck),
             Just(LogsAt::BetweenCheckAndNextReset),
             Just(LogsAt::AfterNextReset),
+            Just(LogsAt::DuringReboot),
         ]
     }
 
@@ -805,6 +952,9 @@ mod tests {
     const LATE_ERROR_FIXED_CASES: &[(usize, Option<(usize, LogsAt)>)] = &[
         (3, Some((0, LogsAt::BetweenCheckAndNextReset))),
         (3, Some((1, LogsAt::BetweenCheckAndNextReset))),
+        // A reboot after a checked transition, as the hand-authored case
+        // headline-deleted-while-off-stays-deleted-after-reboot runs it.
+        (2, Some((1, LogsAt::DuringReboot))),
     ];
 
     fn a_late_error_fails_the_case(
@@ -827,7 +977,7 @@ mod tests {
                 // Logged after a check read the window and before the
                 // next transition began; the last transition has none.
                 let carried = match at {
-                    LogsAt::BeforeCheck => false,
+                    LogsAt::BeforeCheck | LogsAt::DuringReboot => false,
                     LogsAt::BetweenCheckAndNextReset => true,
                     LogsAt::AfterNextReset => t + 1 == transitions,
                 };

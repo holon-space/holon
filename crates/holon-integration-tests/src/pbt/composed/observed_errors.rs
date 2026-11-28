@@ -30,12 +30,10 @@ use crate::test_tracing::SpanCollector;
 #[derive(Debug, Default)]
 pub struct Observed {
     pub problems: Vec<String>,
-    /// Problems logged after the check of an earlier transition had read the
-    /// window.
-    pub carried: Vec<String>,
-    /// The files the model held armed at the checks of the transition the
-    /// `carried` problems were logged in.
-    pub held_when_carried: std::collections::BTreeSet<String>,
+    /// Problems logged in an earlier transition, each with the files the
+    /// model held armed at the checks of that transition (none when it ran
+    /// no check).
+    pub carried: Vec<(String, std::collections::BTreeSet<String>)>,
 }
 
 /// Read cap: the swallowable problems (ERROR events + panics) no check has
@@ -48,16 +46,8 @@ pub trait ObservedProblems {
 /// Provider reading the process-global [`SpanCollector`].
 #[derive(Default)]
 pub struct ComposedObservedErrors {
-    held: std::sync::Mutex<HeldByTransition>,
-}
-
-/// The files held at the checks of the current transition and of the one
-/// before it.
-#[derive(Default)]
-struct HeldByTransition {
-    transition: u64,
-    current: std::collections::BTreeSet<String>,
-    previous: std::collections::BTreeSet<String>,
+    /// The files held at the checks of each transition that ran one.
+    held: std::sync::Mutex<std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>>,
 }
 
 impl ComposedObservedErrors {
@@ -70,18 +60,20 @@ impl ObservedProblems for ComposedObservedErrors {
     fn observed_problems(&self, held: &std::collections::BTreeSet<String>) -> Observed {
         let read = SpanCollector::global().problems_for_judge();
         let mut by_transition = self.held.lock().expect("held files poisoned");
-        if by_transition.transition != read.transition {
-            by_transition.previous = std::mem::take(&mut by_transition.current);
-            by_transition.transition = read.transition;
-        }
-        by_transition.current.extend(held.iter().cloned());
-        let text = |problems: Vec<crate::test_tracing::CapturedProblem>| {
-            problems.iter().map(|p| p.to_string()).collect()
-        };
+        by_transition
+            .entry(read.transition)
+            .or_default()
+            .extend(held.iter().cloned());
         Observed {
-            problems: text(read.fresh),
-            carried: text(read.carried),
-            held_when_carried: by_transition.previous.clone(),
+            problems: read.fresh.iter().map(|p| p.to_string()).collect(),
+            carried: read
+                .carried
+                .iter()
+                .map(|(transition, p)| {
+                    let held = by_transition.get(transition).cloned().unwrap_or_default();
+                    (p.to_string(), held)
+                })
+                .collect(),
         }
     }
 }
@@ -135,12 +127,11 @@ impl InvNoObservedErrors {
         let unallowed = |p: &String, held: &std::collections::BTreeSet<String>| {
             !is_an_armed_write_refusal(p, held) && !is_irohs_refused_redundant_path_close(p)
         };
-        let held_when_carried = &observed.held_when_carried | held;
         let carried: Vec<String> = observed
             .carried
             .iter()
-            .filter(|p| unallowed(p, &held_when_carried))
-            .map(|p| format!("{CARRIED}: {p}"))
+            .filter(|(p, held_then)| unallowed(p, &(held_then | held)))
+            .map(|(p, _)| format!("{CARRIED}: {p}"))
             .collect();
         let fresh: Vec<String> = observed
             .problems
@@ -183,11 +174,10 @@ mod tests {
     /// of these tests fell into).
     struct FixtureProblems(Vec<String>);
     impl ObservedProblems for FixtureProblems {
-        fn observed_problems(&self, held: &std::collections::BTreeSet<String>) -> Observed {
+        fn observed_problems(&self, _: &std::collections::BTreeSet<String>) -> Observed {
             Observed {
                 problems: self.0.clone(),
                 carried: Vec::new(),
-                held_when_carried: held.clone(),
             }
         }
     }

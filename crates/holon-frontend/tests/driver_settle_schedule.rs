@@ -1666,6 +1666,24 @@ fn every_owed_driver_settles_on_found_cases() {
                 Step::ReleaseWorkers,
             ],
         ),
+        // A props-only template replaced by a builder that is not props-only.
+        case_of(
+            [
+                one_flat(Template::Content),
+                one_flat(Template::Content),
+                one_flat(Template::Content),
+            ]
+            .concat(),
+            vec![
+                Step::HoldWorkers,
+                upsert(0, 0, 0),
+                Step::ReleaseWorkers,
+                Step::SetTemplate {
+                    view: 0,
+                    template: Template::Status,
+                },
+            ],
+        ),
     ];
     run_found(&found);
 }

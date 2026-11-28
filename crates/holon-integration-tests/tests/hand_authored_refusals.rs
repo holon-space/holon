@@ -194,11 +194,10 @@ impl RefCopies for ArmedRef {
 struct Logged(Vec<String>);
 
 impl ObservedProblems for Logged {
-    fn observed_problems(&self, held: &BTreeSet<String>) -> Observed {
+    fn observed_problems(&self, _: &BTreeSet<String>) -> Observed {
         Observed {
             problems: self.0.clone(),
             carried: Vec::new(),
-            held_when_carried: held.clone(),
         }
     }
 }

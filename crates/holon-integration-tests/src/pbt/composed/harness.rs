@@ -1050,6 +1050,9 @@ impl<S: ComposedSlice> ComposedSut<S> {
         wedge: std::time::Duration,
         settle: impl for<'a> FnOnce(&'a S::Handle, &'a CapMap) -> SettleFuture<'a>,
     ) -> Self {
+        // Before a reboot's shutdown, so what the shutdown and the boot log is
+        // this transition's own.
+        crate::test_tracing::SpanCollector::global().open_problem_window();
         if S::is_reboot(&transition) {
             return sut.rebooted(ref_state, &transition);
         }
@@ -1887,7 +1890,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
         };
         self.rt
             .block_on(S::settle_after_apply(&self.handle, &self.caps));
-        crate::test_tracing::SpanCollector::global().reset_transition();
+        crate::test_tracing::SpanCollector::global().open_problem_window();
         let held = holon_pbt_core::capabilities::RefCopies::write_held(ref_state).files;
         if let InvariantResult::Fail(text) =
             super::observed_errors::InvNoObservedErrors::judge(&*observed, &held)
