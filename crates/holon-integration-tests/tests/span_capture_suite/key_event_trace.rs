@@ -164,8 +164,8 @@ pub(super) async fn descends(
 }
 
 /// As [`descends`], but a consolidated pass parented to a newer interaction
-/// also counts when it links back to `root` (ruling D3.a); it then carries the
-/// newer interaction's trace id.
+/// also counts when it links back to `root`: a pass that serves several
+/// interactions has one of them as parent and links the others.
 async fn served(
     collector: &SpanCollector,
     root: &SpanData,

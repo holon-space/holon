@@ -104,8 +104,8 @@ fn a_keystroke_is_claimable_when_its_commit_wakes_the_projector_and_closes_once(
         collector.reset();
         vm.apply_local_edit(&format!("{original}k"))
             .expect("the keystroke applies");
-        drop(vm.take_cell_edit_span());
-        drop(vm);
+        // The editor stays open after the keystroke, as a frontend's does,
+        // and no frontend takes the keystroke's span.
         drop(subs);
 
         let at_wake = at_wake.lock().unwrap().clone();
@@ -143,6 +143,7 @@ fn a_keystroke_is_claimable_when_its_commit_wakes_the_projector_and_closes_once(
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
+        drop(vm);
         let named = |name: &'static str| spans.iter().filter(move |s| s.name == name);
         let interaction: Vec<&SpanData> = named(INTERACTION).collect();
         assert_eq!(interaction.len(), 1, "one keystroke, one interaction span");

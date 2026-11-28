@@ -254,9 +254,6 @@ pub struct EditorViewModel {
     /// superseded by any newer directive, and replayed by the adapter on the
     /// composition-end / focus edge via `take_pending_directive`.
     pending_directive: Option<ConvergeDirective>,
-    /// The interaction span of the last cell keystroke, for the frontend's
-    /// frame stage. Taken by [`Self::take_cell_edit_span`].
-    cell_edit_span: Option<tracing::Span>,
     /// Handle to the reaper's registry, when this editor was mounted by a
     /// frontend that births blocks from creation affordances. `None` for
     /// headless/unit editors, which have no reaper to race.
@@ -315,7 +312,6 @@ impl EditorViewModel {
             buffer: original_value,
             last_local_seq: holon_api::write_seq::WriteSeq::ZERO.get(),
             pending_directive: None,
-            cell_edit_span: None,
             ephemeral_newborns: None,
             hidden_command: None,
             restoring_to: None,
@@ -767,8 +763,9 @@ impl EditorViewModel {
         Some(directive)
     }
 
-    /// One cell keystroke: its own root interaction span, held open by the
-    /// e2e clock until the edit is visible in a block mirror.
+    /// One cell keystroke: its own root interaction span. Past this call only
+    /// its e2e clock and the projection pass that reads its commit (a child)
+    /// hold it, so it ends once the clock closes, is superseded or retires.
     fn apply_cell_edit(&mut self, new_text: &str) -> Result<()> {
         let target = self.handler.context_id();
         let interaction = tracing::info_span!(
@@ -794,13 +791,7 @@ impl EditorViewModel {
                 }
             }
         }
-        self.cell_edit_span = Some(interaction.clone());
         Ok(())
-    }
-
-    /// The interaction span of the last cell keystroke, once.
-    pub fn take_cell_edit_span(&mut self) -> Option<tracing::Span> {
-        self.cell_edit_span.take()
     }
 
     /// Apply a local edit to the CRDT (origin-tagged so the remote-delta

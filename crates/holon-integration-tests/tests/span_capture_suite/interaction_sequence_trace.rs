@@ -169,7 +169,9 @@ async fn drive(
     collector: &SpanCollector,
 ) -> Vec<Issued> {
     let services: Arc<dyn BuilderServices> = engine.clone();
-    let mut editors: HashMap<String, EditorViewModel> = HashMap::new();
+    // Editors stay open until the interactions they issued finished, as a
+    // frontend's do: no handle an editor keeps may hold a root past its close.
+    let mut editors: HashMap<String, Mutex<EditorViewModel>> = HashMap::new();
     let mut splitting: HashSet<String> = HashSet::new();
     let mut issued = Vec::new();
     let mut focus = blocks[0].clone();
@@ -184,11 +186,12 @@ async fn drive(
         }
         if !editors.contains_key(&focus) {
             let vm = open_editor(env, engine, wiring, &focus).await;
-            editors.insert(focus.clone(), vm);
+            editors.insert(focus.clone(), Mutex::new(vm));
         }
-        let vm = editors.get_mut(&focus).expect("opened above");
+        let editor = editors.get_mut(&focus).expect("opened above");
         match step {
             EditorKeyStep::Type { at, ch } => {
+                let vm = editor.get_mut().unwrap();
                 let mut text = vm.buffer().to_string();
                 text.insert(at.byte_in(&text), ch);
                 match wiring {
@@ -203,7 +206,6 @@ async fn drive(
                     }
                     Wiring::Cell => {
                         vm.apply_local_edit(&text).expect("the keystroke applies");
-                        drop(vm.take_cell_edit_span());
                         issued.push(Issued {
                             root: Root::CellEdit,
                             block: focus.clone(),
@@ -212,16 +214,15 @@ async fn drive(
                 }
             }
             EditorKeyStep::Enter { at } => {
-                let text = vm.buffer().to_string();
+                let text = editor.get_mut().unwrap().buffer().to_string();
                 let caret = StructuralCaret::on_plain_text(at.byte_in(&text));
                 let split = structural_block_action(EditorKey::Enter, &focus, caret)
                     .expect("Enter is a split");
-                let vm = Mutex::new(editors.remove(&focus).expect("opened above"));
                 splitting.insert(focus.clone());
                 match wiring {
                     Wiring::SetField => {
                         let splits = issued.iter().filter(|i| i.root == Root::Split).count() + 1;
-                        dispatch_structural_key(&vm, &services, &text, split);
+                        dispatch_structural_key(editor, &services, &text, split);
                         issued.push(Issued {
                             root: Root::Split,
                             block: focus.clone(),
@@ -244,6 +245,7 @@ async fn drive(
         }
     }
     settled(collector, &issued).await;
+    drop(editors);
     issued
 }
 

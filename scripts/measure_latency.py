@@ -268,13 +268,22 @@ def main():
     feed_progress_max = (0, 0)  # (present, expected) at the furthest tick
 
     roots_seen = set()
+    # Stages other than dispatch and e2e, per key action whose root the line's
+    # span context names: (action, stage) -> ms.
+    key_stage_ms = defaultdict(list)
     for line in src:
         plain = ANSI.sub("", line)
-        roots_seen.update(a for a, root in KEY_ROOTS.items() if root.search(plain))
+        context = plain.split(" holon_latency:", 1)[0]
+        roots = [a for a, root in KEY_ROOTS.items() if root.search(context)]
+        roots_seen.update(roots)
         f = parse(line)
         if not f:
             continue
         stage = f["stage"]
+        if len(roots) == 1 and stage not in ("dispatch", "e2e"):
+            v = num(f, "ms")
+            if v is not None:
+                key_stage_ms[(roots[0], stage)].append(v)
         if stage == "action_total":
             v = num(f, "total_ms")
             if v is not None:
@@ -363,9 +372,12 @@ def main():
     print(f"{'action':<14}{'stage':<10}{'n':>6}{'p50':>9}{'p95':>9}  (ms)")
     print("-" * 72)
     for action in KEY_ACTIONS:
-        for stage, by_action in (("dispatch", dispatch_by_action), ("e2e", e2e_by_action)):
-            if by_action.get(action):
-                n, p50, p95, _, _ = stats(by_action[action])
+        rows = [("dispatch", dispatch_by_action.get(action))]
+        rows += [(stage, ms) for (a, stage), ms in sorted(key_stage_ms.items()) if a == action]
+        rows.append(("e2e", e2e_by_action.get(action)))
+        for stage, ms in rows:
+            if ms:
+                n, p50, p95, _, _ = stats(ms)
                 print(f"{action:<14}{stage:<10}{n:>6}{p50:>9.1f}{p95:>9.1f}")
     unclosed = [a for a in KEY_ACTIONS if a in roots_seen and not e2e_by_action.get(a)]
     for action in unclosed:

@@ -2942,7 +2942,7 @@ impl TursoBackend {
 
         let coalesced_changes = coalesce_row_changes(raw_changes);
         // First-seen order, deduplicated: the batch is attributed to the first
-        // writer and linked to the rest (ruling D3.a). Read after coalescing:
+        // writer and linked to the rest. Read after coalescing:
         // a DELETE-then-INSERT update carries the old row's origin on its
         // delete, which names the previous writer, not this one.
         let mut origins: Vec<BatchTraceContext> = Vec::new();
