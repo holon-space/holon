@@ -484,6 +484,7 @@ impl ComposedSlice for FrontendNavigation {
     /// only the focus invariants select (the slice's payoff). No
     /// reconcile/scaffold needed.
     async fn run_report(
+        owed: crate::pbt::invariants::fixed_point::OwedProbe,
         caps: &CapMap,
         _: &IdResolver,
         _: &crate::pbt::composed::harness::BurnedPairs,
@@ -492,7 +493,11 @@ impl ComposedSlice for FrontendNavigation {
         _: &BTreeSet<EntityUri>,
         ref_state: &ReferenceState,
     ) -> RunReport {
-        run_focus_only(&composed_invariant_catalog(), caps, ref_state.clone()).await
+        crate::pbt::invariants::fixed_point::with_owed_probe(
+            owed,
+            run_focus_only(&composed_invariant_catalog(), caps, ref_state.clone()),
+        )
+        .await
     }
 }
 

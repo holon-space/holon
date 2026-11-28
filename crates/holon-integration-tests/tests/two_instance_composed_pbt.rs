@@ -297,9 +297,9 @@ fn both_sharing_invariants_are_selected_and_run() {
         (caps, handle, scaffold, resolver)
     });
 
-    let report = rt.block_on(holon_integration_tests::pbt::invariants::fixed_point::with_owed_probe(
-        <TwoInstanceE2E as holon_integration_tests::pbt::composed::harness::ComposedSlice>::owed_probe(&handle),
+    let report = rt.block_on(
         <TwoInstanceE2E as holon_integration_tests::pbt::composed::harness::ComposedSlice>::run_report(
+            <TwoInstanceE2E as holon_integration_tests::pbt::composed::harness::ComposedSlice>::owed_probe(&handle),
             &caps,
             &resolver,
             &Default::default(),
@@ -308,7 +308,7 @@ fn both_sharing_invariants_are_selected_and_run() {
             &scaffold,
             &ref_state,
         ),
-    ));
+    );
     let ran = report.ran_ids();
     for id in ["inv-two-instance-convergence", "inv-boundary-respected"] {
         assert!(

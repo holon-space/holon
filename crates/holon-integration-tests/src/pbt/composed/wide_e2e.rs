@@ -3180,17 +3180,15 @@ mod tests {
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (caps, _handle, scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            let report = <WideE2E as ComposedSlice>::run_report(
                 owed_probe_of(&_handle),
-                <WideE2E as ComposedSlice>::run_report(
-                    &caps,
-                    &resolver,
-                    &BurnedPairs::new(),
-                    &std::collections::BTreeSet::new(),
-                    0,
-                    &scaffold,
-                    &ref_state,
-                ),
+                &caps,
+                &resolver,
+                &BurnedPairs::new(),
+                &std::collections::BTreeSet::new(),
+                0,
+                &scaffold,
+                &ref_state,
             )
             .await;
             assert!(
@@ -3647,17 +3645,15 @@ mod tests {
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (caps, _handle, scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            let report = <WideE2E as ComposedSlice>::run_report(
                 owed_probe_of(&_handle),
-                <WideE2E as ComposedSlice>::run_report(
-                    &caps,
-                    &resolver,
-                    &BurnedPairs::new(),
-                    &std::collections::BTreeSet::new(),
-                    0,
-                    &scaffold,
-                    &ref_state,
-                ),
+                &caps,
+                &resolver,
+                &BurnedPairs::new(),
+                &std::collections::BTreeSet::new(),
+                0,
+                &scaffold,
+                &ref_state,
             )
             .await;
             assert!(
@@ -3908,17 +3904,15 @@ mod tests {
                  that mode's `set_field(\"content\")` write path"
             );
 
-            let report = crate::pbt::invariants::fixed_point::with_owed_probe(
+            let report = <WideE2E as ComposedSlice>::run_report(
                 owed_probe_of(&_handle),
-                <WideE2E as ComposedSlice>::run_report(
-                    &caps,
-                    &resolver,
-                    &BurnedPairs::new(),
-                    &std::collections::BTreeSet::new(),
-                    0,
-                    &scaffold,
-                    &oracle,
-                ),
+                &caps,
+                &resolver,
+                &BurnedPairs::new(),
+                &std::collections::BTreeSet::new(),
+                0,
+                &scaffold,
+                &oracle,
             )
             .await;
             assert!(

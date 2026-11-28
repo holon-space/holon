@@ -98,6 +98,8 @@ use proptest_state_machine::StateMachineTest;
 use crate::pbt::composed::composed_invariant_catalog;
 use crate::pbt::composed::subsystem_seed::run_with_seeded_ref;
 use crate::pbt::hand_authored::CheckScope;
+use crate::pbt::invariants::fixed_point::OwedProbe;
+use crate::pbt::invariants::fixed_point::with_owed_probe;
 use crate::pbt::is_synthetic_ref_id;
 use crate::pbt::op_write_cap::IdResolver;
 use crate::pbt::reference_state::ReferenceState;
@@ -456,7 +458,7 @@ pub trait ComposedSlice: 'static {
     }
 
     /// The owed work every invariant body's fixed point waits for.
-    fn owed_probe(handle: &Self::Handle) -> crate::pbt::invariants::fixed_point::OwedProbe;
+    fn owed_probe(handle: &Self::Handle) -> OwedProbe;
 
     /// Settle after a transition's write before reading the projections.
     /// Default: a flat `sleep(SETTLE)` (correct for a synchronous store,
@@ -519,7 +521,9 @@ pub trait ComposedSlice: 'static {
     /// scaffold, and run the full catalog via `run_with_seeded_ref`. A
     /// focus-only slice (nav) overrides this to a `RefFocus`-only
     /// `run_selected` over the raw oracle (no minting, no scaffold).
+    #[allow(clippy::too_many_arguments)]
     async fn run_report(
+        owed: OwedProbe,
         caps: &CapMap,
         resolver: &IdResolver,
         burned: &BurnedPairs,
@@ -529,6 +533,7 @@ pub trait ComposedSlice: 'static {
         ref_state: &ReferenceState,
     ) -> RunReport {
         catalog_report(
+            owed,
             &composed_invariant_catalog(),
             caps,
             resolver,
@@ -546,6 +551,7 @@ pub trait ComposedSlice: 'static {
 /// [`ComposedSlice::run_report`]'s default over any part of the catalog.
 #[allow(clippy::too_many_arguments)]
 async fn catalog_report(
+    owed: OwedProbe,
     catalog: &[Box<dyn CapInvariant>],
     caps: &CapMap,
     resolver: &IdResolver,
@@ -590,7 +596,7 @@ async fn catalog_report(
     {
         m.freeze_for_check(resolved.get());
     }
-    run_with_seeded_ref(catalog, caps, resolved).await
+    with_owed_probe(owed, run_with_seeded_ref(catalog, caps, resolved)).await
 }
 
 /// Drive one MASKED transition through the fire-and-forget door and prove the
@@ -1622,19 +1628,16 @@ impl<S: ComposedSlice> ComposedSut<S> {
     pub fn run_report_now(&self, ref_state: &ReferenceState) -> RunReport {
         (self.settle)();
         let unmodeled = self.unmodeled_ids();
-        self.rt
-            .block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
-                S::owed_probe(&self.handle),
-                S::run_report(
-                    &self.caps,
-                    &self.resolver,
-                    &self.burned,
-                    &self.redo_burned,
-                    self.unheld_history.by_current_database,
-                    &unmodeled,
-                    ref_state,
-                ),
-            ))
+        self.rt.block_on(S::run_report(
+            S::owed_probe(&self.handle),
+            &self.caps,
+            &self.resolver,
+            &self.burned,
+            &self.redo_burned,
+            self.unheld_history.by_current_database,
+            &unmodeled,
+            ref_state,
+        ))
     }
 
     /// The number of blocks the SUT store currently holds (the same
@@ -1895,6 +1898,7 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
         );
         let Some(report) = Self::judge(self, ref_state, |sut, unmodeled| {
             let mut report = sut.rt.block_on(catalog_report(
+                <super::wide_e2e::WideE2E as ComposedSlice>::owed_probe(&sut.handle),
                 &catalog,
                 &sut.caps,
                 &sut.resolver,
@@ -1931,6 +1935,7 @@ impl ComposedSut<super::wide_e2e::WideE2E> {
     pub fn judge_problems(&self, ref_state: &ReferenceState) -> Result<(), String> {
         let catalog = vec![super::invariants::observed_errors::wire()];
         let report = self.rt.block_on(catalog_report(
+            <super::wide_e2e::WideE2E as ComposedSlice>::owed_probe(&self.handle),
             &catalog,
             &self.caps,
             &self.resolver,
@@ -2038,19 +2043,16 @@ impl<S: ComposedSlice> StateMachineTest for ComposedSut<S> {
 
     fn check_invariants(sut: &Self, ref_state: &ReferenceState) {
         let Some(report) = Self::judge(sut, ref_state, |sut, unmodeled| {
-            sut.rt
-                .block_on(crate::pbt::invariants::fixed_point::with_owed_probe(
-                    S::owed_probe(&sut.handle),
-                    S::run_report(
-                        &sut.caps,
-                        &sut.resolver,
-                        &sut.burned,
-                        &sut.redo_burned,
-                        sut.unheld_history.by_current_database,
-                        unmodeled,
-                        ref_state,
-                    ),
-                ))
+            sut.rt.block_on(S::run_report(
+                S::owed_probe(&sut.handle),
+                &sut.caps,
+                &sut.resolver,
+                &sut.burned,
+                &sut.redo_burned,
+                sut.unheld_history.by_current_database,
+                unmodeled,
+                ref_state,
+            ))
         }) else {
             return;
         };
