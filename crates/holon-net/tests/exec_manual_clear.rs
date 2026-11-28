@@ -198,9 +198,11 @@ impl Run {
             Op::Job(i, outcome) => {
                 let s = SUBJECTS[i];
                 let result = match outcome {
-                    Outcome::Done => {
-                        EffectResult::Done(vec![Output::new("Job", &Subject::new(s), Content::new())])
-                    }
+                    Outcome::Done => EffectResult::Done(vec![Output::new(
+                        "Job",
+                        &Subject::new(s),
+                        Content::new(),
+                    )]),
                     Outcome::Failed => EffectResult::Failed(Cause::definite("gate exit 1")),
                     Outcome::Unknown => EffectResult::Unknown(Cause::definite("gate killed")),
                 };
@@ -216,7 +218,11 @@ impl Run {
             Op::HandoffResult(i, ok) => {
                 let s = SUBJECTS[i];
                 let result = if ok {
-                    EffectResult::Done(vec![Output::new("Waiting", &Subject::new(s), Content::new())])
+                    EffectResult::Done(vec![Output::new(
+                        "Waiting",
+                        &Subject::new(s),
+                        Content::new(),
+                    )])
                 } else {
                     EffectResult::Failed(Cause::definite("handoff exit 1"))
                 };
@@ -367,13 +373,7 @@ fn fixed() -> Vec<(&'static str, Vec<Op>)> {
         ),
         (
             "writes and ticks keep a mark",
-            vec![
-                Enqueue(0),
-                Job(0, Failed),
-                Enqueue(0),
-                Agent(0),
-                Tick,
-            ],
+            vec![Enqueue(0), Job(0, Failed), Enqueue(0), Agent(0), Tick],
         ),
     ]
 }
