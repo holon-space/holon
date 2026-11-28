@@ -24,6 +24,7 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_integration_tests::test_tracing::check_roots_released;
 use opentelemetry::trace::SpanId;
 use opentelemetry_sdk::trace::SpanData;
 
@@ -92,7 +93,7 @@ async fn until(
 ) -> Vec<SpanData> {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let spans = collector.finished_spans();
+        let spans = collector.poll_finished_spans();
         if spans.iter().any(&what) {
             return spans;
         }
@@ -108,27 +109,38 @@ async fn until(
     }
 }
 
-/// The one key-event root of `key` on `block`, once it has finished.
+/// The one key-event root of `key` on `block`, once it has finished, no later
+/// than its release (see `check_roots_released`).
 async fn key_root(collector: &SpanCollector, key: &str, block: &str) -> SpanData {
     let is_root = |s: &SpanData| {
         s.name == KEY
             && attr(s, "key").as_deref() == Some(key)
             && attr(s, "block").as_deref() == Some(block)
     };
-    let spans = until(collector, &format!("`{key}` key event on {block}"), is_root).await;
-    let roots: Vec<&SpanData> = spans.iter().filter(|s| is_root(s)).collect();
-    let [root] = roots.as_slice() else {
-        panic!(
-            "one `{key}` key event on {block} must open exactly one `{KEY}` span, got {}",
-            roots.len()
+    let label = format!("`{key}` key event on {block}");
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let spans = until(collector, &label, is_root).await;
+        let roots: Vec<&SpanData> = spans.iter().filter(|s| is_root(s)).collect();
+        let [root] = roots.as_slice() else {
+            panic!(
+                "one `{key}` key event on {block} must open exactly one `{KEY}` span, got {}",
+                roots.len()
+            );
+        };
+        assert_eq!(
+            root.parent_span_id,
+            SpanId::INVALID,
+            "the key event is a root"
         );
-    };
-    assert_eq!(
-        root.parent_span_id,
-        SpanId::INVALID,
-        "the key event is a root"
-    );
-    (*root).clone()
+        let keys: Vec<&SpanData> = spans.iter().filter(|s| s.name == KEY).collect();
+        let released = check_roots_released(&spans, &keys);
+        if released.is_ok() {
+            return (*root).clone();
+        }
+        assert!(Instant::now() < deadline, "{label}: {released:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// The names up `span`'s finished parent chain, ending in `?` when a parent

@@ -33,6 +33,7 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_integration_tests::test_tracing::check_roots_released;
 use opentelemetry::trace::SpanId;
 use opentelemetry_sdk::trace::SpanData;
 use proptest::test_runner::Config as ProptestConfig;
@@ -326,8 +327,9 @@ async fn open_editor(
     }
 }
 
-/// The finished interaction roots, once every issued one has finished. A root
-/// finishes when its clock is gone: closed, superseded or failed.
+/// The finished spans, once every issued root has finished, no later than its
+/// release (see `check_roots_released`). A root finishes when its clock is
+/// gone: closed, superseded or failed.
 async fn settled(collector: &SpanCollector, issued: &[Issued]) -> Vec<SpanData> {
     let mut want: HashMap<&Issued, usize> = HashMap::new();
     for i in issued {
@@ -335,17 +337,22 @@ async fn settled(collector: &SpanCollector, issued: &[Issued]) -> Vec<SpanData> 
     }
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let spans = collector.finished_spans();
+        let spans = collector.poll_finished_spans();
         let mut have: HashMap<Issued, usize> = HashMap::new();
         for root in spans.iter().filter_map(issued_of) {
             *have.entry(root).or_default() += 1;
         }
+        let mut released = Err("not every issued root finished".to_string());
         if want.iter().all(|(i, n)| have.get(*i) == Some(n)) {
-            return spans;
+            let roots: Vec<&SpanData> = spans.iter().filter(|s| issued_of(s).is_some()).collect();
+            released = check_roots_released(&spans, &roots);
+            if released.is_ok() {
+                return spans;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "issued interactions {want:?} never all finished; finished roots {have:?}"
+            "issued interactions {want:?} never all finished and released ({released:?}); finished roots {have:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

@@ -12,6 +12,7 @@ crates/holon-integration-tests/tests/span_capture_suite/interaction_sequence_tra
 crates/holon-integration-tests/tests/span_capture_suite/key_event_trace.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/span_capture_suite/key_event_trace.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/span_capture_suite/key_event_trace.rs	liveness	Instant::now() < deadline,
+crates/holon-integration-tests/tests/span_capture_suite/key_event_trace.rs	liveness	assert!(Instant::now() < deadline, "{label}: {released:?}");
 crates/holon/src/api/action_watcher.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon/src/api/backend_engine.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon/src/api/holon_rule_watcher.rs	liveness	std::time::Instant::now() < deadline,

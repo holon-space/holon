@@ -822,13 +822,22 @@ fn a_window_keystroke_is_one_key_trace_with_its_local_echo_frame() {
                 .update(cx, |_, window, cx| window.simulate_next_frame(cx))
                 .expect("deliver the next frame")
         });
-        let finished = spans.finished_spans();
-        if finished.iter().any(|s| s.name == "interaction.key") {
-            break finished;
+        let finished = spans.poll_finished_spans();
+        let keys: Vec<_> = finished
+            .iter()
+            .filter(|s| s.name == "interaction.key")
+            .collect();
+        let mut released = Err("the root is open".to_string());
+        if !keys.is_empty() {
+            released =
+                holon_integration_tests::test_tracing::check_roots_released(&finished, &keys);
+            if released.is_ok() {
+                break finished;
+            }
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the keystroke's interaction.key root never closed; finished: {:?}; pending clocks: {:?}",
+            "the keystroke's interaction.key root never closed and released ({released:?}); finished: {:?}; pending clocks: {:?}",
             finished
                 .iter()
                 .map(|s| s.name.as_ref())

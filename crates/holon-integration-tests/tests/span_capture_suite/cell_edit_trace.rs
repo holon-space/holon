@@ -19,6 +19,7 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_integration_tests::test_tracing::check_roots_released;
 use holon_loro::loro_document_store::DocScope;
 use opentelemetry_sdk::trace::SpanData;
 
@@ -132,13 +133,18 @@ fn a_keystroke_is_claimable_when_its_commit_wakes_the_projector_and_closes_once(
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let spans = loop {
-            let spans = collector.finished_spans();
-            if spans.iter().any(|s| s.name == INTERACTION) {
-                break spans;
+            let spans = collector.poll_finished_spans();
+            let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == INTERACTION).collect();
+            let mut released = Err("the root is open".to_string());
+            if !roots.is_empty() {
+                released = check_roots_released(&spans, &roots);
+                if released.is_ok() {
+                    break spans;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "the keystroke's interaction span never closed: no e2e close. Spans: {:?}",
+                "the keystroke's interaction span never closed and released ({released:?}). Spans: {:?}",
                 spans.iter().map(|s| &s.name).collect::<Vec<_>>()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;

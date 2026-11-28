@@ -799,6 +799,9 @@ impl PassClaim {
     /// the sink under the pass's trace, so its clock waits for that trace
     /// too. Call it before the pass writes the sink.
     pub fn link(&mut self, pass: &tracing::Span, committed: &[tracing::Span]) {
+        // The pass span holds its parent; a clone here would hold every claimed
+        // root until the pass returns, past the close that releases it.
+        self.claim.spans.clear();
         self.claim.linked = committed
             .iter()
             .filter_map(|span| interaction_of(span.clone()))
@@ -833,7 +836,19 @@ impl PassClaim {
             PENDING_LEN.store(registry.len(), Ordering::Release);
         }
         drop(registry);
-        for r in retired {
+        for mut r in retired {
+            // As in `rows_delivered`: the event follows the drop of this
+            // registry's handles on the root.
+            if let Some(span) = r.span.take() {
+                let _retired = tracing::info_span!(
+                    parent: &span,
+                    "interaction.retired",
+                    action = %r.clock.action,
+                    block = %r.clock.target,
+                    reason = r.reason.as_str(),
+                )
+                .entered();
+            }
             tracing::info!(
                 target: "holon_latency",
                 stage = "e2e_retired",
@@ -844,16 +859,6 @@ impl PassClaim {
                 reason = r.reason.as_str(),
                 "an interaction's projection changed nothing visible on its block",
             );
-            if let Some(span) = &r.span {
-                let _retired = tracing::info_span!(
-                    parent: span,
-                    "interaction.retired",
-                    action = %r.clock.action,
-                    block = %r.clock.target,
-                    reason = r.reason.as_str(),
-                )
-                .entered();
-            }
         }
     }
 }
@@ -1395,7 +1400,21 @@ pub fn rows_delivered<'a>(
         disclose_expired(&e);
     }
     let delivery_batch = DELIVERY_BATCH.fetch_add(1, Ordering::Relaxed) + 1;
-    for c in closed {
+    for mut c in closed {
+        // The event follows the drop of this registry's handles on the root,
+        // so a reader that saw it knows the registry no longer holds it.
+        if let Some(interaction) = c.span.take() {
+            let _visible = tracing::info_span!(
+                parent: &interaction,
+                "interaction.visible",
+                action = %c.action,
+                source,
+                block = %c.target,
+                ms = c.ms,
+                superseded = c.superseded.ages_ms().len(),
+            )
+            .entered();
+        }
         // End-to-end (interaction -> PROJECTION-VISIBLE): closes on the tokio
         // CDC actor the moment the batch is applied to the reactive mirror —
         // NOT at GPU frame-present (see the module-level "SLO endpoint"
@@ -1430,18 +1449,6 @@ pub fn rows_delivered<'a>(
             feed = feed.id(),
             "holon_latency",
         );
-        if let Some(interaction) = &c.span {
-            let _visible = tracing::info_span!(
-                parent: interaction,
-                "interaction.visible",
-                action = %c.action,
-                source,
-                block = %c.target,
-                ms = c.ms,
-                superseded = c.superseded.ages_ms().len(),
-            )
-            .entered();
-        }
     }
 }
 

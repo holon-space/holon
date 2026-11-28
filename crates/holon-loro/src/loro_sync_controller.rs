@@ -2041,6 +2041,9 @@ impl LoroProjection {
             None => tracing::info_span!("loro.projection_pass", mode),
         };
         claim.link(&pass, &committed);
+        // The pass span holds its parent; the commit spans must not hold
+        // their roots past the pass.
+        drop(committed);
         self.apply_ops(ops, t0, snapshot_ms, after_len, before_len, mode, reason)
             .instrument(pass)
             .await?;

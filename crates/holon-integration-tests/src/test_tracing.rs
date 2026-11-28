@@ -919,7 +919,18 @@ impl SpanCollector {
             .clone()
     }
 
-    /// Count spans whose name exactly matches.
+    /// [`Self::finished_spans`], noting for [`check_roots_released`] the
+    /// poll that first saw each span.
+    pub fn poll_finished_spans(&self) -> Vec<SpanData> {
+        let spans = self.finished_spans();
+        let poll = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut seen = FIRST_SEEN.lock().expect("first-seen map poisoned");
+        for s in &spans {
+            seen.entry(s.span_context.span_id()).or_insert(poll);
+        }
+        spans
+    }
+
     pub fn count_spans(&self, name: &str) -> usize {
         self.finished_spans()
             .iter()
@@ -2220,4 +2231,123 @@ mod background_write_tests {
         assert_eq!(writes, ["UPDATE block SET content = ? WHERE id = ?"]);
         assert_eq!(metrics.integration_status_write_count, 1);
     }
+}
+
+/// The stages that hold an interaction root while they run: the projection
+/// pass that claimed it, the focus move of an Enter, the frame that draws the
+/// local echo.
+pub const ROOT_HOLDERS: [&str; 3] = [
+    "loro.projection_pass",
+    "interaction.focus_new_block",
+    "editor.local_echo_frame",
+];
+
+static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The poll of [`SpanCollector::poll_finished_spans`] that first saw each span.
+/// A span finishes when its last handle drops, which its end time does not
+/// show (that is its last exit).
+static FIRST_SEEN: std::sync::LazyLock<Mutex<HashMap<opentelemetry::trace::SpanId, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// Asserts that no handle holds an interaction root past its release: each of
+/// `roots` (all finished) was first seen finished by the first poll that had
+/// seen both the latency registry let it go and every span under it end.
+/// `Err` names a release whose carrying span has not finished yet: poll again.
+///
+/// The registry lets a root go with the `holon_latency` `e2e` event of its
+/// `interaction.visible` close (the event follows the drop, and the batch span
+/// that carries it ends later), or with its `interaction.retired` close, or,
+/// for a superseded root, with the `e2e` event of a later root of the same name
+/// on its block. The stages of [`ROOT_HOLDERS`] under the root hold it until
+/// they end; no other handle may. Every span must come from
+/// [`SpanCollector::poll_finished_spans`].
+pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(), String> {
+    let seen = FIRST_SEEN.lock().expect("first-seen map poisoned");
+    let at = |s: &SpanData| -> usize {
+        *seen
+            .get(&s.span_context.span_id())
+            .unwrap_or_else(|| panic!("{} was never polled", s.name))
+    };
+    let under = |root: &SpanData| -> Vec<&SpanData> {
+        let mut ids = vec![root.span_context.span_id()];
+        let mut found: Vec<&SpanData> = Vec::new();
+        loop {
+            let before = found.len();
+            for s in spans {
+                let id = s.span_context.span_id();
+                if ids.contains(&s.parent_span_id) && !ids.contains(&id) {
+                    ids.push(id);
+                    found.push(s);
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    };
+    let close = |root: &SpanData, name: &str| -> Option<&SpanData> {
+        under(root).into_iter().find(|s| s.name == name)
+    };
+    let e2e_event_at = |visible: &SpanData| -> Result<usize, String> {
+        let key = ["action", "block", "ms"].map(|k| span_attr(visible, k));
+        spans
+            .iter()
+            .filter(|carrier| {
+                carrier.events.events.iter().any(|e| {
+                    let has = |k: &str, v: Option<&str>| {
+                        e.attributes
+                            .iter()
+                            .any(|kv| kv.key.as_str() == k && Some(kv.value.as_str().as_ref()) == v)
+                    };
+                    has("stage", Some("e2e"))
+                        && has("action", key[0].as_deref())
+                        && has("block", key[1].as_deref())
+                        && has("ms", key[2].as_deref())
+                })
+            })
+            .map(&at)
+            .max()
+            .ok_or_else(|| format!("no finished span carries the e2e event of {key:?} yet"))
+    };
+    for root in roots {
+        let released = if let Some(visible) = close(root, "interaction.visible") {
+            e2e_event_at(visible)?
+        } else if let Some(retired) = close(root, "interaction.retired") {
+            at(retired)
+        } else {
+            let mut by_later = Vec::new();
+            for later in roots.iter().filter(|later| {
+                later.name == root.name
+                    && later.start_time > root.start_time
+                    && span_attr(later, "block") == span_attr(root, "block")
+            }) {
+                if let Some(visible) = close(later, "interaction.visible") {
+                    by_later.push(e2e_event_at(visible)?);
+                }
+            }
+            *by_later.iter().min().ok_or_else(|| {
+                format!(
+                    "{} on {:?} has no close, no retire, and no finished later root that supersedes it",
+                    root.name,
+                    span_attr(root, "block")
+                )
+            })?
+        };
+        let due = under(root)
+            .into_iter()
+            .filter(|s| ROOT_HOLDERS.contains(&s.name.as_ref()))
+            .map(&at)
+            .fold(released, usize::max);
+        // One poll of grace: the root closes just after its last holder stage
+        // is exported.
+        assert!(
+            at(root) <= due + 1,
+            "{} on {:?} finished {} polls after its release and the end of every span under it: a handle holds it past its close",
+            root.name,
+            span_attr(root, "block"),
+            at(root) - due - 1
+        );
+    }
+    Ok(())
 }
