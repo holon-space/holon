@@ -10171,6 +10171,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "indexmap 2.14.2",
+ "proptest 1.11.0",
  "serde",
  "serde_json",
  "serde_yaml",

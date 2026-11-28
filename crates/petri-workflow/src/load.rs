@@ -92,6 +92,9 @@ pub fn net_def<V: Clone + PartialEq + fmt::Debug>(
         })?;
         net = net.transition(t);
     }
+    for spec in file.probes.values() {
+        net = net.probed(&spec.facts_into);
+    }
     Ok(net)
 }
 
@@ -117,6 +120,9 @@ fn transition<V: Clone + PartialEq + fmt::Debug>(
     };
     let mut t =
         TransitionDef::new(name, trigger(spec.trigger), logic.bind, body).priority(spec.priority);
+    if let Some(effect) = &spec.effect {
+        t = t.effect(effect);
+    }
     for place in &spec.consumes {
         t = t.consumes(place);
     }

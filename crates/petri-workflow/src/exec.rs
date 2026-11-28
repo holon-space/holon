@@ -309,6 +309,9 @@ pub struct TransitionDef<V> {
     /// the input the body sees. Its reads are the firing's read trace.
     pub bind: Read<V>,
     pub body: Body<V>,
+    /// The name of the effect descriptor an effectful body runs, when the net
+    /// file declared one.
+    pub effect: Option<Arc<str>>,
     /// Outputs into these places are facts about the outside world: they
     /// commit even when the inputs are stale.
     pub facts: Vec<Place>,
@@ -334,6 +337,7 @@ impl<V: Clone + PartialEq + fmt::Debug> TransitionDef<V> {
             priority: 0,
             bind,
             body,
+            effect: None,
             facts: Vec::new(),
             on_failure: None,
             on_timeout: None,
@@ -401,6 +405,16 @@ impl<V: Clone + PartialEq + fmt::Debug> TransitionDef<V> {
         self
     }
 
+    pub fn effect(mut self, name: &str) -> Self {
+        assert!(
+            matches!(self.body, Body::Effectful(_)),
+            "transition '{}' names effect '{name}' but its body is pure",
+            self.name
+        );
+        self.effect = Some(Arc::from(name));
+        self
+    }
+
     fn running(&self) -> Place {
         Place::running(&self.name)
     }
@@ -442,6 +456,8 @@ pub struct NetDef<V> {
     asks: BTreeMap<Arc<str>, Ask>,
     /// The places [`NetDef::check`] declares for the executor's own markers.
     owned: BTreeSet<Place>,
+    /// The places a probe of the net file puts its facts into.
+    probed: BTreeSet<Place>,
     /// The latest `now` whose every timer deadline fits i64 nanoseconds, the
     /// form a deadline is stored in; set by [`NetDef::check`].
     last_now: Duration,
@@ -455,6 +471,7 @@ impl<V: Clone + PartialEq + fmt::Debug> NetDef<V> {
             transitions: Vec::new(),
             asks: BTreeMap::new(),
             owned: BTreeSet::new(),
+            probed: BTreeSet::new(),
             last_now: Duration::ZERO,
         }
     }
@@ -551,6 +568,36 @@ impl<V: Clone + PartialEq + fmt::Debug> NetDef<V> {
     pub fn ask(mut self, work: &str, ask: Ask) -> Self {
         self.asks.insert(Arc::from(work), ask);
         self
+    }
+
+    /// Declares that a probe puts its facts into `place`.
+    pub fn probed(mut self, place: &str) -> Self {
+        assert!(
+            self.places.contains_key(place),
+            "a probe puts into place '{place}', which the net does not declare"
+        );
+        self.probed.insert(Place::new(place));
+        self
+    }
+
+    /// The declared places, for readers of the net's shape.
+    pub fn places(&self) -> &BTreeMap<Place, PlaceDef<V>> {
+        &self.places
+    }
+
+    /// The transitions in declaration order, for readers of the net's shape.
+    pub fn transitions(&self) -> &[TransitionDef<V>] {
+        &self.transitions
+    }
+
+    /// The asks, keyed by their work transition.
+    pub fn asks(&self) -> &BTreeMap<Arc<str>, Ask> {
+        &self.asks
+    }
+
+    /// The places a probe puts its facts into.
+    pub fn probed_places(&self) -> &BTreeSet<Place> {
+        &self.probed
     }
 
     /// The `answered` place when `transition` is the work of an ask.

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check every write-back, settle, reader-isolation, work-runtime and keystroke spec with TLC, and the Quint model.
+First regenerate every generated module from its net file and fail on any
+difference from the checked-in module.
 
 Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out DIR] [--if-touched FILE]
 
 With --if-touched FILE (changed paths, one per line) the specs run only when a
-path is a file named by a `Models:` comment of a spec or lies in this folder;
+path is a file named by a `Models:` comment of a spec,
+a net file, a source of the net-to-TLA+ generator, or lies in this folder;
 otherwise it prints `SKIP: no modelled file touched` and exits 0.
 
 Each spec is checked once per shared property (SettleProperties.tla) and the
@@ -19,16 +22,18 @@ target/model-checking/ (checksum pinned) and Quint is installed there by npm.
 
 Exit codes:
   0  every outcome is the expected one
-  1  an outcome differs from EXPECTED (a green spec violates, a red one holds)
+  1  an outcome differs from EXPECTED (a green spec violates, a red one holds),
+     or a generated module differs from its net file's
   2  no verdict: a tool failed (missing java or jar, download, checksum, TLC or
      Quint error, unreadable log), a `Models:` anchor names a missing file or
      function, the changed-paths file is unreadable or empty, the command line
-     is wrong, or this script crashed
+     is wrong, the generator fails, a net file has no row, or this script crashed
 """
 
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import os
 import re
@@ -42,6 +47,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
 TOOLS = Path("target/model-checking")
 JAR_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
@@ -190,6 +196,27 @@ def with_witnesses(spec, rows):
             out.setdefault(witness, ("INVARIANT", True, f"witness of {prop}"))
     return out
 
+# net file -> (shape module, environment module, behaviour module): the
+# generator writes the shape and behaviour modules; the environment is by hand.
+GENERATED = {
+    "crates/holon-net/nets/work-runtime.yaml": ("WorkRuntimeShape", "WorkRuntimeEnv", "WorkRuntimeNet"),
+}
+# net file -> why no module of it is checked in
+UNGENERATED = {
+    "crates/holon-net/nets/work-runtime-replay.yaml": "no property is stated about it; the generator "
+    "PBT covers its constructs",
+}
+NETS = "crates/holon-net/nets"
+GENERATOR_SOURCES = ("crates/petri-workflow/examples/net_to_tla/", "crates/petri-workflow/tests/net_to_tla.rs",
+                     "crates/petri-workflow/src/load.rs", "crates/petri-workflow/src/file.rs")
+# config -> (property, net file, its text, the mutant text, why): the module
+# generated from the mutant net file must violate the property.
+NET_MUTANTS = {
+    "WorkRuntime_exec": ("NoJobWhileStarting", "crates/holon-net/nets/work-runtime.yaml",
+                         "    inhibits:\n    - Job\n    produces:\n    - Job\n    on_failure: Stalled\n",
+                         "    produces:\n    - Job\n    on_failure: Stalled\n",
+                         "StartJob without its inhibitor arc on Job"),
+}
 # liveness config -> (property, what the module lacks, the generated module
 # without what the property promises): on that module TLC must find the
 # property violated.
@@ -425,6 +452,10 @@ def touch_reason(changed_file: Path) -> str:
     for path in changed:
         if path.startswith(folder):
             return f"RUN: {path} is in {folder}"
+        if path.startswith(NETS + "/"):
+            return f"RUN: {path} is a net file"
+        if path.startswith(GENERATOR_SOURCES):
+            return f"RUN: {path} is a source of the net-to-TLA+ generator"
         for a in sorted(anchors):
             if a.path == path:
                 return f"RUN: {path} is modelled by {a.spec}:{a.line} ({a.function})"
@@ -560,6 +591,109 @@ def check_work_runtime(jar, out, numbers):
                   f"{numbers[f'{key}.seconds']} s, log {log}", flush=True)
             if violated != expect_violated:
                 mismatches.append(f"{key}: {numbers[f'{key}.result']}, expected the other")
+    return mismatches
+
+
+def cargo(args, log, env_extra=None):
+    """Runs cargo in this repository; a failure is a ToolError naming the log."""
+    cmd = ["nice", "cargo", *args]
+    with open(log, "w") as f:
+        f.write(f"CMD: {' '.join(cmd)}\n")
+        f.flush()
+        code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO,
+                              env=dict(os.environ, **(env_extra or {}))).returncode
+    if code != 0:
+        raise ToolError(f"{log}: cargo exit {code}")
+
+
+def generator(out):
+    """The built net-to-TLA+ generator of this repository."""
+    log = out / "generator-build.log"
+    cargo(["build", "--locked", "-j", "2", "-p", "petri-workflow", "--example", "net_to_tla"], log)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+    return (REPO / target / "debug/examples/net_to_tla").resolve()
+
+
+def generate(binary, root, net, modules, into):
+    """Writes the modules of `net` (a path relative to `root`) into `into`."""
+    into.mkdir(parents=True, exist_ok=True)
+    shape, env, behaviour = modules
+    done = subprocess.run([str(binary), net, shape, env, behaviour, str(into.resolve())],
+                          capture_output=True, text=True, cwd=root)
+    if done.returncode != 0:
+        raise ToolError(f"net_to_tla {net}: exit {done.returncode}: {done.stderr.strip()}")
+
+
+def check_generated(binary, root, out):
+    """Regenerates every generated module under `root` from its net file; each
+    module that differs from the checked-in one is a mismatch with its diff.
+    A net file in NETS without a row is a ToolError."""
+    nets = {p.relative_to(root).as_posix() for p in (root / NETS).glob("*.yaml")}
+    if not nets:
+        raise ToolError(f"no net file in {root / NETS}")
+    unlisted = sorted(nets - GENERATED.keys() - UNGENERATED.keys())
+    if unlisted:
+        raise ToolError(f"net files without a GENERATED or UNGENERATED row: {', '.join(unlisted)}")
+    folder = HERE.relative_to(REPO)
+    mismatches = []
+    for net, modules in GENERATED.items():
+        fresh = out / "generated" / Path(net).stem
+        generate(binary, root, net, modules, fresh)
+        for module in (modules[0], modules[2]):
+            checked_in = root / folder / f"{module}.tla"
+            old = checked_in.read_text().splitlines(keepends=True)
+            new = (fresh / f"{module}.tla").read_text().splitlines(keepends=True)
+            diff = "".join(difflib.unified_diff(old, new, f"{folder}/{module}.tla", f"generated from {net}"))
+            print(f"{module}: {'differs from' if diff else 'is'} the output for {net}", flush=True)
+            if diff:
+                regenerate = (f"cargo run -p petri-workflow --example net_to_tla -- {net} {' '.join(modules)} "
+                              f"{folder}")
+                mismatches.append(f"{module}.tla is not the generator output for {net}; regenerate with "
+                                  f"`{regenerate}`:\n{diff}")
+    return mismatches
+
+
+def check_generator_pbt(jar, out):
+    """The drawn-net property of the generator: SANY parses every module or the
+    generator names what it cannot express."""
+    log = out / "generator-pbt.log"
+    cargo(["test", "--locked", "-j", "2", "-p", "petri-workflow", "--test", "net_to_tla", "--", "--include-ignored",
+           "--test-threads", "2", "--nocapture"], log, {"TLA2TOOLS_JAR": str(jar.resolve())})
+    print(f"generator PBT: passed, log {log}", flush=True)
+
+
+def check_net_mutants(jar, binary, out, numbers):
+    mismatches = []
+    for spec, (prop, net, old, new, why) in NET_MUTANTS.items():
+        root = out / f"mutant-{spec}"
+        text = (REPO / net).read_text()
+        assert text.count(old) == 1, f"{net}: the mutated text is not there once"
+        (root / net).parent.mkdir(parents=True, exist_ok=True)
+        (root / net).write_text(text.replace(old, new))
+        specs = root / "specs"
+        specs.mkdir(exist_ok=True)
+        for tla in HERE.glob("*.tla"):
+            (specs / tla.name).write_text(tla.read_text())
+        generate(binary, root, net, GENERATED[net], specs)
+        cfg = f"{spec}-{prop}.cfg"
+        (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"INVARIANT {prop}\n")
+        log = out / f"mutant-{spec}.{prop}.log"
+        cmd = ["nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
+               "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
+               "-config", cfg, "WorkRuntime.tla"]
+        with open(log, "w") as f:
+            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
+        text = log.read_text()
+        if code == TLC_HOLDS and "No error has been found" in text:
+            verdict = "holds"
+        elif code == TLC_SAFETY and f"Invariant {prop} is violated" in text:
+            verdict = "violated"
+        else:
+            raise ToolError(f"{log}: TLC exit {code} without a verdict")
+        numbers[f"mutant-{spec}.{prop}.result"] = verdict
+        print(f"{spec}.{prop} on the net file with {why}: {verdict}, log {log}", flush=True)
+        if verdict != "violated":
+            mismatches.append(f"{spec}.{prop}: holds on the net file with {why}")
     return mismatches
 
 
@@ -764,7 +898,17 @@ def main():
     numbers = {}
     try:
         require_java()
-        mismatches = check_tlc(tla_jar(), out, numbers)
+        jar = tla_jar()
+        binary = generator(out)
+        stale = check_generated(binary, REPO, out)
+        if stale:
+            for m in stale:
+                print(f"MISMATCH: {m}")
+            sys.exit(1)
+        check_generator_pbt(jar, out)
+        mismatches = []
+        mismatches += check_net_mutants(jar, binary, out, numbers)
+        mismatches += check_tlc(jar, out, numbers)
         mismatches += check_red_test_oracles(tla_jar(), out, numbers)
         mismatches += check_invariants(tla_jar(), out, numbers)
         mismatches += check_reader_isolation(tla_jar(), out, numbers)

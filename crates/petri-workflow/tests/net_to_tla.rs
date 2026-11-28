@@ -1,0 +1,617 @@
+//! Drawn net files through the loader and the TLA+ generator: every net the
+//! loader accepts becomes modules SANY parses, or an `Err` that names the
+//! construct the modules cannot express. Never a module SANY refuses.
+//!
+//! SANY is java: TLA2TOOLS_JAR names the jar (run.py sets it), so the test is
+//! ignored in a plain `cargo test`.
+
+#[path = "../examples/net_to_tla/generate.rs"]
+#[allow(dead_code)]
+mod generate;
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cap {
+    Single,
+    Register,
+    Fifo,
+    Pool(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recv {
+    Keyed,
+    StateProbe,
+    None,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Timers {
+    run: Option<u32>,
+    abandon: Option<u32>,
+    retry: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct T {
+    name: String,
+    auto: bool,
+    priority: i32,
+    consumes: Vec<usize>,
+    reads: Vec<usize>,
+    inhibits: Vec<usize>,
+    produces: Vec<usize>,
+    facts: Vec<usize>,
+    on_failure: Option<usize>,
+    on_timeout: Option<usize>,
+    effect: Option<(String, Recv)>,
+    timers: Timers,
+}
+
+#[derive(Clone, Debug)]
+struct Net {
+    places: Vec<(String, Cap)>,
+    transitions: Vec<T>,
+    probes: Vec<usize>,
+}
+
+/// Names that are no TLA+ identifier, or that a generated identifier already
+/// is, whatever else the net holds.
+const BAD_NAMES: &[&str] = &["Init", "s", "IF", "bad-name", "WF_x", "Outcomes", "vars"];
+const BAD_EFFECTS: &[&str] = &["run-job", "CASE"];
+const BAD_TRANSITIONS: &[&str] = &["x y", "T-1"];
+
+impl Net {
+    fn bad_names(&self) -> Vec<&str> {
+        let places = self.places.iter().map(|(n, _)| n.as_str());
+        let transitions = self.transitions.iter().map(|t| t.name.as_str());
+        let effects = self
+            .transitions
+            .iter()
+            .filter_map(|t| t.effect.as_ref())
+            .map(|(e, _)| e.as_str());
+        places
+            .chain(transitions)
+            .chain(effects)
+            .filter(|n| {
+                BAD_NAMES.contains(n) || BAD_EFFECTS.contains(n) || BAD_TRANSITIONS.contains(n)
+            })
+            .collect()
+    }
+
+    fn yaml(&self) -> String {
+        let p = |i: &usize| format!("\"{}\"", self.places[*i].0);
+        let list = |w: &mut String, key: &str, is: &[usize]| {
+            if !is.is_empty() {
+                writeln!(w, "    {key}:").unwrap();
+                for i in is {
+                    writeln!(w, "    - {}", p(i)).unwrap();
+                }
+            }
+        };
+        let mut w = String::new();
+        writeln!(w, "name: drawn\nplaces:").unwrap();
+        for (name, cap) in &self.places {
+            let cap = match cap {
+                Cap::Single => "capacity: single".to_owned(),
+                Cap::Register => "capacity: register".to_owned(),
+                Cap::Fifo => "capacity: fifo".to_owned(),
+                Cap::Pool(n) => format!("capacity: fifo\n    pool: {n}"),
+            };
+            writeln!(w, "  \"{name}\":\n    {cap}").unwrap();
+        }
+        writeln!(
+            w,
+            "transitions:{}",
+            if self.transitions.is_empty() {
+                " {}"
+            } else {
+                ""
+            }
+        )
+        .unwrap();
+        for t in &self.transitions {
+            writeln!(w, "  \"{}\":", t.name).unwrap();
+            writeln!(w, "    trigger: {}", if t.auto { "auto" } else { "manual" }).unwrap();
+            writeln!(w, "    priority: {}", t.priority).unwrap();
+            list(&mut w, "consumes", &t.consumes);
+            list(&mut w, "reads", &t.reads);
+            list(&mut w, "inhibits", &t.inhibits);
+            list(&mut w, "produces", &t.produces);
+            list(&mut w, "facts", &t.facts);
+            if let Some(i) = &t.on_failure {
+                writeln!(w, "    on_failure: {}", p(i)).unwrap();
+            }
+            if let Some(i) = &t.on_timeout {
+                writeln!(w, "    on_timeout: {}", p(i)).unwrap();
+            }
+            if let Some((effect, recv)) = &t.effect {
+                let recv = match recv {
+                    Recv::Keyed => "keyed",
+                    Recv::StateProbe => "state_probe",
+                    Recv::None => "none",
+                };
+                writeln!(w, "    effect: \"{effect}\"\n    receiver: {recv}").unwrap();
+            }
+            let tm = &t.timers;
+            if tm.run.is_some() || tm.abandon.is_some() || tm.retry.is_some() {
+                writeln!(w, "    timers:").unwrap();
+                if let Some(m) = tm.run {
+                    writeln!(w, "      run: {m}m").unwrap();
+                }
+                if let Some(m) = tm.abandon {
+                    writeln!(w, "      abandon: {m}m").unwrap();
+                }
+                if let Some(n) = tm.retry {
+                    writeln!(w, "      count_bound: {n}\n      backoff: 1m").unwrap();
+                }
+            }
+        }
+        let command = "    command:\n      argv:\n      - \"true\"\n      working_dir: .\n      env_allow: []\n      timeout: 1m\n";
+        let effects: Vec<&String> = self
+            .transitions
+            .iter()
+            .filter_map(|t| t.effect.as_ref())
+            .map(|(e, _)| e)
+            .collect();
+        if !effects.is_empty() {
+            writeln!(w, "effects:").unwrap();
+            for e in effects
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                write!(w, "  \"{e}\":\n    kind: shell\n{command}").unwrap();
+                writeln!(w, "    log_path: \"log/{{attempt}}.log\"\n    exit_codes:\n      done: [0]\n      failed: [1]\n      other: outcome_unknown").unwrap();
+            }
+        }
+        if !self.probes.is_empty() {
+            writeln!(w, "probes:").unwrap();
+            for (k, i) in self.probes.iter().enumerate() {
+                write!(w, "  probe{k}:\n{command}").unwrap();
+                writeln!(
+                    w,
+                    "    interval: 1m\n    facts_into: {}\n    subject_field: id",
+                    p(i)
+                )
+                .unwrap();
+            }
+        }
+        w
+    }
+}
+
+fn place_name(i: usize, bad: Option<usize>) -> String {
+    bad.map_or_else(|| format!("P{i}"), |b| BAD_NAMES[b].to_owned())
+}
+
+fn cap() -> impl Strategy<Value = Cap> {
+    prop_oneof![
+        Just(Cap::Single),
+        Just(Cap::Register),
+        Just(Cap::Fifo),
+        (1u32..=3).prop_map(Cap::Pool),
+    ]
+}
+
+fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
+    let role = prop::collection::vec(0u8..6, places);
+    let ports = (prop::option::of(0..places), prop::option::of(0..places));
+    let effect = prop::option::of((
+        prop_oneof![9 => Just(None), 1 => (0..BAD_EFFECTS.len()).prop_map(Some)],
+        prop_oneof![Just(Recv::Keyed), Just(Recv::StateProbe), Just(Recv::None)],
+    ));
+    let timers = (
+        prop::option::of(1u32..4),
+        prop::option::of(1u32..4),
+        prop::option::of(1u32..4),
+    );
+    let named = prop_oneof![19 => Just(None), 1 => (0..BAD_TRANSITIONS.len()).prop_map(Some)];
+    (
+        any::<bool>(),
+        -1i32..3,
+        role,
+        0..places,
+        ports,
+        effect,
+        timers,
+        named,
+    )
+        .prop_map(
+            move |(
+                auto,
+                priority,
+                role,
+                forced,
+                (on_failure, on_timeout),
+                effect,
+                (run, abandon, retry),
+                named,
+            )| {
+                let by = |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i] == r).collect() };
+                let (mut consumes, reads, inhibits) = (by(1), by(2), by(3));
+                let (produces, facts) = (by(4), by(5));
+                if consumes.is_empty() && reads.is_empty() && inhibits.is_empty() {
+                    consumes.push(forced);
+                }
+                let effect = effect.map(|(bad, recv)| {
+                    (
+                        bad.map_or_else(|| format!("e{index}"), |b| BAD_EFFECTS[b].to_owned()),
+                        recv,
+                    )
+                });
+                let keyed = matches!(effect, Some((_, Recv::Keyed)));
+                T {
+                    name: named
+                        .map_or_else(|| format!("T{index}"), |b| BAD_TRANSITIONS[b].to_owned()),
+                    auto,
+                    priority,
+                    consumes,
+                    reads,
+                    inhibits,
+                    produces,
+                    facts,
+                    on_failure,
+                    on_timeout,
+                    effect,
+                    timers: Timers {
+                        run,
+                        abandon,
+                        retry: retry.or(keyed.then_some(2)),
+                    },
+                }
+            },
+        )
+}
+
+fn net() -> impl Strategy<Value = Net> {
+    (1usize..=4, 0usize..=4).prop_flat_map(|(np, nt)| {
+        let names = prop::collection::vec(
+            prop_oneof![19 => Just(None), 1 => (0..BAD_NAMES.len()).prop_map(Some)],
+            np,
+        );
+        let caps = prop::collection::vec(cap(), np);
+        let ts: Vec<_> = (0..nt).map(|i| transition(i, np)).collect();
+        let probes = prop::collection::vec(0..np, 0..=2);
+        (names, caps, ts, probes).prop_map(|(names, caps, transitions, probes)| {
+            let mut seen = std::collections::BTreeSet::new();
+            let places = names
+                .into_iter()
+                .zip(caps)
+                .enumerate()
+                .map(|(i, (bad, cap))| {
+                    let name = place_name(i, bad);
+                    let name = if seen.insert(name.clone()) {
+                        name
+                    } else {
+                        format!("P{i}")
+                    };
+                    (name, cap)
+                })
+                .collect();
+            let mut tnames = std::collections::BTreeSet::new();
+            let transitions = transitions
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut t)| {
+                    if !tnames.insert(t.name.clone()) {
+                        t.name = format!("T{i}");
+                    }
+                    t
+                })
+                .collect();
+            Net {
+                places,
+                transitions,
+                probes,
+            }
+        })
+    })
+}
+
+fn t(name: &str) -> T {
+    T {
+        name: name.to_owned(),
+        auto: true,
+        priority: 0,
+        consumes: vec![0],
+        reads: vec![],
+        inhibits: vec![],
+        produces: vec![],
+        facts: vec![],
+        on_failure: None,
+        on_timeout: None,
+        effect: None,
+        timers: Timers::default(),
+    }
+}
+
+fn two_places(cap: Cap, transitions: Vec<T>) -> Net {
+    Net {
+        places: vec![("P0".to_owned(), cap), ("P1".to_owned(), Cap::Single)],
+        transitions,
+        probes: vec![],
+    }
+}
+
+/// One net per place capacity, arc kind, trigger, receiver, timer and probe,
+/// and per kind of refused name.
+fn fixed() -> Vec<Net> {
+    let mut nets = vec![];
+    for cap in [Cap::Single, Cap::Register, Cap::Fifo, Cap::Pool(2)] {
+        nets.push(two_places(
+            cap,
+            vec![T {
+                produces: vec![1],
+                ..t("T0")
+            }],
+        ));
+    }
+    nets.push(two_places(
+        Cap::Single,
+        vec![T {
+            consumes: vec![],
+            reads: vec![0],
+            ..t("T0")
+        }],
+    ));
+    nets.push(two_places(
+        Cap::Single,
+        vec![T {
+            consumes: vec![],
+            inhibits: vec![0],
+            ..t("T0")
+        }],
+    ));
+    nets.push(two_places(
+        Cap::Single,
+        vec![T {
+            facts: vec![1],
+            ..t("T0")
+        }],
+    ));
+    nets.push(two_places(
+        Cap::Single,
+        vec![T {
+            auto: false,
+            produces: vec![1],
+            ..t("T0")
+        }],
+    ));
+    for recv in [Recv::Keyed, Recv::StateProbe, Recv::None] {
+        let effectful = T {
+            effect: Some(("e0".to_owned(), recv)),
+            on_failure: Some(1),
+            on_timeout: Some(1),
+            produces: vec![1],
+            timers: Timers {
+                run: Some(1),
+                abandon: Some(2),
+                retry: Some(2),
+            },
+            ..t("T0")
+        };
+        nets.push(two_places(Cap::Pool(1), vec![effectful]));
+    }
+    nets.push(two_places(
+        Cap::Fifo,
+        vec![T {
+            effect: Some(("e0".to_owned(), Recv::None)),
+            timers: Timers {
+                run: Some(3),
+                abandon: Some(1),
+                retry: None,
+            },
+            ..t("T0")
+        }],
+    ));
+    nets.push(Net {
+        probes: vec![0, 1],
+        ..two_places(
+            Cap::Register,
+            vec![T {
+                reads: vec![1],
+                consumes: vec![],
+                ..t("T0")
+            }],
+        )
+    });
+    nets.push(two_places(Cap::Single, vec![]));
+    for &bad in BAD_NAMES {
+        let mut net = two_places(Cap::Single, vec![t("T0")]);
+        net.places[1].0 = bad.to_owned();
+        nets.push(net);
+    }
+    for bad in BAD_TRANSITIONS {
+        nets.push(two_places(Cap::Single, vec![t(bad)]));
+    }
+    for bad in BAD_EFFECTS {
+        nets.push(two_places(
+            Cap::Single,
+            vec![T {
+                effect: Some((bad.to_string(), Recv::None)),
+                ..t("T0")
+            }],
+        ));
+    }
+    nets
+}
+
+fn jar() -> PathBuf {
+    let jar = std::env::var("TLA2TOOLS_JAR")
+        .expect("TLA2TOOLS_JAR names tla2tools.jar; docs/Testing/ModelChecking/run.py sets it");
+    assert!(
+        Path::new(&jar).is_file(),
+        "TLA2TOOLS_JAR={jar} is not a file"
+    );
+    PathBuf::from(jar)
+}
+
+/// An environment of the shape the hand-written ones have: outcomes keyed by
+/// effect name, written places from the shape module.
+fn env(net: &Net) -> String {
+    let effects: std::collections::BTreeSet<&str> = net
+        .transitions
+        .iter()
+        .filter_map(|t| t.effect.as_ref())
+        .map(|(e, _)| e.as_str())
+        .collect();
+    let all = r#"{"ok", "failed", "failed_retryable", "unknown"}"#;
+    let outcomes = if effects.is_empty() {
+        "<<>>".to_owned()
+    } else {
+        let fields: Vec<String> = effects.iter().map(|e| format!("{e} |-> {all}")).collect();
+        format!("[{}]", fields.join(", "))
+    };
+    let manual: Vec<String> = net
+        .transitions
+        .iter()
+        .map(|t| format!("\"{}\"", t.name))
+        .collect();
+    format!(
+        "---- MODULE DrawnEnv ----\nEXTENDS DrawnShape\nEffectOutcomes == {outcomes}\n\
+         Outcomes == [t \\in DOMAIN EffectOf |-> EffectOutcomes[EffectOf[t]]]\n\
+         Written == ProbePlaces \\cup InputPlaces\nRetracted == Written\nManual == {{{}}}\n\
+         Timers == {{\"run\", \"abandon\", \"retry\"}}\nResolutions == {{\"verify\", \"retry\", \"drop\"}}\n====\n",
+        manual.join(", ")
+    )
+}
+
+const NAMES: generate::Names<'static> = generate::Names {
+    source: "drawn.yaml",
+    shape: "DrawnShape",
+    env: "DrawnEnv",
+    behaviour: "DrawnNet",
+};
+
+static CASE: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// SANY's verdict on the modules: `Ok` when it processed every module with no
+/// error, else its output.
+fn sany(jar: &Path, env: &str, modules: &generate::Modules) -> Result<(), String> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "net_to_tla-{}-{}",
+        std::process::id(),
+        CASE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("DrawnShape.tla"), &modules.shape).unwrap();
+    std::fs::write(dir.join("DrawnEnv.tla"), env).unwrap();
+    std::fs::write(dir.join("DrawnNet.tla"), &modules.behaviour).unwrap();
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(jar)
+        .args(["tla2sany.SANY", "DrawnNet.tla"])
+        .current_dir(&dir)
+        .output()
+        .expect("java runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let processed = ["DrawnShape", "DrawnEnv", "DrawnNet"]
+        .iter()
+        .all(|m| text.contains(&format!("Semantic processing of module {m}\n")));
+    if out.status.success() && processed && !text.contains("rror") {
+        Ok(())
+    } else {
+        Err(text)
+    }
+}
+
+fn check(jar: &Path, net: &Net) -> Result<(), TestCaseError> {
+    let yaml = net.yaml();
+    let def = generate::read_text("drawn.yaml", &yaml).map_err(|e| {
+        TestCaseError::fail(format!("the loader refuses the drawn net: {e}\n{yaml}"))
+    })?;
+    let first = generate::generate(&def, &NAMES);
+    let bad = net.bad_names();
+    match first {
+        Ok(modules) if bad.is_empty() => {
+            let again = generate::generate(&def, &NAMES).expect("the first generation succeeded");
+            prop_assert_eq!(&again.shape, &modules.shape);
+            prop_assert_eq!(&again.behaviour, &modules.behaviour);
+            sany(jar, &env(net), &modules).map_err(|out| {
+                TestCaseError::fail(format!(
+                    "SANY refuses the modules of\n{yaml}\n{out}\n{}",
+                    modules.behaviour
+                ))
+            })
+        }
+        Ok(_) => Err(TestCaseError::fail(format!(
+            "no refusal of the names {bad:?}\n{yaml}"
+        ))),
+        Err(e) => {
+            let named = match &e {
+                generate::GenError::Name { name, .. } => name,
+                generate::GenError::Clash { identifier, .. } => identifier,
+                _ => {
+                    return Err(TestCaseError::fail(format!(
+                        "an expressible net refused: {e}\n{yaml}"
+                    )));
+                }
+            };
+            prop_assert!(
+                bad.contains(&named.as_str()),
+                "the refusal `{e}` names none of {bad:?}\n{yaml}"
+            );
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs TLA2TOOLS_JAR and java; run.py runs it"]
+fn every_drawn_net_is_a_module_sany_parses_or_a_named_refusal() {
+    let jar = jar();
+    let fixed = fixed();
+    for net in &fixed {
+        check(&jar, net).unwrap_or_else(|e| panic!("fixed case {net:?}: {e}"));
+    }
+    println!("fixed cases: {}", fixed.len());
+    let cases = std::env::var("NET_TO_TLA_CASES")
+        .map_or(64, |c| c.parse().expect("NET_TO_TLA_CASES is a count"));
+    let mut runner = TestRunner::new(Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner.run(&net(), |net| check(&jar, &net)).unwrap();
+    println!(
+        "random cases: {cases}; SANY runs: {}; named refusals: {}",
+        CASE.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn a_place_named_like_a_generated_identifier_is_a_named_clash() {
+    let mut net = two_places(
+        Cap::Single,
+        vec![T {
+            effect: Some(("e0".to_owned(), Recv::None)),
+            ..t("T0")
+        }],
+    );
+    net.places[1].0 = "Start_T0".to_owned();
+    let def = generate::read_text("drawn.yaml", &net.yaml()).unwrap();
+    let e = generate::generate(&def, &NAMES).err().expect("a clash");
+    assert!(
+        matches!(&e, generate::GenError::Clash { identifier, .. } if identifier == "Start_T0"),
+        "{e}"
+    );
+}

@@ -78,9 +78,39 @@ def test_a_change_in_the_spec_folder_runs_the_specs():
         assert done.returncode == 2 and done.stdout.startswith("RUN: "), (done.returncode, done.stdout, done.stderr)
 
 
+def test_a_net_file_or_a_generator_source_runs_the_specs():
+    for path, why in (("crates/holon-net/nets/work-runtime.yaml", "is a net file"),
+                      ("crates/holon-net/nets/new.yaml", "is a net file"),
+                      ("crates/petri-workflow/examples/net_to_tla/generate.rs", "is a source of the net-to-TLA+ generator"),
+                      ("crates/petri-workflow/src/load.rs", "is a source of the net-to-TLA+ generator")):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = gate(Path(tmp), f"docs/other.md\n{path}\n")
+            assert done.returncode == 2 and done.stdout.startswith(f"RUN: {path} {why}"), (path, done.stdout, done.stderr)
+
+
+def test_a_net_file_without_a_row_is_a_tool_error():
+    os.chdir(ROOT)
+    run = load_run()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / run.NETS).mkdir(parents=True)
+        for nets, text in (((), "no net file"), (("work-runtime.yaml", "new.yaml"), "new.yaml")):
+            for net in nets:
+                (root / run.NETS / net).write_text("")
+            try:
+                run.check_generated(None, root, root / "out")
+            except run.ToolError as e:
+                assert text in str(e), str(e)
+            except Exception as e:
+                raise AssertionError(f"{nets}: {e!r} instead of a ToolError") from e
+            else:
+                raise AssertionError(f"{nets}: no error")
+
+
 def test_a_diff_touching_nothing_modelled_skips():
     with tempfile.TemporaryDirectory() as tmp:
-        done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\n")
+        done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\ncrates/holon-net/nets.md\n"
+                    "crates/petri-workflow/src/exec.rs\ncrates/petri-workflow/examples/other.rs\n")
         assert (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched"), (done.stdout, done.stderr)
 
 
