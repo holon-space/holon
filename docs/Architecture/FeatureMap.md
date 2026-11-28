@@ -350,6 +350,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `advice-gate-weave-row-missing`
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
+- `boot-format-check-over-cap-load`
 - `bulk-add-sibling-order`
 - `catalog-advice-step6-weave-dismiss`
 - `cmd-click-open-tab-integration-state-write`
@@ -460,6 +461,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `typechars-no-focused-block`
 - `typechars-sql-reads-budget`
 - `typed-link-in-pasted-decision-block-file-disagrees`
+- `undo-blur-windowed-loro-merge-window-load`
 - `undo-concurrent-keystrokes-tail-lost-load`
 - `undo-create-sibling-order`
 - `undo-prod-session-did-not-revert`
