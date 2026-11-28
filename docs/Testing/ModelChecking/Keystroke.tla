@@ -392,12 +392,13 @@ Spec ==
 (* User-level properties *)
 
 \* Every typed key is in the store and in the editor of its block; a
-\* whitespace key may be trimmed from the store. Every view of a block shows
-\* the store; the editor's text trims to it. A structural key took effect.
+\* whitespace key that trails the editor's text may be trimmed from the
+\* store. Every view of a block shows the store; the editor's text trims to
+\* it. A structural key took effect.
 Converged ==
     /\ sop \in {"none", "done"}
     /\ \A k \in 1..nk :
-          /\ k \in Spaces \/ (ex[home[k]] /\ k \in Range(sc[home[k]]))
+          /\ k \in Range(buf) \ Range(Canon(buf)) \/ (ex[home[k]] /\ k \in Range(sc[home[k]]))
           /\ (mounted /\ focus = home[k]) => k \in Range(buf)
     /\ \A b \in Blocks : ex[b] => pv[b].c = sc[b]
     /\ (mounted /\ ex[focus]) => Canon(buf) = sc[focus]

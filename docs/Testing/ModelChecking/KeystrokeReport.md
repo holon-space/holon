@@ -12,16 +12,16 @@ Cell mode (Loro) is a follow-up card (draft at the end).
   every view (`NoLostKeystroke`), no write replaces a newer one
   (`NoClobber`) and no view goes back (`MonotoneViews`), while the user only
   types, blurs and keys a chord.
-- TLC finds four counterexamples on the current design. Three have a red test
-  on a real store and a real view model; one is suspected (model only):
+- TLC finds four counterexamples on the current design. Each has a red test
+  on a real store and a real view model:
   1. Lost update: an external write is reverted by the editor's next
      whole-buffer write (keystroke or blur flush) when its echo is late.
   2. A typed trailing space is lost when the editor converges to a later
      external write.
   3. Enter after a typed trailing space: the split position is past the
      trimmed content, and `split_block` refuses it.
-  4. Suspected: a key typed after Backspace-at-0 and before focus moves
-     writes to the deleted block.
+  4. A key typed after Backspace-at-0 and before focus moves writes to the
+     deleted block; the write fails and the key is lost.
 - Replays: 8 of the 15 keystroke bugs are design variants of the spec; each
   violates a user-level property. 7 are not expressible; each names why and
   the test that covers it.
@@ -93,7 +93,8 @@ Every action carries a `Models:` anchor in the spec.
 ### Properties (user level)
 
 - `NoLostKeystroke == <>[]stopped => <>[]Converged`. `Converged`: every
-  typed key is in the store (a trailing whitespace key may be trimmed) and in
+  typed key is in the store (a whitespace key that trails the editor's text
+  may be trimmed; `Keystroke_innerspace` types one that does not) and in
   the editor of its block; every view shows the store; the editor's text
   trims to the store; a keyed structural op took effect.
 - `ExternalWriteKept == <>[]stopped => <>[]Kept`: the external text is in the
@@ -114,6 +115,11 @@ external writer get no fairness.
 ### Witnesses and teeth
 
 - Witnesses (each must be violated, on the same config as its property):
+  run.py (`with_witnesses`) gives every config on which `NoLostKeystroke` or
+  `ExternalWriteKept` must hold its witness row (`NotTypedAndStopped`,
+  `ExternalNeverAdopted`), so a liveness property whose subject never occurs
+  on its config fails. `ExternalWriteKept` is no row on a config with
+  `External = "none"`. The witnesses:
   `NotTypedAndStopped` (the user typed every key and stopped),
   `NoStaleEcho` (an echo arrives after a newer keystroke), `NoInSync`,
   `NoAdoptBaseline`, `NoConverge`, `NoDropNoSeq`, `NeverRewritten`,
@@ -125,18 +131,20 @@ external writer get no fairness.
 
 ## Results
 
-Log: `target/lane-1521/d1-runpy.log`, numbers `target/lane-1521/tlc/numbers.txt`.
+Log: `target/lane-1521/r6/ks-green.log`. `n/a (no external write)`: the
+config has `External = "none"`, so `ExternalWriteKept` is no row there.
 
 | Config | Design | NoLost | ExtKept | NoClobber | Monotone |
 |---|---|---|---|---|---|
-| `main` | current, 3 keys, one whitespace key, chord, blur | holds | holds | holds | holds |
+| `main` | current, 3 keys, one trailing whitespace key, chord, blur | holds | n/a (no external write) | holds | holds |
+| `innerspace` | current, as `main` with the whitespace key inside the text | holds | n/a (no external write) | holds | holds |
 | `quiet` | current, external write after the last key | holds | holds | holds | holds |
-| `split` | current, Enter at the end, no whitespace key | holds | holds | holds | holds |
-| `birth` | current, the first key births the block | holds | holds | holds | holds |
+| `split` | current, Enter at the end, no whitespace key | holds | n/a (no external write) | holds | holds |
+| `birth` | current, the first key births the block | holds | n/a (no external write) | holds | holds |
 | `ext`, `fresh` | current, external write at any time | holds | **violated** | holds | holds |
 | `spaceext` | current, whitespace key, external write after | **violated** | **violated** | holds | **violated** |
-| `splitspace` | current, Enter after a whitespace key | **violated** | holds | holds | holds |
-| `join` | current, Backspace-at-0 | **violated** | holds | holds | holds |
+| `splitspace` | current, Enter after a whitespace key | **violated** | n/a (no external write) | holds | holds |
+| `join` | current, Backspace-at-0 | **violated** | n/a (no external write) | holds | holds |
 | `delta` | keystrokes send their edit, not the buffer | holds | holds | holds | holds |
 
 ## Findings on the current design
@@ -146,17 +154,23 @@ Log: `target/lane-1521/d1-runpy.log`, numbers `target/lane-1521/tlc/numbers.txt`
 | 1 | lost update (keystroke, blur flush) | ExternalWriteKept | 2 tests | `oracle_whole` violated, `oracle_delta` holds | `target/lane-1521/followups/card-lost-update.md` |
 | 2 | trailing space lost on converge | NoLostKeystroke, MonotoneViews | 1 test | `oracle_spacetrim` violated, `oracle_spacekeep` holds | `target/lane-1521/followups/card-trailing-space.md` |
 | 3 | Enter after a trailing space is refused | NoLostKeystroke | 1 test | `oracle_splittrim` violated, `oracle_splitkeep` holds | `target/lane-1521/followups/card-enter-after-space.md` |
-| 4 | key after Backspace-at-0 goes to the deleted block (suspected) | NoLostKeystroke | none: the window is the GPUI focus hand-off | none | `target/lane-1521/followups/card-join-ahead-key.md` |
+| 4 | key after Backspace-at-0 goes to the deleted block | NoLostKeystroke | 1 test | none: the spec has no design that routes the key to the joined block | `target/lane-1521/followups/card-join-ahead-key.md` |
 
 - The red tests: `target/lane-1521/redtests/keystroke_counterexamples.rs`
   (a real SqlOnly store via `create_test_engine_with_providers`, a real
   `EditorViewModel`, the echo delivered by hand in the order TLC found).
-  Log: `target/lane-1521/d4-red.log`. Card drafts: `target/lane-1521/followups/`.
-- All 4 red tests fail for the finding's reason:
+  Log: `target/lane-1521/r6/d4-red.log`. Card drafts: `target/lane-1521/followups/`.
+- All 5 red tests fail for the finding's reason:
   - the external text is gone from the store (`"ab"`, then `"a"` after the
     blur flush);
   - the typed space is gone from the editor (`"abx"`);
-  - the split of `"ab "` is refused: position 3 exceeds content length 2.
+  - the split of `"ab "` is refused: position 3 exceeds content length 2;
+  - the key typed after the join is not in the joined block (`"ab"`): its
+    write fails, `set_field` matched no row.
+- The red tests fix the order TLC found by hand. For finding 4 that is a key
+  that reaches the old editor before focus follows the join; whether GPUI
+  lets a key through in that window is checked only by the card's windowed
+  test.
 - Finding 1 is the still-open class of 2026-07-21 (an external write while
   the editor stays focused): with the echo delivered, the window is the
   echo's latency.
@@ -217,13 +231,15 @@ covering tests exist at the tree).
   - Converge x keystroke/structural x no external (2): the editor's own
     writes echo with a seq at or below `last_local_seq` and the trimmed text.
 - Random cases: 256 drawn runs (1 to 39 steps) per external class, 768
-  in all; they reach 20 cells, all reachable.
+  in all, from a new seed on each run. The test asserts that no random run
+  reaches an unreachable cell. How many reachable cells they reach depends
+  on the seed; the log line `RANDOM_RUNS 768 cells reached: N` gives N.
 - Mutant: `evaluate_data_sync_echo` with `seq <= last_local_seq` as stale
   (converge iff `echo_seq > last_local_seq`) is refused by the spec: fixed
   case 2 (`Type, Type, Type, Apply, Apply, Apply, Deliver(3)`) converges at
   step 7 where the spec drops the echo as stale.
 
-Logs: `target/lane-1521/d3-pbt.log`, `target/lane-1521/d3-mutant.log`,
+Logs: `target/lane-1521/r6/keystroke-conformance.log`, `target/lane-1521/d3-mutant.log`,
 `target/lane-1521/d3-revert.log`.
 
 ## Keyword search
@@ -319,7 +335,6 @@ disposition (`target/lane-1521/s5-dispositions.tsv`):
   conformance configs) and 2 blocks.
 - The store double of the conformance PBT is not the real store; the red
   tests use the real one.
-- Finding 4 has no red test.
 
 ## Follow-up card draft: cell mode
 

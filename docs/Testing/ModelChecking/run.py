@@ -115,7 +115,7 @@ TRAILING = ("known defect: a trailing whitespace key that only the editor holds 
             "when the editor converges to an external write (KeystrokeReport.md, Findings)")
 SPLIT_SPACE = ("known defect: Enter after a trailing whitespace key splits past the stored "
                "text and fails (KeystrokeReport.md, Findings)")
-JOIN_AHEAD = ("known defect, suspected: a key typed after Backspace-at-0 and before focus "
+JOIN_AHEAD = ("known defect: a key typed after Backspace-at-0 and before focus "
               "moves writes to the deleted block (KeystrokeReport.md, Findings)")
 PROPS = ("NoLostKeystroke", "ExternalWriteKept", "NoClobber", "MonotoneViews")
 
@@ -134,23 +134,23 @@ def replay(entry, *props):
 
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[
-        ("NotTypedAndStopped", "NoLostKeystroke"), ("NoStaleEcho", "NoLostKeystroke"),
+        ("NoStaleEcho", "NoLostKeystroke"),
         ("NoInSync", "NoLostKeystroke"), ("NoAdoptBaseline", "NoLostKeystroke"),
         ("NeverRewritten", "NoClobber"), ("PanelNeverMoves", "MonotoneViews")]),
     "Keystroke_ext": keystroke_rows({"ExternalWriteKept": LOST_UPDATE}, [
         ("ExternalNeverAdopted", "ExternalWriteKept"), ("NoConverge", "ExternalWriteKept")]),
     "Keystroke_fresh": keystroke_rows({"ExternalWriteKept": LOST_UPDATE}, [
         ("ExternalNeverAdopted", "ExternalWriteKept")]),
-    "Keystroke_quiet": keystroke_rows(witnesses=[
-        ("ExternalNeverAdopted", "ExternalWriteKept"), ("NotTypedAndStopped", "NoLostKeystroke")]),
+    "Keystroke_quiet": keystroke_rows(),
     "Keystroke_spaceext": keystroke_rows({"NoLostKeystroke": TRAILING, "MonotoneViews": TRAILING,
                                           "ExternalWriteKept": LOST_UPDATE}),
-    "Keystroke_split": keystroke_rows(witnesses=[("NotTypedAndStopped", "NoLostKeystroke")]),
+    "Keystroke_split": keystroke_rows(),
     "Keystroke_splitspace": keystroke_rows({"NoLostKeystroke": SPLIT_SPACE}),
     "Keystroke_join": keystroke_rows({"NoLostKeystroke": JOIN_AHEAD}),
-    "Keystroke_birth": keystroke_rows(witnesses=[("NotTypedAndStopped", "NoLostKeystroke")]),
+    "Keystroke_birth": keystroke_rows(),
+    "Keystroke_innerspace": keystroke_rows(),
     "Keystroke_teeth": {"NoLostKeystroke": ("PROPERTY", True, "teeth: no keystroke write lands")},
-    "Keystroke_delta": keystroke_rows(witnesses=[("ExternalNeverAdopted", "ExternalWriteKept")]),
+    "Keystroke_delta": keystroke_rows(),
     "Keystroke_deltateeth": {"ExternalWriteKept": ("PROPERTY", True, "teeth: no echo converges")},
     "Keystroke_r_enter": replay("2026-07-12-enter-after-typing-intermittently-creates-block",
                                 "NoLostKeystroke", "NoClobber", "MonotoneViews"),
@@ -170,6 +170,24 @@ KEYSTROKE = {
     "Keystroke_r_strip": replay("2026-10-04-slash-command-strip-drops-a-key-queued-behind-enter",
                                 "NoLostKeystroke", "MonotoneViews"),
 }
+# liveness property -> its witness, an invariant that every config where the
+# property's subject occurs violates.
+LIVENESS_WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted"}
+
+
+def with_witnesses(spec, rows):
+    """Each liveness property that must hold gets its witness row on its own
+    config, so a property that holds only because its subject never occurs
+    fails. ExternalWriteKept is no row on a config without an external write."""
+    out = dict(rows)
+    if 'External = "none"' in (HERE / f"{spec}.cfg").read_text():
+        dropped = out.pop("ExternalWriteKept", None)
+        assert dropped is None or not dropped[1], f"{spec}: ExternalWriteKept expected violated without an external write"
+    for prop, witness in LIVENESS_WITNESS.items():
+        if prop in out and not out[prop][1]:
+            out.setdefault(witness, ("INVARIANT", True, f"witness of {prop}"))
+    return out
+
 # liveness config -> (property, what the module lacks, the generated module
 # without what the property promises): on that module TLC must find the
 # property violated.
@@ -517,7 +535,8 @@ def check_tlc(jar, out, numbers):
 
 def check_work_runtime(jar, out, numbers):
     mismatches = []
-    for spec, props in {**WORK_RUNTIME, **KEYSTROKE}.items():
+    keystroke = {spec: with_witnesses(spec, rows) for spec, rows in KEYSTROKE.items()}
+    for spec, props in {**WORK_RUNTIME, **keystroke}.items():
         for prop, (kind, expect_violated, why) in props.items():
             code, log, seconds = run_tlc(jar, spec, prop, out, kind=kind)
             text = log.read_text()
