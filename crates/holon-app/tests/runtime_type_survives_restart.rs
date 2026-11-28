@@ -445,28 +445,45 @@ async fn check_case(case: &Case) {
     }
 }
 
-fn case_strategy() -> impl Strategy<Value = Case> {
-    let corruption = prop_oneof![
+/// With `foreign_root`, at least one unreadable entry is a foreign root;
+/// without it, none is.
+fn case_strategy(crdt: bool, foreign_root: bool) -> impl Strategy<Value = Case> {
+    assert!(
+        crdt || !foreign_root,
+        "a foreign root lives only in a Loro doc"
+    );
+    let text = prop_oneof![
         Just(Corruption::InvalidJson),
         Just(Corruption::OldShape),
         Just(Corruption::Empty),
         Just(Corruption::NonString),
+    ];
+    let foreign = || {
         (foreign_root_kind(), any::<bool>(), any::<bool>()).prop_map(|(kind, emptied, first)| {
             Corruption::ForeignRoot {
                 kind,
                 emptied,
                 first,
             }
-        }),
-    ];
+        })
+    };
+    let corruption = match foreign_root {
+        true => prop_oneof![text, foreign()].boxed(),
+        false => text.boxed(),
+    };
+    let forced = usize::from(foreign_root);
     (
-        any::<bool>(),
         // Zero leaves the type declarations map empty or absent.
         0usize..=4,
-        proptest::collection::vec((corruption, any::<bool>()), 0..=3),
+        (
+            proptest::collection::vec((foreign(), any::<bool>()), forced..=forced),
+            proptest::collection::vec((corruption, any::<bool>()), 0..=3 - forced),
+        )
+            .prop_map(|(forced, rest)| [forced, rest].concat())
+            .prop_shuffle(),
         0usize..=2,
     )
-        .prop_map(|(crdt, valid, rows, seat_refused)| {
+        .prop_map(move |(valid, rows, seat_refused)| {
             let mut kinds_drawn = Vec::new();
             Case {
                 crdt,
@@ -599,70 +616,52 @@ fn fixed_examples() -> [Case; 8] {
     ]
 }
 
-/// Each fixed example also runs alone, so the first red does not hide the
-/// others; the property below runs all of them first, then random cases.
-#[test]
-fn example_old_shape_row_in_sql() {
-    run(&fixed_examples()[0]);
+fn has_foreign_root(case: &Case) -> bool {
+    foreign_roots(case).next().is_some()
 }
 
-#[test]
-fn example_old_shape_row_with_a_loro_authority() {
-    run(&fixed_examples()[1]);
-}
-
-#[test]
-fn example_loro_non_string_value() {
-    run(&fixed_examples()[2]);
-}
-
-#[test]
-fn example_two_unreadable_entries_in_two_homes() {
-    run(&fixed_examples()[3]);
-}
-
-#[test]
-fn example_unreadable_and_seat_refused_entries_merge_in_key_order() {
-    run(&fixed_examples()[4]);
-}
-
-#[test]
-fn example_list_root_under_the_type_declarations_name() {
-    run(&fixed_examples()[5]);
-}
-
-/// A counter root is never empty to name resolution, and no map root exists.
-#[test]
-fn example_counter_root_and_no_type_declarations_map() {
-    run(&fixed_examples()[6]);
-}
-
-/// The map wins the name over both roots: one written before the map's
-/// entries, one emptied after them.
-#[test]
-fn example_roots_the_type_declarations_map_hides() {
-    run(&fixed_examples()[7]);
+/// The property with the write authority and the foreign-root draw fixed, one
+/// test per pair so they run in parallel: the fixed examples of the pair
+/// first, then random cases.
+fn every_case_with(crdt: bool, foreign_root: bool) {
+    let fixed: Vec<Case> = fixed_examples()
+        .into_iter()
+        .filter(|case| case.crdt == crdt && has_foreign_root(case) == foreign_root)
+        .collect();
+    assert!(
+        !fixed.is_empty(),
+        "no fixed example for crdt={crdt}, foreign_root={foreign_root}"
+    );
+    for case in &fixed {
+        run(case);
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 2,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&case_strategy(crdt, foreign_root), |case| {
+        run(&case);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// The SQL `definition` column is NOT NULL, so a row without a definition
-/// cannot be stored; its Loro analogue is the non-string value below.
+/// cannot be stored; its Loro analogue is the non-string value.
 #[test]
-fn one_unreadable_stored_type_is_refused_alone() {
-    // Fixed cases run through the same property before the random ones.
-    for case in fixed_examples() {
-        run(&case);
-    }
-    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
-        cases: 6,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    });
-    runner
-        .run(&case_strategy(), |case| {
-            run(&case);
-            Ok(())
-        })
-        .unwrap();
+fn one_unreadable_stored_type_is_refused_alone_under_the_sql_authority() {
+    every_case_with(false, false);
+}
+
+#[test]
+fn one_unreadable_stored_type_is_refused_alone_under_the_loro_authority() {
+    every_case_with(true, false);
+}
+
+#[test]
+fn a_foreign_root_under_the_type_declarations_name_is_refused_alone() {
+    every_case_with(true, true);
 }
 
 #[test]
