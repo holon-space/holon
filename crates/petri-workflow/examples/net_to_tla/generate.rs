@@ -149,6 +149,11 @@ pub enum GenError {
         first: String,
         second: String,
     },
+    HeldEffect {
+        reader: String,
+        place: String,
+        take: String,
+    },
 }
 
 impl fmt::Display for GenError {
@@ -190,6 +195,14 @@ impl fmt::Display for GenError {
                 f,
                 "identifier {identifier} stands for both {first} and {second}"
             ),
+            Self::HeldEffect {
+                reader,
+                place,
+                take,
+            } => write!(
+                f,
+                "effectful transition {reader} reads or inhibits {place}, which {take} takes: a held reader that runs its effect is not modelled"
+            ),
         }
     }
 }
@@ -200,6 +213,19 @@ impl std::error::Error for GenError {}
 pub fn generate(net: &NetDef<String>, names: &Names<'_>) -> Result<Modules, GenError> {
     let shape = shape(net)?;
     check_names(&shape, names)?;
+    if let Some((reader, place, take)) = shape
+        .transitions
+        .iter()
+        .filter(|t| t.receiver.is_some())
+        .flat_map(|t| shape.holds(t).into_iter().map(move |(p, u)| (t, p, u)))
+        .next()
+    {
+        return Err(GenError::HeldEffect {
+            reader: reader.name.clone(),
+            place: place.to_owned(),
+            take: take.name.clone(),
+        });
+    }
     Ok(Modules {
         shape: emit_shape(&shape, names),
         behaviour: emit(&shape, names),
@@ -574,7 +600,7 @@ fn check_names(shape: &Shape, names: &Names<'_>) -> Result<(), GenError> {
         };
         declare(format!("{firing}_{}", t.name), origin.clone())?;
         if t.receiver.is_some() {
-            for v in RUN_STATE.iter().chain(&["probe"]) {
+            for v in RUN_STATE.iter().chain(&["probe", "superseded"]) {
                 declare(format!("{}_{v}", t.name), origin.clone())?;
             }
             for a in OUTCOME_ACTIONS {
@@ -648,6 +674,20 @@ impl Shape {
         self.transitions.iter().filter(|t| t.receiver.is_some())
     }
 
+    /// The open takes that hold a binding of `t`: each place outside pools
+    /// that `t` reads or inhibits and does not consume, which another
+    /// effectful transition consumes.
+    fn holds<'a>(&'a self, t: &'a TShape) -> Vec<(&'a str, &'a TShape)> {
+        t.stale_rows(self)
+            .into_iter()
+            .flat_map(|p| {
+                self.effectful()
+                    .filter(move |u| u.name != t.name && u.consumes.iter().any(|c| c == p))
+                    .map(move |u| (p, u))
+            })
+            .collect()
+    }
+
     /// The auto producers the executor prefers to `t`: those sharing a
     /// produced place and coming first in (priority, declaration) order.
     fn preferred(&self, t: &TShape) -> Vec<&TShape> {
@@ -685,6 +725,16 @@ impl TShape {
         rows.sort();
         rows.dedup();
         rows
+    }
+
+    /// The consumed single-token rows whose move since the take supersedes
+    /// it: its readers stop waiting and a failure drops the token.
+    fn superseding_rows<'a>(&'a self, shape: &'a Shape) -> Vec<&'a str> {
+        self.consumes
+            .iter()
+            .map(String::as_str)
+            .filter(|p| shape.place(p).disc == Disc::Bool)
+            .collect()
     }
 }
 
@@ -810,9 +860,41 @@ impl<'a> Edit<'a> {
                 ),
             );
         }
+        for t in self.shape.effectful() {
+            if Some(t.name.as_str()) == own {
+                continue;
+            }
+            let hit: Vec<String> = t
+                .superseding_rows(self.shape)
+                .into_iter()
+                .filter(|p| self.bumped.contains(*p))
+                .map(|p| format!("\"{p}\""))
+                .collect();
+            if hit.is_empty() {
+                continue;
+            }
+            a.set.insert(
+                format!("{}_superseded", t.name),
+                format!(
+                    "[{n}_superseded EXCEPT ![s] = IF {n}_running[s] \\/ {n}_parked[s] > 0 THEN @ \\cup {{{}}} ELSE @]",
+                    hit.join(", "),
+                    n = t.name
+                ),
+            );
+        }
         for (p, e) in self.exprs {
             a.set.insert(p, e);
         }
+    }
+}
+
+/// A take that commits or rolls back ends what superseded it.
+fn clear_superseded(a: &mut Action, t: &TShape, shape: &Shape) {
+    if !t.superseding_rows(shape).is_empty() {
+        a.set.insert(
+            format!("{}_superseded", t.name),
+            format!("[{}_superseded EXCEPT ![s] = {{}}]", t.name),
+        );
     }
 }
 
@@ -844,6 +926,9 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
     for t in shape.effectful() {
         for v in RUN_STATE {
             vars.push(format!("{}_{v}", t.name));
+        }
+        if !t.superseding_rows(shape).is_empty() {
+            vars.push(format!("{}_superseded", t.name));
         }
         if t.receiver == Some(Receiver::StateProbe) {
             vars.push(format!("{}_probe", t.name));
@@ -908,18 +993,28 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         init.push(format!("{n}_mark = [x \\in Subj |-> FALSE]"));
         init.push(format!("{n}_retry = [x \\in Subj |-> FALSE]"));
         init.push(format!("{n}_unk = [x \\in Subj |-> FALSE]"));
+        if !t.superseding_rows(shape).is_empty() {
+            init.push(format!("{n}_superseded = [x \\in Subj |-> {{}}]"));
+        }
         if t.receiver == Some(Receiver::StateProbe) {
             init.push(format!("{n}_probe = [x \\in Subj |-> FALSE]"));
         }
     }
     writeln!(w, "Init ==\n  /\\ {}", init.join("\n  /\\ ")).unwrap();
     writeln!(w).unwrap();
-    writeln!(w, "\\* Enabled_T(s): the arcs and the executor's own refusals (in flight, retry pending, failed on this input).").unwrap();
+    writeln!(w, "\\* Enabled_T(s): the arcs, the open takes that hold a reader, and the executor's own refusals (in flight, retry pending, failed on this input).").unwrap();
     for t in &shape.transitions {
         let mut g = vec![];
         g.extend(t.consumes.iter().map(|p| has(shape, p)));
         g.extend(t.reads.iter().map(|p| has(shape, p)));
         g.extend(t.inhibits.iter().map(|p| format!("~({})", has(shape, p))));
+        for (p, u) in shape.holds(t) {
+            let open = format!("~({n}_running[s] \\/ {n}_parked[s] > 0)", n = u.name);
+            g.push(match shape.place(p).disc {
+                Disc::Bool => format!("({open} \\/ \"{p}\" \\in {}_superseded[s])", u.name),
+                _ => open,
+            });
+        }
         if t.receiver.is_some() {
             g.push(format!("~{}_running[s]", t.name));
             g.push(format!("~{}_retry[s]", t.name));
@@ -1025,6 +1120,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
                 format!("{n}_moved"),
                 format!("[{n}_moved EXCEPT ![s] = {{}}]"),
             );
+            clear_superseded(&mut a, t, shape);
             e.finish(&mut a, Some(n));
         } else {
             for p in &t.consumes {
@@ -1104,6 +1200,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         for (k, v) in ended.iter().cloned() {
             done.set.insert(k, v);
         }
+        clear_superseded(&mut done, t, shape);
         done.set.insert(
             format!("{n}_mark"),
             format!("IF {n}_moved[s] = {{}} THEN [{n}_mark EXCEPT ![s] = FALSE] ELSE {n}_mark"),
@@ -1128,6 +1225,13 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         let mut back = Edit::new(shape);
         for p in &t.consumes {
             back.restore(p);
+        }
+        for p in t.superseding_rows(shape) {
+            let restored = back.exprs[p].clone();
+            back.exprs.insert(
+                p.to_owned(),
+                format!("IF \"{p}\" \\in {n}_superseded[s] THEN {p} ELSE {restored}"),
+            );
         }
         let not_probe = if probe {
             format!(" /\\ ~{n}_probe[s]")
@@ -1168,6 +1272,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             format!("{n}_mark"),
             format!("[{n}_mark EXCEPT ![s] = TRUE]"),
         );
+        clear_superseded(&mut failed, t, shape);
         failed.set.insert(
             format!("{n}_retry"),
             format!("[{n}_retry EXCEPT ![s] = {n}_attempts[s] > 0 /\\ {waits}]"),
@@ -1284,7 +1389,9 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             if let Some(port) = &t.on_timeout {
                 e.put(port);
             }
-            e.finish(&mut rt, Some(n));
+            // The run timer leaves the attempt open: its port put moves T's
+            // own rows like any other put.
+            e.finish(&mut rt, None);
             env_actions.push(rt);
         }
         if t.max_attempts.is_some() {
@@ -1346,6 +1453,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             format!("{n}_moved"),
             format!("[{n}_moved EXCEPT ![s] = {{}}]"),
         );
+        clear_superseded(&mut verify, t, shape);
         verify.set.insert(
             format!("{n}_retry"),
             format!("[{n}_retry EXCEPT ![s] = FALSE]"),
@@ -1370,6 +1478,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             e.bumped.insert(port.clone());
         }
         e.finish(&mut drop, Some(n));
+        clear_superseded(&mut drop, t, shape);
         drop.set.insert(
             format!("{n}_attempts"),
             format!("[{n}_attempts EXCEPT ![s] = 0]"),

@@ -62,6 +62,22 @@ follows the net, but only while the gate regenerates it from the net file and a
 conformance PBT checks the executor against it. Without both, a generated spec
 goes stale like a hand-written one.
 
+The generator also writes the executor's run semantics that the net file does
+not state. For the work-runtime net (`WorkRuntimeNet.tla`) these are:
+- failure marks, retries, run and abandon timers, parking, and the moved-row
+  set of each run;
+- reader isolation during a take (`docs/Architecture/PetriNetLayers.md`,
+  "Reader isolation during a take"):
+  - A reader that reads or inhibits a place which an open take of another
+    effectful transition consumed does not fire until the take commits or
+    fails. A parked take keeps the reader waiting until it is resolved.
+  - A put, take or retract of a single-token row while the take is open
+    supersedes the take (`<T>_superseded`). The reader then does not wait,
+    and the failed take does not put its token back.
+  - A FIFO row is never superseded. A pool row holds no reader.
+  - The generator refuses a net where an effectful transition is such a
+    reader: the spec does not model a held effect.
+
 For normal code this is not possible. A hand-written spec repeats the logic of
 the code (`HomeBySettle.tla` repeats the supervision of `home_by`), and the
 copy can drift. The check of the `Models:` anchors and the conformance PBTs

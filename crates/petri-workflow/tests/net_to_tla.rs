@@ -268,6 +268,132 @@ impl Net {
     }
 }
 
+/// A transition that reads or inhibits, and does not consume, a place
+/// another effectful transition takes: the take's open attempt holds its
+/// binding.
+struct Hold {
+    reader: String,
+    place: String,
+    take: String,
+    single_token: bool,
+    reader_effectful: bool,
+}
+
+impl Net {
+    fn holds(&self) -> Vec<Hold> {
+        let mut holds = vec![];
+        for t in &self.transitions {
+            let mut rows: Vec<usize> = t.reads.iter().chain(&t.inhibits).copied().collect();
+            rows.sort();
+            rows.dedup();
+            for i in rows {
+                let (place, cap) = &self.places[i];
+                if matches!(cap, Cap::Pool(_)) || t.consumes.contains(&i) {
+                    continue;
+                }
+                for u in &self.transitions {
+                    if u.name != t.name && u.effect.is_some() && u.consumes.contains(&i) {
+                        holds.push(Hold {
+                            reader: t.name.clone(),
+                            place: place.clone(),
+                            take: u.name.clone(),
+                            single_token: *cap != Cap::Fifo,
+                            reader_effectful: t.effect.is_some(),
+                        });
+                    }
+                }
+            }
+        }
+        holds
+    }
+}
+
+/// The hold conjuncts of every `Enabled_` definition of `behaviour`.
+fn hold_guards(behaviour: &str) -> Vec<String> {
+    behaviour
+        .lines()
+        .filter(|l| l.starts_with("Enabled_"))
+        .flat_map(|l| {
+            let reader = l["Enabled_".len()..].split('(').next().unwrap().to_owned();
+            l.split(" /\\ ")
+                .filter(|g| g.contains("_parked[s] > 0)"))
+                .map(move |g| format!("{reader}: {g}"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn expected_guard(h: &Hold) -> String {
+    let open = format!("~({t}_running[s] \\/ {t}_parked[s] > 0)", t = h.take);
+    let guard = if h.single_token {
+        format!("({open} \\/ \"{}\" \\in {}_superseded[s])", h.place, h.take)
+    } else {
+        open
+    };
+    format!("{}: {guard}", h.reader)
+}
+
+/// Each effectful take declares `<T>_superseded` exactly when it consumes a
+/// single-token place, and its failure restores exactly those places only if
+/// no newer token superseded them: a FIFO row keeps every token and a pool
+/// row has no version.
+fn check_superseded(net: &Net, behaviour: &str, yaml: &str) -> Result<(), TestCaseError> {
+    let declared: Vec<&str> = behaviour
+        .lines()
+        .find_map(|l| l.strip_prefix("VARIABLES "))
+        .expect("the behaviour module declares its variables")
+        .split(", ")
+        .collect();
+    for u in net.transitions.iter().filter(|u| u.effect.is_some()) {
+        let var = format!("{}_superseded", u.name);
+        let single = |i: &usize| matches!(net.places[*i].1, Cap::Single | Cap::Register);
+        let supersedes = u.consumes.iter().any(single);
+        prop_assert_eq!(
+            declared.contains(&var.as_str()),
+            supersedes,
+            "{} declared for the takes of {:?}\n{}",
+            var,
+            u.consumes
+                .iter()
+                .map(|i| &net.places[*i])
+                .collect::<Vec<_>>(),
+            yaml
+        );
+        if supersedes {
+            SUPERSEDING.fetch_add(1, Ordering::Relaxed);
+        } else if !u.consumes.is_empty() {
+            NOT_SUPERSEDING.fetch_add(1, Ordering::Relaxed);
+        }
+        let head = format!("Failed_{}(s, retryable) ==", u.name);
+        let failed: Vec<&str> = behaviour
+            .lines()
+            .skip_while(|l| *l != head)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        prop_assert!(!failed.is_empty(), "no {} in\n{}", head, behaviour);
+        for i in &u.consumes {
+            let p = &net.places[*i].0;
+            let primed = format!("  /\\ {p}' = ");
+            let restore = failed
+                .iter()
+                .find(|l| l.starts_with(&primed))
+                .ok_or_else(|| {
+                    TestCaseError::fail(format!("{head} does not restore {p}\n{yaml}"))
+                })?;
+            prop_assert_eq!(
+                restore.contains(&format!("\"{p}\" \\in {var}[s]")),
+                single(i),
+                "the restore of {} by {}: {}\n{}",
+                p,
+                head,
+                restore,
+                yaml
+            );
+        }
+    }
+    Ok(())
+}
+
 fn place_name(i: usize, bad: Option<usize>) -> String {
     bad.map_or_else(|| format!("P{i}"), |b| REFUSED_PLACES[b].clone())
 }
@@ -520,6 +646,54 @@ fn fixed() -> Vec<Net> {
             }],
         )
     });
+    for cap in [Cap::Single, Cap::Register, Cap::Fifo, Cap::Pool(2)] {
+        for reader_effect in [None, Some(("e1".to_owned(), Recv::None))] {
+            nets.push(two_places(
+                cap,
+                vec![
+                    T {
+                        effect: Some(("e0".to_owned(), Recv::Keyed)),
+                        on_failure: Some(0),
+                        produces: vec![1],
+                        timers: Timers {
+                            retry: Some(2),
+                            ..Timers::default()
+                        },
+                        ..t("T0")
+                    },
+                    T {
+                        consumes: vec![],
+                        inhibits: vec![0],
+                        produces: vec![0],
+                        effect: reader_effect.clone(),
+                        ..t("T1")
+                    },
+                ],
+            ));
+            nets.push(two_places(
+                cap,
+                vec![
+                    T {
+                        effect: Some(("e0".to_owned(), Recv::Keyed)),
+                        on_failure: Some(0),
+                        produces: vec![1],
+                        timers: Timers {
+                            retry: Some(2),
+                            ..Timers::default()
+                        },
+                        ..t("T0")
+                    },
+                    T {
+                        consumes: vec![],
+                        reads: vec![0],
+                        produces: vec![1],
+                        effect: reader_effect.clone(),
+                        ..t("T1")
+                    },
+                ],
+            ));
+        }
+    }
     nets.push(two_places(Cap::Single, vec![]));
     for bad in REFUSED_PLACES.iter() {
         let mut net = two_places(Cap::Single, vec![t("T0")]);
@@ -605,6 +779,9 @@ const NAMES: generate::Names<'static> = generate::Names {
 
 static CASE: AtomicUsize = AtomicUsize::new(0);
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
+static NOT_SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
 
 /// SANY's verdict on the modules: `Ok` when it processed every module with no
 /// error, else its output.
@@ -648,8 +825,35 @@ fn check(jar: &Path, net: &Net) -> Result<(), TestCaseError> {
     })?;
     let first = generate::generate(&def, &NAMES);
     let bad = net.bad_names();
+    let holds = net.holds();
+    let held_effect = holds.iter().any(|h| h.reader_effectful);
     match first {
+        Ok(_) if bad.is_empty() && held_effect => Err(TestCaseError::fail(format!(
+            "no refusal of an effectful reader that a take holds\n{yaml}"
+        ))),
+        Err(generate::GenError::HeldEffect {
+            reader,
+            place,
+            take,
+        }) if bad.is_empty() => {
+            prop_assert!(
+                holds.iter().any(|h| h.reader_effectful
+                    && (&h.reader, &h.place, &h.take) == (&reader, &place, &take)),
+                "the refusal of {reader} held on {place} by {take} names no effectful hold of the net\n{yaml}"
+            );
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
         Ok(modules) if bad.is_empty() => {
+            let mut want: Vec<String> = holds.iter().map(expected_guard).collect();
+            let mut got = hold_guards(&modules.behaviour);
+            want.sort();
+            got.sort();
+            prop_assert_eq!(got, want, "hold guards of\n{}", yaml);
+            if !holds.is_empty() {
+                HELD.fetch_add(1, Ordering::Relaxed);
+            }
+            check_superseded(net, &modules.behaviour, &yaml)?;
             let again = generate::generate(&def, &NAMES).expect("the first generation succeeded");
             prop_assert_eq!(&again.shape, &modules.shape);
             prop_assert_eq!(&again.behaviour, &modules.behaviour);
@@ -701,9 +905,12 @@ fn every_drawn_net_is_a_module_sany_parses_or_a_named_refusal() {
     });
     runner.run(&net(), |net| check(&jar, &net)).unwrap();
     println!(
-        "random cases: {cases}; SANY runs: {}; named refusals: {}",
+        "random cases: {cases}; SANY runs: {}; named refusals: {}; nets with a held reader: {}; takes of a single-token place: {}; takes of FIFO or pool places only: {}",
         CASE.load(Ordering::Relaxed),
-        REFUSED.load(Ordering::Relaxed)
+        REFUSED.load(Ordering::Relaxed),
+        HELD.load(Ordering::Relaxed),
+        SUPERSEDING.load(Ordering::Relaxed),
+        NOT_SUPERSEDING.load(Ordering::Relaxed)
     );
 }
 
