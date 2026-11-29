@@ -172,6 +172,13 @@ def test_every_build_input_of_the_generator_runs_the_specs():
     assert not skipped, f"build inputs of the generator that do not run the specs: {skipped}"
 
 
+def test_a_diff_touching_nothing_modelled_skips():
+    with tempfile.TemporaryDirectory() as tmp:
+        done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\ncrates/holon-net/nets.md\n"
+                    "crates/petri-workflow/examples/other.rs\n")
+        assert (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched"), (done.stdout, done.stderr)
+
+
 def test_only_a_build_input_outside_the_crate_runs_the_drift_check_alone():
     drift_only = {}
     for path in ("Cargo.lock", ".cargo/config.toml", "crates/petri-workflow/src/lib.rs", "crates/petri-workflow/Cargo.toml"):
@@ -186,13 +193,6 @@ def test_the_checked_in_generator_inputs_are_the_ones_the_build_reads():
     derived = run.derive_generator_inputs()
     assert run.GENERATOR_INPUTS.read_text().split() == derived, "regenerate with run.py --write-generator-inputs"
     assert all(p.startswith(run.GENERATOR_SOURCES) for p in derived if p.startswith("crates/petri-workflow/")), derived
-
-
-def test_a_diff_touching_nothing_modelled_skips():
-    with tempfile.TemporaryDirectory() as tmp:
-        done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\ncrates/holon-net/nets.md\n"
-                    "crates/petri-workflow/examples/other.rs\n")
-        assert (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched"), (done.stdout, done.stderr)
 
 
 def test_a_clean_tree_skips_naming_its_reason():
