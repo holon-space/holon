@@ -986,6 +986,10 @@ async fn read_back(
     };
     let ids: Vec<String> = plan.expected.iter().map(|e| resolve(&e.block)).collect();
     let deadline = tokio::time::Instant::now() + READBACK_WINDOW;
+    let mut progress = {
+        use holon_api::QueryEngine as _;
+        service.engine().progress().subscribe()
+    };
     let sql = format!(
         "SELECT * FROM {BLOCK_READ_TABLE} WHERE id IN ({})",
         ids.iter()
@@ -994,6 +998,7 @@ async fn read_back(
             .join(",")
     );
     loop {
+        progress.mark_unchanged();
         let result = service
             .execute_query(&sql, QueryLanguage::HolonSql, HashMap::new(), None)
             .await
@@ -1064,7 +1069,10 @@ async fn read_back(
                 None => Ok(mismatched),
             };
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        // A window that ends reads once more and reports what still differs.
+        if let Ok(changed) = tokio::time::timeout_at(deadline, progress.changed()).await {
+            changed.expect("the engine outlives a read-back");
+        }
     }
 }
 
@@ -4270,9 +4278,18 @@ impl HolonMcpServer {
         };
         let start = tokio::time::Instant::now();
         let deadline = start + budget;
-        let poll = std::time::Duration::from_millis(2);
+        let mut progress = engine.progress().subscribe();
+        let mut writeback = org_idle
+            .as_ref()
+            .map(|idle| idle.writeback_net().subscribe());
 
         loop {
+            progress.mark_unchanged();
+            if let Some(writeback) = &mut writeback {
+                writeback.mark_unchanged();
+            }
+            let org_progressed = org_idle.as_ref().map(|idle| idle.progressed());
+            let mut loro_owed = false;
             let target = engine
                 .emitted_through()
                 .map_err(|e| internal("reading the emitted CDC seq", e))?;
@@ -4289,6 +4306,7 @@ impl HolonMcpServer {
                     .await
                     .map_err(|e| internal("reading the Loro settle predicate", e))?;
                 if !settled {
+                    loro_owed = true;
                     owed.push(
                         "loro: the sync-controller frontier is behind the authority oplog".into(),
                     );
@@ -4315,8 +4333,38 @@ impl HolonMcpServer {
                     result.to_string(),
                 )]));
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            let woken = async {
+                tokio::select! {
+                    changed = progress.changed() => {
+                        changed.expect("the engine outlives await_quiescence");
+                        Ok(())
+                    }
+                    settled = async {
+                        match &loro_sync {
+                            Some(sync) if loro_owed => sync.wait_settled().await,
+                            _ => std::future::pending().await,
+                        }
+                    } => settled.map_err(|e| internal("waiting for the Loro settle", e)),
+                    () = async {
+                        match &mut writeback {
+                            Some(writeback) => writeback
+                                .changed()
+                                .await
+                                .expect("the write-back net outlives await_quiescence"),
+                            None => std::future::pending().await,
+                        }
+                    } => Ok(()),
+                    () = async {
+                        match org_progressed {
+                            Some(progressed) => progressed.await,
+                            None => std::future::pending().await,
+                        }
+                    } => Ok(()),
+                }
+            };
+            if let Ok(woke) = tokio::time::timeout_at(deadline, woken).await {
+                woke?;
+            } else {
                 return Err(rmcp::ErrorData::internal_error(
                     format!(
                         "await_quiescence: budget {}ms exhausted at emitted seq {target}; owed: {owed:?}",
@@ -4325,7 +4373,6 @@ impl HolonMcpServer {
                     None,
                 ));
             }
-            tokio::time::sleep(poll).await;
         }
     }
 
@@ -7684,8 +7731,11 @@ pub(crate) mod engine_harness {
     /// IVM maintains the `block` matview asynchronously, so wait for the seeded
     /// rows to be projected instead of racing them.
     pub(super) async fn await_projected(engine: &holon::api::BackendEngine, ids: &[&str]) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        use holon_api::QueryEngine as _;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut progress = engine.progress().subscribe();
         loop {
+            progress.mark_unchanged();
             let mut projected = 0usize;
             for id in ids {
                 projected += engine
@@ -7701,11 +7751,14 @@ pub(crate) mod engine_harness {
             if projected == ids.len() {
                 return;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "seeded blocks never reached the `block` matview: {ids:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::timeout_at(deadline, progress.changed())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "seeded blocks never reached the `block` matview: {projected} of {ids:?}"
+                    )
+                })
+                .expect("the engine outlives the wait");
         }
     }
 

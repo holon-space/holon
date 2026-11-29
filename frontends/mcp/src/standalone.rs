@@ -81,7 +81,6 @@ impl Module for McpStandaloneModule {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use std::time::Instant;
 
     use holon_conditions::ConditionBus;
     use holon_conditions::ConditionKind;
@@ -118,18 +117,27 @@ mod tests {
             .await
             .expect("the session's bus");
 
+        let changes = bus.subscribe().changes;
         let joined = std::thread::spawn(|| panic!("{MESSAGE}")).join();
         assert!(joined.is_err(), "the probe thread must die of its panic");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !bus.current().iter().any(|c| {
-            matches!(&c.reason, ConditionKind::TaskPanicked { message, .. } if message == MESSAGE)
-        }) {
-            assert!(
-                Instant::now() < deadline,
-                "the panic never reached the bus the session resolves; it has {:?}",
-                bus.current()
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut change = changes.resubscribe();
+            if bus.current().iter().any(|c| {
+                matches!(&c.reason, ConditionKind::TaskPanicked { message, .. } if message == MESSAGE)
+            }) {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, change.recv()).await {
+                Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    panic!("the session's bus closed before the panic reached it")
+                }
+                Err(_hang) => panic!(
+                    "the panic never reached the bus the session resolves; it has {:?}",
+                    bus.current()
+                ),
+            }
         }
     }
 }
