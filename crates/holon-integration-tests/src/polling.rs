@@ -65,6 +65,82 @@ where
     }
 }
 
+/// What a [`wait_woken`] awaits between two probes. Each call starts a fresh
+/// wait before the probe it follows, so a change during the probe still wakes.
+pub type Wake = Box<dyn FnMut() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+/// Probe `target` once, then again after each `wake`. `deadline` only
+/// detects a hang: the `Err` names the target and the last value the probe saw.
+pub async fn wait_woken<T, F, Fut>(
+    target: &str,
+    deadline: Duration,
+    mut wake: Wake,
+    mut probe: F,
+) -> Result<T, WaitHung>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Probe<T>>,
+{
+    let start = Instant::now();
+    loop {
+        let woken = wake();
+        let last_value = match probe().await {
+            Probe::Reached(value) => return Ok(value),
+            Probe::NotYet(last_value) => last_value,
+        };
+        let left = deadline.saturating_sub(start.elapsed());
+        if tokio::time::timeout(left, woken).await.is_err() {
+            return Err(WaitHung {
+                target: target.to_string(),
+                waited: start.elapsed(),
+                last_value,
+            });
+        }
+    }
+}
+
+/// Wakes on each change of a watch: the engine's progress, the write-back
+/// net's change counter, an integration's sync health.
+pub fn watch_wake<T: Send + Sync + 'static>(rx: tokio::sync::watch::Receiver<T>) -> Wake {
+    Box::new(move || {
+        let mut rx = rx.clone();
+        rx.mark_unchanged();
+        Box::pin(async move {
+            rx.changed()
+                .await
+                .expect("the watched source outlives its waiters")
+        })
+    })
+}
+
+/// Wakes on each change of what the engine reports: its emitted and routed
+/// seq and the operations in flight.
+pub fn engine_wake(progress: holon_api::query_engine::EngineProgress) -> Wake {
+    watch_wake(progress.subscribe())
+}
+
+/// Wakes on each change of a frontend's applied state and of its engine's
+/// progress.
+pub fn ui_wake(watermark: std::sync::Arc<holon_frontend::render_epoch::UiWatermark>) -> Wake {
+    Box::new(move || Box::pin(watermark.changed()))
+}
+
+/// Wakes on each condition the bus raises or clears.
+pub fn bus_wake(bus: &holon_conditions::ConditionBus) -> Wake {
+    let changes = bus.subscribe().changes;
+    Box::new(move || {
+        let mut changes = changes.resubscribe();
+        Box::pin(async move {
+            match changes.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("the condition bus closed under a waiter")
+                }
+            }
+        })
+    })
+}
+
 /// Wait until the file content satisfies `condition` (reads through the
 /// `FileSystem` port — ADR 0011).
 pub async fn wait_for_file_condition<F>(
@@ -177,5 +253,137 @@ mod tests {
             "{message}"
         );
         assert!(hung.waited >= Duration::from_millis(50), "{message}");
+    }
+
+    /// Where a source's change lands relative to the probe that precedes it.
+    #[derive(Debug, Clone, Copy)]
+    enum Moment {
+        /// While the probe runs: a wake made after the probe would miss it.
+        DuringProbe,
+        /// `ms` after the probe returned.
+        After(u64),
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Source {
+        Watch,
+        Bus,
+    }
+
+    fn moment() -> impl Strategy<Value = Moment> {
+        prop_oneof![
+            Just(Moment::DuringProbe),
+            (1u64..2_000).prop_map(Moment::After)
+        ]
+    }
+
+    /// Runs one wait whose target is reached after `changes.len()` changes of
+    /// `source`, on a paused clock. Returns the probes run and the clock time
+    /// the wait took.
+    fn run_woken(source: Source, changes: Vec<Moment>) -> (Result<usize, WaitHung>, Duration) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let (tx, rx) = tokio::sync::watch::channel(0u64);
+            let bus = std::sync::Arc::new(holon_conditions::ConditionBus::new());
+            let wake = match source {
+                Source::Watch => watch_wake(rx),
+                Source::Bus => bus_wake(&bus),
+            };
+            let change = {
+                let bus = bus.clone();
+                move |n: usize| match source {
+                    Source::Watch => {
+                        tx.send_replace(n as u64);
+                    }
+                    Source::Bus => bus.emit(holon_conditions::Condition {
+                        subject: format!("change-{n}"),
+                        reason: holon_conditions::ConditionKind::TaskPanicked {
+                            message: format!("{n}"),
+                            thread: "probe".into(),
+                        },
+                    }),
+                }
+            };
+            let change = std::sync::Arc::new(std::sync::Mutex::new(change));
+            let probes = Cell::new(0usize);
+            let started = tokio::time::Instant::now();
+            let result = wait_woken(
+                "every change seen",
+                Duration::from_secs(3_600),
+                wake,
+                || {
+                    let look = probes.get();
+                    probes.set(look + 1);
+                    let (change, changes) = (change.clone(), changes.clone());
+                    async move {
+                        if look == changes.len() {
+                            return Probe::Reached(look + 1);
+                        }
+                        match changes[look] {
+                            Moment::DuringProbe => (change.lock().unwrap())(look),
+                            Moment::After(ms) => {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                                    (change.lock().unwrap())(look);
+                                });
+                            }
+                        }
+                        Probe::NotYet(format!("{look} of {} changes", changes.len()))
+                    }
+                },
+            )
+            .await;
+            (result, started.elapsed())
+        })
+    }
+
+    fn each_change_wakes_once(source: Source, changes: Vec<Moment>) -> Result<(), TestCaseError> {
+        let delays: u64 = changes
+            .iter()
+            .map(|m| match m {
+                Moment::DuringProbe => 0,
+                Moment::After(ms) => *ms,
+            })
+            .sum();
+        let (result, took) = run_woken(source, changes.clone());
+        prop_assert_eq!(result.map_err(|e| e.to_string()), Ok(changes.len() + 1));
+        prop_assert_eq!(took, Duration::from_millis(delays));
+        Ok(())
+    }
+
+    fn fixed_wake_examples() -> Vec<(Source, Vec<Moment>)> {
+        vec![
+            (Source::Watch, vec![Moment::DuringProbe]),
+            (Source::Bus, vec![Moment::DuringProbe]),
+            (Source::Watch, vec![Moment::After(2_000)]),
+            (Source::Bus, vec![Moment::After(2_000)]),
+        ]
+    }
+
+    #[test]
+    fn each_change_wakes_once_for_the_fixed_examples() {
+        for (source, changes) in fixed_wake_examples() {
+            each_change_wakes_once(source, changes.clone())
+                .unwrap_or_else(|e| panic!("{source:?} {changes:?}: {e}"));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+        /// A change of the source wakes the wait wherever it lands, a change
+        /// during the probe included, so the wait probes once per change and
+        /// takes the injected delays, never a poll interval per look.
+        #[test]
+        fn each_change_wakes_once_and_the_wait_takes_only_the_injected_delays(
+            source in prop_oneof![Just(Source::Watch), Just(Source::Bus)],
+            changes in proptest::collection::vec(moment(), 0..6),
+        ) {
+            each_change_wakes_once(source, changes)?;
+        }
     }
 }
