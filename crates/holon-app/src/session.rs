@@ -383,17 +383,9 @@ async fn writeback_settles(
 
     if let Some(sync) = loro_sync {
         set(Stage::ReadModelBehind);
-        let mut synced = sync.synced();
-        loop {
-            synced.borrow_and_update();
-            if sync.is_settled().await? {
-                break;
-            }
-            synced
-                .changed()
-                .await
-                .map_err(|_| anyhow::anyhow!("shutdown: the Loro projection ended unsettled"))?;
-        }
+        sync.wait_settled()
+            .await
+            .map_err(|e| e.context("shutdown: waiting for the Loro projection"))?;
     }
 
     let feed = idle.writeback_feed();

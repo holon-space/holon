@@ -450,9 +450,9 @@ impl LoroSyncControllerHandle {
         self.projection.is_settled().await
     }
 
-    /// See [`LoroProjection::synced`].
-    pub fn synced(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.projection.synced()
+    /// See [`LoroProjection::wait_settled`].
+    pub async fn wait_settled(&self) -> Result<()> {
+        self.projection.wait_settled().await
     }
 
     /// Number of errors the controller has logged since startup. Used by the
@@ -821,9 +821,9 @@ pub struct LoroProjection {
     /// loop waits on it. Lives here because the subscriptions are installed
     /// with the projection, before the controller exists.
     wake: Arc<Notify>,
-    /// Bumped after every watermark advance: the moment
-    /// [`Self::is_settled_at`] can turn true.
-    synced: tokio::sync::watch::Sender<u64>,
+    /// Bumped after every pass: passes drain the pending queues and advance
+    /// the watermarks.
+    passed: tokio::sync::watch::Sender<u64>,
     /// Keeps the `subscribe_root` registrations alive. Dropping a
     /// `loro::Subscription` unsubscribes, so these are held for the
     /// projection's lifetime.
@@ -908,7 +908,7 @@ impl LoroProjection {
             pending: Arc::new(StdMutex::new(Vec::new())),
             pending_reseed_reason: StdMutex::new(None),
             wake: Arc::new(Notify::new()),
-            synced: tokio::sync::watch::Sender::new(0),
+            passed: tokio::sync::watch::Sender::new(0),
             subscriptions: StdMutex::new(Vec::new()),
             read_model,
             degraded,
@@ -1080,6 +1080,27 @@ impl LoroProjection {
         Ok(self.is_settled_at(&global, &layout))
     }
 
+    /// Returns once [`Self::is_settled`] holds. Wakes on every change that can
+    /// turn it true: the end of a pass, and a feed of the commit clock, which
+    /// the views engine does on its own thread after the pass.
+    pub async fn wait_settled(&self) -> Result<()> {
+        let mut passed = self.passed.subscribe();
+        let mut fed = self.commit_clock.fed();
+        loop {
+            passed.borrow_and_update();
+            fed.borrow_and_update();
+            if self.is_settled().await? {
+                return Ok(());
+            }
+            tokio::select! {
+                changed = passed.changed() => changed
+                    .map_err(|_| anyhow::anyhow!("the Loro projection ended unsettled"))?,
+                changed = fed.changed() => changed
+                    .map_err(|_| anyhow::anyhow!("the commit clock ended"))?,
+            }
+        }
+    }
+
     /// Phase 2 shadow counters `(agreements, divergences)`: how many projection
     /// batches' emitted ops decoded to a `ChangeSet` that agreed with /
     /// diverged from the source op multiset. The gate requires `divergences
@@ -1184,6 +1205,12 @@ impl LoroProjection {
     /// Diffing against a stable base means re-projecting an unchanged
     /// snapshot emits zero ops regardless of any frontier position.
     pub async fn project(&self) -> Result<ProjectionPass> {
+        let pass = self.project_pass().await;
+        self.passed.send_modify(|n| *n += 1);
+        pass
+    }
+
+    async fn project_pass(&self) -> Result<ProjectionPass> {
         let _guard = self.project_lock.lock().await;
         let t0 = std::time::Instant::now();
 
@@ -1967,13 +1994,7 @@ impl LoroProjection {
         self.persist_sidecar(&global).await?;
         *self.last_synced.lock().unwrap() = global;
         *self.layout_last_synced.lock().unwrap() = layout;
-        self.synced.send_modify(|n| *n += 1);
         Ok(())
-    }
-
-    /// Changes after every watermark advance.
-    pub fn synced(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.synced.subscribe()
     }
 
     /// Both projected documents: the replicated global tree and the

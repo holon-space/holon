@@ -41,6 +41,7 @@ struct Fixture {
     sink: Arc<MemorySink>,
     projection: Arc<LoroProjection>,
     degraded: Arc<holon_conditions::ConditionBus>,
+    engine: Arc<holon_views::engine::ViewEngine>,
 }
 
 impl Fixture {
@@ -63,7 +64,7 @@ impl Fixture {
             holon_api::block_read_model::BlockReadModel::new(),
             degraded.clone(),
             clock,
-            engine,
+            engine.clone(),
         ));
         projection.install_doc_subscriptions().await?;
         projection.arm();
@@ -75,6 +76,7 @@ impl Fixture {
             sink,
             projection,
             degraded,
+            engine,
         })
     }
 
@@ -350,5 +352,42 @@ async fn a_commit_to_one_doc_while_the_pass_reads_the_other_settles_in_that_pass
         "the pass after the one that wrote every row walked the whole tree"
     );
     assert!(fx.settled());
+    Ok(())
+}
+
+/// The views engine feeds the commit clock on its own thread, so a stamp can
+/// be fed after the pass that advanced the watermarks. The settle wait wakes
+/// on that feed; its deadline is only a hang guard. Example-based: one fixed
+/// hand-over per projected doc, nothing to draw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settle_wait_wakes_on_a_clock_feed_after_the_last_pass() -> Result<()> {
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+    let fx = Fixture::new().await?;
+    insert_root_block(&fx.doc_store, "global-id", "global").await?;
+    insert_root_block_in(&fx.doc_store, DocScope::Layout, "panel-id", "panel").await?;
+    assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
+    holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)?;
+    assert!(fx.settled(), "the seed pass settles both documents");
+
+    let clock = fx.projection.commit_clock();
+    for source in [CommitSource::LoroGlobal, CommitSource::LoroLayout] {
+        let stamp = clock.mint(source);
+        // Unconstrained, the first poll cannot yield before the settle read, so
+        // Pending means the wait read "unsettled" and parked on its wake.
+        let mut wait = std::pin::pin!(tokio::task::unconstrained(fx.projection.wait_settled()));
+        assert!(
+            futures::poll!(&mut wait).is_pending(),
+            "settled while {source:?} stamp {stamp:?} is outstanding"
+        );
+        clock.feed_through(source, stamp)?;
+        tokio::time::timeout(HANG_GUARD, wait)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the settle wait ran out its {HANG_GUARD:?} hang guard: it missed the feed \
+                     of {source:?} stamp {stamp:?}"
+                )
+            })?;
+    }
     Ok(())
 }

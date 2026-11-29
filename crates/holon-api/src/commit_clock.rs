@@ -60,6 +60,8 @@ pub struct CoverAboveHighWater {
 #[derive(Debug, Default)]
 pub struct CommitClock {
     inner: Mutex<Inner>,
+    /// Bumped after every feed: the moment an outstanding stamp can clear.
+    fed: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -100,7 +102,14 @@ impl CommitClock {
         }
         let set = &mut inner.outstanding[source.index()];
         *set = set.split_off(&(cover.0 + 1));
+        drop(inner);
+        self.fed.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Changes after every feed.
+    pub fn fed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.fed.subscribe()
     }
 
     /// The last stamp minted.
