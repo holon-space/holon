@@ -1138,7 +1138,7 @@ done
 # ("" for a red case that printed no panic, PASSED for a green case).
 replay_site=crates/holon-integration-tests/src/pbt/composed/harness.rs:1574:13
 on_window_row='reconciled composed sequence diverged from the oracle: [("inv-conditions-match-ref", "1 expected disclosure(s) are NOT in effect: [\"crash-restore-ambiguous on a subject whose final path component is `hm4.org`\"]. Owed. Raised (governed kinds only): []")]'
-on_vouch_row='reconciled composed sequence diverged from the oracle: [("inv-conditions-match-ref", "1 condition(s) of a governed kind are in effect that the model does not expect: [RaisedCondition { subject: \"org-writeback\", kind: \"writeback-degraded\", files: [], count: None, message: None }]. Raised. Expected: []")]'
+renamed_payload='reconciled composed sequence diverged from the oracle: [("inv-conditions-match-ref", "1 expected disclosure(s) are NOT in effect: [\"edit-refused-read-only-format on a subject whose final path component is `moved-recipe-1.cook`\"]. The transition'"'"'s outcome happened and the user was never told, which from inside the store is indistinguishable from it having succeeded. Raised (governed kinds only): [RaisedCondition { subject: \"cooklang\", kind: \"vault-ingest-failed\", files: [\"moved-recipe-0.cook\", \"moved-recipe-1.cook\"], count: Some(2), message: None }]")]'
 replay_log() {
     local names=()
     printf '%s\n' '     Running tests/main.rs (target/debug/deps/integration-0000000000000001)' '' 'running 1 test'
@@ -1160,28 +1160,28 @@ replay_log() {
     printf '%s\n' 'test hand_authored_keystone_regressions ... FAILED' \
         'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
 }
-replay_log a crash-restore-window-not-disclosed "$on_window_row" b crash-restart-row-vouches-unstamped-base "$on_vouch_row" \
+replay_log a crash-restore-window-not-disclosed "$on_window_row" b hand-authored-renamed-recipe-refusal-not-disclosed-load "$renamed_payload" \
     >"$work/replay-both-on-rows.log"
 expect_outcome replay/both-on-rows 0 '^\[known-reds\] PASS-WITH-NOTE: 2 known-red panic(s), 0 novel' \
     "$work/replay-both-on-rows.log"
-replay_log a crash-restore-window-not-disclosed "$on_window_row" b crash-restart-row-vouches-unstamped-base \
+replay_log a crash-restore-window-not-disclosed "$on_window_row" b hand-authored-renamed-recipe-refusal-not-disclosed-load \
     'assertion failed: the store kept no copy' >"$work/replay-one-novel.log"
-expect_outcome replay/one-novel 1 '^\[known-reds\] FAIL: case "b" matches no row; it names crash-restart-row-vouches-unstamped-base' \
+expect_outcome replay/one-novel 1 '^\[known-reds\] FAIL: case "b" matches no row; it names hand-authored-renamed-recipe-refusal-not-disclosed-load' \
     "$work/replay-one-novel.log"
 replay_log a crash-restore-window-not-disclosed "$on_window_row" b '' "$on_window_row" >"$work/replay-row-not-its-own.log"
 expect_outcome replay/row-covers-only-its-own-cases 1 '^\[known-reds\] FAIL: case "b" matches crash-restore-window-not-disclosed; it names no row' \
     "$work/replay-row-not-its-own.log"
-replay_log a crash-restore-window-not-disclosed "$on_window_row" b crash-restart-row-vouches-unstamped-base "$on_window_row" \
+replay_log a crash-restore-window-not-disclosed "$on_window_row" b hand-authored-renamed-recipe-refusal-not-disclosed-load "$on_window_row" \
     >"$work/replay-other-row.log"
-expect_outcome replay/matches-another-row 1 '^\[known-reds\] FAIL: case "b" matches crash-restore-window-not-disclosed; it names crash-restart-row-vouches-unstamped-base' \
+expect_outcome replay/matches-another-row 1 '^\[known-reds\] FAIL: case "b" matches crash-restore-window-not-disclosed; it names hand-authored-renamed-recipe-refusal-not-disclosed-load' \
     "$work/replay-other-row.log"
-replay_log a crash-restore-window-not-disclosed "$on_window_row" b crash-restart-row-vouches-unstamped-base '' \
+replay_log a crash-restore-window-not-disclosed "$on_window_row" b hand-authored-renamed-recipe-refusal-not-disclosed-load '' \
     >"$work/replay-red-without-panic.log"
 expect_outcome replay/red-case-without-panic 1 '^\[known-reds\] FAIL: case "b" matches no row' \
     "$work/replay-red-without-panic.log"
-replay_log a crash-restore-window-not-disclosed "$on_window_row" b crash-restart-row-vouches-unstamped-base PASSED \
+replay_log a crash-restore-window-not-disclosed "$on_window_row" b hand-authored-renamed-recipe-refusal-not-disclosed-load PASSED \
     >"$work/replay-declared-green.log"
-expect_outcome replay/declared-green-notes 0 '^\[known-reds\] NOTE: known_red crash-restart-row-vouches-unstamped-base case "b": declared known red, ran green$' \
+expect_outcome replay/declared-green-notes 0 '^\[known-reds\] NOTE: known_red hand-authored-renamed-recipe-refusal-not-disclosed-load case "b": declared known red, ran green$' \
     "$work/replay-declared-green.log"
 expect_outcome replay/declared-green-stays-pass-with-note 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red panic(s), 0 novel' \
     "$work/replay-declared-green.log"
@@ -1196,45 +1196,44 @@ else
     echo "[fixture] ok outcome/replay/undeclared-green-prints-no-note"
 fi
 
-# The snapshot-boot restore verdict is known only in the case that names its
-# row, at any line of snapshot_boot.rs; any other panic of that case is novel.
-boot_row=snapshot-boot-restore-differs-from-first-restore
-boot_case=watch-matview-retains-outdent-intermediate-row
-boot_payload="[snapshot boot] the restore differs from its template's first restore: 5 item(s) differ:"
-replay_site=crates/holon-integration-tests/src/pbt/composed/snapshot_boot.rs:556:9 \
-    replay_log "$boot_case" "$boot_row" "$boot_payload" >"$work/replay-restore-differs.log"
-expect_outcome replay/restore-differs-is-known 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red panic(s), 0 novel' \
-    "$work/replay-restore-differs.log"
-replay_site=crates/holon-integration-tests/src/pbt/composed/snapshot_boot.rs:556:9 \
-    replay_log "$boot_case" "$boot_row" 'the restore differs from the oracle' >"$work/replay-restore-other-panic.log"
-expect_outcome replay/restore-other-panic-stays-novel 1 "^\[known-reds\] FAIL: case \"$boot_case\" matches no row; it names $boot_row" \
-    "$work/replay-restore-other-panic.log"
-replay_site=crates/holon-integration-tests/src/pbt/composed/snapshot_boot.rs:556:9 \
-    replay_log other-case '' "$boot_payload" >"$work/replay-restore-other-case.log"
-expect_outcome replay/restore-differs-in-an-unnamed-case-stays-novel 1 '^\[known-reds\] FAIL: case "other-case" matches '"$boot_row"'; it names no row' \
-    "$work/replay-restore-other-case.log"
+# A row's verdict is known only in the case that names the row, at any line of
+# the row's site file; any other panic of that case is novel.
+bound_row=hand-authored-renamed-recipe-refusal-not-disclosed-load
+bound_case=renaming-a-refused-recipe-moves-its-refusal
+bound_payload=$renamed_payload
+replay_site=crates/holon-integration-tests/src/pbt/composed/harness.rs:2231:5 \
+    replay_log "$bound_case" "$bound_row" "$bound_payload" >"$work/replay-bound-verdict.log"
+expect_outcome replay/bound-verdict-is-known 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red panic(s), 0 novel' \
+    "$work/replay-bound-verdict.log"
+replay_site=crates/holon-integration-tests/src/pbt/composed/harness.rs:2231:5 \
+    replay_log "$bound_case" "$bound_row" 'a different panic of the case' >"$work/replay-bound-other-panic.log"
+expect_outcome replay/other-panic-stays-novel 1 "^\[known-reds\] FAIL: case \"$bound_case\" matches no row; it names $bound_row" \
+    "$work/replay-bound-other-panic.log"
+replay_site=crates/holon-integration-tests/src/pbt/composed/harness.rs:2231:5 \
+    replay_log other-case '' "$bound_payload" >"$work/replay-bound-other-case.log"
+expect_outcome replay/bound-verdict-in-an-unnamed-case-stays-novel 1 '^\[known-reds\] FAIL: case "other-case" matches '"$bound_row"'; it names no row' \
+    "$work/replay-bound-other-case.log"
 
 # The same verdict from a test outside the replay harness names no case, so no
 # row is bound to it: each such test's log stays novel.
-restore_differs_outside_its_case_log() {
+bound_verdict_outside_its_case_log() {
     local test="$1"
     {
         printf '%s\n' '     Running tests/snapshot_boot_pbt.rs (target/debug/deps/snapshot_boot_pbt-0000000000000001)' '' 'running 1 test'
-        printf "thread '%s' (1) panicked at crates/holon-integration-tests/src/pbt/composed/snapshot_boot.rs:177:5:\n" "$test"
-        printf '%s\n' "$boot_payload"
+        printf "thread '%s' (1) panicked at crates/holon-integration-tests/src/pbt/composed/harness.rs:2231:5:\n" "$test"
+        printf '%s\n' "$bound_payload"
         printf '%s\n' "test $test ... FAILED" \
             'test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.73s'
-    } >"$work/restore-differs-outside-$test.log"
+    } >"$work/bound-verdict-outside-$test.log"
 }
 for test in a_restored_boot_observes_what_a_fresh_boot_observes a_restore_does_not_see_the_cases_before_it \
     general_e2e_composed_pbt; do
-    restore_differs_outside_its_case_log "$test"
-    expect_outcome "replay/restore-differs-outside-the-replay-stays-novel/$test" 1 \
-        '^\[known-reds\] FAIL: 1 novel panic(s), 0 known-red' "$work/restore-differs-outside-$test.log"
+    bound_verdict_outside_its_case_log "$test"
+    expect_outcome "replay/bound-verdict-outside-the-replay-stays-novel/$test" 1 \
+        '^\[known-reds\] FAIL: 1 novel panic(s), 0 known-red' "$work/bound-verdict-outside-$test.log"
 done
 
 # A row whose site is a file at any line holds after a line move in that file.
-renamed_payload='reconciled composed sequence diverged from the oracle: [("inv-conditions-match-ref", "1 expected disclosure(s) are NOT in effect: [\"edit-refused-read-only-format on a subject whose final path component is `moved-recipe-1.cook`\"]. The transition'"'"'s outcome happened and the user was never told, which from inside the store is indistinguishable from it having succeeded. Raised (governed kinds only): [RaisedCondition { subject: \"cooklang\", kind: \"vault-ingest-failed\", files: [\"moved-recipe-0.cook\", \"moved-recipe-1.cook\"], count: Some(2), message: None }]")]'
 replay_site=crates/holon-integration-tests/src/pbt/composed/harness.rs:2231:5 \
     replay_log renamed hand-authored-renamed-recipe-refusal-not-disclosed-load "$renamed_payload" >"$work/replay-renamed-recipe.log"
 expect_outcome any-line/renamed-recipe 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red panic(s), 0 novel' \

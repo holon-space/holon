@@ -28,8 +28,6 @@ EXEMPT = {
     "deleted-page-rewritten-from-stale-page-mirror-pin": 'no evidence folder',
     "cmd-click-open-tab-integration-state-write": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "hand-authored-renamed-recipe-refusal-not-disclosed-load": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "snapshot-boot-restore-differs-from-first-restore": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
-    "crash-restart-row-vouches-unstamped-base": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "crash-restore-window-not-disclosed": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "iroh-proptest-fork-parent-aborted-before-first-case-load": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',
     "deleted-file-recreated-by-stale-page-mirror": 'its evidence is a hand-authored case or an excerpt the classifier reads no panic location from',

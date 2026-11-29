@@ -357,7 +357,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `cook-vault-rename-refusal-load-flake`
 - `cooklang-read-only-split-block-refusal`
 - `cooklang-read-only-write-refusal-any-op`
-- `crash-restart-row-vouches-unstamped-base`
 - `crash-restore-window-not-disclosed`
 - `create-sql-read-repeat-budget`
 - `cut-paste-duplicate-block-id`
@@ -437,7 +436,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `shopping-mapping-cost-slo`
 - `slot-reconcile-props-before-rebuild-under-load`
 - `slot-withdrawn-last-claim-no-retraction`
-- `snapshot-boot-restore-differs-from-first-restore`
 - `snapshot-boot-restored-boot-timeout-under-load`
 - `snapshot-boot-template-of-another-key-refusal`
 - `span-probe-budget-count-off-by-one-load`
