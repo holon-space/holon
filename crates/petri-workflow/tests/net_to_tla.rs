@@ -280,7 +280,7 @@ fn cap() -> impl Strategy<Value = Cap> {
 }
 
 fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
-    let role = prop::collection::vec((0u8..4, 0u8..3), places);
+    let role = prop::collection::vec((0u8..4, 0u8..4), places);
     let ports = (prop::option::of(0..places), prop::option::of(0..places));
     let effect = prop::option::of((
         prop_oneof![9 => Just(None), 1 => (0..BAD_EFFECTS.len()).prop_map(Some)],
@@ -315,8 +315,9 @@ fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
             )| {
                 let input =
                     |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i].0 == r).collect() };
-                let output =
-                    |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i].1 == r).collect() };
+                let output = |bit: u8| -> Vec<usize> {
+                    (0..places).filter(|i| role[*i].1 & bit != 0).collect()
+                };
                 let (mut consumes, reads, inhibits) = (input(1), input(2), input(3));
                 let (produces, facts) = (output(1), output(2));
                 if consumes.is_empty() && reads.is_empty() && inhibits.is_empty() {
@@ -459,13 +460,15 @@ fn fixed() -> Vec<Net> {
         }],
     ));
     for input in 0..3 {
-        for output in 0..2 {
+        for outputs in [&[0][..], &[1], &[0, 1]] {
             let mut t0 = T {
                 consumes: vec![],
                 ..t("T0")
             };
             [&mut t0.consumes, &mut t0.reads, &mut t0.inhibits][input].push(1);
-            [&mut t0.produces, &mut t0.facts][output].push(1);
+            for &output in outputs {
+                [&mut t0.produces, &mut t0.facts][output].push(1);
+            }
             nets.push(two_places(Cap::Single, vec![t0]));
         }
     }
@@ -756,7 +759,7 @@ fn a_place_named_like_a_generated_identifier_is_a_named_clash() {
 
 /// The drawn nets hold every pair of an input arc and an output arc on one
 /// place of one transition, as a production net does (an inhibitor on the
-/// place a firing produces into).
+/// place a firing produces into), and `produces` with `facts` on one place.
 #[test]
 fn drawn_nets_hold_an_input_and_an_output_arc_on_one_place() {
     use proptest::strategy::ValueTree;
@@ -768,6 +771,9 @@ fn drawn_nets_hold_an_input_and_an_output_arc_on_one_place() {
     for _ in 0..512 {
         let net = net().new_tree(&mut runner).unwrap().current();
         for t in &net.transitions {
+            if t.produces.iter().any(|i| t.facts.contains(i)) {
+                drawn.insert(("produces", "facts"));
+            }
             let inputs = [
                 ("consumes", &t.consumes),
                 ("reads", &t.reads),
@@ -782,5 +788,5 @@ fn drawn_nets_hold_an_input_and_an_output_arc_on_one_place() {
             }
         }
     }
-    assert_eq!(drawn.len(), 6, "pairs drawn: {drawn:?}");
+    assert_eq!(drawn.len(), 7, "pairs drawn: {drawn:?}");
 }

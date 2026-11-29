@@ -151,6 +151,43 @@ def test_every_source_of_the_generator_and_its_test_runs_the_specs():
             assert done.returncode == 2 and done.stdout.startswith(f"RUN: {path} "), (path, done.stdout, done.stderr)
 
 
+def generator_build_inputs():
+    """Every file cargo reads to build the generator and its drawn-net test: the crate's
+    sources and manifest, and the workspace manifest, lock file and toolchain pins."""
+    crate = ROOT / "crates/petri-workflow"
+    yield from sorted(p.relative_to(ROOT).as_posix() for p in
+                      [*(crate / "src").rglob("*.rs"), *(crate / "examples/net_to_tla").rglob("*.rs"),
+                       crate / "tests/net_to_tla.rs", crate / "Cargo.toml"])
+    yield from (p for p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
+                if (ROOT / p).exists())
+
+
+def test_every_build_input_of_the_generator_runs_the_specs():
+    skipped = []
+    for path in generator_build_inputs():
+        with tempfile.TemporaryDirectory() as tmp:
+            done = gate(Path(tmp), f"docs/other.md\n{path}\n")
+            if not (done.returncode == 2 and done.stdout.startswith(f"RUN: {path} ")):
+                skipped.append((path, done.returncode, done.stdout.strip()))
+    assert not skipped, f"build inputs of the generator that do not run the specs: {skipped}"
+
+
+def test_only_a_build_input_outside_the_crate_runs_the_drift_check_alone():
+    drift_only = {}
+    for path in ("Cargo.lock", ".cargo/config.toml", "crates/petri-workflow/src/lib.rs", "crates/petri-workflow/Cargo.toml"):
+        with tempfile.TemporaryDirectory() as tmp:
+            drift_only[path] = "(drift check only)" in gate(Path(tmp), f"{path}\n").stdout
+    assert drift_only == {"Cargo.lock": True, ".cargo/config.toml": True, "crates/petri-workflow/src/lib.rs": False,
+                          "crates/petri-workflow/Cargo.toml": False}
+
+
+def test_the_checked_in_generator_inputs_are_the_ones_the_build_reads():
+    run = load_run()
+    derived = run.derive_generator_inputs()
+    assert run.GENERATOR_INPUTS.read_text().split() == derived, "regenerate with run.py --write-generator-inputs"
+    assert all(p.startswith(run.GENERATOR_SOURCES) for p in derived if p.startswith("crates/petri-workflow/")), derived
+
+
 def test_a_diff_touching_nothing_modelled_skips():
     with tempfile.TemporaryDirectory() as tmp:
         done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\ncrates/holon-net/nets.md\n"

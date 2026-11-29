@@ -8,7 +8,10 @@ Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out 
 With --if-touched FILE (changed paths, one per line) the specs run only when a
 path is a file named by a `Models:` comment of a spec,
 a net file, a source of the net-to-TLA+ generator, or lies in this folder;
-otherwise it prints `SKIP: no modelled file touched` and exits 0.
+otherwise it prints `SKIP: no modelled file touched` and exits 0. A path that is
+another build input of the generator (GENERATOR_INPUTS: the lock file, manifests,
+toolchain and cargo config) runs only the drift check of the generated modules.
+--write-generator-inputs rewrites GENERATOR_INPUTS from the generator's build.
 
 Each spec is checked once per shared property (SettleProperties.tla) and the
 outcome is compared with EXPECTED; a spec with invariants only is checked per
@@ -35,6 +38,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -207,10 +211,12 @@ UNGENERATED = {
     "PBT covers its constructs",
 }
 NETS = "crates/holon-net/nets"
-# every path the generator's build and its drawn-net test read, beside the
-# workspace dependency versions
+# the paths of the generator crate: a change runs every spec
 GENERATOR_SOURCES = ("crates/petri-workflow/src/", "crates/petri-workflow/examples/net_to_tla/",
                      "crates/petri-workflow/tests/net_to_tla.rs", "crates/petri-workflow/Cargo.toml")
+# every workspace file the build of the generator and its drawn-net test reads, one path per
+# line, derived by derive_generator_inputs; a change outside GENERATOR_SOURCES runs the drift check only
+GENERATOR_INPUTS = HERE / "generator-inputs.txt"
 # config -> (property, net file, its text, the mutant text, why): the module
 # generated from the mutant net file must violate the property.
 NET_MUTANTS = {
@@ -410,6 +416,7 @@ class Anchor(NamedTuple):
 
 MODELS_ANCHOR = re.compile(r"(?<![\w./-])([\w./-]+\.rs):(\w+(?:::\w+)*)")
 SKIP_MESSAGE = "SKIP: no modelled file touched"
+DRIFT_ONLY = "drift check only"
 
 
 def modelled_files(specs_dir: Path) -> set[Anchor]:
@@ -450,6 +457,7 @@ def touch_reason(changed_file: Path) -> str:
     if not changed:
         return "SKIP: no changed path"
     anchors = modelled_files(HERE)
+    build_inputs = set(GENERATOR_INPUTS.read_text().split())
     folder = HERE.relative_to(Path.cwd().resolve()).as_posix() + "/"
     for path in changed:
         if path.startswith(folder):
@@ -458,6 +466,8 @@ def touch_reason(changed_file: Path) -> str:
             return f"RUN: {path} is a net file"
         if path.startswith(GENERATOR_SOURCES):
             return f"RUN: {path} is a source of the net-to-TLA+ generator"
+        if path in build_inputs:
+            return f"RUN: {path} is a build input of the net-to-TLA+ generator ({DRIFT_ONLY})"
         for a in sorted(anchors):
             if a.path == path:
                 return f"RUN: {path} is modelled by {a.spec}:{a.line} ({a.function})"
@@ -614,6 +624,46 @@ def generator(out):
     cargo(["build", "--locked", "-j", "2", "-p", "petri-workflow", "--example", "net_to_tla"], log)
     target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
     return (REPO / target / "debug/examples/net_to_tla").resolve()
+
+
+def derive_generator_inputs():
+    """The workspace files the build of the generator and of its drawn-net test read: the
+    dep-info of both binaries (sources, include_str! files), the manifests of the workspace and of
+    every workspace package they depend on, the lock file, and the toolchain and cargo config
+    files that dep-info does not list. Sorted, relative to the repository."""
+    def run_cargo(*args):
+        done = subprocess.run(["nice", "cargo", *args], capture_output=True, text=True, cwd=REPO)
+        if done.returncode != 0:
+            raise ToolError(f"cargo {args[0]}: exit {done.returncode}: {done.stderr.strip()}")
+        return done.stdout
+
+    meta = json.loads(run_cargo("metadata", "--format-version", "1", "--locked"))
+    built = run_cargo("build", "--locked", "-j", "2", "-p", "petri-workflow", "--example", "net_to_tla",
+                      "--test", "net_to_tla", "--message-format=json")
+    dep_infos = [Path(m["executable"]).with_suffix(".d") for m in map(json.loads, built.splitlines())
+                 if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "net_to_tla"
+                 and m["executable"]]
+    assert len(dep_infos) == 2, dep_infos
+    root = Path(meta["workspace_root"])
+    files = set()
+    for info in dep_infos:
+        rule = info.read_text().splitlines()[0]
+        assert "\\" not in rule, f"{info}: escaped path"
+        files.update(Path(os.path.normpath(root / p)) for p in rule.split(":", 1)[1].split())
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    packages = {p["id"]: p for p in meta["packages"]}
+    todo = [next(i for i, p in packages.items() if p["name"] == "petri-workflow")]
+    seen = set()
+    while todo:
+        pkg = todo.pop()
+        if pkg not in seen:
+            seen.add(pkg)
+            todo += [d["pkg"] for d in nodes[pkg]["deps"]]
+    files.update(Path(packages[i]["manifest_path"]) for i in seen if packages[i]["source"] is None)
+    files.update(root / name for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"))
+    target = Path(meta["target_directory"])
+    return sorted(f.relative_to(root).as_posix() for f in files
+                  if f.is_relative_to(root) and not f.is_relative_to(target))
 
 
 def generate(binary, root, net, modules, into):
@@ -885,7 +935,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(TOOLS / "logs"))
     parser.add_argument("--if-touched", metavar="FILE", help="changed paths, one per line; run only when one is modelled")
+    parser.add_argument("--write-generator-inputs", action="store_true", help="rewrite GENERATOR_INPUTS from the build")
     args = parser.parse_args()
+    if args.write_generator_inputs:
+        GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in derive_generator_inputs()))
+        return
+    drift_only = False
     if args.if_touched:
         try:
             reason = touch_reason(Path(args.if_touched))
@@ -895,6 +950,7 @@ def main():
         print(reason)
         if reason.startswith("SKIP:"):
             sys.exit(0)
+        drift_only = reason.endswith(f"({DRIFT_ONLY})")
     out = Path(args.out)
     (out / "states").mkdir(parents=True, exist_ok=True)
     numbers = {}
@@ -907,6 +963,9 @@ def main():
             for m in stale:
                 print(f"MISMATCH: {m}")
             sys.exit(1)
+        if drift_only:
+            print("drift check passed; the specs are not run for this change")
+            sys.exit(0)
         check_generator_pbt(jar, out)
         mismatches = []
         mismatches += check_net_mutants(jar, binary, out, numbers)
