@@ -1,12 +1,18 @@
 """run.py keeps its exit codes apart: 2 for every crash of the script itself,
 never the 1 that means an outcome differs. Its --if-touched gate runs the specs
 for a modelled file, skips otherwise, and never reads a broken anchor, a missing
-tool or an empty path list as "nothing touched"."""
+tool or an empty path list as "nothing touched".
+Without arguments it runs the tests that call no cargo; `--cargo` runs the others."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import itertools
 import os
+import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,8 +32,8 @@ def load_run():
     return module
 
 
-def gate(root: Path, paths: str | None, env_extra=None):
-    """run.py --if-touched with a stub `java` on PATH and a missing TLC jar, from the repo root:
+def gate(root: Path, paths: str | None, env_extra=None, tree: Path = ROOT):
+    """run.py --if-touched of `tree` with a stub `java` on PATH and a missing TLC jar, from `tree`:
     a run that starts TLC ends with exit 2 naming the jar, so it is told apart from a skip."""
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -38,8 +44,8 @@ def gate(root: Path, paths: str | None, env_extra=None):
     changed = root / "changed.txt"
     if paths is not None:
         changed.write_text(paths)
-    return subprocess.run([sys.executable, str(RUN), "--out", str(root / "out"), "--if-touched", str(changed)],
-                          capture_output=True, text=True, env=env, cwd=ROOT)
+    return subprocess.run([sys.executable, str(tree / RUN.relative_to(ROOT)), "--out", str(root / "out"),
+                           "--if-touched", str(changed)], capture_output=True, text=True, env=env, cwd=tree)
 
 
 def crash_shapes(root: Path):
@@ -188,11 +194,53 @@ def test_only_a_build_input_outside_the_crate_runs_the_drift_check_alone():
                           "crates/petri-workflow/Cargo.toml": False}
 
 
-def test_the_checked_in_generator_inputs_are_the_ones_the_build_reads():
+def stale_generator_inputs(inputs):
+    """(checked-in list, derived list, the mismatch named) for every stale GENERATOR_INPUTS: each path
+    left out, two left out, all left out, a path added, two added, one left out and one added, and a
+    file of the generator crate that is no source of it."""
+    for i in range(len(inputs)):
+        yield inputs[:i] + inputs[i + 1:], inputs, "is not what the build reads"
+    yield inputs[2:], inputs, "is not what the build reads"
+    yield [], inputs, "is not what the build reads"
+    yield sorted([*inputs, "crates/other/Cargo.toml"]), inputs, "is not what the build reads"
+    yield sorted([*inputs, "crates/other/Cargo.toml", "crates/other/src/lib.rs"]), inputs, "is not what the build reads"
+    yield sorted([*inputs[1:], "crates/other/Cargo.toml"]), inputs, "is not what the build reads"
+    crate_file = sorted([*inputs, "crates/petri-workflow/assets/table.txt"])
+    yield crate_file, crate_file, "outside GENERATOR_SOURCES"
+
+
+def test_a_stale_generator_inputs_file_fails_every_run_that_does_not_skip():
+    """main() with the derivation replaced by a fixed list, so the run needs no cargo before the check."""
+    os.chdir(ROOT)
     run = load_run()
-    derived = run.derive_generator_inputs()
-    assert run.GENERATOR_INPUTS.read_text().split() == derived, "regenerate with run.py --write-generator-inputs"
-    assert all(p.startswith(run.GENERATOR_SOURCES) for p in derived if p.startswith("crates/petri-workflow/")), derived
+    inputs = run.GENERATOR_INPUTS.read_text().split()
+    run.require_java = lambda: None
+    run.tla_jar = lambda: Path("no-jar")
+    argv = sys.argv
+    wrong = []
+    try:
+        for checked_in, derived, named in stale_generator_inputs(inputs):
+            run.derive_generator_inputs = lambda derived=derived: derived
+            for changed in ("Cargo.lock", MODELLED):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    run.GENERATOR_INPUTS = root / "generator-inputs.txt"
+                    run.GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in checked_in))
+                    (root / "changed.txt").write_text(f"{changed}\n")
+                    sys.argv = [str(RUN), "--out", str(root / "out"), "--if-touched", str(root / "changed.txt")]
+                    printed = io.StringIO()
+                    with contextlib.redirect_stdout(printed):
+                        try:
+                            run.main()
+                            code = None
+                        except SystemExit as e:
+                            code = e.code
+                    out = printed.getvalue()
+                    if code != 1 or named not in out or (root / "out/generator-build.log").exists():
+                        wrong.append((changed, sorted(set(checked_in) ^ set(inputs)), code, out[-300:]))
+    finally:
+        sys.argv = argv
+    assert not wrong, f"stale generator inputs that did not fail the run before the build: {wrong}"
 
 
 def test_a_clean_tree_skips_naming_its_reason():
@@ -285,9 +333,180 @@ def test_a_long_word_in_a_models_comment_is_read_in_linear_time():
             assert took < 0.3, (word[:6], len(word), took)
 
 
+def cargo_convention_inputs():
+    """Every file cargo or rustup reads by its own naming rule for the build of the generator,
+    also before it exists: the crate's build script and the legacy toolchain and config names."""
+    yield "crates/petri-workflow/build.rs"
+    yield "rust-toolchain"
+    yield ".cargo/config"
+
+
+def test_a_new_build_file_of_the_generator_runs_the_generator_check():
+    skipped = []
+    for path in cargo_convention_inputs():
+        with tempfile.TemporaryDirectory() as tmp:
+            done = gate(Path(tmp), f"{path}\n")
+            if not (done.returncode == 2 and done.stdout.startswith(f"RUN: {path} ")):
+                skipped.append((path, done.returncode, done.stdout.strip()))
+    assert not skipped, f"build files of the generator that run no check: {skipped}"
+
+
+RANDOM_LISTS = 20
+
+
+def tracked_path_count():
+    """How many paths the tree tracks: jj's file list in a jj workspace, else git's (a copy with its own git)."""
+    if (ROOT / ".jj").is_dir():
+        command = ["jj", "--ignore-working-copy", "file", "list", "-r", "@"]
+    else:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=ROOT, capture_output=True, text=True, check=True)
+        assert Path(top.stdout.strip()).resolve() == ROOT.resolve(), f"{ROOT} is no jj workspace and no git top level: {top.stdout}"
+        command = ["git", "ls-files"]
+    paths = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    assert len(paths) >= 5, (command, len(paths))
+    return len(paths)
+
+
+def full_run_lists():
+    """Every changed-path list that holds a drift-only build input of the generator beside a path
+    that runs the specs on its own (a crate source, a net file, a spec, an anchored file): each pair
+    in both orders; lists of three and four paths with the full-run path in each position and
+    every mix of drift-only and unmatched paths, at least one drift-only, in the other positions;
+    a list of twice as many paths as the tree tracks, with the full-run path first and once more
+    last; and RANDOM_LISTS lists of random length between 5 and that, with the full-run path at a
+    random position. Twice, because the gate's list is the union of both diff directions
+    (scripts/select-tests.py), so a change that renames every file lists each path twice.
+    The names that pad a long list are synthetic."""
+    run = load_run()
+    drift = [p for p in run.GENERATOR_INPUTS.read_text().split() if not p.startswith(run.GENERATOR_SOURCES)]
+    full = ["crates/petri-workflow/src/exec.rs", "crates/holon-net/nets/work-runtime.yaml",
+            "docs/Testing/ModelChecking/WorkRuntime.tla", MODELLED]
+    assert drift, drift
+    for d in drift:
+        for f in full:
+            yield [d, f]
+            yield [f, d]
+    case = 0
+    for length in (3, 4):
+        for at in range(length):
+            for mix in itertools.product((True, False), repeat=length - 1):
+                if not any(mix):
+                    continue
+                others = [drift[(case + i) % len(drift)] if is_drift else "README.md" for i, is_drift in enumerate(mix)]
+                yield others[:at] + [full[case % len(full)]] + others[at:]
+                case += 1
+    tracked = tracked_path_count()
+    longest = 2 * tracked
+    pad = [f"synthetic/{i}.txt" for i in range(longest - 2)]
+    yield [full[0], drift[0], *pad]
+    yield [drift[0], *pad, full[-1]]
+    seed = random.randrange(2**32)
+    print(f"full_run_lists: {tracked} tracked paths, longest list {longest}, seed {seed}, {RANDOM_LISTS} random lists")
+    rng = random.Random(seed)
+    for case in range(RANDOM_LISTS):
+        others = pad[:rng.randint(5, longest) - 2]
+        others.insert(rng.randint(0, len(others)), drift[case % len(drift)])
+        others.insert(rng.randint(0, len(others)), full[case % len(full)])
+        yield others
+
+
+def test_a_build_input_beside_a_path_that_runs_the_specs_runs_the_specs():
+    drift_only = []
+    for paths in full_run_lists():
+        with tempfile.TemporaryDirectory() as tmp:
+            done = gate(Path(tmp), "".join(f"{p}\n" for p in paths))
+            if not (done.returncode == 2 and done.stdout.startswith("RUN: ")) or "(drift check only)" in done.stdout:
+                drift_only.append((paths, done.returncode, done.stdout.strip()))
+    assert not drift_only, f"changed-path lists that must run the specs but run the drift check only: {drift_only}"
+
+
+def drift_only_inputs():
+    """Every build input of the generator outside the crate: a change to one runs the drift check alone."""
+    run = load_run()
+    yield from (p for p in run.GENERATOR_INPUTS.read_text().split() if not p.startswith(run.GENERATOR_SOURCES))
+
+
+def test_a_drift_only_change_with_fresh_modules_runs_no_spec():
+    ran = []
+    for path in drift_only_inputs():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/java").write_text("#!/bin/sh\nexit 0\n")
+            (root / "bin/java").chmod(0o755)
+            (root / "tla2tools.jar").write_text("")
+            (root / "changed.txt").write_text(f"{path}\n")
+            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", TLA2TOOLS_JAR=str(root / "tla2tools.jar"))
+            done = subprocess.run([sys.executable, str(RUN), "--out", str(root / "out"), "--if-touched", str(root / "changed.txt")],
+                                  capture_output=True, text=True, env=env, cwd=ROOT)
+            last = done.stdout.strip().splitlines()[-1:]
+            if (done.returncode, last) != (0, ["drift check passed; the specs are not run for this change"]):
+                ran.append((path, done.returncode, last, done.stderr.strip()[-300:]))
+    assert not ran, f"drift-only changes that ran more than the drift check: {ran}"
+
+
+# file names cargo and rustup read by convention wherever they lie: the Cargo reference (build scripts,
+# manifest, configuration) and the rustup book (overrides: the toolchain file)
+CARGO_NAMES = ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
+               ".cargo/config", ".cargo/config.toml")
+# names that differ from one of CARGO_NAMES in one part: the folder, a suffix, a prefix
+NOT_CARGO_NAMES = ("config.toml", "config", ".cargo/mutants.toml", ".cargo/config/x", "a.cargo/config.toml",
+                   "Cargo.lock.orig", "build.rs.bak", "xCargo.lock", "rust-toolchain.json")
+
+
+def decision_tree(root: Path):
+    """A copy of what the --if-touched decision reads: this folder's specs, run.py,
+    generator-inputs.txt, and every file a `Models:` comment anchors."""
+    os.chdir(ROOT)
+    run = load_run()
+    for path in [*RUN.parent.glob("*.tla"), RUN, run.GENERATOR_INPUTS,
+                 *(ROOT / a.path for a in run.modelled_files(RUN.parent))]:
+        (root / path.relative_to(ROOT)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, root / path.relative_to(ROOT))
+
+
+def cargo_named_paths():
+    """(path, present, runs) for every name of CARGO_NAMES and NOT_CARGO_NAMES in the generator crate, in a
+    crate outside its dependency closure, at the repository root and in a folder that is no crate, each
+    with the file present and absent; `runs` is the level a change to it must run."""
+    for place in ("crates/petri-workflow/", "crates/holon-turso/", "", "scripts/"):
+        for name in CARGO_NAMES + NOT_CARGO_NAMES:
+            path = place + name
+            runs = ("no check" if name in NOT_CARGO_NAMES
+                    else "full" if path == "crates/petri-workflow/Cargo.toml" else "drift check only")
+            for present in (True, False):
+                yield path, present, runs
+
+
+def test_every_file_cargo_reads_by_name_runs_the_drift_check_present_or_absent():
+    wrong = []
+    for path, present, runs in cargo_named_paths():
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            decision_tree(tree)
+            if present:
+                (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                (tree / path).write_text("")
+            done = gate(Path(tmp), f"{path}\n", tree=tree)
+            got = ("no check" if (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched")
+                   else "drift check only" if done.returncode == 2 and done.stdout.startswith(f"RUN: {path} ")
+                   and "(drift check only)" in done.stdout
+                   else "full" if done.returncode == 2 and done.stdout.startswith(f"RUN: {path} ") else done.stdout)
+            if got != runs:
+                wrong.append((path, present, runs, done.returncode, done.stdout.strip()))
+    assert not wrong, f"(path, present, expected, exit, output) of files that run the wrong check: {wrong}"
+
+
+# tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
+NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
+
 if __name__ == "__main__":
-    test_a_crash_before_any_tool_exits_2()
+    assert sys.argv[1:] in ([], ["--cargo"]), f"usage: {sys.argv[0]} [--cargo]"
+    cargo = sys.argv[1:] == ["--cargo"]
+    if not cargo:
+        test_a_crash_before_any_tool_exits_2()
     for name, test in sorted(globals().items()):
-        if name.startswith("test_") and name != "test_a_crash_before_any_tool_exits_2":
+        if (name.startswith("test_") and name != "test_a_crash_before_any_tool_exits_2"
+                and (name in NEEDS_CARGO) == cargo):
             test()
     print("PASS")

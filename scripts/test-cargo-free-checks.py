@@ -6,6 +6,8 @@ It works in a copy of this tree whose `cargo` is a stub that records each call:
 - the unchanged tree passes the recipe, which prints one PASS line per script and calls no cargo
   subcommand but `fmt` (it reads the tree and builds nothing), and the known-reds property check's
   output names its seed and its classifier draw count;
+- a model-checking trigger that skips every changed path fails the recipe with a FAIL line for the
+  trigger tests alone, while model-checking itself still passes with its skip;
 - a known-red row whose slug FeatureMap.md does not list fails the recipe with the feature-map drift
   named, a FAIL line for that script alone, and every other script still run (scripts/test-gate-arch-verdicts.py
   shows that a red cargo-free-checks fails `just gate-arch`);
@@ -49,6 +51,10 @@ EXAMPLES = [("a-new-known-red", 0, 0)]
 # The interpreters on PATH before the host's: the old ones shadow the newer host ones of the same name.
 OLD_PYTHON3 = {"python3": (3, 9), "python3.14": (3, 9), "python3.13": (3, 9), "python3.12": (3, 12)}
 PICKED_CHECK = "archlint-baseline"
+TRIGGER_TESTS = "model-checking-trigger"
+RUN_PY = Path("docs/Testing/ModelChecking/run.py")
+ALWAYS_SKIP = ("def touch_reason(changed_file: Path) -> str:\n",
+               "def touch_reason(changed_file: Path) -> str:\n    return SKIP_MESSAGE\n")
 
 
 def copy_tree(dest):
@@ -156,6 +162,8 @@ def main():
             failures.append(f"the recipe calls cargo: {called}")
         if "model-checking" not in passed or "SKIP: no modelled file touched" not in out:
             failures.append(f"the recipe does not pass model-checking with its skip reason named:\n{tail(out)}")
+        if TRIGGER_TESTS not in passed:
+            failures.append(f"the recipe does not pass {TRIGGER_TESTS}:\n{tail(out)}")
         drawn_line = re.search(rf"drawn with seed \d+ \({property_checks.CLASSIFIER_CASES} classifier cases", out)
         if PROPERTY_CHECK not in passed or not drawn_line:
             failures.append(f"the recipe does not pass {PROPERTY_CHECK} with its seed and draw count named:\n{tail(out)}")
@@ -167,6 +175,17 @@ def main():
         print(f"old first python3: exit {rc}, failed {failed}")
         if PICKED_CHECK not in passed:
             failures.append(f"old first python3 beside a python3.12: no PASS {PICKED_CHECK}, failed {failed}\n{tail(out)}")
+
+        run_py = tree / RUN_PY
+        run_text = run_py.read_text()
+        assert run_text.count(ALWAYS_SKIP[0]) == 1, f"{RUN_PY}: no single `{ALWAYS_SKIP[0].strip()}`"
+        run_py.write_text(run_text.replace(*ALWAYS_SKIP))
+        rc, out, called = run(tree, env, calls, "cargo-free-checks")
+        passed, failed = verdicts(out)
+        print(f"always-skip trigger: exit {rc}, cargo calls {called}, failed {failed}")
+        if rc == 0 or forbidden_cargo(called) or failed != [TRIGGER_TESTS] or "model-checking" not in passed:
+            failures.append(f"an always-skip trigger: exit {rc}, cargo calls {called}, failed {failed}\n{tail(out)}")
+        run_py.write_text(run_text)
 
         registry = tree / REGISTRY
         original = registry.read_text()

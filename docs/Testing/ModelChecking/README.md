@@ -19,7 +19,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `*.cfg` | One design of a spec each: constants only |
 | `Writeback_through_oracle.cfg` | The oracle of a red test, checked on the design that closes its race |
 | `run.py` | Checks every spec once per property and compares with the expected outcome |
-| `test_run_exit_codes.py` | Pins that every crash of `run.py` exits 2 |
+| `test_run_exit_codes.py` | Pins the exit codes of `run.py` and the run level its `--if-touched` trigger picks; `just cargo-free-checks` runs the tests that call no cargo; `python3 docs/Testing/ModelChecking/test_run_exit_codes.py --cargo` runs the others |
 | `windows.py` | Counts the violating settle returns by the stage that holds the newest edit |
 
 Each action in a spec names the code it models (`Models: <file>:<function>`)

@@ -275,7 +275,7 @@ fn cap() -> impl Strategy<Value = Cap> {
         Just(Cap::Single),
         Just(Cap::Register),
         Just(Cap::Fifo),
-        (1u32..=3).prop_map(Cap::Pool),
+        (1u32..=5).prop_map(Cap::Pool),
     ]
 }
 
@@ -354,14 +354,14 @@ fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
 }
 
 fn net() -> impl Strategy<Value = Net> {
-    (1usize..=4, 0usize..=4).prop_flat_map(|(np, nt)| {
+    (1usize..=12, 0usize..=10).prop_flat_map(|(np, nt)| {
         let names = prop::collection::vec(
             prop_oneof![19 => Just(None), 1 => (0..REFUSED_PLACES.len()).prop_map(Some)],
             np,
         );
         let caps = prop::collection::vec(cap(), np);
         let ts: Vec<_> = (0..nt).map(|i| transition(i, np)).collect();
-        let probes = prop::collection::vec(0..np, 0..=2);
+        let probes = prop::collection::vec(0..np, 0..=7);
         (names, caps, ts, probes).prop_map(|(names, caps, transitions, probes)| {
             let mut seen = std::collections::BTreeSet::new();
             let places = names

@@ -1552,6 +1552,8 @@ cargo-free-checks:
         python3 docs/Testing/ModelChecking/run.py --out target/model-checking/logs --if-touched "$changed"
     }
     check model-checking target/gate-logs/gate-arch-model-checking.log model_checking
+    # The trigger's own tests run on every gate, also when model-checking skips.
+    check model-checking-trigger target/gate-logs/gate-arch-model-checking-trigger.log python3 docs/Testing/ModelChecking/test_run_exit_codes.py
     check admission-sites-count target/gate-logs/gate-arch-admission-sites-count.log ./scripts/test-admission-sites-count.sh
     check check-target-leftovers target/gate-logs/gate-arch-check-target-leftovers.log ./scripts/test-check-target-leftovers.sh
     check admission-sites target/gate-logs/gate-arch-admission-sites.log ./scripts/check-admission-sites.sh

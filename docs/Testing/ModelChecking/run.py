@@ -10,8 +10,10 @@ path is a file named by a `Models:` comment of a spec,
 a net file, a source of the net-to-TLA+ generator, or lies in this folder;
 otherwise it prints `SKIP: no modelled file touched` and exits 0. A path that is
 another build input of the generator (GENERATOR_INPUTS: the lock file, manifests,
-toolchain and cargo config) runs only the drift check of the generated modules.
---write-generator-inputs rewrites GENERATOR_INPUTS from the generator's build.
+toolchain and cargo config), or any file cargo or rustup reads by its name
+(CARGO_NAMED), runs only the drift check of the generated modules, unless another
+path runs the specs. Every run that does not skip first checks that GENERATOR_INPUTS
+is what the build reads; --write-generator-inputs rewrites it from the build.
 
 Each spec is checked once per shared property (SettleProperties.tla) and the
 outcome is compared with EXPECTED; a spec with invariants only is checked per
@@ -26,7 +28,8 @@ target/model-checking/ (checksum pinned) and Quint is installed there by npm.
 Exit codes:
   0  every outcome is the expected one
   1  an outcome differs from EXPECTED (a green spec violates, a red one holds),
-     or a generated module differs from its net file's
+     or a generated module differs from its net file's, or GENERATOR_INPUTS
+     differs from what the build reads
   2  no verdict: a tool failed (missing java or jar, download, checksum, TLC or
      Quint error, unreadable log), a `Models:` anchor names a missing file or
      function, the changed-paths file is unreadable or empty, the command line
@@ -47,7 +50,7 @@ import sys
 import time
 import traceback
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
@@ -217,6 +220,9 @@ GENERATOR_SOURCES = ("crates/petri-workflow/src/", "crates/petri-workflow/exampl
 # every workspace file the build of the generator and its drawn-net test reads, one path per
 # line, derived by derive_generator_inputs; a change outside GENERATOR_SOURCES runs the drift check only
 GENERATOR_INPUTS = HERE / "generator-inputs.txt"
+# file names that cargo or rustup read wherever they lie, also before they exist
+CARGO_NAMED = ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml")
+CARGO_CONFIG_NAMED = ("config", "config.toml")
 # config -> (property, net file, its text, the mutant text, why): the module
 # generated from the mutant net file must violate the property.
 NET_MUTANTS = {
@@ -447,8 +453,28 @@ def modelled_files(specs_dir: Path) -> set[Anchor]:
     return anchors
 
 
+def path_reason(path: str, anchors: set[Anchor], build_inputs: set[str], folder: str) -> str | None:
+    """`RUN: <why>` when a change to `path` runs the specs or, marked DRIFT_ONLY, the drift check alone."""
+    if path.startswith(folder):
+        return f"RUN: {path} is in {folder}"
+    if path.startswith(NETS + "/"):
+        return f"RUN: {path} is a net file"
+    if path.startswith(GENERATOR_SOURCES):
+        return f"RUN: {path} is a source of the net-to-TLA+ generator"
+    for a in sorted(anchors):
+        if a.path == path:
+            return f"RUN: {path} is modelled by {a.spec}:{a.line} ({a.function})"
+    if path in build_inputs:
+        return f"RUN: {path} is a build input of the net-to-TLA+ generator ({DRIFT_ONLY})"
+    p = PurePosixPath(path)
+    if p.name in CARGO_NAMED or (p.name in CARGO_CONFIG_NAMED and p.parent.name == ".cargo"):
+        return f"RUN: {path} is a file cargo or rustup reads by its name ({DRIFT_ONLY})"
+    return None
+
+
 def touch_reason(changed_file: Path) -> str:
     """`RUN: <why>` when the specs must run for these changed paths, else a `SKIP: <why>` message.
+    The strongest level over all paths wins: a path that runs the specs over a DRIFT_ONLY one.
     A missing or unreadable list is an error; a readable list without a path is a clean tree."""
     try:
         changed = [p for p in changed_file.read_text().splitlines() if p.strip()]
@@ -459,19 +485,10 @@ def touch_reason(changed_file: Path) -> str:
     anchors = modelled_files(HERE)
     build_inputs = set(GENERATOR_INPUTS.read_text().split())
     folder = HERE.relative_to(Path.cwd().resolve()).as_posix() + "/"
-    for path in changed:
-        if path.startswith(folder):
-            return f"RUN: {path} is in {folder}"
-        if path.startswith(NETS + "/"):
-            return f"RUN: {path} is a net file"
-        if path.startswith(GENERATOR_SOURCES):
-            return f"RUN: {path} is a source of the net-to-TLA+ generator"
-        if path in build_inputs:
-            return f"RUN: {path} is a build input of the net-to-TLA+ generator ({DRIFT_ONLY})"
-        for a in sorted(anchors):
-            if a.path == path:
-                return f"RUN: {path} is modelled by {a.spec}:{a.line} ({a.function})"
-    return SKIP_MESSAGE
+    reasons = [r for path in changed if (r := path_reason(path, anchors, build_inputs, folder))]
+    if not reasons:
+        return SKIP_MESSAGE
+    return next((r for r in reasons if not r.endswith(f"({DRIFT_ONLY})")), reasons[0])
 
 
 def require_java():
@@ -664,6 +681,22 @@ def derive_generator_inputs():
     target = Path(meta["target_directory"])
     return sorted(f.relative_to(root).as_posix() for f in files
                   if f.is_relative_to(root) and not f.is_relative_to(target))
+
+
+def check_generator_inputs():
+    """A mismatch when GENERATOR_INPUTS is not what the build of the generator reads, or when it
+    holds a file of the generator crate outside GENERATOR_SOURCES (a crate file must run the specs)."""
+    checked_in = GENERATOR_INPUTS.read_text().split()
+    derived = derive_generator_inputs()
+    crate_drift_only = [p for p in derived if p.startswith("crates/petri-workflow/") and not p.startswith(GENERATOR_SOURCES)]
+    mismatches = []
+    if checked_in != derived:
+        mismatches.append(f"{GENERATOR_INPUTS.name} is not what the build reads; regenerate with "
+                          f"`python3 {HERE.relative_to(REPO) / 'run.py'} --write-generator-inputs`: missing {sorted(set(derived) - set(checked_in))}, "
+                          f"extra {sorted(set(checked_in) - set(derived))}")
+    if crate_drift_only:
+        mismatches.append(f"files of the generator crate outside GENERATOR_SOURCES: {crate_drift_only}")
+    return mismatches
 
 
 def generate(binary, root, net, modules, into):
@@ -957,6 +990,11 @@ def main():
     try:
         require_java()
         jar = tla_jar()
+        stale = check_generator_inputs()
+        if stale:
+            for m in stale:
+                print(f"MISMATCH: {m}")
+            sys.exit(1)
         binary = generator(out)
         stale = check_generated(binary, REPO, out)
         if stale:
