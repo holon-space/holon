@@ -207,8 +207,10 @@ UNGENERATED = {
     "PBT covers its constructs",
 }
 NETS = "crates/holon-net/nets"
-GENERATOR_SOURCES = ("crates/petri-workflow/examples/net_to_tla/", "crates/petri-workflow/tests/net_to_tla.rs",
-                     "crates/petri-workflow/src/load.rs", "crates/petri-workflow/src/file.rs")
+# every path the generator's build and its drawn-net test read, beside the
+# workspace dependency versions
+GENERATOR_SOURCES = ("crates/petri-workflow/src/", "crates/petri-workflow/examples/net_to_tla/",
+                     "crates/petri-workflow/tests/net_to_tla.rs", "crates/petri-workflow/Cargo.toml")
 # config -> (property, net file, its text, the mutant text, why): the module
 # generated from the mutant net file must violate the property.
 NET_MUTANTS = {

@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -71,6 +72,78 @@ struct Net {
 const BAD_NAMES: &[&str] = &["Init", "s", "IF", "bad-name", "WF_x", "Outcomes", "vars"];
 const BAD_EFFECTS: &[&str] = &["run-job", "CASE"];
 const BAD_TRANSITIONS: &[&str] = &["x y", "T-1"];
+/// What TLC.tla of the pinned tla2tools jar exports.
+const TLC_NAMES: &[&str] = &[
+    "Print",
+    "PrintT",
+    "Assert",
+    "JavaTime",
+    "TLCGet",
+    "TLCSet",
+    "Permutations",
+    "SortSeq",
+    "RandomElement",
+    "Any",
+    "ToString",
+    "TLCEval",
+];
+
+/// The names the hand-written modules over the generated work-runtime modules
+/// declare (definitions and constants), and TLC's names when one extends TLC.
+fn environment_names() -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/Testing/ModelChecking");
+    let generated = ["WorkRuntimeShape", "WorkRuntimeNet"];
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let module = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        if path.extension().is_none_or(|e| e != "tla") || generated.contains(&module.as_str()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let extends: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("EXTENDS "))
+            .flat_map(|l| l.split(',').map(str::trim))
+            .collect();
+        if !extends.iter().any(|m| m.starts_with("WorkRuntime")) {
+            continue;
+        }
+        if extends.contains(&"TLC") {
+            names.extend(TLC_NAMES.iter().map(|n| n.to_string()));
+        }
+        for line in text.lines() {
+            if let Some(constants) = line
+                .strip_prefix("CONSTANTS ")
+                .or_else(|| line.strip_prefix("CONSTANT "))
+            {
+                names.extend(constants.split(',').map(|c| c.trim().to_owned()));
+                continue;
+            }
+            let name: String = line
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let rest = line[name.len()..].trim_start();
+            let defines =
+                rest.starts_with("==") || (rest.starts_with(['(', '[']) && rest.contains("=="));
+            if name.starts_with(|c: char| c.is_ascii_alphabetic()) && defines {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Place names the generator must refuse: the bad names and every name of the
+/// hand-written modules.
+static REFUSED_PLACES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    BAD_NAMES
+        .iter()
+        .map(|n| n.to_string())
+        .chain(environment_names())
+        .collect()
+});
 
 impl Net {
     fn bad_names(&self) -> Vec<&str> {
@@ -85,7 +158,9 @@ impl Net {
             .chain(transitions)
             .chain(effects)
             .filter(|n| {
-                BAD_NAMES.contains(n) || BAD_EFFECTS.contains(n) || BAD_TRANSITIONS.contains(n)
+                REFUSED_PLACES.iter().any(|b| b == n)
+                    || BAD_EFFECTS.contains(n)
+                    || BAD_TRANSITIONS.contains(n)
             })
             .collect()
     }
@@ -192,7 +267,7 @@ impl Net {
 }
 
 fn place_name(i: usize, bad: Option<usize>) -> String {
-    bad.map_or_else(|| format!("P{i}"), |b| BAD_NAMES[b].to_owned())
+    bad.map_or_else(|| format!("P{i}"), |b| REFUSED_PLACES[b].clone())
 }
 
 fn cap() -> impl Strategy<Value = Cap> {
@@ -205,7 +280,7 @@ fn cap() -> impl Strategy<Value = Cap> {
 }
 
 fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
-    let role = prop::collection::vec(0u8..6, places);
+    let role = prop::collection::vec((0u8..4, 0u8..3), places);
     let ports = (prop::option::of(0..places), prop::option::of(0..places));
     let effect = prop::option::of((
         prop_oneof![9 => Just(None), 1 => (0..BAD_EFFECTS.len()).prop_map(Some)],
@@ -238,9 +313,12 @@ fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
                 (run, abandon, retry),
                 named,
             )| {
-                let by = |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i] == r).collect() };
-                let (mut consumes, reads, inhibits) = (by(1), by(2), by(3));
-                let (produces, facts) = (by(4), by(5));
+                let input =
+                    |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i].0 == r).collect() };
+                let output =
+                    |r: u8| -> Vec<usize> { (0..places).filter(|i| role[*i].1 == r).collect() };
+                let (mut consumes, reads, inhibits) = (input(1), input(2), input(3));
+                let (produces, facts) = (output(1), output(2));
                 if consumes.is_empty() && reads.is_empty() && inhibits.is_empty() {
                     consumes.push(forced);
                 }
@@ -277,7 +355,7 @@ fn transition(index: usize, places: usize) -> impl Strategy<Value = T> {
 fn net() -> impl Strategy<Value = Net> {
     (1usize..=4, 0usize..=4).prop_flat_map(|(np, nt)| {
         let names = prop::collection::vec(
-            prop_oneof![19 => Just(None), 1 => (0..BAD_NAMES.len()).prop_map(Some)],
+            prop_oneof![19 => Just(None), 1 => (0..REFUSED_PLACES.len()).prop_map(Some)],
             np,
         );
         let caps = prop::collection::vec(cap(), np);
@@ -380,6 +458,17 @@ fn fixed() -> Vec<Net> {
             ..t("T0")
         }],
     ));
+    for input in 0..3 {
+        for output in 0..2 {
+            let mut t0 = T {
+                consumes: vec![],
+                ..t("T0")
+            };
+            [&mut t0.consumes, &mut t0.reads, &mut t0.inhibits][input].push(1);
+            [&mut t0.produces, &mut t0.facts][output].push(1);
+            nets.push(two_places(Cap::Single, vec![t0]));
+        }
+    }
     nets.push(two_places(
         Cap::Single,
         vec![T {
@@ -427,9 +516,9 @@ fn fixed() -> Vec<Net> {
         )
     });
     nets.push(two_places(Cap::Single, vec![]));
-    for &bad in BAD_NAMES {
+    for bad in REFUSED_PLACES.iter() {
         let mut net = two_places(Cap::Single, vec![t("T0")]);
-        net.places[1].0 = bad.to_owned();
+        net.places[1].0 = bad.clone();
         nets.push(net);
     }
     for bad in BAD_TRANSITIONS {
@@ -458,7 +547,8 @@ fn jar() -> PathBuf {
 }
 
 /// An environment of the shape the hand-written ones have: outcomes keyed by
-/// effect name, written places from the shape module.
+/// effect name, written places from the shape module, and every other name the
+/// hand-written modules declare.
 fn env(net: &Net) -> String {
     let effects: std::collections::BTreeSet<&str> = net
         .transitions
@@ -478,8 +568,22 @@ fn env(net: &Net) -> String {
         .iter()
         .map(|t| format!("\"{}\"", t.name))
         .collect();
+    let defined = [
+        "EffectOutcomes",
+        "Outcomes",
+        "Written",
+        "Retracted",
+        "Manual",
+        "Timers",
+        "Resolutions",
+    ];
+    let others: String = environment_names()
+        .into_iter()
+        .filter(|n| !defined.contains(&n.as_str()))
+        .map(|n| format!("{n} == TRUE\n"))
+        .collect();
     format!(
-        "---- MODULE DrawnEnv ----\nEXTENDS DrawnShape\nEffectOutcomes == {outcomes}\n\
+        "---- MODULE DrawnEnv ----\nEXTENDS DrawnShape\n{others}EffectOutcomes == {outcomes}\n\
          Outcomes == [t \\in DOMAIN EffectOf |-> EffectOutcomes[EffectOf[t]]]\n\
          Written == ProbePlaces \\cup InputPlaces\nRetracted == Written\nManual == {{{}}}\n\
          Timers == {{\"run\", \"abandon\", \"retry\"}}\nResolutions == {{\"verify\", \"retry\", \"drop\"}}\n====\n",
@@ -599,6 +703,40 @@ fn every_drawn_net_is_a_module_sany_parses_or_a_named_refusal() {
 }
 
 #[test]
+fn a_place_named_like_an_environment_name_is_a_named_clash() {
+    let names = environment_names();
+    for known in [
+        "World",
+        "EffectOutcomes",
+        "ProbedInputs",
+        "FailedStart",
+        "NoJobWhileStarting",
+        "Permutations",
+    ] {
+        assert!(
+            names.iter().any(|n| n == known),
+            "{known} not read: {names:?}"
+        );
+    }
+    let unrefused: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            let mut net = two_places(Cap::Single, vec![t("T0")]);
+            net.places[1].0 = name.clone();
+            let def = generate::read_text("drawn.yaml", &net.yaml()).unwrap();
+            !matches!(
+                generate::generate(&def, &NAMES),
+                Err(generate::GenError::Clash { identifier, .. }) if identifier == *name
+            )
+        })
+        .collect();
+    assert!(
+        unrefused.is_empty(),
+        "places the generator does not refuse as a clash: {unrefused:?}"
+    );
+}
+
+#[test]
 fn a_place_named_like_a_generated_identifier_is_a_named_clash() {
     let mut net = two_places(
         Cap::Single,
@@ -614,4 +752,35 @@ fn a_place_named_like_a_generated_identifier_is_a_named_clash() {
         matches!(&e, generate::GenError::Clash { identifier, .. } if identifier == "Start_T0"),
         "{e}"
     );
+}
+
+/// The drawn nets hold every pair of an input arc and an output arc on one
+/// place of one transition, as a production net does (an inhibitor on the
+/// place a firing produces into).
+#[test]
+fn drawn_nets_hold_an_input_and_an_output_arc_on_one_place() {
+    use proptest::strategy::ValueTree;
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let mut drawn = std::collections::BTreeSet::new();
+    for _ in 0..512 {
+        let net = net().new_tree(&mut runner).unwrap().current();
+        for t in &net.transitions {
+            let inputs = [
+                ("consumes", &t.consumes),
+                ("reads", &t.reads),
+                ("inhibits", &t.inhibits),
+            ];
+            for (input, is) in inputs {
+                for (output, os) in [("produces", &t.produces), ("facts", &t.facts)] {
+                    if is.iter().any(|i| os.contains(i)) {
+                        drawn.insert((input, output));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(drawn.len(), 6, "pairs drawn: {drawn:?}");
 }

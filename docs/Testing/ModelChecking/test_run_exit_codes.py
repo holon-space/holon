@@ -82,7 +82,10 @@ def test_a_net_file_or_a_generator_source_runs_the_specs():
     for path, why in (("crates/holon-net/nets/work-runtime.yaml", "is a net file"),
                       ("crates/holon-net/nets/new.yaml", "is a net file"),
                       ("crates/petri-workflow/examples/net_to_tla/generate.rs", "is a source of the net-to-TLA+ generator"),
-                      ("crates/petri-workflow/src/load.rs", "is a source of the net-to-TLA+ generator")):
+                      ("crates/petri-workflow/src/load.rs", "is a source of the net-to-TLA+ generator"),
+                      ("crates/petri-workflow/src/file.rs", "is a source of the net-to-TLA+ generator"),
+                      ("crates/petri-workflow/tests/net_to_tla.rs", "is a source of the net-to-TLA+ generator"),
+                      ("crates/petri-workflow/Cargo.toml", "is a source of the net-to-TLA+ generator")):
         with tempfile.TemporaryDirectory() as tmp:
             done = gate(Path(tmp), f"docs/other.md\n{path}\n")
             assert done.returncode == 2 and done.stdout.startswith(f"RUN: {path} {why}"), (path, done.stdout, done.stderr)
@@ -107,10 +110,51 @@ def test_a_net_file_without_a_row_is_a_tool_error():
                 raise AssertionError(f"{nets}: no error")
 
 
+def stale_sets(modules):
+    """Every subset of `modules`: the ones whose checked-in text is stale."""
+    for mask in range(1 << len(modules)):
+        yield {m for i, m in enumerate(modules) if mask >> i & 1}
+
+
+def test_each_checked_in_module_that_is_not_the_generator_output_is_a_mismatch():
+    os.chdir(ROOT)
+    run = load_run()
+    folder = run.HERE.relative_to(run.REPO)
+    generated = [m for row in run.GENERATED.values() for m in (row[0], row[2])]
+    for stale in stale_sets(generated):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for net in [*run.GENERATED, *run.UNGENERATED]:
+                (root / net).parent.mkdir(parents=True, exist_ok=True)
+                (root / net).write_text("")
+            (root / folder).mkdir(parents=True)
+            for m in generated:
+                (root / folder / f"{m}.tla").write_text("stale\n" if m in stale else f"fresh {m}\n")
+            fake = root / "net_to_tla"
+            fake.write_text('#!/bin/sh\nprintf "fresh %s\\n" "$2" > "$5/$2.tla"\nprintf "fresh %s\\n" "$4" > "$5/$4.tla"\n')
+            fake.chmod(0o755)
+            found = run.check_generated(fake, root, root / "out")
+            named = {m.split(".tla ")[0] for m in found}
+            assert named == stale and all("-stale" in m and "+fresh" in m for m in found), (stale, found)
+
+
+def test_every_source_of_the_generator_and_its_test_runs_the_specs():
+    """The generator, its drawn-net test and every source of the crate it compiles against."""
+    crate = ROOT / "crates/petri-workflow"
+    sources = sorted(p.relative_to(ROOT).as_posix() for p in
+                     [*(crate / "src").rglob("*.rs"), *(crate / "examples/net_to_tla").rglob("*.rs"),
+                      crate / "tests/net_to_tla.rs"])
+    assert len(sources) > 2, sources
+    for path in sources:
+        with tempfile.TemporaryDirectory() as tmp:
+            done = gate(Path(tmp), f"docs/other.md\n{path}\n")
+            assert done.returncode == 2 and done.stdout.startswith(f"RUN: {path} "), (path, done.stdout, done.stderr)
+
+
 def test_a_diff_touching_nothing_modelled_skips():
     with tempfile.TemporaryDirectory() as tmp:
         done = gate(Path(tmp), "docs/other.md\ncrates/holon-orgmode/src/lib.rs\ncrates/holon-net/nets.md\n"
-                    "crates/petri-workflow/src/exec.rs\ncrates/petri-workflow/examples/other.rs\n")
+                    "crates/petri-workflow/examples/other.rs\n")
         assert (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched"), (done.stdout, done.stderr)
 
 
