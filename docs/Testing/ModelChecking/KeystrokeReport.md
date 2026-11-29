@@ -12,8 +12,11 @@ Cell mode (Loro) is a follow-up card (draft at the end).
   every view (`NoLostKeystroke`), no write replaces a newer one
   (`NoClobber`) and no view goes back (`MonotoneViews`), while the user only
   types, blurs and keys a chord.
-- TLC finds four counterexamples on the current design. Each has a red test
-  on a real store and a real view model:
+- TLC finds four counterexamples on the current design; the red tests of 1
+  to 3 have an oracle that holds on a closing design; the red test of 4 has
+  an oracle that is not checked, because no closing design for the join
+  window exists yet. Each red test runs on a real store and a real view
+  model:
   1. Lost update: an external write is reverted by the editor's next
      whole-buffer write (keystroke or blur flush) when its echo is late.
   2. A typed trailing space is lost when the editor converges to a later
@@ -36,6 +39,8 @@ Cell mode (Loro) is a follow-up card (draft at the end).
 - Spec: `Keystroke.tla`. Configs: `Keystroke_*.cfg`.
 - Rows: `run.py`, dict `KEYSTROKE` (properties and witnesses per config) and
   `RED_TEST_ORACLES` (the oracles of the red tests on the closing designs).
+- Row tests: `test_keystroke_rows.py` (every liveness row that must hold
+  runs its witness on its config; no TLC).
 - Conformance PBT: `crates/holon-frontend/tests/keystroke_conformance.rs`,
   configs `Keystroke_trace_sticky.cfg` and `Keystroke_trace_fresh.cfg`.
 - Run: `python3 docs/Testing/ModelChecking/run.py`.
@@ -125,13 +130,16 @@ external writer get no fairness.
   `NoAdoptBaseline`, `NoConverge`, `NoDropNoSeq`, `NeverRewritten`,
   `PanelNeverMoves`, `ExternalNeverAdopted`.
 - Teeth: `Keystroke_teeth` (no keystroke write lands) violates
-  `NoLostKeystroke`; `Keystroke_deltateeth` (no echo converges) violates
-  `ExternalWriteKept` on a design where it holds. `NoClobber` and
+  `NoLostKeystroke`; `Keystroke_innerteeth` (a write loses an inner
+  whitespace key while no editor is mounted) violates `NoLostKeystroke`
+  through the store conjunct of `Converged` alone, so it fails if
+  `Converged` excuses every whitespace key; `Keystroke_deltateeth` (no echo
+  converges) violates `ExternalWriteKept` on a design where it holds. `NoClobber` and
   `MonotoneViews` are violated by the replays of 2026-07-12 and 2026-08-12.
 
 ## Results
 
-Log: `target/lane-1521/r6/ks-green.log`. `n/a (no external write)`: the
+Log: `target/lane-1521/r7/ks-green.log`. `n/a (no external write)`: the
 config has `External = "none"`, so `ExternalWriteKept` is no row there.
 
 | Config | Design | NoLost | ExtKept | NoClobber | Monotone |
@@ -154,7 +162,7 @@ config has `External = "none"`, so `ExternalWriteKept` is no row there.
 | 1 | lost update (keystroke, blur flush) | ExternalWriteKept | 2 tests | `oracle_whole` violated, `oracle_delta` holds | `target/lane-1521/followups/card-lost-update.md` |
 | 2 | trailing space lost on converge | NoLostKeystroke, MonotoneViews | 1 test | `oracle_spacetrim` violated, `oracle_spacekeep` holds | `target/lane-1521/followups/card-trailing-space.md` |
 | 3 | Enter after a trailing space is refused | NoLostKeystroke | 1 test | `oracle_splittrim` violated, `oracle_splitkeep` holds | `target/lane-1521/followups/card-enter-after-space.md` |
-| 4 | key after Backspace-at-0 goes to the deleted block | NoLostKeystroke | 1 test | none: the spec has no design that routes the key to the joined block | `target/lane-1521/followups/card-join-ahead-key.md` |
+| 4 | key after Backspace-at-0 goes to the deleted block | NoLostKeystroke | 1 test | not checked: no closing design for the join window exists yet | owned by the Backspace routing gate |
 
 - The red tests: `target/lane-1521/redtests/keystroke_counterexamples.rs`
   (a real SqlOnly store via `create_test_engine_with_providers`, a real
@@ -169,8 +177,7 @@ config has `External = "none"`, so `ExternalWriteKept` is no row there.
     write fails, `set_field` matched no row.
 - The red tests fix the order TLC found by hand. For finding 4 that is a key
   that reaches the old editor before focus follows the join; whether GPUI
-  lets a key through in that window is checked only by the card's windowed
-  test.
+  lets a key through in that window is left to the Backspace routing gate.
 - Finding 1 is the still-open class of 2026-07-21 (an external write while
   the editor stays focused): with the echo delivered, the window is the
   echo's latency.

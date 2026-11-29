@@ -152,6 +152,8 @@ KEYSTROKE = {
     "Keystroke_teeth": {"NoLostKeystroke": ("PROPERTY", True, "teeth: no keystroke write lands")},
     "Keystroke_delta": keystroke_rows(),
     "Keystroke_deltateeth": {"ExternalWriteKept": ("PROPERTY", True, "teeth: no echo converges")},
+    "Keystroke_innerteeth": {"NoLostKeystroke": ("PROPERTY", True,
+                                                 "teeth: a write loses an inner whitespace key while no editor is mounted")},
     "Keystroke_r_enter": replay("2026-07-12-enter-after-typing-intermittently-creates-block",
                                 "NoLostKeystroke", "NoClobber", "MonotoneViews"),
     "Keystroke_r_trailing": replay("2026-07-20-typed-trailing-space-deleted-100ms-later",

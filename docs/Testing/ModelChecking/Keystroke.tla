@@ -30,7 +30,8 @@
 (* The world constants: Keys, Spaces, Struct ("none", "chord", "split",   *)
 (* "join"), External ("none", "sticky": no write_seq, "fresh": a new one), *)
 (* ExtWhen ("any", "after": only once every key is typed), Blur.          *)
-(* Disable names one action that a teeth run switches off.                 *)
+(* Disable names one teeth mutant: an action switched off, or              *)
+(* ("UnmountedSpace") a write that loses its whitespace keys unmounted.    *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -50,7 +51,7 @@ ASSUME /\ Keys \in 1..8 /\ Spaces \subseteq 1..Keys
        /\ SeqColumn \in BOOLEAN /\ Chord \in {"sink", "pending"}
        /\ SinkBaseline \in BOOLEAN /\ Born \in {"present", "admitted", "detached"}
        /\ Strip \in {"defer", "spawn"} /\ Write \in {"whole", "delta"} /\ Trim \in BOOLEAN
-       /\ Disable \in {"none", "Apply", "Converge"}
+       /\ Disable \in {"none", "Apply", "Converge", "UnmountedSpace"}
 
 VARIABLES
     nk,        \* keys typed so far (key ids 1..nk)
@@ -278,11 +279,13 @@ Change(b, c, s, t) ==
 \* Models: crates/holon/src/core/sql_operation_provider.rs:SqlOperationProvider::execute_operation_with_origin
 \* (its set_field arm: one UPDATE of content and, when the write carries one, write_seq; the
 \* stored text is trimmed). A write to a missing row matches no row.
+\* Teeth of Converged: with no editor mounted, a write loses its whitespace keys.
+LoseUnmounted(s) == IF Disable = "UnmountedSpace" /\ ~mounted THEN SelectSeq(s, LAMBDA x : x \notin Spaces) ELSE s
 ApplyWrite(it) ==
     /\ ex[it.b]
     /\ CASE it.k = "key" ->
-              Change(it.b, Canon(IF Write = "whole" THEN it.c ELSE Append(sc[it.b], it.key)), it.s, it.t)
-         [] it.k = "flush" -> Change(it.b, Canon(it.c), ss[it.b], it.t)
+              Change(it.b, Canon(LoseUnmounted(IF Write = "whole" THEN it.c ELSE Append(sc[it.b], it.key))), it.s, it.t)
+         [] it.k = "flush" -> Change(it.b, Canon(LoseUnmounted(it.c)), ss[it.b], it.t)
          [] it.k = "ext" ->
               Change(it.b, Append(sc[it.b], ExtChar), IF it.s = NoSeq THEN ss[it.b] ELSE it.s, it.t)
     /\ UNCHANGED <<ex, home, extHome, sop>>
