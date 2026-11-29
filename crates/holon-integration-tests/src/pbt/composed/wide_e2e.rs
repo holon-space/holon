@@ -1978,21 +1978,23 @@ pub async fn boot_and_seed_wide_windowed_base(
     }
     start_expected.insert(crate::pbt::frontend_slice::components::keystone_boot_journal_id());
     start_expected.extend(ref_state.read_only.homes().iter().cloned());
-    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        converge_projections(&start_handle, Duration::from_millis(300)).await;
-        let booted_now = sut_ids(&bundle.caps).await;
-        if start_expected.iter().all(|id| booted_now.contains(id)) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < start_deadline,
-            "[windowed base start barrier] seed set never became store-visible within budget; \
-             missing: {:?}",
-            start_expected.difference(&booted_now).collect::<Vec<_>>()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::polling::wait_woken(
+        "[windowed base start barrier] the seed set is store-visible",
+        Duration::from_secs(10),
+        store_wake(&start_handle),
+        || async {
+            converge_projections(&start_handle, Duration::from_millis(300)).await;
+            let booted_now = sut_ids(&bundle.caps).await;
+            let missing: Vec<_> = start_expected.difference(&booted_now).collect();
+            if missing.is_empty() {
+                crate::polling::Probe::Reached(())
+            } else {
+                crate::polling::Probe::NotYet(format!("missing: {missing:?}"))
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|hung| panic!("{hung}"));
 
     // Scaffold = booted UNION ref_ids MINUS working tree (identical to
     // `boot_and_seed_wide`).

@@ -1559,24 +1559,27 @@ mod teeth {
         )
         .await;
 
-        // Ingest is async off the file scan; poll until the folded headline's
+        // Ingest is async off the file scan; wait until the folded headline's
         // row exists, then read it once.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let row = loop {
-            let rows = comp
-                .sql_query(
-                    "SELECT collapsed, properties FROM block_raw WHERE id = 'block:folded-parent'",
-                )
-                .await;
-            if let Some(row) = rows.into_iter().next() {
-                break row;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[org-collapsed] block:folded-parent never reached block_raw"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let row = crate::polling::wait_woken(
+            "[org-collapsed] block:folded-parent in block_raw",
+            Duration::from_secs(15),
+            comp.store_wake(),
+            || async {
+                let rows = comp
+                    .sql_query(
+                        "SELECT collapsed, properties FROM block_raw WHERE id = \
+                         'block:folded-parent'",
+                    )
+                    .await;
+                match rows.into_iter().next() {
+                    Some(row) => crate::polling::Probe::Reached(row),
+                    None => crate::polling::Probe::NotYet("no row".into()),
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         let collapsed = row
             .get("collapsed")
             .unwrap_or_else(|| panic!("block_raw must expose a `collapsed` column, got {row:?}"));
