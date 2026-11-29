@@ -61,13 +61,17 @@ pub async fn inject_task_panic(bus: Arc<holon_conditions::ConditionBus>) {
     );
     crate::test_tracing::SpanCollector::global().take_injected_panic(TASK_PANIC_MESSAGE);
     let deadline = tokio::time::Instant::now() + TASK_PANIC_DISCLOSURE;
-    while tokio::time::Instant::now() < deadline
-        && !bus
+    let mut wake = crate::polling::bus_wake(&bus);
+    loop {
+        let woken = wake();
+        if bus
             .current()
             .iter()
             .any(|c| c.reason.condition_kind() == holon_conditions::ConditionKind::TASK_PANICKED)
-    {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+            || tokio::time::timeout_at(deadline, woken).await.is_err()
+        {
+            break;
+        }
     }
 }
 

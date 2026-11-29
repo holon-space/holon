@@ -1715,8 +1715,6 @@ mod scheme_link_arm_tests {
             )
             .await
             .expect("set_field(content) with the typed literal");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
         let (_, marks) = holon_orgmode::inline_marks::extract_block_marks(&literal);
         let expected: Vec<(String, String)> = holon_api::derive_block_links(&marks)
             .into_iter()
@@ -1734,35 +1732,46 @@ mod scheme_link_arm_tests {
             "non-vacuity: the generated literal {literal:?} must derive exactly one entity link"
         );
 
-        let rows = comp
-            .engine()
-            .db_handle()
-            .query(
-                "SELECT target, kind FROM block_links WHERE source_block_id = \
-                 'block:scheme-link' ORDER BY target, kind",
-                std::collections::HashMap::new(),
-            )
-            .await
-            .expect("block_links query");
-        let actual: Vec<(String, String)> = rows
-            .iter()
-            .map(|r| {
-                (
-                    r.get("target")
-                        .and_then(|v| v.as_string())
-                        .expect("target")
-                        .to_string(),
-                    r.get("kind")
-                        .and_then(|v| v.as_string())
-                        .expect("kind")
-                        .to_string(),
+        let actual = || async {
+            let rows = comp
+                .engine()
+                .db_handle()
+                .query(
+                    "SELECT target, kind FROM block_links WHERE source_block_id = \
+                     'block:scheme-link' ORDER BY target, kind",
+                    std::collections::HashMap::new(),
                 )
-            })
-            .collect();
-        assert_eq!(
-            actual, expected,
-            "a scheme-shaped link typed while its entity is UNREGISTERED must still write its \
-             junction row"
-        );
+                .await
+                .expect("block_links query");
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get("target")
+                            .and_then(|v| v.as_string())
+                            .expect("target")
+                            .to_string(),
+                        r.get("kind")
+                            .and_then(|v| v.as_string())
+                            .expect("kind")
+                            .to_string(),
+                    )
+                })
+                .collect::<Vec<(String, String)>>()
+        };
+        crate::polling::wait_woken(
+            "a scheme-shaped link typed while its entity is UNREGISTERED writes its junction row",
+            Duration::from_secs(10),
+            comp.store_wake(),
+            || async {
+                let rows = actual().await;
+                if rows == expected {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("block_links holds {rows:?}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
     }
 }

@@ -172,6 +172,32 @@ pub(crate) async fn sut_ids(caps: &CapMap) -> BTreeSet<EntityUri> {
         .collect()
 }
 
+/// Waits for the boot-fired journal day-block: the rule fires off the clock
+/// CDC, after the boot settle may have returned.
+pub(crate) async fn await_boot_journal(
+    caps: &CapMap,
+    engine: &holon::api::backend_engine::BackendEngine,
+    tag: &str,
+) {
+    use holon_api::QueryEngine as _;
+    let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
+    crate::polling::wait_woken(
+        &format!("[{tag}] boot journal {journal_id} in block_raw"),
+        Duration::from_secs(10),
+        crate::polling::engine_wake(engine.progress()),
+        || async {
+            let ids = sut_ids(caps).await;
+            if ids.contains(&journal_id) {
+                crate::polling::Probe::Reached(())
+            } else {
+                crate::polling::Probe::NotYet(format!("{} blocks, no journal", ids.len()))
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|hung| panic!("{hung}"));
+}
+
 /// E-solid clock side-channel: write the SUT primary's Lamport height and the
 /// ref blocks it lacks into the oracle's shared `clock_feed` cell. Called
 /// after boot and after every apply+settle, so the value the NEXT ref

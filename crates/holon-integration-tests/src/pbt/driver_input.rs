@@ -346,19 +346,19 @@ impl DriverInputComponent {
             return Ok(());
         }
         let services: &dyn holon_frontend::reactive::BuilderServices = self.engine.as_ref();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if services.editable_text(id, "content").is_ok() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "[{ctx}] editor for {id} never became ready (no MutableText / Loro \
-                     content_raw unresolved) within {timeout:?}"
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("[{ctx}] the editor for {id} is ready (MutableText / Loro content_raw)"),
+            timeout,
+            crate::polling::ui_wake(self.engine.ui_watermark().clone()),
+            || async {
+                match services.editable_text(id, "content") {
+                    Ok(_) => crate::polling::Probe::Reached(()),
+                    Err(e) => crate::polling::Probe::NotYet(format!("{e:#}")),
+                }
+            },
+        )
+        .await
+        .map_err(|hung| hung.to_string())
     }
 }
 

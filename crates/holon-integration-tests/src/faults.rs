@@ -297,26 +297,26 @@ async fn count_rows(env: &TestEnvironment, relation: &str) -> Result<i64, String
 /// `Err` when the seed never appears — a SETUP failure, which the caller must
 /// surface as a hard test failure rather than a corruption-scenario outcome.
 async fn wait_for_seed(env: &TestEnvironment) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        let rows = env
-            .query_sql(
-                "SELECT id FROM block_raw WHERE id IN ('block:corrupt-a', 'block:corrupt-b', \
-                 'block:corrupt-c')",
-            )
-            .await;
-        if let Ok(rows) = &rows
-            && rows.len() >= 3
-        {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "org scan never populated all three seed blocks within 25s: {rows:?}"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    use holon_api::QueryEngine as _;
+    crate::polling::wait_woken(
+        "the org scan lands the three seed blocks in block_raw",
+        Duration::from_secs(25),
+        crate::polling::engine_wake(env.engine().progress()),
+        || async {
+            let rows = env
+                .query_sql(
+                    "SELECT id FROM block_raw WHERE id IN ('block:corrupt-a', 'block:corrupt-b', \
+                     'block:corrupt-c')",
+                )
+                .await;
+            match &rows {
+                Ok(found) if found.len() >= 3 => crate::polling::Probe::Reached(()),
+                _ => crate::polling::Probe::NotYet(format!("{rows:?}")),
+            }
+        },
+    )
+    .await
+    .map_err(|hung| hung.to_string())
 }
 
 /// Execute one raw SQL statement against the live db handle, bypassing query

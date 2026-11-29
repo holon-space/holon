@@ -1577,9 +1577,14 @@ impl HeadlessFrontendComponent {
         // A quarter of the wedge, so a hold that outlives its release fails
         // here, naming the conditions, rather than as a wedged reboot.
         let within = crate::pbt::invariants::bodies::settle_budget::wedge_deadline() / 4;
+        let mut wake = crate::polling::bus_wake(&bus);
         tokio::time::timeout(within, async {
-            while !released(&bus) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            loop {
+                let woken = wake();
+                if released(&bus) {
+                    break;
+                }
+                woken.await;
             }
         })
         .await
@@ -1910,6 +1915,17 @@ impl HeadlessFrontendComponent {
     /// (`crate::pbt::sql_slice::SqlProjectionComponent`).
     pub(crate) fn engine(&self) -> Arc<BackendEngine> {
         self.booted().engine.clone()
+    }
+
+    /// Wakes on each change of what this session's engine reports.
+    pub(crate) fn store_wake(&self) -> crate::polling::Wake {
+        use holon_api::QueryEngine as _;
+        crate::polling::engine_wake(self.engine().progress())
+    }
+
+    /// Wakes on each change of this session's applied UI state.
+    pub(crate) fn ui_wake(&self) -> crate::polling::Wake {
+        crate::polling::ui_wake(self.reactive().ui_watermark().clone())
     }
 
     /// Waits until every projection of this session reached the target of the
@@ -2683,7 +2699,9 @@ impl HeadlessFrontendComponent {
             .expect("static sidebar key is a valid EntityUri");
         let started = tokio::time::Instant::now();
         let deadline = started + soak_deadline(LAYOUT_BOOT_BUDGET);
+        let mut wake = self.ui_wake();
         loop {
+            let woken = wake();
             let resolved = self.reactive().snapshot_resolved(&root_uri);
             let panel_up = holon_frontend::focus_path::region_panel_present(&resolved, region);
             // The panel node appears as soon as the ROOT slot query delivers,
@@ -2711,7 +2729,7 @@ impl HeadlessFrontendComponent {
                 self.sidebar_row_ids_debug().await,
                 holon_frontend::reactive::generation_drops::report(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
         }
     }
 
@@ -2780,7 +2798,9 @@ impl HeadlessFrontendComponent {
         let root_uri = holon_api::root_layout_block_uri();
         let modifiers = holon_api::ClickModifiers::shift();
         let deadline = tokio::time::Instant::now() + soak_deadline(Duration::from_secs(10));
+        let mut wake = self.ui_wake();
         loop {
+            let woken = wake();
             let resolved = self.reactive().snapshot_resolved(&root_uri);
             if holon_frontend::focus_path::find_click_intent_in_region(
                 &resolved, id, "main", modifiers,
@@ -2796,7 +2816,7 @@ impl HeadlessFrontendComponent {
                  {}",
                 self.main_click_miss_reason(id, modifiers),
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
         }
     }
 
@@ -2811,7 +2831,9 @@ impl HeadlessFrontendComponent {
         self.await_layout_rendered("left_sidebar").await;
         let root_uri = holon_api::root_layout_block_uri();
         let deadline = tokio::time::Instant::now() + soak_deadline(Duration::from_secs(5));
+        let mut wake = self.ui_wake();
         loop {
+            let woken = wake();
             let resolved = self.reactive().snapshot_resolved(&root_uri);
             if holon_frontend::focus_path::find_click_intent_in_region(
                 &resolved,
@@ -2849,7 +2871,7 @@ impl HeadlessFrontendComponent {
                 self.sidebar_row_ids_debug().await,
                 holon_frontend::reactive::generation_drops::report(),
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
         }
     }
 
@@ -2870,7 +2892,9 @@ impl HeadlessFrontendComponent {
     /// focus: fail loud.
     async fn assert_navigate_focus_landed(&self, id: &EntityUri) {
         let deadline = tokio::time::Instant::now() + soak_deadline(Duration::from_secs(3));
+        let mut wake = self.ui_wake();
         loop {
+            let woken = wake();
             let focus = self.current_main_focus().await;
             if focus.as_deref() == Some(id.as_str()) {
                 return;
@@ -2882,7 +2906,7 @@ impl HeadlessFrontendComponent {
                  write did not land (click fell through to an in-memory set_focus, or the matview \
                  lagged). Never fake focus: failing loud."
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
         }
     }
 
@@ -2911,7 +2935,9 @@ impl HeadlessFrontendComponent {
             ),
         };
         let deadline = tokio::time::Instant::now() + soak_deadline(Duration::from_secs(3));
+        let mut wake = self.ui_wake();
         loop {
+            let woken = wake();
             let caret = self.reactive().focused_block();
             if caret.as_ref() == Some(&expected) {
                 return;
@@ -2922,7 +2948,7 @@ impl HeadlessFrontendComponent {
                  but must be {expected} — the destination itself renders through the editor-less \
                  page_title variant, so a caret left on it is the dead keyboard D97.a fixed."
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
         }
     }
 
@@ -5080,13 +5106,16 @@ impl HeadlessFrontendComponent {
         loop {
             let attempt_deadline =
                 (tokio::time::Instant::now() + Duration::from_millis(500)).min(overall);
+            let mut wake = self.store_wake();
             while tokio::time::Instant::now() < attempt_deadline {
+                let woken = wake();
                 let now_state = self.block_task_state(id).await.unwrap_or_default();
                 if now_state != *current {
                     *current = now_state;
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // The end of an attempt window is a re-click, not a failure.
+                let _ = tokio::time::timeout_at(attempt_deadline, woken).await;
             }
             assert!(
                 tokio::time::Instant::now() < overall,
@@ -5173,28 +5202,30 @@ impl HeadlessFrontendComponent {
         timeout: Duration,
         seam: &str,
     ) {
-        let start = std::time::Instant::now();
-        loop {
-            let present: BTreeSet<EntityUri> =
-                self.all_blocks().await.into_iter().map(|b| b.id).collect();
-            let missing: Vec<&str> = expected
-                .iter()
-                .filter(|id| !present.contains(*id))
-                .map(|id| id.as_str())
-                .collect();
-            if missing.is_empty() {
-                break;
-            }
-            assert!(
-                start.elapsed() < timeout,
-                "[{seam}] org write never ingested: {}/{} expected ids still absent from \
-                 block_raw after {:?} — missing {missing:?}",
-                missing.len(),
-                expected.len(),
-                start.elapsed(),
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        crate::polling::wait_woken(
+            &format!(
+                "[{seam}] org write ingests {} ids into block_raw",
+                expected.len()
+            ),
+            timeout,
+            self.store_wake(),
+            || async {
+                let present: BTreeSet<EntityUri> =
+                    self.all_blocks().await.into_iter().map(|b| b.id).collect();
+                let missing: Vec<&str> = expected
+                    .iter()
+                    .filter(|id| !present.contains(*id))
+                    .map(|id| id.as_str())
+                    .collect();
+                if missing.is_empty() {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("missing {missing:?}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         self.settle_projections(seam).await;
     }
 
@@ -5786,24 +5817,26 @@ impl HeadlessFrontendComponent {
     /// settled.
     async fn await_block_content(&self, id: &EntityUri, text: &str, seam: &str) {
         let timeout = soak_deadline(Duration::from_secs(5));
-        let start = std::time::Instant::now();
-        loop {
-            let content = self
-                .all_blocks()
-                .await
-                .into_iter()
-                .find(|b| &b.id == id)
-                .map(|b| b.content);
-            if content.as_deref() == Some(text) {
-                break;
-            }
-            assert!(
-                start.elapsed() < timeout,
-                "[{seam}] {id} never took the edited text {text:?} after {timeout:?}; \
-                 block_raw holds {content:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("[{seam}] {id} takes the edited text {text:?}"),
+            timeout,
+            self.store_wake(),
+            || async {
+                let content = self
+                    .all_blocks()
+                    .await
+                    .into_iter()
+                    .find(|b| &b.id == id)
+                    .map(|b| b.content);
+                if content.as_deref() == Some(text) {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("block_raw holds {content:?}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         self.converge(timeout, seam).await;
     }
 
@@ -6660,23 +6693,27 @@ impl holon_pbt_core::capabilities::SutFixtureFs for HeadlessFrontendComponent {
             "SutFixtureFs::write_org_file",
         )
         .await;
-        let start = std::time::Instant::now();
-        let doc_id = loop {
-            if let Some(b) = self
-                .all_blocks()
-                .await
-                .into_iter()
-                .find(|b| b.title() == stem)
-            {
-                break b.id;
-            }
-            assert!(
-                start.elapsed() < timeout,
-                "[SutFixtureFs::write_org_file] timeout waiting for the doc block (title \
-                 {stem:?}) to land in block_raw after writing {filename}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let doc_id = crate::polling::wait_woken(
+            &format!(
+                "[SutFixtureFs::write_org_file] the doc block (title {stem:?}) lands in \
+                 block_raw after writing {filename}"
+            ),
+            timeout,
+            self.store_wake(),
+            || async {
+                match self
+                    .all_blocks()
+                    .await
+                    .into_iter()
+                    .find(|b| b.title() == stem)
+                {
+                    Some(b) => crate::polling::Probe::Reached(b.id),
+                    None => crate::polling::Probe::NotYet("no block with that title".into()),
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         self.settle_projections("write_org_file").await;
 
         // Track the doc for later file-seam lookups (BulkExternalAdd / External
@@ -7191,19 +7228,21 @@ mod tests {
         expected: usize,
         timeout: Duration,
     ) -> Vec<(String, String)> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let days = journal_day_children(comp).await;
-            if days.len() == expected {
-                return days;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "expected {expected} journal day-blocks, still {} after timeout: {days:?}",
-                days.len()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("{expected} journal day-blocks"),
+            timeout,
+            comp.store_wake(),
+            || async {
+                let days = journal_day_children(comp).await;
+                if days.len() == expected {
+                    crate::polling::Probe::Reached(days)
+                } else {
+                    crate::polling::Probe::NotYet(format!("{} days: {days:?}", days.len()))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9805,9 +9844,14 @@ impl holon_pbt_core::capabilities::SutShapeEdit for HeadlessFrontendComponent {
         .expect("[SutShapeEdit::apply_held_shape_pair] the first write never parked");
         let waiting_before = engine.admission().census().waiting;
         let second = spawn(second);
+        let mut wake = self.store_wake();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !second.is_finished() && engine.admission().census().waiting == waiting_before {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            loop {
+                let woken = wake();
+                if second.is_finished() || engine.admission().census().waiting != waiting_before {
+                    break;
+                }
+                woken.await;
             }
         })
         .await

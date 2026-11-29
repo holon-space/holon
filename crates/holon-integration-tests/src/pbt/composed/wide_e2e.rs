@@ -105,6 +105,16 @@ pub const BULK_SETTLE_STALL: Duration = Duration::from_secs(120);
 /// The longest a bulk transition's settle waits while work still advances.
 pub const BULK_SETTLE_CEILING: Duration = Duration::from_secs(360);
 
+/// Wakes on each change of what the draw's engine reports.
+fn store_wake(handle: &WideHandle) -> crate::polling::Wake {
+    use holon_api::QueryEngine as _;
+    let engine = handle
+        .engine
+        .as_ref()
+        .expect("a store read needs the draw's Turso engine");
+    crate::polling::engine_wake(engine.progress())
+}
+
 /// The slice handle for [`WideE2E`] — the store handles the post-write settle
 /// needs to prove all three projections (Turso CDC + Loro + org) have drained,
 /// instead of a flat `sleep(SETTLE)`. Absent handles (a Loro-only draw has no
@@ -1612,18 +1622,21 @@ pub(crate) async fn finish_wide_boot(
 
     if has_frontend {
         let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            converge_projections(&handle, Duration::from_millis(300)).await;
-            if sut_ids(&caps).await.contains(&journal_id) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[boot journal] auto-create rule did not fire journal {journal_id} within budget"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("[boot journal] auto-create rule fires journal {journal_id}"),
+            Duration::from_secs(10),
+            store_wake(&handle),
+            || async {
+                converge_projections(&handle, Duration::from_millis(300)).await;
+                if sut_ids(&caps).await.contains(&journal_id) {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet("no journal in block_raw".into())
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
     }
 
     // The decision corpus ingests through the same file-sync controller; a
@@ -1638,20 +1651,25 @@ pub(crate) async fn finish_wide_boot(
     {
         let expected: BTreeSet<EntityUri> =
             DECISION_IDS.into_iter().map(EntityUri::block).collect();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            converge_projections(&handle, Duration::from_millis(300)).await;
-            let seen = sut_ids(&caps).await;
-            if expected.is_subset(&seen) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[decision corpus] {DECISION_FILE} did not ingest {:?} within budget",
-                expected.difference(&seen).collect::<Vec<_>>()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("[decision corpus] {DECISION_FILE} ingests {expected:?}"),
+            Duration::from_secs(10),
+            store_wake(&handle),
+            || async {
+                converge_projections(&handle, Duration::from_millis(300)).await;
+                let seen = sut_ids(&caps).await;
+                if expected.is_subset(&seen) {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!(
+                        "missing {:?}",
+                        expected.difference(&seen).collect::<Vec<_>>()
+                    ))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         crate::pbt::invariants::bodies::shape_sim_matches_authority::record_decision_case();
     }
 
@@ -1664,27 +1682,26 @@ pub(crate) async fn finish_wide_boot(
         && !ref_state.read_only.homes().is_empty()
     {
         let expected: BTreeSet<EntityUri> = ref_state.read_only.homes().iter().cloned().collect();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            converge_projections(&handle, Duration::from_millis(300)).await;
-            if expected.is_subset(&sut_ids(&caps).await) {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let seen: Vec<String> = sut_ids(&caps)
-                    .await
+        crate::polling::wait_woken(
+            &format!("[read-only homes] {READ_ONLY_RECIPE_FILE} ingests its steps {expected:?}"),
+            Duration::from_secs(10),
+            store_wake(&handle),
+            || async {
+                converge_projections(&handle, Duration::from_millis(300)).await;
+                let ids = sut_ids(&caps).await;
+                if expected.is_subset(&ids) {
+                    return crate::polling::Probe::Reached(());
+                }
+                let seen: Vec<String> = ids
                     .iter()
                     .filter(|id| id.as_str().contains("cook") || id.as_str().contains("recipe"))
                     .map(|id| id.to_string())
                     .collect();
-                panic!(
-                    "[read-only homes] {READ_ONLY_RECIPE_FILE} did not ingest its steps \
-                     {expected:?} within budget. Recipe-shaped ids actually in the store: \
-                     {seen:?}"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+                crate::polling::Probe::NotYet(format!("recipe-shaped ids in the store: {seen:?}"))
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         frontend.snapshot_read_only_ingest().await;
     }
     insert_frontend_read_caps(&mut caps, &handle, ref_state);

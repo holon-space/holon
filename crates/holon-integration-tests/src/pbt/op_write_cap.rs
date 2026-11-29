@@ -367,22 +367,22 @@ impl SutBlockTreeWrite for KeystrokeBlockTreeWriter {
         // Poll for the content cell: a freshly-created target (e.g.
         // split-of-a-split) may still be landing its Loro `content_raw`. Fail
         // loud at the deadline rather than convert against an absent cell.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let text = loop {
-            match services.editable_text(&resolved, "content") {
-                Ok(cell) => break cell.current(),
-                Err(e) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        panic!(
-                            "[SplitBlock/keystroke] no editable content cell for {resolved} \
-                             within 2s — cannot convert byte position {position} to keystrokes: \
-                             {e:#}"
-                        );
-                    }
+        let text = crate::polling::wait_woken(
+            &format!(
+                "[SplitBlock/keystroke] an editable content cell for {resolved}, to convert \
+                 byte position {position} to keystrokes"
+            ),
+            Duration::from_secs(2),
+            crate::polling::ui_wake(self.reactive.ui_watermark().clone()),
+            || async {
+                match services.editable_text(&resolved, "content") {
+                    Ok(cell) => crate::polling::Probe::Reached(cell.current()),
+                    Err(e) => crate::polling::Probe::NotYet(format!("{e:#}")),
                 }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         assert!(
             text.is_char_boundary(position),
             "[SplitBlock/keystroke] position {position} is not a char boundary of {text:?}"

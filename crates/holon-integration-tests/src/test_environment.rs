@@ -1752,9 +1752,17 @@ impl TestEnvironment {
             )
             .await
             .unwrap_or_else(|e| panic!("sentinel write into {block_id}: {e:#}"));
-        crate::polling::wait_until(
+        let net = self
+            .org_sync_idle
+            .get()
+            .or(self.loro_org_idle.get())
+            .expect("sentinel_writeback: no org sync loop is running")
+            .writeback_net()
+            .subscribe();
+        crate::polling::wait_woken(
             &format!("sentinel {sentinel:?} written back to {file_name}"),
             SETTLE_HANG_DEADLINE,
+            crate::polling::watch_wake(net),
             || async {
                 let scanned = self
                     .org_fs

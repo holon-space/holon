@@ -239,27 +239,18 @@ impl LoroSyncSut for StubSut {
 
     async fn wait_for_quiescence(&mut self) {
         let handle = self.handle();
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-        loop {
-            let current = self.primary_oplog_frontiers().await;
-            if handle
-                .is_settled()
-                .await
-                .expect("[StubSut::wait_for_quiescence] settle predicate failed")
-            {
-                return;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "[StubSut::wait_for_quiescence] timeout: last={:?} current={:?} \
-                     pending_empty={} errors={}",
-                    handle.last_synced_frontiers(),
-                    current,
-                    handle.pending_is_empty(),
-                    handle.error_count()
-                );
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        let settled =
+            tokio::time::timeout(tokio::time::Duration::from_secs(5), handle.wait_settled()).await;
+        match settled {
+            Ok(settled) => settled.expect("[StubSut::wait_for_quiescence] settle predicate failed"),
+            Err(_hang) => panic!(
+                "[StubSut::wait_for_quiescence] timeout: last={:?} current={:?} \
+                 pending_empty={} errors={}",
+                handle.last_synced_frontiers(),
+                self.primary_oplog_frontiers().await,
+                handle.pending_is_empty(),
+                handle.error_count()
+            ),
         }
     }
 

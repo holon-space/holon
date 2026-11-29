@@ -74,6 +74,7 @@ use crate::pbt::composed::builder::compose_sut_seeded;
 use crate::pbt::composed::composed_invariant_catalog;
 use crate::pbt::composed::harness::ComposedSlice;
 use crate::pbt::composed::harness::ComposedSut;
+use crate::pbt::composed::harness::await_boot_journal;
 use crate::pbt::composed::harness::inject_scaffold_seed;
 use crate::pbt::composed::harness::sut_ids;
 use crate::pbt::composed::seed_primitives::C1;
@@ -750,19 +751,7 @@ async fn boot_and_seed_editor(
     // boot settle can return before the day-page lands. Await it (fail loud on
     // timeout) so the scaffold snapshot below deterministically captures it and
     // the widget-tree phantom check sees a settled, ref-known block.
-    let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        tokio::time::sleep(SETTLE).await;
-        if sut_ids(&caps).await.contains(&journal_id) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "[editor-boot] boot journal {journal_id} did not fire within budget"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    await_boot_journal(&caps, &comp.engine(), "editor-boot").await;
 
     let booted = sut_ids(&caps).await;
     let scaffold: BTreeSet<EntityUri> = booted.difference(&tree).cloned().collect();
@@ -1489,19 +1478,7 @@ mod teeth {
         // boot settle can return before the day-page lands. Await it (fail loud
         // on timeout) so the scaffold snapshot below deterministically captures
         // it.
-        let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            tokio::time::sleep(SETTLE).await;
-            if sut_ids(&caps).await.contains(&journal_id) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[org-seed] boot journal {journal_id} did not fire within budget"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        await_boot_journal(&caps, &comp.engine(), "org-seed").await;
 
         let booted = sut_ids(&caps).await;
         let scaffold: BTreeSet<EntityUri> = booted.difference(&tree).cloned().collect();
@@ -1704,19 +1681,7 @@ mod teeth {
         // boot settle can return before the day-page lands. Await it (fail loud
         // on timeout) so the scaffold snapshot below deterministically captures
         // it and the widget-tree phantom check sees a settled, ref-known block.
-        let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            tokio::time::sleep(SETTLE).await;
-            if sut_ids(&caps).await.contains(&journal_id) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[org-link-marks] boot journal {journal_id} did not fire within budget"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        await_boot_journal(&caps, &comp.engine(), "org-link-marks").await;
 
         let booted = sut_ids(&caps).await;
         let scaffold: BTreeSet<EntityUri> = booted.difference(&tree).cloned().collect();
@@ -1902,19 +1867,7 @@ mod teeth {
             resolver.clone(),
         )) as Arc<dyn SutBlockTreeWrite>);
 
-        let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            tokio::time::sleep(SETTLE).await;
-            if sut_ids(&caps).await.contains(&journal_id) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[entity-link] boot journal {journal_id} did not fire within budget"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        await_boot_journal(&caps, &comp.engine(), "entity-link").await;
 
         // (1) Org round-trip: the link target survives as a schemed URI and the
         // literal re-renders byte-for-byte.
@@ -2867,15 +2820,21 @@ entities:
         // is a legal transient, and under suite-level CPU contention that frame
         // can outlive the boot. Fail only if placeholders SURVIVE the budget.
         let mut out = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut wake = bundle
+            .frontend
+            .as_ref()
+            .expect("the full headless set boots a frontend")
+            .ui_wake();
         let mut snap = snap;
         loop {
+            let woken = wake();
             out.clear();
             dump(&snap, "", &mut out);
-            if out.is_empty() || std::time::Instant::now() >= deadline {
+            if out.is_empty() || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(SETTLE).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
             snap = bundle
                 .caps
                 .expect::<dyn SutRenderer>()
@@ -2989,19 +2948,7 @@ entities:
         // before it lands. Await the day-block before the scaffold snapshot /
         // checks so a not-yet-fired journal does not false-diverge; fail loud
         // on timeout.
-        let journal_id = crate::pbt::frontend_slice::components::keystone_boot_journal_id();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            tokio::time::sleep(SETTLE).await;
-            if sut_ids(&caps).await.contains(&journal_id) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "[full_headless probe] boot journal {journal_id} did not fire within budget"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        await_boot_journal(&caps, &comp.engine(), "full_headless probe").await;
 
         let ids = fixed_ids();
         let tree: BTreeSet<EntityUri> = [ids.parent.clone(), ids.c1.clone(), ids.c2.clone()]
@@ -4710,11 +4657,16 @@ entities:
             .widget_tree_for(&journals)
             .await
             .expect("journals page renders its own feed");
-        for _ in 0..60 {
-            if feed.collect_by_kind("expand_toggle").len() >= days {
+        let deadline = tokio::time::Instant::now() + SETTLE * 60;
+        let mut wake = comp.ui_wake();
+        loop {
+            let woken = wake();
+            if feed.collect_by_kind("expand_toggle").len() >= days
+                || tokio::time::Instant::now() >= deadline
+            {
                 break;
             }
-            tokio::time::sleep(SETTLE).await;
+            let _ = tokio::time::timeout_at(deadline, woken).await;
             feed = comp
                 .widget_tree_for(&journals)
                 .await
