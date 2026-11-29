@@ -195,7 +195,13 @@ pub fn run(label: &'static str) {
     });
 
     let ready_geometry: Arc<dyn GeometryProvider> = Arc::new(geometry.clone());
-    wait_for_geometry_ready(&ready_geometry, Duration::from_secs(180), label);
+    runtime
+        .block_on(wait_for_geometry_ready(
+            &ready_geometry,
+            Duration::from_secs(180),
+            label,
+        ))
+        .unwrap_or_else(|hung| panic!("{hung}"));
 
     // ── 4. TuiUserDriver + windowed cap overlay (the TUI sibling of the gpui
     // `SimUserDriver` overlay in `windowed_wide.rs`). ──

@@ -208,13 +208,8 @@ pub fn wait_for_mcp_listener(port: u16, timeout: Duration, label: &str) {
     }
 }
 
-/// Re-sample interval for `wait_for_geometry_ready`, ALSO the delay before the
-/// first sample. Short because the readiness predicate identifies a
-/// block-bearing frame on its own — no timing margin is standing in for it.
-const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// Block until `geometry` reports a `render_entity`-tagged `block:*` row, or
-/// until `timeout` elapses.
+/// Wait until `geometry` reports a `render_entity`-tagged `block:*` row,
+/// looking again on each frame it commits.
 ///
 /// This is the "frontend has rendered something the test can interact with"
 /// gate. The predicate is the mount observable
@@ -224,36 +219,33 @@ const GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// The weaker `has_content && entity_id.is_some()` admitted frames carrying
 /// only chrome, which is what let a boot race look like a render bug.
 ///
-/// On timeout, dumps a `widget_type` histogram + a sample of entity
-/// ids so the test failure includes enough context to diagnose why the
-/// frontend never reached "real content".
-pub fn wait_for_geometry_ready(
+/// `timeout` only detects a hang: the error carries a `widget_type`
+/// histogram and a sample of entity ids of the last frame, so the failure
+/// says why the frontend never reached "real content".
+pub async fn wait_for_geometry_ready(
     geometry: &Arc<dyn GeometryProvider>,
     timeout: Duration,
     label: &str,
-) -> bool {
+) -> Result<(), crate::polling::WaitHung> {
     let started = Instant::now();
-    let deadline = started + timeout;
-    let mut samples: u32 = 0;
-    loop {
-        std::thread::sleep(GEOMETRY_POLL_INTERVAL);
-        let elements = geometry.all_elements();
-        samples += 1;
-        let row_mounted = elements
-            .iter()
-            .any(|(_, info)| is_inline_row_tag(&info.widget_type, info.entity_id.as_deref()));
-        if row_mounted {
+    crate::polling::wait_woken(
+        &format!("[{label}] a `render_entity`-tagged `block:*` row in the window"),
+        timeout,
+        crate::polling::geometry_wake(geometry.clone_box()),
+        || async {
+            let elements = geometry.all_elements();
             let n_content = elements.iter().filter(|(_, i)| i.has_content).count();
-            eprintln!(
-                "[{label}] Window ready after {:?} ({samples} samples): {} elements ({} with \
-                 has_content)",
-                started.elapsed(),
-                elements.len(),
-                n_content,
-            );
-            return true;
-        }
-        if Instant::now() > deadline {
+            if elements
+                .iter()
+                .any(|(_, info)| is_inline_row_tag(&info.widget_type, info.entity_id.as_deref()))
+            {
+                eprintln!(
+                    "[{label}] Window ready after {:?}: {} elements ({n_content} with has_content)",
+                    started.elapsed(),
+                    elements.len(),
+                );
+                return crate::polling::Probe::Reached(());
+            }
             let mut hist: BTreeMap<String, usize> = BTreeMap::new();
             for (_, info) in &elements {
                 *hist.entry(info.widget_type.to_string()).or_default() += 1;
@@ -263,18 +255,14 @@ pub fn wait_for_geometry_ready(
                 .filter_map(|(_, i)| i.entity_id.as_deref().map(str::to_string))
                 .take(5)
                 .collect();
-            eprintln!(
-                "[{label}] Window ready timeout — no `render_entity`-tagged `block:*` row after \
-                 {} elements, widget_type hist={:?}, has_content count={}, sample \
-                 entity_ids={:?}",
+            crate::polling::Probe::NotYet(format!(
+                "{} elements, widget_type hist={hist:?}, has_content count={n_content}, sample \
+                 entity_ids={sample_ids:?}",
                 elements.len(),
-                hist,
-                elements.iter().filter(|(_, i)| i.has_content).count(),
-                sample_ids,
-            );
-            return false;
-        }
-    }
+            ))
+        },
+    )
+    .await
 }
 
 /// Spawn a watcher thread that joins `pbt_handle` once it finishes,

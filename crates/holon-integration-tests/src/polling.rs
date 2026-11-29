@@ -166,6 +166,11 @@ where
     .await
 }
 
+/// Wakes on each frame a geometry provider commits.
+pub fn geometry_wake(geometry: Box<dyn GeometryProvider>) -> Wake {
+    Box::new(move || geometry.changed())
+}
+
 /// Wait until `BoundsRegistry` has committed bounds for the given block
 /// entity. `GpuiUserDriver` fails loud when bounds aren't available —
 /// call this after any transition that creates or re-parents a block,
@@ -173,32 +178,32 @@ where
 ///
 /// The `BoundsRegistry` double-buffers staged → committed per render
 /// pass, so a just-added element stays invisible to the driver until the
-/// next `begin_pass`. This polls the registry with a short interval and
-/// returns the committed `ElementInfo` or an error on timeout.
+/// next `begin_pass`; the wait looks again on each committed frame.
 pub async fn wait_for_element_bounds(
     geometry: &dyn GeometryProvider,
     entity_id: &str,
     timeout: Duration,
 ) -> Result<ElementInfo> {
     let el_id = format!("render-entity-{entity_id}");
-    let poll_interval = Duration::from_millis(5);
-    let deadline = Instant::now() + timeout;
-
-    loop {
-        if let Some(info) = geometry.element_info(&el_id) {
-            return Ok(info);
-        }
-        if Instant::now() >= deadline {
-            return Err(anyhow::anyhow!(
-                "wait_for_element_bounds: timed out after {timeout:?} waiting for bounds of \
-                 entity {entity_id:?} (element id {el_id:?}) — element was never rendered, or \
-                 BoundsRegistry never promoted staged → committed. Check that the element \
-                 actually entered the render tree after the triggering mutation."
-            ))
-            .with_context(|| format!("entity {entity_id}"));
-        }
-        tokio::time::sleep(poll_interval).await;
-    }
+    wait_woken(
+        &format!(
+            "committed bounds of entity {entity_id:?} (element id {el_id:?}): the element \
+             entered the render tree and BoundsRegistry promoted staged → committed"
+        ),
+        timeout,
+        geometry_wake(geometry.clone_box()),
+        || async {
+            match geometry.element_info(&el_id) {
+                Some(info) => Probe::Reached(info),
+                None => Probe::NotYet(format!(
+                    "no committed element {el_id:?} at generation {}",
+                    geometry.generation()
+                )),
+            }
+        },
+    )
+    .await
+    .with_context(|| format!("wait_for_element_bounds: entity {entity_id}"))
 }
 
 #[cfg(test)]

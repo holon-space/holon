@@ -142,11 +142,9 @@ impl GeometryProvider for TuiGeometry {
     }
 
     /// Wakes on the next [`TuiGeometry::install`] (a fresh frame's registry is
-    /// readable). Callers must wrap in a timeout: a notification can land
-    /// between their predicate check and this await.
+    /// readable).
     fn changed(&self) -> futures::future::BoxFuture<'static, ()> {
-        let notify = self.install_notify.clone();
-        Box::pin(async move { notify.notified().await })
+        Box::pin(self.install_notify.clone().notified_owned())
     }
 
     fn clone_box(&self) -> Box<dyn GeometryProvider> {
@@ -232,6 +230,50 @@ mod tests {
                 "{:?} should not be content-bearing",
                 info
             );
+        }
+    }
+
+    fn check_changed_wakes_on_every_install_after_the_call(
+        steps: &[bool],
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use futures::FutureExt;
+        let geometry = TuiGeometry::new();
+        let mut waits = Vec::new();
+        for (i, is_wait) in steps.iter().enumerate() {
+            if *is_wait {
+                waits.push((i, geometry.changed()));
+            } else {
+                geometry.install(RenderRegistry::default());
+            }
+        }
+        for (made_at, wait) in waits {
+            let installed_after = steps[made_at..].iter().any(|is_wait| !is_wait);
+            proptest::prop_assert_eq!(
+                wait.now_or_never().is_some(),
+                installed_after,
+                "wait made at step {} of {:?}",
+                made_at,
+                steps
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_wakes_on_every_install_after_the_call_for_the_fixed_examples() {
+        let steps = [true, false];
+        check_changed_wakes_on_every_install_after_the_call(&steps)
+            .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+    }
+
+    proptest::proptest! {
+        /// A `changed()` future wakes on every install after the call, also
+        /// one before its first poll, and on no install before the call.
+        #[test]
+        fn changed_wakes_on_every_install_after_the_call(
+            steps in proptest::collection::vec(proptest::bool::ANY, 0..12),
+        ) {
+            check_changed_wakes_on_every_install_after_the_call(&steps)?;
         }
     }
 }

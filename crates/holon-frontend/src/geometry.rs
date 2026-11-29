@@ -235,10 +235,9 @@ pub trait GeometryProvider: Send + Sync {
     }
 
     /// Resolves when the provider's contents may have changed (e.g. a new
-    /// committed render pass). Wait loops should await this instead of a
-    /// fixed-interval sleep, wrapped in a short `tokio::time::timeout` so a
-    /// wake missed between predicate check and await degrades to a slow poll
-    /// rather than a hang.
+    /// committed render pass) after this call. A wait loop calls `changed()`,
+    /// then checks its predicate, then awaits the future: a change during the
+    /// check still wakes it.
     // ALLOW(fallback): default is a 20 ms tick so providers without change
     // notification keep today's polling cadence — behaviour, not error hiding.
     fn changed(&self) -> futures::future::BoxFuture<'static, ()> {

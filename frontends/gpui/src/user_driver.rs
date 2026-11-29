@@ -138,6 +138,7 @@ impl GpuiUserDriver {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            let frame = self.geometry.changed();
             let response = self
                 .dispatch_event(InteractionEvent::KeyDown {
                     keystroke: keystroke.to_string(),
@@ -180,7 +181,7 @@ impl GpuiUserDriver {
                     })
                     .await;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
         }
     }
 
@@ -400,13 +401,14 @@ impl GpuiUserDriver {
         .await?;
         let deadline = tokio::time::Instant::now() + SCROLL_SETTLE_TIMEOUT;
         loop {
+            let frame = self.geometry.changed();
             if self.geometry_fingerprint() != before {
                 return Ok(true);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(false);
             }
-            let _ = tokio::time::timeout(Duration::from_millis(100), self.geometry.changed()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), frame).await;
         }
     }
 
@@ -440,6 +442,7 @@ impl GpuiUserDriver {
             // produced, so neither the success test nor the diagnostic can be
             // answered from a stale one.
             self.dispatch_event(InteractionEvent::ForceFrame).await?;
+            let frame = self.geometry.changed();
             let elements = self.geometry.all_elements();
             if elements.iter().any(|(_, info)| {
                 info.entity_id.as_deref() == Some(entity_id)
@@ -468,7 +471,7 @@ impl GpuiUserDriver {
                         .map(|u| u.as_str().to_string()),
                 );
             }
-            let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
         }
     }
 
@@ -626,6 +629,7 @@ impl GpuiUserDriver {
                 // to paint the entire time.
                 self.dispatch_event(InteractionEvent::ForceFrame).await?;
             }
+            let frame = self.geometry.changed();
             // `require_click_center` reads via `FlushOnReadGeometry`, which
             // promotes the last completed render's staged buffer before every
             // lookup — so this succeeds as soon as the producing frame paints.
@@ -635,7 +639,7 @@ impl GpuiUserDriver {
                 Err(_) => {}
             }
             drive_a_frame = true;
-            let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
         }
     }
 }
@@ -1112,12 +1116,11 @@ impl UserDriver for GpuiUserDriver {
                     })
                     .await;
                 for _ in 0..4 {
+                    let frame = self.geometry.changed();
                     if self.element_center(focused.as_str()).is_some() {
                         break;
                     }
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(100), self.geometry.changed())
-                            .await;
+                    let _ = tokio::time::timeout(Duration::from_millis(100), frame).await;
                 }
             }
         }

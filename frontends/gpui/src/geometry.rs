@@ -236,12 +236,9 @@ impl GeometryProvider for BoundsRegistry {
     }
 
     /// Wakes on the next committed-buffer rotation (a fresh frame's data is
-    /// readable). Callers must wrap in a timeout: a notification can land
-    /// between their predicate check and this await, and GPUI only paints
-    /// when something requests a frame.
+    /// readable). GPUI only paints when something requests a frame.
     fn changed(&self) -> futures::future::BoxFuture<'static, ()> {
-        let notify = self.commit_notify.clone();
-        Box::pin(async move { notify.notified().await })
+        Box::pin(self.commit_notify.clone().notified_owned())
     }
 
     fn generation(&self) -> u64 {
@@ -793,5 +790,51 @@ mod tests {
     fn mcp_render_epoch_without_a_window_names_the_absence() {
         let err = holon_mcp::describe_ui_geometry::render_epoch_report(None).unwrap_err();
         assert!(err.contains("no geometry provider"), "{err}");
+    }
+
+    fn check_changed_wakes_on_every_rotation_after_the_call(
+        steps: &[bool],
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use futures::FutureExt;
+        let reg = BoundsRegistry::new();
+        let mut waits = Vec::new();
+        for (i, is_wait) in steps.iter().enumerate() {
+            if *is_wait {
+                waits.push((i, GeometryProvider::changed(&reg)));
+            } else {
+                reg.record(format!("e{i}"), elem("block:x"));
+                reg.flush();
+            }
+        }
+        for (made_at, wait) in waits {
+            let rotated_after = steps[made_at..].iter().any(|is_wait| !is_wait);
+            proptest::prop_assert_eq!(
+                wait.now_or_never().is_some(),
+                rotated_after,
+                "wait made at step {} of {:?}",
+                made_at,
+                steps
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_wakes_on_every_rotation_after_the_call_for_the_fixed_examples() {
+        let steps = [true, false];
+        check_changed_wakes_on_every_rotation_after_the_call(&steps)
+            .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+    }
+
+    proptest::proptest! {
+        /// A `changed()` future wakes on every committed rotation after the
+        /// call, also one before its first poll, and on no rotation before
+        /// the call.
+        #[test]
+        fn changed_wakes_on_every_rotation_after_the_call(
+            steps in proptest::collection::vec(proptest::bool::ANY, 0..12),
+        ) {
+            check_changed_wakes_on_every_rotation_after_the_call(&steps)?;
+        }
     }
 }
