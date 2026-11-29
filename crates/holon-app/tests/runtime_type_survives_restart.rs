@@ -150,9 +150,15 @@ enum Home {
     LoroMap,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Authority {
+    Sql,
+    Loro,
+}
+
 #[derive(Clone, Debug)]
 struct Case {
-    crdt: bool,
+    authority: Authority,
     valid: usize,
     unreadable: Vec<(Corruption, Home)>,
     /// Readable definitions stored past the seat that the seat refuses at boot.
@@ -291,7 +297,7 @@ async fn check_case(case: &Case) {
     let dir = tempfile::tempdir().expect("create tempdir");
     let planted;
     {
-        let first = boot(dir.path(), case.crdt).await;
+        let first = boot(dir.path(), case.authority == Authority::Loro).await;
         plant_foreign_roots(&first, case, true).await;
         for i in 0..case.valid {
             let def = named_type(&valid_name(i));
@@ -336,7 +342,7 @@ async fn check_case(case: &Case) {
 
     let mut reports = Vec::new();
     for round in 0..2usize {
-        let booted = boot(dir.path(), case.crdt).await;
+        let booted = boot(dir.path(), case.authority == Authority::Loro).await;
         let failed = booted.session.boot_report().failed();
         let refusals = case.unreadable.len() + case.seat_refused;
         if refusals == 0 {
@@ -447,9 +453,9 @@ async fn check_case(case: &Case) {
 
 /// With `foreign_root`, at least one unreadable entry is a foreign root;
 /// without it, none is.
-fn case_strategy(crdt: bool, foreign_root: bool) -> impl Strategy<Value = Case> {
+fn case_strategy(authority: Authority, foreign_root: bool) -> impl Strategy<Value = Case> {
     assert!(
-        crdt || !foreign_root,
+        authority == Authority::Loro || !foreign_root,
         "a foreign root lives only in a Loro doc"
     );
     let text = prop_oneof![
@@ -486,7 +492,7 @@ fn case_strategy(crdt: bool, foreign_root: bool) -> impl Strategy<Value = Case> 
         .prop_map(move |(valid, rows, seat_refused)| {
             let mut kinds_drawn = Vec::new();
             Case {
-                crdt,
+                authority,
                 valid,
                 seat_refused,
                 unreadable: rows
@@ -507,7 +513,7 @@ fn case_strategy(crdt: bool, foreign_root: bool) -> impl Strategy<Value = Case> 
                             corruption,
                             Corruption::NonString | Corruption::ForeignRoot { .. }
                         );
-                        let home = if crdt && (in_loro || doc_only) {
+                        let home = if authority == Authority::Loro && (in_loro || doc_only) {
                             Home::LoroMap
                         } else {
                             Home::SqlTable
@@ -532,9 +538,14 @@ fn run(case: &Case) {
         .block_on(check_case(case));
 }
 
-fn fixed(crdt: bool, valid: usize, unreadable: &[(Corruption, Home)], seat_refused: usize) -> Case {
+fn fixed(
+    authority: Authority,
+    valid: usize,
+    unreadable: &[(Corruption, Home)],
+    seat_refused: usize,
+) -> Case {
     Case {
-        crdt,
+        authority,
         valid,
         unreadable: unreadable.to_vec(),
         seat_refused,
@@ -543,11 +554,26 @@ fn fixed(crdt: bool, valid: usize, unreadable: &[(Corruption, Home)], seat_refus
 
 fn fixed_examples() -> [Case; 8] {
     [
-        fixed(false, 1, &[(Corruption::OldShape, Home::SqlTable)], 0),
-        fixed(true, 2, &[(Corruption::OldShape, Home::SqlTable)], 0),
-        fixed(true, 1, &[(Corruption::NonString, Home::LoroMap)], 0),
         fixed(
-            true,
+            Authority::Sql,
+            1,
+            &[(Corruption::OldShape, Home::SqlTable)],
+            0,
+        ),
+        fixed(
+            Authority::Loro,
+            2,
+            &[(Corruption::OldShape, Home::SqlTable)],
+            0,
+        ),
+        fixed(
+            Authority::Loro,
+            1,
+            &[(Corruption::NonString, Home::LoroMap)],
+            0,
+        ),
+        fixed(
+            Authority::Loro,
             2,
             &[
                 (Corruption::InvalidJson, Home::LoroMap),
@@ -556,7 +582,7 @@ fn fixed_examples() -> [Case; 8] {
             0,
         ),
         fixed(
-            false,
+            Authority::Sql,
             1,
             &[
                 (Corruption::InvalidJson, Home::SqlTable),
@@ -565,7 +591,7 @@ fn fixed_examples() -> [Case; 8] {
             2,
         ),
         fixed(
-            true,
+            Authority::Loro,
             2,
             &[(
                 Corruption::ForeignRoot {
@@ -577,8 +603,9 @@ fn fixed_examples() -> [Case; 8] {
             )],
             0,
         ),
+        // No map root, and a counter root is never empty to name resolution.
         fixed(
-            true,
+            Authority::Loro,
             0,
             &[(
                 Corruption::ForeignRoot {
@@ -590,8 +617,9 @@ fn fixed_examples() -> [Case; 8] {
             )],
             0,
         ),
+        // The map hides a root written first and one emptied after its entries.
         fixed(
-            true,
+            Authority::Loro,
             2,
             &[
                 (
@@ -620,27 +648,58 @@ fn has_foreign_root(case: &Case) -> bool {
     foreign_roots(case).next().is_some()
 }
 
-/// The property with the write authority and the foreign-root draw fixed, one
-/// test per pair so they run in parallel: the fixed examples of the pair
-/// first, then random cases.
-fn every_case_with(crdt: bool, foreign_root: bool) {
-    let fixed: Vec<Case> = fixed_examples()
-        .into_iter()
-        .filter(|case| case.crdt == crdt && has_foreign_root(case) == foreign_root)
-        .collect();
-    assert!(
-        !fixed.is_empty(),
-        "no fixed example for crdt={crdt}, foreign_root={foreign_root}"
+/// The test that runs a case: each pins the write authority and the
+/// foreign-root draw, so the three run in parallel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TestKind {
+    Sql,
+    Loro,
+    LoroForeignRoot,
+}
+
+const TEST_KINDS: [TestKind; 3] = [TestKind::Sql, TestKind::Loro, TestKind::LoroForeignRoot];
+
+fn route(case: &Case) -> TestKind {
+    match (case.authority, has_foreign_root(case)) {
+        (Authority::Sql, false) => TestKind::Sql,
+        (Authority::Loro, false) => TestKind::Loro,
+        (Authority::Loro, true) => TestKind::LoroForeignRoot,
+        (Authority::Sql, true) => {
+            panic!("no test runs a foreign root under the SQL authority: {case:?}")
+        }
+    }
+}
+
+/// The property for one test kind: the fixed examples routed to it first,
+/// then random cases.
+fn every_case_with(kind: TestKind) {
+    let examples = fixed_examples();
+    let routed: Vec<TestKind> = examples.iter().map(route).collect();
+    assert_eq!(
+        TEST_KINDS
+            .iter()
+            .map(|k| routed.iter().filter(|r| *r == k).count())
+            .sum::<usize>(),
+        examples.len(),
+        "every fixed example runs in exactly one test: {routed:?}"
     );
-    for case in &fixed {
+    for k in TEST_KINDS {
+        assert!(routed.contains(&k), "no fixed example for {k:?}");
+    }
+    for (case, _) in examples.iter().zip(&routed).filter(|(_, r)| **r == kind) {
         run(case);
     }
+    let (authority, foreign_root) = match kind {
+        TestKind::Sql => (Authority::Sql, false),
+        TestKind::Loro => (Authority::Loro, false),
+        TestKind::LoroForeignRoot => (Authority::Loro, true),
+    };
     proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 2,
         failure_persistence: None,
         ..ProptestConfig::default()
     })
-    .run(&case_strategy(crdt, foreign_root), |case| {
+    .run(&case_strategy(authority, foreign_root), |case| {
         run(&case);
         Ok(())
     })
@@ -651,17 +710,17 @@ fn every_case_with(crdt: bool, foreign_root: bool) {
 /// cannot be stored; its Loro analogue is the non-string value.
 #[test]
 fn one_unreadable_stored_type_is_refused_alone_under_the_sql_authority() {
-    every_case_with(false, false);
+    every_case_with(TestKind::Sql);
 }
 
 #[test]
 fn one_unreadable_stored_type_is_refused_alone_under_the_loro_authority() {
-    every_case_with(true, false);
+    every_case_with(TestKind::Loro);
 }
 
 #[test]
 fn a_foreign_root_under_the_type_declarations_name_is_refused_alone() {
-    every_case_with(true, true);
+    every_case_with(TestKind::LoroForeignRoot);
 }
 
 #[test]
