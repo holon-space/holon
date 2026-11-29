@@ -58,7 +58,7 @@ Init ==
 
 Open(t) == tk[t].st = "running"
 
-\* Models: crates/petri-workflow/src/exec.rs:3750 at commit 104f32fe (`superseded`).
+\* Models: crates/petri-workflow/src/exec.rs:superseded (`superseded`).
 Superseded(t) ==
     IF Rule = "version" THEN ver /= tk[t].at
     ELSE row /= 0 \/ \E u \in Takes \ {t} : Open(u)

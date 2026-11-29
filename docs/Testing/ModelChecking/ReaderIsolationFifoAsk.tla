@@ -43,7 +43,7 @@ Held == t0.st /= "idle"
 
 CommittedFront == IF Held THEN t0.k ELSE IF row = <<>> THEN 0 ELSE Head(row)
 
-\* Models: crates/petri-workflow/src/exec.rs:4324 at commit 104f32fe (a
+\* Models: crates/petri-workflow/src/exec.rs:run_failed (a
 \* retryable failure retries only while attempts < max_attempts).
 AttemptLeft == Mech = "none" \/ t0.att < MaxAtt
 NextAtt == IF t0.att < MaxAtt THEN t0.att + 1 ELSE t0.att
@@ -53,7 +53,7 @@ Write ==
     /\ row' = Append(row, nw + 1) /\ nw' = nw + 1
     /\ UNCHANGED <<t0, answered, w>>
 
-\* Models: crates/petri-workflow/src/exec.rs:3509-3515 at commit 104f32fe
+\* Models: crates/petri-workflow/src/exec.rs:decide_into
 \* (`decide`: no Auto re-fire on the read trace of a definite failure,
 \* `FailedOnThisInput`).
 Take ==
@@ -79,7 +79,7 @@ RetryDue ==
     /\ UNCHANGED <<row, nw, answered, w>>
 
 \* Occurrence rule: after an Unknown attempt, a failure parks the take.
-\* Models: crates/petri-workflow/src/exec.rs:4281, 4298 at commit 104f32fe
+\* Models: crates/petri-workflow/src/exec.rs:set_mark and crates/petri-workflow/src/exec.rs:fail
 \* (`fail` calls `set_mark`: a definite failure marks the run's read trace).
 Fail ==
     /\ t0.st = "running"
@@ -118,7 +118,7 @@ Expire ==
     /\ w' = [w EXCEPT !.st = "expired"]
     /\ UNCHANGED <<row, nw, t0, answered>>
 
-\* Models: crates/petri-workflow/src/exec.rs:3539 at commit 104f32fe (rule
+\* Models: crates/petri-workflow/src/exec.rs:bind_input (rule
 \* (d): an asked work is not enabled while `front_taker` holds the front).
 Work ==
     /\ answered /= 0 /\ w.st = "none" /\ CommittedFront = answered
@@ -138,9 +138,9 @@ Next ==
 
 \* Weak fairness only:
 \* - a running effect completes: the runner replies, or the run timer ends it;
-\* - a due retry runs: `step` fires the timers (exec.rs:2853 at commit 104f32fe);
+\* - a due retry runs: `step` fires the timers (crates/petri-workflow/src/exec.rs:step);
 \* - an enabled W0 fires: `quiesce` fires every enabled auto transition
-\*   until none is enabled (exec.rs:2874 at commit 104f32fe).
+\*   until none is enabled (crates/petri-workflow/src/exec.rs:quiesce).
 Fairness ==
     /\ WF_vars(Done \/ FailRetryable \/ Fail \/ Unknown) /\ WF_vars(RetryDue)
     /\ WF_vars(Expire) /\ WF_vars(Work)

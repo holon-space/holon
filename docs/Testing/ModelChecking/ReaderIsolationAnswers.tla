@@ -44,7 +44,7 @@ Ask ==
     /\ ask' = asked + 1 /\ asked' = asked + 1
     /\ UNCHANGED <<tok, effects>>
 
-\* Models: crates/holon-net/src/uft/lower.rs, the manual `Answer.T`
+\* Models: crates/holon-net/src/uft/lower.rs:lower_as, the manual `Answer.T`
 \* (bind: the ask is offered; inhibitors: the gate).
 Answer ==
     /\ Offered

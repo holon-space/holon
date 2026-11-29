@@ -43,7 +43,7 @@ Superseded == ver /= g.at
 CommittedFront == IF row /= 0 THEN row ELSE IF Held /\ ~Superseded THEN g.k ELSE 0
 
 \* What an ask's situation and the Answer's bind read.
-\* Models: crates/petri-workflow/src/exec.rs:1511 at commit 104f32fe (`Reader::committed`).
+\* Models: crates/petri-workflow/src/exec.rs:committed (`Reader::committed`).
 AskView == IF HeldPresent THEN CommittedFront ELSE row
 
 \* I2: does a reader that saw `seen` depend on the open take?
