@@ -16,6 +16,7 @@ use holon_api::NotJson;
 use holon_api::POSITION_AFTER_BLOCK_ID_PARAM;
 use holon_api::QueryLanguage;
 use holon_api::Value;
+use holon_api::clock::ClockExt as _;
 use holon_core::storage::types::StorageEntity;
 use holon_loro::DocScope;
 use holon_loro::LoroBackend;
@@ -985,7 +986,8 @@ async fn read_back(
         }
     };
     let ids: Vec<String> = plan.expected.iter().map(|e| resolve(&e.block)).collect();
-    let deadline = tokio::time::Instant::now() + READBACK_WINDOW;
+    let clock = service.engine().clock().clone();
+    let deadline = clock.now() + READBACK_WINDOW;
     let mut progress = {
         use holon_api::QueryEngine as _;
         service.engine().progress().subscribe()
@@ -1060,7 +1062,8 @@ async fn read_back(
                 None,
             )
         })?;
-        if !mismatched.is_empty() && tokio::time::Instant::now() >= deadline {
+        let now = clock.now();
+        if !mismatched.is_empty() && now >= deadline {
             return Ok(mismatched);
         }
         if mismatched.is_empty() {
@@ -1070,7 +1073,7 @@ async fn read_back(
             };
         }
         // A window that ends reads once more and reports what still differs.
-        if let Ok(changed) = tokio::time::timeout_at(deadline, progress.changed()).await {
+        if let Ok(changed) = clock.timeout(deadline - now, progress.changed()).await {
             changed.expect("the engine outlives a read-back");
         }
     }
@@ -4276,7 +4279,8 @@ impl HolonMcpServer {
         let internal = |what: &str, e: anyhow::Error| {
             rmcp::ErrorData::internal_error(format!("await_quiescence: {what}: {e:#}"), None)
         };
-        let start = tokio::time::Instant::now();
+        let clock = engine.clock().clone();
+        let start = clock.now();
         let deadline = start + budget;
         let mut progress = engine.progress().subscribe();
         let mut writeback = org_idle
@@ -4325,7 +4329,7 @@ impl HolonMcpServer {
                 let result = serde_json::json!({
                     "converged": true,
                     "reached_seq": target,
-                    "waited_ms": start.elapsed().as_millis() as u64,
+                    "waited_ms": clock.since(start).as_millis() as u64,
                     "lamport_height": lamport_height,
                     "signals": signals,
                 });
@@ -4362,7 +4366,10 @@ impl HolonMcpServer {
                     } => Ok(()),
                 }
             };
-            if let Ok(woke) = tokio::time::timeout_at(deadline, woken).await {
+            let remaining = deadline
+                .since_origin()
+                .saturating_sub(clock.now().since_origin());
+            if let Ok(woke) = clock.timeout(remaining, woken).await {
                 woke?;
             } else {
                 return Err(rmcp::ErrorData::internal_error(

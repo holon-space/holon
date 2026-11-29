@@ -5,7 +5,7 @@
 # as debt-free. Ratchet DOWN: as violations are fixed, regenerate with
 #   ./archlint/archlint --update-baseline
 # See archlint/BURNDOWN.md for the category table and burn-down priority.
-# Snapshot total: 378 violation(s) across 10 rule(s).
+# Snapshot total: 371 violation(s) across 10 rule(s).
 #
 #   deleted_cell_symbol: 2
 #   entity_uri_from_raw: 9
@@ -14,7 +14,7 @@
 #   loro_doc_escape: 16
 #   no-underscore-params: 22
 #   ok: 3
-#   physical_time: 313
+#   physical_time: 306
 #   raw_sql_in_frontend: 3
 #   sole_block_writer: 1
 
@@ -125,7 +125,6 @@ physical_time	crates/holon-filesystem/src/ingest_progress.rs	since = Instant::no
 physical_time	crates/holon-filesystem/src/ingest_progress.rs	since = Instant::now();
 physical_time	crates/holon-filesystem/src/ingest_progress.rs	started: Instant::now(),
 physical_time	crates/holon-filesystem/src/ingest_progress.rs	tokio::time::sleep(WATCHDOG_TICK).await;
-physical_time	crates/holon-frontend/src/geometry.rs	/// fixed-interval sleep, wrapped in a short `tokio::time::timeout` so a
 physical_time	crates/holon-frontend/src/geometry.rs	Box::pin(tokio::time::sleep(std::time::Duration::from_millis(20)))
 physical_time	crates/holon-frontend/src/memory_monitor.rs	let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
 physical_time	crates/holon-frontend/src/memory_monitor.rs	tokio::time::sleep(Duration::from_secs(INTERVAL_SECS)).await;
@@ -322,10 +321,11 @@ physical_time	frontends/gpui/src/user_driver.rs	if tokio::time::Instant::now() >
 physical_time	frontends/gpui/src/user_driver.rs	if tokio::time::Instant::now() >= deadline {
 physical_time	frontends/gpui/src/user_driver.rs	if tokio::time::Instant::now() >= deadline {
 physical_time	frontends/gpui/src/user_driver.rs	if tokio::time::Instant::now() >= overall_deadline {
-physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(100), self.geometry.changed()).await;
-physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
-physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
-physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
+physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(100), frame).await;
+physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(100), frame).await;
+physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
+physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
+physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), frame).await;
 physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
 physical_time	frontends/gpui/src/user_driver.rs	let _ = tokio::time::timeout(Duration::from_millis(50), self.geometry.changed()).await;
 physical_time	frontends/gpui/src/user_driver.rs	let deadline = tokio::time::Instant::now() + SCROLL_SETTLE_TIMEOUT;
@@ -335,7 +335,6 @@ physical_time	frontends/gpui/src/user_driver.rs	let deadline = tokio::time::Inst
 physical_time	frontends/gpui/src/user_driver.rs	let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
 physical_time	frontends/gpui/src/user_driver.rs	match tokio::time::timeout_at(attempt_deadline, focus_stream.next()).await {
 physical_time	frontends/gpui/src/user_driver.rs	tokio::time::Instant::now() + Duration::from_secs(1),
-physical_time	frontends/gpui/src/user_driver.rs	tokio::time::timeout(Duration::from_millis(100), self.geometry.changed())
 physical_time	frontends/holon-worker/src/lib.rs	// context (block_on's async block), else `tokio::time::sleep`
 physical_time	frontends/holon-worker/src/lib.rs	let mut stable_since = std::time::Instant::now();
 physical_time	frontends/holon-worker/src/lib.rs	let start = std::time::Instant::now();
@@ -361,18 +360,12 @@ physical_time	frontends/mcp/src/main.rs	let timestamp = std::time::SystemTime::n
 physical_time	frontends/mcp/src/tools.rs	&& std::time::Instant::now() < settle_deadline
 physical_time	frontends/mcp/src/tools.rs	Progress::Pending(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
 physical_time	frontends/mcp/src/tools.rs	Progress::Pending(_) if tokio::time::Instant::now() >= deadline => {
-physical_time	frontends/mcp/src/tools.rs	if !mismatched.is_empty() && tokio::time::Instant::now() >= deadline {
 physical_time	frontends/mcp/src/tools.rs	let completed_iso = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
 physical_time	frontends/mcp/src/tools.rs	let datestamp = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
-physical_time	frontends/mcp/src/tools.rs	let deadline = tokio::time::Instant::now() + READBACK_WINDOW;
-physical_time	frontends/mcp/src/tools.rs	let now = tokio::time::Instant::now();
 physical_time	frontends/mcp/src/tools.rs	let now_iso = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
 physical_time	frontends/mcp/src/tools.rs	let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-physical_time	frontends/mcp/src/tools.rs	let start = tokio::time::Instant::now();
 physical_time	frontends/mcp/src/tools.rs	tokio::time::Instant::now() + std::time::Duration::from_millis(params.timeout_ms);
-physical_time	frontends/mcp/src/tools.rs	tokio::time::sleep(poll).await;
 physical_time	frontends/mcp/src/tools.rs	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-physical_time	frontends/mcp/src/tools.rs	tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 physical_time	frontends/mcp/src/tools.rs	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 physical_time	frontends/mcp/src/tools.rs	tokio::time::timeout(
 physical_time	frontends/mcp/src/tools.rs	tokio::time::timeout(std::time::Duration::from_secs(30), ack_rx)
