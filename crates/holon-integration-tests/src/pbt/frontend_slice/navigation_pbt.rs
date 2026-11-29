@@ -465,6 +465,10 @@ impl ComposedSlice for FrontendNavigation {
         (caps, component, BTreeSet::new())
     }
 
+    async fn settle_after_apply(comp: &Arc<HeadlessFrontendComponent>, _: &CapMap) {
+        comp.settle().await;
+    }
+
     async fn apply_transition(
         transition: &NavTransition,
         ref_state: &ReferenceState,

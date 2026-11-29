@@ -3881,7 +3881,7 @@ mod tests {
             .expect("build multi-thread runtime");
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
-            let (mut caps, _handle, scaffold) = boot_and_seed_wide(&resolver, &oracle).await;
+            let (mut caps, handle, scaffold) = boot_and_seed_wide(&resolver, &oracle).await;
 
             let target = fixed_ids().c1;
             let focus = FocusEditableText {
@@ -3895,7 +3895,7 @@ mod tests {
             };
             typed.apply_to_ref(&mut oracle);
             TransitionImpl::apply_to_sut(&typed, &oracle, &mut caps).await;
-            tokio::time::sleep(SETTLE).await;
+            settle_within(&handle, CONVERGE_BUDGET).await;
 
             let expected = oracle
                 .domain
@@ -3922,7 +3922,7 @@ mod tests {
             );
 
             let report = <WideE2E as ComposedSlice>::run_report(
-                owed_probe_of(&_handle),
+                owed_probe_of(&handle),
                 &caps,
                 &resolver,
                 &BurnedPairs::new(),

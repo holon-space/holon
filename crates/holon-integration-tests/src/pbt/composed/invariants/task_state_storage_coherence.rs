@@ -152,8 +152,9 @@ mod real_sut_teeth {
     use holon_pbt_core::types::CycleTarget;
 
     use crate::pbt::composed::seed_primitives::fixed_ids;
-    use crate::pbt::composed::wide_e2e::SETTLE;
+    use crate::pbt::composed::wide_e2e::CONVERGE_BUDGET;
     use crate::pbt::composed::wide_e2e::boot_and_seed_wide;
+    use crate::pbt::composed::wide_e2e::settle_within;
     use crate::pbt::composed::wide_e2e::wide_e2e_ref;
     use crate::pbt::op_write_cap::IdResolver;
     use crate::pbt::transitions::ToggleState;
@@ -186,7 +187,7 @@ mod real_sut_teeth {
         let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
 
         rt.block_on(async {
-            let (mut caps, _handle, _scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
+            let (mut caps, handle, _scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
 
             // Baseline: the seed block carries no task_state in either
             // projection.
@@ -218,7 +219,7 @@ mod real_sut_teeth {
                 &mut caps,
             )
             .await;
-            tokio::time::sleep(SETTLE).await;
+            settle_within(&handle, CONVERGE_BUDGET).await;
 
             let sql = caps.block_task_state(&c1).await;
             let loro = caps.loro_task_states().await.remove(c1.as_str()).flatten();

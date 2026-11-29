@@ -570,11 +570,13 @@ mod split_focus_handoff_tests {
     /// caret) stays on the ORIGINAL id and the minted block is the empty one.
     #[tokio::test(flavor = "multi_thread")]
     async fn split_hands_focus_to_the_text_bearing_block_only_on_the_frontend_rung() {
-        let comp = HeadlessFrontendComponent::new(
-            &[("doc0.org", "#+ID: ref-doc-0\n* Alpha\n* Beta\n")],
-            SETTLE,
-        )
-        .await;
+        let comp = Arc::new(
+            HeadlessFrontendComponent::new(
+                &[("doc0.org", "#+ID: ref-doc-0\n* Alpha\n* Beta\n")],
+                SETTLE,
+            )
+            .await,
+        );
         let before = ids_and_contents(&comp).await;
         let alpha = id_of(&before, "Alpha");
         let beta = id_of(&before, "Beta");
@@ -584,7 +586,7 @@ mod split_focus_handoff_tests {
         OpDispatchWriter::with_resolver(comp.engine(), resolver.clone())
             .apply_split_block(&alpha, 0)
             .await;
-        tokio::time::sleep(SETTLE).await;
+        comp.settle().await;
         assert_eq!(
             comp.reactive().focused_block(),
             focus_before,
@@ -595,7 +597,7 @@ mod split_focus_handoff_tests {
         OpDispatchWriter::with_frontend(comp.reactive(), resolver)
             .apply_split_block(&beta, 0)
             .await;
-        tokio::time::sleep(SETTLE).await;
+        comp.settle().await;
         let after = ids_and_contents(&comp).await;
 
         let minted: BTreeSet<EntityUri> = after

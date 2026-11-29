@@ -174,6 +174,7 @@ pub(crate) async fn sut_ids(caps: &CapMap) -> BTreeSet<EntityUri> {
 
 /// Waits for the boot-fired journal day-block: the rule fires off the clock
 /// CDC, after the boot settle may have returned.
+#[cfg(test)]
 pub(crate) async fn await_boot_journal(
     caps: &CapMap,
     engine: &holon::api::backend_engine::BackendEngine,
@@ -486,15 +487,10 @@ pub trait ComposedSlice: 'static {
     /// The owed work every invariant body's fixed point waits for.
     fn owed_probe(handle: &Self::Handle) -> OwedProbe;
 
-    /// Settle after a transition's write before reading the projections.
-    /// Default: a flat `sleep(SETTLE)` (correct for a synchronous store,
-    /// ≈0). A slice whose SUT projects asynchronously (`WideE2E`: Turso CDC,
-    /// Loro and org) overrides this to a convergence wait over the slice's
-    /// [`Handle`](Self::Handle) — bounded by `SETTLE`, so it returns
-    /// fast when quiescent but never over-waits vs the flat sleep.
-    async fn settle_after_apply(_: &Self::Handle, _: &CapMap) {
-        tokio::time::sleep(Self::SETTLE).await;
-    }
+    /// Settle after a transition's write before reading the projections: a
+    /// slice whose SUT projects asynchronously waits for its projections over
+    /// the slice's [`Handle`](Self::Handle); a synchronous store does nothing.
+    async fn settle_after_apply(handle: &Self::Handle, caps: &CapMap);
 
     /// Invalidate any per-tick render memo the SUT holds, called in `apply`
     /// immediately BEFORE `apply_transition` — i.e. before the state mutates.

@@ -809,6 +809,8 @@ mod tests {
             (caps, (), BTreeSet::new())
         }
 
+        async fn settle_after_apply((): &(), _: &CapMap) {}
+
         fn is_reboot(transition: &SpawnLateError) -> bool {
             transition.reboots
         }
