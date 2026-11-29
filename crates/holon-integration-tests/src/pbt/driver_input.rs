@@ -252,8 +252,8 @@ impl DriverInputComponent {
     /// ([`BuilderServices::toggle_drawer`], the body of GPUI's
     /// `finalize_sidebar_resize`), against the MODE that same node rendered —
     /// the mode the handler reads off the drawer it hit. The windowed slices
-    /// boot their layout asynchronously, so poll for the node the way
-    /// `cycle_state_toggle` does; a drawer still absent at the deadline is a
+    /// boot their layout asynchronously, so wait for the node on the UI
+    /// watermark; a drawer still absent at the deadline is a
     /// loud failure, because a drawer that isn't rendered cannot be clicked.
     async fn toggle_rendered_drawer(&self, block_id: &str) {
         let uri = if block_id.contains(':') {
@@ -264,24 +264,23 @@ impl DriverInputComponent {
             EntityUri::block(block_id)
         };
         let root_uri = holon_api::root_layout_block_uri();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let resolved = loop {
-            let resolved = self.engine.snapshot_resolved(&root_uri);
-            if holon_frontend::focus_path::rendered_drawer_mode(&resolved, uri.as_str()).is_some()
-                || tokio::time::Instant::now() >= deadline
-            {
-                break resolved;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        let mode = holon_frontend::focus_path::rendered_drawer_mode(&resolved, uri.as_str())
-            .unwrap_or_else(|| {
-                panic!(
-                    "[click_at_element] no `drawer` node for {uri} in the resolved root \
-                         layout; drawers rendered: {:?}",
-                    holon_frontend::focus_path::rendered_drawer_ids(&resolved)
-                )
-            });
+        let mode = crate::polling::wait_woken(
+            &format!("[click_at_element] a `drawer` node for {uri} in the resolved root layout"),
+            Duration::from_secs(2),
+            crate::polling::ui_wake(self.engine.ui_watermark().clone()),
+            || async {
+                let resolved = self.engine.snapshot_resolved(&root_uri);
+                match holon_frontend::focus_path::rendered_drawer_mode(&resolved, uri.as_str()) {
+                    Some(mode) => crate::polling::Probe::Reached(mode),
+                    None => crate::polling::Probe::NotYet(format!(
+                        "drawers rendered: {:?}",
+                        holon_frontend::focus_path::rendered_drawer_ids(&resolved)
+                    )),
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         let services: Arc<dyn BuilderServices> = self.engine.clone();
         services.toggle_drawer(uri.as_str(), mode);
     }
@@ -305,26 +304,26 @@ impl DriverInputComponent {
         );
     }
 
-    /// Poll the window engine's focus until it lands on `id` or `timeout`
-    /// elapses — the post-click barrier `SutDriver::wait_for_engine_focus`
+    /// Wait for the window engine's focus to land on `id` within `timeout`
+    /// — the post-click barrier `SutDriver::wait_for_engine_focus`
     /// documents (GPUI's click dispatch is fire-and-forget).
     /// Runtime-agnostic awaits: the windowed per-tick path drives these via
     /// `futures::executor::block_on` against the harness's ambient runtime
     /// (same pattern as `resolve_watch`).
     async fn poll_engine_focus(&self, id: &EntityUri, timeout: Duration) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.engine.focused_block().as_ref() == Some(id) {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "engine focus never reached {id} within {timeout:?} (now: {:?})",
-                    self.engine.focused_block()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        crate::polling::wait_woken(
+            &format!("engine focus on {id}"),
+            timeout,
+            crate::polling::ui_wake(self.engine.ui_watermark().clone()),
+            || async {
+                match self.engine.focused_block() {
+                    Some(focused) if &focused == id => crate::polling::Probe::Reached(()),
+                    now => crate::polling::Probe::NotYet(format!("now: {now:?}")),
+                }
+            },
+        )
+        .await
+        .map_err(|hung| hung.to_string())
     }
 
     /// Headless editor-readiness gate: poll until the block's live
