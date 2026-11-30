@@ -73,7 +73,7 @@ Every action carries a `Models:` anchor in the spec.
 | `Type` (via `LocalEdit`) | `EditorViewModel::apply_local_edit`, SqlOnly arm; `EditorView` Change arm dispatches at once |
 | `DeliverEcho` (via `Decide`) | `evaluate_data_sync_echo`, `converge_from_data_sync`, `set_buffer_from_authority` |
 | `BlurAway` (via `FlushOf`) | `EditorViewModel::on_blur` |
-| `Structural` | `dispatch_structural_as_commit_point`, `chord_commit_intent` |
+| `Structural` | `dispatch_structural_key`, `chord_commit_intent` |
 | `FollowFocus` | `apply_structural_focus`, a new `EditorViewModel` seeded from the row |
 | `SlashEnter`, `ApplyStrip` | `apply_popup_action` (strip of a slash command) |
 | `ExternalWrite` | a non-editor `set_field` (MCP, org re-ingest, a second editor) |

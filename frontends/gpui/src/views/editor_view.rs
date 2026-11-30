@@ -1210,14 +1210,6 @@ fn caret_probe() -> bool {
     *FLAG.get_or_init(|| std::env::var("HOLON_GPUI_CARET_PROBE").as_deref() == Ok("1"))
 }
 
-/// "Structural ops are commit points" (docs/Architecture/UI.md): flush any
-/// pending editor text, then run the structural op, as ONE ordered dispatch
-/// chain. The op must compute against the authority's current content — a
-/// split against backend content with the editor's cursor byte fails on (or
-/// silently mis-splits) text that is still pending in the editor ("Split
-/// position 8 exceeds content length 3", 2026-06-11). When Loro's
-/// per-keystroke writer is active or the text is unchanged the commit is
-/// `None` and this degenerates to a plain dispatch.
 /// The block a structural key acts on for the editor mounted on `row_id`.
 ///
 /// When this row IS the caret, resolve through the birth chokepoint: the caret

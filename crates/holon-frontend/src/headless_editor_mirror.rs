@@ -363,7 +363,7 @@ impl HeadlessEditorMirror {
     }
 
     /// Dispatch a structural key's op as a commit point, as GPUI's
-    /// `dispatch_structural_as_commit_point` does: any text the keystroke sink
+    /// `dispatch_structural_key` does: any text the keystroke sink
     /// never saw flushes first, both in one detached ordered chain.
     fn dispatch_structural(
         &self,

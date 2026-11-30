@@ -9,7 +9,7 @@
 //! in a freshly minted sibling — but the focused editor's visible buffer still
 //! shows the PRE-SPLIT text. The next structural chord (Tab) treats itself as a
 //! commit point and flushes that buffer first
-//! (`EditorView::dispatch_structural_as_commit_point` →
+//! (`editor_view_model::dispatch_structural_key` →
 //! `EditorViewModel::pending_commit_intent`), re-writing the pre-split text
 //! over the truncated row. The suffix block survives, so the text is DUPLICATED
 //! and persisted.

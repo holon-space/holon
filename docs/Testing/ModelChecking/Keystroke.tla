@@ -186,7 +186,7 @@ BlurAway ==
 
 \* A structural key (Tab, Enter at the end, Backspace at 0): the pending text
 \* is dispatched first, then the op.
-\* Models: frontends/gpui/src/views/editor_view.rs:dispatch_structural_as_commit_point
+\* Models: crates/holon-frontend/src/editor_view_model.rs:dispatch_structural_key
 \* and crates/holon-frontend/src/editor_view_model.rs:EditorViewModel::chord_commit_intent
 \* ("pending": EditorViewModel::pending_commit_intent).
 Structural ==
