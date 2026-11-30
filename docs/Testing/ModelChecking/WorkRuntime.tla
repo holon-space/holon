@@ -5,11 +5,14 @@
 \* violated, so that the property is not true of an unreachable state.
 EXTENDS WorkRuntimeNet, TLC
 
+\* The most parked attempts per (transition, subject).
+CONSTANT MaxParked
+
 Perms == Permutations(Subj)
 
 \* Model bound, not semantics: a fifo row holds at most 2 tokens and at most
-\* one attempt per subject is parked.
-Bound == \A s \in Subj : Waiting[s] <= 2 /\ StartJob_parked[s] <= 1 /\ Handoff_parked[s] <= 1
+\* MaxParked attempts of each transition per subject are parked.
+Bound == \A s \in Subj : Waiting[s] <= 2 /\ Len(StartJob_parked[s]) <= MaxParked /\ Len(Handoff_parked[s]) <= MaxParked
 
 \* Quiescent without the CASE dispatch of Enabled, which every outside action
 \* evaluates per subject; the cfgs put it in place of Quiescent.
@@ -18,7 +21,7 @@ QuiescentFlat ==
   \A s \in Subj :
     ~Enabled_JobEnded(s) /\ ~Enabled_AgentTurnEnded(s) /\ ~Enabled_StartJob(s) /\ ~Enabled_Stalled(s)
 
-JobsInFlight == Count(StartJob_running) + Total(StartJob_parked)
+JobsInFlight == Count(StartJob_running) + TotalParked(StartJob_parked)
 
 \* At most `pool` jobs run at once.
 AtMostPoolJobs == JobsInFlight <= Pool_Cpu
@@ -61,7 +64,7 @@ NoJobEnds == [][\A s \in Subj : ~(Job[s] /\ ~Job'[s])]_vars
 \* advances). No effect result, probe or user action is fair.
 Ready(s) ==
   /\ Waiting[s] > 0 /\ Cpu > 0 /\ Budget[s] /\ ~Job[s]
-  /\ StartJob_parked[s] = 0 /\ ~StartJob_mark[s] /\ ~StartJob_retry[s]
+  /\ StartJob_parked[s] = <<>> /\ ~StartJob_mark[s] /\ ~StartJob_retry[s]
 WaitingStarts == \A s \in Subj : Ready(s) ~> (StartJob_running[s] \/ ~Ready(s))
 \* Witness: a subject is ready.
 NeverReady == \A s \in Subj : ~Ready(s)
@@ -69,7 +72,7 @@ NeverReady == \A s \in Subj : ~Ready(s)
 \* A definite failure with no retry left holds back a waiting token: the
 \* failure mark is set and no attempt runs, waits for a retry or is parked.
 Blocked(s) ==
-  /\ StartJob_mark[s] /\ ~StartJob_retry[s] /\ StartJob_parked[s] = 0 /\ ~StartJob_running[s]
+  /\ StartJob_mark[s] /\ ~StartJob_retry[s] /\ StartJob_parked[s] = <<>> /\ ~StartJob_running[s]
   /\ Waiting[s] > 0
 \* Liveness: a blocked subject whose stall token a person acts on starts its
 \* job or stops being ready. A manual firing clears the subject's failure marks.
