@@ -354,6 +354,60 @@ impl Module for LoroModule {
             },
         ));
 
+        // Load the persisted shared subtrees locally, once per boot; the
+        // device-key net starts their network legs once the key is read.
+        injector.provide::<holon_filesystem::SharesRehydrated>(Provider::root_async(
+            |resolver| async move {
+                #[cfg(all(
+                    feature = "iroh-sync",
+                    not(all(target_arch = "wasm32", target_os = "unknown"))
+                ))]
+                {
+                    use holon_loro::loro_share_backend::LoroShareBackend;
+                    use holon_loro::loro_share_backend::rehydrate_shared_trees;
+                    let backend = resolver.resolve_async::<Arc<LoroShareBackend>>().await;
+                    let collab = resolver
+                        .resolve::<LoroDocumentStore>()
+                        .get_doc(DocScope::Global)
+                        .await
+                        .expect("[LoroModule] get_doc(Global) for share rehydration");
+                    // Lock-exempt for now: `rehydrate_shared_trees` is async,
+                    // so it cannot run inside the doc's synchronous read guard.
+                    // It runs once at boot before write-back and the sync
+                    // controller start, with no concurrent writer — sealing it
+                    // needs the function split into guarded reads around its
+                    // awaits (follow-up). ALLOW(loro_doc_escape): async
+                    // consumer, boot-only, no concurrent writer.
+                    let doc_arc = collab.doc();
+                    let doc = &*doc_arc;
+                    // Resolving the net starts the device-key load off this
+                    // path.
+                    let key_net = resolver.resolve::<Arc<crate::device_key_net::DeviceKeyNet>>();
+                    if let Some(hold) = resolver
+                        .optional_resolve_async::<crate::ShareRehydrationHold>()
+                        .await
+                    {
+                        hold.pass().await;
+                    }
+                    match tracing::Instrument::instrument(
+                        rehydrate_shared_trees(&backend, doc),
+                        tracing::info_span!("share_rehydration"),
+                    )
+                    .await
+                    {
+                        Ok(loaded) => {
+                            info!("[LoroModule] rehydrated {} shared subtree(s)", loaded.len());
+                            key_net.shares_loaded((*backend).clone(), loaded);
+                        }
+                        Err(e) => {
+                            error!("[LoroModule] rehydrate_shared_trees failed: {e:#}")
+                        }
+                    }
+                }
+                Shared::new(holon_filesystem::SharesRehydrated)
+            },
+        ));
+
         tracing::info!(
             "[LoroModule] STAGE 1: registering LoroSyncControllerHandle provider (pre-provide \
              call)"
@@ -493,44 +547,10 @@ impl Module for LoroModule {
             // `LoroProjection::arm`.
             projection.arm();
 
-            // Load the persisted shared subtrees locally; the device-key net
-            // starts their network legs once the key is read. Runs after the
-            // global doc is loaded and before the sync controller starts, so
-            // the controller's first pass sees a consistent share registry.
-            #[cfg(all(
-                feature = "iroh-sync",
-                not(all(target_arch = "wasm32", target_os = "unknown"))
-            ))]
-            {
-                use holon_loro::loro_share_backend::LoroShareBackend;
-                use holon_loro::loro_share_backend::rehydrate_shared_trees;
-                let backend = resolver.resolve::<Arc<LoroShareBackend>>();
-                let store = doc_store_arc.read().await;
-                let collab = store
-                    .get_doc(DocScope::Global)
-                    .await
-                    .expect("[LoroModule] get_doc(Global) for share rehydration");
-                // Lock-exempt for now: `rehydrate_shared_trees` is async, so it
-                // cannot run inside the doc's synchronous read guard. It runs
-                // once at boot before the sync controller starts, with no
-                // concurrent writer — sealing it needs the function split into
-                // guarded reads around its awaits (follow-up).
-                // ALLOW(loro_doc_escape): async consumer, boot-only, no
-                // concurrent writer.
-                let doc_arc = collab.doc();
-                let doc = &*doc_arc;
-                // Resolving the net starts the device-key load off this path.
-                let key_net = resolver.resolve::<Arc<crate::device_key_net::DeviceKeyNet>>();
-                match rehydrate_shared_trees(&backend, doc).await {
-                    Ok(loaded) => {
-                        info!("[LoroModule] rehydrated {} shared subtree(s)", loaded.len());
-                        key_net.shares_loaded((*backend).clone(), loaded);
-                    }
-                    Err(e) => {
-                        error!("[LoroModule] rehydrate_shared_trees failed: {e:#}")
-                    }
-                }
-            }
+            // The controller's first pass needs a consistent share registry.
+            resolver
+                .resolve_async::<holon_filesystem::SharesRehydrated>()
+                .await;
 
             // The projection's disclosure channel: a Loro→SQL reconcile that
             // will not converge leaves the UI reading stale rows, so it becomes

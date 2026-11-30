@@ -30,6 +30,7 @@ holon-advice.workspace = true
 holon-api.workspace = true
 holon-conditions.workspace = true
 holon-core.workspace = true
+holon-filesystem.workspace = true
 holon-loro.workspace = true
 holon-profiles.workspace = true
 holon-sharing.workspace = true

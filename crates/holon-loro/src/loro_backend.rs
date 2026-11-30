@@ -4819,6 +4819,23 @@ impl LoroBackend {
             .flatten()
     }
 
+    /// Does `parent_id` mount a share whose document failed to load at boot?
+    pub async fn mounts_failed_share(&self, parent_id: &str) -> Result<bool, ApiError> {
+        let (Some(store), Some(tree_id)) = (
+            self.shared_trees.as_ref(),
+            self.resolve_to_tree_id(parent_id).await,
+        ) else {
+            return Ok(false);
+        };
+        let info = self
+            .collab_doc
+            .with_read(|doc| Ok(scan_mount_info(&doc.get_tree(TREE_NAME), tree_id)))
+            .map_err(|e| ApiError::InternalError {
+                message: format!("mounts_failed_share({parent_id}): read global tree failed: {e}"),
+            })?;
+        Ok(info.is_some_and(|info| store.load_failed(&info.shared_tree_id)))
+    }
+
     /// Resolve a block ID string to a TreeID.
     /// Accepts both `block:{peer}:{counter}` (TreeID format) and `block:{uuid}`
     /// (stable ID). Uses cache for stable ID lookups.

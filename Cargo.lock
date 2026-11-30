@@ -5728,6 +5728,7 @@ dependencies = [
  "holon-api",
  "holon-conditions",
  "holon-core",
+ "holon-filesystem",
  "holon-loro",
  "holon-loro-testing",
  "holon-net",

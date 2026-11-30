@@ -827,6 +827,20 @@ impl EntityCellRegistry for BlockCellRegistry {
             );
             return Ok(None);
         }
+        // Only a share whose load FAILED: one not loaded yet still refuses.
+        // ALLOW(fallback): disclosed by the boot's RehydrationFailed condition.
+        if backend
+            .mounts_failed_share(parent_id)
+            .await
+            .map_err(|e| anyhow!("live_children({parent_id}): {e:#}"))?
+        {
+            tracing::warn!(
+                parent_id,
+                "live_children: this block mounts a share whose document failed to load — SQL \
+                 cache owns its children"
+            );
+            return Ok(None);
+        }
         let kids = backend
             .list_children(parent_id)
             .await

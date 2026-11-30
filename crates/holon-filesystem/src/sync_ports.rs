@@ -859,6 +859,13 @@ pub trait MountRegistry: Send + Sync {
     async fn is_registered_mount(&self, block_id: &EntityUri) -> Result<bool>;
 }
 
+/// Resolved once the boot has loaded every persisted share document. Write-back
+/// resolves it before it starts, because a mount's children live in its share
+/// document. Absent seam (SqlOnly / no Loro) => there are no shares to wait
+/// for.
+#[derive(Clone, Debug)]
+pub struct SharesRehydrated;
+
 // ── Block-matching strategy seam (ID-less external-rewrite reconcile) ──
 //
 // When an external editor re-writes a doc's file with block `:ID:` drawers

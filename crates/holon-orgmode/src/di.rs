@@ -537,6 +537,11 @@ impl OrgSyncIdleSignal {
     /// `true` while the write-back's `home_by` fold owes its consumer output —
     /// i.e. work is in flight that the tick cannot yet show. `false` when no
     /// fold is wired: a container without one has no such window.
+    /// Whether the org-writeback stream has been spawned in this container.
+    pub fn writeback_spawned(&self) -> bool {
+        self.writeback_fold.get().is_some()
+    }
+
     pub fn writeback_fold_in_flight(&self) -> bool {
         self.writeback_fold.get().is_some_and(|p| p.is_folding())
     }
@@ -951,6 +956,11 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
             let ready_sender = ready_sender_for_fs.clone();
             let idle_signal = idle_signal_for_fs.clone();
             async move {
+                // Before the org scan and the write-back spawn: both read the
+                // children of share mounts.
+                resolver
+                    .optional_resolve_async::<holon_filesystem::SharesRehydrated>()
+                    .await;
                 let block_reader = resolver.resolve_async::<dyn BlockReader>().await;
                 let doc_manager = resolver.resolve_async::<dyn DocumentManager>().await;
                 let ordering = resolver.resolve_async::<dyn BlockOrdering>().await;

@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use holon_api::EntityName;
 use holon_api::OpOrigin;
-use holon_api::Value;
 use holon_conditions::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
 use holon_conditions::condition_bus::DEVICE_KEY_SUBJECT;
@@ -34,6 +33,10 @@ use holon_loro_wiring::device_key_net;
 use holon_loro_wiring::device_key_net::DeviceKeyNet;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
+
+use super::share_boot_fixtures::block_id;
+use super::share_boot_fixtures::page_file;
+use super::share_boot_fixtures::share;
 
 const PAGES: usize = 3;
 const BOOT_MILLIS: i64 = 1_790_000_000_000;
@@ -138,24 +141,6 @@ fn static_cases() -> Vec<Case> {
     ]
 }
 
-fn page_id(n: usize) -> String {
-    format!("dk-page-{n}")
-}
-
-fn block_id(n: usize) -> String {
-    format!("block:dk-block-{n}")
-}
-
-fn page_file(n: usize) -> (String, String) {
-    (
-        format!("Dk{n}.org"),
-        format!(
-            "#+TITLE: Dk{n}\n#+ID: {}\n* Block {n}\n:PROPERTIES:\n:ID: dk-block-{n}\n:END:\n",
-            page_id(n)
-        ),
-    )
-}
-
 macro_rules! check {
     ($cond:expr, $($fmt:tt)+) => {
         if !$cond {
@@ -172,17 +157,6 @@ async fn until(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Err(format!("timed out waiting for {what}"))
-}
-
-async fn share(env: &TestEnvironment, page: usize) -> anyhow::Result<()> {
-    let params: HashMap<String, Value> = [
-        ("id", format!("block:{}", page_id(page))),
-        ("retention", "none".to_string()),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), Value::String(v)))
-    .collect();
-    env.execute_operation("tree", "share_subtree", params).await
 }
 
 async fn remedy(env: &TestEnvironment, op: &str) -> Result<(), String> {

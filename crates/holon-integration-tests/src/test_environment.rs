@@ -132,6 +132,15 @@ fn once_cell_from_option<T>(value: Option<T>) -> OnceCell<T> {
     }
 }
 
+/// A boot that a test drives by events while it runs: the test owns the
+/// condition bus and the rehydration hold, and gets the boot's injector as
+/// soon as the container exists.
+pub struct NextBoot {
+    pub bus: Arc<holon_conditions::ConditionBus>,
+    pub share_rehydration_hold: holon_loro_wiring::ShareRehydrationHold,
+    pub injector: Arc<std::sync::OnceLock<fluxdi::Injector>>,
+}
+
 /// Test environment with optional running application.
 ///
 /// Supports two phases:
@@ -213,6 +222,9 @@ pub struct TestEnvironment {
     /// language)). Interior-mutable for the same reason as
     /// [`Self::active_watches`].
     pub watch_queries: RefCell<HashMap<String, (String, QueryLanguage)>>,
+
+    /// What the next [`Self::start_app`] boots with; taken by that boot.
+    next_boot: RefCell<Option<NextBoot>>,
 
     /// UI model built from CDC events (query_id -> accumulator).
     /// Interior-mutable for the same reason as [`Self::active_watches`].
@@ -638,6 +650,7 @@ impl TestEnvironmentBuilder {
             documents: RefCell::new(documents),
             active_watches: RefCell::new(HashMap::new()),
             watch_queries: RefCell::new(HashMap::new()),
+            next_boot: RefCell::new(None),
             ui_model: RefCell::new(HashMap::new()),
             current_view: RefCell::new("all".to_string()),
             region_streams: RefCell::new(HashMap::new()),
@@ -1074,6 +1087,7 @@ impl TestEnvironment {
             documents: RefCell::new(HashMap::new()),
             active_watches: RefCell::new(HashMap::new()),
             watch_queries: RefCell::new(HashMap::new()),
+            next_boot: RefCell::new(None),
             ui_model: RefCell::new(HashMap::new()),
             current_view: RefCell::new("all".to_string()),
             region_streams: RefCell::new(HashMap::new()),
@@ -1262,6 +1276,12 @@ impl TestEnvironment {
         self.loro_doc_store.get()
     }
 
+    /// Arm the next [`Self::start_app`] (Turso path only) with `boot`.
+    pub fn arm_next_boot(&self, boot: NextBoot) {
+        let previous = self.next_boot.borrow_mut().replace(boot);
+        assert!(previous.is_none(), "a boot was already armed");
+    }
+
     /// Start the application.
     ///
     /// This triggers sync of any pre-existing files and may race with DDL.
@@ -1276,6 +1296,10 @@ impl TestEnvironment {
         holon_frontend::shadow_builders::register_render_dsl_widget_names();
 
         if self.storage == StorageSelector::LoroMemory {
+            assert!(
+                self.next_boot.borrow().is_none(),
+                "an armed boot needs the Turso path"
+            );
             return self.start_app_loro_memory().await;
         }
 
@@ -1299,6 +1323,11 @@ impl TestEnvironment {
         }
         let org_fs_for_di = self.org_fs.clone();
         let secret_namespace = config_dir.clone();
+        let next_boot = self.next_boot.borrow_mut().take();
+        let bus = next_boot.as_ref().map_or_else(
+            || Arc::new(holon_conditions::ConditionBus::new()),
+            |b| b.bus.clone(),
+        );
 
         let enable_loro = self.enable_loro.get();
         let (session, backend_engine, (doc_store, reactive_engine, idle_signal, injector)) =
@@ -1307,8 +1336,17 @@ impl TestEnvironment {
                 session_config,
                 config_dir,
                 std::collections::HashSet::new(),
-                std::sync::Arc::new(holon_conditions::ConditionBus::new()),
+                bus,
                 move |injector| {
+                    if let Some(boot) = next_boot {
+                        let hold = boot.share_rehydration_hold;
+                        injector.provide::<holon_loro_wiring::ShareRehydrationHold>(
+                            fluxdi::Provider::root(move |_| fluxdi::Shared::new(hold.clone())),
+                        );
+                        boot.injector
+                            .set(injector.clone())
+                            .unwrap_or_else(|_| panic!("the armed boot's injector is set once"));
+                    }
                     holon::testing::database_stuck_guard::report_database_stuck_in(injector);
                     install_headless_render_interpreter(
                         injector,

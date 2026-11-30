@@ -3076,6 +3076,22 @@ pub async fn rehydrate_shared_trees(
     for record in mount_records {
         let info = record.info;
         let shared_tree_id = info.shared_tree_id.clone();
+        let mount = record.mount_stable_id.as_deref().map_or_else(
+            || "a mount without a stable id".to_string(),
+            block_uri_from_bare,
+        );
+        // The mount's children then read from the SQL cache and writes under
+        // it are refused, so the user must see which mount and document.
+        let fail = |why: String| {
+            backend.manager.mark_load_failed(&shared_tree_id);
+            backend.degraded_bus.emit(Condition {
+                subject: mount.clone(),
+                reason: ConditionKind::RehydrationFailed(format!(
+                    "share {shared_tree_id} mounted at {mount} did not load: {why}; edits under \
+                     it are refused until it loads"
+                )),
+            });
+        };
         let doc = match backend.snapshot_store.load(&shared_tree_id) {
             Ok(doc) => doc,
             Err(e) => {
@@ -3086,6 +3102,7 @@ pub async fn rehydrate_shared_trees(
                     error = %e,
                     "[share] skipping unrehydratable share"
                 );
+                fail(format!("{e:#}"));
                 continue;
             }
         };
@@ -3112,12 +3129,7 @@ pub async fn rehydrate_shared_trees(
                     error = %e,
                     "[share] the share's kind is unknown; the share is not loaded"
                 );
-                backend.degraded_bus.emit(Condition {
-                    subject: shared_tree_id.to_string(),
-                    reason: ConditionKind::RehydrationFailed(format!(
-                        "share kind unknown, share not loaded: {e:#}"
-                    )),
-                });
+                fail(format!("share kind unknown: {e:#}"));
                 continue;
             }
         };
@@ -3130,10 +3142,7 @@ pub async fn rehydrate_shared_trees(
                 error = %e,
                 "[share] set_peer_id during rehydrate failed"
             );
-            backend.degraded_bus.emit(Condition {
-                subject: shared_tree_id.to_string(),
-                reason: ConditionKind::RehydrationFailed(format!("set_peer_id: {e:#}")),
-            });
+            fail(format!("set_peer_id: {e:#}"));
             continue;
         }
 

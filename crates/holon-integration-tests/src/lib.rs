@@ -114,6 +114,7 @@ pub use screenshot_overlay::DEFAULT_OVERLAY_ALPHA;
 pub use screenshot_overlay::Overlay;
 pub use screenshot_overlay::Phase;
 pub use screenshot_overlay::Verdict;
+pub use test_environment::NextBoot;
 pub use test_environment::TestContext;
 pub use test_environment::TestContextBuilder;
 pub use test_environment::TestEnvironment;

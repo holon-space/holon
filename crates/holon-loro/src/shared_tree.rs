@@ -130,6 +130,10 @@ pub trait SharedTreeStore: Send + Sync {
     /// List all shared tree IDs currently in the store.
     fn shared_tree_ids(&self) -> Vec<String>;
 
+    /// True for a share whose document failed to load at boot: its mount's
+    /// children are then read from the SQL cache, and writes under it refused.
+    fn load_failed(&self, shared_tree_id: &str) -> bool;
+
     /// What takes a share off this device. `None` when no share backend is
     /// attached, so nothing can tear a share down.
     fn exit(&self) -> Option<Arc<dyn ShareExit>>;
@@ -186,6 +190,10 @@ impl SharedTreeStore for InMemorySharedTreeStore {
 
     fn shared_tree_ids(&self) -> Vec<String> {
         self.trees.keys().cloned().collect()
+    }
+
+    fn load_failed(&self, _: &str) -> bool {
+        false
     }
 
     fn exit(&self) -> Option<Arc<dyn ShareExit>> {

@@ -2936,6 +2936,7 @@ dependencies = [
  "holon-api",
  "holon-conditions",
  "holon-core",
+ "holon-filesystem",
  "holon-loro",
  "holon-profiles",
  "holon-sharing",

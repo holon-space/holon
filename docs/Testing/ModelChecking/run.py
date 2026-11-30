@@ -124,6 +124,24 @@ WORK_RUNTIME = {
         "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
         "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
     },
+    "ShareBootWriteback_today_loads": {
+        "WritebackRunsOnceLoaded": ("PROPERTY", True, "known defect: the stream reads the mount before the "
+                                    "rehydration and spends its restart budget (bugfunnel "
+                                    "2026-11-30-writeback-gives-up-on-boot-with-share-mount)"),
+    },
+    "ShareBootWriteback_today_fails": {
+        "OthersKeepWritingOnFailedLoad": ("PROPERTY", True, "known defect: a mount whose document does not "
+                                          "load kills the stream silently (bugfunnel "
+                                          "2026-11-30-writeback-gives-up-on-boot-with-share-mount)"),
+    },
+    "ShareBootWriteback_ordered_loads": {
+        "WritebackRunsOnceLoaded": ("PROPERTY", False, "property"),
+        "NeverLive": ("INVARIANT", True, "witness of WritebackRunsOnceLoaded"),
+    },
+    "ShareBootWriteback_ordered_fails": {
+        "OthersKeepWritingOnFailedLoad": ("PROPERTY", False, "property"),
+        "NeverLiveDisclosed": ("INVARIANT", True, "witness of OthersKeepWritingOnFailedLoad"),
+    },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).

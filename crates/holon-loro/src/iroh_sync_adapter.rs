@@ -693,6 +693,7 @@ mod adapter {
     /// Implements SharedTreeStore so LoroBackend can traverse mount nodes.
     pub struct SharedTreeSyncManager {
         trees: Arc<RwLock<HashMap<String, Arc<LoroDoc>>>>,
+        load_failed: RwLock<std::collections::HashSet<String>>,
         /// The share backend that owns the shares registered here. Weak: the
         /// backend owns this manager.
         exit: RwLock<Option<std::sync::Weak<dyn crate::shared_tree::ShareExit>>>,
@@ -708,6 +709,7 @@ mod adapter {
         pub fn new() -> Self {
             Self {
                 trees: Arc::new(RwLock::new(HashMap::new())),
+                load_failed: RwLock::new(std::collections::HashSet::new()),
                 exit: RwLock::new(None),
             }
         }
@@ -726,7 +728,16 @@ mod adapter {
         }
 
         pub fn register_arc(&self, shared_tree_id: String, doc: Arc<LoroDoc>) {
+            self.load_failed.write().unwrap().remove(&shared_tree_id);
             self.trees.write().unwrap().insert(shared_tree_id, doc);
+        }
+
+        /// Record that this share's document failed to load at boot.
+        pub fn mark_load_failed(&self, shared_tree_id: &str) {
+            self.load_failed
+                .write()
+                .unwrap()
+                .insert(shared_tree_id.to_string());
         }
 
         pub fn get_doc(&self, shared_tree_id: &str) -> Option<Arc<LoroDoc>> {
@@ -745,6 +756,10 @@ mod adapter {
 
         fn shared_tree_ids(&self) -> Vec<String> {
             self.trees.read().unwrap().keys().cloned().collect()
+        }
+
+        fn load_failed(&self, shared_tree_id: &str) -> bool {
+            self.load_failed.read().unwrap().contains(shared_tree_id)
         }
 
         fn exit(&self) -> Option<Arc<dyn crate::shared_tree::ShareExit>> {
