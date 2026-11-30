@@ -393,13 +393,6 @@ pub struct LoroSyncController {
     /// [`DownstreamProjection::flush`]. Shared so both callers serialize on
     /// the projection's internal lock and advance one `last_synced` watermark.
     projection: Arc<LoroProjection>,
-    /// Frontiers watermark — the doc state after the last successful outbound
-    /// reconcile. Updated ONLY by the projection, never by
-    /// `on_inbound_event`. This ensures peer imports that land concurrently
-    /// with inbound event processing are always captured by the next
-    /// `fork_at`-based diff. Shared Arc with `projection.last_synced` (the
-    /// handle exposes it via `last_synced_frontiers`).
-    last_synced: Arc<StdMutex<Frontiers>>,
     wake: Arc<Notify>,
     /// The boot gate's warn period and watchdog.
     timings: Arc<holon_api::Timings>,
@@ -422,7 +415,6 @@ pub struct LoroSyncControllerHandle {
     /// runtime SQL→Loro mirror that used to consume it is retired (Loro is the
     /// authority; see the module doc).
     _block_live: Arc<holon_api::live_data::LiveData<Block>>,
-    last_synced: Arc<StdMutex<Frontiers>>,
     error_count: Arc<AtomicUsize>,
     /// Allows tests to trigger a reconciliation cycle without mutating Loro.
     wake: Arc<Notify>,
@@ -437,7 +429,7 @@ impl LoroSyncControllerHandle {
     /// reconciliation; tests should call `wait_for_quiescence` before
     /// asserting on downstream state.
     pub fn last_synced_frontiers(&self) -> Frontiers {
-        self.last_synced.lock().unwrap().clone()
+        self.projection.last_synced_value()
     }
 
     /// See [`LoroProjection::pending_is_empty`].
@@ -480,11 +472,9 @@ impl LoroSyncController {
         degraded: Arc<holon_conditions::condition_bus::ConditionBus>,
         timings: Arc<holon_api::Timings>,
     ) -> Self {
-        let last_synced = projection.last_synced();
         let wake = projection.wake_handle();
         Self {
             projection,
-            last_synced,
             wake,
             timings,
             error_count: Arc::new(AtomicUsize::new(0)),
@@ -546,7 +536,6 @@ impl LoroSyncController {
 
         // Capture handles for the returned LoroSyncControllerHandle.
         let projection = self.projection.clone();
-        let last_synced = self.last_synced.clone();
         let error_count = self.error_count.clone();
         let wake = self.wake.clone();
 
@@ -594,7 +583,6 @@ impl LoroSyncController {
         Ok(LoroSyncControllerHandle {
             projection,
             _block_live: block_live,
-            last_synced,
             error_count,
             wake,
             run_loop_started,
@@ -741,8 +729,9 @@ pub use holon_core::SinkReader;
 /// watermark and serialize on `project_lock`.
 pub struct LoroProjection {
     doc_store: Arc<RwLock<LoroDocumentStore>>,
-    /// Shared with `LoroSyncController.last_synced`.
-    last_synced: Arc<StdMutex<Frontiers>>,
+    /// The global doc's heads the sink and the read model reflect. A write
+    /// can turn [`Self::is_settled`] true, so each writer wakes `passed`.
+    last_synced: StdMutex<Frontiers>,
     /// The pinned block consolidator — the single owner of the block
     /// sink-write. The projection hands it the Loro-vs-base diff as a typed
     /// intent `ChangeSet`; it records the intent (op-multiset agreement)
@@ -875,7 +864,7 @@ impl LoroProjection {
     #[allow(clippy::too_many_arguments)] // DI wiring; each arg is a distinct subsystem
     pub fn new(
         doc_store: Arc<RwLock<LoroDocumentStore>>,
-        last_synced: Arc<StdMutex<Frontiers>>,
+        last_synced: Frontiers,
         command_bus: Arc<dyn OriginTaggedWrites>,
         sink_reader: Arc<dyn SinkReader>,
         sidecar_path: PathBuf,
@@ -893,7 +882,7 @@ impl LoroProjection {
         ));
         Self {
             doc_store,
-            last_synced,
+            last_synced: StdMutex::new(last_synced),
             consolidator,
             sink_reader,
             sidecar_path,
@@ -1029,18 +1018,12 @@ impl LoroProjection {
         Ok(())
     }
 
-    /// The shared pending-facts queue. `LoroSyncController::start` hands this
-    /// to the `subscribe_root` callback, which appends
-    /// `extract_pending_changes` of each commit. `project()`'s incremental
-    /// fast path drains it.
-    pub fn pending(&self) -> Arc<StdMutex<Vec<crate::loro_backend::PendingChange>>> {
-        self.pending.clone()
-    }
-
-    /// The layout doc's pending-facts queue — the layout `subscribe_root`
-    /// callback's sink. See [`Self::pending`].
-    pub fn layout_pending(&self) -> Arc<StdMutex<Vec<crate::loro_backend::PendingChange>>> {
-        self.layout_pending.clone()
+    /// Queue a global-doc fact for the next pass, as the doc's
+    /// `subscribe_root` callback does. A push only unsettles, so it needs no
+    /// wake; only a pass drains the queue.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn push_pending(&self, change: crate::loro_backend::PendingChange) {
+        self.pending.lock().unwrap().push(change);
     }
 
     /// Whether both pending-facts queues are empty. A commit that lands while
@@ -1139,8 +1122,7 @@ impl LoroProjection {
         *self.read_seam.lock().unwrap() = Some(seam);
     }
 
-    /// Test-only view of the synced watermark.
-    #[cfg(any(test, feature = "test-helpers"))]
+    /// The global doc's synced watermark.
     pub fn last_synced_value(&self) -> Frontiers {
         self.last_synced.lock().unwrap().clone()
     }
@@ -1171,7 +1153,7 @@ impl LoroProjection {
         let sidecar_path = storage_dir.join(SIDECAR_FILENAME);
         let loaded = load_sidecar_blocking(&sidecar_path)?;
         let sidecar_absent_at_boot = loaded.is_none();
-        let last_synced = Arc::new(StdMutex::new(loaded.unwrap_or_default()));
+        let last_synced = loaded.unwrap_or_default();
         Ok(Self {
             sidecar_absent_at_boot,
             ..Self::new(
@@ -1188,11 +1170,12 @@ impl LoroProjection {
         })
     }
 
-    /// The shared `last_synced` watermark Arc. `LoroSyncController` holds the
-    /// same Arc so the handle's `last_synced_frontiers` accessor reflects every
-    /// projection (run-loop or org-flush).
-    pub fn last_synced(&self) -> Arc<StdMutex<Frontiers>> {
-        self.last_synced.clone()
+    /// Set the global watermark to `global` before the first pass, so that
+    /// pass diffs from the loaded doc. Wakes [`Self::wait_settled`], because
+    /// the write can settle the projection.
+    pub fn set_boot_watermark(&self, global: Frontiers) {
+        *self.last_synced.lock().unwrap() = global;
+        self.passed.send_modify(|n| *n += 1);
     }
 
     /// Project the Loro doc (the authority) onto the SQL sink, writing only

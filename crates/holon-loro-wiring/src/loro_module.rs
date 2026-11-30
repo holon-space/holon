@@ -480,7 +480,7 @@ impl Module for LoroModule {
                         .with_read(|doc| Ok(doc.oplog_frontiers()))
                         .expect("[LoroModule] read global doc for watermark advance")
                 };
-                *projection.last_synced().lock().unwrap() = frontiers;
+                projection.set_boot_watermark(frontiers);
             }
 
             // Arm the projection's DELETE pass now that the seed has mirrored

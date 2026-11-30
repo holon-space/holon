@@ -8,7 +8,6 @@
 //! by its own pass
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_api::commit_clock::CommitSource;
@@ -135,7 +134,7 @@ async fn every_minted_stamp_is_fed_at_settle() -> Result<()> {
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = Arc::new(LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sidecar").join("sc.sync"),

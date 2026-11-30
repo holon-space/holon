@@ -221,7 +221,7 @@ impl Setup {
         let folded = FoldedViews::subscribe(&engine)?;
         let projection = Arc::new(LoroProjection::new(
             doc_store.clone(),
-            Arc::new(StdMutex::new(Frontiers::default())),
+            Frontiers::default(),
             sink.clone() as Arc<dyn OriginTaggedWrites>,
             sink.clone() as Arc<dyn SinkReader>,
             tempdir.path().join("sidecar").join("sc.sync"),
@@ -409,7 +409,7 @@ async fn the_rows_a_doc_held_before_the_projection_are_released() -> Result<()> 
     let (clock, engine) = start_views_engine();
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sidecar").join("sc.sync"),

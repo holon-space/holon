@@ -18,7 +18,6 @@
 //! Loro→SQL projection
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_core::OriginTaggedWrites;
@@ -48,7 +47,7 @@ async fn failed_sink_write_neither_advances_base_nor_drops_change() -> Result<()
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sc.sync"),
@@ -78,14 +77,10 @@ async fn failed_sink_write_neither_advances_base_nor_drops_change() -> Result<()
     // ── (b) insert C, stage its create fact, arm the failure
     // ──────────────────
     let c_tid = insert_root_block(&doc_store, "C-id", "block C").await?;
-    projection
-        .pending()
-        .lock()
-        .unwrap()
-        .push(PendingChange::Create {
-            parent: TreeParentId::Root,
-            target: c_tid,
-        });
+    projection.push_pending(PendingChange::Create {
+        parent: TreeParentId::Root,
+        target: c_tid,
+    });
     sink.set_fail(true);
 
     // ── (c) failing incremental pass: Err, base untouched, seeded flipped

@@ -11,7 +11,6 @@
 //! the delete it withheld
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_core::DownstreamProjection;
@@ -58,7 +57,7 @@ async fn an_armed_unsettled_pass_owes_the_delete_it_withheld() -> Result<()> {
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sc.sync"),

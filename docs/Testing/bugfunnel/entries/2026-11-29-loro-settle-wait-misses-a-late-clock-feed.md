@@ -35,7 +35,7 @@ the wait was not observed, and a late clock feed was never injected.
 ## Remedy
 `LoroProjection::wait_settled` wakes on the end of every pass and on every
 commit-clock feed (`CommitClock::fed`); `writeback_settles` waits on it.
-`loro_projection_settle::a_settle_wait_wakes_on_a_clock_feed_after_the_last_pass`
-feeds a stamp after the last pass and fails when the wait runs out its hang
-guard. No TLA+ spec anchors the Loro settle stage; a spec does not pay off
+`loro_projection_settle::every_settle_input_change_wakes_a_parked_wait`
+feeds a stamp after the last pass and fails when one poll of the parked wait
+does not return. No TLA+ spec anchors the Loro settle stage; a spec does not pay off
 for one wait whose inputs are listed in one predicate.

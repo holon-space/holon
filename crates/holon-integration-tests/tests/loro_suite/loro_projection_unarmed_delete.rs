@@ -19,7 +19,6 @@
 //! rehydrated share holds; an unarmed batch without one stays on the fast path
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_api::EntityUri;
@@ -56,7 +55,7 @@ async fn subscribed_projection() -> Result<(
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sc.sync"),

@@ -14,7 +14,6 @@
 //!   rehydrate or whose doc lost its root are reconciled away by a full walk
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_api::EntityUri;
@@ -64,7 +63,7 @@ async fn cold_boot_with_store() -> Result<(
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sc.sync"),
@@ -284,7 +283,7 @@ async fn sharing_a_page_deletes_none_of_its_rows() -> Result<()> {
     let shares = Arc::new(holon_loro::iroh_sync_adapter::SharedTreeSyncManager::new());
     let projection = LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sc.sync"),

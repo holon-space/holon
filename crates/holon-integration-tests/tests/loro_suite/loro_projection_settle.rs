@@ -57,7 +57,7 @@ impl Fixture {
         let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
         let projection = Arc::new(LoroProjection::new(
             doc_store.clone(),
-            Arc::new(StdMutex::new(Frontiers::default())),
+            Frontiers::default(),
             sink.clone() as Arc<dyn OriginTaggedWrites>,
             sink.clone() as Arc<dyn SinkReader>,
             tempdir.path().join("sidecar").join("sc.sync"),
@@ -402,7 +402,6 @@ fn park(projection: &Arc<LoroProjection>) -> Waiter {
 /// One poll, with a waker no one calls: the wait returns in this poll only if
 /// a wake it selects on fired since its last settle read.
 fn poll_once(waiter: &mut Waiter) -> Result<bool> {
-    use std::future::Future;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
     match waiter.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(settled) => settled.map(|()| true),
@@ -435,8 +434,11 @@ async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
     let waiter: Arc<StdMutex<Option<Waiter>>> = Arc::new(StdMutex::new(None));
     let fed_in_last_apply: Arc<StdMutex<Option<u64>>> = Arc::new(StdMutex::new(None));
     {
-        let (fx_hook, waiter, fed_in_last_apply) =
-            (Arc::downgrade(&fx), waiter.clone(), fed_in_last_apply.clone());
+        let (fx_hook, waiter, fed_in_last_apply) = (
+            Arc::downgrade(&fx),
+            waiter.clone(),
+            fed_in_last_apply.clone(),
+        );
         let fed = fx.projection.commit_clock().fed();
         fx.sink.set_apply_hook(Arc::new(move || {
             let fx = fx_hook.upgrade().expect("the fixture outlives its passes");
@@ -481,6 +483,7 @@ async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
                 if let Step::Project = step {
                     fx.projection.project().await?;
                 } else {
+                    std::fs::create_dir_all(fx._tempdir.path().join("sidecar"))?;
                     fx.set_sidecar_dir_mode(0o500)?;
                     let failed = fx.projection.project().await;
                     fx.set_sidecar_dir_mode(0o700)?;
@@ -499,7 +502,7 @@ async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
             }
             Step::BootWatermark => {
                 let frontiers = fx.global.with_read(|doc| Ok(doc.oplog_frontiers()))?;
-                *fx.projection.last_synced().lock().unwrap() = frontiers;
+                fx.projection.set_boot_watermark(frontiers);
             }
         }
         check_wait(&fx, &waiter, &format!("after step {i} {step:?}"))?;

@@ -56,7 +56,7 @@ fn projection(
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     Arc::new(LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         dir.join("sc.sync"),
@@ -104,14 +104,10 @@ async fn commit_and_stage(
     content: &str,
 ) -> Result<()> {
     let tid = insert_root_block(doc_store, stable_id, content).await?;
-    projection
-        .pending()
-        .lock()
-        .unwrap()
-        .push(PendingChange::Create {
-            parent: TreeParentId::Root,
-            target: tid,
-        });
+    projection.push_pending(PendingChange::Create {
+        parent: TreeParentId::Root,
+        target: tid,
+    });
     Ok(())
 }
 
@@ -258,14 +254,10 @@ async fn a_failed_sink_write_discloses_the_read_model_ahead_of_the_index() -> Re
     );
 
     let c_tid = insert_root_block(&doc_store, "C-id", "block C").await?;
-    projection
-        .pending()
-        .lock()
-        .unwrap()
-        .push(PendingChange::Create {
-            parent: TreeParentId::Root,
-            target: c_tid,
-        });
+    projection.push_pending(PendingChange::Create {
+        parent: TreeParentId::Root,
+        target: c_tid,
+    });
     sink.set_fail(true);
     projection
         .project()

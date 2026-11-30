@@ -9,7 +9,6 @@
 //! delivery on the global or layout doc
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use holon_core::OriginTaggedWrites;
@@ -43,7 +42,7 @@ async fn every_root_delivery_holds_the_doc_write_guard() -> Result<()> {
     let (clock, engine) = holon_integration_tests::pbt::engine_views::start_views_engine();
     let projection = Arc::new(LoroProjection::new(
         doc_store.clone(),
-        Arc::new(StdMutex::new(Frontiers::default())),
+        Frontiers::default(),
         sink.clone() as Arc<dyn OriginTaggedWrites>,
         sink.clone() as Arc<dyn SinkReader>,
         tempdir.path().join("sidecar").join("sc.sync"),
