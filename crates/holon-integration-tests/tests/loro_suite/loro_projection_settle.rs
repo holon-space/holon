@@ -355,39 +355,205 @@ async fn a_commit_to_one_doc_while_the_pass_reads_the_other_settles_in_that_pass
     Ok(())
 }
 
-/// The views engine feeds the commit clock on its own thread, so a stamp can
-/// be fed after the pass that advanced the watermarks. The settle wait wakes
-/// on that feed; its deadline is only a hang guard. Example-based: one fixed
-/// hand-over per projected doc, nothing to draw.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_settle_wait_wakes_on_a_clock_feed_after_the_last_pass() -> Result<()> {
-    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
-    let fx = Fixture::new().await?;
-    insert_root_block(&fx.doc_store, "global-id", "global").await?;
-    insert_root_block_in(&fx.doc_store, DocScope::Layout, "panel-id", "panel").await?;
-    assert_eq!(fx.projection.project().await?, ProjectionPass::Converged);
-    holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)?;
-    assert!(fx.settled(), "the seed pass settles both documents");
+/// One change to a settle input, or a pass.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    CommitBlock(CommitSource),
+    CommitOutsideTheTree,
+    /// A stamp the views engine owes, as its own thread holds it after a pass.
+    MintStamp(CommitSource),
+    /// The engine feeds the stamps it owes. A commit's stamp is the pass's to
+    /// feed, so a feed that would cover one does not happen.
+    FeedStamps(CommitSource),
+    Project,
+    /// A pass that writes its rows and feeds its stamps, then fails to
+    /// persist the watermark, so the watermark stays behind.
+    ProjectFailingSidecar,
+    BootWatermark,
+}
 
-    let clock = fx.projection.commit_clock();
-    for source in [CommitSource::LoroGlobal, CommitSource::LoroLayout] {
-        let stamp = clock.mint(source);
-        // Unconstrained, the first poll cannot yield before the settle read, so
-        // Pending means the wait read "unsettled" and parked on its wake.
-        let mut wait = std::pin::pin!(tokio::task::unconstrained(fx.projection.wait_settled()));
-        assert!(
-            futures::poll!(&mut wait).is_pending(),
-            "settled while {source:?} stamp {stamp:?} is outstanding"
-        );
-        clock.feed_through(source, stamp)?;
-        tokio::time::timeout(HANG_GUARD, wait)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "the settle wait ran out its {HANG_GUARD:?} hang guard: it missed the feed \
-                     of {source:?} stamp {stamp:?}"
-                )
-            })?;
+fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+    use proptest::prelude::*;
+    let source = prop_oneof![
+        Just(CommitSource::LoroGlobal),
+        Just(CommitSource::LoroLayout)
+    ];
+    prop_oneof![
+        3 => source.clone().prop_map(Step::CommitBlock),
+        1 => Just(Step::CommitOutsideTheTree),
+        2 => source.clone().prop_map(Step::MintStamp),
+        2 => source.prop_map(Step::FeedStamps),
+        3 => Just(Step::Project),
+        1 => Just(Step::ProjectFailingSidecar),
+        2 => Just(Step::BootWatermark),
+    ]
+}
+
+type Waiter = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+fn park(projection: &Arc<LoroProjection>) -> Waiter {
+    let projection = projection.clone();
+    // Unconstrained, a poll cannot yield before the settle read.
+    Box::pin(tokio::task::unconstrained(async move {
+        projection.wait_settled().await
+    }))
+}
+
+/// One poll, with a waker no one calls: the wait returns in this poll only if
+/// a wake it selects on fired since its last settle read.
+fn poll_once(waiter: &mut Waiter) -> Result<bool> {
+    use std::future::Future;
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    match waiter.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(settled) => settled.map(|()| true),
+        std::task::Poll::Pending => Ok(false),
+    }
+}
+
+/// Poll the parked wait (or park one): it returns iff the projection is
+/// settled. One poll decides; no timeout.
+fn check_wait(fx: &Fixture, slot: &StdMutex<Option<Waiter>>, at: &str) -> Result<()> {
+    let settled = fx.settled();
+    let mut slot = slot.lock().unwrap();
+    let waiter = slot.get_or_insert_with(|| park(&fx.projection));
+    assert_eq!(
+        poll_once(waiter)?,
+        settled,
+        "{at}: the settle wait's return disagrees with is_settled = {settled}"
+    );
+    if settled {
+        *slot = None;
     }
     Ok(())
+}
+
+/// Invariant W: after every step a waiter parked before it has returned iff
+/// `is_settled` holds. A pass's own engine feeds land mid-apply, before its
+/// end, so only the pass's end can wake the waiter on its last change.
+async fn every_settle_change_wakes_the_wait(steps: &[Step]) -> Result<()> {
+    let fx = Arc::new(Fixture::new().await?);
+    let waiter: Arc<StdMutex<Option<Waiter>>> = Arc::new(StdMutex::new(None));
+    let fed_in_last_apply: Arc<StdMutex<Option<u64>>> = Arc::new(StdMutex::new(None));
+    {
+        let (fx_hook, waiter, fed_in_last_apply) =
+            (Arc::downgrade(&fx), waiter.clone(), fed_in_last_apply.clone());
+        let fed = fx.projection.commit_clock().fed();
+        fx.sink.set_apply_hook(Arc::new(move || {
+            let fx = fx_hook.upgrade().expect("the fixture outlives its passes");
+            holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)
+                .expect("the views engine handles the pass's feeds");
+            check_wait(&fx, &waiter, "mid-apply").expect("the settle wait reads");
+            *fed_in_last_apply.lock().unwrap() = Some(*fed.borrow());
+        }));
+    }
+    let fed = fx.projection.commit_clock().fed();
+    let mut owed = std::collections::HashSet::new();
+    check_wait(&fx, &waiter, "start")?;
+    for (i, step) in steps.iter().copied().enumerate() {
+        let clock = fx.projection.commit_clock();
+        let id = format!("wake-{i}");
+        match step {
+            Step::CommitBlock(CommitSource::LoroGlobal) => {
+                insert_root_block_in(&fx.doc_store, DocScope::Global, &id, &id).await?;
+            }
+            Step::CommitBlock(_) => {
+                insert_root_block_in(&fx.doc_store, DocScope::Layout, &id, &id).await?;
+            }
+            Step::CommitOutsideTheTree => {
+                fx.global
+                    .with_write(holon_loro::WriteOrigin::Probe("settle"), |txn| {
+                        txn.get_map("settle_wake_probe").insert("n", i as i64)?;
+                        Ok(())
+                    })?;
+            }
+            Step::MintStamp(source) => {
+                owed.insert(clock.mint(source));
+            }
+            Step::FeedStamps(source) => {
+                let outstanding = clock.outstanding(source);
+                let owed_first = outstanding.iter().take_while(|s| owed.contains(*s)).count();
+                if let Some(&cover) = outstanding[..owed_first].last() {
+                    clock.feed_through(source, cover)?;
+                }
+            }
+            Step::Project | Step::ProjectFailingSidecar => {
+                *fed_in_last_apply.lock().unwrap() = None;
+                if let Step::Project = step {
+                    fx.projection.project().await?;
+                } else {
+                    fx.set_sidecar_dir_mode(0o500)?;
+                    let failed = fx.projection.project().await;
+                    fx.set_sidecar_dir_mode(0o700)?;
+                    if let Err(e) = failed {
+                        assert!(format!("{e:#}").contains("sidecar"), "{e:#}");
+                    }
+                }
+                holon_integration_tests::pbt::engine_views::engine_caught_up(&fx.engine)?;
+                if let Some(at_apply) = *fed_in_last_apply.lock().unwrap() {
+                    assert_eq!(
+                        *fed.borrow(),
+                        at_apply,
+                        "step {i}: a feed after the pass's last apply would mask its end's wake"
+                    );
+                }
+            }
+            Step::BootWatermark => {
+                let frontiers = fx.global.with_read(|doc| Ok(doc.oplog_frontiers()))?;
+                *fx.projection.last_synced().lock().unwrap() = frontiers;
+            }
+        }
+        check_wait(&fx, &waiter, &format!("after step {i} {step:?}"))?;
+    }
+    Ok(())
+}
+
+fn run_steps(steps: &[Step]) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(every_settle_change_wakes_the_wait(steps))
+}
+
+/// Fixed cases, run before the drawn ones.
+const EXAMPLES: &[&[Step]] = &[
+    // A stamp fed after the last pass: only the `fed` arm can wake.
+    &[
+        Step::CommitBlock(CommitSource::LoroGlobal),
+        Step::CommitBlock(CommitSource::LoroLayout),
+        Step::Project,
+        Step::MintStamp(CommitSource::LoroGlobal),
+        Step::FeedStamps(CommitSource::LoroGlobal),
+        Step::MintStamp(CommitSource::LoroLayout),
+        Step::FeedStamps(CommitSource::LoroLayout),
+    ],
+    // The stamps are fed mid-apply: only the end of the pass can wake.
+    &[Step::CommitBlock(CommitSource::LoroGlobal), Step::Project],
+    // The boot write is the last change: only its own wake can wake.
+    &[
+        Step::CommitBlock(CommitSource::LoroGlobal),
+        Step::CommitBlock(CommitSource::LoroLayout),
+        Step::Project,
+        Step::CommitBlock(CommitSource::LoroGlobal),
+        Step::ProjectFailingSidecar,
+        Step::BootWatermark,
+    ],
+];
+
+#[test]
+fn every_settle_input_change_wakes_a_parked_wait() {
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestCaseError;
+    use proptest::test_runner::TestRunner;
+    for steps in EXAMPLES {
+        run_steps(steps).unwrap_or_else(|e| panic!("example {steps:?}: {e:#}"));
+    }
+    TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&proptest::collection::vec(step(), 1..14), |steps| {
+        run_steps(&steps).map_err(|e| TestCaseError::fail(format!("{e:#}")))
+    })
+    .unwrap();
 }
