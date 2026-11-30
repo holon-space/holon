@@ -84,8 +84,9 @@ pub(crate) mod tests {
         NotSupportedByStore(String),
     }
 
-    /// Inner platform errors that carry no secret or ciphertext bytes, the
-    /// shape android-native-keyring-store's `CorruptedData` has.
+    /// Inner platform errors: the shapes android-native-keyring-store's
+    /// `CorruptedData` has, which carry no data bytes, and one whose `Debug`
+    /// shows the data it rejected.
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum InnerError {
         MissingIvLen,
@@ -93,6 +94,7 @@ pub(crate) mod tests {
         DataTooSmall(usize),
         DecryptionFailure,
         Io(std::io::ErrorKind),
+        DebugShowsData,
     }
 
     #[derive(Debug)]
@@ -113,26 +115,48 @@ pub(crate) mod tests {
                     write!(f, "Verification of data signature/MAC failed")
                 }
                 InnerError::Io(kind) => write!(f, "{}", std::io::Error::from(kind)),
+                InnerError::DebugShowsData => write!(f, "data rejected"),
             }
         }
     }
 
     impl std::error::Error for Corrupted {}
 
+    struct Rejected(Vec<u8>);
+
+    impl std::fmt::Debug for Rejected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Rejected({:?})", self.0)
+        }
+    }
+
+    impl std::fmt::Display for Rejected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "data rejected")
+        }
+    }
+
+    impl std::error::Error for Rejected {}
+
     impl InnerError {
-        fn build(self) -> keyring_core::error::PlatformError {
-            Box::new(Corrupted(self))
+        fn build(self, data: &[u8]) -> keyring_core::error::PlatformError {
+            match self {
+                Self::DebugShowsData => Box::new(Rejected(data.to_vec())),
+                other => Box::new(Corrupted(other)),
+            }
         }
     }
 
     impl KeyringErrorSpec {
         pub(crate) fn build(&self, secret: &[u8], ciphertext: &[u8]) -> Error {
             match self {
-                Self::PlatformFailure(i) => Error::PlatformFailure(i.build()),
-                Self::NoStorageAccess(i) => Error::NoStorageAccess(i.build()),
+                Self::PlatformFailure(i) => Error::PlatformFailure(i.build(ciphertext)),
+                Self::NoStorageAccess(i) => Error::NoStorageAccess(i.build(ciphertext)),
                 Self::NoEntry => Error::NoEntry,
                 Self::BadEncoding => Error::BadEncoding(secret.to_vec()),
-                Self::BadDataFormat(i) => Error::BadDataFormat(ciphertext.to_vec(), i.build()),
+                Self::BadDataFormat(i) => {
+                    Error::BadDataFormat(ciphertext.to_vec(), i.build(ciphertext))
+                }
                 Self::BadStoreFormat(s) => Error::BadStoreFormat(s.clone()),
                 Self::TooLong(name, n) => Error::TooLong(name.clone(), *n),
                 Self::Invalid(a, b) => Error::Invalid(a.clone(), b.clone()),
@@ -170,6 +194,7 @@ pub(crate) mod tests {
                 Just(std::io::ErrorKind::Other),
             ]
             .prop_map(InnerError::Io),
+            Just(InnerError::DebugShowsData),
         ]
     }
 
@@ -232,6 +257,7 @@ pub(crate) mod tests {
     fn presence() -> impl Strategy<Value = Presence> {
         prop_oneof![
             Just(Presence::Present),
+            Just(Presence::Fails(KeyringErrorSpec::NoEntry)),
             keyring_error().prop_map(Presence::Fails)
         ]
     }
@@ -314,6 +340,41 @@ pub(crate) mod tests {
 
     /// The Keystore states the Android store reports (contract §3), checked
     /// before the random cases.
+    /// One fixed value of every `KeyringErrorSpec` variant.
+    fn every_variant() -> Vec<KeyringErrorSpec> {
+        vec![
+            KeyringErrorSpec::PlatformFailure(InnerError::DebugShowsData),
+            KeyringErrorSpec::NoStorageAccess(InnerError::Io(std::io::ErrorKind::PermissionDenied)),
+            KeyringErrorSpec::NoEntry,
+            KeyringErrorSpec::BadEncoding,
+            KeyringErrorSpec::BadDataFormat(InnerError::DebugShowsData),
+            KeyringErrorSpec::BadStoreFormat("store data malformed".into()),
+            KeyringErrorSpec::TooLong("service".into(), 64),
+            KeyringErrorSpec::Invalid("account".into(), "empty".into()),
+            KeyringErrorSpec::Ambiguous(2),
+            KeyringErrorSpec::NoDefaultStore,
+            KeyringErrorSpec::NotSupportedByStore("search".into()),
+        ]
+    }
+
+    /// Every arm of the mapping, checked in every run before the random case:
+    /// a read of the secret, every failed read with the entry absent, and a
+    /// `NoEntry` read with every answer of the entry check.
+    fn every_arm() -> Vec<(Got, Presence)> {
+        let absent = Presence::Fails(KeyringErrorSpec::NoEntry);
+        let failed_reads = every_variant()
+            .into_iter()
+            .filter(|spec| !matches!(spec, KeyringErrorSpec::NoEntry))
+            .map(|spec| (Got::Fails(spec), absent.clone()));
+        let entry_checks = std::iter::once(Presence::Present)
+            .chain(every_variant().into_iter().map(Presence::Fails))
+            .map(|presence| (Got::Fails(KeyringErrorSpec::NoEntry), presence));
+        std::iter::once((Got::Secret, absent.clone()))
+            .chain(failed_reads)
+            .chain(entry_checks)
+            .collect()
+    }
+
     fn static_examples() -> Vec<(Got, Presence)> {
         let absent = Presence::Fails(KeyringErrorSpec::NoEntry);
         vec![
@@ -330,10 +391,13 @@ pub(crate) mod tests {
                 )),
                 absent.clone(),
             ),
-            (Got::Fails(KeyringErrorSpec::Ambiguous(2)), absent),
+            (Got::Fails(KeyringErrorSpec::Ambiguous(2)), absent.clone()),
             // A stored value that is not base64: the Android store reads it as
             // NoEntry, but the entry exists.
             (Got::Fails(KeyringErrorSpec::NoEntry), Presence::Present),
+            // A truly absent entry: the read and the entry check both say
+            // NoEntry.
+            (Got::Fails(KeyringErrorSpec::NoEntry), absent),
         ]
     }
 
@@ -347,7 +411,7 @@ pub(crate) mod tests {
             secret in prop::collection::vec(any::<u8>(), 0..=256),
             ciphertext in prop::collection::vec(any::<u8>(), 29..=300),
         ) {
-            for example in static_examples() {
+            for example in every_arm().into_iter().chain(static_examples()) {
                 check(&service, &account, &example, &secret, &ciphertext);
             }
             check(&service, &account, &(got, presence), &secret, &ciphertext);
