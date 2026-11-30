@@ -154,6 +154,26 @@ pub enum GenError {
         place: String,
         take: String,
     },
+    HeldManual {
+        reader: String,
+        place: String,
+        take: String,
+    },
+    HeldConsumer {
+        reader: String,
+        place: String,
+        take: String,
+    },
+    Refires(String),
+    ContinuedAfterAbandon(String),
+    PortIntoRead {
+        transition: String,
+        place: String,
+    },
+    FactIntoReadPool {
+        transition: String,
+        place: String,
+    },
 }
 
 impl fmt::Display for GenError {
@@ -203,6 +223,38 @@ impl fmt::Display for GenError {
                 f,
                 "effectful transition {reader} reads or inhibits {place}, which {take} takes: a held reader that runs its effect is not modelled"
             ),
+            Self::HeldManual {
+                reader,
+                place,
+                take,
+            } => write!(
+                f,
+                "manual transition {reader} reads or inhibits {place}, which {take} takes: a manual reader held by a take is not modelled"
+            ),
+            Self::HeldConsumer {
+                reader,
+                place,
+                take,
+            } => write!(
+                f,
+                "transition {reader} consumes and reads or inhibits {place}, which {take} takes: a held reader that consumes is not modelled"
+            ),
+            Self::Refires(t) => write!(
+                f,
+                "pure auto transition {t} consumes nothing and puts nothing into a place it inhibits: a transition that its own firing leaves enabled is not modelled"
+            ),
+            Self::ContinuedAfterAbandon(t) => write!(
+                f,
+                "transition {t} has a keyed or state-probe receiver and an abandon timer: a retry or probe after an abandoned attempt is not modelled"
+            ),
+            Self::PortIntoRead { transition, place } => write!(
+                f,
+                "transition {transition} reads {place} and puts its failure port into it: a failure port into a place its transition reads is not modelled"
+            ),
+            Self::FactIntoReadPool { transition, place } => write!(
+                f,
+                "effectful transition {transition} reads pool {place} and puts a fact into it: a fact into a pool its transition reads is not modelled"
+            ),
         }
     }
 }
@@ -226,6 +278,71 @@ pub fn generate(net: &NetDef<String>, names: &Names<'_>) -> Result<Modules, GenE
             take: take.name.clone(),
         });
     }
+    if let Some((reader, place, take)) = shape
+        .transitions
+        .iter()
+        .filter(|t| !t.auto)
+        .flat_map(|t| shape.holds(t).into_iter().map(move |(p, u)| (t, p, u)))
+        .next()
+    {
+        return Err(GenError::HeldManual {
+            reader: reader.name.clone(),
+            place: place.to_owned(),
+            take: take.name.clone(),
+        });
+    }
+    if let Some((reader, place, take)) = shape
+        .transitions
+        .iter()
+        .filter(|t| !t.consumes.is_empty())
+        .flat_map(|t| shape.holds(t).into_iter().map(move |(p, u)| (t, p, u)))
+        .next()
+    {
+        return Err(GenError::HeldConsumer {
+            reader: reader.name.clone(),
+            place: place.to_owned(),
+            take: take.name.clone(),
+        });
+    }
+    if let Some(t) = shape.transitions.iter().find(|t| {
+        t.auto
+            && t.receiver.is_none()
+            && t.consumes.is_empty()
+            && !t
+                .produces
+                .iter()
+                .chain(&t.facts)
+                .any(|p| t.inhibits.contains(p))
+    }) {
+        return Err(GenError::Refires(t.name.clone()));
+    }
+    if let Some(t) = shape
+        .effectful()
+        .find(|t| t.receiver != Some(Receiver::None) && t.abandon)
+    {
+        return Err(GenError::ContinuedAfterAbandon(t.name.clone()));
+    }
+    if let Some((t, place)) = shape
+        .transitions
+        .iter()
+        .flat_map(|t| t.on_failure.iter().map(move |p| (t, p)))
+        .find(|(t, p)| t.reads.contains(p))
+    {
+        return Err(GenError::PortIntoRead {
+            transition: t.name.clone(),
+            place: place.clone(),
+        });
+    }
+    if let Some((t, place)) = shape
+        .effectful()
+        .flat_map(|t| t.facts.iter().map(move |p| (t, p)))
+        .find(|(t, p)| t.reads.contains(p) && matches!(shape.place(p).disc, Disc::Pool(_)))
+    {
+        return Err(GenError::FactIntoReadPool {
+            transition: t.name.clone(),
+            place: place.clone(),
+        });
+    }
     Ok(Modules {
         shape: emit_shape(&shape, names),
         behaviour: emit(&shape, names),
@@ -233,7 +350,7 @@ pub fn generate(net: &NetDef<String>, names: &Names<'_>) -> Result<Modules, GenE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Disc {
+pub enum Disc {
     /// `single` or `register`: present or absent per subject.
     Bool,
     Fifo,
@@ -242,42 +359,42 @@ enum Disc {
 }
 
 #[derive(Clone, Debug)]
-struct PShape {
-    name: String,
-    disc: Disc,
+pub struct PShape {
+    pub name: String,
+    pub disc: Disc,
 }
 
 #[derive(Clone, Debug)]
-struct TShape {
-    name: String,
-    index: usize,
-    auto: bool,
-    priority: i32,
-    consumes: Vec<String>,
-    reads: Vec<String>,
-    inhibits: Vec<String>,
-    produces: Vec<String>,
-    facts: Vec<String>,
-    on_failure: Option<String>,
-    on_timeout: Option<String>,
-    receiver: Option<Receiver>,
-    effect: Option<String>,
-    max_attempts: Option<u32>,
-    run_timer: bool,
-    abandon: bool,
+pub struct TShape {
+    pub name: String,
+    pub index: usize,
+    pub auto: bool,
+    pub priority: i32,
+    pub consumes: Vec<String>,
+    pub reads: Vec<String>,
+    pub inhibits: Vec<String>,
+    pub produces: Vec<String>,
+    pub facts: Vec<String>,
+    pub on_failure: Option<String>,
+    pub on_timeout: Option<String>,
+    pub receiver: Option<Receiver>,
+    pub effect: Option<String>,
+    pub max_attempts: Option<u32>,
+    pub run_timer: bool,
+    pub abandon: bool,
     /// The run timer expires no later than the abandon timer, so an abandoned
     /// attempt's run has already ended.
-    run_ends_before_abandon: bool,
+    pub run_ends_before_abandon: bool,
 }
 
 #[derive(Clone, Debug)]
-struct Shape {
-    places: Vec<PShape>,
-    transitions: Vec<TShape>,
-    probed: Vec<String>,
+pub struct Shape {
+    pub places: Vec<PShape>,
+    pub transitions: Vec<TShape>,
+    pub probed: Vec<String>,
 }
 
-fn shape(net: &NetDef<String>) -> Result<Shape, GenError> {
+pub fn shape(net: &NetDef<String>) -> Result<Shape, GenError> {
     if net.places().is_empty() {
         return Err(GenError::NoPlace);
     }
@@ -418,6 +535,20 @@ const KEYWORDS: &[&str] = &[
 /// variables of the behaviour module.
 const FIXED: &[&str] = &[
     "Nat",
+    "Seq",
+    "Len",
+    "Append",
+    "Head",
+    "Tail",
+    "SubSeq",
+    "SelectSeq",
+    "TotalParked",
+    "MovedAll",
+    "SupersededAll",
+    "RemoveAt",
+    "Rank",
+    "Keys",
+    "RekeyAll",
     "Cardinality",
     "IsFiniteSet",
     "Subj",
@@ -455,6 +586,7 @@ const FIXED: &[&str] = &[
     "EffectOutcomes",
     "ProbedInputs",
     "Perms",
+    "MaxParked",
     "Bound",
     "JobsInFlight",
     "AtMostPoolJobs",
@@ -505,11 +637,12 @@ const FIXED: &[&str] = &[
     "S",
     "b",
     "n",
+    "U",
     "retryable",
 ];
 
-const RUN_STATE: [&str; 7] = [
-    "running", "parked", "attempts", "moved", "mark", "retry", "unk",
+const RUN_STATE: [&str; 10] = [
+    "running", "parked", "attempts", "moved", "mark", "retry", "unk", "key", "markkey", "cur",
 ];
 
 const OUTCOME_ACTIONS: [&str; 9] = [
@@ -769,6 +902,9 @@ struct Edit<'a> {
     exprs: BTreeMap<String, String>,
     /// Rows of `s` whose version moves.
     bumped: BTreeSet<String>,
+    /// Rows of `s` whose version moves only when their condition holds: a
+    /// withheld put moves nothing.
+    bumped_if: BTreeMap<String, String>,
     /// Pool tokens this action itself no longer holds when it puts.
     released: BTreeMap<String, u32>,
 }
@@ -779,6 +915,7 @@ impl<'a> Edit<'a> {
             shape,
             exprs: BTreeMap::new(),
             bumped: BTreeSet::new(),
+            bumped_if: BTreeMap::new(),
             released: BTreeMap::new(),
         }
     }
@@ -834,63 +971,104 @@ impl<'a> Edit<'a> {
         self.exprs.insert(p.to_owned(), e);
     }
 
+    /// The rows of `rows` whose version this action moves, as a TLA+ set,
+    /// and whether the set is surely non-empty.
+    fn hit(&self, rows: Vec<&str>) -> Option<(String, bool)> {
+        let sure: Vec<String> = rows
+            .iter()
+            .filter(|p| self.bumped.contains(**p))
+            .map(|p| format!("\"{p}\""))
+            .collect();
+        let mut parts: Vec<String> = rows
+            .iter()
+            .filter(|p| !self.bumped.contains(**p))
+            .filter_map(|p| {
+                let c = self.bumped_if.get(*p)?;
+                Some(format!("(IF {c} THEN {{\"{p}\"}} ELSE {{}})"))
+            })
+            .collect();
+        if !sure.is_empty() {
+            parts.insert(0, format!("{{{}}}", sure.join(", ")));
+        }
+        match parts.len() {
+            0 => None,
+            1 => Some((parts.remove(0), !sure.is_empty())),
+            _ => Some((format!("({})", parts.join(" \\cup ")), !sure.is_empty())),
+        }
+    }
+
     /// Writes the place updates and the stale marks of running attempts into
     /// `a`. `own` is the effectful transition whose own attempt for `s` this
     /// action ends or starts: its stale set is set by the caller.
     fn finish(self, a: &mut Action, own: Option<&str>) {
         for t in self.shape.effectful() {
-            if Some(t.name.as_str()) == own {
+            let n = &t.name;
+            let moved = self.hit(t.stale_rows(self.shape));
+            let superseded = self.hit(t.superseding_rows(self.shape));
+            let sure = [&moved, &superseded]
+                .iter()
+                .any(|h| h.as_ref().is_some_and(|h| h.1));
+            let any_moves = [&moved, &superseded]
+                .iter()
+                .filter_map(|h| h.as_ref().map(|h| h.0.clone()))
+                .collect::<Vec<_>>()
+                .join(" \\cup ");
+            let moved = moved.map(|h| h.0);
+            let superseded = superseded.map(|h| h.0);
+            // The parked attempts of T are other attempts than the one this
+            // action ends or starts, so its puts move their rows too.
+            let mut parked = format!("{n}_parked[s]");
+            if let Some(rows) = &moved {
+                parked = format!("MovedAll({parked}, {rows})");
+            }
+            if let Some(rows) = &superseded {
+                parked = format!("SupersededAll({parked}, {rows})");
+            }
+            if moved.is_some() || superseded.is_some() {
+                a.set.insert(
+                    format!("{n}_parked"),
+                    format!("[{n}_parked EXCEPT ![s] = {parked}]"),
+                );
+            }
+            if moved.is_some() || superseded.is_some() {
+                a.set.insert(
+                    format!("{n}_cur"),
+                    format!(
+                        "[{n}_cur EXCEPT ![s] = IF @ \\in {}{} THEN @ + 1 ELSE @]",
+                        live(n),
+                        if sure {
+                            String::new()
+                        } else {
+                            format!(" /\\ ({any_moves}) # {{}}")
+                        }
+                    ),
+                );
+            }
+            if Some(n.as_str()) == own {
                 continue;
             }
-            let hit: Vec<&str> = t
-                .stale_rows(self.shape)
-                .into_iter()
-                .filter(|p| self.bumped.contains(*p))
-                .collect();
-            if hit.is_empty() {
-                continue;
+            for (v, rows) in [("moved", moved), ("superseded", superseded)] {
+                if let Some(rows) = rows {
+                    a.set.insert(
+                        format!("{n}_{v}"),
+                        format!(
+                            "[{n}_{v} EXCEPT ![s] = IF {n}_running[s] THEN @ \\cup {rows} ELSE @]"
+                        ),
+                    );
+                }
             }
-            let set = format!(
-                "{{{}}}",
-                hit.iter()
-                    .map(|p| format!("\"{p}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            a.set.insert(
-                format!("{}_moved", t.name),
-                format!(
-                    "[{n}_moved EXCEPT ![s] = IF {n}_running[s] \\/ {n}_parked[s] > 0 THEN @ \\cup {set} ELSE @]",
-                    n = t.name
-                ),
-            );
-        }
-        for t in self.shape.effectful() {
-            if Some(t.name.as_str()) == own {
-                continue;
-            }
-            let hit: Vec<String> = t
-                .superseding_rows(self.shape)
-                .into_iter()
-                .filter(|p| self.bumped.contains(*p))
-                .map(|p| format!("\"{p}\""))
-                .collect();
-            if hit.is_empty() {
-                continue;
-            }
-            a.set.insert(
-                format!("{}_superseded", t.name),
-                format!(
-                    "[{n}_superseded EXCEPT ![s] = IF {n}_running[s] \\/ {n}_parked[s] > 0 THEN @ \\cup {{{}}} ELSE @]",
-                    hit.join(", "),
-                    n = t.name
-                ),
-            );
         }
         for (p, e) in self.exprs {
             a.set.insert(p, e);
         }
     }
+}
+
+/// The stamps of T's attempts and failure mark for `s`.
+fn live(n: &str) -> String {
+    format!(
+        "((IF {n}_running[s] THEN {{{n}_key[s]}} ELSE {{}}) \\cup (IF {n}_mark[s] THEN {{{n}_markkey[s]}} ELSE {{}}) \\cup Keys({n}_parked[s]))"
+    )
 }
 
 /// A take that commits or rolls back ends what superseded it.
@@ -948,7 +1126,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         names.source
     )
     .unwrap();
-    writeln!(w, "EXTENDS Naturals, FiniteSets, {}", names.env).unwrap();
+    writeln!(w, "EXTENDS Naturals, FiniteSets, Sequences, {}", names.env).unwrap();
     let pools: Vec<String> = shape.pools().map(|(p, _)| format!("Pool_{p}")).collect();
     writeln!(
         w,
@@ -966,11 +1144,40 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
     writeln!(w, "SumOver(f, S) == IF S = {{}} THEN 0 ELSE LET x == CHOOSE y \\in S : TRUE IN f[x] + SumOver(f, S \\ {{x}})").unwrap();
     writeln!(w, "Count(b) == Cardinality({{x \\in Subj : b[x]}})").unwrap();
     writeln!(w, "Total(n) == SumOver(n, Subj)").unwrap();
+    writeln!(
+        w,
+        "\\* <T>_parked[s] holds one record per parked attempt: the rows that moved since its read, and the consumed rows a newer token superseded."
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "TotalParked(p) == SumOver([x \\in Subj |-> Len(p[x])], Subj)"
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "MovedAll(q, rows) == [k \\in DOMAIN q |-> [q[k] EXCEPT !.moved = q[k].moved \\cup rows]]"
+    )
+    .unwrap();
+    writeln!(w, "SupersededAll(q, rows) == [k \\in DOMAIN q |-> [q[k] EXCEPT !.superseded = q[k].superseded \\cup rows]]").unwrap();
+    writeln!(
+        w,
+        "RemoveAt(q, i) == [k \\in 1..(Len(q) - 1) |-> IF k < i THEN q[k] ELSE q[k + 1]]"
+    )
+    .unwrap();
+    writeln!(w, "\\* <T>_cur[s] stamps T's current input for s, <T>_key[s] the running attempt's read, a parked record's key its read and <T>_markkey[s] the read of the failure mark; equal stamps are equal read keys.").unwrap();
+    writeln!(w, "Rank(v, U) == Cardinality({{u \\in U : u < v}})").unwrap();
+    writeln!(w, "Keys(q) == {{q[k].key : k \\in DOMAIN q}}").unwrap();
+    writeln!(
+        w,
+        "RekeyAll(q, U) == [k \\in DOMAIN q |-> [q[k] EXCEPT !.key = Rank(@, U)]]"
+    )
+    .unwrap();
     for (p, _) in shape.pools() {
         let holders: Vec<String> = shape
             .effectful()
             .filter(|t| t.consumes.iter().any(|c| c == p))
-            .map(|t| format!("Count({n}_running) + Total({n}_parked)", n = t.name))
+            .map(|t| format!("Count({n}_running) + TotalParked({n}_parked)", n = t.name))
             .collect();
         let lent = if holders.is_empty() {
             "0".to_owned()
@@ -992,12 +1199,15 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
     for t in shape.effectful() {
         let n = &t.name;
         init.push(format!("{n}_running = [x \\in Subj |-> FALSE]"));
-        init.push(format!("{n}_parked = [x \\in Subj |-> 0]"));
+        init.push(format!("{n}_parked = [x \\in Subj |-> <<>>]"));
         init.push(format!("{n}_attempts = [x \\in Subj |-> 0]"));
         init.push(format!("{n}_moved = [x \\in Subj |-> {{}}]"));
         init.push(format!("{n}_mark = [x \\in Subj |-> FALSE]"));
         init.push(format!("{n}_retry = [x \\in Subj |-> FALSE]"));
         init.push(format!("{n}_unk = [x \\in Subj |-> FALSE]"));
+        for v in ["key", "markkey", "cur"] {
+            init.push(format!("{n}_{v} = [x \\in Subj |-> 0]"));
+        }
         if !t.superseding_rows(shape).is_empty() {
             init.push(format!("{n}_superseded = [x \\in Subj |-> {{}}]"));
         }
@@ -1014,10 +1224,12 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         g.extend(t.reads.iter().map(|p| has(shape, p)));
         g.extend(t.inhibits.iter().map(|p| format!("~({})", has(shape, p))));
         for (p, u) in shape.holds(t) {
-            let open = format!("~({n}_running[s] \\/ {n}_parked[s] > 0)", n = u.name);
+            let n = &u.name;
             g.push(match shape.place(p).disc {
-                Disc::Bool => format!("({open} \\/ \"{p}\" \\in {}_superseded[s])", u.name),
-                _ => open,
+                Disc::Bool => format!(
+                    "~({n}_running[s] /\\ \"{p}\" \\notin {n}_superseded[s]) /\\ (\\A k \\in DOMAIN {n}_parked[s] : \"{p}\" \\in {n}_parked[s][k].superseded)"
+                ),
+                _ => format!("~{n}_running[s] /\\ {n}_parked[s] = <<>>"),
             });
         }
         if t.receiver.is_some() {
@@ -1100,7 +1312,7 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
                 a.set.insert(
                     format!("{}_mark", r.name),
                     format!(
-                        "[{m}_mark EXCEPT ![s] = IF {m}_parked[s] > 0 THEN @ ELSE FALSE]",
+                        "[{m}_mark EXCEPT ![s] = IF {m}_parked[s] # <<>> THEN @ ELSE FALSE]",
                         m = r.name
                     ),
                 );
@@ -1127,6 +1339,35 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             );
             clear_superseded(&mut a, t, shape);
             e.finish(&mut a, Some(n));
+            // The new attempt reads the current input; ranking every stamp
+            // keeps them within the number of live reads.
+            assert!(
+                !a.set.contains_key(&format!("{n}_cur")),
+                "a start of {n} moves its own read"
+            );
+            let u = format!("({{{n}_cur[s]}} \\cup {})", live(n));
+            let parked = a
+                .set
+                .get(&format!("{n}_parked"))
+                .cloned()
+                .unwrap_or_else(|| format!("{n}_parked"));
+            for (v, e) in [
+                ("cur", format!("Rank({n}_cur[s], U)")),
+                ("key", format!("Rank({n}_cur[s], U)")),
+                (
+                    "markkey",
+                    format!("IF {n}_mark[s] THEN Rank({n}_markkey[s], U) ELSE 0"),
+                ),
+            ] {
+                a.set.insert(
+                    format!("{n}_{v}"),
+                    format!("[{n}_{v} EXCEPT ![s] = LET U == {u} IN {e}]"),
+                );
+            }
+            a.set.insert(
+                format!("{n}_parked"),
+                format!("[({parked}) EXCEPT ![s] = RekeyAll(@, {u})]"),
+            );
         } else {
             for p in &t.consumes {
                 e.commit_take(p);
@@ -1159,24 +1400,41 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         for p in t.produces.iter().chain(&t.facts) {
             fresh.put(p);
         }
+        // Without the own skip: a resolved parked attempt's puts move the
+        // rows of the running one, which Verify takes from here.
         let mut fa = Action::new(String::new(), "s");
-        fresh.finish(&mut fa, Some(n));
+        fresh.finish(&mut fa, None);
         let mut sa = Action::new(String::new(), "s");
         for p in &t.facts {
             let mut one = Edit::new(shape);
             one.released = stale.released.clone();
             one.put(p);
+            // One put per output: the first put into a read row moves it, so
+            // the output of the same place in `produces` is withheld.
+            if t.produces.contains(p) && !t.reads.contains(p) {
+                one.put(p);
+            }
             let put = one.exprs[p].clone();
-            stale.exprs.insert(
-                p.clone(),
+            // Only a read row compares and sets; an inhibit-only row held
+            // nothing, so its fact is put although the row moved (322/E3.b).
+            let put = if t.reads.contains(p) {
                 format!(
                     "IF \"{p}\" \\in {n}_moved[s] THEN {cur} ELSE {put}",
                     cur = stale.cur(p)
-                ),
-            );
-            stale.bumped.insert(p.clone());
+                )
+            } else {
+                put
+            };
+            stale.exprs.insert(p.clone(), put);
+            if t.reads.contains(p) {
+                stale
+                    .bumped_if
+                    .insert(p.clone(), format!("~(\"{p}\" \\in {n}_moved[s])"));
+            } else {
+                stale.bumped.insert(p.clone());
+            }
         }
-        stale.finish(&mut sa, Some(n));
+        stale.finish(&mut sa, None);
         let ended = [
             (
                 format!("{n}_running"),
@@ -1202,13 +1460,25 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             done.set
                 .insert(k, format!("IF {n}_moved[s] = {{}} THEN {f} ELSE {st}"));
         }
+        let running_sets: Vec<(String, String)> = ["moved", "superseded"]
+            .iter()
+            .filter_map(|v| {
+                let k = format!("{n}_{v}");
+                done.set.get(&k).map(|e| (k, e.clone()))
+            })
+            .collect();
         for (k, v) in ended.iter().cloned() {
             done.set.insert(k, v);
         }
         clear_superseded(&mut done, t, shape);
+        // A fresh Done lifts the mark; a stale one lifts it when the mark's
+        // read content differs (Executor::record). The spec has no content:
+        // equal stamps keep the mark, different stamps allow both.
         done.set.insert(
             format!("{n}_mark"),
-            format!("IF {n}_moved[s] = {{}} THEN [{n}_mark EXCEPT ![s] = FALSE] ELSE {n}_mark"),
+            format!(
+                "\\in {{[{n}_mark EXCEPT ![s] = b] : b \\in IF {n}_moved[s] = {{}} THEN {{FALSE}} ELSE IF {n}_markkey[s] = {n}_key[s] THEN {{{n}_mark[s]}} ELSE {{FALSE, {n}_mark[s]}}}}"
+            ),
         );
         if probe {
             done.set.insert(
@@ -1221,6 +1491,28 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         // Failed: the inputs go back, the mark is set; while the run is open a
         // retryable cause within the count bound waits for the retry timer,
         // any other ends the run and puts the failure port token.
+        let superseding = !t.superseding_rows(shape).is_empty();
+        let record = if superseding {
+            format!(
+                "[moved |-> {n}_moved[s], superseded |-> {n}_superseded[s], key |-> {n}_key[s]]"
+            )
+        } else {
+            format!("[moved |-> {n}_moved[s], key |-> {n}_key[s]]")
+        };
+        // The running attempt's sets once it parks, `when` it parks.
+        let parked_clears = |when: &str| {
+            let mut m = BTreeMap::from([(
+                format!("{n}_moved"),
+                format!("[{n}_moved EXCEPT ![s] = {when}{{}}]"),
+            )]);
+            if superseding {
+                m.insert(
+                    format!("{n}_superseded"),
+                    format!("[{n}_superseded EXCEPT ![s] = {when}{{}}]"),
+                );
+            }
+            m
+        };
         let mut failed = Action::new(format!("Failed_{n}"), "s, retryable");
         failed.guard.push(format!("{n}_running[s]"));
         failed.guard.push("Quiescent".to_owned());
@@ -1277,6 +1569,10 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             format!("{n}_mark"),
             format!("[{n}_mark EXCEPT ![s] = TRUE]"),
         );
+        failed.set.insert(
+            format!("{n}_markkey"),
+            format!("[{n}_markkey EXCEPT ![s] = {n}_key[s]]"),
+        );
         clear_superseded(&mut failed, t, shape);
         failed.set.insert(
             format!("{n}_retry"),
@@ -1296,27 +1592,35 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         }
         // An occurrence that saw an unknown outcome parks on a failure: an
         // earlier attempt may have taken effect.
-        let parks = BTreeMap::from([
+        let mut parks = BTreeMap::from([
             (
                 format!("{n}_running"),
                 format!("[{n}_running EXCEPT ![s] = FALSE]"),
             ),
             (
                 format!("{n}_parked"),
-                format!("[{n}_parked EXCEPT ![s] = @ + 1]"),
+                format!("[{n}_parked EXCEPT ![s] = Append(@, {record})]"),
             ),
             (
                 format!("{n}_mark"),
                 format!("[{n}_mark EXCEPT ![s] = TRUE]"),
             ),
+            (
+                format!("{n}_markkey"),
+                format!("[{n}_markkey EXCEPT ![s] = {n}_key[s]]"),
+            ),
         ]);
+        parks.extend(parked_clears(""));
+        // A probe's failure says that no earlier attempt took effect: the
+        // occurrence fails instead.
+        let parking = format!("{n}_unk[s]{not_probe}");
         let keys: BTreeSet<String> = failed.set.keys().chain(parks.keys()).cloned().collect();
         for k in keys {
             let f = failed.set.get(&k).cloned().unwrap_or_else(|| k.clone());
             let p = parks.get(&k).cloned().unwrap_or_else(|| k.clone());
             failed
                 .set
-                .insert(k, format!("IF {n}_unk[s] THEN {p} ELSE {f}"));
+                .insert(k, format!("IF {parking} THEN {p} ELSE {f}"));
         }
         env_actions.push(failed);
 
@@ -1339,11 +1643,19 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             );
             m.insert(
                 format!("{n}_parked"),
-                format!("[{n}_parked EXCEPT ![s] = IF {continues} THEN @ ELSE @ + 1]"),
+                format!(
+                    "[{n}_parked EXCEPT ![s] = IF {continues} THEN @ ELSE Append(@, {record})]"
+                ),
             );
+            let unless = format!("IF {continues} THEN @ ELSE ");
+            m.extend(parked_clears(&unless));
             m.insert(
                 format!("{n}_mark"),
                 format!("[{n}_mark EXCEPT ![s] = IF {continues} THEN @ ELSE TRUE]"),
+            );
+            m.insert(
+                format!("{n}_markkey"),
+                format!("[{n}_markkey EXCEPT ![s] = IF {continues} THEN @ ELSE {n}_key[s]]"),
             );
             m.insert(format!("{n}_unk"), format!("[{n}_unk EXCEPT ![s] = TRUE]"));
             if t.receiver == Some(Receiver::Keyed) {
@@ -1413,24 +1725,50 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             );
             env_actions.push(rd);
         }
-        // The user resolves a parked attempt while none of T runs for s.
+        // The user resolves a parked attempt; a retry waits until none of T
+        // runs for s, as the executor refuses it.
         let resolvable = |name: &str, how: &str| {
-            let mut a = Action::new(format!("{name}_{n}"), "s");
-            a.guard.push(format!("{n}_parked[s] > 0"));
-            a.guard.push(format!("~{n}_running[s]"));
+            let mut a = Action::new(format!("{name}_{n}"), "s, k");
+            if how == "retry" {
+                a.guard.push(format!("~{n}_running[s]"));
+            }
             a.guard.push("Quiescent".to_owned());
             a.guard.push(format!("\"{how}\" \\in Resolutions"));
+            a
+        };
+        // Parked attempt `k` leaves the park, after the action's own puts
+        // moved the rows of the attempts that stay.
+        let unpark = |a: &mut Action| {
+            let rest = a
+                .set
+                .get(&format!("{n}_parked"))
+                .cloned()
+                .unwrap_or_else(|| format!("{n}_parked"));
             a.set.insert(
                 format!("{n}_parked"),
-                format!("[{n}_parked EXCEPT ![s] = @ - 1]"),
+                format!("[({rest}) EXCEPT ![s] = RemoveAt(@, k)]"),
             );
-            a
         };
         let mut retry = resolvable("ResolveRetry", "retry");
         retry.set.insert(
             format!("{n}_running"),
             format!("[{n}_running EXCEPT ![s] = TRUE]"),
         );
+        retry.set.insert(
+            format!("{n}_moved"),
+            format!("[{n}_moved EXCEPT ![s] = {n}_parked[s][k].moved]"),
+        );
+        retry.set.insert(
+            format!("{n}_key"),
+            format!("[{n}_key EXCEPT ![s] = {n}_parked[s][k].key]"),
+        );
+        if superseding {
+            retry.set.insert(
+                format!("{n}_superseded"),
+                format!("[{n}_superseded EXCEPT ![s] = {n}_parked[s][k].superseded]"),
+            );
+        }
+        unpark(&mut retry);
         retry
             .set
             .insert(format!("{n}_unk"), format!("[{n}_unk EXCEPT ![s] = TRUE]"));
@@ -1438,14 +1776,30 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
         // Verify records the outputs against the parked attempt's read trace,
         // whose moved rows the spec carries across the park.
         let mut verify = resolvable("ResolveVerify", "verify");
+        let from_parked =
+            |v: &str| v.replace(&format!("{n}_moved[s]"), &format!("{n}_parked[s][k].moved"));
         let done_like: Vec<(String, String)> = env_actions
             .iter()
             .find(|a| a.name == format!("Done_{n}"))
             .expect("Done is pushed above")
             .set
             .iter()
-            .filter(|(k, _)| !k.starts_with(&format!("{n}_")) || k.ends_with("_mark"))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .filter(|(k, _)| {
+                !k.starts_with(&format!("{n}_"))
+                    || k.ends_with("_mark")
+                    || k.ends_with("_parked")
+                    || k.ends_with("_cur")
+            })
+            .map(|(k, v)| {
+                let v = from_parked(v);
+                // Verify compares the mark with the parked attempt's read.
+                let v = if *k == format!("{n}_mark") {
+                    v.replace(&format!("{n}_key[s]"), &format!("{n}_parked[s][k].key"))
+                } else {
+                    v
+                };
+                (k.clone(), v)
+            })
             .collect();
         for (k, v) in done_like {
             verify.set.insert(k, v);
@@ -1454,15 +1808,25 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             format!("{n}_attempts"),
             format!("[{n}_attempts EXCEPT ![s] = 0]"),
         );
-        verify.set.insert(
-            format!("{n}_moved"),
-            format!("[{n}_moved EXCEPT ![s] = {{}}]"),
-        );
-        clear_superseded(&mut verify, t, shape);
+        // A running attempt keeps its sets, moved by the verified puts; its
+        // moved set stays as it is when the puts move none of its rows.
+        let moved = format!("{n}_moved");
+        let mut kept = vec![(moved.clone(), moved)];
+        for (k, v) in &running_sets {
+            kept.retain(|(m, _)| m != k);
+            kept.push((k.clone(), from_parked(v)));
+        }
+        for (k, v) in kept {
+            verify.set.insert(
+                k.clone(),
+                format!("IF {n}_running[s] THEN {v} ELSE [{k} EXCEPT ![s] = {{}}]"),
+            );
+        }
         verify.set.insert(
             format!("{n}_retry"),
             format!("[{n}_retry EXCEPT ![s] = FALSE]"),
         );
+        unpark(&mut verify);
         env_actions.push(verify);
         let mut drop = resolvable("ResolveDrop", "drop");
         let mut e = Edit::new(shape);
@@ -1480,10 +1844,11 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
                     with_port.exprs[port]
                 ),
             );
-            e.bumped.insert(port.clone());
+            e.bumped_if
+                .insert(port.clone(), format!("{n}_attempts[s] > 0"));
         }
-        e.finish(&mut drop, Some(n));
-        clear_superseded(&mut drop, t, shape);
+        e.finish(&mut drop, None);
+        unpark(&mut drop);
         drop.set.insert(
             format!("{n}_attempts"),
             format!("[{n}_attempts EXCEPT ![s] = 0]"),
@@ -1528,7 +1893,10 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
             writeln!(w, "  /\\ {g}").unwrap();
         }
         for (v, e) in &a.set {
-            writeln!(w, "  /\\ {v}' = {e}").unwrap();
+            match e.strip_prefix("\\in ") {
+                Some(choices) => writeln!(w, "  /\\ {v}' \\in {choices}").unwrap(),
+                None => writeln!(w, "  /\\ {v}' = {e}").unwrap(),
+            }
         }
         if !unchanged.is_empty() {
             writeln!(w, "  /\\ UNCHANGED <<{}>>", unchanged.join(", ")).unwrap();
@@ -1548,12 +1916,17 @@ fn emit(shape: &Shape, names: &Names<'_>) -> String {
     for a in &env_actions {
         emit_action(w, a);
     }
-    let call = |a: &Action| {
-        if a.params == "s" {
-            format!("{}(s)", a.name)
-        } else {
-            format!("\\E r \\in {{FALSE, TRUE}} : {}(s, r)", a.name)
+    let call = |a: &Action| match a.params.as_str() {
+        "s" => format!("{}(s)", a.name),
+        "s, k" => {
+            let t = a
+                .name
+                .split_once('_')
+                .expect("a resolution names its transition")
+                .1;
+            format!("\\E k \\in DOMAIN {t}_parked[s] : {}(s, k)", a.name)
         }
+        _ => format!("\\E r \\in {{FALSE, TRUE}} : {}(s, r)", a.name),
     };
     let is_timer = |a: &&Action| {
         ["Abandon_", "RunTimeout_", "RetryDue_"]

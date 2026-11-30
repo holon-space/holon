@@ -17,6 +17,7 @@ mod exec_order;
 mod exec_pool;
 mod exec_receivers;
 mod exec_redecide;
+mod exec_stale_done;
 mod exec_support;
 mod exec_timers;
 mod exec_undo;
