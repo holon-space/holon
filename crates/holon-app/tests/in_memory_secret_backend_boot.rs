@@ -34,14 +34,14 @@ use holon_frontend::config::VaultConfig;
 /// that is what the assertions are for.
 const FIXTURE_SECRET: &str = "SYNTHETIC-fixture-token-not-a-credential";
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build test runtime")
 }
 
-async fn boot(dir: &std::path::Path) -> (Arc<holon_frontend::FrontendSession>, Arc<ConditionBus>) {
+pub(crate) async fn boot(dir: &std::path::Path) -> (Arc<holon_frontend::FrontendSession>, Arc<ConditionBus>) {
     let holon_config = HolonConfig {
         db_path: Some(dir.join("secrets.db")),
         vault: VaultConfig {
