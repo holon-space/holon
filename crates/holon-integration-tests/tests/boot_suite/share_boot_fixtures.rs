@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use holon_api::Value;
+use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use proptest::prelude::*;
 
@@ -37,6 +38,34 @@ pub(crate) fn nested_page_file(n: usize) -> (String, String) {
         file,
         format!("{content}** Child {n}\n:PROPERTIES:\n:ID: dk-child-{n}\n:END:\n"),
     )
+}
+
+/// Fails unless `text` is a headline or body line of some org file of the vault:
+/// a file-equals-render oracle passes when both sides leave the edit out.
+pub(crate) async fn text_on_disk(env: &TestEnvironment, text: &str) -> Result<(), String> {
+    let root = env.org_file_path("");
+    let scanned = env
+        .org_fs
+        .scan_directory(&root)
+        .await
+        .map_err(|e| format!("scan {}: {e}", root.display()))?;
+    for file in &scanned.files {
+        let disk = env
+            .org_fs
+            .read_to_string(file)
+            .await
+            .map_err(|e| format!("read {}: {e}", file.display()))?;
+        if disk
+            .lines()
+            .any(|line| line.trim_start_matches('*').trim() == text)
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "the edited text {text:?} is a line of no org file of the vault: {:?}",
+        scanned.files
+    ))
 }
 
 pub(crate) async fn share(env: &TestEnvironment, page: usize) -> anyhow::Result<()> {

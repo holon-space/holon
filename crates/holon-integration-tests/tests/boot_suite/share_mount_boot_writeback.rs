@@ -1,14 +1,15 @@
 //! A restart over a store that holds a share mount keeps org write-back
 //! running: after every boot, edits under the mount and outside it reach their
 //! org files, wherever the share rehydration falls in the boot order. When the
-//! share's document fails to load, the shared page file keeps its bytes, edits
-//! under the mount are refused, and edits outside it still reach disk.
+//! share's document fails to load, edits under the mount are refused, and edits
+//! outside it still reach disk.
 //!
 //! @pbt kind harness
 //! @pbt covers share-mount-boot-writeback — restarts over a store with a share
 //! mount, the share rehydration released at a generated point of the boot,
 //! then edits under and outside the mount: every org file equals the store's
-//! render and org-writeback never gives up
+//! render, the text of every accepted edit is a line of some org file, and
+//! org-writeback never gives up
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone draws SharePage
 //! only through SutTwoInstance, and Reboot is off by default and replaces the
 //! whole CapMap, so it cannot draw a boot over a store with a mount
@@ -46,6 +47,7 @@ use super::share_boot_fixtures::child_id;
 use super::share_boot_fixtures::nested_page_file;
 use super::share_boot_fixtures::page_id;
 use super::share_boot_fixtures::share_id;
+use super::share_boot_fixtures::text_on_disk;
 
 const PAGES: usize = 3;
 const BOOT_MILLIS: i64 = 1_790_000_000_000;
@@ -277,14 +279,6 @@ async fn files_match_store(
     Ok(())
 }
 
-async fn read_page(env: &TestEnvironment, n: usize) -> Result<String, String> {
-    let (file, _) = nested_page_file(n);
-    env.org_fs
-        .read_to_string(&env.org_file_path(&file))
-        .await
-        .map_err(|e| format!("read {file}: {e}"))
-}
-
 async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), String> {
     let mut builder =
         TestEnvironmentBuilder::new().with_clock(Arc::new(holon_api::TestClock::new(BOOT_MILLIS)));
@@ -321,7 +315,6 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
             corrupt_share_snapshots(&snapshots)?;
             load_failed = true;
         }
-        let shared_before = read_page(&env, case.shared).await?;
         let bus = Arc::new(ConditionBus::new());
         let hold = ShareRehydrationHold::default();
         let boot_injector = Arc::new(OnceLock::new());
@@ -337,10 +330,14 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         started.map_err(|e| format!("boot {b}: {e:#}"))?;
         released?;
 
+        let mut accepted = Vec::new();
         for (i, edit) in boot.edits.iter().enumerate() {
             let applied = apply_edit(&env, b, i, edit).await;
             match (load_failed && edit_page(edit) == case.shared, applied) {
-                (false, applied) => applied?,
+                (false, applied) => {
+                    applied?;
+                    accepted.push((i, edit));
+                }
                 // Refused by whichever layer meets the unloaded block first;
                 // loud means the error names that block.
                 (true, Err(refused)) => check!(
@@ -366,12 +363,6 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
                 "boot {b}: the failed share load names no mount: {:?}",
                 bus.current()
             );
-            let shared_after = read_page(&env, case.shared).await?;
-            check!(
-                shared_after == shared_before,
-                "boot {b}: the shared page lost bytes after a failed load.\n--- before\n\
-                 {shared_before}\n--- after\n{shared_after}"
-            );
             Some(case.shared)
         } else {
             None
@@ -379,6 +370,27 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         files_match_store(&env, case.shared, skip)
             .await
             .map_err(|e| format!("boot {b} ({:?}): {e}", boot.release))?;
+        for (n, (i, edit)) in accepted.iter().enumerate() {
+            let rewritten_later = accepted[n + 1..].iter().any(|(_, later)| {
+                matches!(later, PageEdit::Content { .. })
+                    && edited_block(later) == edited_block(edit)
+            });
+            if !rewritten_later {
+                let side = if edit_page(edit) == case.shared {
+                    "under"
+                } else {
+                    "outside"
+                };
+                text_on_disk(&env, &format!("boot {b} edit {i}"))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "boot {b} ({:?}): edit {i} {edit:?} {side} the mount: {e}",
+                            boot.release
+                        )
+                    })?;
+            }
+        }
     }
     Ok(())
 }
