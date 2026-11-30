@@ -23,7 +23,18 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 security-framework = "3.7"
 
 # `keyring`'s default (`v1`) feature set covers exactly Windows Credential
-# Manager and the *nix Secret Service; it refuses to build a store for iOS and
-# Android, which is why those route to `UnavailableKeychainStore`.
+# Manager and the *nix Secret Service; it builds no store for iOS or Android.
 [target.'cfg(all(any(unix, windows), not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
 keyring = "4.1"
+keyring-core = "1"
+
+# The Android Keystore store. Pinned: its file name, Keystore alias and
+# ciphertext layout are a stored format; another layout orphans every secret.
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "=1.0.0"
+keyring-core = "1"
+
+# The shared keyring result mapping is tested on every host, macOS included.
+[dev-dependencies]
+keyring-core = "1"
+proptest.workspace = true

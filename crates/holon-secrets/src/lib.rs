@@ -21,6 +21,12 @@
 
 use anyhow::Result;
 
+#[cfg(any(
+    test,
+    target_os = "android",
+    all(any(unix, windows), not(any(target_os = "macos", target_os = "ios")))
+))]
+mod keyring_mapping;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(not(target_os = "macos"))]
@@ -62,16 +68,6 @@ impl UnavailableKeychainStore {
         Self {
             platform: std::env::consts::OS,
             precondition: "no keychain backend is compiled in for this platform",
-        }
-    }
-
-    /// Android has a keychain backend upstream (`keyring`'s
-    /// `android-native-keyring-store`), but it reads the app's JNI handle from
-    /// `ndk_context::android_context()`, which no Holon frontend publishes.
-    pub fn android_ndk_context_unwired() -> Self {
-        Self {
-            platform: "android",
-            precondition: "ndk_context::android_context() is never initialized by the host app",
         }
     }
 
@@ -228,7 +224,9 @@ impl KeychainStore for GrantedKeychain {
     }
 }
 
-/// The backend for the current platform, filing every secret under `service`.
+/// The backend for the current platform, filing every secret under `service`:
+/// the macOS keychain, Credential Manager or the Secret Service, or the Android
+/// Keystore. iOS has none yet.
 ///
 /// The ONE seam through which the machine's keychain is reachable, so the grant
 /// above covers every caller — the share capability store, the owner key, the
@@ -944,13 +942,5 @@ mod tests {
         .map(|_| ())
         .expect_err("an unrecognized backend must stop the boot");
         assert!(format!("{err}").contains("keyring"));
-    }
-
-    #[test]
-    fn android_store_names_the_unmet_precondition() {
-        let kc = UnavailableKeychainStore::android_ndk_context_unwired();
-        let msg = kc.load("owner").unwrap_err().to_string();
-        assert!(msg.contains("android"), "{msg}");
-        assert!(msg.contains("ndk_context"), "{msg}");
     }
 }

@@ -212,6 +212,9 @@ impl Effects {
                 cause: cause.clone(),
             },
         };
+        // The public node id only; `DeviceKeyLoad`'s Debug never prints the
+        // secret.
+        tracing::info!("device key load: {load:?}");
         match load {
             DeviceKeyLoad::Loaded(key) | DeviceKeyLoad::Created(key) => {
                 self.identify(key);

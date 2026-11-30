@@ -29,8 +29,11 @@ exclude = [
     "**/crates/holon-secrets/src/lib.rs",
 ]
 message = """
-`grant_login_keychain` may only be called by a shipped entry point \
-(frontends/*/src/main.rs, crates/holon-secrets/src/bin/holon_secret.rs). \
+`grant_login_keychain` may only be called by a shipped entry point: \
+frontends/gpui/src/main.rs, frontends/tui/src/main.rs, frontends/mcp/src/main.rs, \
+crates/holon-secrets/src/bin/holon_secret.rs, and the GPUI Android and iOS entry \
+points in frontends/gpui/src/mobile.rs (`android_main`, `gpui_ios_register_app`, \
+each under its ALLOW comment). \
 A call anywhere else — above all in a test or a harness — hands that process \
 the developer's login keychain, which is what filed fixture share secrets in \
 it and raised the authorization dialog on every build. A test needs an \
