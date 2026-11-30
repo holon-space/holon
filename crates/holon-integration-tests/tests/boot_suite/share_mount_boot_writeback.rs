@@ -443,11 +443,9 @@ fn share_mount_boot_keeps_writeback_running() {
             (Err(reason), _) => failed.push(reason),
         }
     }
-    assert!(
-        failed.is_empty(),
-        "static cases failed:\n{}",
-        failed.join("\n")
-    );
+    // The first line of the panic is the first failure's own line, which the
+    // known-reds classifier reads as the signature.
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 
     let cases = 8;
     let Sample {
