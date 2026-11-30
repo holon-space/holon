@@ -5,22 +5,28 @@ difference from the checked-in module.
 
 Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out DIR] [--if-touched FILE]
 
-With --if-touched FILE (changed paths, one per line) the specs run only when a
-path is a file named by a `Models:` comment of a spec,
-a net file, a source of the net-to-TLA+ generator, or lies in this folder;
-otherwise it prints `SKIP: no modelled file touched` and exits 0. A path that is
-another build input of the generator (GENERATOR_INPUTS: the lock file, manifests,
-toolchain and cargo config), or any file cargo or rustup reads by its name
-(CARGO_NAMED), runs only the drift check of the generated modules, unless another
-path runs the specs. Every run that does not skip first checks that GENERATOR_INPUTS
-is what the build reads; --write-generator-inputs rewrites it from the build.
+With --if-touched FILE (changed paths, one per line) only the configs that a path
+reaches run (`select`): a config runs when a path is its .cfg, a module it EXTENDS
+or INSTANCEs (transitively) or a file of EXTRA_FILES of such a module, a file named
+by a `Models:` comment of such a module, or a net file or generator source when such
+a module is generated. A config whose modules name no `Models:` file runs on every
+modelled path. A change to run.py runs every config. When no config runs it prints
+`SKIP: no modelled file touched` and exits 0. A path that is another build input of
+the generator (GENERATOR_INPUTS: the lock file, manifests, toolchain and cargo
+config), or any file cargo or rustup reads by its name (CARGO_NAMED), runs only the
+drift check of the generated modules, unless another path runs a config. Every run
+that does not skip first checks that GENERATOR_INPUTS is what the build reads;
+--write-generator-inputs rewrites it from the build.
 
-Each spec is checked once per shared property (SettleProperties.tla) and the
-outcome is compared with EXPECTED; a spec with invariants only is checked per
-INVARIANT_CHECKS, its witnesses included. The oracle of a red test is checked on the
+Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
+WORK_RUNTIME, KEYSTROKE) is one property with its expected outcome. The rows of one
+config that must hold share one TLC run; a row that must be violated (a witness, a
+known defect) runs alone. TLC stops at the first violation: the other rows of that
+run are reported "not checked", which is a mismatch. Liveness is checked once on
+the whole state graph (-lncheck final). The oracle of a red test is checked on the
 design that closes its race (RED_TEST_ORACLES): a violation there means the
 test cannot turn green after the fix, so it is no red-first test. Logs and `numbers.txt` (`key: value`
-lines) go to DIR (default target/model-checking/logs).
+lines, one result per row) go to DIR (default target/model-checking/logs).
 
 Tools: TLA2TOOLS_JAR and QUINT name them; otherwise the jar is downloaded to
 target/model-checking/ (checksum pinned) and Quint is installed there by npm.
@@ -270,7 +276,7 @@ INVARIANT_CHECKS = {
     "HomeBySettle_through": {INVARIANT: False, **{w: True for w in WITNESSES}},
 }
 
-TLC_HOLDS, TLC_SAFETY, TLC_LIVENESS = 0, 12, 13
+TLC_HOLDS, TLC_DEADLOCK, TLC_SAFETY, TLC_LIVENESS = 0, 11, 12, 13
 
 # Reader isolation during a take (ReaderIsolation*.tla). A row:
 # (label, cfg, Case or None, kind, names, expected), where expected is
@@ -422,6 +428,11 @@ class Anchor(NamedTuple):
 
 
 MODELS_ANCHOR = re.compile(r"(?<![\w./-])([\w./-]+\.rs):(\w+(?:::\w+)*)")
+DEPENDS = re.compile(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)|\bINSTANCE\s+(\w+)")
+# a change to this file of the spec folder runs every config
+RUNNER = "run.py"
+# module -> the files of the spec folder besides its .tla that its checks read
+EXTRA_FILES = {"Writeback": ("Writeback.qnt", "windows.py")}
 SKIP_MESSAGE = "SKIP: no modelled file touched"
 DRIFT_ONLY = "drift check only"
 
@@ -456,6 +467,8 @@ def modelled_files(specs_dir: Path) -> set[Anchor]:
 
 def path_reason(path: str, anchors: set[Anchor], build_inputs: set[str], folder: str) -> str | None:
     """`RUN: <why>` when a change to `path` runs the specs or, marked DRIFT_ONLY, the drift check alone."""
+    if path == folder + GENERATOR_INPUTS.name:
+        return f"RUN: {path} lists the build inputs of the net-to-TLA+ generator ({DRIFT_ONLY})"
     if path.startswith(folder):
         return f"RUN: {path} is in {folder}"
     if path.startswith(NETS + "/"):
@@ -473,23 +486,84 @@ def path_reason(path: str, anchors: set[Anchor], build_inputs: set[str], folder:
     return None
 
 
-def touch_reason(changed_file: Path) -> str:
-    """`RUN: <why>` when the specs must run for these changed paths, else a `SKIP: <why>` message.
-    The strongest level over all paths wins: a path that runs the specs over a DRIFT_ONLY one.
-    A missing or unreadable list is an error; a readable list without a path is a clean tree."""
+class Reach(NamedTuple):
+    files: frozenset[str]
+    prefixes: tuple[str, ...]
+    anchored: bool
+
+
+def spec_reach(specs_dir: Path, folder: str, anchors: set[Anchor]) -> dict[str, Reach]:
+    """config -> the files and path prefixes whose change runs it: its cfg, the modules it EXTENDS or
+    INSTANCEs (transitively) with their EXTRA_FILES and `Models:` anchors, and the net files and generator
+    sources of a generated module among them. A config whose modules anchor nothing is not `anchored`."""
+    local = {tla.stem: tla.read_text() for tla in specs_dir.glob("*.tla")}
+    uses = {m: {n.strip() for e, i in DEPENDS.findall(text) for n in (e.split(",") if e else [i])}
+            for m, text in local.items()}
+    generated = {m for row in GENERATED.values() for m in row}
+    reach = {}
+    for cfg in sorted(specs_dir.glob("*.cfg")):
+        module = cfg.stem.split("_")[0]
+        if module not in local:
+            raise ToolError(f"{cfg.name}: no module {module}.tla in {specs_dir}")
+        mods, todo = set(), [module]
+        while todo:
+            if (m := todo.pop()) not in mods:
+                mods.add(m)
+                # a module not in the folder (a standard module, or one the change deletes) reaches only its path
+                todo += uses.get(m, ())
+        code = {a.path for a in anchors if a.spec[:-len(".tla")] in mods}
+        prefixes = (NETS + "/", *GENERATOR_SOURCES) if mods & generated else ()
+        files = {folder + cfg.name, *(f"{folder}{m}.tla" for m in mods),
+                 *(folder + f for m in mods for f in EXTRA_FILES.get(m, ())), *code}
+        reach[cfg.stem] = Reach(frozenset(files), prefixes, bool(code or prefixes))
+    return reach
+
+
+def select(changed: list[str], specs_dir: Path, folder: str) -> dict[str, str]:
+    """config -> the first changed path that runs it. RUNNER runs every config; a config that is not
+    anchored runs on every modelled path (a `Models:` anchor of any spec, a net file, a generator source)."""
+    anchors = modelled_files(specs_dir)
+    reach = spec_reach(specs_dir, folder, anchors)
+    modelled = {a.path for a in anchors}
+    picked = {}
+    for path in changed:
+        # the tree after the change cannot tell whether a deleted code file was a `Models:` anchor
+        is_modelled = (path in modelled or path.startswith((NETS + "/", *GENERATOR_SOURCES))
+                       or (path.endswith(".rs") and not Path(path).exists()))
+        for config, r in reach.items():
+            if (path == folder + RUNNER or path in r.files or path.startswith(r.prefixes)
+                    or (not r.anchored and is_modelled)):
+                picked.setdefault(config, path)
+    return picked
+
+
+def read_changed(changed_file: Path) -> list[str]:
+    """A missing or unreadable list is an error."""
     try:
-        changed = [p for p in changed_file.read_text().splitlines() if p.strip()]
+        return [p for p in changed_file.read_text().splitlines() if p.strip()]
     except OSError as e:
         raise ToolError(f"changed-paths file {changed_file}: {e}")
+
+
+def touch_reason(changed_file: Path) -> str:
+    """`RUN: <why>` for the first path that runs a config, else the DRIFT_ONLY reason of the first such
+    path, else a `SKIP: <why>` message. A readable list without a path is a clean tree."""
+    changed = read_changed(changed_file)
     if not changed:
         return "SKIP: no changed path"
     anchors = modelled_files(HERE)
     build_inputs = set(GENERATOR_INPUTS.read_text().split())
-    folder = HERE.relative_to(Path.cwd().resolve()).as_posix() + "/"
-    reasons = [r for path in changed if (r := path_reason(path, anchors, build_inputs, folder))]
+    folder = spec_folder()
+    running = set(select(changed, HERE, folder).values())
+    reasons = [r for path in changed if (r := path_reason(path, anchors, build_inputs, folder))
+               and (path in running or r.endswith(f"({DRIFT_ONLY})"))]
     if not reasons:
         return SKIP_MESSAGE
     return next((r for r in reasons if not r.endswith(f"({DRIFT_ONLY})")), reasons[0])
+
+
+def spec_folder() -> str:
+    return HERE.relative_to(Path.cwd().resolve()).as_posix() + "/"
 
 
 def require_java():
@@ -539,88 +613,136 @@ def number(pattern, text, log):
     return int(found[-1].replace(",", ""))
 
 
-def run_tlc(jar, spec, prop, out, extra=(), name=None, kind=None):
-    """TLC 1.7.4 reads a config only from the spec's own folder, so the specs
-    are copied next to the generated config. prop None adds no property to
-    the config."""
-    module = spec.split("_")[0]
+class Row(NamedTuple):
+    key: str
+    config: str
+    case: str | None
+    kind: str
+    names: tuple[str, ...]
+    # "holds", "violated", or the text TLC must print for the violation
+    expected: str
+    why: str
+
+
+def all_rows() -> list[Row]:
+    """Every property check of every table, one row per reported result."""
+    out = [Row(f"{spec}.{prop}", spec, None, "PROPERTY" if prop in TEMPORAL else "INVARIANT", (prop,),
+               "violated" if prop in expected else "holds", "settle property")
+           for spec, expected in EXPECTED.items() for prop in PROPERTIES]
+    out += [Row(f"{spec}.{oracle}", spec, None, "INVARIANT", (oracle,), "violated" if v else "holds", "red test oracle")
+            for spec, (oracle, v) in RED_TEST_ORACLES.items()]
+    out += [Row(f"{spec}.{inv}", spec, None, "INVARIANT", (inv,), "violated" if v else "holds", "invariant")
+            for spec, invariants in INVARIANT_CHECKS.items() for inv, v in invariants.items()]
+    out += [Row(f"ReaderIsolation.{label}", cfg, case, kind, tuple(names), expected, "reader isolation")
+            for label, cfg, case, kind, names, expected in RI_ROWS]
+    keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
+    out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
+            for spec, props in {**WORK_RUNTIME, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+    keys = [r.key for r in out]
+    assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
+    return out
+
+
+def tlc_runs(selected: list[Row]) -> list[tuple[str, list[Row]]]:
+    """(run name, rows): the rows expected to hold of one config and case share one run; each row
+    expected violated runs alone, as TLC stops at the first violation."""
+    runs = {}
+    for r in selected:
+        name = r.key if r.expected != "holds" else ".".join(p for p in (r.config, r.case, "holds") if p)
+        runs.setdefault(name, []).append(r)
+    return list(runs.items())
+
+
+def tlc(jar, out, config, add, name, extra=()):
+    """One TLC run of `config` with `add` appended to its cfg. TLC 1.7.4 reads a config only from the
+    spec's own folder, so the specs are copied next to the generated config."""
     specs = out / "specs"
     specs.mkdir(exist_ok=True)
     for tla in HERE.glob("*.tla"):
         (specs / tla.name).write_text(tla.read_text())
-    base = (HERE / f"{spec}.cfg").read_text()
-    name = name or prop or "graph"
-    kind = kind or ("PROPERTY" if prop in TEMPORAL else "INVARIANT")
-    cfg = f"{spec}-{name}.cfg"
-    (specs / cfg).write_text(f"{base}{kind} {prop}\n" if prop else base)
-    log = out / f"{spec}.{name}.log"
+    (specs / f"{name}.cfg").write_text((HERE / f"{config}.cfg").read_text() + add)
+    log = out / f"{name}.log"
+    # TLC unpacks its standard modules into the temp folder; another TLC that ends deletes a shared one
+    tmp = out / "tmp" / name
+    tmp.mkdir(parents=True, exist_ok=True)
     # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
     cmd = [
-        "nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
-        "-workers", "2", "-fp", "0", "-metadir", str((out / "states" / f"{spec}.{name}").resolve()),
-        *extra, "-config", cfg, f"{module}.tla",
+        "nice", "java", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={tmp.resolve()}", "-cp", str(jar.resolve()), "tlc2.TLC",
+        "-workers", "2", "-fp", "0", "-metadir", str((out / "states" / name).resolve()),
+        *extra, "-config", f"{name}.cfg", f"{config.split('_')[0]}.tla",
     ]
     started = time.monotonic()
     with open(log, "w") as f:
         f.write(f"CMD: {' '.join(cmd)}\n")
         f.flush()
         code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
-    seconds = time.monotonic() - started
-    return code, log, seconds
+    return code, log, time.monotonic() - started
 
 
-def check_tlc(jar, out, numbers):
+VIOLATED_NAME = re.compile(r"Error: (?:Invariant|Action property|Property) (\w+) is violated")
+
+
+def check_run(jar, out, name, rows):
+    """row -> result of one TLC run that checks every property of `rows` (one config and case), and the
+    run's log and seconds. A result is "holds", "violated" for the row whose property TLC found
+    violated, "violated other" for a violation that is not the one a row expects, or "not checked" for
+    the other rows of a run that stopped at a violation and for every row of a run that stopped without
+    naming a property (a deadlock that no row expects). TLC names no temporal property, so a temporal
+    violation of a run with several temporal rows is named by a run of each alone. Liveness is checked
+    once on the whole graph (-lncheck final). A TLC exit without a verdict is a ToolError."""
+    config, case = rows[0].config, rows[0].case
+    assert all((r.config, r.case) == (config, case) for r in rows), rows
+    add = f'CONSTANT Case = "{case}"\n' if case else ""
+    for kind in ("INVARIANT", "PROPERTY"):
+        names = [n for r in rows if r.kind == kind for n in r.names]
+        if names:
+            add += f"{kind} {' '.join(names)}\n"
+    code, log, seconds = tlc(jar, out, config, add, name, ("-lncheck", "final"))
+    text = log.read_text()
+    if code == TLC_HOLDS and "No error has been found" in text:
+        return {r: "holds" for r in rows}, log, seconds
+    # TLC's own result lines: the CMD line and the file names also hold words such as "holds"
+    verdict = "\n".join(line for line in text.splitlines() if line.startswith("Error:"))
+    if code not in (TLC_DEADLOCK, TLC_SAFETY, TLC_LIVENESS) or not verdict:
+        raise ToolError(f"{log}: TLC exit {code} without a verdict")
+    if named := VIOLATED_NAME.search(verdict):
+        culprits = [r for r in rows if named.group(1) in r.names]
+    elif TEMPORAL_VIOLATED in verdict:
+        temporal = [r for r in rows if r.kind == "PROPERTY"]
+        culprits = temporal if len(temporal) == 1 else [
+            r for r in temporal if check_run(jar, out, f"{name}.{r.names[0]}", [r])[0][r] == "violated"]
+    else:
+        culprits = [r for r in rows if r.expected not in ("holds", "violated") and r.expected in verdict]
+        if not culprits:
+            print(f"{name}: TLC stopped without naming a property: {verdict.splitlines()[0]}, log {log}", flush=True)
+            return {r: "not checked" for r in rows}, log, seconds
+    if not culprits:
+        return {r: "violated other" for r in rows}, log, seconds
+    return {r: ("not checked" if r not in culprits
+                else "violated" if r.expected in ("holds", "violated") or r.expected in verdict else "violated other")
+            for r in rows}, log, seconds
+
+
+def check_rows(jar, out, numbers, selected: list[Row]):
+    """One report line and one set of numbers per row."""
     mismatches = []
-    for spec, expected in EXPECTED.items():
-        for prop in PROPERTIES:
-            code, log, seconds = run_tlc(jar, spec, prop, out)
-            text = log.read_text()
-            violation_code = TLC_SAFETY if prop == INVARIANT else TLC_LIVENESS
-            if code == TLC_HOLDS and "No error has been found" in text:
-                violated = False
-            elif code == violation_code and "violated" in text:
-                violated = True
-            else:
-                raise ToolError(f"{log}: TLC exit {code} without a verdict")
-            key = f"{spec}.{prop}"
-            numbers[f"{key}.result"] = "violated" if violated else "holds"
-            numbers[f"{key}.distinct_states"] = number(r"([\d,]+) distinct states found", text, log)
-            numbers[f"{key}.states_generated"] = number(r"([\d,]+) states generated", text, log)
-            numbers[f"{key}.seconds"] = f"{seconds:.1f}"
-            if violated:
-                numbers[f"{key}.trace_states"] = number(r"\nState (\d+):", text, log)
-            print(f"{key}: {numbers[f'{key}.result']}, {numbers[f'{key}.distinct_states']} distinct states, "
-                  f"{numbers[f'{key}.seconds']} s, log {log}", flush=True)
-            if violated != (prop in expected):
-                mismatches.append(f"{key}: {numbers[f'{key}.result']}, expected the other")
-    return mismatches
-
-
-def check_work_runtime(jar, out, numbers):
-    mismatches = []
-    keystroke = {spec: with_witnesses(spec, rows) for spec, rows in KEYSTROKE.items()}
-    for spec, props in {**WORK_RUNTIME, **keystroke}.items():
-        for prop, (kind, expect_violated, why) in props.items():
-            code, log, seconds = run_tlc(jar, spec, prop, out, kind=kind)
-            text = log.read_text()
-            violation_code = TLC_SAFETY if kind == "INVARIANT" else TLC_LIVENESS
-            if code == TLC_HOLDS and "No error has been found" in text:
-                violated = False
-            elif code == violation_code and (f"{prop} is violated" in text
-                                             or "Temporal properties were violated" in text):
-                violated = True
-            else:
-                raise ToolError(f"{log}: TLC exit {code} without a verdict")
-            key = f"{spec}.{prop}"
-            numbers[f"{key}.result"] = "violated" if violated else "holds"
-            numbers[f"{key}.distinct_states"] = number(r"([\d,]+) distinct states found", text, log)
-            numbers[f"{key}.seconds"] = f"{seconds:.1f}"
-            if violated:
-                numbers[f"{key}.trace_states"] = number(r"\nState (\d+):", text, log)
-            print(f"{key}: {numbers[f'{key}.result']} ({why}), {numbers[f'{key}.distinct_states']} distinct states, "
-                  f"{numbers[f'{key}.seconds']} s, log {log}", flush=True)
-            if violated != expect_violated:
-                mismatches.append(f"{key}: {numbers[f'{key}.result']}, expected the other")
+    for name, run_rows in tlc_runs(selected):
+        results, log, seconds = check_run(jar, out, name, run_rows)
+        text = log.read_text()
+        for r in run_rows:
+            result = results[r]
+            numbers[f"{r.key}.result"] = result
+            # TLC prints no state counts and no numbered trace when an initial state violates a property
+            at_init = "is violated by the initial state" in text
+            numbers[f"{r.key}.distinct_states"] = 0 if at_init else number(r"([\d,]+) distinct states found", text, log)
+            numbers[f"{r.key}.states_generated"] = 0 if at_init else number(r"([\d,]+) states generated", text, log)
+            numbers[f"{r.key}.seconds"] = f"{seconds:.1f}"
+            if result == "violated":
+                numbers[f"{r.key}.trace_states"] = 1 if at_init else number(r"\nState (\d+):", text, log)
+            print(f"{r.key}: {result} ({r.why}), {numbers[f'{r.key}.distinct_states']} distinct states, "
+                  f"{seconds:.1f} s, log {log}", flush=True)
+            if result != ("holds" if r.expected == "holds" else "violated"):
+                mismatches.append(f"{r.key}: {result}, expected {r.expected}")
     return mismatches
 
 
@@ -757,9 +879,11 @@ def check_generator_pbt(jar, out):
     print(f"generator PBT: passed, log {log}", flush=True)
 
 
-def check_net_mutants(jar, binary, out, numbers):
+def check_net_mutants(jar, binary, out, numbers, configs):
     mismatches = []
     for spec, (prop, net, old, new, why) in NET_MUTANTS.items():
+        if spec not in configs:
+            continue
         root = out / f"mutant-{spec}"
         text = (REPO / net).read_text()
         assert text.count(old) == 1, f"{net}: the mutated text is not there once"
@@ -809,10 +933,12 @@ def without_manual_clear(net):
     return net.replace(clear, "StartJob_mark' = StartJob_mark")
 
 
-def check_work_runtime_teeth(jar, out, numbers):
+def check_work_runtime_teeth(jar, out, numbers, configs):
     mismatches = []
     net = (HERE / "WorkRuntimeNet.tla").read_text()
     for spec, (prop, promised, toothless) in WORK_RUNTIME_TEETH.items():
+        if spec not in configs:
+            continue
         specs = out / f"teeth-{spec}"
         specs.mkdir(parents=True, exist_ok=True)
         for tla in HERE.glob("*.tla"):
@@ -823,7 +949,7 @@ def check_work_runtime_teeth(jar, out, numbers):
         log = out / f"teeth-{spec}.{prop}.log"
         cmd = ["nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
                "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
-               "-config", cfg, "WorkRuntime.tla"]
+               "-lncheck", "final", "-config", cfg, "WorkRuntime.tla"]
         with open(log, "w") as f:
             code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
         text = log.read_text()
@@ -839,103 +965,10 @@ def check_work_runtime_teeth(jar, out, numbers):
     return mismatches
 
 
-def check_red_test_oracles(jar, out, numbers):
-    mismatches = []
-    for spec, (oracle, expect_violated) in RED_TEST_ORACLES.items():
-        code, log, seconds = run_tlc(jar, spec, None, out, name=oracle)
-        text = log.read_text()
-        if code == TLC_HOLDS and "No error has been found" in text:
-            violated = False
-        elif code == TLC_SAFETY and f"Invariant {oracle} is violated" in text:
-            violated = True
-        else:
-            raise ToolError(f"{log}: TLC exit {code} without a verdict")
-        key = f"{spec}.{oracle}"
-        numbers[f"{key}.result"] = "violated" if violated else "holds"
-        numbers[f"{key}.distinct_states"] = number(r"([\d,]+) distinct states found", text, log)
-        numbers[f"{key}.seconds"] = f"{seconds:.1f}"
-        if violated:
-            numbers[f"{key}.trace_states"] = number(r"\nState (\d+):", text, log)
-        print(f"{key}: {numbers[f'{key}.result']}, log {log}", flush=True)
-        if violated != expect_violated:
-            mismatches.append(f"{key}: {numbers[f'{key}.result']}, expected the other")
-    return mismatches
-
-
-def check_invariants(jar, out, numbers):
-    mismatches = []
-    for spec, invariants in INVARIANT_CHECKS.items():
-        for inv, expect_violated in invariants.items():
-            code, log, seconds = run_tlc(jar, spec, inv, out)
-            text = log.read_text()
-            if code == TLC_HOLDS and "No error has been found" in text:
-                violated = False
-            elif code == TLC_SAFETY and f"Invariant {inv} is violated" in text:
-                violated = True
-            else:
-                raise ToolError(f"{log}: TLC exit {code} without a verdict")
-            key = f"{spec}.{inv}"
-            numbers[f"{key}.result"] = "violated" if violated else "holds"
-            numbers[f"{key}.distinct_states"] = number(r"([\d,]+) distinct states found", text, log)
-            numbers[f"{key}.seconds"] = f"{seconds:.1f}"
-            if violated:
-                numbers[f"{key}.trace_states"] = number(r"\nState (\d+):", text, log)
-            print(f"{key}: {numbers[f'{key}.result']}, log {log}", flush=True)
-            if violated != expect_violated:
-                mismatches.append(f"{key}: {numbers[f'{key}.result']}, expected the other")
-    return mismatches
-
-
-def check_reader_isolation(jar, out, numbers, labels=None):
-    mismatches = []
-    specs = out / "specs"
-    specs.mkdir(exist_ok=True)
-    for tla in HERE.glob("*.tla"):
-        (specs / tla.name).write_text(tla.read_text())
-    for label, cfg, case, kind, names, expected in RI_ROWS:
-        if labels is not None and label not in labels:
-            continue
-        text = (HERE / f"{cfg}.cfg").read_text()
-        if case:
-            text += f'CONSTANT Case = "{case}"\n'
-        text += f"{kind} {' '.join(names)}\n"
-        (specs / f"ri-{label}.cfg").write_text(text)
-        log = out / f"ReaderIsolation.{label}.log"
-        cmd = [
-            "nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
-            "-workers", "2", "-fp", "0", "-metadir", str((out / "states" / f"ri-{label}").resolve()),
-            "-config", f"ri-{label}.cfg", f"{cfg.split('_')[0]}.tla",
-        ]
-        started = time.monotonic()
-        with open(log, "w") as f:
-            f.write(f"CMD: {' '.join(cmd)}\n")
-            f.flush()
-            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
-        seconds = time.monotonic() - started
-        text = log.read_text()
-        if code == TLC_HOLDS and "No error has been found" in text:
-            result = "holds"
-        elif code in (11, TLC_SAFETY, TLC_LIVENESS) and expected != "holds" and expected in text:
-            result = "violated"
-        elif code in (11, TLC_SAFETY, TLC_LIVENESS) and "Error:" in text:
-            result = "violated other"
-        else:
-            raise ToolError(f"{log}: TLC exit {code} without a verdict")
-        key = f"ReaderIsolation.{label}"
-        numbers[f"{key}.result"] = result
-        numbers[f"{key}.distinct_states"] = number(r"([\d,]+) distinct states found", text, log)
-        numbers[f"{key}.seconds"] = f"{seconds:.1f}"
-        print(f"{key}: {result}, {numbers[f'{key}.distinct_states']} distinct states, {seconds:.1f} s, "
-              f"log {log}", flush=True)
-        if result != ("holds" if expected == "holds" else "violated"):
-            mismatches.append(f"{key}: {result}, expected {expected}")
-    return mismatches
-
-
-def check_windows(jar, out, numbers):
-    for spec in WINDOWS:
+def check_windows(jar, out, numbers, configs):
+    for spec in (s for s in WINDOWS if s in configs):
         graph = (out / f"{spec}.dot").resolve()
-        code, log, seconds = run_tlc(jar, spec, None, out, extra=("-dump", "dot,actionlabels", str(graph)))
+        code, log, seconds = tlc(jar, out, spec, "", f"{spec}.graph", ("-dump", "dot,actionlabels", str(graph)))
         if code != TLC_HOLDS or "No error has been found" not in log.read_text():
             raise ToolError(f"{log}: TLC state graph dump exit {code}")
         numbers[f"{spec}.graph.seconds"] = f"{seconds:.1f}"
@@ -984,16 +1017,21 @@ def main():
         GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in derive_generator_inputs()))
         return
     drift_only = False
+    configs = {cfg.stem for cfg in HERE.glob("*.cfg")}
     if args.if_touched:
         try:
             reason = touch_reason(Path(args.if_touched))
+            print(reason)
+            if reason.startswith("SKIP:"):
+                sys.exit(0)
+            picked = select(read_changed(Path(args.if_touched)), HERE, spec_folder())
         except ToolError as e:
             print(f"TOOL ERROR: {e}", file=sys.stderr)
             sys.exit(2)
-        print(reason)
-        if reason.startswith("SKIP:"):
-            sys.exit(0)
         drift_only = reason.endswith(f"({DRIFT_ONLY})")
+        configs = set(picked)
+        for config, path in picked.items():
+            print(f"SELECTED: {config} by {path}")
     out = Path(args.out)
     (out / "states").mkdir(parents=True, exist_ok=True)
     numbers = {}
@@ -1014,17 +1052,16 @@ def main():
         if drift_only:
             print("drift check passed; the specs are not run for this change")
             sys.exit(0)
-        check_generator_pbt(jar, out)
+        reach = spec_reach(HERE, spec_folder(), modelled_files(HERE))
+        if any(reach[config].prefixes for config in configs):
+            check_generator_pbt(jar, out)
         mismatches = []
-        mismatches += check_net_mutants(jar, binary, out, numbers)
-        mismatches += check_tlc(jar, out, numbers)
-        mismatches += check_red_test_oracles(tla_jar(), out, numbers)
-        mismatches += check_invariants(tla_jar(), out, numbers)
-        mismatches += check_reader_isolation(tla_jar(), out, numbers)
-        mismatches += check_work_runtime(tla_jar(), out, numbers)
-        mismatches += check_work_runtime_teeth(tla_jar(), out, numbers)
-        check_windows(tla_jar(), out, numbers)
-        mismatches += check_quint(quint_bin(), out, numbers)
+        mismatches += check_net_mutants(jar, binary, out, numbers, configs)
+        mismatches += check_rows(jar, out, numbers, [r for r in all_rows() if r.config in configs])
+        mismatches += check_work_runtime_teeth(jar, out, numbers, configs)
+        check_windows(jar, out, numbers, configs)
+        if any(config.startswith("Writeback_") for config in configs):
+            mismatches += check_quint(quint_bin(), out, numbers)
     except Exception as e:
         print(f"TOOL ERROR: {type(e).__name__}: {e}", file=sys.stderr)
         sys.exit(2)

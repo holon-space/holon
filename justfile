@@ -1543,7 +1543,7 @@ cargo-free-checks:
     nextest_no_tests() {
         ./scripts/check-nextest-no-tests.py && ./scripts/test-check-nextest-no-tests.py && ./scripts/test-no-tests-check-reach.py
     }
-    # Runs the TLA+ specs when the diff touches a modelled file or the spec folder, else logs the skip.
+    # Runs the TLA+ configs that the diff reaches (run.py `select`), else logs the skip.
     # MODEL_CHECK_CHANGED names a file of changed paths; without it they are the diff from the fork point of
     # MODEL_CHECK_BASE (default main).
     model_checking() {

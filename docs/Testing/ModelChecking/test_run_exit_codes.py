@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import itertools
+import json
 import os
 import random
 import shutil
@@ -455,11 +456,11 @@ NOT_CARGO_NAMES = ("config.toml", "config", ".cargo/mutants.toml", ".cargo/confi
 
 
 def decision_tree(root: Path):
-    """A copy of what the --if-touched decision reads: this folder's specs, run.py,
+    """A copy of what the --if-touched decision reads: this folder's specs and configs, run.py,
     generator-inputs.txt, and every file a `Models:` comment anchors."""
     os.chdir(ROOT)
     run = load_run()
-    for path in [*RUN.parent.glob("*.tla"), RUN, run.GENERATOR_INPUTS,
+    for path in [*RUN.parent.glob("*.tla"), *RUN.parent.glob("*.cfg"), RUN, run.GENERATOR_INPUTS,
                  *(ROOT / a.path for a in run.modelled_files(RUN.parent))]:
         (root / path.relative_to(ROOT)).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, root / path.relative_to(ROOT))
@@ -517,6 +518,493 @@ def test_a_justfile_without_build_options_is_a_tool_error():
             except run.ToolError:
                 pass
     assert not accepted, f"justfiles whose CANON gave build options: {accepted}"
+
+
+# the changed paths of a diff that touches the keystroke spec, editor code and the delivery cursor, and
+# no file of the work-runtime spec, its net file or the generator
+KEYSTROKE_DIFF = ("DEVELOPMENT.md", "crates/holon-api/src/live_data.rs", "crates/holon-frontend/src/editor_view_model.rs",
+                  "crates/holon-frontend/src/reactive.rs", "crates/holon-loro/src/doc_lock.rs",
+                  "docs/Testing/ModelChecking/Keystroke.tla", "docs/Testing/ModelChecking/KeystrokeReport.md",
+                  "frontends/gpui/src/views/editor_view.rs", "scripts/measure_latency.py")
+SPEC_TREES = 300
+
+
+class SpecTree:
+    """A spec folder with its graph known by construction: modules with EXTENDS and INSTANCE edges
+    (a DAG), `Models:` anchors on code files, modules that anchor nothing, configs per module,
+    files of the folder that a module's checks read besides its .tla (`extra`, run.EXTRA_FILES),
+    and modules generated from a net file."""
+
+    def __init__(self, run, uses, anchors, configs, extra, generated=(), net="crates/holon-net/nets/work-runtime.yaml"):
+        self.folder = "docs/Specs/"
+        self.modules = list(uses)
+        self.uses = uses
+        self.anchors = anchors
+        self.configs = configs
+        self.extra = extra
+        self.generated = set(generated)
+        self.net = net
+        self.generator_source = run.GENERATOR_SOURCES[0] + "x.rs"
+        self.runner = self.folder + "run.py"
+
+    @classmethod
+    def drawn(cls, rng: random.Random, run):
+        generated = next(iter(run.GENERATED.values()))[2]
+        names = [f"M{chr(97 + i)}" for i in range(rng.randint(2, 6))]
+        if rng.random() < 0.4:
+            names[rng.randrange(len(names))] = generated
+        code = [f"src/c{i}.rs" for i in range(rng.randint(1, 4))]
+        return cls(run,
+                   uses={m: {n for n in names[i + 1:] if rng.random() < 0.35} for i, m in enumerate(names)},
+                   anchors={m: set() if m == generated or rng.random() < 0.3
+                            else set(rng.sample(code, rng.randint(1, len(code)))) for m in names},
+                   configs={f"{m}_{c}": m for m in names for c in range(rng.randint(0, 2))},
+                   extra={m: (f"{m}.qnt",) for m in names if rng.random() < 0.25},
+                   generated={generated} & set(names),
+                   net=rng.choice(["crates/holon-net/nets/a.yaml", "crates/holon-net/nets/work-runtime.yaml"]))
+
+    @classmethod
+    def fixed(cls, run):
+        """Ma EXTENDS Mb, Mb INSTANCEs Mc, which anchors src/c0.rs; Mb's checks read Mb.qnt; Md anchors
+        nothing; Me uses the generated module; Mf anchors src/c1.rs and is used by no config."""
+        generated = next(iter(run.GENERATED.values()))[2]
+        return cls(run,
+                   uses={"Ma": {"Mb"}, "Mb": {"Mc"}, "Mc": set(), "Md": set(), "Me": {generated}, generated: set(),
+                         "Mf": set()},
+                   anchors={"Ma": set(), "Mb": set(), "Mc": {"src/c0.rs"}, "Md": set(), "Me": set(), generated: set(),
+                            "Mf": {"src/c1.rs"}},
+                   configs={"Ma_x": "Ma", "Mb_x": "Mb", "Mc_x": "Mc", "Md_x": "Md", "Md_y": "Md", "Me_x": "Me"},
+                   extra={"Mb": ("Mb.qnt",)},
+                   generated={generated})
+
+    def write(self, root: Path):
+        specs = root / self.folder
+        specs.mkdir(parents=True)
+        for path in {p for ps in self.anchors.values() for p in ps} | {"src/other.rs"}:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text("fn f() {}\n")
+        for i, m in enumerate(self.modules):
+            uses = sorted(self.uses[m])
+            extends = [u for j, u in enumerate(uses) if (i + j) % 2 == 0]
+            instances = [u for u in uses if u not in extends]
+            lines = [f"---- MODULE {m} ----"]
+            if extends:
+                lines.append("EXTENDS Naturals, " + ",\n    ".join(extends))
+            lines += [f"\\* Models: {a}:f" for a in sorted(self.anchors[m])]
+            lines += [f"I{k} == INSTANCE {u}" for k, u in enumerate(instances)]
+            lines.append("====")
+            (specs / f"{m}.tla").write_text("\n".join(lines) + "\n")
+        for c in self.configs:
+            (specs / f"{c}.cfg").write_text("INIT Init\n")
+        for f in (f for fs in self.extra.values() for f in fs):
+            (specs / f).write_text("")
+        (specs / "README.md").write_text("")
+
+    def closure(self, m):
+        seen, todo = set(), [m]
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo += self.uses[n]
+        return seen
+
+    def universe(self):
+        """Every path a change to which runs some config, and paths that run none."""
+        yield from (self.folder + f"{c}.cfg" for c in self.configs)
+        yield from (self.folder + f"{m}.tla" for m in self.modules)
+        yield from sorted({p for ps in self.anchors.values() for p in ps})
+        yield from (self.folder + f for fs in self.extra.values() for f in fs)
+        yield from (self.net, self.generator_source, self.runner, self.folder + "README.md", "Cargo.lock", "src/other.rs")
+
+    def expected(self, changed):
+        """config -> whether a change to `changed` must run it."""
+        modelled = {p for ps in self.anchors.values() for p in ps} | {self.net, self.generator_source}
+        out = {}
+        for c, m in self.configs.items():
+            mods = self.closure(m)
+            reach = {self.folder + f"{c}.cfg", *(self.folder + f"{n}.tla" for n in mods),
+                     *(p for n in mods for p in self.anchors[n]), *(self.folder + f for n in mods for f in self.extra.get(n, ()))}
+            if mods & self.generated:
+                reach |= {self.net, self.generator_source}
+            elif not any(self.anchors[n] for n in mods):
+                reach |= modelled
+            out[c] = self.runner in changed or bool(reach & set(changed))
+        return out
+
+
+def spec_tree_cases(run):
+    """(tree, changed paths): on the fixed tree each path of its universe alone, then SPEC_TREES drawn
+    trees, each with a drawn subset of its universe."""
+    fixed = SpecTree.fixed(run)
+    for path in fixed.universe():
+        yield fixed, [path]
+    seed = random.randrange(2**32)
+    print(f"spec_tree_cases: seed {seed}, {SPEC_TREES} trees")
+    rng = random.Random(seed)
+    for _ in range(SPEC_TREES):
+        tree = SpecTree.drawn(rng, run)
+        universe = list(tree.universe())
+        yield tree, rng.sample(universe, rng.randint(1, min(4, len(universe))))
+
+
+def test_a_change_runs_exactly_the_configs_it_reaches():
+    """A config runs iff the change touches its cfg, a module it EXTENDS or INSTANCEs (transitively), a file
+    their `Models:` anchors name, the net file or generator of a generated module it uses, or the runner;
+    a config whose modules anchor nothing runs on every modelled path."""
+    os.chdir(ROOT)
+    run = load_run()
+    wrong = []
+    for tree, changed in spec_tree_cases(run):
+        run.EXTRA_FILES = tree.extra
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree.write(root)
+            os.chdir(root)
+            try:
+                got = run.select(changed, root / tree.folder, tree.folder)
+            finally:
+                os.chdir(ROOT)
+        want = {c for c, runs in tree.expected(changed).items() if runs}
+        if set(got) != want or not set(got.values()) <= set(changed):
+            wrong.append((tree.uses, tree.anchors, sorted(tree.configs), changed, sorted(got), sorted(want)))
+    assert not wrong, f"(uses, anchors, configs, changed, selected, expected), {len(wrong)} wrong: {wrong[:3]}"
+
+
+CHANGE_KINDS = ("module", "cfg", "anchor", "extra")
+
+
+def change_targets(tree, kind):
+    """The paths or names of `kind` that a change can delete or rename: modules that another module uses,
+    cfgs, `Models:` anchor files and extra files."""
+    return {"module": sorted({u for us in tree.uses.values() for u in us}),
+            "cfg": sorted(tree.configs),
+            "anchor": sorted({p for ps in tree.anchors.values() for p in ps}),
+            "extra": sorted(tree.folder + f for fs in tree.extra.values() for f in fs)}[kind]
+
+
+def removal_cases(run):
+    """(tree, kind, "delete" or "rename", target): on the fixed tree each target of each kind deleted and
+    renamed, then one drawn removal per drawn tree (the generated module among the modules)."""
+    fixed = SpecTree.fixed(run)
+    for kind in CHANGE_KINDS:
+        for target in change_targets(fixed, kind):
+            for how in ("delete", "rename"):
+                yield fixed, kind, how, target
+    seed = random.randrange(2**32)
+    print(f"removal_cases: seed {seed}, {SPEC_TREES} trees")
+    rng = random.Random(seed)
+    for _ in range(SPEC_TREES):
+        tree = SpecTree.drawn(rng, run)
+        kinds = [k for k in CHANGE_KINDS if change_targets(tree, k)]
+        if kinds:
+            kind = rng.choice(kinds)
+            yield tree, kind, rng.choice(("delete", "rename")), rng.choice(change_targets(tree, kind))
+
+
+def after_removal(tree, root: Path, kind, how, target):
+    """Turns the tree written in `root` into its state after the change: `target` deleted or renamed. A module
+    goes with its cfgs (users still name it), an anchor file with the `Models:` lines that name it.
+    Returns the changed paths and the configs the change adds."""
+    specs = root / tree.folder
+    changed, added = [], set()
+
+    def move(old: Path, new: Path | None, text: str | None = None):
+        changed.append(old.relative_to(root).as_posix())
+        if new is not None:
+            new.write_text(old.read_text() if text is None else text)
+            changed.append(new.relative_to(root).as_posix())
+        old.unlink()
+
+    rename = how == "rename"
+    if kind == "module":
+        new = f"{target}r"
+        old = specs / f"{target}.tla"
+        move(old, specs / f"{new}.tla" if rename else None, old.read_text().replace(f"MODULE {target} ", f"MODULE {new} "))
+        for c in (c for c, m in tree.configs.items() if m == target):
+            move(specs / f"{c}.cfg", specs / f"{new}{c[len(target):]}.cfg" if rename else None)
+            added |= {new + c[len(target):]} if rename else set()
+    elif kind == "cfg":
+        move(specs / f"{target}.cfg", specs / f"{target}r.cfg" if rename else None)
+        added |= {f"{target}r"} if rename else set()
+    elif kind == "anchor":
+        new = target[:-len(".rs")] + "r.rs"
+        move(root / target, root / new if rename else None)
+        for m in (m for m, ps in tree.anchors.items() if target in ps):
+            tla = specs / f"{m}.tla"
+            tla.write_text(tla.read_text().replace(f"\\* Models: {target}:f\n", f"\\* Models: {new}:f\n" if rename else ""))
+            changed.append(tla.relative_to(root).as_posix())
+    else:
+        move(root / target, specs / "renamed.qnt" if rename else None)
+    return changed, added
+
+
+def test_a_change_that_deletes_or_renames_a_file_runs_the_configs_it_reached():
+    """A change that deletes or renames a module, a cfg, a `Models:` anchor file or an extra file runs every
+    remaining config that the folder BEFORE the change reached with a changed path, and each config it adds:
+    TLC must report a module that a remaining spec still uses and is gone."""
+    os.chdir(ROOT)
+    run = load_run()
+    wrong = []
+    for tree, kind, how, target in removal_cases(run):
+        run.EXTRA_FILES = tree.extra
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree.write(root)
+            changed, added = after_removal(tree, root, kind, how, target)
+            os.chdir(root)
+            try:
+                got = run.select(changed, root / tree.folder, tree.folder)
+            finally:
+                os.chdir(ROOT)
+        gone = {c for c in tree.configs if f"{tree.folder}{c}.cfg" in changed}
+        want = {c for c, runs in tree.expected(changed).items() if runs and c not in gone} | added
+        if set(got) != want:
+            wrong.append((tree.uses, tree.anchors, kind, how, target, sorted(got), sorted(want)))
+    assert not wrong, f"(uses, anchors, kind, how, target, selected, expected), {len(wrong)} wrong: {wrong[:3]}"
+
+
+def test_a_diff_outside_the_work_runtime_spec_runs_no_work_runtime_config():
+    os.chdir(ROOT)
+    run = load_run()
+    got = run.select(list(KEYSTROKE_DIFF), run.HERE, "docs/Testing/ModelChecking/")
+    configs = {p.stem for p in run.HERE.glob("*.cfg")}
+    assert not {c for c in got if c.startswith("WorkRuntime")}, sorted(got)
+    assert {c for c in configs if c.startswith(("Keystroke_", "SettleWake_"))} <= set(got), sorted(got)
+    assert set(run.select(["docs/Testing/ModelChecking/run.py"], run.HERE, "docs/Testing/ModelChecking/")) == configs
+
+
+def deleted_module_cases(run):
+    """(tree, the deleted module): drawn trees in which a module that another module EXTENDS or INSTANCEs is
+    deleted in the change with its configs, their files gone from the tree; the fixed tree's used modules first."""
+    fixed = SpecTree.fixed(run)
+    for m in sorted({u for us in fixed.uses.values() for u in us}):
+        yield fixed, m
+    rng = random.Random(random.randrange(2**32))
+    for _ in range(SPEC_TREES):
+        tree = SpecTree.drawn(rng, run)
+        used = sorted({u for us in tree.uses.values() for u in us})
+        if used:
+            yield tree, rng.choice(used)
+
+
+def test_deleting_a_used_module_runs_every_config_that_uses_it():
+    """A change that deletes a module runs every config whose module EXTENDS or INSTANCEs it (transitively):
+    TLC must report that the module is gone."""
+    os.chdir(ROOT)
+    run = load_run()
+    wrong = []
+    for tree, gone in deleted_module_cases(run):
+        changed = [tree.folder + f"{gone}.tla", *(tree.folder + f"{c}.cfg" for c, m in tree.configs.items() if m == gone)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree.write(root)
+            for path in changed:
+                (root / path).unlink()
+            os.chdir(root)
+            try:
+                got = run.select(changed, root / tree.folder, tree.folder)
+            finally:
+                os.chdir(ROOT)
+        want = {c for c, m in tree.configs.items() if m != gone and gone in tree.closure(m)}
+        if not want <= set(got):
+            wrong.append((tree.uses, gone, sorted(got), sorted(want)))
+    assert not wrong, f"(uses, deleted module, selected, expected), {len(wrong)} wrong: {wrong[:3]}"
+
+
+STUB_JAVA = """#!/usr/bin/env python3
+import json, os, sys
+plan = json.loads(os.environ["STUB_PLAN"])
+cfg = open(sys.argv[sys.argv.index("-config") + 1]).read()
+seen = {n for line in cfg.splitlines() if line.startswith(("INVARIANT ", "PROPERTY ")) for n in line.split()[1:]}
+with open(os.environ["STUB_CALLS"], "a") as f:
+    f.write(json.dumps(sorted(seen)) + "\\n")
+culprit = plan.get("culprit")
+if not (plan.get("at_init") and culprit in seen):
+    print("3 states generated, 2 distinct states found, 0 states left on queue.")
+if plan["mode"] == "error":
+    print("Error: TLC threw an unexpected exception.")
+    sys.exit(plan["code"])
+if plan["mode"] == "deadlock":
+    print("Error: Deadlock reached.")
+    print("State 1: <Initial predicate>")
+    sys.exit(11)
+if culprit in seen and plan.get("at_init"):
+    print(f"Error: {'Invariant' if plan['kind'] == 'INVARIANT' else 'Property'} {culprit} is violated by the initial state:")
+    print("/\\\\ x = 0")
+    sys.exit(12)
+if culprit in seen:
+    print({"INVARIANT": f"Error: Invariant {culprit} is violated.",
+           "ACTION": f"Error: Action property {culprit} is violated.",
+           "TEMPORAL": "Error: Temporal properties were violated."}[plan["kind"]])
+    print("State 1: <Initial predicate>\\nState 2: <Next>")
+    sys.exit(12 if plan["kind"] == "INVARIANT" else 13)
+print("Model checking completed. No error has been found.")
+"""
+RUNNER_CASES = 150
+# TLC exits that carry no verdict: a failure, an assumption, an evaluation or parse error, a system error
+NO_VERDICT_EXITS = (1, 10, 75, 150, 255)
+
+
+def stub_row(run, i, kind, expected="holds"):
+    """A row of config M_x whose `why` names its kind of property for the stub."""
+    return run.Row(f"M_x.P{i}", "M_x", None, "INVARIANT" if kind == "INVARIANT" else "PROPERTY",
+                   (f"P{i}",), expected, kind)
+
+
+def runner_cases():
+    """(rows of one config, the plan of the stub TLC): fixed cases first (a run that holds, a violation
+    of each row of a mix of an invariant, an action property, two temporal properties and a witness,
+    an invariant and a temporal property violated by the initial state, exit 150), then RUNNER_CASES
+    drawn ones. A row's `why` names its kind of property for the stub."""
+    run = load_run()
+    row = lambda i, kind, expected="holds": stub_row(run, i, kind, expected)
+    mixed = [row(0, "INVARIANT"), row(1, "ACTION"), row(2, "TEMPORAL"), row(3, "TEMPORAL"),
+             row(4, "INVARIANT", "violated")]
+    yield mixed, {"mode": "holds"}
+    for r in mixed:
+        yield mixed, {"mode": "violate", "culprit": r.names[0], "kind": r.why}
+    yield mixed, {"mode": "violate", "culprit": "P0", "kind": "INVARIANT", "at_init": True}
+    yield mixed, {"mode": "violate", "culprit": "P2", "kind": "TEMPORAL", "at_init": True}
+    yield mixed, {"mode": "error", "code": 150}
+    seed = random.randrange(2**32)
+    print(f"runner_cases: seed {seed}, {RUNNER_CASES} cases")
+    rng = random.Random(seed)
+    for _ in range(RUNNER_CASES):
+        rows = [row(i, rng.choice(("INVARIANT", "ACTION", "TEMPORAL")), "violated" if rng.random() < 0.25 else "holds")
+                for i in range(rng.randint(1, 6))]
+        mode = rng.choice(("holds", "violate", "violate", "error"))
+        if mode == "error":
+            yield rows, {"mode": "error", "code": rng.choice(NO_VERDICT_EXITS)}
+        elif mode == "violate":
+            culprit = rng.choice(rows)
+            yield rows, {"mode": "violate", "culprit": culprit.names[0], "kind": culprit.why,
+                         "at_init": culprit.why != "ACTION" and rng.random() < 0.3}
+        else:
+            yield rows, {"mode": "holds"}
+
+
+def stub_run(rows, plan):
+    """run.check_rows on `rows` with a stub `java` that follows `plan`: the results by row key (or
+    "ToolError"), the property set of the cfg of each TLC run, the printed report and the mismatches."""
+    run = load_run()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "bin").mkdir()
+        (root / "bin/java").write_text(STUB_JAVA)
+        (root / "bin/java").chmod(0o755)
+        (root / "specs").mkdir()
+        (root / "specs/M.tla").write_text("---- MODULE M ----\n====\n")
+        (root / "specs/M_x.cfg").write_text("INIT Init\n")
+        (root / "out/states").mkdir(parents=True)
+        run.HERE = root / "specs"
+        stub = {"PATH": f"{root / 'bin'}:{os.environ['PATH']}", "STUB_PLAN": json.dumps(plan),
+                "STUB_CALLS": str(root / "calls")}
+        saved = {k: os.environ.get(k) for k in stub}
+        os.environ.update(stub)
+        numbers, printed, mismatches = {}, io.StringIO(), None
+        try:
+            with contextlib.redirect_stdout(printed):
+                mismatches = run.check_rows(root / "no-jar", root / "out", numbers, rows)
+            got = {r.key: numbers[f"{r.key}.result"] for r in rows}
+        except run.ToolError:
+            got = "ToolError"
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k)
+                else:
+                    os.environ[k] = v
+        calls = [set(json.loads(c)) for c in (root / "calls").read_text().splitlines()]
+    return got, calls, printed.getvalue(), mismatches
+
+
+def stub_check_rows(rows, plan):
+    got, calls, _, _ = stub_run(rows, plan)
+    return got, calls
+
+
+DEADLOCK = "Deadlock reached"
+DEADLOCK_CASES = 60
+
+
+def stop_cases():
+    """Rows of one config whose TLC runs all stop at a deadlock, which names no property: fixed cases first
+    (two rows that must hold, a witness alone, a witness of the deadlock, a mix), then DEADLOCK_CASES
+    drawn ones of 1-6 rows of every kind, each row must hold, a witness or a witness of the deadlock."""
+    run = load_run()
+    row = lambda i, kind, expected="holds": stub_row(run, i, kind, expected)
+    yield [row(0, "INVARIANT"), row(1, "TEMPORAL")]
+    yield [row(0, "INVARIANT", "violated")]
+    yield [row(0, "INVARIANT", DEADLOCK)]
+    yield [row(0, "INVARIANT"), row(1, "ACTION"), row(2, "TEMPORAL", "violated"), row(3, "INVARIANT", DEADLOCK)]
+    seed = random.randrange(2**32)
+    print(f"stop_cases: seed {seed}, {DEADLOCK_CASES} cases")
+    rng = random.Random(seed)
+    for _ in range(DEADLOCK_CASES):
+        yield [row(i, rng.choice(("INVARIANT", "ACTION", "TEMPORAL")), rng.choice(("holds", "holds", "violated", DEADLOCK)))
+               for i in range(rng.randint(1, 6))]
+
+
+def test_a_stop_that_names_no_property_reads_no_property_as_violated():
+    """TLC stops at a deadlock: a row that expects the deadlock is "violated", every other row "not checked",
+    never "holds" nor "violated"; the run is red unless each row expects the deadlock, and a report line
+    names the stop."""
+    os.chdir(ROOT)
+    wrong = []
+    for rows in stop_cases():
+        got, _, printed, mismatches = stub_run(rows, {"mode": "deadlock"})
+        want = {r.key: "violated" if r.expected == DEADLOCK else "not checked" for r in rows}
+        red = any(r.expected != DEADLOCK for r in rows)
+        if got != want or bool(mismatches) != red or (red and DEADLOCK not in printed):
+            wrong.append(([(r.names[0], r.why, r.expected) for r in rows], got, mismatches))
+    assert not wrong, f"(rows, results, mismatches), {len(wrong)} wrong: {wrong[:3]}"
+
+
+def test_one_tlc_run_per_config_reports_each_property():
+    """The rows expected to hold share one TLC run whose cfg names all their properties; a witness runs
+    alone. After a violation the violated row is named and every other row of that run is "not
+    checked"; a TLC exit without a verdict is a ToolError, never a result."""
+    os.chdir(ROOT)
+    wrong = []
+    for rows, plan in runner_cases():
+        got, calls = stub_check_rows(rows, plan)
+        held = [r for r in rows if r.expected == "holds"]
+        if plan["mode"] == "error":
+            want, runs_ok = "ToolError", True
+        else:
+            culprit = plan.get("culprit")
+            group = held if culprit in {r.names[0] for r in held} else [r for r in rows if r.names[0] == culprit]
+            want = {r.key: "holds" if r not in group else "violated" if r.names[0] == culprit else "not checked"
+                    for r in rows}
+            runs_ok = (not held or {r.names[0] for r in held} in calls) and all(
+                {r.names[0]} in calls for r in rows if r.expected != "holds")
+        if got != want or not runs_ok:
+            wrong.append(([(r.names[0], r.why, r.expected) for r in rows], plan, got, want, calls))
+    assert not wrong, f"(rows, plan, got, expected, cfg property sets), {len(wrong)} wrong: {wrong[:3]}"
+
+
+def deadlock_cases():
+    """Rows of one config (1-6, a mix of kinds, some witnesses) whose TLC run stops at a deadlock."""
+    run = load_run()
+    rng = random.Random(random.randrange(2**32))
+    for _ in range(40):
+        yield [run.Row(f"M_x.P{i}", "M_x", None, "INVARIANT" if k == "INVARIANT" else "PROPERTY", (f"P{i}",),
+                       "violated" if rng.random() < 0.25 else "holds", k)
+               for i, k in enumerate(rng.choice(("INVARIANT", "ACTION", "TEMPORAL")) for _ in range(rng.randint(1, 6)))]
+
+
+def test_a_deadlock_names_no_property_violated():
+    """A run that TLC stops at a deadlock violated none of its properties: no row reads "violated", and no
+    row that must hold reads "holds"."""
+    os.chdir(ROOT)
+    wrong = []
+    for rows in deadlock_cases():
+        got, _ = stub_check_rows(rows, {"mode": "deadlock"})
+        if got != "ToolError" and any(v == "violated" or (v == "holds" and r.expected == "holds")
+                                      for r, v in zip(rows, got.values())):
+            wrong.append(([(r.names[0], r.why, r.expected) for r in rows], got))
+    assert not wrong, f"(rows, results), {len(wrong)} wrong: {wrong[:3]}"
 
 
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
