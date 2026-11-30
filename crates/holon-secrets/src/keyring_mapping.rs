@@ -6,15 +6,25 @@ use anyhow::Result;
 use keyring_core::Error;
 
 /// `Ok(None)` iff the store has no entry. Every other failure is an `Err`, so a
-/// store that cannot decrypt an entry never reads as "no key yet".
+/// store that cannot decrypt an entry never reads as "no key yet". A read of
+/// `NoEntry` is checked with `present` (`Ok` = the entry exists, `NoEntry` =
+/// absent), because a store may report `NoEntry` for a value it cannot decode.
 pub(crate) fn keyring_load(
     service: &str,
     account: &str,
     got: keyring_core::Result<Vec<u8>>,
+    present: impl FnOnce() -> keyring_core::Result<()>,
 ) -> Result<Option<Vec<u8>>> {
     match got {
         Ok(secret) => Ok(Some(secret)),
-        Err(Error::NoEntry) => Ok(None),
+        Err(Error::NoEntry) => match present() {
+            Err(Error::NoEntry) => Ok(None),
+            Ok(()) => Err(anyhow::anyhow!(
+                "load secret for {service:?}/{account:?}: present but unreadable: \
+                 the entry exists, but the store cannot decode its value"
+            )),
+            Err(e) => Err(keyring_failure("check the entry of", service, account, &e)),
+        },
         Err(e) => Err(keyring_failure("load", service, account, &e)),
     }
 }
@@ -212,13 +222,41 @@ pub(crate) mod tests {
         }
     }
 
-    fn check(service: &str, account: &str, got: &Got, secret: &[u8], ciphertext: &[u8]) {
+    /// The store's answer to "does the entry exist?" after a `NoEntry` read.
+    #[derive(Clone, Debug)]
+    enum Presence {
+        Present,
+        Fails(KeyringErrorSpec),
+    }
+
+    fn presence() -> impl Strategy<Value = Presence> {
+        prop_oneof![
+            Just(Presence::Present),
+            keyring_error().prop_map(Presence::Fails)
+        ]
+    }
+
+    fn check(
+        service: &str,
+        account: &str,
+        (got, presence): &(Got, Presence),
+        secret: &[u8],
+        ciphertext: &[u8],
+    ) {
+        let asked = std::cell::Cell::new(false);
         let loaded = keyring_load(
             service,
             account,
             match got {
                 Got::Secret => Ok(secret.to_vec()),
                 Got::Fails(spec) => Err(spec.build(secret, ciphertext)),
+            },
+            || {
+                asked.set(true);
+                match presence {
+                    Presence::Present => Ok(()),
+                    Presence::Fails(spec) => Err(spec.build(secret, ciphertext)),
+                }
             },
         );
         let deleted = keyring_delete(
@@ -229,16 +267,31 @@ pub(crate) mod tests {
                 Got::Fails(spec) => Err(spec.build(secret, ciphertext)),
             },
         );
-        match got {
-            Got::Secret => {
+        match (got, presence) {
+            (Got::Secret, _) => {
                 assert_eq!(loaded.unwrap().as_deref(), Some(secret));
                 deleted.unwrap();
             }
-            Got::Fails(KeyringErrorSpec::NoEntry) => {
+            (Got::Fails(KeyringErrorSpec::NoEntry), Presence::Fails(KeyringErrorSpec::NoEntry)) => {
                 assert_eq!(loaded.unwrap(), None);
                 deleted.unwrap();
             }
-            Got::Fails(_) => {
+            (Got::Fails(KeyringErrorSpec::NoEntry), _) => {
+                let msg = format!(
+                    "{:#}",
+                    loaded.expect_err("an unreadable entry must be an Err")
+                );
+                assert!(
+                    msg.contains(&format!("{service:?}")) && msg.contains(&format!("{account:?}")),
+                    "{msg}"
+                );
+                if matches!(presence, Presence::Present) {
+                    assert!(msg.contains("present but unreadable"), "{msg}");
+                }
+                assert_no_key_material(&msg, secret, ciphertext);
+                deleted.unwrap();
+            }
+            (Got::Fails(_), _) => {
                 for msg in [
                     format!("{:#}", loaded.expect_err("a failed load must be an Err")),
                     format!("{:#}", deleted.expect_err("a failed delete must be an Err")),
@@ -252,20 +305,35 @@ pub(crate) mod tests {
                 }
             }
         }
+        assert_eq!(
+            asked.get(),
+            matches!(got, Got::Fails(KeyringErrorSpec::NoEntry)),
+            "the entry check runs iff the read says NoEntry"
+        );
     }
 
     /// The Keystore states the Android store reports (contract §3), checked
     /// before the random cases.
-    fn static_examples() -> Vec<Got> {
+    fn static_examples() -> Vec<(Got, Presence)> {
+        let absent = Presence::Fails(KeyringErrorSpec::NoEntry);
         vec![
             // Keystore reset: the alias was re-created, so GCM refuses the tag.
-            Got::Fails(KeyringErrorSpec::BadDataFormat(
-                InnerError::DecryptionFailure,
-            )),
-            Got::Fails(KeyringErrorSpec::BadStoreFormat(
-                "Encryption key already exists".into(),
-            )),
-            Got::Fails(KeyringErrorSpec::Ambiguous(2)),
+            (
+                Got::Fails(KeyringErrorSpec::BadDataFormat(
+                    InnerError::DecryptionFailure,
+                )),
+                absent.clone(),
+            ),
+            (
+                Got::Fails(KeyringErrorSpec::BadStoreFormat(
+                    "Encryption key already exists".into(),
+                )),
+                absent.clone(),
+            ),
+            (Got::Fails(KeyringErrorSpec::Ambiguous(2)), absent),
+            // A stored value that is not base64: the Android store reads it as
+            // NoEntry, but the entry exists.
+            (Got::Fails(KeyringErrorSpec::NoEntry), Presence::Present),
         ]
     }
 
@@ -275,13 +343,14 @@ pub(crate) mod tests {
             service in "\\PC{1,40}",
             account in "\\PC{1,40}",
             got in got(),
+            presence in presence(),
             secret in prop::collection::vec(any::<u8>(), 0..=256),
             ciphertext in prop::collection::vec(any::<u8>(), 29..=300),
         ) {
             for example in static_examples() {
                 check(&service, &account, &example, &secret, &ciphertext);
             }
-            check(&service, &account, &got, &secret, &ciphertext);
+            check(&service, &account, &(got, presence), &secret, &ciphertext);
         }
     }
 }

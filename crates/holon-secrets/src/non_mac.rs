@@ -35,7 +35,14 @@ mod keyring_backend {
         }
 
         fn load(&self, account: &str) -> Result<Option<Vec<u8>>> {
-            keyring_load(&self.service, account, self.entry(account)?.get_secret())
+            // Secret Service and Windows give `NoEntry` only when no item
+            // matches, so the read alone says the entry is absent.
+            keyring_load(
+                &self.service,
+                account,
+                self.entry(account)?.get_secret(),
+                || Err(keyring_core::Error::NoEntry),
+            )
         }
 
         fn delete(&self, account: &str) -> Result<()> {
@@ -96,7 +103,12 @@ mod android_backend {
         }
 
         fn load(&self, account: &str) -> Result<Option<Vec<u8>>> {
-            keyring_load(&self.service, account, self.entry(account)?.get_secret())
+            // The store reads a stored value that is not base64 as `NoEntry`;
+            // `get_credential` asks `SharedPreferences.contains` instead.
+            let entry = self.entry(account)?;
+            keyring_load(&self.service, account, entry.get_secret(), || {
+                entry.get_credential().map(|_| ())
+            })
         }
 
         fn delete(&self, account: &str) -> Result<()> {
