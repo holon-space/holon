@@ -247,7 +247,12 @@ impl Disclosures {
 
 impl holon_filesystem::WritebackDisclosure for Disclosures {
     fn writeback_degraded(&self, _: &str) {}
-    fn writeback_stalled(&self, _: &std::path::Path, _: &str) {}
+    fn writeback_stalled(&self, path: &std::path::Path, detail: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("stalled {}: {detail}", path.display()));
+    }
     fn writeback_resumed(&self, _: &std::path::Path) {}
     fn ingest_refused(&self, path: &std::path::Path, _: &str, _: &str) {
         self.0
@@ -401,6 +406,21 @@ impl Vault {
         self.store.lock().unwrap().insert(block.id.clone(), block);
     }
 
+    /// A new controller over the same files and store, as after a restart: the
+    /// controller's memory and its write-back net start empty.
+    pub fn restart(&self) -> holon_filesystem::FileSyncController {
+        let ordering = ApplyingOrdering {
+            store: self.store.clone(),
+            children: self.children.clone(),
+        };
+        let root = self
+            .path
+            .parent()
+            .expect("the vault file lies in its root")
+            .to_path_buf();
+        controller_over(root, &self.docs, ordering, self.disclosures.clone()).0
+    }
+
     /// Delete `id` from the store and the page registry.
     pub fn forget(&self, id: &EntityUri) {
         self.docs.by_id.lock().unwrap().remove(id);
@@ -464,19 +484,32 @@ fn parts_at(
     let store = ordering.store.clone();
     let children = ordering.children.clone();
     let disclosures = Arc::new(Disclosures::default());
+    let (controller, net) = controller_over(root, docs, ordering, disclosures.clone());
+    (controller, store, children, disclosures, net)
+}
+
+fn controller_over(
+    root: std::path::PathBuf,
+    docs: &PageStore,
+    ordering: ApplyingOrdering,
+    disclosures: Arc<Disclosures>,
+) -> (holon_filesystem::FileSyncController, holon_net_shell::Shell) {
     let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
         .expect("the write-back net loads");
     let controller = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone(), children.clone())),
+        Arc::new(StoreReader(
+            ordering.store.clone(),
+            ordering.children.clone(),
+        )),
         Arc::new(docs.clone()),
         root,
         Arc::new(ordering),
         Arc::new(RealFileSystem),
         std::sync::Arc::new(holon_api::SystemClock),
     )
-    .with_writeback_disclosure(disclosures.clone())
+    .with_writeback_disclosure(disclosures)
     .with_writeback_net(net.clone());
-    (controller, store, children, disclosures, net)
+    (controller, net)
 }
 
 /// The controller's initial scan as the file-sync task runs it: initialize, the

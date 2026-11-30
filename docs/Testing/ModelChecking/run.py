@@ -142,6 +142,16 @@ WORK_RUNTIME = {
         "OthersKeepWritingOnFailedLoad": ("PROPERTY", False, "property"),
         "NeverLiveDisclosed": ("INVARIANT", True, "witness of OthersKeepWritingOnFailedLoad"),
     },
+    "ShareBootWriteback_base_today_fails": {
+        "EditsUnderMountReachDisk": ("PROPERTY", True, "replay of a design whose boot scan skips a "
+                                     "registered mount file and gives its document no Base, so the "
+                                     "edits under the mount never reach disk (bugfunnel "
+                                     "2026-11-30-page-share-edits-lost-after-restart)"),
+    },
+    "ShareBootWriteback_base_fixed_holds": {
+        "EditsUnderMountReachDisk": ("PROPERTY", False, "property"),
+        "NeverEditWrittenAfterBootOverMount": ("INVARIANT", True, "witness of EditsUnderMountReachDisk"),
+    },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).

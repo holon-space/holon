@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use holon_api::EntityUri;
 use holon_api::Value;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
@@ -130,4 +131,40 @@ pub(crate) fn any_page_edit(pages: usize) -> impl Strategy<Value = PageEdit> {
             PageEdit::Content { page }
         }
     })
+}
+
+/// Each of `pages` has an org file equal to the write-back render of its
+/// document; `shared` labels the shared pages in the failure.
+pub(crate) async fn files_match_store(
+    env: &TestEnvironment,
+    pages: impl IntoIterator<Item = usize>,
+    shared: impl Fn(usize) -> bool,
+) -> Result<(), String> {
+    let renderer = env
+        .injector()
+        .expect("a started session has an injector")
+        .resolve::<holon_filesystem::WritebackRenderer>();
+    for n in pages {
+        let (file, _) = page_file(n);
+        let path = env.org_file_path(&file);
+        let disk = env
+            .org_fs
+            .read_to_string(&path)
+            .await
+            .map_err(|e| format!("read {file}: {e}"))?;
+        let doc = EntityUri::parse(&format!("block:{}", page_id(n)))
+            .map_err(|e| format!("page uri of {file}: {e:#}"))?;
+        let rendered = renderer
+            .render_document(&doc, &path)
+            .await
+            .map_err(|e| format!("render {doc}: {e:#}"))?;
+        let role = if shared(n) { " (shared)" } else { "" };
+        if rendered.text != disk {
+            return Err(format!(
+                "{file}{role} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
+                rendered.text
+            ));
+        }
+    }
+    Ok(())
 }

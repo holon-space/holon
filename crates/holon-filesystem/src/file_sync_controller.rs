@@ -10,7 +10,8 @@
 //! - `last_projection`: the text of each file's `Base`, the merge base of the
 //!   next ingest. No ingest is skipped because the bytes equal it: Holon's own
 //!   write leaves `OnDisk` at `Base`, so it enables nothing. A registered mount
-//!   file is outside the net; `mount_skipped` is its echo record.
+//!   file is never ingested: its skipped text is its `Base`, and
+//!   `mount_skipped` is its echo record.
 //!
 //! The controller runs on a single task via `tokio::select!`, so
 //! `on_file_changed`, `on_block_changed` and the net's effects are
@@ -1129,8 +1130,8 @@ pub struct FileSyncController {
     /// Documents whose ingest owes a normalization write: their next `Base`
     /// records the `INGESTED` authority.
     write_owed: HashSet<EntityUri>,
-    /// The text the mount guard last skipped per registered mount file. Such a
-    /// file is outside the write-back net, so this is its only echo record.
+    /// The text the mount guard last skipped per registered mount file: its
+    /// echo record, since such a file is never ingested.
     mount_skipped: HashMap<CanonicalPath, String>,
     /// The outcome of the last net ingest of each document, for the
     /// [`on_file_changed`](Self::on_file_changed) that asked for it.
@@ -5424,8 +5425,13 @@ impl FileSyncController {
                      (converges over iroh); the org file is a one-way projection sink, so \
                      re-ingesting it would duplicate the shared blocks into the global doc."
                 );
+                // The skipped text is the file's write-back Base, as an
+                // ingest's text is: edits under the mount then write the file.
+                let canonical = CanonicalPath::new(path);
+                self.last_projection
+                    .insert(canonical.clone(), disk_content.to_string());
                 self.mount_skipped
-                    .insert(CanonicalPath::new(path), disk_content.to_string());
+                    .insert(canonical, disk_content.to_string());
                 Ok(true)
             }
         }

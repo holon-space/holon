@@ -6859,6 +6859,62 @@ mod tests {
         backend.advertiser_for_test().close_all().await;
     }
 
+    /// A page share registers the page's own id as a mount on the sharing and
+    /// on the accepting device, so the org boot scan skips the page's file on
+    /// both and their write-back must take the same path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_page_share_registers_the_page_as_a_mount_on_both_devices() {
+        let (backend_a, _dir_a) = make_backend();
+        let (backend_b, _dir_b) = make_backend();
+        seed_page(&backend_a, "root-a", None, "Root A").await;
+        seed_page(&backend_a, "shared-page", Some("root-a"), "My Shared Page").await;
+        seed_block(&backend_a, "p-child", Some("shared-page"), "Child under P").await;
+        seed_page(&backend_b, "root-b", None, "Root B").await;
+        for (side, backend) in [("sharer", &backend_a), ("receiver", &backend_b)] {
+            assert!(
+                !backend
+                    .is_registered_mount("block:shared-page")
+                    .await
+                    .unwrap(),
+                "the {side} registers the page as a mount before any share"
+            );
+        }
+
+        let resp = backend_a
+            .share_subtree("block:shared-page", "none".into())
+            .await
+            .unwrap();
+        let ticket = match resp.response.unwrap() {
+            Value::String(s) => serde_json::from_str::<serde_json::Value>(&s).unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            o => panic!("unexpected: {o:?}"),
+        };
+        backend_b
+            .accept_shared_subtree("block:root-b", ticket)
+            .await
+            .unwrap();
+
+        for (side, backend) in [("sharer", &backend_a), ("receiver", &backend_b)] {
+            assert!(
+                backend
+                    .is_registered_mount("block:shared-page")
+                    .await
+                    .unwrap(),
+                "the {side} does not register the shared page as a mount"
+            );
+        }
+        assert!(
+            !backend_b.is_registered_mount("block:root-b").await.unwrap(),
+            "the page the share hangs under is not a mount"
+        );
+
+        backend_a.advertiser_for_test().close_all().await;
+        backend_b.advertiser_for_test().close_all().await;
+    }
+
     /// The row a page share projects for its page: P's own id, title and Page
     /// tag, placed under `parent`.
     fn assert_page_row(sql: &RecordingSqlOps, id: &str, title: &str, parent: &str) {

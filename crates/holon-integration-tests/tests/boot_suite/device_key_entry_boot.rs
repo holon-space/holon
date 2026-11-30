@@ -35,8 +35,10 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
 use super::share_boot_fixtures::block_id;
+use super::share_boot_fixtures::files_match_store;
 use super::share_boot_fixtures::page_file;
 use super::share_boot_fixtures::share;
+use super::share_boot_fixtures::text_on_disk;
 
 const PAGES: usize = 3;
 const BOOT_MILLIS: i64 = 1_790_000_000_000;
@@ -432,7 +434,8 @@ async fn boot_twice(
         "page blocks {rows_after:?} after the second boot, {rows_before:?} before"
     );
 
-    // An edit to a shared block reaches SQL whatever the key state.
+    // An edit to a shared block reaches SQL and the org files whatever the
+    // key state.
     for i in 0..case.edits {
         let content = format!("edit {i}");
         env.update_block_content(&block_id(0), &content)
@@ -445,6 +448,12 @@ async fn boot_twice(
                 .any(|(id, c)| id.contains(&block_id(0)) && c.contains(&content)),
             "edit {i} is not in SQL: {rows:?}"
         );
+        files_match_store(&env, 0..PAGES, |n| n < case.shares)
+            .await
+            .map_err(|e| format!("edit {i}: {e}"))?;
+        text_on_disk(&env, &content)
+            .await
+            .map_err(|e| format!("edit {i}: {e}"))?;
     }
 
     let has_key = matches!(

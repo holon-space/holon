@@ -290,18 +290,40 @@ impl FileSyncController {
         let result = match &outcome {
             Ok(IngestOutcome::Ingested) => {
                 let hash = hash_of(self.last_projection.get(&home).map(String::as_str));
-                // A deleted file cascades its document away: nothing is owed.
-                let authority = if self.write_owed.remove(doc) {
-                    wn::INGESTED
-                } else if hash == wn::ABSENT {
-                    field(input, "authority")
+                let unbased = if hash == wn::ABSENT {
+                    self.read_if_present(&path).await.map(|disk| disk.is_some())
                 } else {
-                    field(input, "base_authority")
+                    Ok(false)
                 };
-                EffectResult::Done(vec![
-                    base(subject, &hash, authority),
-                    on_disk(subject, &hash),
-                ])
+                match unbased {
+                    Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+                    // An ABSENT Base reads as a deleted file; a file that is
+                    // there would never be written again.
+                    Ok(true) => {
+                        let cause = format!(
+                            "the write-back of {doc} cannot start: {} is on disk but Holon \
+                             holds no Base for it, so edits under {doc} do not reach the file",
+                            path.display()
+                        );
+                        self.disclose_stall(doc, &path, &cause);
+                        EffectResult::Failed(Cause::retryable(cause))
+                    }
+                    Ok(false) => {
+                        // A deleted file cascades its document away: nothing is
+                        // owed.
+                        let authority = if self.write_owed.remove(doc) {
+                            wn::INGESTED
+                        } else if hash == wn::ABSENT {
+                            field(input, "authority")
+                        } else {
+                            field(input, "base_authority")
+                        };
+                        EffectResult::Done(vec![
+                            base(subject, &hash, authority),
+                            on_disk(subject, &hash),
+                        ])
+                    }
+                }
             }
             Ok(IngestOutcome::RefusedEmptyFile) => EffectResult::Done(vec![output(
                 wn::REFUSED,

@@ -18,16 +18,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use holon_api::EntityUri;
 use holon_conditions::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
-use holon_filesystem::FileSystem as _;
 use holon_integration_tests::NextBoot;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
-use holon_integration_tests::pbt::known_reds::KnownReds;
-use holon_integration_tests::pbt::known_reds::Sample;
-use holon_integration_tests::pbt::known_reds::draw_sample;
 use holon_integration_tests::polling::Probe;
 use holon_integration_tests::polling::bus_wake;
 use holon_integration_tests::polling::wait_woken;
@@ -44,6 +39,7 @@ use super::share_boot_fixtures::any_release_point;
 use super::share_boot_fixtures::any_share_target;
 use super::share_boot_fixtures::block_id;
 use super::share_boot_fixtures::child_id;
+use super::share_boot_fixtures::files_match_store;
 use super::share_boot_fixtures::nested_page_file;
 use super::share_boot_fixtures::page_id;
 use super::share_boot_fixtures::share_id;
@@ -124,6 +120,11 @@ fn static_cases() -> Vec<Case> {
             edits: vec![PageEdit::Content { page: 0 }, PageEdit::Content { page: 1 }],
         }],
     };
+    let second_boot = Boot {
+        release: ReleasePoint::AtOnce,
+        fail_load: false,
+        edits: vec![PageEdit::Content { page: 0 }, PageEdit::Content { page: 1 }],
+    };
     vec![
         case(
             ShareTarget::Block,
@@ -139,12 +140,14 @@ fn static_cases() -> Vec<Case> {
         case(ShareTarget::Page, ReleasePoint::AtOnce, false),
         case(ShareTarget::Block, ReleasePoint::AtOnce, true),
         case(ShareTarget::Page, ReleasePoint::AtOnce, true),
+        // From the 2nd boot on, a block share's container file is a
+        // registered mount file at scan time.
+        Case {
+            boots: vec![second_boot.clone(), second_boot],
+            ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
+        },
     ]
 }
-
-/// Edits under a whole-page share do not reach its org file after a restart:
-/// the known-red row of that defect in `docs/Testing/KeystoneKnownReds.md`.
-const PAGE_SHARE_KNOWN_RED: &str = "share-boot-page-share-edit-lost-after-restart";
 
 macro_rules! check {
     ($cond:expr, $($fmt:tt)+) => {
@@ -248,37 +251,6 @@ async fn apply_edit(
     .map_err(|e| format!("boot {boot} edit {i} {edit:?}: {e:#}"))
 }
 
-/// Every page file but `skip` equals the write-back render of its document.
-async fn files_match_store(
-    env: &TestEnvironment,
-    shared: usize,
-    skip: Option<usize>,
-) -> Result<(), String> {
-    let renderer = injector(env).resolve::<holon_filesystem::WritebackRenderer>();
-    for n in (0..PAGES).filter(|n| Some(*n) != skip) {
-        let (file, _) = nested_page_file(n);
-        let path = env.org_file_path(&file);
-        let disk = env
-            .org_fs
-            .read_to_string(&path)
-            .await
-            .map_err(|e| format!("read {file}: {e}"))?;
-        let doc = EntityUri::parse(&format!("block:{}", page_id(n)))
-            .map_err(|e| format!("page uri of {file}: {e:#}"))?;
-        let rendered = renderer
-            .render_document(&doc, &path)
-            .await
-            .map_err(|e| format!("render {doc}: {e:#}"))?;
-        let role = if n == shared { " (shared)" } else { "" };
-        check!(
-            rendered.text == disk,
-            "{file}{role} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
-            rendered.text
-        );
-    }
-    Ok(())
-}
-
 async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), String> {
     let mut builder =
         TestEnvironmentBuilder::new().with_clock(Arc::new(holon_api::TestClock::new(BOOT_MILLIS)));
@@ -367,9 +339,11 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         } else {
             None
         };
-        files_match_store(&env, case.shared, skip)
-            .await
-            .map_err(|e| format!("boot {b} ({:?}): {e}", boot.release))?;
+        files_match_store(&env, (0..PAGES).filter(|n| Some(*n) != skip), |n| {
+            n == case.shared
+        })
+        .await
+        .map_err(|e| format!("boot {b} ({:?}): {e}", boot.release))?;
         for (n, (i, edit)) in accepted.iter().enumerate() {
             let rewritten_later = accepted[n + 1..].iter().any(|(_, later)| {
                 matches!(later, PageEdit::Content { .. })
@@ -436,49 +410,23 @@ fn init_tracing() {
 #[test]
 fn share_mount_boot_keeps_writeback_running() {
     init_tracing();
-    let known_reds = KnownReds::load().expect("known-reds registry");
-    // Every static case runs, so one red names all the shapes it hits. A
-    // whole-page share without a failed load is the registered known red; its
-    // reason is printed, never panicked with, so a novel failure cannot wear
-    // its words.
-    let mut failed = Vec::new();
-    for case in static_cases() {
-        let known_red = case.target == ShareTarget::Page && !case.boots[0].fail_load;
-        match (check_case(&case), known_red) {
-            (Ok(()), false) => {}
-            (Ok(()), true) => failed.push(format!(
-                "{case:?} passed: remove the known-red row {PAGE_SHARE_KNOWN_RED}, its defect is fixed"
-            )),
-            (Err(reason), true) if known_reds.classify(&reason) == Some(PAGE_SHARE_KNOWN_RED) => {
-                println!("KNOWN RED {PAGE_SHARE_KNOWN_RED}, as registered: {reason}");
-            }
-            (Err(reason), _) => failed.push(reason),
-        }
-    }
+    // Every static case runs, so one red names all the shapes it hits.
+    let failed: Vec<String> = static_cases()
+        .iter()
+        .filter_map(|case| check_case(case).err())
+        .collect();
     // The first line of the panic is the first failure's own line, which the
     // known-reds classifier reads as the signature.
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    let cases = 8;
-    let Sample {
-        runner,
-        result,
-        tally,
-    } = draw_sample(
-        ProptestConfig::with_cases(cases),
-        &any_case(),
-        &known_reds,
-        |case| {
-            if let Err(reason) = check_case(&case) {
-                panic!("{reason}");
-            }
-        },
-    );
-    eprint!("{}", tally.disclose(cases));
-    if let Err(e) = result {
-        panic!("{e}\n{runner}");
-    }
-    if let Err(breach) = tally.check_floor(cases) {
-        panic!("{breach}");
+    if let Err(e) = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&any_case(), |case| {
+        check_case(&case).map_err(proptest::test_runner::TestCaseError::fail)
+    }) {
+        panic!("{e}");
     }
 }

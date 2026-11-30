@@ -1,5 +1,6 @@
 mod a_deleted_page_leaves_no_file;
 mod a_lagging_page_registry_keeps_the_page_header;
+mod a_registered_mount_file_takes_edits_after_boot;
 mod a_retracted_page_root_keeps_the_page_header;
 mod a_vanished_file_asks_no_bulk_pass;
 mod asset_seed_header_pass_cost;
