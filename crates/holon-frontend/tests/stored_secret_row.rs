@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use holon_frontend::preferences::PrefKey;
+use holon_frontend::preferences::SecretCustody;
 use holon_frontend::preferences::preferences_to_rows;
 use holon_frontend::theme::ThemeRegistry;
 
@@ -34,7 +35,7 @@ fn rows_with(
 ) -> HashMap<String, holon_api::Value> {
     let registry = ThemeRegistry::load(None);
     let defs = holon_frontend::preferences::define_preferences(&registry);
-    let rows = preferences_to_rows(&defs, current, &HashSet::new(), stored);
+    let rows = preferences_to_rows(&defs, current, &HashSet::new(), &custody(stored));
     rows.into_iter()
         .find(|r| {
             r.get("key")
@@ -42,6 +43,13 @@ fn rows_with(
                 .is_some_and(|k| k == SECRET_KEY)
         })
         .expect("the Todoist API key is a settings row")
+}
+
+fn custody(stored: &HashSet<PrefKey>) -> HashMap<PrefKey, SecretCustody> {
+    stored
+        .iter()
+        .map(|k| (k.clone(), SecretCustody::Stored))
+        .collect()
 }
 
 fn stored_flag(row: &HashMap<String, holon_api::Value>) -> bool {
@@ -115,7 +123,7 @@ fn an_ordinary_preference_never_reports_itself_stored() {
     let registry = ThemeRegistry::load(None);
     let defs = holon_frontend::preferences::define_preferences(&registry);
     let stored = HashSet::from([PrefKey::new("ui.theme")]);
-    let rows = preferences_to_rows(&defs, &HashMap::new(), &HashSet::new(), &stored);
+    let rows = preferences_to_rows(&defs, &HashMap::new(), &HashSet::new(), &custody(&stored));
     let theme = rows
         .into_iter()
         .find(|r| {

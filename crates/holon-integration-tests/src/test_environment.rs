@@ -62,20 +62,56 @@ use tokio::sync::RwLock;
 /// targets long before it.
 const SETTLE_HANG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Give `session` an in-memory secret store, so its secret writes have
-/// somewhere to go.
+/// Give `session` a secret store, so its secret writes have somewhere to go:
+/// `store` when the caller chose one, else a fresh in-memory store.
 ///
 /// Called at EVERY point a test session is latched, so no individual test has
 /// to remember. Without it a `set_preference` on a secret key has nowhere to
 /// land: a test binary never calls `grant_login_keychain`, so the platform
 /// store refuses every operation instead of filing the value in the developer's
-/// login keychain.
-pub(crate) fn bind_test_secret_store(session: &FrontendSession) {
+/// login keychain. It also arms [`fail_exit_on_machine_keychain_attempts`].
+pub(crate) fn bind_test_secret_store(
+    session: &FrontendSession,
+    store: Option<std::sync::Arc<dyn holon_secrets::KeychainStore>>,
+) {
+    fail_exit_on_machine_keychain_attempts();
     // Already-injected is fine: a test that seeded its own store before
     // latching keeps it.
-    let _ = session.use_secret_store(std::sync::Arc::new(
-        holon_secrets::InMemoryKeychainStore::new(),
-    ));
+    let _ = session.use_secret_store(
+        store.unwrap_or_else(|| std::sync::Arc::new(holon_secrets::InMemoryKeychainStore::new())),
+    );
+}
+
+/// Make this process exit non-zero if it asked the machine's keychain for
+/// anything, checked when the process exits.
+///
+/// At exit rather than in a `Drop`: the windowed tests `mem::forget` their
+/// session bundle, so no drop of it ever runs. A session that missed its store
+/// binding reaches the platform store, which refuses and counts the attempt.
+fn fail_exit_on_machine_keychain_attempts() {
+    extern "C" fn check() {
+        let attempts = holon_secrets::machine_keychain_attempts();
+        if attempts != 0 {
+            eprintln!(
+                "[test harness] this test process asked the machine's keychain {attempts} \
+                 time(s): a session reached the platform store instead of the store the harness \
+                 binds"
+            );
+            // SAFETY: `_exit` ends the process without running further exit
+            // handlers, which is the point: the exit code must be the failure.
+            unsafe { libc::_exit(101) };
+        }
+    }
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        // SAFETY: `check` is a plain `extern "C" fn()` that touches only an
+        // atomic and stderr.
+        let rc = unsafe { libc::atexit(check) };
+        assert_eq!(
+            rc, 0,
+            "atexit could not register the machine-keychain check"
+        );
+    });
 }
 
 /// Build a pre-filled `OnceCell` for a struct literal. Infallible: the cell is
@@ -589,7 +625,7 @@ impl TestEnvironmentBuilder {
             org_emitted,
             org_scanned_through: Cell::new(org_scanned_through),
             session: filled_once_cell({
-                bind_test_secret_store(&session);
+                bind_test_secret_store(&session, None);
                 session
             }),
             injector: filled_once_cell(injector),
@@ -1597,7 +1633,7 @@ impl TestEnvironment {
     /// Latch a build-once session field via `&self`. Fail-loud if already set
     /// (would mean `start_app` ran twice without an intervening `stop_app`).
     fn latch_session(&self, value: Arc<FrontendSession>) {
-        bind_test_secret_store(&value);
+        bind_test_secret_store(&value, None);
         self.session
             .set(value)
             .unwrap_or_else(|_| panic!("session already latched (start_app ran twice?)"));

@@ -72,6 +72,9 @@ holon_macros::widget_builder! {
         if let Some(options) = row.get("options").cloned() {
             data.insert("options".into(), options);
         }
+        if let Some(cause) = row.get("secret_unreadable").cloned() {
+            data.insert("secret_unreadable".into(), cause);
+        }
 
         ViewModel::element("pref_field", Arc::new(data), children)
     }

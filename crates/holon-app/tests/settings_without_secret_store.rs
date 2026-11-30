@@ -1,8 +1,8 @@
 //! Settings renders on a process that may not use the OS keychain and was
 //! handed no secret store, and says that it cannot read the store.
 //!
-//! An Android or iOS build never granted the keychain, so opening Settings
-//! crashed the app (#1585). The session must bind the platform store anyway:
+//! A session can boot without the keychain grant and without an injected
+//! store. Settings must render anyway: the session binds the platform store,
 //! that store refuses every operation in an ungranted process, and the refusal
 //! is what Settings shows.
 //!

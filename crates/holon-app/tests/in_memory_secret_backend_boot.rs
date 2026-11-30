@@ -41,7 +41,9 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
         .expect("build test runtime")
 }
 
-pub(crate) async fn boot(dir: &std::path::Path) -> (Arc<holon_frontend::FrontendSession>, Arc<ConditionBus>) {
+pub(crate) async fn boot(
+    dir: &std::path::Path,
+) -> (Arc<holon_frontend::FrontendSession>, Arc<ConditionBus>) {
     let holon_config = HolonConfig {
         db_path: Some(dir.join("secrets.db")),
         vault: VaultConfig {

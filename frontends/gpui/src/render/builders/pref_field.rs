@@ -25,6 +25,9 @@ const SECRET_MASK: &str = "••••••••";
 /// where, without showing it.
 const SECRET_STORED: &str = "•••••••• Stored in the keychain";
 
+/// The note on a secret row whose store refused the read, before the cause.
+const SECRET_UNREADABLE: &str = "Can't read the keychain, so this shows as not set";
+
 fn dispatch_set_preference(services: &Arc<dyn BuilderServices>, key: &str, value: Value) {
     services.dispatch_intent(OperationIntent::new(
         "preferences".into(),
@@ -74,6 +77,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
     let requires_restart = node.prop_bool("requires_restart").unwrap_or(false);
     let locked = node.prop_bool("locked").unwrap_or(false);
     let secret_stored = node.prop_bool("secret_stored").unwrap_or(false);
+    let secret_unreadable = node.prop_str("secret_unreadable").map(|s| s.to_string());
     let options: Vec<Value> = match node.props.lock_ref().get("options") {
         Some(Value::Array(arr)) => arr.clone(),
         _ => vec![],
@@ -125,6 +129,22 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
                 .text_xs()
                 .text_color(tc(ctx, |t| t.warning))
                 .child("Requires restart"),
+        );
+    }
+    if let Some(cause) = secret_unreadable {
+        let note = format!("{SECRET_UNREADABLE}: {cause}");
+        label_col = label_col.child(
+            TransparentTracker::new(
+                format!("pref-note-{key}"),
+                "pref_field_note",
+                ctx.bounds_registry.clone(),
+                div()
+                    .text_xs()
+                    .text_color(tc(ctx, |t| t.danger))
+                    .child(note.clone())
+                    .into_any_element(),
+            )
+            .with_displayed_text(note),
         );
     }
 

@@ -26,6 +26,7 @@ mod render_spec_context_id;
 mod repeated_builder_panic_is_reported_once;
 mod row_id_boundary;
 mod secret_account_collisions;
+mod secret_custody_rows;
 mod secret_preference_storage;
 mod settings_secret_field_render;
 mod shipped_profile_render;

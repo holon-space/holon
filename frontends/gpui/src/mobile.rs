@@ -332,6 +332,10 @@ fn ios_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn gpui_ios_register_app() {
+    // ALLOW(login_keychain_grant_callers): a shipped entry point. This process
+    // is a user's installed app, so it may hold the user's credentials, and
+    // nothing below reaches the platform keychain without the grant.
+    holon_secrets::grant_login_keychain();
     // Route `tracing` to BOTH stderr and Apple's unified logging (os_log). iOS
     // installed no subscriber, so every `tracing::{error,warn,info,debug}!` —
     // including the `dispatch_intent_chain` failure logs that explain why an
@@ -380,6 +384,10 @@ pub fn ios_main() {
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
+    // ALLOW(login_keychain_grant_callers): a shipped entry point. This process
+    // is a user's installed app, so it may hold the user's credentials, and
+    // nothing below reaches the platform keychain without the grant.
+    holon_secrets::grant_login_keychain();
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)

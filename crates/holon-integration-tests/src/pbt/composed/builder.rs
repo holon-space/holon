@@ -184,6 +184,7 @@ pub async fn compose_sut_windowed_base(set: &ComponentSet, resolver: &IdResolver
         None,
         IntegrationConnectTiming::Instant,
         &BootFault::None,
+        None,
     )
     .await
 }
@@ -209,6 +210,29 @@ pub async fn compose_sut_windowed_base_seeded(
         None,
         IntegrationConnectTiming::Instant,
         &BootFault::None,
+        None,
+    )
+    .await
+}
+
+/// [`compose_sut_windowed_base_seeded`] with no seed, whose session is bound to
+/// `secret_store` instead of the harness's fresh in-memory store.
+pub async fn compose_sut_windowed_base_with_secret_store(
+    set: &ComponentSet,
+    resolver: &IdResolver,
+    secret_store: Arc<dyn holon_secrets::KeychainStore>,
+) -> ComposedSut {
+    compose_sut_seeded_impl(
+        set,
+        resolver,
+        &[],
+        &[],
+        DriverPlacement::Deferred,
+        None,
+        None,
+        IntegrationConnectTiming::Instant,
+        &BootFault::None,
+        Some(secret_store),
     )
     .await
 }
@@ -251,6 +275,7 @@ pub async fn compose_sut_seeded(
         None,
         IntegrationConnectTiming::Instant,
         &BootFault::None,
+        None,
     )
     .await
 }
@@ -276,6 +301,7 @@ pub async fn compose_sut_seeded_with_peer_id(
         None,
         IntegrationConnectTiming::Instant,
         &BootFault::None,
+        None,
     )
     .await
 }
@@ -302,6 +328,7 @@ pub async fn compose_sut_keystone(
         None,
         connect,
         boot_fault,
+        None,
     )
     .await
 }
@@ -333,6 +360,7 @@ pub async fn compose_sut_over_existing(
         Some(frontend),
         IntegrationConnectTiming::Instant,
         &BootFault::None,
+        None,
     )
     .await
 }
@@ -358,6 +386,7 @@ async fn compose_sut_seeded_impl(
     existing_frontend: Option<Arc<HeadlessFrontendComponent>>,
     connect: IntegrationConnectTiming,
     boot_fault: &BootFault,
+    secret_store: Option<Arc<dyn holon_secrets::KeychainStore>>,
 ) -> ComposedSut {
     assert!(
         existing_frontend.is_none() || (frontend_seed_org.is_empty() && seed_tree.is_empty()),
@@ -463,6 +492,7 @@ async fn compose_sut_seeded_impl(
                     peer_id,
                     connect,
                     boot_fault,
+                    secret_store,
                 )
                 .await,
             ),

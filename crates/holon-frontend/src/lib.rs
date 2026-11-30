@@ -716,19 +716,8 @@ impl<T> FrontendSession<T> {
     /// seed through [`Self::seed_secret_for_test`] and read presence through
     /// [`Self::secret_is_stored`].
     fn secret_store(&self) -> &Arc<dyn holon_secrets::KeychainStore> {
-        if let Some(store) = self.secret_store.get() {
-            return store;
-        }
-        // Binding here would reach the machine's REAL login keychain. A test
-        // that does so writes credentials into the developer's keychain and
-        // leaves them there, silently. Only a production `main` grants the
-        // keychain, so forgetting to inject is a loud stop everywhere else.
-        assert!(
-            !platform_keychain_forbidden(),
-            "[FrontendSession] this process refuses the OS keychain, and this session had no \
-             secret store injected. Call `FrontendSession::use_secret_store` before the first \
-             settings render or secret write; a test fixture normally does it for you."
-        );
+        // In a process without the keychain grant the platform store refuses
+        // every operation, and Settings shows that refusal.
         self.secret_store.get_or_init(|| {
             holon_secrets::platform_keychain(holon_secrets::INTEGRATION_SECRET_SERVICE).into()
         })
@@ -792,30 +781,9 @@ impl<T> FrontendSession<T> {
         Ok(found.is_some_and(|v| !v.is_empty()))
     }
 
-    /// The secret preferences this profile actually holds a value for.
-    ///
-    /// A keychain read that FAILS is disclosed and counted as absent: the row
-    /// then reads "Not set", which is the honest answer when the store cannot
-    /// be read, and the warning says why. Claiming "stored" on a failed read
-    /// would be the worse lie.
-    fn stored_secret_keys(&self) -> HashSet<preferences::PrefKey> {
-        let store = self.secret_store();
-        preferences::secret_keys(&self.preference_defs)
-            .into_iter()
-            .filter(|key| {
-                let account = integration_vars::normalize_var_name(key.as_str());
-                match store.load(&account) {
-                    Ok(found) => found.is_some_and(|v| !v.is_empty()),
-                    Err(e) => {
-                        tracing::warn!(
-                            "[FrontendSession] could not read '{key}' from the keychain ({e:#}); \
-                             its settings row will read as not set"
-                        );
-                        false
-                    }
-                }
-            })
-            .collect()
+    /// What this session's secret store says about each secret preference.
+    fn secret_custody(&self) -> HashMap<preferences::PrefKey, preferences::SecretCustody> {
+        preferences::secret_custody(&self.preference_defs, self.secret_store().as_ref())
     }
 
     /// Generate the render data for the preferences UI.
@@ -839,13 +807,9 @@ impl<T> FrontendSession<T> {
         // Which credentials are actually held. A secret written to the
         // keychain is absent from `current`, so without this the row would
         // read "Not set" about a value that is in force.
-        let stored_secrets = self.stored_secret_keys();
-        let rows = preferences::preferences_to_rows(
-            &self.preference_defs,
-            &current,
-            &locked,
-            &stored_secrets,
-        );
+        let secrets = self.secret_custody();
+        let rows =
+            preferences::preferences_to_rows(&self.preference_defs, &current, &locked, &secrets);
         (expr, rows.into_iter().map(Arc::new).collect())
     }
 

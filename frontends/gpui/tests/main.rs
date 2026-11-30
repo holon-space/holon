@@ -95,6 +95,7 @@ mod settings_introduced_row_fits_windowed;
 mod settings_seeded_secret_windowed;
 mod settings_setup_column_wraps_windowed;
 mod settings_stored_secret_windowed;
+mod settings_unreadable_secret_store_windowed;
 mod settle_waits_for_condition_bridge_windowed;
 #[cfg(feature = "pbt")]
 mod settle_waits_for_late_row_bridge;

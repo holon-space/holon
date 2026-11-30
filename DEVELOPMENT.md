@@ -833,8 +833,9 @@ reproduce and to re-check once that harness gap closes.
 
 A process reaches the macOS login keychain (or Credential Manager, or the Secret
 Service) only after a production `main` calls
-`holon_secrets::grant_login_keychain`. The three native frontends and the
-`holon_secret` CLI do; nothing else can. Every other process — every test
+`holon_secrets::grant_login_keychain`. The three native frontends, the Android
+and iOS entry points of the GPUI app, and the `holon_secret` CLI do; nothing
+else can. Every other process — every test
 binary, every PBT harness — is refused at the operation with an error naming the
 service and account it tried.
 

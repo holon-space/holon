@@ -2059,6 +2059,7 @@ impl ReactiveViewModel {
                     "locked",
                     "options",
                     "secret_stored",
+                    "secret_unreadable",
                 ] {
                     if let Some(v) = data.get(key) {
                         props.insert(key.to_string(), v.clone());

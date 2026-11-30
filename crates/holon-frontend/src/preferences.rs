@@ -518,6 +518,36 @@ pub fn toml_to_api_value(v: &toml::Value) -> holon_api::Value {
     }
 }
 
+/// What the secret store says about one secret preference. A key the store
+/// holds nothing for is absent from the map rather than a third variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretCustody {
+    Stored,
+    /// The store refused the read; the cause is shown on the settings row.
+    Unreadable(String),
+}
+
+/// Ask `store` about every secret preference in `defs`.
+///
+/// A failed read is kept with its cause rather than counted as absent, so the
+/// settings row can say the store is unreadable instead of a plain "Not set".
+pub fn secret_custody(
+    defs: &[PreferenceDef],
+    store: &dyn holon_secrets::KeychainStore,
+) -> HashMap<PrefKey, SecretCustody> {
+    secret_keys(defs)
+        .into_iter()
+        .filter_map(|key| {
+            let account = crate::integration_vars::normalize_var_name(key.as_str());
+            match store.load(&account) {
+                Ok(Some(v)) if !v.is_empty() => Some((key, SecretCustody::Stored)),
+                Ok(_) => None,
+                Err(e) => Some((key, SecretCustody::Unreadable(format!("{e:#}")))),
+            }
+        })
+        .collect()
+}
+
 /// Generate render data rows from preference definitions and current values.
 ///
 /// Each row represents one preference field with columns:
@@ -535,7 +565,7 @@ pub fn preferences_to_rows(
     defs: &[PreferenceDef],
     current: &HashMap<PrefKey, toml::Value>,
     locked: &HashSet<PrefKey>,
-    stored_secrets: &HashSet<PrefKey>,
+    secrets: &HashMap<PrefKey, SecretCustody>,
 ) -> Vec<HashMap<String, holon_api::Value>> {
     defs.iter()
         .map(|def| {
@@ -570,13 +600,13 @@ pub fn preferences_to_rows(
             // otherwise moving secrets into the keychain makes every
             // configured integration read as unconfigured.
             let secret_stored = matches!(def.pref_type, PrefType::Secret)
-                && (stored_secrets.contains(&def.key)
+                && (secrets.get(&def.key) == Some(&SecretCustody::Stored)
                     || current
                         .get(&def.key)
                         .and_then(|v| v.as_str())
                         .is_some_and(|v| !v.is_empty()));
 
-            HashMap::from([
+            let mut row = HashMap::from([
                 (
                     "key".into(),
                     holon_api::Value::String(def.key.as_str().into()),
@@ -608,7 +638,14 @@ pub fn preferences_to_rows(
                     "locked".into(),
                     holon_api::Value::Boolean(locked.contains(&def.key)),
                 ),
-            ])
+            ]);
+            if let Some(SecretCustody::Unreadable(cause)) = secrets.get(&def.key) {
+                row.insert(
+                    "secret_unreadable".into(),
+                    holon_api::Value::String(cause.clone()),
+                );
+            }
+            row
         })
         .collect()
 }
@@ -815,7 +852,7 @@ mod tests {
             (name == "SHOPPING_LIST_URL")
                 .then(|| "https://shop.example/!abc123SYNTHETIClive/api".to_string())
         });
-        let rows = preferences_to_rows(&defs, &stale, &shadowed, &HashSet::new());
+        let rows = preferences_to_rows(&defs, &stale, &shadowed, &HashMap::new());
         let row = rows
             .iter()
             .find(|r| matches!(r.get("key"), Some(holon_api::Value::String(k)) if *k == *key.as_str()))
@@ -864,7 +901,7 @@ mod tests {
         let registry = ThemeRegistry::load(None);
         let defs = define_preferences(&registry);
         let empty: HashMap<PrefKey, toml::Value> = HashMap::new();
-        let rows = preferences_to_rows(&defs, &empty, &HashSet::new(), &HashSet::new());
+        let rows = preferences_to_rows(&defs, &empty, &HashSet::new(), &HashMap::new());
 
         assert_eq!(rows.len(), defs.len());
 
@@ -890,7 +927,7 @@ mod tests {
             PrefKey::new("ui.theme"),
             toml::Value::String("dracula".into()),
         )]);
-        let rows = preferences_to_rows(&defs, &overrides, &HashSet::new(), &HashSet::new());
+        let rows = preferences_to_rows(&defs, &overrides, &HashSet::new(), &HashMap::new());
 
         let theme_row = rows
             .iter()

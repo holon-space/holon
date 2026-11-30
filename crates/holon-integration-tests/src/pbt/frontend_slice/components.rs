@@ -365,6 +365,8 @@ struct BootParams {
     peer_id: Option<u64>,
     sidecar_yaml: Option<String>,
     timings: Arc<holon_api::Timings>,
+    /// The store the session is bound to instead of a fresh in-memory one.
+    secret_store: Option<Arc<dyn holon_secrets::KeychainStore>>,
 }
 
 /// What a reboot does while the vault is free: after the old session shut
@@ -917,6 +919,7 @@ impl HeadlessFrontendComponent {
         peer_id: Option<u64>,
         connect: IntegrationConnectTiming,
         boot_fault: &holon_pbt_core::BootFault,
+        secret_store: Option<Arc<dyn holon_secrets::KeychainStore>>,
     ) -> Self {
         Self::new_impl_with_leg(
             org_files,
@@ -929,6 +932,7 @@ impl HeadlessFrontendComponent {
             Some(connect),
             boot_fault,
             keystone_boot_timings(),
+            secret_store,
         )
         .await
     }
@@ -989,6 +993,7 @@ impl HeadlessFrontendComponent {
             None,
             &holon_pbt_core::BootFault::None,
             Default::default(),
+            None,
         )
         .await
     }
@@ -1005,6 +1010,7 @@ impl HeadlessFrontendComponent {
         connect: Option<IntegrationConnectTiming>,
         boot_fault: &holon_pbt_core::BootFault,
         timings: Arc<holon_api::Timings>,
+        secret_store: Option<Arc<dyn holon_secrets::KeychainStore>>,
     ) -> Self {
         assert!(
             loro_enabled || editor_leg == holon_pbt_core::EditorLeg::Dispatch,
@@ -1085,6 +1091,7 @@ impl HeadlessFrontendComponent {
             peer_id,
             sidecar_yaml: sidecar_yaml.map(str::to_string),
             timings,
+            secret_store,
         };
         Self::boot_over(store, boot_params, connect).await
     }
@@ -1225,6 +1232,7 @@ impl HeadlessFrontendComponent {
             peer_id,
             sidecar_yaml: None,
             timings: keystone_boot_timings(),
+            secret_store: None,
         };
         Self::boot_over(store, boot_params, Some(connect)).await
     }
@@ -1356,7 +1364,7 @@ impl HeadlessFrontendComponent {
         // Every session this crate boots gets an in-memory secret store and
         // forbids the OS-keychain fallback, so no test can reach the machine's
         // real keychain — see `test_environment::bind_test_secret_store`.
-        crate::test_environment::bind_test_secret_store(&session);
+        crate::test_environment::bind_test_secret_store(&session, params.secret_store.clone());
 
         // The cell leg wires the Loro-backed `BlockCellRegistry` into the
         // reactive engine, as the frontends' own `on_start` would; the dispatch
