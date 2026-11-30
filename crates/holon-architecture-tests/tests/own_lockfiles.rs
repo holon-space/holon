@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("repo root above crates/holon-architecture-tests")
-        .to_path_buf()
+    PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR at run time"),
+    )
+    .parent()
+    .and_then(|p| p.parent())
+    .expect("repo root above crates/holon-architecture-tests")
+    .to_path_buf()
 }
 
 /// The manifest dirs the gate's `just deny` checks with `--locked`.
