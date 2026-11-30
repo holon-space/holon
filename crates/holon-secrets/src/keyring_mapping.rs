@@ -338,8 +338,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The Keystore states the Android store reports (contract §3), checked
-    /// before the random cases.
     /// One fixed value of every `KeyringErrorSpec` variant.
     fn every_variant() -> Vec<KeyringErrorSpec> {
         vec![
@@ -375,6 +373,8 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The Keystore states the Android store reports (contract §3), checked
+    /// before the random cases.
     fn static_examples() -> Vec<(Got, Presence)> {
         let absent = Presence::Fails(KeyringErrorSpec::NoEntry);
         vec![
