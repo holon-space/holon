@@ -35,6 +35,7 @@ use holon_api::EntityUri;
 use holon_frontend::FrontendSession;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::render_epoch::UiCheck;
+use holon_frontend::render_epoch::UiWatermark;
 use holon_frontend::row_origin::Caret;
 
 use crate::search_ui::Hit;
@@ -87,6 +88,7 @@ async fn resolve_trail(
     view_moved: bool,
     last_view_root: Option<EntityUri>,
     session: &FrontendSession,
+    watermark: &UiWatermark,
 ) -> Result<Option<Resolved>, String> {
     let qe = session
         .query_engine()
@@ -96,10 +98,7 @@ async fn resolve_trail(
     // The view generation did not move, so the root cannot have either: skip
     // reading it and carry the last one forward.
     if let (false, Some(block)) = (view_moved, focused.clone()) {
-        let trail = qe
-            .breadcrumb_trail(&block)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+        let trail = caret_trail(qe.as_ref(), &block, watermark).await?;
         return Ok(Some(Resolved {
             source: block,
             trail,
@@ -117,15 +116,70 @@ async fn resolve_trail(
         (_, Some(root)) => root.clone(),
         (_, None) => return Ok(None),
     };
-    let trail = qe
-        .breadcrumb_trail(&source)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let trail = match focused.as_ref() == Some(&source) {
+        true => caret_trail(qe.as_ref(), &source, watermark).await?,
+        false => qe
+            .breadcrumb_trail(&source)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+    };
     Ok(Some(Resolved {
         source,
         trail,
         view_root: root,
     }))
+}
+
+/// How long the caret's block may stay without a path before the bar says so.
+/// A hang guard below the 60 s settle cap, not a wait: the retries end on
+/// engine progress.
+const CARET_PATH_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The trail of the block the caret names. The caret can move onto a block
+/// before the engine projects its row (a creation-slot birth seats the caret
+/// first), so a missing path is pending until the block's row landed and the
+/// engine is quiet; only then is it an error.
+async fn caret_trail(
+    qe: &dyn holon_api::QueryEngine,
+    block: &EntityUri,
+    watermark: &UiWatermark,
+) -> Result<Vec<holon_api::LinkCandidate>, String> {
+    let until = tokio::time::Instant::now() + CARET_PATH_HANG_GUARD;
+    loop {
+        // Subscribed before the read, so a row that lands after it still wakes
+        // us.
+        let progress = watermark.changed();
+        let missing = match qe.breadcrumb_trail(block).await {
+            Ok(trail) => return Ok(trail),
+            Err(e) => format!("{e:#}"),
+        };
+        let landed = qe
+            .block_content_by_id(block)
+            .await
+            .map_err(|e| format!("breadcrumb: read the row of {block}: {e:#}"))?
+            .is_some();
+        let quiet = watermark.operations_in_flight() == 0
+            && watermark.owed_deliveries().is_empty()
+            && watermark
+                .emitted()
+                .map_err(|e| format!("breadcrumb: {e:#}"))?
+                == watermark
+                    .routed()
+                    .map_err(|e| format!("breadcrumb: {e:#}"))?;
+        if landed && quiet {
+            return Err(missing);
+        }
+        if tokio::time::timeout_at(until, progress).await.is_err() {
+            return Err(format!(
+                "{missing} (still none {CARET_PATH_HANG_GUARD:?} after the caret moved onto it; \
+                 its row {})",
+                match landed {
+                    true => "exists",
+                    false => "never landed",
+                }
+            ));
+        }
+    }
 }
 
 /// Resolve the bar and pump it back into `state`. `caret_moved` says whether
@@ -144,12 +198,22 @@ pub fn resolve_breadcrumb(
     state: Entity<BreadcrumbState>,
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
+    watermark: Arc<UiWatermark>,
     owed: UiCheck,
 ) {
     let (tx, rx) = futures::channel::oneshot::channel::<Result<Option<Resolved>, String>>();
     rt_handle.spawn(async move {
-        let _ =
-            tx.send(resolve_trail(caret, caret_moved, view_moved, last_view_root, &session).await);
+        let _ = tx.send(
+            resolve_trail(
+                caret,
+                caret_moved,
+                view_moved,
+                last_view_root,
+                &session,
+                &watermark,
+            )
+            .await,
+        );
     });
 
     async_cx

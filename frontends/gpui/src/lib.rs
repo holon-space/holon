@@ -1118,6 +1118,7 @@ impl Render for HolonApp {
                     state,
                     wh,
                     &async_cx,
+                    self.ui_watermark.clone(),
                     self.ui_watermark.register_check("breadcrumb read", || true),
                 );
             }

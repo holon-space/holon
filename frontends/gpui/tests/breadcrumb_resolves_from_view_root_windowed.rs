@@ -879,3 +879,188 @@ fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
     pbt_harness::text_fit::assert_text_inside_window(&toast, PHONE_W, "the breadcrumb error toast");
 }
+
+/// How the caret reaches a block that the same gesture creates.
+#[derive(Debug, Clone, Copy)]
+enum Newborn {
+    /// The first keystroke on a creation slot births the block.
+    SlotKeystroke,
+    /// Enter in a row splits it; the caret moves to the new half.
+    EnterSplit,
+}
+
+fn path_of(env: &TestEnvironment, runtime: &tokio::runtime::Runtime, block: &EntityUri) -> bool {
+    let sql = format!(
+        "SELECT path FROM block_with_path WHERE id = '{}'",
+        block.to_string().replace('\'', "''")
+    );
+    !runtime
+        .block_on(env.query_sql(&sql))
+        .unwrap_or_else(|e| panic!("read the path row of {block}: {e:#}"))
+        .is_empty()
+}
+
+/// A block the caret names before its `block_with_path` row lands is pending,
+/// not broken: once the row exists, the bar shows that block's trail and no
+/// error (device finding D-1583-STICKY). Every gesture that seats the caret on
+/// a block it creates in the same step takes this order.
+///
+/// A fixed list, not a proptest: each case drives a real window (seconds per
+/// case), and the input space is the set of gestures that create the caret's
+/// block.
+#[test]
+fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
+    use holon_frontend::row_origin::Caret;
+
+    let assets: Arc<dyn AssetSource> = Arc::new(());
+    let mut app = HeadlessAppContext::with_platform(real_text_system(), assets, || {
+        gpui_platform::current_headless_renderer()
+    });
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let env = runtime
+        .block_on(async { TestEnvironment::new(runtime.clone()) })
+        .expect("test environment");
+    runtime.block_on(async { env.start_app(true).await.expect("start_app") });
+    let session = env.session_arc();
+    let engine = env
+        .reactive_engine
+        .get()
+        .cloned()
+        .expect("reactive engine after start_app");
+    let debug_services = env.debug_services().cloned().expect("debug services");
+    let bounds = BoundsRegistry::new();
+    let rebind = app
+        .update(|cx| {
+            launch_holon_window_rebindable(
+                session.clone(),
+                engine.clone(),
+                runtime.handle().clone(),
+                NavigationState::new(),
+                bounds.clone(),
+                Some(debug_services.clone()),
+                None,
+                "Holon-Breadcrumb-Newborn",
+                cx,
+            )
+        })
+        .expect("window opened");
+    pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), PHONE_W, PHONE_H);
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    runtime
+        .block_on(graft_displayed_text_tree(&env))
+        .expect("graft a page and navigate Main onto it");
+    runtime.block_on(env.settle());
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+
+    let interaction_tx = debug_services
+        .interaction_tx
+        .get()
+        .expect("interaction_tx set by the window interaction pump")
+        .clone();
+    let app_ptr: *const HeadlessAppContext = &app;
+    let driver = SimUserDriver::new(
+        app_ptr,
+        rebind.window(),
+        bounds.clone(),
+        engine.clone(),
+        runtime.handle().clone(),
+        interaction_tx,
+    );
+    let services: Arc<dyn BuilderServices> = engine.clone();
+
+    for gesture in [Newborn::SlotKeystroke, Newborn::EnterSplit] {
+        let label = format!("{gesture:?}");
+        let before = match gesture {
+            Newborn::SlotKeystroke => {
+                let leaf = EntityUri::block(TAPPED_ROW);
+                navigate_main_to(&services, &leaf);
+                runtime.block_on(env.settle());
+                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                let Caret::Slot(slot) = engine.ui_state().caret() else {
+                    panic!(
+                        "vacuity: {label}: Main on the empty {leaf} must seat the caret on its \
+                         creation slot; caret {:?}",
+                        engine.ui_state().caret()
+                    )
+                };
+                let before = engine.ui_state().focused_block();
+                runtime
+                    .block_on(driver.send_raw_keystroke("x", &[]))
+                    .unwrap_or_else(|e| panic!("{label}: type into the slot {slot}: {e:#}"));
+                before
+            }
+            Newborn::EnterSplit => {
+                let zoom = EntityUri::block(ZOOM_ROW);
+                navigate_main_to(&services, &zoom);
+                runtime.block_on(env.settle());
+                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                let row = tap_target(engine.ui_state().focused_block());
+                runtime
+                    .block_on(async { driver.click_entity(&row, "main").await })
+                    .unwrap_or_else(|e| panic!("{label}: tap {row}: {e:#}"));
+                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                let before = engine.ui_state().focused_block();
+                assert_eq!(
+                    before.as_ref(),
+                    Some(&row),
+                    "vacuity: {label}: the tap must put the caret in {row}"
+                );
+                runtime
+                    .block_on(driver.send_raw_keystroke("enter", &[]))
+                    .unwrap_or_else(|e| panic!("{label}: Enter in {row}: {e:#}"));
+                before
+            }
+        };
+        runtime.block_on(env.settle());
+        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+
+        let newborn = engine
+            .ui_state()
+            .focused_block()
+            .unwrap_or_else(|| panic!("vacuity: {label}: the gesture left no caret"));
+        assert_ne!(
+            Some(&newborn),
+            before.as_ref(),
+            "vacuity: {label}: the caret must move onto the block the gesture created"
+        );
+        assert!(
+            path_of(&env, &runtime, &newborn),
+            "{label}: {newborn} was created and the engine settled, but block_with_path has no \
+             row for it"
+        );
+        assert_no_error_text(&bounds, &format!("{label}, caret on the newborn {newborn}"));
+        let block = app.update(|cx| rebind.breadcrumb_block(cx));
+        assert_eq!(
+            block.as_ref(),
+            Some(&newborn),
+            "{label}: the bar must show the trail of the caret's newborn {newborn}; it shows \
+             {block:?}"
+        );
+    }
+
+    // The pending state ends: a caret block whose row never lands is an error.
+    let ghost = EntityUri::block(MISSING_ROOT);
+    holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(ghost.clone()));
+    runtime.block_on(env.settle());
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    let snap = holon_layout_testing::snapshot::snapshot_from_provider(&bounds);
+    let errors: Vec<&str> = snap
+        .entries
+        .iter()
+        .filter_map(|(_, info)| info.displayed_text.as_deref())
+        .filter(|text| text.starts_with("Breadcrumb unavailable"))
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains(MISSING_ROOT) && e.contains("never landed")),
+        "a caret on {ghost}, which has no row, must end in a painted error; errors {errors:?}"
+    );
+
+    drop(driver);
+    drop(rebind);
+    app.update(|cx| cx.shutdown());
+    app.run_until_parked();
+    std::mem::forget(app);
+    std::mem::forget(env);
+}
