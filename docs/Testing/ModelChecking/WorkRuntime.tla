@@ -73,18 +73,36 @@ Blocked(s) ==
   /\ Waiting[s] > 0
 \* Liveness: a blocked subject whose stall token a person acts on starts its
 \* job or stops being ready. A manual firing clears the subject's failure marks.
+\* Or it reaches the bound: at Waiting = 2, Bound stops the manual firing.
 BlockedResumes ==
+  \A s \in Subj :
+    (Blocked(s) /\ Stalled[s]) ~> (StartJob_running[s] \/ ~(Budget[s] /\ Cpu > 0 /\ ~Job[s]) \/ Waiting[s] = 2)
+\* Known false: the same at the bound, where Bound stops the manual firing.
+BlockedResumesAtBound ==
   \A s \in Subj : (Blocked(s) /\ Stalled[s]) ~> (StartJob_running[s] \/ ~(Budget[s] /\ Cpu > 0 /\ ~Job[s]))
 \* Witness: a subject gets blocked with its stall token.
 NeverBlocked == \A s \in Subj : ~(Blocked(s) /\ Stalled[s])
 \* Witness: a blocked subject does not stay blocked.
 StaysBlocked == [][\A s \in Subj : Blocked(s) => Blocked(s)']_vars
 
+\* Liveness runs only steps inside Bound. Fairness is over A /\ Bound': over A
+\* alone, an A that Bound cuts stays enabled, and every behaviour that waits at
+\* the bound is unfair, so liveness would hold there vacuously.
+BoundedNext == Next /\ Bound'
+BoundedAutoFairness ==
+  \A s \in Subj :
+    /\ WF_vars(Start_StartJob(s) /\ Bound') /\ WF_vars(Fire_JobEnded(s) /\ Bound')
+    /\ WF_vars(Fire_AgentTurnEnded(s) /\ Bound') /\ WF_vars(Fire_Stalled(s) /\ Bound')
 TimerFairness ==
   \A s \in Subj :
-    /\ WF_vars(RunTimeout_StartJob(s)) /\ WF_vars(RetryDue_StartJob(s)) /\ WF_vars(Abandon_StartJob(s))
-    /\ WF_vars(RunTimeout_Handoff(s)) /\ WF_vars(RetryDue_Handoff(s))
-LiveSpec == Spec /\ AutoFairness /\ TimerFairness
+    /\ WF_vars(RunTimeout_StartJob(s) /\ Bound') /\ WF_vars(RetryDue_StartJob(s) /\ Bound')
+    /\ WF_vars(Abandon_StartJob(s) /\ Bound')
+    /\ WF_vars(RunTimeout_Handoff(s) /\ Bound') /\ WF_vars(RetryDue_Handoff(s) /\ Bound')
+LiveSpec == Init /\ [][BoundedNext]_vars /\ BoundedAutoFairness /\ TimerFairness
 \* A person eventually continues a stalled subject.
-PersonSpec == LiveSpec /\ \A s \in Subj : WF_vars(Fire_Continue(s))
+PersonSpec == LiveSpec /\ \A s \in Subj : WF_vars(Fire_Continue(s) /\ Bound')
+
+\* Known false: no probe is fair, so a waiting token whose budget is retracted
+\* waits forever. Red shows the liveness check is not vacuous.
+WaitingRuns == \A s \in Subj : Waiting[s] > 0 ~> StartJob_running[s]
 ====

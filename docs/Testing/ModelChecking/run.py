@@ -109,20 +109,24 @@ WORK_RUNTIME = {
     "WorkRuntime_execlive": {
         "WaitingStarts": ("PROPERTY", False, "property"),
         "NeverReady": ("INVARIANT", True, "witness of WaitingStarts"),
+        "WaitingRuns": ("PROPERTY", True, "known false: no probe is fair, so a waiting token without its budget waits forever"),
     },
     "WorkRuntime_l0live": {
         "WaitingStarts": ("PROPERTY", False, "property"),
         "NeverReady": ("INVARIANT", True, "witness of WaitingStarts"),
+        "WaitingRuns": ("PROPERTY", True, "known false: no probe is fair, so a waiting token without its budget waits forever"),
     },
     "WorkRuntime_execperson": {
         "BlockedResumes": ("PROPERTY", False, "property"),
         "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
         "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
+        "BlockedResumesAtBound": ("PROPERTY", True, "known false: at the bound, Bound stops the manual firing"),
     },
     "WorkRuntime_l0person": {
         "BlockedResumes": ("PROPERTY", False, "property"),
         "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
         "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
+        "BlockedResumesAtBound": ("PROPERTY", True, "known false: at the bound, Bound stops the manual firing"),
     },
     "ShareBootWriteback_today_loads": {
         "WritebackRunsOnceLoaded": ("PROPERTY", True, "known defect: the stream reads the mount before the "
