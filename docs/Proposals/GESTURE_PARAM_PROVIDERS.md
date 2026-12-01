@@ -8,6 +8,10 @@
 `param_provider.dart`, `gesture_context.dart`, `operation_matcher.dart`,
 `search_select_overlay.dart` in the Flutter frontend.
 
+Superseded in part by [OPERATION_SURFACES.md](OPERATION_SURFACES.md) (ruled, not
+built): the name-based `ParamMapping` is replaced by role types, and the param
+providers become renderers of one ask model.
+
 Still open (Phase 5):
 - Disambiguation quick-menu
 - Keyboard modifiers

@@ -4,6 +4,8 @@ Date: 2026-08-09. Status: accepted (Martin, ratified 2026-08-08 as decision D7 o
 agent-op/revert design; this ADR is the in-repo record of that ratification).
 Amended 2026-10-08 — guard 1; see
 [Vision-PetriNetCoordination.md](../Architecture/Vision-PetriNetCoordination.md).
+Amended 2026-12-01 — user operations as typed transitions (decisions UT1-UT7
+below; design in [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md)).
 Companion to ADR 0024 (unified action execution — the PN transition vocabulary and the
 dual-evaluated Pattern AST) and ADR 0030 (birth atomicity — whose Enforcement clause
 names this machinery).
@@ -111,7 +113,8 @@ different states in the type system, so silence is a red and an explicit
 This follows the house pattern already applied three times on `OperationDescriptor`
 (`menu_exposure`, `boundary_behavior`, `target_scope`): a non-defaultable field with a
 fail-closed variant plus an exhaustiveness certificate — never an `Option<T>` that
-defaults to absent.
+defaults to absent. For `menu_exposure`, UT2 below moves the fail-closed property to a
+trait bound on parameter types and derives membership; the field goes away with it.
 
 ### The equality oracle is the standing truthfulness gate
 
@@ -320,3 +323,56 @@ before the op fires. Render-layer evaluation is ADVISORY — it withdraws an
 affordance the gate would refuse. A disagreement between the two is a defect the
 agreement oracle catches (`crates/holon-advice/tests/pattern_agreement.rs`),
 never a security boundary.
+
+## Amendment 2026-12-01 — user operations as typed transitions
+
+Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF9;
+arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #1650
+implement it. Design and scenarios:
+[OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
+
+Hiding an operation needed a hand-set `menu_exposure` mark, so a phone surface showed
+a hand-picked list and share operations were hidden. The parameter types could not
+replace the mark because the macro erased them to strings.
+
+- **UT1 — membership is derived.** An operation is on a general surface (slash menu,
+  action bar, radial menu, command palette, MCP) when it is a user action and every
+  argument the context does not give can be entered there. A surface decides only
+  order and density. `MenuExposure`, `SurfaceSet` and `NonMenuSurface` go away.
+- **UT2 — ordinary types, entry kind on the type.** The macro keeps real parameter
+  types (enums for closed sets, newtypes for domain values). Every parameter type
+  implements one trait that names how a person enters it (block picker, choice, text,
+  number, non-echo paste) or that only a gesture or the system gives it. A type
+  without the trait does not compile: this is the fail-closed rule. The guard of the
+  operation filters the candidates; the type gives only the renderer.
+- **UT3 — context by role.** The operation's entity id is the subject. Other context
+  roles are types of their own (`Placement`, `CursorOffset`, `Selection`). Every other
+  parameter is asked for. A marked context place wins over an ask; the context may
+  prefill an ask but never binds a value unseen. `ParamMapping` goes away.
+- **UT4 — consent covers a plan.** An operation that may lose data the device cannot
+  restore, or widen an audience, has a pure plan function. The person confirms the
+  plan; the method takes it as an ordinary parameter, re-plans inside its write
+  transaction and returns `Err(Stale)` on a difference. `#[consent(…)]` is the
+  conservative upper bound; widens-audience consent is the ADR 0028 D1 confirm. In the
+  lowered transition consent is a handle token bound to the plan digest and the asking
+  call, taken once, expiring, never built from data. A dylint refuses direct Rust calls
+  of consent methods outside sync, undo, migration and tests.
+  `TransitionDescriptor.irreversible` and `user_gesture_only_ops` go away.
+- **UT5 — undo before confirm.** Block deletes become reversible. Consent remains for
+  effects that leave the device: audience growth, secrets, device-key replacement,
+  share revocation. `Secret<T>` is a redacted type and a handle in the net: never in
+  token content, the marking, logs or an MCP read.
+- **UT6 — the Rust type gives the arc kind.** `T` by value takes, `&mut T` holds
+  (takes and puts back when the firing ends), `&T` reads, the returned or `Ok` value
+  puts. A newtype or `#[place]` names the place when two places hold one type. The
+  macro refuses `&T` of a handle, `Option<&mut T>` and `T -> Result<T, E>` of a
+  handle; it accepts `Result<(), E>` with `&mut T`. A handle's value lives in a side
+  table, its token is a marker; a guard dropped without commit moves a held handle to
+  a derived `<place>.Poisoned` companion. Only handle places get one; a data token goes
+  to a declared failure output. `Poisoned<T>` never appears in a signature: the net
+  stays in the lowering.
+- **UT7 — staged lowering.** Stage 1 needs no net: the derived descriptor feeds today's
+  collectors. Stage 2 lowers the whole operation catalog after the L0 pull planner
+  (#1653) and the move of the lowering macro into holon-macros / holon-net, gated by a
+  release-build latency check. The fired transition runs through the existing
+  dispatcher, which stays the only dynamic path (guard 1).
