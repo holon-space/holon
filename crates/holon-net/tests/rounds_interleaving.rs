@@ -1,0 +1,131 @@
+//! Where batched rounds and interleaved firing differ: an auto transition
+//! inhibited by a place that another auto transition of the same round
+//! produces.
+//!
+//! Each drawn net has auto transitions in file order, all of one priority.
+//! `T<i>` consumes its own input, reads `Go`, produces `Out<i>` and may be
+//! inhibited by `Out<h>` of another transition, so one write of `Go` enables
+//! the drawn set at once. The reference is the executor's round rule: every
+//! transition enabled on the marking the round starts from fires, in file
+//! order, before any body's outputs land.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use holon_api::Value;
+use holon_net::exec::Content;
+use holon_net::exec::Executor;
+use holon_net::exec::Output;
+use holon_net::exec::Reader;
+use holon_net::exec::Subject;
+use holon_net::load::Logic;
+use holon_net::load::net_def;
+use proptest::prelude::*;
+
+use crate::exec_support::Checked;
+
+#[derive(Debug, Clone)]
+struct Drawn {
+    /// `Some(h)`: inhibited by `Out<h>`, the output of `T<h>`.
+    inhibited_by: Option<usize>,
+    enabled: bool,
+}
+
+fn yaml(ts: &[Drawn]) -> String {
+    let mut places = String::from("  Go:\n    capacity: single\n");
+    let mut transitions = String::new();
+    for (i, t) in ts.iter().enumerate() {
+        places += &format!("  In{i}:\n    capacity: single\n  Out{i}:\n    capacity: single\n");
+        let inhibits = t
+            .inhibited_by
+            .map(|h| format!("    inhibits:\n    - Out{h}\n"))
+            .unwrap_or_default();
+        transitions += &format!(
+            "  T{i}:\n    trigger: auto\n    priority: 0\n    consumes:\n    - In{i}\n    reads:\n    - Go\n{inhibits}    produces:\n    - Out{i}\n"
+        );
+    }
+    format!("name: rounds\nplaces:\n{places}transitions:\n{transitions}")
+}
+
+fn reference(ts: &[Drawn]) -> Vec<String> {
+    (0..ts.len())
+        .filter(|&i| ts[i].enabled)
+        .map(|i| format!("T{i}"))
+        .collect()
+}
+
+fn fired(ts: &[Drawn]) -> Vec<String> {
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let o = order.clone();
+    let logic = move |name: &str| {
+        let i: usize = name[1..].parse().expect("transitions are named T<i>");
+        let (o, name) = (o.clone(), name.to_string());
+        Logic::pure(
+            Arc::new(|_: &mut Reader<'_>, _: &Subject| Some(Content::new())),
+            Arc::new(move |s: &Subject, _: &Content| {
+                o.lock().unwrap().push(name.clone());
+                let by = Content::from([("by".to_string(), Value::String(name.clone()))]);
+                Ok(vec![Output::new(&format!("Out{i}"), s, by)])
+            }),
+        )
+    };
+    let net = net_def("nets/rounds.yaml", &yaml(ts), logic).expect("the drawn net loads");
+    let mut exec = Checked::from(Executor::new(net).expect("the executor accepts the drawn net"));
+    for (i, t) in ts.iter().enumerate() {
+        if t.enabled {
+            let _q = exec
+                .write(&format!("In{i}"), "s", Content::new(), Duration::ZERO)
+                .expect("an input write is accepted");
+        }
+    }
+    assert!(order.lock().unwrap().is_empty(), "nothing fires before Go");
+    let _q = exec
+        .write("Go", "s", Content::new(), Duration::ZERO)
+        .expect("the Go write is accepted");
+    crate::exec_support::live_half(&order.lock().unwrap())
+}
+
+fn drawn() -> impl Strategy<Value = Vec<Drawn>> {
+    (1..7usize).prop_flat_map(|n| {
+        prop::collection::vec(
+            (prop::option::of(0..n), any::<bool>()).prop_map(|(inhibited_by, enabled)| Drawn {
+                inhibited_by,
+                enabled,
+            }),
+            n,
+        )
+        .prop_map(|mut ts| {
+            for (i, t) in ts.iter_mut().enumerate() {
+                t.inhibited_by = t.inhibited_by.filter(|&h| h != i);
+            }
+            ts
+        })
+    })
+}
+
+/// T1 is inhibited by the output of T0: interleaving fires T0 alone.
+fn fixed() -> Vec<Vec<Drawn>> {
+    vec![vec![
+        Drawn {
+            inhibited_by: None,
+            enabled: true,
+        },
+        Drawn {
+            inhibited_by: Some(0),
+            enabled: true,
+        },
+    ]]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_round_fires_every_transition_enabled_at_its_start(ts in drawn()) {
+        for ts in fixed() {
+            prop_assert_eq!(fired(&ts), reference(&ts), "net:\n{}", yaml(&ts));
+        }
+        prop_assert_eq!(fired(&ts), reference(&ts), "net:\n{}", yaml(&ts));
+    }
+}

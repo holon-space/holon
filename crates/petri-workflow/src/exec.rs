@@ -1004,6 +1004,23 @@ pub struct Token<V> {
     pub payload: Payload<V>,
 }
 
+impl<V> Payload<V> {
+    /// Whether the token starts a holding span.
+    fn is_marker(&self) -> bool {
+        matches!(self, Payload::Running { .. } | Payload::Parked { .. })
+    }
+}
+
+/// A token a take moved into its span, as the span's marker records it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldFrom {
+    pub place: Place,
+    pub token: u64,
+    /// A content change of the token's row since the take: a failure drops
+    /// the token instead of putting it back. FIFO rows are never superseded.
+    pub superseded: bool,
+}
+
 /// The header of a token, outside its stamp: a change here moves no version
 /// (ADR 0032 §9.1, REV11-running.a).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1029,6 +1046,7 @@ pub enum Payload<V> {
     /// `<T>.Running`: names one occurrence with an attempt running.
     Running {
         occurrence: OccurrenceId,
+        held: Vec<HeldFrom>,
     },
     /// `<T>.RetryPending`: when the pending retry fires.
     RetryPending {
@@ -1043,8 +1061,10 @@ pub enum Payload<V> {
     /// [`OUTCOME_UNKNOWN`], keyed by the parked occurrence.
     Parked {
         transition: Arc<str>,
+        occurrence: OccurrenceId,
         subject: Subject,
         cause: Cause,
+        held: Vec<HeldFrom>,
     },
     /// `<T>.UndoPending`, keyed by the answer: the rows its undo still owes,
     /// each with the holder that kept it.
@@ -1181,6 +1201,8 @@ pub struct Tokens<V: Clone + fmt::Debug + 'static> {
     lent: BTreeMap<Place, u32>,
     /// Every row changed since the executor last looked: what it decides again.
     touched: BTreeSet<(Place, Subject)>,
+    /// The executor's own places; the holding rows are among them.
+    owned: BTreeSet<Place>,
 }
 
 /// Equal markings: equal rows, whatever the store stamps (a crashed executor
@@ -1232,6 +1254,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
             pools: BTreeMap::new(),
             lent: BTreeMap::new(),
             touched: BTreeSet::new(),
+            owned: owned.clone(),
         };
         let pool_subject = Subject::new(POOL_SUBJECT);
         for (place, d) in places {
@@ -1391,6 +1414,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         meta.version += 1;
         meta.writer = by.cloned();
         self.next_id += 1;
+        self.supersede(&p, &s);
         Ok(())
     }
 
@@ -1402,16 +1426,16 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
     fn take(
         &mut self,
         holding: &(Place, Subject),
-        marker: Payload<V>,
+        occurrence: &OccurrenceId,
         inputs: &[(Place, Subject)],
         hidden: bool,
-    ) -> Vec<(u64, Token<V>)> {
+    ) -> Vec<Token<V>> {
+        let marker = self.fresh(Payload::Running {
+            occurrence: occurrence.clone(),
+            held: Vec::new(),
+        });
         let mut consumes = Vec::new();
-        let mut outputs = vec![(
-            holding.0.clone(),
-            holding.1.clone(),
-            Out::New(self.fresh(marker)),
-        )];
+        let mut outputs = vec![];
         let mut taken = Vec::new();
         for (place, subject) in inputs {
             let (p, s) = self.at(place, subject);
@@ -1431,11 +1455,24 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
                 consumes.push((p.clone(), s.clone()));
                 outputs.push((holding.0.clone(), holding.1.clone(), out));
             }
-            let meta = self.meta_mut(&p, &s);
-            meta.reserved |= hidden;
-            taken.push((meta.version, token));
+            self.meta_mut(&p, &s).reserved |= hidden;
+            taken.push(token);
             self.lend(&p);
         }
+        let held = inputs.iter().zip(&taken);
+        let held = held.map(|((place, _), t)| HeldFrom {
+            place: place.clone(),
+            token: t.id,
+            superseded: false,
+        });
+        let marker = Token {
+            payload: Payload::Running {
+                occurrence: occurrence.clone(),
+                held: held.collect(),
+            },
+            ..marker
+        };
+        outputs.insert(0, (holding.0.clone(), holding.1.clone(), Out::New(marker)));
         self.meta_mut(&holding.0, &holding.1);
         self.apply(consumes, outputs);
         taken
@@ -1484,12 +1521,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
     /// and the tokens its take moved in behind it. An `OutcomeUnknown` row is
     /// keyed by its occurrence, so it is one span.
     fn segment(row: &[(&Token<V>, MemStamp)], occurrence: &OccurrenceId) -> std::ops::Range<usize> {
-        let marker =
-            |t: &Token<V>| matches!(t.payload, Payload::Running { .. } | Payload::Parked { .. });
+        let marker = |t: &Token<V>| t.payload.is_marker();
         let start = row
             .iter()
             .position(|(t, _)| match &t.payload {
-                Payload::Running { occurrence: o } => o == occurrence,
+                Payload::Running { occurrence: o, .. } => o == occurrence,
                 Payload::Parked { .. } => true,
                 _ => false,
             })
@@ -1652,6 +1688,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         let meta = self.meta_mut(&p, &s);
         meta.version += 1;
         meta.writer = by.cloned();
+        self.supersede(&p, &s);
     }
 
     /// The consumed token of a take leaves the net, out of the holding span
@@ -1690,7 +1727,56 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
             meta.version += 1;
             meta.writer = Some(by.clone());
         }
-        (before, meta.version)
+        let after = meta.version;
+        if after != before {
+            self.supersede(&p, &s);
+        }
+        (before, after)
+    }
+
+    /// A content change of row (`place`, `subject`): every open take that
+    /// holds a token from it, unless the row is a FIFO, records in its marker
+    /// that the token is superseded. The holding row keeps every other stamp.
+    fn supersede(&mut self, place: &Place, subject: &Subject) {
+        if self.fifo.contains(place) {
+            return;
+        }
+        let rows: Vec<(Place, Subject)> = self
+            .owned
+            .iter()
+            .flat_map(|h| self.store.keys(h).into_iter().map(move |k| (h.clone(), k)))
+            .collect();
+        for (h, k) in rows {
+            let mut row: Vec<Token<V>> = self.row(&h, &k).cloned().collect();
+            let mut changed = BTreeSet::new();
+            for (i, t) in row.iter_mut().enumerate() {
+                let (of, held) = match &mut t.payload {
+                    Payload::Running { held, .. } => (&k, held),
+                    Payload::Parked { subject, held, .. } => (&*subject, held),
+                    _ => continue,
+                };
+                let of = of.clone();
+                for e in held.iter_mut().filter(|e| !e.superseded) {
+                    if self.at(&e.place, &of) == (place.clone(), subject.clone()) {
+                        e.superseded = true;
+                        changed.insert(i);
+                    }
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            let outputs = row.into_iter().enumerate().map(|(i, t)| {
+                let out = if changed.contains(&i) {
+                    Out::New(t)
+                } else {
+                    Out::Moved { from: i, at: At::Back }
+                };
+                (h.clone(), k.clone(), out)
+            });
+            let outputs: Vec<_> = outputs.collect();
+            self.apply(vec![(h.clone(), k.clone()); outputs.len()], outputs);
+        }
     }
 
     /// The holding span of `occurrence` leaves the row: its take is over.
@@ -1719,11 +1805,15 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         from: &(Place, Subject),
         occurrence: &OccurrenceId,
         to: &(Place, Subject),
-        marker: Payload<V>,
+        marker: impl FnOnce(Vec<HeldFrom>) -> Payload<V>,
     ) {
         let row = self.stamped(&from.0, &from.1);
         let span = Self::segment(&row, occurrence);
-        let marker = self.fresh(marker);
+        let held = match &row[span.start].0.payload {
+            Payload::Running { held, .. } | Payload::Parked { held, .. } => held.clone(),
+            other => panic!("the span of {occurrence} starts with {other:?}"),
+        };
+        let marker = self.fresh(marker(held));
         self.reroute(
             from,
             vec![(to.0.clone(), to.1.clone(), Out::New(marker))],
@@ -2609,14 +2699,30 @@ impl fmt::Display for Condition {
     }
 }
 
+/// An open take as the marker of its span shows it.
+struct Span<'a, V> {
+    transition: Arc<str>,
+    occurrence: &'a OccurrenceId,
+    parked: bool,
+    held: &'a [HeldFrom],
+    tokens: Vec<&'a Token<V>>,
+}
+
+/// A token an open take holds in its span.
+struct HeldBy<'a, V> {
+    transition: Arc<str>,
+    occurrence: &'a OccurrenceId,
+    parked: bool,
+    token: &'a Token<V>,
+    superseded: bool,
+}
+
 #[derive(Clone)]
 struct Attempt<V> {
     occurrence: OccurrenceId,
     transition: Arc<str>,
     subject: Subject,
     taken: Vec<(Place, Token<V>)>,
-    /// The version of each consumed row at the take.
-    taken_at: BTreeMap<Place, u64>,
     trace: Trace<V>,
     input: Record<V>,
     started: Duration,
@@ -3745,8 +3851,9 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             ),
             occurrence,
             &(Place::running(&a.transition), a.subject.clone()),
-            Payload::Running {
+            |held| Payload::Running {
                 occurrence: occurrence.clone(),
+                held,
             },
         );
         let (transition, subject) = (a.transition.clone(), a.subject.clone());
@@ -3904,20 +4011,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     }
 
     pub(crate) fn holder(&self, place: &Place, subject: &Subject) -> Option<Holder> {
-        let holders: Vec<&Attempt<V>> = self
-            .held_by_takes(place, subject)
-            .into_iter()
-            .map(|(a, _)| a)
-            .collect();
-        if let Some(a) = holders
-            .iter()
-            .find(|a| !self.parked.contains_key(&a.occurrence))
-        {
-            return Some(Holder::Running(a.transition.clone()));
+        let held = self.held_by_takes(place, subject);
+        if let Some(h) = held.iter().find(|h| !h.parked) {
+            return Some(Holder::Running(h.transition.clone()));
         }
-        holders
-            .first()
-            .map(|a| Holder::OutcomeUnknown(a.occurrence.clone()))
+        held.first()
+            .map(|h| Holder::OutcomeUnknown(h.occurrence.clone()))
     }
 
     /// The enabledness check that decides a firing: its read trace and its
@@ -4068,7 +4167,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     ) -> AttemptId {
         let t = self.net.transition_def(transition);
         let consumes = t.consumes.clone();
-        let (mut taken, mut taken_at) = (Vec::new(), BTreeMap::new());
+        let mut taken = Vec::new();
         let key = (transition.clone(), subject.clone());
         if self.retry_due(transition, &subject).is_some() {
             self.end_run(&key);
@@ -4080,14 +4179,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         let hidden = self.twin(Twin::HiddenReservation);
         let held = self.tokens.take(
             &(Place::running(transition), subject.clone()),
-            Payload::Running {
-                occurrence: occurrence.clone(),
-            },
+            &occurrence,
             &inputs,
             hidden,
         );
-        for (p, (version, token)) in consumes.into_iter().zip(held) {
-            taken_at.insert(p.clone(), version);
+        for (p, token) in consumes.into_iter().zip(held) {
             taken.push((p, token));
         }
         let waits_on = self.held_from_read_rows(&trace, &taken, &subject, now);
@@ -4103,7 +4199,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             transition: transition.clone(),
             subject,
             taken,
-            taken_at,
             trace,
             input,
             started: now,
@@ -4196,45 +4291,95 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         self.tokens.release(&running, &a.occurrence);
     }
 
-    /// The tokens of `place` of `subject` that open takes hold in their
-    /// spans, each with the attempt holding it.
-    fn held_by_takes(&self, place: &Place, subject: &Subject) -> Vec<(&Attempt<V>, &Token<V>)> {
-        let mut seen = BTreeSet::new();
-        let mut held = Vec::new();
-        for a in self.live_attempts() {
-            if &a.subject != subject || !seen.insert(&a.occurrence) {
-                continue;
+    /// The open takes of `subject` as the holding rows show them: the spans
+    /// of `<T>.Running` for each transition in net order, then the parked
+    /// spans by occurrence.
+    fn spans(&self, subject: &Subject) -> Vec<Span<'_, V>> {
+        let running = self
+            .net
+            .transitions
+            .iter()
+            .map(|t| (Some(&t.name), Place::running(&t.name), subject.clone()));
+        let parked = self.tokens.subjects(OUTCOME_UNKNOWN).into_iter();
+        let parked = parked.map(|k| (None, Place::new(OUTCOME_UNKNOWN), k));
+        let mut spans = Vec::new();
+        for (transition, h, k) in running.chain(parked) {
+            let mut row = self.tokens.row(&h, &k).peekable();
+            while let Some(marker) = row.next() {
+                let mut tokens = Vec::new();
+                while let Some(t) = row.next_if(|t| !t.payload.is_marker()) {
+                    tokens.push(t);
+                }
+                let span = match &marker.payload {
+                    Payload::Running { occurrence, held } => Span {
+                        transition: transition.expect("a Running row").clone(),
+                        occurrence,
+                        parked: false,
+                        held,
+                        tokens,
+                    },
+                    Payload::Parked {
+                        transition,
+                        occurrence,
+                        subject: of,
+                        held,
+                        ..
+                    } if of == subject => Span {
+                        transition: transition.clone(),
+                        occurrence,
+                        parked: true,
+                        held,
+                        tokens,
+                    },
+                    Payload::Parked { .. } => continue,
+                    other => panic!("{h} of {k} holds {other:?} where a span starts"),
+                };
+                spans.push(span);
             }
-            let ids: BTreeSet<u64> = a
-                .taken
-                .iter()
-                .filter(|(p, _)| p == place)
-                .map(|(_, t)| t.id)
-                .collect();
-            if ids.is_empty() {
-                continue;
-            }
-            let (h, k) = self.holding(a);
-            let row = self.tokens.stamped(&h, &k);
-            let span = Tokens::segment(&row, &a.occurrence);
-            held.extend(
-                row[span]
-                    .iter()
-                    .skip(1)
-                    .filter(|(t, _)| ids.contains(&t.id))
-                    .map(|(t, _)| (a, *t)),
-            );
         }
-        held
+        let parked = |sp: &Span<'_, V>| sp.parked.then(|| sp.occurrence.clone());
+        spans.sort_by_key(parked);
+        spans
     }
 
-    /// Whether a failed `take` drops its token of `place` rather than put
-    /// it back: a single-token row moved since the take, which only a newer
-    /// token can do, whether it is still in the row, held by a later take,
-    /// or already consumed.
+    /// The tokens of `place` of `subject` that open takes hold in their
+    /// spans, each with its take.
+    fn held_by_takes(&self, place: &Place, subject: &Subject) -> Vec<HeldBy<'_, V>> {
+        let mut out = Vec::new();
+        for span in self.spans(subject) {
+            for token in &span.tokens {
+                let from = span.held.iter();
+                let Some(e) = from.into_iter().find(|e| &e.place == place && e.token == token.id)
+                else {
+                    continue;
+                };
+                out.push(HeldBy {
+                    transition: span.transition.clone(),
+                    occurrence: span.occurrence,
+                    parked: span.parked,
+                    token,
+                    superseded: e.superseded,
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether a failed `take` drops its token of `place` rather than put it
+    /// back, as its marker records: a content change of a single-token row
+    /// since the take, which only a newer token makes, whether it is still
+    /// in the row, held by a later take, or already consumed.
     fn superseded(&self, place: &Place, subject: &Subject, take: &Attempt<V>) -> bool {
-        !self.tokens.fifo.contains(place)
-            && self.tokens.version(place, subject) != take.taken_at[place]
+        let spans = self.spans(subject);
+        let span = spans
+            .iter()
+            .find(|sp| *sp.occurrence == take.occurrence)
+            .unwrap_or_else(|| panic!("no span of the open take {}", take.occurrence));
+        span.held
+            .iter()
+            .find(|e| &e.place == place)
+            .unwrap_or_else(|| panic!("{} took nothing from {place}", take.occurrence))
+            .superseded
     }
 
     /// The token a row shows in the committed state: its own, or one that an
@@ -4249,8 +4394,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         let held = self
             .held_by_takes(&place, &subject)
             .into_iter()
-            .filter(|(a, _)| !self.superseded(&place, &subject, a))
-            .map(|(_, t)| t);
+            .filter(|h| !h.superseded)
+            .map(|h| h.token);
         if self.tokens.fifo.contains(&place) {
             held.chain(self.tokens.token(&place, &subject))
                 .min_by_key(|t| t.id)
@@ -4264,7 +4409,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// The open take that holds the committed front of a row ahead of the
     /// row's own head. An asked work takes only the front its situation
     /// showed, so it waits for that take.
-    fn front_taker(&self, place: &Place, subject: &Subject) -> Option<&Attempt<V>> {
+    fn front_taker(&self, place: &Place, subject: &Subject) -> Option<HeldBy<'_, V>> {
         let front = self.committed_front(place, subject)?.id;
         if self
             .tokens
@@ -4275,8 +4420,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
         self.held_by_takes(place, subject)
             .into_iter()
-            .find(|(_, t)| t.id == front)
-            .map(|(a, _)| a)
+            .find(|h| h.token.id == front)
     }
 
     /// The attempts whose takes are open: in flight, parked or held.
@@ -4336,9 +4480,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             };
             for s in self.tokens.subjects(&answered) {
                 for p in &t.consumes {
-                    let Some(take) = self
-                        .front_taker(p, &s)
-                        .filter(|a| self.parked.contains_key(&a.occurrence))
+                    let Some(take) = self.front_taker(p, &s).filter(|h| h.parked)
                     else {
                         continue;
                     };
@@ -4851,10 +4993,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 Place::new(OUTCOME_UNKNOWN),
                 Subject::new(&a.occurrence.to_string()),
             ),
-            Payload::Parked {
+            |held| Payload::Parked {
                 transition: a.transition.clone(),
+                occurrence: a.occurrence.clone(),
                 subject: a.subject.clone(),
                 cause: cause.clone(),
+                held,
             },
         );
         self.set_mark(&a, &cause);

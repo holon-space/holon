@@ -986,7 +986,7 @@ impl Driver {
             let place = Place::running(&t.name);
             for s in tokens.subjects(&place) {
                 let occ = match &tokens.token(&place, &s).expect("listed").payload {
-                    Payload::Running { occurrence } => occurrence.to_string(),
+                    Payload::Running { occurrence, .. } => occurrence.to_string(),
                     other => panic!("{place} of {s} holds {other:?}"),
                 };
                 sut_running.insert((t.name.clone(), s.to_string()), occ);
@@ -1094,6 +1094,7 @@ impl Driver {
                         transition,
                         subject,
                         cause,
+                        ..
                     } => (
                         transition.to_string(),
                         subject.to_string(),

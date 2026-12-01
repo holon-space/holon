@@ -177,7 +177,37 @@ impl Reference {
         row.version += 1;
         row.writer = by.cloned();
         self.next_id += 1;
+        self.supersede(place, subject);
         Ok(())
+    }
+
+    /// A content change of a non-FIFO row: every marker that holds a token
+    /// from it records that.
+    fn supersede(&mut self, place: &Place, subject: &Subject) {
+        if self.fifo.contains(place) {
+            return;
+        }
+        let at = self.at(place, subject);
+        let pools = self.pools.clone();
+        for ((_, k), row) in self.rows.iter_mut() {
+            for t in row.tokens.iter_mut() {
+                let (of, held) = match &mut t.payload {
+                    Payload::Running { held, .. } => (k.clone(), held),
+                    Payload::Parked { subject, held, .. } => (subject.clone(), held),
+                    _ => continue,
+                };
+                for e in held.iter_mut() {
+                    let of = if pools.contains_key(&e.place) {
+                        Subject::new(POOL_SUBJECT)
+                    } else {
+                        of.clone()
+                    };
+                    if (e.place.clone(), of) == at {
+                        e.superseded = true;
+                    }
+                }
+            }
+        }
     }
 
     fn take(
@@ -188,9 +218,8 @@ impl Reference {
         subject: &Subject,
         hidden: bool,
     ) -> (u64, Token<i32>) {
-        let marker = self.fresh(Payload::Running {
-            occurrence: occurrence.clone(),
-        });
+        let marker_id = self.next_id;
+        self.next_id += 1;
         let row = self.row(place, subject);
         let version = row.version;
         let token = if hidden {
@@ -200,9 +229,23 @@ impl Reference {
             row.tokens.pop_front()
         }
         .expect("a take of an available row");
-        if self.pools.contains_key(place) {
+        // Every pool unit reads as the pool's one unit token, the first id.
+        let pool = self.pools.contains_key(place);
+        if pool {
             *self.lent.entry(place.clone()).or_default() += 1;
         }
+        let marker = Token {
+            id: marker_id,
+            envelope: Envelope::default(),
+            payload: Payload::Running {
+                occurrence: occurrence.clone(),
+                held: vec![HeldFrom {
+                    place: place.clone(),
+                    token: if pool { 0 } else { token.id },
+                    superseded: false,
+                }],
+            },
+        };
         let span = self.row(&holding.0, &holding.1);
         span.tokens.push_back(marker);
         if !hidden {
@@ -233,7 +276,7 @@ impl Reference {
         let start = row
             .iter()
             .position(|t| match &t.payload {
-                Payload::Running { occurrence: o } => o == occurrence,
+                Payload::Running { occurrence: o, .. } => o == occurrence,
                 Payload::Parked { .. } => true,
                 _ => false,
             })
@@ -269,10 +312,14 @@ impl Reference {
         from: &(Place, Subject),
         occurrence: &OccurrenceId,
         to: &(Place, Subject),
-        marker: Payload<i32>,
+        marker: impl FnOnce(Vec<HeldFrom>) -> Payload<i32>,
     ) {
         let span = self.span(from, occurrence);
-        let marker = self.fresh(marker);
+        let held = match &self.row(&from.0, &from.1).tokens[span.start].payload {
+            Payload::Running { held, .. } | Payload::Parked { held, .. } => held.clone(),
+            other => panic!("a span starts with {other:?}"),
+        };
+        let marker = self.fresh(marker(held));
         let row = &mut self.row(&from.0, &from.1).tokens;
         let moved: Vec<Token<i32>> = row.drain(span).skip(1).collect();
         let to = &mut self.row(&to.0, &to.1).tokens;
@@ -317,6 +364,7 @@ impl Reference {
         row.tokens.pop_front().expect("a removal of a held row");
         row.version += 1;
         row.writer = by.cloned();
+        self.supersede(place, subject);
     }
 
     fn commit_consumption(
@@ -340,10 +388,12 @@ impl Reference {
         } else if fifo || row.tokens.is_empty() {
             row.version += 1;
         }
-        if row.version != before {
+        let after = row.version;
+        if after != before {
             row.writer = Some(by.clone());
+            self.supersede(place, subject);
         }
-        (before, row.version)
+        (before, after)
     }
 
     fn mark_slot(&mut self, place: &Place, subject: &Subject, payload: Option<Payload<i32>>) {
@@ -386,6 +436,26 @@ struct Open {
     before: (Vec<u64>, MemRowStamp),
 }
 
+/// The supersession the marker of `o`'s span records for its token.
+fn recorded_superseded(sut: &Tokens<i32>, o: &Open) -> bool {
+    let marker = sut
+        .row(&o.holding.0, &o.holding.1)
+        .find(|t| match &t.payload {
+            Payload::Running { occurrence, .. } | Payload::Parked { occurrence, .. } => {
+                *occurrence == o.occurrence
+            }
+            _ => false,
+        })
+        .expect("an open take has a marker");
+    let (Payload::Running { held, .. } | Payload::Parked { held, .. }) = &marker.payload else {
+        unreachable!()
+    };
+    held.iter()
+        .find(|e| e.place == o.place)
+        .expect("the marker names the taken place")
+        .superseded
+}
+
 fn ids(sut: &Tokens<i32>, p: &Place, s: &Subject) -> Vec<u64> {
     sut.row(p, s).map(|t| t.id).collect()
 }
@@ -397,23 +467,30 @@ fn running(s: &Subject) -> (Place, Subject) {
 /// Moves an open take's span between `<T>.Running` and `OutcomeUnknown` on
 /// both sides.
 fn toggle_park(sut: &mut Tokens<i32>, reference: &mut Reference, o: &mut Open) {
-    let (to, marker) = if o.holding.0.as_str() == O {
-        let parked = Payload::Parked {
-            transition: Arc::from("T"),
-            subject: o.subject.clone(),
-            cause: Cause::definite("unknown"),
-        };
-        (
-            (Place::new(U), Subject::new(&o.occurrence.to_string())),
-            parked,
-        )
+    let (to, park) = if o.holding.0.as_str() == O {
+        let to = (Place::new(U), Subject::new(&o.occurrence.to_string()));
+        (to, true)
     } else {
-        let marker = Payload::Running {
-            occurrence: o.occurrence.clone(),
-        };
-        (running(&o.subject), marker)
+        (running(&o.subject), false)
     };
-    sut.rehold(&o.holding, &o.occurrence, &to, marker.clone());
+    let (occurrence, subject) = (o.occurrence.clone(), o.subject.clone());
+    let marker = |held| {
+        if park {
+            Payload::Parked {
+                transition: Arc::from("T"),
+                occurrence: occurrence.clone(),
+                subject: subject.clone(),
+                cause: Cause::definite("unknown"),
+                held,
+            }
+        } else {
+            Payload::Running {
+                occurrence: occurrence.clone(),
+                held,
+            }
+        }
+    };
+    sut.rehold(&o.holding, &o.occurrence, &to, marker);
     reference.rehold(&o.holding, &o.occurrence, &to, marker);
     o.holding = to;
 }
@@ -448,11 +525,9 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 let occurrence = OccurrenceId::caller(&format!("o{i}"));
                 let holding = running(&s);
                 let before = (ids(&sut, &p, &s), sut.row_stamp(&p, &s));
-                let marker = Payload::Running {
-                    occurrence: occurrence.clone(),
-                };
-                let (taken_at, sut_token) = sut
-                    .take(&holding, marker, &[(p.clone(), s.clone())], hidden)
+                let taken_at = sut.version(&p, &s);
+                let sut_token = sut
+                    .take(&holding, &occurrence, &[(p.clone(), s.clone())], hidden)
                     .pop()
                     .expect("one input");
                 let (ref_at, ref_token) = reference.take(&holding, &occurrence, &p, &s, hidden);
@@ -480,6 +555,12 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 }
                 let superseded =
                     !sut.fifo.contains(&o.place) && sut.version(&o.place, &o.subject) != o.taken_at;
+                prop_assert_eq!(
+                    recorded_superseded(&sut, &o),
+                    superseded,
+                    "{} the marker records a content change of the row since the take",
+                    what
+                );
                 let a = sut.restore(
                     &o.holding,
                     &o.occurrence,
