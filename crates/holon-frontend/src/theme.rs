@@ -52,13 +52,7 @@ pub const BODY_TEXT_CONTRAST_FLOOR: f32 = 4.5;
 /// contrast there and is mixed back toward the fill only as far as the floor
 /// allows, keeping it visibly secondary to the row title.
 pub fn muted_on_selection(fill: Rgba8) -> Rgba8 {
-    const WHITE: Rgba8 = [255, 255, 255, 255];
-    const BLACK: Rgba8 = [0, 0, 0, 255];
-    let pole = if contrast_ratio(WHITE, fill) >= contrast_ratio(BLACK, fill) {
-        WHITE
-    } else {
-        BLACK
-    };
+    let pole = contrast_pole(fill);
 
     let mut muted = pole;
     for step in 1..=10 {
@@ -69,6 +63,36 @@ pub fn muted_on_selection(fill: Rgba8) -> Rgba8 {
         muted = candidate;
     }
     muted
+}
+
+/// Status bar glyph colour: `Dark` glyphs for a light bar, `Light` glyphs
+/// for a dark bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusBarIcons {
+    Dark,
+    Light,
+}
+
+/// The status bar glyphs that contrast with `background`, the colour behind
+/// them.
+pub fn status_bar_icons(background: Rgba8) -> StatusBarIcons {
+    if contrast_pole(background) == BLACK {
+        StatusBarIcons::Dark
+    } else {
+        StatusBarIcons::Light
+    }
+}
+
+const WHITE: Rgba8 = [255, 255, 255, 255];
+const BLACK: Rgba8 = [0, 0, 0, 255];
+
+/// Black or white, whichever contrasts more with `fill`; a tie picks white.
+fn contrast_pole(fill: Rgba8) -> Rgba8 {
+    if contrast_ratio(WHITE, fill) >= contrast_ratio(BLACK, fill) {
+        WHITE
+    } else {
+        BLACK
+    }
 }
 
 fn mix(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
@@ -439,6 +463,133 @@ mod tests {
             "the builtin registry loaded {checked} themes, not {BUILTIN_THEME_KEYS} — a theme was \
              added or dropped without revisiting the body-text contrast floor"
         );
+    }
+
+    /// Any colour: every 4-byte value, alpha included (a user theme may set
+    /// any background).
+    pub(crate) fn rgba8() -> impl proptest::strategy::Strategy<Value = Rgba8> {
+        proptest::array::uniform4(proptest::num::u8::ANY)
+    }
+
+    /// WCAG relative luminance, written apart from `contrast_ratio` so the
+    /// oracle does not repeat the implementation.
+    fn wcag_luminance(c: Rgba8) -> f64 {
+        let lin = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+
+    /// P1: dark glyphs iff black contrasts strictly more than white, i.e. the
+    /// luminance is above the crossover sqrt(1.05 * 0.05) - 0.05 (a tie gives
+    /// light glyphs). P2: the chosen glyph pole clears the body-text floor.
+    fn judge_status_bar_icons(bg: Rgba8) -> Result<(), String> {
+        let crossover = (1.05f64 * 0.05).sqrt() - 0.05;
+        let lum = wcag_luminance(bg);
+        let want = if lum > crossover {
+            StatusBarIcons::Dark
+        } else {
+            StatusBarIcons::Light
+        };
+        let got = status_bar_icons(bg);
+        if got != want {
+            return Err(format!(
+                "P1: background {bg:?} (luminance {lum:.5}, crossover {crossover:.5}) gives \
+                 {got:?} glyphs, the contrast rule wants {want:?}"
+            ));
+        }
+        let pole: Rgba8 = match got {
+            StatusBarIcons::Dark => [0, 0, 0, 255],
+            StatusBarIcons::Light => [255, 255, 255, 255],
+        };
+        let ratio = contrast_ratio(pole, bg);
+        if ratio < BODY_TEXT_CONTRAST_FLOOR {
+            return Err(format!(
+                "P2: {got:?} glyphs on background {bg:?} reach {ratio:.2}:1, below \
+                 {BODY_TEXT_CONTRAST_FLOOR}:1"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Static examples first: the background of every builtin theme, whose
+    /// `isDark` label must agree with the contrast rule. Then any colour.
+    #[test]
+    fn status_bar_icons_contrast_with_the_background() {
+        let registry = ThemeRegistry::load(None);
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for (name, _) in registry.available() {
+            let theme = registry
+                .get(name)
+                .unwrap_or_else(|| panic!("theme {name} listed but not loadable"));
+            let bg = theme.colors.background;
+            if let Err(e) = judge_status_bar_icons(bg) {
+                failures.push(format!("theme {name}: {e}"));
+            }
+            let label = if theme.is_dark {
+                StatusBarIcons::Light
+            } else {
+                StatusBarIcons::Dark
+            };
+            if status_bar_icons(bg) != label {
+                failures.push(format!(
+                    "theme {name}: is_dark={} wants {label:?} glyphs, background {bg:?} gives {:?}",
+                    theme.is_dark,
+                    status_bar_icons(bg)
+                ));
+            }
+            checked += 1;
+        }
+        assert_eq!(
+            checked, BUILTIN_THEME_KEYS,
+            "the builtin registry loaded {checked} themes, not {BUILTIN_THEME_KEYS}"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} builtin-theme failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+
+        // The 8-bit colours whose luminance lies within 2e-7 of the
+        // crossover: the f32 implementation and the f64 oracle must agree
+        // there too. A random draw almost never hits them.
+        const NEAR_CROSSOVER: [Rgba8; 14] = [
+            [3, 137, 1, 255],
+            [47, 114, 222, 255],
+            [56, 134, 10, 255],
+            [93, 96, 255, 255],
+            [101, 98, 242, 255],
+            [118, 108, 181, 255],
+            [159, 107, 12, 255],
+            [169, 89, 154, 255],
+            [194, 83, 53, 255],
+            [207, 13, 204, 255],
+            [207, 57, 134, 255],
+            [214, 11, 182, 255],
+            [226, 14, 123, 255],
+            [229, 33, 42, 255],
+        ];
+        for bg in NEAR_CROSSOVER {
+            judge_status_bar_icons(bg).unwrap_or_else(|e| panic!("static example: {e}"));
+        }
+
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            failure_persistence: None,
+            cases: 2048,
+            ..proptest::test_runner::Config::default()
+        });
+        runner
+            .run(&rgba8(), |bg| {
+                judge_status_bar_icons(bg).map_err(proptest::test_runner::TestCaseError::fail)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     #[test]

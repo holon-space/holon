@@ -5473,6 +5473,7 @@ dependencies = [
  "image",
  "insta",
  "io-surface",
+ "jni 0.22.4",
  "log",
  "proptest 1.11.0",
  "proptest-state-machine",

@@ -1042,6 +1042,14 @@ impl Render for HolonApp {
             .unwrap_or_else(|| "holonLight".to_string());
         if desired_theme != self.applied_theme {
             apply_holon_theme(&self.session, cx);
+            #[cfg(target_os = "android")]
+            {
+                let background = load_theme_def(&self.session).colors.background;
+                let icons = holon_frontend::theme::status_bar_icons(background);
+                if let Err(e) = crate::mobile::apply_status_bar(background, icons) {
+                    tracing::error!(theme = %desired_theme, "status bar not themed: {e:#}");
+                }
+            }
             self.applied_theme = desired_theme;
         }
         // Reset main-panel scroll to the top when a page navigation lands in

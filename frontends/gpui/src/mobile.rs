@@ -431,6 +431,46 @@ fn android_main(app: android_activity::AndroidApp) {
     });
 }
 
+/// Paints the Android status bar in `background` with `icons` glyphs, through
+/// `GpuiNativeActivity.applyStatusBar`, which hops to the UI thread.
+#[cfg(target_os = "android")]
+pub fn apply_status_bar(
+    background: holon_frontend::theme::Rgba8,
+    icons: holon_frontend::theme::StatusBarIcons,
+) -> anyhow::Result<()> {
+    let dark_icons = match icons {
+        holon_frontend::theme::StatusBarIcons::Dark => true,
+        holon_frontend::theme::StatusBarIcons::Light => false,
+    };
+    let rgb = (u32::from(background[0]) << 16)
+        | (u32::from(background[1]) << 8)
+        | u32::from(background[2]);
+    gpui_mobile::android::jni::with_env(|jenv| {
+        let activity = gpui_mobile::android::jni::activity(jenv)?;
+        let called = jenv.call_method(
+            &activity,
+            jni::jni_str!("applyStatusBar"),
+            jni::jni_sig!("(IZ)V"),
+            &[
+                jni::objects::JValue::Int(rgb as i32),
+                jni::objects::JValue::Bool(dark_icons),
+            ],
+        );
+        match called {
+            Ok(_) => Ok(()),
+            Err(call_err) => Err(match jenv.exception_catch() {
+                Err(java_exception) => java_exception.to_string(),
+                Ok(()) => call_err.to_string(),
+            }),
+        }
+    })
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "GpuiNativeActivity.applyStatusBar(0x{rgb:06x}, darkIcons={dark_icons}): {e}"
+        )
+    })
+}
+
 pub fn safe_area_top_px() -> f32 {
     #[cfg(target_os = "android")]
     {
