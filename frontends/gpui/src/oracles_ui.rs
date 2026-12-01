@@ -189,6 +189,10 @@ pub fn spawn_oracle_bridge(
 
 /// The element id the oracle banner records in the bounds registry.
 pub const ORACLE_BANNER: &str = "oracle-banner";
+pub const ORACLE_BANNER_HEADLINE: &str = "oracle-banner-headline";
+pub const ORACLE_BANNER_COPY: &str = "oracle-banner-copy";
+/// Prefix of the tracked message lines; the line index follows it.
+pub const ORACLE_BANNER_LINE: &str = "oracle-banner-line-";
 
 /// Render the oracle banner: a full-width bar pinned to the top of the window,
 /// red when any finding is a violation and amber when all are warnings.
@@ -230,10 +234,19 @@ pub fn render_banner(
             plural(w)
         ),
     };
+    let copy_text = std::iter::once(headline.clone())
+        .chain(state.violations.iter().map(|v| v.message.clone()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut lines = div().flex().flex_col().gap_1();
-    for v in state.violations.iter().take(MAX_LINES) {
+    for (i, v) in state.violations.iter().take(MAX_LINES).enumerate() {
         // Messages are already self-tagged with their oracle id.
-        lines = lines.child(div().text_size(px(12.0)).child(v.message.clone()));
+        lines = lines.child(crate::share_ui::banner_text(
+            &format!("{ORACLE_BANNER_LINE}{i}"),
+            &bounds,
+            div().text_size(px(12.0)),
+            &v.message,
+        ));
     }
     if total > MAX_LINES {
         lines = lines.child(
@@ -263,18 +276,28 @@ pub fn render_banner(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
-                .child(
+                .child(crate::share_ui::banner_text(
+                    ORACLE_BANNER_HEADLINE,
+                    &bounds,
                     div()
                         .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(headline),
-                )
+                        .font_weight(gpui::FontWeight::BOLD),
+                    &headline,
+                ))
                 .child(lines),
         )
+        .child(crate::share_ui::copy_button(
+            ORACLE_BANNER_COPY.to_string(),
+            copy_text,
+            &bounds,
+        ))
         .child(
             div()
                 .id(SharedString::from("oracle-banner-dismiss"))
+                .flex_none()
                 .cursor_pointer()
                 .pl_3()
                 .text_size(px(12.0))

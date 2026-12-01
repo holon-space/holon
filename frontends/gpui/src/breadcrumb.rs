@@ -253,7 +253,28 @@ pub fn render_breadcrumb_inline(
                     .overflow_hidden()
                     .text_size(px(11.0))
                     .text_color(gpui::rgb(0xd9534f))
+                    .cursor_pointer()
                     .child(text.clone())
+                    .on_mouse_down(MouseButton::Left, {
+                        let err = err.clone();
+                        move |_, _, cx| {
+                            crate::share_ui::DegradedToastSink::push(
+                                crate::share_ui::DegradedToast {
+                                    kind: crate::share_ui::ToastKind::Local(
+                                        crate::share_ui::LocalToastKind::BreadcrumbUnavailable,
+                                    ),
+                                    subject: "breadcrumb".into(),
+                                    detail: crate::share_ui::ToastDetail::with_body(
+                                        "The path of this view could not be read.",
+                                        vec![err.clone()],
+                                    ),
+                                    condition: None,
+                                    refusals: None,
+                                },
+                                cx,
+                            );
+                        }
+                    })
                     .into_any_element(),
                 registry,
                 "breadcrumb_error",

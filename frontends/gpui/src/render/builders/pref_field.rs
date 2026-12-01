@@ -109,7 +109,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
         )
     };
 
-    let mut label_col = div().flex_col().flex_1().gap(px(2.0)).child(
+    let mut label_col = div().flex_col().flex_1().min_w_0().gap(px(2.0)).child(
         div()
             .text_sm()
             .font_weight(gpui::FontWeight::MEDIUM)
@@ -139,9 +139,22 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
                 "pref_field_note",
                 ctx.bounds_registry.clone(),
                 div()
-                    .text_xs()
-                    .text_color(tc(ctx, |t| t.danger))
-                    .child(note.clone())
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(tc(ctx, |t| t.danger))
+                            .child(note.clone()),
+                    )
+                    .child(crate::share_ui::copy_button(
+                        format!("pref-note-copy-{key}"),
+                        note.clone(),
+                        &ctx.bounds_registry,
+                    ))
                     .into_any_element(),
             )
             .with_displayed_text(note),
@@ -378,7 +391,8 @@ fn build_text_field(
                 // prompt_text_input is blocking (osascript), run on a thread
                 std::thread::spawn(move || {
                     if let Some(new_val) = prompt_text_input(&key, &default, hidden) {
-                        // ALLOW(admit-in-spawn): the dialog's answer is the gesture.
+                        // ALLOW(admit-in-spawn): the dialog's answer is the
+                        // gesture.
                         dispatch_set_preference(&services, &key, Value::String(new_val));
                     }
                 });

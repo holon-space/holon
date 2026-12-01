@@ -1893,11 +1893,24 @@ impl Render for HolonApp {
                 self.bounds_registry.clone(),
                 title_bar.into_any_element(),
             ));
-        if let Some(bar) = deferred_reimport_bar {
-            page = page.child(bar);
-        }
-        if let Some(bar) = device_key_bar {
-            page = page.child(bar);
+        if deferred_reimport_bar.is_some() || device_key_bar.is_some() {
+            // Capped and scrolled so a tall banner never pushes another
+            // banner's text or controls out of a phone window.
+            page = page.child(crate::geometry::TransparentTracker::new(
+                share_ui::BANNER_COLUMN.to_string(),
+                "banner_column",
+                self.bounds_registry.clone(),
+                div()
+                    .id(share_ui::BANNER_COLUMN)
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .max_h(gpui::relative(0.4))
+                    .overflow_y_scroll()
+                    .children(deferred_reimport_bar.map(|b| div().flex_none().child(b)))
+                    .children(device_key_bar.map(|b| div().flex_none().child(b)))
+                    .into_any_element(),
+            ));
         }
         page = page.child(content);
         if let Some(list) = tab_list {
@@ -3356,16 +3369,15 @@ fn launch_holon_window_impl(
     // entity through every builder. Unconditional — the share_ui entity always
     // exists, independent of the (optional) iroh share backend.
     {
+        // No window update here: a push from an event handler runs while the
+        // window is leased, and updating it then fails with "window not found".
         let toast_ui_entity = app_model.read(cx).share_ui.clone();
-        let toast_window_handle: AnyWindowHandle = window_handle.into();
         cx.set_global(share_ui::DegradedToastSink::new(
             move |toast, cx: &mut App| {
-                let _ = toast_window_handle.update(cx, |_, _window, cx| {
-                    toast_ui_entity.update(cx, |s, cx| {
-                        s.push_toast(toast);
-                        cx.emit(share_ui::NotifyShareUi);
-                        cx.notify();
-                    });
+                toast_ui_entity.update(cx, |s, cx| {
+                    s.push_toast(toast);
+                    cx.emit(share_ui::NotifyShareUi);
+                    cx.notify();
                 });
             },
         ));

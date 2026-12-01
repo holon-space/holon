@@ -254,6 +254,9 @@ pub enum LocalToastKind {
     ConnectorWriteEventsLost,
     /// A plain info notice (used for "ticket copied").
     Info,
+    /// The breadcrumb trail could not be resolved; the toast carries the full
+    /// error the one-line bar clips.
+    BreadcrumbUnavailable,
 }
 
 impl LocalToastKind {
@@ -296,6 +299,11 @@ impl LocalToastKind {
                 "Connector write events lost",
             ),
             Self::Info => (ConditionSeverity::Info, icons::INFO, "Info"),
+            Self::BreadcrumbUnavailable => (
+                ConditionSeverity::Error,
+                icons::BLOCKED,
+                "Breadcrumb unavailable",
+            ),
         }
     }
 }
@@ -1432,47 +1440,63 @@ pub fn render_deferred_reimport_bar(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
-                .child(
+                .child(banner_text(
+                    DEFERRED_REIMPORT_HEADLINE,
+                    &bounds,
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui::rgba(0xef4444ff))
-                        .child(headline.clone()),
-                )
-                .child(
-                    div()
-                        .text_color(theme.muted_fg)
-                        .child(where_they_are.clone()),
-                ),
+                        .text_color(gpui::rgba(0xef4444ff)),
+                    &headline,
+                ))
+                .child(banner_text(
+                    DEFERRED_REIMPORT_LOCATION,
+                    &bounds,
+                    div().text_color(theme.muted_fg),
+                    &where_they_are,
+                )),
         )
         .child(
-            crate::geometry::TransparentTracker::new(
-                DEFERRED_REIMPORT_RETRY.to_string(),
-                "deferred_reimport_retry",
-                bounds.clone(),
-                div()
-                    .id("deferred-reimport-retry")
-                    .ml_3()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .bg(gpui::rgba(0x22c55eff))
-                    .text_color(gpui::rgba(0x000000cc))
-                    .cursor_pointer()
-                    .child(RETRY_LABEL)
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                        dispatch_retry_reimport(
-                            session.clone(),
-                            rt_handle.clone(),
-                            watermark.clone(),
-                            share_state.clone(),
-                            window_handle,
-                            &async_cx,
-                        );
-                    })
-                    .into_any_element(),
-            )
-            .with_displayed_text(RETRY_LABEL),
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .child(copy_button(
+                    DEFERRED_REIMPORT_COPY.to_string(),
+                    format!("{headline}\n{where_they_are}"),
+                    &bounds,
+                ))
+                .child(
+                    crate::geometry::TransparentTracker::new(
+                        DEFERRED_REIMPORT_RETRY.to_string(),
+                        "deferred_reimport_retry",
+                        bounds.clone(),
+                        div()
+                            .id("deferred-reimport-retry")
+                            .ml_3()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(gpui::rgba(0x22c55eff))
+                            .text_color(gpui::rgba(0x000000cc))
+                            .cursor_pointer()
+                            .child(RETRY_LABEL)
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                dispatch_retry_reimport(
+                                    session.clone(),
+                                    rt_handle.clone(),
+                                    watermark.clone(),
+                                    share_state.clone(),
+                                    window_handle,
+                                    &async_cx,
+                                );
+                            })
+                            .into_any_element(),
+                    )
+                    .with_displayed_text(RETRY_LABEL),
+                ),
         )
         .into_any_element();
 
@@ -1493,6 +1517,72 @@ pub fn render_deferred_reimport_bar(
 /// lifts it.
 pub const DEFERRED_REIMPORT_BANNER: &str = "deferred-reimport-banner";
 pub const DEFERRED_REIMPORT_RETRY: &str = "deferred-reimport-retry";
+pub const DEFERRED_REIMPORT_COPY: &str = "deferred-reimport-copy";
+pub const DEFERRED_REIMPORT_HEADLINE: &str = "deferred-reimport-headline";
+pub const DEFERRED_REIMPORT_LOCATION: &str = "deferred-reimport-location";
+
+/// The label of every disclosure's copy control.
+pub const COPY_LABEL: &str = "Copy";
+
+/// A control that puts `text` on the clipboard and confirms with an info toast.
+/// On Android the clipboard is a stub until holon-work #11.
+pub(crate) fn copy_button(
+    id: String,
+    text: String,
+    bounds: &crate::geometry::BoundsRegistry,
+) -> AnyElement {
+    crate::geometry::TransparentTracker::new(
+        id.clone(),
+        "copy_button",
+        bounds.clone(),
+        div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .ml_3()
+            .px_3()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(gpui::rgba(0xa3a3a3ff))
+            .text_color(gpui::rgba(0x000000cc))
+            .cursor_pointer()
+            .child(COPY_LABEL)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                DegradedToastSink::push(
+                    DegradedToast {
+                        kind: ToastKind::Local(LocalToastKind::Info),
+                        subject: "ui".into(),
+                        detail: "Copied to clipboard".into(),
+                        condition: None,
+                        refusals: None,
+                    },
+                    cx,
+                );
+                cx.stop_propagation();
+            })
+            .into_any_element(),
+    )
+    .with_displayed_text(COPY_LABEL)
+    .into_any_element()
+}
+
+/// One text line of a banner, tracked on its own: the banner box is clipped
+/// at the window edge, so only the text's own bounds show where it ends.
+pub(crate) fn banner_text(
+    id: &str,
+    bounds: &crate::geometry::BoundsRegistry,
+    el: gpui::Div,
+    text: &str,
+) -> AnyElement {
+    crate::geometry::TransparentTracker::new(
+        id.to_string(),
+        "banner_text",
+        bounds.clone(),
+        el.child(text.to_string()).into_any_element(),
+    )
+    .with_displayed_text(text)
+    .into_any_element()
+}
 
 /// The words on the button, shared with the tracker so the painted text and
 /// the rendered label cannot drift apart.
@@ -1517,9 +1607,14 @@ fn deferred_reimport_location(deferred: &DeferredReimport) -> String {
 
 /// Bounds-tracked ids of the device-key banner and its buttons.
 pub const DEVICE_KEY_BANNER: &str = "device-key-banner";
+/// The scrolled column that holds the deferred-reimport and device-key banners.
+pub const BANNER_COLUMN: &str = "banner-column";
+pub const DEVICE_KEY_HEADLINE: &str = "device-key-headline";
+pub const DEVICE_KEY_BODY: &str = "device-key-body";
 pub const DEVICE_KEY_ACTION: &str = "device-key-action";
 pub const DEVICE_KEY_CONFIRM: &str = "device-key-confirm";
 pub const DEVICE_KEY_CANCEL: &str = "device-key-cancel";
+pub const DEVICE_KEY_COPY: &str = "device-key-copy";
 
 const DEVICE_KEY_RETRY_LABEL: &str = "Read the device key again";
 const DEVICE_KEY_NEW_LABEL: &str = "Create a new device key…";
@@ -1661,16 +1756,36 @@ pub fn render_device_key_bar(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
-                .child(
+                .child(banner_text(
+                    DEVICE_KEY_HEADLINE,
+                    &bounds,
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui::rgba(0xef4444ff))
-                        .child(bar.headline.clone()),
-                )
-                .child(div().text_color(theme.muted_fg).child(text.clone())),
+                        .text_color(gpui::rgba(0xef4444ff)),
+                    &bar.headline,
+                ))
+                .child(banner_text(
+                    DEVICE_KEY_BODY,
+                    &bounds,
+                    div().text_color(theme.muted_fg),
+                    &text,
+                )),
         )
-        .child(div().flex().flex_row().children(buttons))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .child(copy_button(
+                    DEVICE_KEY_COPY.to_string(),
+                    format!("{}\n{text}", bar.headline),
+                    &bounds,
+                ))
+                .children(buttons),
+        )
         .into_any_element();
     Some(
         crate::geometry::TransparentTracker::new(
@@ -2592,6 +2707,9 @@ fn render_toast_stack(
     for (idx, toast) in toasts.iter().enumerate() {
         let (bg_color, _, _) = toast_style(toast.kind);
         let lines = toast_lines(toast);
+        // A toast with verbatim lines is a disclosure the user may need to
+        // paste elsewhere (a path, a query, an error).
+        let copy_text = (lines.len() > 1).then(|| lines.join("\n"));
         let close_state = share_state.clone();
         let previous_run = is_previous_run(toast);
         let mut headline = Some(gpui::StyledText::new(lines[0].clone()));
@@ -2680,6 +2798,13 @@ fn render_toast_stack(
                                 true,
                                 Some(std::sync::Arc::from(label)),
                             )
+                        }))
+                        .children(copy_text.map(|text| {
+                            div().flex().child(copy_button(
+                                format!("toast-{idx}-copy"),
+                                text,
+                                &bounds,
+                            ))
                         })),
                 )
                 .child(

@@ -27,6 +27,7 @@ use holon_frontend::geometry::GeometryProvider;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
+use holon_gpui::share_ui::COPY_LABEL;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_with_secret_store;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_pbt_core::ComponentSet;
@@ -57,8 +58,52 @@ const NOT_SET: &str = "Not set";
 const TODOIST_NOTE_ELEMENT: &str = "pref-note-todoist.api_key";
 const TODOIST_VALUE_ELEMENT: &str = "pref-value-todoist.api_key";
 
+/// Click the note's copy control (a [`COPY_LABEL`] element inside the note)
+/// and read the clipboard back. `None`: the note offers no such control.
+fn note_copy(
+    app: &mut HeadlessAppContext,
+    window: gpui::AnyWindowHandle,
+    bounds: &BoundsRegistry,
+    engine: &holon_frontend::reactive::ReactiveEngine,
+) -> Option<Option<String>> {
+    let all = bounds.all_elements();
+    let parent_of: BTreeMap<&str, Option<&str>> = all
+        .iter()
+        .map(|(id, info)| (id.as_str(), info.parent_id.as_deref()))
+        .collect();
+    let in_note = |id: &str| {
+        let mut next = Some(id);
+        while let Some(cur) = next {
+            if cur == TODOIST_NOTE_ELEMENT {
+                return true;
+            }
+            next = parent_of.get(cur).copied().flatten();
+        }
+        false
+    };
+    let (_, copy) = all
+        .iter()
+        .find(|(id, info)| info.displayed_text.as_deref() == Some(COPY_LABEL) && in_note(id))?;
+    app.update(|cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "clipboard before the copy".to_string(),
+        ))
+    });
+    click_at(app, window, center_of(copy), "note copy");
+    settle_frame(app, bounds, engine, Duration::from_secs(30));
+    Some(
+        app.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
+    )
+}
+
 /// A phone viewport, as on Android and iOS.
 const PHONE_VIEWPORT: (f32, f32) = (390.0, 780.0);
+const PHONE_WINDOW: &str = "390x780";
+
+/// The note's text size (`text_xs`): a note at least twice this high holds
+/// two lines or more.
+const NOTE_TEXT_PX: f32 = 12.0;
 
 fn painted_texts(bounds: &BoundsRegistry) -> Vec<String> {
     bounds
@@ -146,6 +191,10 @@ fn settings_paint_and_disclose_a_secret_store_that_cannot_be_read() {
     // locked path instead.
     // SAFETY: as above.
     unsafe { std::env::remove_var("TODOIST_API_KEY") };
+    // The window, not only the viewport, is phone wide, or the note has room
+    // to run past the viewport edge unseen.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("HOLON_INITIAL_WINDOW_SIZE", PHONE_WINDOW) };
 
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
@@ -219,9 +268,9 @@ fn settings_paint_and_disclose_a_secret_store_that_cannot_be_read() {
 
     let texts = painted_texts(&bounds);
     let widgets = census(&bounds);
-    let note = bounds
-        .element_info(TODOIST_NOTE_ELEMENT)
-        .and_then(|i| i.displayed_text.clone());
+    let note_info = bounds.element_info(TODOIST_NOTE_ELEMENT);
+    let note = note_info.as_ref().and_then(|i| i.displayed_text.clone());
+    let copied = note_copy(&mut app, window, &bounds, &engine);
     let value = bounds
         .element_info(TODOIST_VALUE_ELEMENT)
         .and_then(|i| i.displayed_text.clone());
@@ -248,6 +297,25 @@ fn settings_paint_and_disclose_a_secret_store_that_cannot_be_read() {
     assert!(
         note.starts_with(UNREADABLE_NOTE) && note.contains("refusing"),
         "the row must say the keychain cannot be read and why; it painted {note:?}"
+    );
+    let note_info = note_info.expect("the note painted text, so it has bounds");
+    let layout = note_info.clip.layout;
+    assert!(
+        layout.x + layout.width > width_px || layout.height >= 2.0 * NOTE_TEXT_PX,
+        "vacuous: the note fits one line ({layout:?}), so its fit judges nothing"
+    );
+    match &copied {
+        None => panic!("the note offers no {COPY_LABEL:?} control"),
+        Some(Some(got)) if got.contains(&*note) => {}
+        Some(got) => panic!(
+            "{COPY_LABEL:?} on the note left {got:?} on the clipboard, not the note {note:?}"
+        ),
+    }
+    let note_line = [(TODOIST_NOTE_ELEMENT.to_string(), note_info)];
+    pbt_harness::text_fit::assert_text_inside_window(
+        &note_line,
+        width_px,
+        "the Todoist note in Settings",
     );
     let value =
         value.unwrap_or_else(|| panic!("the Todoist row's value painted nothing: {widgets}"));

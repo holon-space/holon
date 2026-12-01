@@ -25,6 +25,7 @@ use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
+use holon_gpui::share_ui::COPY_LABEL;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
 use pbt_harness::sim_windowed_replay::SimUserDriver;
@@ -719,4 +720,162 @@ fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
     app.run_until_parked();
     std::mem::forget(app);
     std::mem::forget(env);
+}
+
+/// A view root with no row: its trail cannot resolve, so the bar paints the
+/// error line. The id is long, as real block ids are, so the line is clipped
+/// at phone width.
+const MISSING_ROOT: &str = "no-such-block-0123456789abcdef0123456789abcdef";
+/// The tap happens at this width: at 360 the macOS title row (80 px traffic
+/// light pad, debug-only buttons) leaves the trail 0 px; Android has 12 px pad.
+const TAP_W: f32 = 480.0;
+const MIN_TAP_W: f32 = 24.0;
+
+/// A tap on the clipped breadcrumb error line opens a toast with the full
+/// text; at phone width the toast lies inside the window (#1584 Q2 = a).
+///
+/// One fixed case, not a proptest: the error text comes from the query layer,
+/// not from a value the test can draw; the toast's own wrapping is judged by
+/// the banner and toast rungs over `disclosure_text()`.
+#[test]
+fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
+    use holon_frontend::geometry::GeometryProvider;
+    use holon_gpui::breadcrumb::BREADCRUMB_ERROR_ID;
+    use holon_gpui::share_ui::TOAST_LINE;
+
+    let assets: Arc<dyn AssetSource> = Arc::new(());
+    let mut app = HeadlessAppContext::with_platform(real_text_system(), assets, || {
+        gpui_platform::current_headless_renderer()
+    });
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let test_env = runtime
+        .block_on(async { TestEnvironment::new(runtime.clone()) })
+        .expect("test environment");
+    runtime.block_on(async { test_env.start_app(true).await.expect("start_app") });
+    let session = test_env.session_arc();
+    let engine = test_env
+        .reactive_engine
+        .get()
+        .cloned()
+        .expect("reactive engine after start_app");
+    let debug_services = test_env.debug_services().cloned().expect("debug services");
+    let bounds = BoundsRegistry::new();
+    let rebind = app
+        .update(|cx| {
+            launch_holon_window_rebindable(
+                session.clone(),
+                engine.clone(),
+                runtime.handle().clone(),
+                NavigationState::new(),
+                bounds.clone(),
+                Some(debug_services.clone()),
+                None,
+                "Holon-Breadcrumb-ErrorToast",
+                cx,
+            )
+        })
+        .expect("window opened");
+    let reported =
+        pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), TAP_W, PHONE_H);
+    assert_eq!(reported, TAP_W, "the window reports {reported}px");
+    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+
+    let services: Arc<dyn BuilderServices> = engine.clone();
+    navigate_main_to(&services, &EntityUri::block(MISSING_ROOT));
+    runtime.block_on(test_env.settle());
+    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(60));
+
+    let error = bounds.element_info(BREADCRUMB_ERROR_ID).unwrap_or_else(|| {
+        panic!("vacuity: a view root with no row painted no {BREADCRUMB_ERROR_ID} line")
+    });
+    let full = error
+        .displayed_text
+        .as_deref()
+        .expect("the error line records its text")
+        .to_string();
+    assert!(
+        full.contains(MISSING_ROOT),
+        "vacuity: the error line names another cause: {full:?}"
+    );
+    assert!(
+        error.width >= MIN_TAP_W,
+        "vacuity: the error line is {}px wide at {TAP_W}px, too narrow to tap",
+        error.width
+    );
+
+    let interaction_tx = debug_services
+        .interaction_tx
+        .get()
+        .expect("interaction_tx set by the window interaction pump")
+        .clone();
+    let app_ptr: *const HeadlessAppContext = &app;
+    let driver = SimUserDriver::new(
+        app_ptr,
+        rebind.window(),
+        bounds.clone(),
+        engine.clone(),
+        runtime.handle().clone(),
+        interaction_tx,
+    );
+    let (x, y) = error.center();
+    driver.click_point(x, y);
+    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+    let reported =
+        pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), PHONE_W, PHONE_H);
+    assert_eq!(reported, PHONE_W, "the window reports {reported}px");
+    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+
+    let toast: Vec<(String, holon_frontend::geometry::ElementInfo)> = bounds
+        .all_elements()
+        .into_iter()
+        .filter(|(id, _)| id.starts_with(TOAST_LINE))
+        .collect();
+    let painted: Vec<String> = toast
+        .iter()
+        .filter_map(|(_, i)| i.displayed_text.as_deref().map(str::to_string))
+        .collect();
+
+    // No banner is up in this window, so a "Copy" painted after the tap is the
+    // toast's.
+    let copy = bounds
+        .all_elements()
+        .into_iter()
+        .find(|(_, i)| i.displayed_text.as_deref() == Some(COPY_LABEL))
+        .map(|(_, i)| i);
+    let copied = copy.map(|c| {
+        app.update(|cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "clipboard before the copy".to_string(),
+            ))
+        });
+        let (x, y) = c.center();
+        driver.click_point(x, y);
+        settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+        app.update(|cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+    });
+
+    drop(driver);
+    drop(rebind);
+    app.update(|cx| cx.shutdown());
+    app.run_until_parked();
+    std::mem::forget(app);
+    std::mem::forget(test_env);
+
+    let mut misses = Vec::new();
+    if !painted.iter().any(|l| l.contains(MISSING_ROOT)) {
+        misses.push(format!(
+            "a tap on the breadcrumb error {full:?} opened no toast line with the full text; \
+             toast lines: {painted:?}"
+        ));
+    }
+    match copied {
+        None => misses.push(format!("the error toast offers no {COPY_LABEL:?} control")),
+        Some(Some(got)) if got.contains(MISSING_ROOT) => {}
+        Some(got) => misses.push(format!(
+            "{COPY_LABEL:?} on the error toast left {got:?} on the clipboard, not the full text"
+        )),
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    pbt_harness::text_fit::assert_text_inside_window(&toast, PHONE_W, "the breadcrumb error toast");
 }
