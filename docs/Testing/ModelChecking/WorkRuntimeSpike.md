@@ -206,6 +206,9 @@ Non-blank, non-comment lines (`target/lane-1518/r2/h4-line-counts.log`):
 
 ## Priority rule (D5)
 
+- The executor fires by the L0 rule (`Bound::next_enabled`, one pair at a
+  time), so only the `WorkRuntime_l0*` configs run; the `executor` rows below
+  are the measurement of the earlier executor rule.
 - One definition, `MayFire(t, s)`, switched by the constant `FiringRule`:
   - `"executor"`: among the auto producers of one place, the preferred enabled
     one blocks the others (the executor's `preferred` set: higher priority,

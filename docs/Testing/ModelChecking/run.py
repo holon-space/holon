@@ -89,38 +89,19 @@ EXPECTED = {
 SLOT_LEAK = ("known defect: a dropped parked attempt and a stale success keep their "
              "pool token (WorkRuntimeSpike.md, Findings, slot leaks)")
 WORK_RUNTIME = {
-    "WorkRuntime_exec": {
+    "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
         "NotAllSlotsBusy": ("INVARIANT", True, "witness of AtMostPoolJobs"),
         "NoJobWhileStarting": ("INVARIANT", False, "property"),
         "NeverJobAndWaiting": ("INVARIANT", True, "witness of NoJobWhileStarting"),
         "SlotsConserved": ("INVARIANT", True, SLOT_LEAK),
-        "JobEndReturnsSlot": ("PROPERTY", True, "over-approximation: the spec's executor rule lets "
-                              "AgentTurnEnded take the Job without its slot, which the executor "
-                              "never fires (WorkRuntimeSpike.md, Findings, dead transition)"),
-        "NoJobEnds": ("PROPERTY", True, "witness of JobEndReturnsSlot"),
-    },
-    "WorkRuntime_l0": {
-        "NoJobWhileStarting": ("INVARIANT", False, "property"),
-        "NeverJobAndWaiting": ("INVARIANT", True, "witness of NoJobWhileStarting"),
         "JobEndReturnsSlot": ("PROPERTY", False, "property"),
         "NoJobEnds": ("PROPERTY", True, "witness of JobEndReturnsSlot"),
-    },
-    "WorkRuntime_execlive": {
-        "WaitingStarts": ("PROPERTY", False, "property"),
-        "NeverReady": ("INVARIANT", True, "witness of WaitingStarts"),
-        "WaitingRuns": ("PROPERTY", True, "known false: no probe is fair, so a waiting token without its budget waits forever"),
     },
     "WorkRuntime_l0live": {
         "WaitingStarts": ("PROPERTY", False, "property"),
         "NeverReady": ("INVARIANT", True, "witness of WaitingStarts"),
         "WaitingRuns": ("PROPERTY", True, "known false: no probe is fair, so a waiting token without its budget waits forever"),
-    },
-    "WorkRuntime_execperson": {
-        "BlockedResumes": ("PROPERTY", False, "property"),
-        "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
-        "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
-        "BlockedResumesAtBound": ("PROPERTY", True, "known false: at the bound, Bound stops the manual firing"),
     },
     "WorkRuntime_l0person": {
         "BlockedResumes": ("PROPERTY", False, "property"),
@@ -302,7 +283,7 @@ CARGO_CONFIG_NAMED = ("config", "config.toml")
 # config -> (property, net file, its text, the mutant text, why): the module
 # generated from the mutant net file must violate the property.
 NET_MUTANTS = {
-    "WorkRuntime_exec": ("NoJobWhileStarting", "crates/holon-net/nets/work-runtime.yaml",
+    "WorkRuntime_l0": ("NoJobWhileStarting", "crates/holon-net/nets/work-runtime.yaml",
                          "    inhibits:\n    - Job\n    produces:\n    - Job\n    on_failure: Stalled\n",
                          "    produces:\n    - Job\n    on_failure: Stalled\n",
                          "StartJob without its inhibitor arc on Job"),
@@ -311,9 +292,7 @@ NET_MUTANTS = {
 # without what the property promises): on that module TLC must find the
 # property violated.
 WORK_RUNTIME_TEETH = {
-    "WorkRuntime_execlive": ("WaitingStarts", "StartJob never enabled", lambda net: never_enabled(net, "StartJob")),
     "WorkRuntime_l0live": ("WaitingStarts", "StartJob never enabled", lambda net: never_enabled(net, "StartJob")),
-    "WorkRuntime_execperson": ("BlockedResumes", "no mark clear on a manual firing", lambda net: without_manual_clear(net)),
     "WorkRuntime_l0person": ("BlockedResumes", "no mark clear on a manual firing", lambda net: without_manual_clear(net)),
 }
 # specs whose violating returns windows.py counts by pipeline stage

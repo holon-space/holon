@@ -289,7 +289,7 @@ Settle1(s, v) == first' = [first EXCEPT ![s] = IF t1[s].n = 1 THEN v ELSE @]
 
 \* Models: crates/petri-workflow/src/exec.rs:record (hold while a dependency
 \* is open, I3; else the stale check, then commit or the stale path) and the
-\* release of held readers at the top of each quiesce round.
+\* release of held readers before each firing of quiesce.
 Record(s) ==
     /\ CanRecord(s)
     /\ IF Mutant /= "nowait" /\ t1[s].edges /= {} /\ ~StaleFirst(s)
