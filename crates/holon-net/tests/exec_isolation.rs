@@ -623,6 +623,23 @@ fn held_token_superseded_by_a_write() {
     case(READER, &ops, Verdict::Stale);
 }
 
+/// A pure T1 records at once, but reading T0's hole holds it; T0 fails and
+/// restores the token: T1 is stale by a row that changed before its commit,
+/// so it rolls back (`Failed("stale inputs")`, the only stale verdict of a
+/// pure firing).
+#[test]
+fn a_held_pure_reader_rolls_back_on_the_restore() {
+    let net = Net {
+        body: ReaderBody::Pure,
+        ..READER
+    };
+    case(
+        net,
+        &beside(true, Res::Failed { retryable: false }),
+        Verdict::Stale,
+    );
+}
+
 #[test]
 fn absent_read_then_written_and_taken() {
     case(READER, &[w(false), w(true), done(Who::T1)], Verdict::Stale);

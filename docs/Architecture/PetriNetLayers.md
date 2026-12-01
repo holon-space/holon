@@ -124,9 +124,14 @@ Constraints:
 - **No outside writes.** Every change from outside is a firing of an external
   transition. L0 has no put, take or revert API.
 - **Firing rule: level semantics, interleaving.** Fire one enabled
-  (transition, key) pair, then check again, in priority order. No batched
-  rounds. No per-place producer-priority rule. A firing bound turns a run
-  that does not settle into an error.
+  (transition, key) pair, then check again: highest priority over all auto
+  transitions, then declaration order, then the transition's key order.
+  No batched rounds. No per-place producer-priority rule. A firing bound
+  turns a run that does not settle into an error.
+- **Key order.** Ascending keys, or `ByHead(place)`: keys ordered by the
+  arrival of the head token of an own-key consume of `place` (the host's
+  `Kinds::arrival`, total and deterministic). A pool take serves the oldest
+  waiter first this way.
 - **Analysis.** Structural analysis over the declared arcs: conflicts, cycles,
   the self-feed check (ADR 0032 §9.3).
 - **Why-not.** Structural: which arc or bind blocks a pair.
@@ -359,18 +364,19 @@ adds the two laws as invariants.
    and ask-hash ids, and `holon-transition-contract` re-exports them.
    Typed bookkeeping tokens follow in this step.
 2. Carve the kernel under the executor into `petri-net`: marking, stores,
-   arcs, atomic fire, level semantics with interleaving. Marking done:
+   arcs, atomic fire, level semantics with interleaving. Done:
    `petri-workflow` depends on `petri-net`. `Tokens` is a read facade over
    a `MemStore`, and every marking change is one atomic `Store::apply`
    (Single and Register rows are L0 Register rows; pools are Counted units
-   with an L1 lent count). A take moves its inputs into `<T>.Running`
-   (`Out::Moved`, stamps kept); a failed take moves them back, into a FIFO
-   at its write-order index. The Running markers carry each held token's
-   origin and supersession, and failure marks are tokens of `<T>.Mark`, so
-   a bind reads only the marking. The stale check compares the L1 version
-   counter. Next: the executor's round scheduler (waiters, pending sets,
-   `preferred`) gives way to L0 firing order, with change-driven candidates
-   so that a write does not decide every pair again.
+   with an L1 lent count). A take is an L0 transition that moves its inputs
+   into `<T>.Running` (`Out::Moved`, stamps kept); a failed take moves them
+   back, into a FIFO at its write-order index. The Running markers carry
+   each held token's origin and supersession, and failure marks are tokens
+   of `<T>.Mark`, so a bind reads only the marking. `quiesce` loops on
+   `Bound::next_enabled()` and fires each pair through the L0 atomic fire;
+   L1 keeps the occurrence, attempt and read trace. The stale check still
+   compares the L1 version counter, and every pair is decided again after
+   each firing (no change-driven cache).
 3. Compile one feature at a time down to L0: timers, the effect lifecycle,
    retry, asks, undo. Each step is green on the existing executor PBT plus
    the Level-dead and Crash laws.
@@ -381,6 +387,7 @@ ADR 0032 NET-run.a forbids or NET-level.a replaces.
 - Answers are routed specially inside the quiesce loop.
 - Pending undos are applied in each round.
 - Firing runs in step rounds, with a per-place producer-priority rule.
+  Removed in step 2.
 
 ## Evidence
 
