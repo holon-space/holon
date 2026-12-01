@@ -227,6 +227,28 @@ pub fn content_strategy() -> BoxedStrategy<String> {
     prop_oneof![6 => base, 4 => extended_content_arm()].boxed()
 }
 
+/// Single-line block content up to several window widths long: plain words,
+/// words around a `[[link]]` and inline marks, one space-less run, the empty
+/// string, and [`content_strategy`]. Words are lowercase, so no draw starts
+/// with a task keyword.
+pub fn long_block_content_strategy() -> BoxedStrategy<String> {
+    fn words(range: std::ops::RangeInclusive<usize>) -> BoxedStrategy<String> {
+        prop::collection::vec("[a-z]{1,10}", range)
+            .prop_map(|w| w.join(" "))
+            .boxed()
+    }
+    prop_oneof![
+        5 => words(8..=160),
+        2 => (words(2..=60), words(1..=3), words(2..=60)).prop_map(|(a, mark, b)| {
+            format!("{a} [[Wrap Link Page]] *{mark}* ~{mark}~ {b}")
+        }),
+        1 => (words(0..=6), "[a-zA-Z0-9]{60,300}").prop_map(|(a, run)| format!("{a} {run}").trim_start().to_string()),
+        1 => Just(String::new()),
+        1 => content_strategy(),
+    ]
+    .boxed()
+}
+
 /// A drawer property value. Mostly plain words; the rest are values org
 /// cannot hold raw on a drawer line and that must still round-trip.
 pub fn drawer_value_strategy() -> BoxedStrategy<String> {

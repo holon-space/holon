@@ -104,30 +104,31 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     let (displayed_text, is_window_focused): (std::sync::Arc<str>, bool) =
         ctx.with_gpui(|window, cx| {
             use gpui::Focusable;
-            // Read phase: gather focus state, then DROP the `entity.read` borrow
-            // before mutating the entity. `converge_input` takes `&mut self` (→
-            // `entity.update`), which panics on a still-live `entity.read` borrow.
+            // Read phase: gather focus state, then DROP the `entity.read`
+            // borrow before mutating the entity. `converge_input` takes `&mut
+            // self` (→ `entity.update`), which panics on a still-live
+            // `entity.read` borrow.
             let (input, is_focused, just_focused) = {
                 let view = entity.read(cx);
                 let input = view.input_entity().clone();
                 let is_focused = input.focus_handle(cx).is_focused(window);
-                // `just_focused` is the false→true window-focus edge (e.g. click-to-edit);
-                // `just_blurred` is the true→false edge.
+                // `just_focused` is the false→true window-focus edge (e.g.
+                // click-to-edit); `just_blurred` is the true→false edge.
                 let (just_focused, just_blurred) = view.focus_transition(is_focused);
-                // On iOS/Android the platform focus-change events never reach the
-                // editor's `InputEvent::Focus`/`Blur` subscription (confirmed via
-                // MCP-driven clicks: the field focuses — caret renders — but no
-                // `InputEvent` fires), so the soft keyboard was never raised on
-                // focus. Drive it from the render-path focus edge, which is the
-                // reliable mobile focus signal. `just_blurred` here is derived
-                // from `window.focus` itself, so it is already the
-                // authoritative signal `editor_focus_lost` expects — no
-                // `editor_blur_event` re-check needed.
+                // On iOS/Android the platform focus-change events never reach
+                // the editor's `InputEvent::Focus`/`Blur` subscription
+                // (confirmed via MCP-driven clicks: the field focuses — caret
+                // renders — but no `InputEvent` fires), so the soft keyboard
+                // was never raised on focus. Drive it from the render-path
+                // focus edge, which is the reliable mobile focus signal.
+                // `just_blurred` here is derived from `window.focus` itself, so
+                // it is already the authoritative signal `editor_focus_lost`
+                // expects — no `editor_blur_event` re-check needed.
                 {
-                    // Re-borrow via short-lived `entity.read(cx)` temporaries rather
-                    // than the outer `view` binding: `editor_focus_lost` needs
-                    // `&mut cx`, which cannot coexist with a live `entity.read(cx)`
-                    // borrow (`view` is such a borrow).
+                    // Re-borrow via short-lived `entity.read(cx)` temporaries
+                    // rather than the outer `view` binding: `editor_focus_lost`
+                    // needs `&mut cx`, which cannot coexist with a live
+                    // `entity.read(cx)` borrow (`view` is such a borrow).
                     if just_focused {
                         entity.read(cx).note_focus_gained();
                     } else if just_blurred {
@@ -137,34 +138,36 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
                 }
                 (input, is_focused, just_focused)
             };
-            // Reconcile a stale `InputState` to the authority when the user cannot
-            // be mid-typing: either the editor is unfocused, or focus *just*
-            // arrived this frame (no keystroke yet). A continuously-focused editor
-            // is left alone so in-flight typing is never yanked. `converge_input`
-            // prefers the Loro cell authority over the SQL-lagged `content`
-            // (curing the projection lag) and keeps the VM buffer in lockstep.
-            // Increment G — in the steady state a cell-attached editor converges
-            // solely via its `_remote_delta_subscription` (the entity `Cell` is the
+            // Reconcile a stale `InputState` to the authority when the user
+            // cannot be mid-typing: either the editor is unfocused, or focus
+            // *just* arrived this frame (no keystroke yet). A
+            // continuously-focused editor is left alone so in-flight typing is
+            // never yanked. `converge_input` prefers the Loro cell authority
+            // over the SQL-lagged `content` (curing the projection lag) and
+            // keeps the VM buffer in lockstep. Increment G — in the steady
+            // state a cell-attached editor converges solely via its
+            // `_remote_delta_subscription` (the entity `Cell` is the
             // single external content source), so the render backstop stays OFF
             // there: `displayed_text` below reports the editor's actual live
-            // `InputState` with no render-path patch-up, giving `inv-displayed-text/
-            // widget` real teeth over the cell path. No-cell (unwired / headless)
-            // editors keep the full backstop that cures their orphaned
-            // `_data_subscription`.
+            // `InputState` with no render-path patch-up, giving
+            // `inv-displayed-text/ widget` real teeth over the cell path.
+            // No-cell (unwired / headless) editors keep the full backstop that
+            // cures their orphaned `_data_subscription`.
             //
             // 2026-07-10 — but a cell-attached editor STILL re-reads the cell
             // authority on the focus-GAIN edge. A cached editor reused across a
-            // split/join rowset rebuild can hold an `InputState` that never received
-            // the structural `set_field` delta (the entity `Cell`'s broadcast
-            // subscription can be starved / miss the write across the rebuild).
-            // Trusting that stale buffer silently corrupts data: the next keystroke
-            // commits the pre-join text — resurrecting merged-away content — and
-            // `Enter` at its end splits past the canonical length ("Split position 18
-            // exceeds content length 17"). Focus-gain is a safe convergence point
-            // (no keystroke has landed → nothing to yank), and `converge_input`
-            // reads ONLY the cell authority (`current_text()`) for a cell editor, so
-            // this does NOT reintroduce the retired SQL `content` backstop. It is
-            // idempotent — a no-op when the cell already delivered.
+            // split/join rowset rebuild can hold an `InputState` that never
+            // received the structural `set_field` delta (the entity `Cell`'s
+            // broadcast subscription can be starved / miss the write across the
+            // rebuild). Trusting that stale buffer silently corrupts data: the
+            // next keystroke commits the pre-join text — resurrecting
+            // merged-away content — and `Enter` at its end splits past the
+            // canonical length ("Split position 18 exceeds content length 17").
+            // Focus-gain is a safe convergence point (no keystroke has landed →
+            // nothing to yank), and `converge_input` reads ONLY the cell
+            // authority (`current_text()`) for a cell editor, so this does NOT
+            // reintroduce the retired SQL `content` backstop. It is idempotent
+            // — a no-op when the cell already delivered.
             let cell_attached = entity.read(cx).has_cell();
             // An undo/redo restored the store under a FOCUSED editor, which
             // every other convergence channel skips. Applied here and cleared
@@ -205,7 +208,8 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
                      editor buffer, so it stays armed for the next one"
                 );
             }
-            // Snapshot the post-convergence value for the PBT staleness invariants.
+            // Snapshot the post-convergence value for the PBT staleness
+            // invariants.
             let displayed = input.read(cx).value().to_string();
             (std::sync::Arc::from(displayed.as_str()), is_focused)
         });
@@ -215,7 +219,13 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     // `crate::geometry`) that is the widget's own job, not the tracker's —
     // `flex_col` puts width on the cross axis so the child stretches to the
     // full row, matching `rendered_text`'s `w_full` read-mode counterpart.
-    let element = div().w_full().flex_col().child(element).into_any_element();
+    // `min_w(0)` lets a row shrink it by the chrome beside it (toggle, bullet).
+    let element = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(element)
+        .into_any_element();
 
     crate::geometry::tracked(
         el_id,
@@ -258,6 +268,7 @@ fn static_fallback(content: &str, ctx: &GpuiRenderContext) -> AnyElement {
 
     div()
         .w_full()
+        .min_w(px(0.0))
         .min_h(px(26.0))
         .py(px(1.0))
         .text_color(text_color)
@@ -276,7 +287,8 @@ mod tests {
         // Focus-gain edge: re-read the cell authority. This is the fix for the
         // stale-buffer data corruption after a split/join rowset rebuild
         // (2026-07-10): the cached editor's `InputState` may have missed the
-        // structural `set_field` delta, so focus-gain must reload from the cell.
+        // structural `set_field` delta, so focus-gain must reload from the
+        // cell.
         assert!(converge_on_render(true, true, true));
         // Steady state (focused or unfocused, no edge): the entity `Cell`
         // remote-delta path owns it — the backstop stays off to keep
@@ -287,9 +299,9 @@ mod tests {
 
     #[test]
     fn no_cell_editor_keeps_full_backstop() {
-        // Unfocused steady state and focus gain both converge (cure the orphaned
-        // `_data_subscription`); a continuously-focused editor is left alone so
-        // in-flight typing is never yanked.
+        // Unfocused steady state and focus gain both converge (cure the
+        // orphaned `_data_subscription`); a continuously-focused editor is left
+        // alone so in-flight typing is never yanked.
         assert!(converge_on_render(false, false, false));
         assert!(converge_on_render(false, true, true));
         assert!(!converge_on_render(false, true, false));

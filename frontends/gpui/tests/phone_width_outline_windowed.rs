@@ -6,7 +6,8 @@
 //! booted window (a resize is what a phone rotation does) and reads the painted
 //! x of each row's `rendered_text`:
 //! - P1 (w < 600): a top-level block's text starts at or before
-//!   [`PHONE_TEXT_START_BUDGET`].
+//!   [`PHONE_TEXT_START_BUDGET`]. P1 reads the clipped x; clipping can only
+//!   raise a left edge, so a pass holds for the laid-out box too.
 //! - P2 (every w): text start grows strictly with depth.
 //! - P3 (w >= 600): the desktop offsets are unchanged: text start sits
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
@@ -28,8 +29,9 @@ use std::time::Duration;
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
 use holon_api::EntityUri;
-use holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX;
 use holon_api::Value;
+use holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX;
+use holon_frontend::geometry::GeometryProvider;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
@@ -261,8 +263,33 @@ impl Outline<'_> {
     }
 }
 
-#[test]
-fn phone_width_outline_text_start() {
+/// The real app in one headless window, booted and settled.
+struct Booted {
+    app: HeadlessAppContext,
+    runtime: Arc<tokio::runtime::Runtime>,
+    env: TestEnvironment,
+    rebind: holon_gpui::RebindHandle,
+    window: gpui::AnyWindowHandle,
+    bounds: BoundsRegistry,
+}
+
+impl Booted {
+    fn shutdown(self) {
+        let Booted {
+            mut app,
+            env,
+            rebind,
+            ..
+        } = self;
+        drop(rebind);
+        app.update(|cx| cx.shutdown());
+        app.run_until_parked();
+        std::mem::forget(app);
+        std::mem::forget(env);
+    }
+}
+
+fn boot(title: &'static str) -> Booted {
     let assets: Arc<dyn AssetSource> = Arc::new(());
     let mut app = HeadlessAppContext::with_platform(real_text_system(), assets, || {
         gpui_platform::current_headless_renderer()
@@ -287,13 +314,33 @@ fn phone_width_outline_text_start() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
-                "Holon-Phone-Width-Outline",
+                title,
                 cx,
             )
         })
         .expect("window opened");
     let window = rebind.window();
     settle_frame(&app, &bounds, &runtime, &env);
+    Booted {
+        app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    }
+}
+
+#[test]
+fn phone_width_outline_text_start() {
+    let Booted {
+        mut app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    } = boot("Holon-Phone-Width-Outline");
     let sink = FrameSink::new(&app, window);
 
     runtime
@@ -346,9 +393,753 @@ fn phone_width_outline_text_start() {
     };
     outline.run("main", &main_rows);
 
-    drop(rebind);
-    app.update(|cx| cx.shutdown());
-    app.run_until_parked();
-    std::mem::forget(app);
-    std::mem::forget(env);
+    Booted {
+        app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    }
+    .shutdown();
+}
+
+// Long block text wraps inside its row (#1587).
+//
+// One booted window shows four long-text slots (two plain, two tasks) and a
+// one-line park block on the graft page. Each case writes generated contents
+// into the slots, resizes the window and reads the painted boxes:
+// - Q1: each slot's text box ends at or before the right edge of every tracked
+//   ancestor (the block row, the tree item, the panel).
+// - Q2: after a click on a slot, its `editable_text` box has the x and width of
+//   its `rendered_text` box.
+// Q3 (a content-only column parent) is
+// `block_text_in_a_column_keeps_its_width`.
+
+/// Tall enough that four wrapped slots paint without a scroll.
+const WRAP_WINDOW_H: f32 = 4000.0;
+const WRAP_CASES: u32 = 12;
+/// The block row's chrome left of a plain block's text: bullet 16 + gap 2 +
+/// empty toggle 0 + gap 2 (block_profile.yaml `default`).
+const PLAIN_CHROME: f32 = 20.0;
+/// A task's state toggle box (state_toggle.rs): the extra chrome left of a
+/// task's text.
+const TASK_TOGGLE_W: f32 = 20.0;
+const PARK_CONTENT: &str = "Park";
+
+/// Four slots `(id, is_task)` and a park block on one path. A click on the
+/// park block ends a slot's edit; its first height is one line.
+struct WrapTree {
+    path: &'static str,
+    slots: [(&'static str, bool); 4],
+    park: &'static str,
+    /// Each slot is the child of the one before, so the slots cover four
+    /// depths.
+    chained: bool,
+}
+
+/// Top-level blocks of the graft page.
+const MAIN_TOP: WrapTree = WrapTree {
+    path: "main-top",
+    slots: [
+        ("wrap-plain-0", false),
+        ("wrap-task-0", true),
+        ("wrap-plain-1", false),
+        ("wrap-task-1", true),
+    ],
+    park: "wrap-park",
+    chained: false,
+};
+/// Under the graft tree's `parent`: block depth 1..=4.
+const MAIN_DEEP: WrapTree = WrapTree {
+    path: "main-deep",
+    slots: [
+        ("deep-plain-1", false),
+        ("deep-task-2", true),
+        ("deep-plain-3", false),
+        ("deep-task-4", true),
+    ],
+    park: "deep-park",
+    chained: true,
+};
+/// Under a journal day in the journals feed: block depth 0..=3.
+const JOURNAL_DEEP: WrapTree = WrapTree {
+    path: "journals",
+    slots: [
+        ("day-plain-0", false),
+        ("day-task-1", true),
+        ("day-plain-2", false),
+        ("day-task-3", true),
+    ],
+    park: "day-park",
+    chained: true,
+};
+/// The visible prefixes of the two clipped blocks on the card, plus filler
+/// words.
+const CARD_GREY_BULLET: &str = "Make grey bullet for empty block so that a row with no text still \
+                                reads as a block on a narrow phone screen and the user can tap it";
+const CARD_LEFT_SPACE: &str = "Waste less space on the left side of the outline so that more of \
+                               each line fits on a narrow phone screen without a horizontal scroll";
+
+#[derive(Clone, Debug)]
+struct WrapCase {
+    width: f32,
+    contents: [String; 4],
+    keyword: String,
+}
+
+fn wrap_case() -> impl proptest::strategy::Strategy<Value = WrapCase> {
+    use holon_integration_tests::pbt::generators::MODEL_DEFAULT_ACTIVE_KEYWORDS;
+    use holon_integration_tests::pbt::generators::long_block_content_strategy;
+    use proptest::strategy::Strategy;
+    (
+        outline_width(),
+        proptest::array::uniform4(long_block_content_strategy()),
+        // `set_field` refuses `?` on a block with empty content (a question
+        // needs text), and the slots draw empty content.
+        proptest::sample::select(
+            MODEL_DEFAULT_ACTIVE_KEYWORDS
+                .iter()
+                .copied()
+                .filter(|k| *k != "?")
+                .collect::<Vec<_>>(),
+        ),
+    )
+        .prop_map(|(width, contents, keyword)| WrapCase {
+            width,
+            contents,
+            keyword: keyword.to_string(),
+        })
+}
+
+/// The card's two contents, each as a plain block and as a task.
+fn card_case(width: f32) -> WrapCase {
+    WrapCase {
+        width,
+        contents: [
+            CARD_GREY_BULLET.to_string(),
+            CARD_GREY_BULLET.to_string(),
+            CARD_LEFT_SPACE.to_string(),
+            CARD_LEFT_SPACE.to_string(),
+        ],
+        keyword: "TODO".to_string(),
+    }
+}
+
+fn set_block_field(
+    runtime: &tokio::runtime::Runtime,
+    env: &TestEnvironment,
+    id: &str,
+    field: &str,
+    value: &str,
+) {
+    let mut params: holon_api::StorageEntity = HashMap::new();
+    params.insert("id".into(), Value::String(EntityUri::block(id).to_string()));
+    params.insert("field".into(), Value::String(field.to_string()));
+    params.insert("value".into(), Value::String(value.to_string()));
+    runtime
+        .block_on(env.test_ctx().execute_op("block", "set_field", params))
+        .unwrap_or_else(|e| panic!("set {field} of {id} to {value:?}: {e:#}"));
+}
+
+/// The block's text box: `rendered_text` in read mode, `editable_text` while
+/// it edits.
+fn text_box<'a>(
+    elements: &'a [RenderedElement],
+    entity: &EntityUri,
+) -> Option<&'a RenderedElement> {
+    match (
+        painted(elements, entity, "rendered_text"),
+        painted(elements, entity, "editable_text"),
+    ) {
+        (Some(read), None) => Some(read),
+        (None, Some(edit)) => Some(edit),
+        (None, None) => None,
+        (Some(_), Some(_)) => panic!("{entity} paints a rendered_text AND an editable_text box"),
+    }
+}
+
+/// The tracked ancestors of `el`, nearest first.
+fn ancestors<'a>(
+    elements: &'a [RenderedElement],
+    el: &RenderedElement,
+) -> Vec<&'a RenderedElement> {
+    let by_id: HashMap<&str, &RenderedElement> =
+        elements.iter().map(|e| (e.el_id.as_str(), e)).collect();
+    let mut chain = Vec::new();
+    let mut next = el.parent_id.as_deref();
+    while let Some(id) = next {
+        let parent = by_id
+            .get(id)
+            .unwrap_or_else(|| panic!("{} names parent {id}, which is not painted", el.el_id));
+        chain.push(*parent);
+        next = parent.parent_id.as_deref();
+    }
+    chain
+}
+
+/// The box `id` was laid out in. `RenderedElement`'s rect is cut at the clip
+/// edge, so it cannot show text that runs past a row ending at the window edge.
+fn layout_box(bounds: &BoundsRegistry, id: &str) -> holon_frontend::geometry::Rect {
+    bounds
+        .element_info(id)
+        .unwrap_or_else(|| panic!("{id} is painted but has no bounds entry"))
+        .clip
+        .layout
+}
+
+/// Q1: `text`'s laid-out box ends at or before the right edge of each tracked
+/// ancestor's laid-out box and of the window.
+fn check_inside_row(
+    bounds: &BoundsRegistry,
+    elements: &[RenderedElement],
+    text: &RenderedElement,
+    window_w: f32,
+    label: &str,
+) -> Result<(), TestCaseError> {
+    let chain = ancestors(elements, text);
+    proptest::prop_assert!(
+        !chain.is_empty(),
+        "vacuity: {label}: the text box {} has no tracked ancestor to judge against",
+        text.el_id
+    );
+    let t = layout_box(bounds, &text.el_id);
+    let right = t.x + t.width;
+    proptest::prop_assert!(
+        right <= window_w + TOLERANCE,
+        "Q1 {label}: the text box ends at {right}px, past the {window_w}px window (layout x {} \
+         width {})",
+        t.x,
+        t.width
+    );
+    for a in &chain {
+        let b = layout_box(bounds, &a.el_id);
+        proptest::prop_assert!(
+            right <= b.x + b.width + TOLERANCE,
+            "Q1 {label}: the text box ends at {right}px, {}px past its ancestor {} `{}` (layout \
+             x {} width {}); text box layout x {} width {}",
+            right - (b.x + b.width),
+            a.widget_type,
+            a.el_id,
+            b.x,
+            b.width,
+            t.x,
+            t.width
+        );
+    }
+    Ok(())
+}
+
+struct Wrap<'a> {
+    app: std::cell::RefCell<&'a mut HeadlessAppContext>,
+    window: gpui::AnyWindowHandle,
+    bounds: &'a BoundsRegistry,
+    runtime: &'a tokio::runtime::Runtime,
+    env: &'a TestEnvironment,
+    sink: &'a FrameSink,
+    tree: &'a WrapTree,
+    /// What each slot holds now, so a case writes only what changed.
+    current: std::cell::RefCell<[String; 4]>,
+    keyword: std::cell::RefCell<String>,
+    /// The park block's read-mode height: one line.
+    one_line_h: std::cell::Cell<Option<f32>>,
+    wrapped_cases: std::cell::Cell<u32>,
+}
+
+impl Wrap<'_> {
+    fn elements(&self) -> Vec<RenderedElement> {
+        let engine = self
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine");
+        let sut = window_wide(Box::new(self.bounds.clone()), engine);
+        self.runtime
+            .block_on(async { sut.rendered_elements().await })
+    }
+
+    fn settle(&self) {
+        settle_frame(&self.app.borrow(), self.bounds, self.runtime, self.env);
+    }
+
+    /// Settle until `ready` holds on the painted elements; panic after 10
+    /// frames, naming `what`.
+    fn frame_until(
+        &self,
+        what: &str,
+        ready: impl Fn(&[RenderedElement]) -> bool,
+    ) -> Vec<RenderedElement> {
+        for _ in 0..10 {
+            let elements = self.elements();
+            if ready(&elements) {
+                return elements;
+            }
+            self.settle();
+        }
+        panic!("vacuity: after 10 frames {what}");
+    }
+
+    fn click(&self, x: f32, y: f32) {
+        use gpui::InputEvent;
+        let position = gpui::Point {
+            x: gpui::px(x),
+            y: gpui::px(y),
+        };
+        let window = self.window;
+        self.app.borrow_mut().update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        gpui::MouseDownEvent {
+                            position,
+                            button: gpui::MouseButton::Left,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::MouseUpEvent {
+                            position,
+                            button: gpui::MouseButton::Left,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .expect("window alive for a click")
+        });
+        self.settle();
+    }
+
+    /// Write the case into the slots, resize, and return a frame where every
+    /// slot and the park block paint a text box.
+    fn apply(&self, case: &WrapCase) -> Vec<RenderedElement> {
+        for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
+            if self.current.borrow()[i] != case.contents[i] {
+                set_block_field(self.runtime, self.env, id, "content", &case.contents[i]);
+                self.current.borrow_mut()[i] = case.contents[i].clone();
+            }
+            if *is_task && *self.keyword.borrow() != case.keyword {
+                set_block_field(self.runtime, self.env, id, "task_state", &case.keyword);
+            }
+        }
+        *self.keyword.borrow_mut() = case.keyword.clone();
+        self.runtime.block_on(self.env.settle());
+        let reported = resize_window(
+            &mut self.app.borrow_mut(),
+            self.window,
+            case.width,
+            WRAP_WINDOW_H,
+        );
+        assert_eq!(
+            reported, case.width,
+            "the window reports {reported}px after a resize to {}px",
+            case.width
+        );
+        self.settle();
+        let engine = self
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine");
+        let viewport = engine
+            .ui_state()
+            .viewport()
+            .expect("the window pushed a viewport into UiState");
+        assert_eq!(
+            viewport.width_px, case.width,
+            "UiState viewport is {}px but the window is {}px",
+            viewport.width_px, case.width
+        );
+        let uris: Vec<EntityUri> = self
+            .tree
+            .slots
+            .iter()
+            .map(|(id, _)| EntityUri::block(id))
+            .chain([EntityUri::block(self.tree.park)])
+            .collect();
+        self.frame_until(
+            &format!("at {}px not every slot painted a text box", case.width),
+            |els| uris.iter().all(|u| text_box(els, u).is_some()),
+        )
+    }
+
+    fn check(&self, case: &WrapCase) -> Result<(), TestCaseError> {
+        let width = case.width;
+        let elements = self.apply(case);
+        let park = text_box(&elements, &EntityUri::block(self.tree.park)).expect("park painted");
+        if self.one_line_h.get().is_none() {
+            assert_eq!(
+                park.widget_type, "rendered_text",
+                "the park block edits before the first case"
+            );
+            self.one_line_h.set(Some(park.height));
+        }
+        let one_line_h = self.one_line_h.get().expect("one-line height");
+        let mut boxes = Vec::new();
+        let mut wrapped = false;
+        for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
+            let uri = EntityUri::block(id);
+            let text = painted(&elements, &uri, "rendered_text").unwrap_or_else(|| {
+                panic!(
+                    "vacuity: at {width}px slot {id} paints no rendered_text (it should not edit)"
+                )
+            });
+            let content = &case.contents[i];
+            if let Some(shown) = &text.displayed_text {
+                if !content.contains(['[', '*', '~']) {
+                    proptest::prop_assert_eq!(
+                        shown,
+                        &holon_api::content_canonical::canonicalize_stored_content(content, false),
+                        "stale frame: at {}px slot {} shows other text than the case wrote",
+                        width,
+                        id
+                    );
+                }
+            }
+            let chain: Vec<String> = ancestors(&elements, text)
+                .iter()
+                .map(|a| format!("{}({}+{})", a.widget_type, a.x, a.width))
+                .collect();
+            eprintln!(
+                "[wrap] path={} width={width} slot={id} task={is_task} chars={} marks={} spaceless_run={} \
+                 shown={} text_x={} text_w={} text_h={} right={} chain={chain:?}",
+                self.tree.path,
+                content.len(),
+                content.contains("[["),
+                content.split(' ').any(|w| w.len() >= 60),
+                text.displayed_text.is_some(),
+                text.x,
+                text.width,
+                text.height,
+                text.x + text.width
+            );
+            wrapped |= text.height > one_line_h + TOLERANCE;
+            // The shadow tracker `rendered_text#N` sits between the widget box
+            // and the row.
+            let row = *ancestors(&elements, text)
+                .iter()
+                .find(|a| a.widget_type != "rendered_text")
+                .expect("a tracked ancestor above the text box");
+            assert_eq!(
+                row.widget_type, "row",
+                "{id}: the text box's parent is not the block row"
+            );
+            let chrome = PLAIN_CHROME + if *is_task { TASK_TOGGLE_W } else { 0.0 };
+            proptest::prop_assert!(
+                (text.x - row.x - chrome).abs() <= TOLERANCE,
+                "vacuity: at {}px slot {} (task {}) starts {}px right of its row, the block row \
+                 puts it {}px right",
+                width,
+                id,
+                is_task,
+                text.x - row.x,
+                chrome
+            );
+            check_inside_row(
+                self.bounds,
+                &elements,
+                text,
+                width,
+                &format!("on {} at {width}px slot {id}", self.tree.path),
+            )?;
+            boxes.push(text.clone());
+        }
+        if wrapped {
+            self.wrapped_cases.set(self.wrapped_cases.get() + 1);
+        }
+
+        let target = (0..self.tree.slots.len())
+            .max_by_key(|i| case.contents[*i].len())
+            .expect("four slots");
+        let target_uri = EntityUri::block(self.tree.slots[target].0);
+        let read = boxes[target].clone();
+        self.click(read.x + 4.0, read.y + 4.0);
+        let after = self.frame_until(
+            &format!("at {width}px a click on {target_uri} painted no editable_text"),
+            |els| painted(els, &target_uri, "editable_text").is_some(),
+        );
+        let edit = painted(&after, &target_uri, "editable_text").expect("editable painted");
+        eprintln!(
+            "[wrap-edit] path={} width={width} slot={target_uri} read_x={} read_w={} edit_x={} edit_w={}",
+            self.tree.path, read.x, read.width, edit.x, edit.width
+        );
+        check_inside_row(
+            self.bounds,
+            &after,
+            edit,
+            width,
+            &format!("at {width}px editing {target_uri}"),
+        )?;
+        proptest::prop_assert!(
+            (edit.x - read.x).abs() <= TOLERANCE && (edit.width - read.width).abs() <= TOLERANCE,
+            "Q2 at {width}px on {target_uri}: the read box is x {} width {}, the edit box is x {} \
+             width {}",
+            read.x,
+            read.width,
+            edit.x,
+            edit.width
+        );
+        let park = text_box(&after, &EntityUri::block(self.tree.park))
+            .expect("park painted")
+            .clone();
+        self.click(park.x + 4.0, park.y + 4.0);
+        self.frame_until(
+            &format!("at {width}px {target_uri} did not leave its edit"),
+            |els| painted(els, &target_uri, "rendered_text").is_some(),
+        );
+        Ok(())
+    }
+}
+
+impl Wrap<'_> {
+    /// The static examples, then the random cases; then every slot goes back
+    /// to a one-line content so the next tree paints in the window.
+    fn run(&self) {
+        for width in [360.0, 1200.0] {
+            self.check(&card_case(width)).unwrap_or_else(|e| {
+                panic!(
+                    "static example on {}: the card contents at {width}px: {e}",
+                    self.tree.path
+                )
+            });
+            self.sink
+                .capture_pass(&format!("wrap-{}-card-{width}px", self.tree.path));
+        }
+        let mut runner = TestRunner::new(Config {
+            cases: WRAP_CASES,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        if let Err(e) = runner.run(&wrap_case(), |case| self.check(&case)) {
+            panic!("{}: {e}", self.tree.path);
+        }
+        assert!(
+            self.wrapped_cases.get() > 0,
+            "vacuity on {}: no case drew a content that wraps, so Q1 judged no wrapping text",
+            self.tree.path
+        );
+        for (id, _) in self.tree.slots {
+            set_block_field(self.runtime, self.env, id, "content", id);
+        }
+        self.runtime.block_on(self.env.settle());
+    }
+}
+
+/// Graft `tree` under `root`: the slots (tasks get TODO), then the park block.
+fn graft_wrap_tree(
+    runtime: &tokio::runtime::Runtime,
+    env: &TestEnvironment,
+    tree: &WrapTree,
+    root: &str,
+) {
+    let mut parent = root.to_string();
+    for (id, is_task) in tree.slots {
+        runtime
+            .block_on(env.create_block(id, &parent, id))
+            .unwrap_or_else(|e| panic!("graft {id} under {parent}: {e:#}"));
+        if is_task {
+            set_block_field(runtime, env, id, "task_state", "TODO");
+        }
+        if tree.chained {
+            parent = id.to_string();
+        }
+    }
+    runtime
+        .block_on(env.create_block(tree.park, root, PARK_CONTENT))
+        .unwrap_or_else(|e| panic!("graft {} under {root}: {e:#}", tree.park));
+    runtime.block_on(env.settle());
+}
+
+#[test]
+fn long_block_text_wraps_inside_the_row() {
+    use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+    let Booted {
+        mut app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    } = boot("Holon-Phone-Width-Wrap");
+    let sink = FrameSink::new(&app, window);
+    runtime
+        .block_on(graft_displayed_text_tree(&env))
+        .expect("graft the main-panel tree");
+    graft_wrap_tree(&runtime, &env, &MAIN_TOP, GRAFT_PAGE_ID);
+    // `parent` is the top-level block `graft_displayed_text_tree` grafts.
+    graft_wrap_tree(&runtime, &env, &MAIN_DEEP, "parent");
+    runtime
+        .block_on(graft_empty_journal_day(&env, DAY_ID, DAY_CONTENT))
+        .expect("graft the day page");
+    graft_wrap_tree(&runtime, &env, &JOURNAL_DEEP, DAY_ID);
+    for tree in [&MAIN_TOP, &MAIN_DEEP, &JOURNAL_DEEP] {
+        if tree.path == JOURNAL_DEEP.path {
+            focus_main(&runtime, &env, &EntityUri::block(JOURNALS_ID));
+        }
+        Wrap {
+            app: std::cell::RefCell::new(&mut app),
+            window,
+            bounds: &bounds,
+            runtime: &runtime,
+            env: &env,
+            sink: &sink,
+            tree,
+            current: std::cell::RefCell::new(tree.slots.map(|(id, _)| id.to_string())),
+            keyword: std::cell::RefCell::new("TODO".to_string()),
+            one_line_h: std::cell::Cell::new(None),
+            wrapped_cases: std::cell::Cell::new(0),
+        }
+        .run();
+    }
+    Booted {
+        app,
+        runtime,
+        env,
+        rebind,
+        window,
+        bounds,
+    }
+    .shutdown();
+}
+/// The node the real shadow builder emits for `dsl`, bound to one block row.
+fn fixture_node(
+    dsl: &str,
+    content: &str,
+) -> Arc<holon_frontend::reactive_view_model::ReactiveViewModel> {
+    use holon_frontend::reactive::BuilderServices;
+    holon_frontend::shadow_builders::register_render_dsl_widget_names();
+    let mut row = holon_api::widget_spec::DataRow::new();
+    row.insert(
+        "id".to_string(),
+        Value::String("block:q3-block".to_string()),
+    );
+    row.insert("content".to_string(), Value::String(content.to_string()));
+    let ctx = holon_frontend::RenderContext::for_row_mutable(
+        futures_signals::signal::Mutable::new(Arc::new(row)).read_only(),
+    );
+    let expr = holon_api::render_dsl::parse_render_dsl(dsl).expect("dsl parses");
+    Arc::new(holon_frontend::StubBuilderServices::new().interpret(&expr, &ctx))
+}
+
+/// The one `rendered_text` box of a fixture and its tracked parent.
+fn fixture_text(
+    cx: &mut gpui::TestAppContext,
+    dsl: &str,
+    content: &str,
+    width: f32,
+) -> (
+    holon_frontend::geometry::ElementInfo,
+    holon_frontend::geometry::ElementInfo,
+) {
+    let snap = crate::support::render_reactive_fixture_quiescent_sized(
+        cx,
+        fixture_node(dsl, content),
+        gpui::size(gpui::px(width), gpui::px(WRAP_WINDOW_H)),
+    );
+    // The shadow tracker `rendered_text#N` wraps the widget's own tracked box;
+    // the outer one is the parent's flex item.
+    let texts: Vec<_> = snap
+        .of_type("rendered_text")
+        .filter(|t| {
+            let parent = t
+                .parent_id
+                .as_deref()
+                .expect("a fixture text box has a parent");
+            snap.entries
+                .iter()
+                .any(|(id, i)| id.as_str() == parent && i.widget_type.as_ref() != "rendered_text")
+        })
+        .collect();
+    assert_eq!(
+        texts.len(),
+        1,
+        "{dsl} at {width}px paints {} rendered_text boxes: {:?}",
+        texts.len(),
+        snap.entries
+            .iter()
+            .map(|(id, i)| (id, &i.widget_type, &i.parent_id, i.x, i.width))
+            .collect::<Vec<_>>()
+    );
+    let text = texts[0].clone();
+    let parent_id = text
+        .parent_id
+        .clone()
+        .expect("the text box has a tracked parent");
+    let parent = snap
+        .entries
+        .iter()
+        .find(|(id, _)| id.as_str() == parent_id.as_ref())
+        .unwrap_or_else(|| panic!("{dsl}: parent {parent_id} not painted"))
+        .1
+        .clone();
+    (text, parent)
+}
+
+/// Q3: in a content-only `column` parent the text box keeps the column's width,
+/// and it is as tall as the same text alone in a `row` (no vertical growth).
+#[gpui::test]
+fn block_text_in_a_column_keeps_its_width(cx: &mut gpui::TestAppContext) {
+    use holon_integration_tests::pbt::generators::long_block_content_strategy;
+    const COLUMN: &str = "column(rendered_text(col(\"content\")))";
+    const ROW: &str = "row(rendered_text(col(\"content\")))";
+    let cx = std::cell::RefCell::new(cx);
+    let (short, _) = fixture_text(&mut cx.borrow_mut(), COLUMN, PARK_CONTENT, 360.0);
+    let wrapped = std::cell::Cell::new(0u32);
+    let check = |(width, content): (f32, String)| -> Result<(), TestCaseError> {
+        let (in_column, column) = fixture_text(&mut cx.borrow_mut(), COLUMN, &content, width);
+        let (in_row, _) = fixture_text(&mut cx.borrow_mut(), ROW, &content, width);
+        eprintln!(
+            "[q3] width={width} chars={} column_w={} col_text_w={} col_text_h={} row_text_w={} \
+             row_text_h={}",
+            content.len(),
+            column.width,
+            in_column.width,
+            in_column.height,
+            in_row.width,
+            in_row.height
+        );
+        // The laid-out widths: the clipped rect would hide a text box wider
+        // than its column.
+        let (text_w, column_w) = (in_column.clip.layout.width, column.clip.layout.width);
+        proptest::prop_assert!(
+            (text_w - column_w).abs() <= TOLERANCE,
+            "Q3 at {width}px: the text box is laid out {text_w}px wide in a {column_w}px column"
+        );
+        proptest::prop_assert!(
+            (in_column.height - in_row.height).abs() <= TOLERANCE,
+            "Q3 at {width}px: the text box is {}px tall in a column but {}px in a row",
+            in_column.height,
+            in_row.height
+        );
+        if in_column.height > short.height + TOLERANCE {
+            wrapped.set(wrapped.get() + 1);
+        }
+        Ok(())
+    };
+    for width in [360.0, 1200.0] {
+        check((width, CARD_LEFT_SPACE.to_string()))
+            .unwrap_or_else(|e| panic!("static example at {width}px: {e}"));
+    }
+    let mut runner = TestRunner::new(Config {
+        cases: CASES,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    if let Err(e) = runner.run(&(outline_width(), long_block_content_strategy()), |v| {
+        check(v)
+    }) {
+        panic!("{e}");
+    }
+    assert!(
+        wrapped.get() > 0,
+        "vacuity: no fixture text wrapped, so Q3 never judged a multi-line box"
+    );
 }

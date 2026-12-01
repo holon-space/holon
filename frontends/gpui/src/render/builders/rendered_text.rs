@@ -75,10 +75,10 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
         .into_any_element()
     } else if wants_styled_render(&content, &marks) {
         // One `build_highlights` per paint (as on main) — `styled_run_render`
-        // returns the painted styled-run fingerprint from that SAME computation,
-        // so the observation adds only a cheap run extraction, never a second
-        // partition pass (which would double the per-frame cost and widen
-        // windowed settle races).
+        // returns the painted styled-run fingerprint from that SAME
+        // computation, so the observation adds only a cheap run extraction,
+        // never a second partition pass (which would double the per-frame cost
+        // and widen windowed settle races).
         let (el, runs) = styled_run_render(&el_id, &content, &marks, &block_uri, services, ctx);
         styled_runs = Some(runs);
         el
@@ -147,6 +147,7 @@ fn plain_caret_click(
     div()
         .id(hashed_id(el_id))
         .w_full()
+        .min_w(px(0.0))
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
@@ -216,6 +217,7 @@ fn styled_run_render(
     let element = div()
         .id(hashed_id(el_id))
         .w_full()
+        .min_w(px(0.0))
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
@@ -267,6 +269,7 @@ fn styled_run_render(
 fn static_inner(content: &str, _: &GpuiRenderContext) -> Div {
     let mut el = div()
         .w_full()
+        .min_w(px(0.0))
         .px(px(12.0))
         .py(px(8.0))
         .text_sm()
@@ -337,7 +340,8 @@ mod tests {
         ];
         let runs = marks_to_text_runs(content, &marks, &rich_style());
 
-        // More than one run => the text was partitioned by marks, not left plain.
+        // More than one run => the text was partitioned by marks, not left
+        // plain.
         assert!(runs.len() > 1, "styled content must produce multiple runs");
         assert!(
             runs.iter().any(|r| r.font.weight == gpui::FontWeight::BOLD),
