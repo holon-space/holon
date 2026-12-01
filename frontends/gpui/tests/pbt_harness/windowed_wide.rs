@@ -17,6 +17,7 @@ use gpui::HeadlessAppContext;
 use gpui::PlatformTextSystem;
 use holon_api::EntityUri;
 use holon_api::Region;
+use holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX;
 use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::user_driver::UserDriver;
@@ -82,6 +83,21 @@ pub fn resize_window(
             .expect("the window being resized is alive")
     })
 }
+
+/// Window widths for outline layout properties: phone widths from the app's
+/// `MIN_WIDTH` (300, window_state.rs) below the 600 px
+/// breakpoint and desktop widths at and above it. Fractional, because a phone's
+/// logical width is physical px / density (1080 / 2.75 ≈ 392.7).
+pub fn outline_width() -> impl proptest::strategy::Strategy<Value = f32> {
+    proptest::prop_oneof![
+        300.0f32..PHONE_WIDTH_BREAKPOINT_PX,
+        PHONE_WIDTH_BREAKPOINT_PX..=1600.0
+    ]
+}
+
+/// Static widths every [`outline_width`] property runs before the random draws:
+/// common phones and both sides of the breakpoint.
+pub const OUTLINE_WIDTH_EXAMPLES: [f32; 5] = [360.0, 393.0, 599.0, 600.0, 1200.0];
 
 /// `*const HeadlessAppContext` behind a `Send` newtype so the window-settle
 /// closure (a `SettleHook = Box<dyn Fn() + Send>`) can hold it. SAFETY: the

@@ -29,6 +29,8 @@ pub use turso_browser_shim::opfs;
 #[cfg(feature = "browser")]
 mod subscriptions;
 
+#[cfg(any(feature = "browser", test))]
+mod app_layout;
 #[cfg(feature = "browser")]
 mod seed;
 

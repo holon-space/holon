@@ -58,6 +58,20 @@ use crate::types::SourceLanguage;
 /// perspective (the default layout).
 pub const ACTIVE_PERSPECTIVE_PROPERTY: &str = "active_perspective";
 
+/// Window width (logical px) below which the app uses its phone layout: the
+/// root layout's narrow branch, the drawer's Overlay mode, collapsed
+/// accordions and the compact outline style all key on it.
+pub const PHONE_WIDTH_BREAKPOINT_PX: f32 = 600.0;
+
+/// Whether a window `width_px` logical px wide gets the phone layout.
+pub fn is_phone_width(width_px: f32) -> bool {
+    assert!(
+        width_px.is_finite() && width_px > 0.0,
+        "a window width must be finite and positive, got {width_px}"
+    );
+    width_px < PHONE_WIDTH_BREAKPOINT_PX
+}
+
 /// The mobile action bar's two tiers, narrowest first — `TargetScope`'s
 /// `Block < Page < Global` order made structural, so what a user reaches with
 /// their thumb first are the ops acting on the block they are editing.
@@ -345,7 +359,7 @@ impl PerspectiveSpec {
             format!("columns({})", cols(Breakpoint::Narrow))
         };
         Ok(format!(
-            "if_space(600,\n  {narrow},\n  if_space(1000,\n    columns({mid}),\n    \
+            "if_space({PHONE_WIDTH_BREAKPOINT_PX},\n  {narrow},\n  if_space(1000,\n    columns({mid}),\n    \
              columns({wide})))",
             mid = cols(Breakpoint::Mid),
             wide = cols(Breakpoint::Wide),

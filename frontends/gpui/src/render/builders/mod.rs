@@ -199,6 +199,11 @@ impl GpuiRenderContext {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) -> Self {
+        // No viewport yet means no window width: desktop-first, as `if_space`.
+        let layout_style = match services.viewport_snapshot() {
+            Some(viewport) => style::LayoutStyle::for_width(viewport.width_px),
+            None => style::LayoutStyle::default(),
+        };
         Self {
             ctx,
             services,
@@ -207,7 +212,7 @@ impl GpuiRenderContext {
             nav,
             live_block_ancestors: crate::entity_view_registry::LiveBlockAncestors::new(),
             placement: crate::views::reactive_shell::ShellPlacement::Panel,
-            layout_style: futures_signals::signal::Mutable::new(style::LayoutStyle::default()),
+            layout_style: futures_signals::signal::Mutable::new(layout_style),
             gpui: GpuiHandle {
                 window: window as *mut _,
                 cx: cx as *mut _,

@@ -1,6 +1,6 @@
 /// Configurable layout and typography settings for the GPUI renderer.
 /// All builders read from this struct instead of using hardcoded constants.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutStyle {
     // Tree items
     pub tree_indent_px: f32,
@@ -79,5 +79,59 @@ impl Default for LayoutStyle {
             card_gap: 4.0,
             card_border_width: 4.0,
         }
+    }
+}
+
+impl LayoutStyle {
+    /// The style for a window `width_px` logical px wide: the desktop default
+    /// at and above the phone breakpoint, a compact outline below it.
+    pub fn for_width(width_px: f32) -> Self {
+        let default = Self::default();
+        if !holon_api::perspective::is_phone_width(width_px) {
+            return default;
+        }
+        // Budget 80 px text start at phone width (holon-work #1586): panel
+        // padding 12 clears the 12 px drawer toggle, the chevron tap box stays
+        // 20.
+        Self {
+            content_padding_x: 12.0,
+            tree_indent_px: 12.0,
+            ..default
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::LayoutStyle;
+
+    proptest! {
+        #[test]
+        fn for_width_is_default_on_desktop_and_compact_on_phone(
+            width in prop_oneof![
+                Just(599.0f32), Just(599.99), Just(600.0),
+                f32::MIN_POSITIVE..600.0, 600.0f32..1.0e7,
+            ]
+        ) {
+            let style = LayoutStyle::for_width(width);
+            let default = LayoutStyle::default();
+            if width >= holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX {
+                prop_assert_eq!(&style, &default);
+            } else {
+                prop_assert!(style.content_padding_x < default.content_padding_x);
+                prop_assert!(style.tree_indent_px < default.tree_indent_px);
+                prop_assert_eq!(style.tree_chevron_size, default.tree_chevron_size);
+            }
+            prop_assert!(style.tree_indent_px > 0.0);
+            prop_assert!(style.tree_chevron_size > 0.0);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "finite and positive")]
+    fn for_width_refuses_a_non_positive_width() {
+        LayoutStyle::for_width(0.0);
     }
 }

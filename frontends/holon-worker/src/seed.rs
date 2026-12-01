@@ -56,6 +56,7 @@ pub async fn seed_default_layout(engine: &Arc<BackendEngine>) -> anyhow::Result<
         .expect("clock before epoch")
         .as_millis() as i64;
 
+    let app_layout_render = crate::app_layout::app_layout_render_dsl();
     // All INSERT OR IGNORE so re-running after a partial seed is safe.
     let stmts: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
         // (id, parent_id, content, content_type, source_language, sort_key, properties_json)
@@ -92,11 +93,7 @@ pub async fn seed_default_layout(engine: &Arc<BackendEngine>) -> anyhow::Result<
         (
             "block:holon-app-layout::render::0",
             ROOT_ID,
-            r#"if_space(600.0,
-  columns(#{gap: 4, sort_key: col("sequence"), item_template: if_col("content", "Main Panel", live_block(), spacer(0))}),
-  if_space(1024.0,
-    columns(#{gap: 4, sort_key: col("sequence"), item_template: if_col("content", "Left Sidebar", spacer(0), if_col("collapse_to", "drawer", drawer(col("id"), live_block()), live_block()))}),
-    columns(#{gap: 4, sort_key: col("sequence"), item_template: if_col("collapse_to", "drawer", drawer(col("id"), live_block()), live_block())})))"#,
+            app_layout_render.as_str(),
             "source",
             "render",
             "a3",

@@ -9,11 +9,11 @@ pub const DEFAULT_MAX_HEIGHT_FRACTION: f64 = 0.4;
 /// on a phone even a capped body costs the panel most of its room, so the
 /// default there is a header row the reader opens on demand.
 ///
-/// Width is the app's one mobile axis — the same 600 px `if_space` and the
+/// Width is the app's one mobile axis — the same breakpoint `if_space` and the
 /// drawer's Overlay mode key on, so a rotated phone reads as mobile for all
 /// three at once. Height would not separate the two: a portrait phone is
 /// ~850 logical px tall, taller than many desktop windows.
-pub const ACCORDION_MIN_EXPANDED_WIDTH_PX: f32 = 600.0;
+pub const ACCORDION_MIN_EXPANDED_WIDTH_PX: f32 = holon_api::perspective::PHONE_WIDTH_BREAKPOINT_PX;
 
 /// Where an accordion is placed — parsed once from the `pinned` / `sticky`
 /// props (parse-don't-validate). Each variant needs EXACTLY one capability from
