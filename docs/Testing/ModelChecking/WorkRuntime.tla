@@ -11,6 +11,13 @@ Perms == Permutations(Subj)
 \* one attempt per subject is parked.
 Bound == \A s \in Subj : Waiting[s] <= 2 /\ StartJob_parked[s] <= 1 /\ Handoff_parked[s] <= 1
 
+\* Quiescent without the CASE dispatch of Enabled, which every outside action
+\* evaluates per subject; the cfgs put it in place of Quiescent.
+ASSUME AutoTransitions = {"StartJob", "JobEnded", "AgentTurnEnded", "Stalled"}
+QuiescentFlat ==
+  \A s \in Subj :
+    ~Enabled_JobEnded(s) /\ ~Enabled_AgentTurnEnded(s) /\ ~Enabled_StartJob(s) /\ ~Enabled_Stalled(s)
+
 JobsInFlight == Count(StartJob_running) + Total(StartJob_parked)
 
 \* At most `pool` jobs run at once.
