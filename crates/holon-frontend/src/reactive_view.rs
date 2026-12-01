@@ -548,12 +548,9 @@ pub(crate) fn advice_readonly_template() -> holon_api::render_types::RenderExpr 
     call("selectable", vec![pos(inner), named("action", action)])
 }
 
-/// The paint weight of an unfocused creation slot's bullet: the block bullet,
-/// faded so the slot reads as an invitation rather than a block.
-pub const CREATION_SLOT_BULLET_WEIGHT: f64 = 0.35;
-
 /// The creation affordance's template: a selectable row that leads with the
-/// block bullet (block_profile.yaml `default`), faded, and deliberately has
+/// block bullet (block_profile.yaml `default`) in the theme's `primaryMuted`,
+/// so it reads as an invitation rather than a block, and deliberately has
 /// NO `editable_text`.
 ///
 /// It paints no text (ruling D5B-8.a): the trailing row IS the affordance, and
@@ -568,9 +565,9 @@ pub const CREATION_SLOT_BULLET_WEIGHT: f64 = 0.35;
 pub(crate) fn creation_affordance_template() -> holon_api::render_types::RenderExpr {
     static TEMPLATE: std::sync::LazyLock<holon_api::render_types::RenderExpr> =
         std::sync::LazyLock::new(|| {
-            holon_api::render_dsl::parse_render_dsl(&format!(
-                r#"selectable(row(#{{gap: 2, align: "start"}}, icon("circle", #{{size: 12, color: "primary", mt: 12, opacity: {CREATION_SLOT_BULLET_WEIGHT}}}), text("")), #{{action: navigation_focus(#{{block_id: col("id")}})}})"#
-            ))
+            holon_api::render_dsl::parse_render_dsl(
+                r#"selectable(row(#{gap: 2, align: "start"}, icon("circle", #{size: 12, color: "primaryMuted", mt: 12}), text("")), #{action: navigation_focus(#{block_id: col("id")})})"#,
+            )
             .expect("the creation affordance template parses")
         });
     TEMPLATE.clone()
@@ -5157,13 +5154,13 @@ mod tests {
                         let slot_icons = icons_of(&slot);
                         match caret {
                             Caret::S1Elsewhere => {
+                                let shape = |i: &Icon| (i.name.clone(), i.size, i.mt);
                                 let ok = slot_icons.len() == 1
-                                    && same_glyph(&slot_icons[0], &reference)
-                                    && slot_icons[0].opacity.is_some_and(|o| o > 0.0 && o < 1.0);
+                                    && shape(&slot_icons[0]) == shape(&reference);
                                 if !ok {
                                     failures.push(format!(
-                                        "P2 {case}: want one faded block bullet {reference:?}, \
-                                         got {slot_icons:?}"
+                                        "P2 {case}: want one block bullet {reference:?}, got \
+                                         {slot_icons:?}"
                                     ));
                                 }
                             }

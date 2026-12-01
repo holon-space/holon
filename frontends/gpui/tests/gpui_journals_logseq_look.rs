@@ -182,27 +182,28 @@ fn slot_painted(elements: &[RenderedElement], day: &EntityUri) -> bool {
         .any(|e| e.entity_id.as_ref().map(EntityUri::as_str) == Some(slot.as_str()))
 }
 
-/// `row`'s tracked leading bullet in `frame`, with the paint alpha the
-/// registry records for it now.
+/// `row`'s tracked leading bullet in `frame`, with the colour the registry
+/// records it painted with now.
 fn bullet_box(
     frame: &[RenderedElement],
     bounds: &BoundsRegistry,
     row: &str,
-) -> Option<(RenderedElement, Option<f32>)> {
+) -> Option<(RenderedElement, Option<holon_frontend::theme::Rgba8>)> {
     let id = holon_frontend::block_bullet_id_for(row);
     let el = frame.iter().find(|e| e.el_id == id)?.clone();
-    let alpha = bounds.element_info(&id).and_then(|info| info.opacity);
-    Some((el, alpha))
+    let painted = bounds.element_info(&id).and_then(|info| info.painted_fg);
+    Some((el, painted))
 }
 
 /// REQ6a-c findings for one creation `slot` in `frame`: no chrome bullet, and
-/// a `block_bullet` box at the late entry's x and size, faded or at full alpha.
+/// a `block_bullet` box at the late entry's x and size, painted in `muted` or
+/// in the entry bullet's colour (`muted: None`).
 fn judge_slot(
     state: &str,
     frame: &[RenderedElement],
     bounds: &BoundsRegistry,
     slot: &EntityUri,
-    faded: bool,
+    muted: Option<holon_frontend::theme::Rgba8>,
 ) -> Vec<String> {
     let mut found = Vec::new();
     let chrome = holon_frontend::geometry::tree_bullet_id_for(slot.as_str());
@@ -214,14 +215,15 @@ fn judge_slot(
     match bullet_box(frame, bounds, slot.as_str()) {
         None => found.push(format!("REQ6b/c {state}: the slot paints no block bullet")),
         Some(bullet) => {
-            let alpha_ok = match faded {
-                true => bullet.1.is_some_and(|o| o < 1.0),
-                false => bullet.1 == Some(1.0),
-            };
-            if !same_box(&bullet.0, &entry.0) || !alpha_ok {
+            let want = muted.or(entry.1);
+            assert!(
+                want.is_some(),
+                "vacuity {state}: the entry bullet records no colour"
+            );
+            if !same_box(&bullet.0, &entry.0) || bullet.1 != want {
                 found.push(format!(
-                    "REQ6b/c {state}: slot bullet x {} {}x{} alpha {:?}, entry bullet x {} {}x{} \
-                     (faded wanted: {faded})",
+                    "REQ6b/c {state}: slot bullet x {} {}x{} colour {:?}, entry bullet x {} {}x{} \
+                     (colour wanted: {want:?})",
                     bullet.0.x,
                     bullet.0.width,
                     bullet.0.height,
@@ -551,20 +553,21 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     // which is what a click on it does.
     //   REQ6a: no `tree_bullet::<slot>` is painted.
     //   REQ6b: in S1 the slot's `block_bullet` box has the x and size of a
-    //          real entry's bullet, and a paint alpha below 1.
-    //   REQ6c: in S2 the slot's `block_bullet` box matches the entry's, alpha
-    // 1. S3: the newborn leads with its block bullet and no chrome bullet,
-    // and       an S1 slot trails it.
+    //          real entry's bullet, painted in the theme's primaryMuted.
+    //   REQ6c: in S2 the slot's `block_bullet` box matches the entry's, in the
+    // entry's colour. S3: the newborn leads with its block bullet and no chrome
+    // bullet, and       an S1 slot trails it.
     let entry_row = EntityUri::block(LATE_ENTRY_ID);
     let empty_slot = EntityUri::parse(&RowOrigin::creation_placeholder_id(&empty))
         .expect("the creation placeholder id parses");
+    let muted = pbt_harness::windowed_wide::theme_primary_muted(&mut app);
     let mut req6: Vec<String> = Vec::new();
     req6.extend(judge_slot(
         "S1 journal day",
         &elements,
         &bounds,
         &empty_slot,
-        true,
+        Some(muted),
     ));
 
     holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(empty_slot.clone()));
@@ -591,7 +594,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         &seated,
         &bounds,
         &empty_slot,
-        false,
+        None,
     ));
 
     // The main panel's own slot sits on the DERIVED path: on a non-empty
@@ -644,7 +647,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         &on_page,
         &bounds,
         &page_slot,
-        true,
+        Some(muted),
     ));
 
     holon_frontend::reactive::BuilderServices::dispatch_intent(
@@ -705,12 +708,12 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         &clicked,
         &bounds,
         &page_slot,
-        true,
+        Some(muted),
     ));
 
     assert!(
         req6.is_empty(),
-        "REQ6 a creation slot leads with the block bullet (faded while unfocused) and never the \
+        "REQ6 a creation slot leads with the block bullet (in primaryMuted while unfocused) and never the \
          tree chrome bullet — {req6:#?}",
     );
 

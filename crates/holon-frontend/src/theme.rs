@@ -8,6 +8,8 @@ pub struct ThemeColors {
     pub primary: Rgba8,
     pub primary_dark: Rgba8,
     pub primary_light: Rgba8,
+    /// The accent at low emphasis, for decoration that is not text.
+    pub primary_muted: Rgba8,
     pub text_primary: Rgba8,
     pub text_secondary: Rgba8,
     pub text_tertiary: Rgba8,
@@ -19,6 +21,12 @@ pub struct ThemeColors {
     pub success: Rgba8,
     pub error: Rgba8,
     pub warning: Rgba8,
+}
+
+/// `primaryMuted` of a theme that does not set it: primary's RGB at alpha
+/// 0x33 (20 %).
+pub fn derive_primary_muted(primary: Rgba8) -> Rgba8 {
+    [primary[0], primary[1], primary[2], 0x33]
 }
 
 /// Fill of the collapsed-parent disclosure halo in the tree/sidebar.
@@ -129,6 +137,20 @@ pub struct ThemeDef {
     pub colors: ThemeColors,
 }
 
+const BUILTIN_THEME_FILES: [&str; 11] = [
+    include_str!("../../../assets/themes/holon.yaml"),
+    include_str!("../../../assets/themes/catppuccin.yaml"),
+    include_str!("../../../assets/themes/dracula.yaml"),
+    include_str!("../../../assets/themes/github.yaml"),
+    include_str!("../../../assets/themes/gruvbox.yaml"),
+    include_str!("../../../assets/themes/monokai.yaml"),
+    include_str!("../../../assets/themes/nord.yaml"),
+    include_str!("../../../assets/themes/onedark.yaml"),
+    include_str!("../../../assets/themes/solarized.yaml"),
+    include_str!("../../../assets/themes/tomorrow.yaml"),
+    include_str!("../../../assets/themes/default.yaml"),
+];
+
 #[derive(Clone)]
 pub struct ThemeRegistry {
     themes: HashMap<String, ThemeDef>,
@@ -138,21 +160,7 @@ impl ThemeRegistry {
     pub fn load(user_themes_dir: Option<&Path>) -> Self {
         let mut themes = HashMap::new();
 
-        let builtins: &[&str] = &[
-            include_str!("../../../assets/themes/holon.yaml"),
-            include_str!("../../../assets/themes/catppuccin.yaml"),
-            include_str!("../../../assets/themes/dracula.yaml"),
-            include_str!("../../../assets/themes/github.yaml"),
-            include_str!("../../../assets/themes/gruvbox.yaml"),
-            include_str!("../../../assets/themes/monokai.yaml"),
-            include_str!("../../../assets/themes/nord.yaml"),
-            include_str!("../../../assets/themes/onedark.yaml"),
-            include_str!("../../../assets/themes/solarized.yaml"),
-            include_str!("../../../assets/themes/tomorrow.yaml"),
-            include_str!("../../../assets/themes/default.yaml"),
-        ];
-
-        for yaml in builtins {
+        for yaml in BUILTIN_THEME_FILES {
             parse_theme_yaml(yaml, &mut themes).expect("builtin theme asset must be valid");
         }
 
@@ -213,6 +221,7 @@ struct ColorEntries {
     primary: String,
     primary_dark: String,
     primary_light: String,
+    primary_muted: Option<String>,
     text_primary: String,
     text_secondary: String,
     text_tertiary: String,
@@ -240,6 +249,10 @@ fn parse_theme_yaml(yaml: &str, out: &mut HashMap<String, ThemeDef>) -> Result<(
             primary: hex("primary", &c.primary)?,
             primary_dark: hex("primaryDark", &c.primary_dark)?,
             primary_light: hex("primaryLight", &c.primary_light)?,
+            primary_muted: match &c.primary_muted {
+                Some(value) => hex("primaryMuted", value)?,
+                None => derive_primary_muted(hex("primary", &c.primary)?),
+            },
             text_primary: hex("textPrimary", &c.text_primary)?,
             text_secondary: hex("textSecondary", &c.text_secondary)?,
             text_tertiary: hex("textTertiary", &c.text_tertiary)?,
@@ -600,5 +613,145 @@ mod tests {
         assert_eq!(dark.colors.primary[0], 0x5D);
         assert_eq!(dark.colors.primary[1], 0xBD);
         assert_eq!(dark.colors.primary[2], 0xBD);
+    }
+
+    /// What a theme file says about `primaryMuted` for one theme.
+    #[derive(Clone, Debug)]
+    enum MutedKey {
+        Absent,
+        Valid(Rgba8),
+        Unparsable(&'static str),
+    }
+
+    fn hex8(c: Rgba8) -> String {
+        format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+    }
+
+    /// The rule, written apart from the parser: the key's value when present,
+    /// else primary's RGB at alpha 0x33.
+    fn want_muted(primary: Rgba8, key: Option<Rgba8>) -> Rgba8 {
+        key.unwrap_or([primary[0], primary[1], primary[2], 0x33])
+    }
+
+    const COLOUR_KEYS: [&str; 13] = [
+        "primaryDark",
+        "primaryLight",
+        "textPrimary",
+        "textSecondary",
+        "textTertiary",
+        "background",
+        "backgroundSecondary",
+        "sidebarBackground",
+        "border",
+        "borderFocus",
+        "success",
+        "error",
+        "warning",
+    ];
+
+    fn theme_yaml(primary: Rgba8, others: &[Rgba8; 13], muted: &MutedKey) -> String {
+        let mut colors = format!("      primary: \"{}\"\n", hex8(primary));
+        for (key, c) in COLOUR_KEYS.iter().zip(others) {
+            colors.push_str(&format!("      {key}: \"{}\"\n", hex8(*c)));
+        }
+        match muted {
+            MutedKey::Absent => {}
+            MutedKey::Valid(c) => {
+                colors.push_str(&format!("      primaryMuted: \"{}\"\n", hex8(*c)))
+            }
+            MutedKey::Unparsable(raw) => {
+                colors.push_str(&format!("      primaryMuted: \"{raw}\"\n"))
+            }
+        }
+        format!("themes:\n  drawn:\n    name: \"Drawn\"\n    isDark: false\n    colors:\n{colors}")
+    }
+
+    /// `primary_muted` is the `primaryMuted` key's value when the theme sets
+    /// it, primary at alpha 0x33 when it does not, and a key that does not
+    /// parse refuses the theme by name (#1591, ruling SLOTCOLOR1591).
+    /// Static examples first: every builtin theme as its file states it.
+    #[test]
+    fn primary_muted_is_the_key_or_primary_at_alpha_0x33() {
+        use proptest::strategy::Strategy;
+        let registry = ThemeRegistry::load(None);
+        let mut checked = 0;
+        let mut set_explicitly = 0;
+        for file in BUILTIN_THEME_FILES {
+            let raw: serde_yaml::Value = serde_yaml::from_str(file).expect("builtin theme YAML");
+            for (key, entry) in raw["themes"].as_mapping().expect("a themes map") {
+                let key = key.as_str().expect("a theme key");
+                let colors = &entry["colors"];
+                let primary = parse_hex(colors["primary"].as_str().expect("primary"))
+                    .expect("builtin primary parses");
+                let stated = colors
+                    .get("primaryMuted")
+                    .map(|v| parse_hex(v.as_str().expect("a string")).expect("builtin key parses"));
+                set_explicitly += usize::from(stated.is_some());
+                let got = registry
+                    .get(key)
+                    .expect("builtin theme loads")
+                    .colors
+                    .primary_muted;
+                assert_eq!(
+                    got,
+                    want_muted(primary, stated),
+                    "builtin theme {key}: primaryMuted stated {stated:?}, primary {primary:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(
+            checked, BUILTIN_THEME_KEYS,
+            "vacuity: every builtin theme is judged"
+        );
+        assert_eq!(
+            set_explicitly, 2,
+            "vacuity: holonLight and holonDark set primaryMuted; the others derive it"
+        );
+
+        let muted = proptest::prop_oneof![
+            proptest::strategy::Just(MutedKey::Absent),
+            rgba8().prop_map(MutedKey::Valid),
+            proptest::sample::select(vec!["#zz3333", "#12345", "teal", ""])
+                .prop_map(MutedKey::Unparsable),
+        ];
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            failure_persistence: None,
+            cases: 512,
+            ..proptest::test_runner::Config::default()
+        });
+        runner
+            .run(
+                &(rgba8(), proptest::array::uniform13(rgba8()), muted),
+                |(primary, others, muted)| {
+                    let yaml = theme_yaml(primary, &others, &muted);
+                    let mut out = HashMap::new();
+                    let parsed = parse_theme_yaml(&yaml, &mut out);
+                    match muted {
+                        MutedKey::Unparsable(raw) => {
+                            let err = parsed.expect_err("an unparsable primaryMuted must refuse");
+                            proptest::prop_assert!(
+                                err.contains("primaryMuted") && err.contains(raw),
+                                "the refusal must name the key and value: {err}"
+                            );
+                        }
+                        MutedKey::Absent | MutedKey::Valid(_) => {
+                            parsed.map_err(proptest::test_runner::TestCaseError::fail)?;
+                            let key = match muted {
+                                MutedKey::Valid(c) => Some(c),
+                                _ => None,
+                            };
+                            proptest::prop_assert_eq!(
+                                out["drawn"].colors.primary_muted,
+                                want_muted(primary, key),
+                                "{}",
+                                yaml
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }

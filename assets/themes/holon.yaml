@@ -10,6 +10,8 @@ themes:
       primary: "#2A7D7D"
       primaryDark: "#1E5C5C"
       primaryLight: "#3A9E9E"
+      # The accent at low emphasis (decoration, not text). A theme without this key gets primary at alpha 33 (20 %).
+      primaryMuted: "#2A7D7D33"
       # Text colors - Warm charcoal tones
       textPrimary: "#2D2D2A"
       textSecondary: "#6B6B65"
@@ -34,6 +36,7 @@ themes:
       primary: "#5DBDBD"
       primaryDark: "#4A9999"
       primaryLight: "#7DD4D4"
+      primaryMuted: "#5DBDBD33"
       # Text colors - Warm off-whites
       textPrimary: "#E8E6E1"
       textSecondary: "#9D9D95"

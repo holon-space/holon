@@ -2,7 +2,7 @@ mod columns;
 pub(crate) mod prelude;
 pub mod style;
 mod table;
-pub(crate) mod theme;
+pub mod theme;
 
 // Re-export tree_item collapse helper for use by ReactiveShell.
 // Re-export the sidebar drag-resize machinery so the root view (`lib.rs`) can

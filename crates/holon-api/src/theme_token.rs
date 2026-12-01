@@ -36,6 +36,7 @@ pub const THEME_TOKENS: &[&str] = &[
     "info",
     "muted",
     "primary",
+    "primaryMuted",
     "secondary",
     "success",
     "warning",
@@ -56,6 +57,8 @@ pub enum ThemeToken {
     Info,
     Muted,
     Primary,
+    /// The accent at low emphasis, for decoration that is not text.
+    PrimaryMuted,
     Secondary,
     Success,
     Warning,
@@ -63,13 +66,14 @@ pub enum ThemeToken {
 
 impl ThemeToken {
     /// Every token, for iterating in a test or a palette.
-    pub const ALL: [ThemeToken; 9] = [
+    pub const ALL: [ThemeToken; 10] = [
         ThemeToken::Accent,
         ThemeToken::Error,
         ThemeToken::Foreground,
         ThemeToken::Info,
         ThemeToken::Muted,
         ThemeToken::Primary,
+        ThemeToken::PrimaryMuted,
         ThemeToken::Secondary,
         ThemeToken::Success,
         ThemeToken::Warning,
@@ -95,6 +99,7 @@ impl ThemeToken {
             ThemeToken::Info => "info",
             ThemeToken::Muted => "muted",
             ThemeToken::Primary => "primary",
+            ThemeToken::PrimaryMuted => "primaryMuted",
             ThemeToken::Secondary => "secondary",
             ThemeToken::Success => "success",
             ThemeToken::Warning => "warning",
@@ -115,7 +120,7 @@ pub struct UnknownThemeToken {
 
 impl fmt::Display for UnknownThemeToken {
     /// Names the near misses rather than the whole table: an author who typed
-    /// `sucess` wants to be told `success` exists, and a nine-entry dump
+    /// `sucess` wants to be told `success` exists, and a full-table dump
     /// would bury that.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let lowered = self.raw.to_lowercase();

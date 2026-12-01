@@ -103,6 +103,16 @@ fn expected_slot(cx: &mut TestAppContext, token: ThemeToken) -> Hsla {
             ThemeToken::Info => t.info,
             ThemeToken::Muted | ThemeToken::Secondary => t.muted_foreground,
             ThemeToken::Primary => t.primary,
+            // The fixture applies no holon theme, so the theme-file rule
+            // derives it: primary's RGB at alpha 0x33.
+            ThemeToken::PrimaryMuted => {
+                let p: gpui::Rgba = t.primary.into();
+                gpui::Rgba {
+                    a: 0x33 as f32 / 255.0,
+                    ..p
+                }
+                .into()
+            }
             ThemeToken::Success => t.success,
             ThemeToken::Warning => t.warning,
         }

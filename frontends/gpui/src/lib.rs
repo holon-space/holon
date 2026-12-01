@@ -4319,9 +4319,12 @@ fn apply_holon_theme(session: &FrontendSession, cx: &mut App) {
     theme.colors.table_head = rgba8_to_hsla(c.background_secondary);
     theme.colors.tab_bar = rgba8_to_hsla(c.background_secondary);
     theme.colors.scrollbar_thumb = rgba8_to_hsla(c.text_tertiary);
+    cx.set_global(render::builders::theme::PrimaryMuted(rgba8_to_hsla(
+        c.primary_muted,
+    )));
 }
 
-fn rgba8_to_hsla(c: holon_frontend::theme::Rgba8) -> gpui::Hsla {
+pub(crate) fn rgba8_to_hsla(c: holon_frontend::theme::Rgba8) -> gpui::Hsla {
     gpui::rgba((c[0] as u32) << 24 | (c[1] as u32) << 16 | (c[2] as u32) << 8 | (c[3] as u32))
         .into()
 }

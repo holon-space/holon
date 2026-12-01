@@ -6,7 +6,7 @@
 //! compile here rather than reaching a catch-all.
 //!
 //! The GPUI frontend's resolver (`frontends/gpui/src/render/builders/theme.rs`)
-//! maps the same nine tokens; the only difference between the two is which
+//! maps the same tokens; the only difference between the two is which
 //! theme the slot is read from.
 
 use holon_api::theme_token::ThemeToken;
@@ -15,20 +15,20 @@ use holon_frontend::theme::ThemeColors;
 
 use super::prelude::*;
 
-/// The `#RRGGBB` a token names, in this frontend's palette.
-pub(crate) fn theme_token_hex(token: ThemeToken) -> String {
+/// The colour a token names, in this frontend's palette.
+fn theme_token_rgba(token: ThemeToken) -> Rgba8 {
     let c = ThemeColors::default_dark();
-    let rgba: Rgba8 = match token {
+    match token {
         ThemeToken::Accent => c.primary,
         ThemeToken::Error => c.error,
         ThemeToken::Foreground => c.text_primary,
         ThemeToken::Info => c.primary_light,
         ThemeToken::Muted | ThemeToken::Secondary => c.text_secondary,
         ThemeToken::Primary => c.primary,
+        ThemeToken::PrimaryMuted => c.primary_muted,
         ThemeToken::Success => c.success,
         ThemeToken::Warning => c.warning,
-    };
-    format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+    }
 }
 
 /// The colour a `color` prop names, or `None` when the prop is absent or empty.
@@ -46,7 +46,10 @@ pub(crate) fn optional_colour_prop(name: Option<&str>) -> Result<Option<Color>, 
         return Ok(None);
     }
     let token = holon_frontend::theme_arg::resolve_colour_arg(name)?;
-    Ok(Some(Color::srgb_hex(&theme_token_hex(token))))
+    let [r, g, b, a] = theme_token_rgba(token);
+    Ok(Some(
+        Color::srgb_hex(&format!("#{r:02X}{g:02X}{b:02X}")).with_opacity(f32::from(a) / 255.0),
+    ))
 }
 
 #[cfg(test)]
