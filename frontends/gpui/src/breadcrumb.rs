@@ -144,7 +144,8 @@ async fn caret_trail(
     block: &EntityUri,
     watermark: &UiWatermark,
 ) -> Result<Vec<holon_api::LinkCandidate>, String> {
-    let until = tokio::time::Instant::now() + CARET_PATH_HANG_GUARD;
+    let clock = holon_api::SystemClock;
+    let until = holon_api::Clock::now(&clock) + CARET_PATH_HANG_GUARD;
     loop {
         // Subscribed before the read, so a row that lands after it still wakes
         // us.
@@ -169,7 +170,10 @@ async fn caret_trail(
         if landed && quiet {
             return Err(missing);
         }
-        if tokio::time::timeout_at(until, progress).await.is_err() {
+        let deadline = holon_api::Clock::sleep_until(&clock, until);
+        if let futures::future::Either::Right(_) =
+            futures::future::select(Box::pin(progress), deadline).await
+        {
             return Err(format!(
                 "{missing} (still none {CARET_PATH_HANG_GUARD:?} after the caret moved onto it; \
                  its row {})",
