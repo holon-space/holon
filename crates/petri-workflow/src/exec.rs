@@ -119,6 +119,11 @@ impl Place {
     pub fn undo_pending(transition: &str) -> Self {
         Self::new(&format!("{transition}.UndoPending"))
     }
+
+    /// `<T>.Mark`: the failure mark of `T` on the subject, while it stands.
+    pub fn mark(transition: &str) -> Self {
+        Self::new(&format!("{transition}.Mark"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -715,6 +720,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> NetDef<V> {
                 Place::retry_pending(&t.name),
                 Place::outcome_unknown(&t.name),
                 Place::undo_pending(&t.name),
+                Place::mark(&t.name),
             ] {
                 if self.places.contains_key(&reserved) {
                     return Err(LoadError::ReservedPlace(reserved));
@@ -1028,6 +1034,8 @@ pub enum Payload<V> {
     RetryPending {
         due: Duration,
     },
+    /// `<T>.Mark`: the failure mark.
+    Mark(Mark),
     /// `<T>.OutcomeUnknown`: names one occurrence parked for the subject.
     OutcomeUnknown {
         occurrence: OccurrenceId,
@@ -1293,6 +1301,14 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
             subject
         };
         (Place::new(place), Subject::new(subject))
+    }
+
+    /// The subjects of `place` with a row, borrowed from the row metadata.
+    fn subjects_of(&self, place: Place) -> impl Iterator<Item = &Subject> {
+        self.meta
+            .range((place.clone(), Subject::new(""))..)
+            .take_while(move |((p, _), _)| *p == place)
+            .map(|((_, s), _)| s)
     }
 
     fn meta(&self, place: &str, subject: &str) -> Option<&RowMeta> {
@@ -2616,7 +2632,6 @@ struct Attempt<V> {
 pub struct Executor<V: Clone + fmt::Debug + 'static> {
     net: NetDef<V>,
     tokens: Tokens<V>,
-    marks: BTreeMap<(Arc<str>, Subject), Mark>,
     runs: BTreeMap<(Arc<str>, Subject), Run>,
     in_flight: BTreeMap<AttemptId, Attempt<V>>,
     parked: BTreeMap<OccurrenceId, Attempt<V>>,
@@ -2756,7 +2771,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         Self {
             net,
             tokens,
-            marks: BTreeMap::new(),
             runs: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             parked: BTreeMap::new(),
@@ -2904,12 +2918,27 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     }
 
     pub fn mark(&self, transition: &str, subject: &str) -> Option<&Mark> {
-        self.marks
-            .get(&(Arc::from(transition), Subject::new(subject)))
+        let token = self.tokens.token(&Place::mark(transition), subject)?;
+        Some(Self::mark_of(token))
     }
 
     pub fn marks(&self) -> impl Iterator<Item = (&str, &Subject, &Mark)> {
-        self.marks.iter().map(|((t, s), m)| (&**t, s, m))
+        let mut names: Vec<&str> = self.net.transitions.iter().map(|t| &*t.name).collect();
+        names.sort_unstable();
+        names.into_iter().flat_map(move |t| {
+            self.tokens
+                .subjects_of(Place::mark(t))
+                .filter_map(move |s| {
+                    Some((t, s, Self::mark_of(self.tokens.token(&Place::mark(t), s)?)))
+                })
+        })
+    }
+
+    fn mark_of(token: &Token<V>) -> &Mark {
+        let Payload::Mark(mark) = &token.payload else {
+            panic!("a mark place holds {token:?}");
+        };
+        mark
     }
 
     /// The retries running now, with the cause of the attempt they retry: the
@@ -3917,7 +3946,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         ) {
             return bound;
         }
-        let mark = self.marks.get(&(t.name.clone(), s.clone()));
+        let mark = self.mark(&t.name, s);
         let same_input = bound.is_ok() && mark.is_some_and(|m| m.key == self.key(trace));
         // ADR 0032 Q6.a: new input starts a new run at once, not after the
         // backoff.
@@ -4433,8 +4462,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             for f in facts {
                 self.put_fact(&a, f);
             }
-            self.marks
-                .remove(&(a.transition.clone(), a.subject.clone()));
+            self.set_mark_token(&a.transition, &a.subject, None);
             let rows = rows
                 .into_iter()
                 .map(|o| {
@@ -4514,11 +4542,10 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
         let run_key = (a.transition.clone(), a.subject.clone());
         if self
-            .marks
-            .get(&run_key)
+            .mark(&run_key.0, &run_key.1)
             .is_some_and(|m| m.key != self.key(&a.trace))
         {
-            self.marks.remove(&run_key);
+            self.set_mark_token(&run_key.0, &run_key.1, None);
             self.redecide(&run_key);
         }
         let occurrence = a.occurrence.clone();
@@ -4732,20 +4759,19 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// a definite failure stops the subject until a person acts. The mark of
     /// a parked attempt stays: its effect may have happened.
     fn clear_marks(&mut self, subject: &Subject) {
-        let lifted: Vec<_> = self
-            .marks
-            .keys()
-            .filter(|(t, s)| {
-                s == subject
+        let lifted: Vec<(Arc<str>, Subject)> = self
+            .marks()
+            .filter(|(t, s, _)| {
+                *s == subject
                     && !self
                         .parked
                         .values()
-                        .any(|a| &a.transition == t && &a.subject == s)
+                        .any(|a| &*a.transition == *t && &a.subject == *s)
             })
-            .cloned()
+            .map(|(t, s, _)| (Arc::from(t), s.clone()))
             .collect();
         for key in lifted {
-            self.marks.remove(&key);
+            self.set_mark_token(&key.0, &key.1, None);
             self.redecide(&key);
         }
     }
@@ -4757,13 +4783,16 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         let key = self.key(&a.trace);
         let run_key = (a.transition.clone(), a.subject.clone());
         self.redecide(&run_key);
-        self.marks.insert(
-            run_key,
-            Mark {
-                key,
-                cause: cause.clone(),
-            },
-        );
+        let mark = Mark {
+            key,
+            cause: cause.clone(),
+        };
+        self.set_mark_token(&a.transition, &a.subject, Some(mark));
+    }
+
+    fn set_mark_token(&mut self, transition: &str, subject: &Subject, mark: Option<Mark>) {
+        self.tokens
+            .mark_slot(&Place::mark(transition), subject, mark.map(Payload::Mark));
     }
 
     /// A definite failure: the inputs go back and the failure mark is set.
@@ -4897,7 +4926,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 }
             } else if self.retry_due(&key.0, &key.1).is_some_and(|due| due <= now) {
                 self.set_retry_due(&key, None);
-                self.marks.remove(&key);
+                self.set_mark_token(&key.0, &key.1, None);
                 self.redecide(&key);
             }
         }
