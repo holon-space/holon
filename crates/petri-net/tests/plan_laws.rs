@@ -174,29 +174,66 @@ fn teriyaki_with_the_shop_closed_names_both_environment_places() {
 }
 
 /// One token of A and two consumers of it: the goal and the producer of B.
-/// A memo that marks A solved for both would plan an unsound sequence.
+/// A memo that marks A solved for both would plan an unsound sequence, and so
+/// would a fired producer that leaves its consumed token counted.
 #[test]
 fn two_consumers_of_one_token_plan_a_second_token() {
+    for goal_takes_a_first in [true, false] {
+        let mut b = NetBuilder::default();
+        for p in ["A", "B", "G"] {
+            b.place(p, Discipline::Fifo);
+        }
+        let needs = if goal_takes_a_first {
+            vec![own("A"), own("B")]
+        } else {
+            vec![own("B"), own("A")]
+        };
+        let goal = b.transition(t("goal", Trigger::External, needs, &["G"]));
+        let make_b = b.transition(t("make_b", Trigger::Auto, vec![own("A")], &["B"]));
+        let write_a = b.transition(t("write_a", Trigger::External, vec![], &["A"]));
+        let net = b.build().unwrap();
+        let mut s = MemStore::new(net.places(), 1);
+        put(&mut s, "A", "s", Out::New(1));
+        let steps = if goal_takes_a_first {
+            vec![(write_a, "s"), (make_b, "s")]
+        } else {
+            vec![(make_b, "s"), (write_a, "s")]
+        };
+        assert_eq!(
+            planned(&net, &mut s, goal, "s", &["s"]),
+            Ok(Plan {
+                steps,
+                frontier: vec![(write_a, "s")],
+            })
+        );
+    }
+}
+
+/// The first producer of X solves A with a step, then fails on B; the plan
+/// holds only the second producer, not the failed producer's steps.
+#[test]
+fn a_failed_producer_leaves_no_steps() {
     let mut b = NetBuilder::default();
-    for p in ["A", "B", "G"] {
+    for p in ["A", "B", "X", "G"] {
         b.place(p, Discipline::Fifo);
     }
-    let goal = b.transition(t(
-        "goal",
-        Trigger::External,
+    let goal = b.transition(t("goal", Trigger::External, vec![own("X")], &["G"]));
+    b.transition(t(
+        "x_from_ab",
+        Trigger::Auto,
         vec![own("A"), own("B")],
-        &["G"],
+        &["X"],
     ));
-    let make_b = b.transition(t("make_b", Trigger::Auto, vec![own("A")], &["B"]));
-    let write_a = b.transition(t("write_a", Trigger::External, vec![], &["A"]));
+    let x_alone = b.transition(t("x_alone", Trigger::External, vec![], &["X"]));
+    b.transition(t("write_a", Trigger::External, vec![], &["A"]));
     let net = b.build().unwrap();
     let mut s = MemStore::new(net.places(), 1);
-    put(&mut s, "A", "s", Out::New(1));
+    let steps = vec![(x_alone, "s")];
     assert_eq!(
         planned(&net, &mut s, goal, "s", &["s"]),
         Ok(Plan {
-            steps: vec![(write_a, "s"), (make_b, "s")],
-            frontier: vec![(write_a, "s")],
+            steps: steps.clone(),
+            frontier: steps,
         })
     );
 }
