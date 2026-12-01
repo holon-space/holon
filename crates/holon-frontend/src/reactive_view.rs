@@ -555,12 +555,11 @@ pub(crate) fn advice_readonly_template() -> holon_api::render_types::RenderExpr 
 /// a sentence inside it only narrated the click it already invites. The empty
 /// `text` node is what gives the row a body to click.
 ///
-/// The affordance is a rendered row, not a block — it mounts no editor, holds
-/// no caret and carries no content, so none of the gestures that need a real
-/// block (typing, indent, Enter, the breadcrumb trail) can be aimed at it. Its
-/// only action is `navigation.focus`, which the engine intercepts and turns
-/// into a birth (`ReactiveEngine::birth_creation_affordance`): by the time
-/// anything can receive input, a real empty block exists and holds the caret.
+/// The affordance is a rendered row, not a block — it carries no content and
+/// has no SQL row. It MAY hold the caret: its action is `navigation.focus`,
+/// and focus alone creates nothing; the first edit births a real empty block
+/// (`caret_block_for_edit` → `ReactiveEngine::birth_creation_affordance`). A
+/// reader that needs a block (the breadcrumb trail) asks `Caret::block()`.
 pub(crate) fn creation_affordance_template() -> holon_api::render_types::RenderExpr {
     use holon_api::Value;
     use holon_api::render_types::Arg;

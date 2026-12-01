@@ -524,3 +524,199 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
     std::mem::forget(app);
     std::mem::forget(env);
 }
+
+/// Phone-width window of the creation-slot cases (360 is the smallest Android
+/// width class).
+const PHONE_W: f32 = 360.0;
+const PHONE_H: f32 = 780.0;
+
+/// The invariant "no breadcrumb error text in a legal state", read from what
+/// the window PAINTED (the bounds registry), not from the bar's state.
+fn assert_no_error_text(bounds: &BoundsRegistry, label: &str) {
+    let snap = holon_layout_testing::snapshot::snapshot_from_provider(bounds);
+    let errors: Vec<String> = snap
+        .entries
+        .iter()
+        .filter_map(|(_, info)| info.displayed_text.as_deref())
+        .filter(|text| text.starts_with("Breadcrumb unavailable"))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{label}: the title row paints breadcrumb error text in a legal state: {errors:?}"
+    );
+}
+
+/// How the caret reaches its place in a case.
+#[derive(Clone, Copy, Debug)]
+enum CaretBy {
+    /// The navigation's own async seat (two frames: the view move, then the
+    /// seat).
+    Navigation,
+    /// A user tap after the seat: on the creation slot, or on an outline row.
+    Tap,
+}
+
+/// The caret on a creation slot is a legal state: the bar shows the view
+/// root's trail, never "Breadcrumb unavailable" (#1583).
+///
+/// A fixed list, not a proptest: each case drives a real window (seconds per
+/// case), and the observable's input space is these four cells (empty leaf or
+/// non-empty row × seated or tapped caret); a read-only page seats no caret.
+#[test]
+fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
+    use holon_frontend::row_origin::Caret;
+    use holon_frontend::row_origin::RowOrigin;
+
+    let assets: Arc<dyn AssetSource> = Arc::new(());
+    let mut app = HeadlessAppContext::with_platform(real_text_system(), assets, || {
+        gpui_platform::current_headless_renderer()
+    });
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let env = runtime
+        .block_on(async { TestEnvironment::new(runtime.clone()) })
+        .expect("test environment");
+    runtime.block_on(async { env.start_app(true).await.expect("start_app") });
+    let session = env.session_arc();
+    let engine = env
+        .reactive_engine
+        .get()
+        .cloned()
+        .expect("reactive engine after start_app");
+    let debug_services = env.debug_services().cloned().expect("debug services");
+    let bounds = BoundsRegistry::new();
+    let rebind = app
+        .update(|cx| {
+            launch_holon_window_rebindable(
+                session.clone(),
+                engine.clone(),
+                runtime.handle().clone(),
+                NavigationState::new(),
+                bounds.clone(),
+                Some(debug_services.clone()),
+                None,
+                "Holon-Breadcrumb-Slot",
+                cx,
+            )
+        })
+        .expect("window opened");
+    let reported =
+        pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), PHONE_W, PHONE_H);
+    assert_eq!(
+        reported, PHONE_W,
+        "the window reports {reported}px after a resize to {PHONE_W}px"
+    );
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    runtime
+        .block_on(graft_displayed_text_tree(&env))
+        .expect("graft a page and navigate Main onto it");
+    runtime.block_on(env.settle());
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+
+    let interaction_tx = debug_services
+        .interaction_tx
+        .get()
+        .expect("interaction_tx set by the window interaction pump")
+        .clone();
+    let app_ptr: *const HeadlessAppContext = &app;
+    let driver = SimUserDriver::new(
+        app_ptr,
+        rebind.window(),
+        bounds.clone(),
+        engine.clone(),
+        runtime.handle().clone(),
+        interaction_tx,
+    );
+    let services: Arc<dyn BuilderServices> = engine.clone();
+
+    // `TAPPED_ROW` has no children: zooming Main into it shows an empty
+    // writable page. `ZOOM_ROW` shows its two children.
+    let empty_leaf = EntityUri::block(TAPPED_ROW);
+    let zoom = EntityUri::block(ZOOM_ROW);
+    let cases = [
+        (&empty_leaf, CaretBy::Navigation),
+        (&empty_leaf, CaretBy::Tap),
+        (&zoom, CaretBy::Navigation),
+        (&zoom, CaretBy::Tap),
+    ];
+    for (target, by) in cases {
+        let label = format!("{target} caret by {by:?}");
+        navigate_main_to(&services, target);
+        runtime.block_on(env.settle());
+        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+        assert_eq!(
+            &active_main_root(&env, &runtime),
+            target,
+            "{label}: the navigation must land Main on {target}"
+        );
+        let seated = engine.ui_state().caret();
+        eprintln!("[breadcrumb-slot] {label} seated={seated:?}");
+        if target == &empty_leaf {
+            let slot = RowOrigin::creation_placeholder_id(target);
+            assert_eq!(
+                seated,
+                Caret::Slot(EntityUri::parse(&slot).expect("slot id parses")),
+                "vacuity: {label}: the navigation must seat the caret on {target}'s creation slot"
+            );
+        }
+        assert_no_error_text(&bounds, &format!("{label}, after the seat"));
+        let expected_bar = match by {
+            CaretBy::Navigation => target.clone(),
+            CaretBy::Tap => {
+                let tapped = match &seated {
+                    Caret::Slot(slot) => {
+                        let snap = holon_layout_testing::snapshot::snapshot_from_provider(&bounds);
+                        let (_, info) = snap
+                            .entries
+                            .iter()
+                            .find(|(_, info)| info.entity_id.as_deref() == Some(slot.as_str()))
+                            .unwrap_or_else(|| {
+                                panic!("vacuity: {label}: the slot {slot} is not painted")
+                            });
+                        driver.click_point(info.x + info.width / 2.0, info.y + info.height / 2.0);
+                        target.clone()
+                    }
+                    Caret::Block(block) => {
+                        let tapped = tap_target(Some(block.clone()));
+                        runtime
+                            .block_on(async { driver.click_entity(&tapped, "main").await })
+                            .expect("tap an outline row");
+                        tapped
+                    }
+                    Caret::Unfocused => panic!("vacuity: {label}: the navigation seated no caret"),
+                };
+                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                eprintln!(
+                    "[breadcrumb-slot] {label} after tap caret={:?}",
+                    engine.ui_state().caret()
+                );
+                assert_no_error_text(&bounds, &format!("{label}, after the tap"));
+                tapped
+            }
+        };
+        let (block, segments) = app.update(|cx| {
+            (
+                rebind.breadcrumb_block(cx),
+                rebind.drawn_breadcrumb_segments(cx),
+            )
+        });
+        eprintln!("[breadcrumb-slot] {label} bar_block={block:?} segments={segments:?}");
+        assert_eq!(
+            block.as_ref(),
+            Some(&expected_bar),
+            "{label}: the bar must show {expected_bar}'s trail; it shows {block:?}"
+        );
+        assert!(
+            segments.is_some_and(|n| n > 0),
+            "{label}: {expected_bar} is not a page, so its trail is its page ancestor; drew \
+             {segments:?} segments"
+        );
+    }
+
+    drop(driver);
+    drop(rebind);
+    app.update(|cx| cx.shutdown());
+    app.run_until_parked();
+    std::mem::forget(app);
+    std::mem::forget(env);
+}

@@ -83,7 +83,33 @@ no `RowOrigin::is_creation_placeholder` guard before `breadcrumb_trail`;
 breadcrumb widget absent from headless wiring, and no invariant forbids
 error text in a legal state
 
+## Regression (holon-work #1583, 2026-12-01)
+
+The 2026-08-09 premise "the caret is only ever in a real block" stopped
+holding: a creation slot MAY hold the caret again (`BuilderServices::set_focus`
+in `crates/holon-frontend/src/reactive.rs`; navigation into an empty writable
+page seats the caret on its slot, unit test "an empty writable page seats the
+caret on its creation slot", in the tree since at least 2026-10-01). The bar
+painted the same string on the Android daily page: `Breadcrumb unavailable:
+breadcrumb: block block:__virtual:c1 has no path in block_with_path` in a
+360x780 window.
+
+Fix: `resolve_trail` (`frontends/gpui/src/breadcrumb.rs`) takes the typed
+`holon_frontend::row_origin::Caret`; a slot caret names no block, so it reads
+as no caret and the bar shows the Main view root. A slot id can no longer be a
+`breadcrumb_trail` input; every real resolution error still paints red.
+
+Covering test:
+`frontends/gpui/tests/breadcrumb_resolves_from_view_root_windowed.rs`
+`the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot` (red on the
+base, green with the fix; PR #568). It reads the PAINTED error text: the
+error row is a tracked element (`breadcrumb_error`), and the helper
+`assert_no_error_text` is the invariant "no breadcrumb error text in a legal
+state", which closes the secondary ORACLE gap. The ENVIRONMENT gap (the bar
+runs in no headless wiring) waits for main's ruling on #1583 Q2.
+
 ## Remedy
 
-OPEN — P2, triage only, no fix in this lane; evidence
+ORACLE gap closed by `assert_no_error_text` (#1583). ENVIRONMENT gap open
+until #1583 Q2 is ruled. Evidence of the first triage:
 `docs/Testing/fixture-logs-2026-08-08/triage5-breadcrumb-error-on-virtual-block.txt`

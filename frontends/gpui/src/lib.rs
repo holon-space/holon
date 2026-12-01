@@ -1100,7 +1100,7 @@ impl Render for HolonApp {
                 let wh = window.window_handle();
                 let async_cx = cx.to_async();
                 breadcrumb::resolve_breadcrumb(
-                    key.0.clone(),
+                    holon_frontend::row_origin::Caret::from_focus(key.0.as_ref()),
                     caret_moved,
                     view_moved,
                     last_view_root,
@@ -1444,6 +1444,7 @@ impl Render for HolonApp {
             self.breadcrumb.read(cx),
             services.clone(),
             search_theme,
+            &self.bounds_registry,
         );
         let tab_count_button = tab_strip::render_tab_count_button(
             self.tab_strip.read(cx),

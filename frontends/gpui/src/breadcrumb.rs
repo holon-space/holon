@@ -35,10 +35,14 @@ use holon_api::EntityUri;
 use holon_frontend::FrontendSession;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::render_epoch::UiCheck;
+use holon_frontend::row_origin::Caret;
 
 use crate::search_ui::Hit;
 use crate::search_ui::SearchTheme;
 use crate::search_ui::navigate_to;
+
+/// Tracked id of the painted error text, so tests read what the user sees.
+pub const BREADCRUMB_ERROR_ID: &str = "breadcrumb-error";
 
 /// Current-view breadcrumb state. Its own `Entity` so async trail resolution
 /// can update it and trigger a re-render (same pattern as `SearchUiState`).
@@ -75,9 +79,10 @@ struct Resolved {
 /// A caret that moved wins. Otherwise the caret is presumed stale ONLY if the
 /// view root really CHANGED — ops that cannot move the cursor (closing a
 /// background tab) bump the generation too, and those must leave a live caret
-/// alone.
+/// alone. A caret on a creation slot names no block, so it reads as no caret
+/// and the bar shows the view root.
 async fn resolve_trail(
-    focused: Option<EntityUri>,
+    caret: Caret,
     caret_moved: bool,
     view_moved: bool,
     last_view_root: Option<EntityUri>,
@@ -86,6 +91,7 @@ async fn resolve_trail(
     let qe = session
         .query_engine()
         .ok_or_else(|| "breadcrumb needs the Turso query backend".to_string())?;
+    let focused = caret.block().cloned();
 
     // The view generation did not move, so the root cannot have either: skip
     // reading it and carry the last one forward.
@@ -128,7 +134,7 @@ async fn resolve_trail(
 // is a view refactor, not a lint fix.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_breadcrumb(
-    focused: Option<EntityUri>,
+    caret: Caret,
     caret_moved: bool,
     view_moved: bool,
     last_view_root: Option<EntityUri>,
@@ -142,8 +148,8 @@ pub fn resolve_breadcrumb(
 ) {
     let (tx, rx) = futures::channel::oneshot::channel::<Result<Option<Resolved>, String>>();
     rt_handle.spawn(async move {
-        let _ = tx
-            .send(resolve_trail(focused, caret_moved, view_moved, last_view_root, &session).await);
+        let _ =
+            tx.send(resolve_trail(caret, caret_moved, view_moved, last_view_root, &session).await);
     });
 
     async_cx
@@ -232,19 +238,30 @@ pub fn render_breadcrumb_inline(
     state_read: &BreadcrumbState,
     services: Arc<dyn BuilderServices>,
     theme: SearchTheme,
+    registry: &crate::geometry::BoundsRegistry,
 ) -> Option<gpui::AnyElement> {
     if let Some(err) = &state_read.error {
+        let text = format!("Breadcrumb unavailable: {err}");
         return Some(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .overflow_hidden()
-                .text_size(px(11.0))
-                .text_color(gpui::rgb(0xd9534f))
-                .child(format!("Breadcrumb unavailable: {err}"))
-                .into_any_element(),
+            crate::geometry::tracked(
+                BREADCRUMB_ERROR_ID,
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(gpui::rgb(0xd9534f))
+                    .child(text.clone())
+                    .into_any_element(),
+                registry,
+                "breadcrumb_error",
+                None,
+                true,
+                Some(Arc::from(text)),
+            )
+            .into_any_element(),
         );
     }
     if state_read.segments.is_empty() {

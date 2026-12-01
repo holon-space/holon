@@ -1,11 +1,12 @@
 //! Birth-on-focus for a collection's creation affordance.
 //!
 //! A creation affordance is a rendered row, never a block: it carries no
-//! content, mounts no editor, and can hold no caret. The instant focus reaches
-//! it a real (empty) block is born under the resolved parent and the caret
-//! seats in that block, so every downstream gesture — typing, indent, Enter,
-//! breadcrumb — acts on a real block. That is what makes a pre-persist block
-//! state unnecessary.
+//! content and has no SQL row. It MAY hold the caret (`Caret::Slot`): focus
+//! alone creates nothing, and the first edit births a real (empty) block under
+//! the resolved parent (`caret_block_for_edit`), so every gesture that edits —
+//! typing, indent, Enter — acts on a real block. A reader that needs a block id
+//! asks `Caret::block()`, which is `None` for a slot. That is what makes a
+//! pre-persist block state unnecessary.
 //!
 //! A block born this way and never given content is *ephemeral*: the reaper
 //! deletes it once focus genuinely leaves. The first non-empty content retires
