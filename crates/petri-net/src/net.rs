@@ -39,8 +39,27 @@ impl<K: Kinds> ArcSpec<K> {
     }
 }
 
+/// The order in which an auto transition tries its candidate keys.
+#[derive(Debug)]
+pub enum KeyOrder<K: Kinds> {
+    Ascending,
+    /// By [`Kinds::arrival`] of the head token of this place, oldest first;
+    /// ties ascending. The place is an own-key consume of a token place.
+    ByHead(K::Place),
+}
+
+impl<K: Kinds> Clone for KeyOrder<K> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ascending => Self::Ascending,
+            Self::ByHead(place) => Self::ByHead(place.clone()),
+        }
+    }
+}
+
 /// Guard, binding and fire in one: `None` means not enabled. The binding is
-/// `Some` exactly for external transitions.
+/// `Some` for external transitions and for an auto pair fired by
+/// `Bound::fire_chosen`; it never changes whether an auto pair is enabled.
 pub type Bind<K> = Arc<
     dyn Fn(&mut View<'_, K>, &<K as Kinds>::Key, Option<&<K as Kinds>::Binding>) -> Option<Fire<K>>
         + Send
@@ -62,6 +81,7 @@ pub struct Transition<K: Kinds> {
     /// The row must be empty (Counted: count 0).
     pub inhibits: Vec<ArcSpec<K>>,
     pub produces: Vec<K::Place>,
+    pub key_order: KeyOrder<K>,
     pub bind: Bind<K>,
 }
 
@@ -93,6 +113,12 @@ pub enum BuildError<P> {
     /// its keys from.
     AutoWithoutKeyArc {
         transition: String,
+    },
+    /// `KeyOrder::ByHead` names a place that is not an own-key consume of a
+    /// token place.
+    ByHeadNotOwnTokenConsume {
+        transition: String,
+        place: P,
     },
 }
 
@@ -147,6 +173,18 @@ impl<K: Kinds> NetBuilder<K> {
                 return Err(BuildError::AutoWithoutKeyArc {
                     transition: t.name.clone(),
                 });
+            }
+            if let KeyOrder::ByHead(p) = &t.key_order {
+                let own = t
+                    .consumes
+                    .iter()
+                    .any(|a| a.place == *p && matches!(a.key, KeySel::Own));
+                if !own || places[p].is_counted() {
+                    return Err(BuildError::ByHeadNotOwnTokenConsume {
+                        transition: t.name.clone(),
+                        place: p.clone(),
+                    });
+                }
             }
             let arcs = t
                 .consumes

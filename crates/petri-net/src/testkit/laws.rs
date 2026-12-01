@@ -18,10 +18,18 @@ use super::TestKinds;
 use super::content;
 use super::nets::FEED;
 use super::nets::FEED_KEY;
+use super::nets::HELD;
+use super::nets::POOL;
+use super::nets::POOL_KEY;
+use super::nets::POOL_SIZE;
 use super::nets::RUNNING;
 use super::nets::RestoreNet;
 use super::nets::RestoreOp;
+use super::nets::WAIT;
+use super::nets::WaiterNet;
+use super::nets::WaiterOp;
 use super::nets::restore_net;
+use super::nets::waiter_net;
 use crate::Applied;
 use crate::At;
 use crate::Bound;
@@ -529,4 +537,63 @@ fn held_token<S: Store<TestKinds>>(store: &S, key: u8) -> u32 {
         RowView::Tokens(t) => *t[0],
         RowView::Count(_) => unreachable!("Running is a token place"),
     }
+}
+
+/// A freed pool unit goes to the key that has waited longest, whatever its
+/// key: after every step the waiters that took a unit are exactly the oldest
+/// arrivals, in arrival order.
+pub fn check_waiter_order<S: Store<TestKinds>>(
+    factory: impl Fn(&[(u8, Discipline)]) -> S,
+    ops: &[WaiterOp],
+) -> Result<(), TestCaseError> {
+    let WaiterNet {
+        net,
+        arrive,
+        free,
+        done,
+    } = waiter_net();
+    let mut store = factory(&net.places().collect::<Vec<_>>());
+    let mut bound = net.bind(&mut store).unwrap();
+    bound.settle(0).unwrap();
+    let mut arrived = 0u32;
+    let mut waiting: Vec<u8> = Vec::new();
+    let mut units = 0u32;
+    for op in ops {
+        match *op {
+            WaiterOp::Arrive(key) => {
+                let busy = !bound.store().row(&WAIT, &key).is_empty()
+                    || !bound.store().row(&HELD, &key).is_empty();
+                if busy {
+                    continue;
+                }
+                arrived += 1;
+                bound.fire_external(arrive, key, arrived).unwrap();
+                waiting.push(key);
+            }
+            WaiterOp::Free => {
+                if bound.store().row(&POOL, &POOL_KEY).len() as u32 == POOL_SIZE {
+                    continue;
+                }
+                bound.fire_external(free, POOL_KEY, 0).unwrap();
+                units += 1;
+            }
+            WaiterOp::Done(key) => {
+                if bound.store().row(&HELD, &key).is_empty() {
+                    continue;
+                }
+                bound.fire_external(done, key, 0).unwrap();
+            }
+        }
+        let took: Vec<u8> = bound
+            .settle(SETTLE_BOUND)
+            .unwrap()
+            .iter()
+            .map(|f| f.key)
+            .collect();
+        let n = waiting.len().min(units as usize);
+        let expected: Vec<u8> = waiting.drain(..n).collect();
+        units -= n as u32;
+        prop_assert_eq!(&took, &expected, "takes after {:?}", op);
+    }
+    Ok(())
 }

@@ -16,6 +16,7 @@ use crate::ArcSpec;
 use crate::At;
 use crate::Discipline;
 use crate::Fire;
+use crate::KeyOrder;
 use crate::KeySel;
 use crate::Net;
 use crate::NetBuilder;
@@ -60,6 +61,8 @@ pub struct TSpec {
     pub same_key_reads: Vec<u8>,
     pub inhibits: Vec<ArcS>,
     pub produces: Vec<u8>,
+    /// `KeyOrder::ByHead` of this place, else ascending.
+    pub by_head: Option<u8>,
     pub bind: BindSpec,
 }
 
@@ -124,8 +127,8 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
         arcs(1),
     );
     let faults = (prop::bool::weighted(0.1), prop::bool::weighted(0.1));
-    (shape, bind, faults).prop_map(
-        move |(shape, bind, (undeclared_read, undeclared_produce))| {
+    (shape, bind, faults, prop::bool::weighted(0.5)).prop_map(
+        move |(shape, bind, (undeclared_read, undeclared_produce), by_head)| {
             let (auto, priority, consumes, extra_reads, mut same_key_reads, inhibits) = shape;
             let (bind_reads, scan, guard, outputs) = bind;
             let mut moved = BTreeSet::new();
@@ -167,6 +170,11 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
             if auto && !own_consume && same_key_reads.is_empty() {
                 same_key_reads.push(0);
             }
+            let by_head = consumes
+                .iter()
+                .find(|(p, k)| k.is_none() && !places[*p as usize].1.is_counted())
+                .filter(|_| by_head)
+                .map(|(p, _)| *p);
             let mut produces: Vec<u8> = outputs.iter().map(|(a, _)| a.0).collect();
             if undeclared_produce && !produces.is_empty() {
                 produces.remove(0);
@@ -183,6 +191,7 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
                 same_key_reads,
                 inhibits,
                 produces,
+                by_head,
                 bind: BindSpec {
                     reads: bind_reads,
                     scan,
@@ -246,6 +255,7 @@ impl NetSpec {
                 same_key_reads: vec![],
                 inhibits: vec![],
                 produces: vec![p],
+                key_order: KeyOrder::Ascending,
                 bind: Arc::new(move |_, key, binding| {
                     let out = if d.is_counted() {
                         Out::Unit
@@ -269,6 +279,7 @@ impl NetSpec {
                 same_key_reads: t.same_key_reads.clone(),
                 inhibits: t.inhibits.iter().map(arc).collect(),
                 produces: t.produces.clone(),
+                key_order: t.by_head.map_or(KeyOrder::Ascending, KeyOrder::ByHead),
                 bind: Arc::new(move |view, key, binding| {
                     let row = |a: &ArcS| arc(a).row(key);
                     let mut sum = u64::from(binding.copied().unwrap_or(0));
@@ -423,6 +434,7 @@ pub fn restore_net() -> RestoreNet {
         same_key_reads: vec![],
         inhibits: vec![],
         produces: vec![],
+        key_order: KeyOrder::Ascending,
         bind: Arc::new(|_, _, _| None),
     };
     let write = b.transition(Transition {
@@ -494,5 +506,117 @@ pub fn restore_net() -> RestoreNet {
         take,
         fail,
         commit,
+    }
+}
+
+/// One step of a waiter case: a key starts waiting with a token newer than
+/// every earlier one, a unit frees up in the pool, a key that holds a unit
+/// ends and returns nothing. Arrive and Done of a busy or idle key do nothing.
+#[derive(Clone, Debug)]
+pub enum WaiterOp {
+    Arrive(u8),
+    Free,
+    Done(u8),
+}
+
+pub fn arb_waiter_ops() -> impl Strategy<Value = Vec<WaiterOp>> {
+    let op = prop_oneof![
+        (0..KEYS).prop_map(WaiterOp::Arrive),
+        Just(WaiterOp::Free),
+        (0..KEYS).prop_map(WaiterOp::Done),
+    ];
+    prop::collection::vec(op, 0..24)
+}
+
+pub const WAIT: u8 = 0;
+pub const POOL: u8 = 1;
+pub const HELD: u8 = 2;
+pub const POOL_SIZE: u32 = 2;
+/// The pool's only row.
+pub const POOL_KEY: u8 = 0;
+
+pub struct WaiterNet {
+    pub net: Net<TestKinds>,
+    pub arrive: TransitionId,
+    pub free: TransitionId,
+    pub done: TransitionId,
+}
+
+/// Keys wait in `WAIT[key]`; the auto `take` moves a waiter into `HELD[key]`
+/// for one pool unit, trying keys by the arrival of their waiting token.
+pub fn waiter_net() -> WaiterNet {
+    let mut b = NetBuilder::default();
+    b.place(WAIT, Discipline::Single);
+    b.place(POOL, Discipline::Counted { size: POOL_SIZE });
+    b.place(HELD, Discipline::Single);
+    let own = |place| ArcSpec {
+        place,
+        key: KeySel::Own,
+    };
+    let external = |name: &str| Transition {
+        name: name.into(),
+        trigger: Trigger::External,
+        priority: 0,
+        consumes: vec![],
+        reads: vec![],
+        same_key_reads: vec![],
+        inhibits: vec![],
+        produces: vec![],
+        key_order: KeyOrder::Ascending,
+        bind: Arc::new(|_, _, _| None),
+    };
+    let arrive = b.transition(Transition {
+        produces: vec![WAIT],
+        bind: Arc::new(|_, key, binding| {
+            Some(Fire {
+                outputs: vec![(WAIT, *key, Out::New(*binding.unwrap()))],
+            })
+        }),
+        ..external("arrive")
+    });
+    let free = b.transition(Transition {
+        produces: vec![POOL],
+        bind: Arc::new(|_, _, _| {
+            Some(Fire {
+                outputs: vec![(POOL, POOL_KEY, Out::Unit)],
+            })
+        }),
+        ..external("free")
+    });
+    let done = b.transition(Transition {
+        consumes: vec![own(HELD)],
+        bind: Arc::new(|_, _, _| Some(Fire { outputs: vec![] })),
+        ..external("done")
+    });
+    b.transition(Transition {
+        trigger: Trigger::Auto,
+        consumes: vec![
+            own(WAIT),
+            ArcSpec {
+                place: POOL,
+                key: KeySel::Fixed(POOL_KEY),
+            },
+        ],
+        produces: vec![HELD],
+        key_order: KeyOrder::ByHead(WAIT),
+        bind: Arc::new(|_, key, _| {
+            Some(Fire {
+                outputs: vec![(
+                    HELD,
+                    *key,
+                    Out::Moved {
+                        from: 0,
+                        at: At::Back,
+                    },
+                )],
+            })
+        }),
+        ..external("take")
+    });
+    WaiterNet {
+        net: b.build().expect("the waiter net builds"),
+        arrive,
+        free,
+        done,
     }
 }
