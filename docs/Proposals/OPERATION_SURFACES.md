@@ -1,6 +1,6 @@
 # Operation surfaces: every user operation on every surface
 
-Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF9). Not built.
+Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF15). Not built.
 Implementation goes to the sub-cards of #1650. The decisions that change the
 transition catalog are recorded in
 [ADR 0031](../adr/0031-native-transition-catalog-and-macro-reification.md)
@@ -62,7 +62,7 @@ the context gives it, and a surface shows what is left to ask.**
 
 An operation is on a general surface when both hold:
 - it is a user action (sync steps, internal planner steps and test ops are not;
-  a declared closed set for now);
+  a declared closed set until the writer family exists, OPSURF14);
 - every argument the context does not give can be entered on this surface.
 
 A surface decides only ORDER and DENSITY (section 6), never membership.
@@ -153,7 +153,8 @@ guard, evaluated per candidate.
 ### 6. Order and density (OPSURF8)
 
 - Default order: the nearest `TargetScope` first (Block, then Page, then
-  Global), then usage frequency on this device.
+  Global), then usage frequency on this device. Counts stay on the device;
+  pins and the stored order sync (OPSURF13).
 - The user can pin and reorder; the order is stored as data.
 - The end of a small surface (phone action bar, radial menu) opens the full
   command palette, so every operation stays reachable.
@@ -207,17 +208,17 @@ guard, evaluated per candidate.
 | Phone: share the focused block | works | subject = focused block; `retention` is an enum → choice; widens audience → plan + D1 confirm; `Secret<ShareTicket>` → copy + warning | section 5 |
 | Phone: accept a share under the focused block | works once the Android clipboard exists (#11) | `parent` = subject; `ticket` = paste field prefilled from the clipboard, shown before use | section 4 |
 | Desktop slash menu: delete a subtree | works | reversible delete → no confirm; a share inside the subtree → plan + consent for the revocation | OPSURF7 |
-| Move a block far away without dragging | works | `Placement` from the placement picker instead of a drop | open question 1 (ADR 0028 D1 wording) |
+| Move a block far away without dragging | works | `Placement` from the placement picker instead of a drop | OPSURF10: a placement picker crossing is deliberate; a new audience gets the D1 confirm |
 | Sync: a remote delete or move arrives | outside consent | devices sync effects, not operations; consent guards local intent only | stated limit |
 | Two devices: confirm "delete A (3 children)", sync adds 40 children | works | the run re-plans and returns `Stale`; the person sees a fresh plan | OPSURF6 |
 | Agent asks to delete, the person approves, the agent never calls | works | consent is bound to the asking call and expires | OPSURF6 |
 | Delete 50 selected blocks | works | one plan over the `Selection`, one consent | OPSURF6 |
-| Undo a share | partly | the ticket already left the device; undo says "the ticket stays valid" and offers unshare | open question 2 |
+| Undo a share | works | undo is unshare (revoke) with the D3 disclosure: the recipient keeps what it already received | OPSURF11 |
 | Redo a consented operation | works | redo asks again; consent is taken once | section 5 |
 | The subject is deleted (by sync) while an ask is open | works in stage 2 | the ask retracts; an unconsumed consent is dropped | stage 2 |
 | Schema change: a new parameter type | refused at compile time until it has an entry kind | trait bound | section 3 |
 | App versions differ between two devices | works | operations do not sync; the device that runs the operation builds the preview and mints the consent, never the agent | section 5 |
-| Org file import into a shared subtree | outside consent | ingest is another writer; covered by the ADR 0028 crossing rules, not by consent | open question 3 |
+| Org file import into a shared subtree | outside consent | ingest is another writer; covered by the ADR 0028 crossing log and the directional-alignment oracle, not by consent | OPSURF12 |
 | Agent via MCP calls an operation with a missing argument | stage 1: refused with the list of asks; stage 2: ask routed to a person | one ask model | section 7 |
 | Keyboard shortcut for an operation | works | a gesture binds context places; the same transition | section 8 |
 | Query / search over operations (command palette) | works | the derived descriptor carries name, entry kinds and roles | section 7 |
@@ -245,28 +246,23 @@ guard, evaluated per candidate.
 - `BoundaryBehavior`: KEEP; widens-audience consent reads it.
 - `TargetScope`: KEEP; it is the first sort key.
 
-## Open questions
+## Rulings on the former open questions
 
-1. **Placement picker vs ADR 0028 D1.** D1 says crossings happen via
-   drag-and-drop only. A placement picker is an equally deliberate choice.
-   - (a) Amend D1 to "a deliberate placement: a drop or the placement picker",
-     with the same confirm for a new audience. Recommended.
-   - (b) The placement picker refuses targets in another container.
-2. **Undo of a share.** A bearer ticket cannot be taken back.
-   - (a) Undo of share is unshare (revoke) plus the D3 disclosure. Recommended.
-   - (b) Share is not undoable; the undo stack shows why.
-3. **Org import into a shared subtree.** Ingest writes without consent.
-   - (a) Ingest stays outside consent; the ADR 0028 crossing log and the
-     directional-alignment oracle cover it. Recommended.
-   - (b) Ingest that would widen an audience is held until a person confirms.
-4. **Usage counts for the order rule.** Per device only, or synced?
-   - (a) Per device: phone and desktop habits differ. Recommended.
-   - (b) Synced.
-5. **"Is a user action" from the writer capability.** The writer family
-   (ingest, device sync, UI/MCP, migration) could make this derived too. It
-   needs the UI writer's granularity first.
-6. **Share operations on the `tree` entity.** Resolve them on the focused
-   block like other block operations, so the subject rule applies.
+- **OPSURF10 — placement picker.** A deliberate placement (a drop or the
+  placement picker) may cross a container boundary; a crossing that adds a new
+  audience gets the ADR 0028 D1 confirm.
+- **OPSURF11 — undo of a share.** Undo is unshare (revoke) plus the ADR 0028 D3
+  disclosure: the recipient keeps what it already received. The revocation
+  leaves the device, so it needs consent like any revoke.
+- **OPSURF12 — org import into a shared subtree.** Ingest stays outside
+  consent. The ADR 0028 crossing log and the directional-alignment oracle
+  cover it; a file edit can widen an audience without a confirm, logged.
+- **OPSURF13 — usage counts.** Per device. Pins and the stored order sync.
+- **OPSURF14 — "is a user action".** A declared closed set until the writer
+  family (ingest, device sync, UI/MCP, migration) is built; derive it then.
+- **OPSURF15 — share operations.** `share_subtree`, `accept_shared_subtree`
+  and `unshare` move from the `tree` entity to the block entity, so the
+  focused block is the subject.
 
 ## Experiments before implementation
 

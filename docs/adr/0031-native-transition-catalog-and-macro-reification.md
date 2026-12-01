@@ -326,7 +326,7 @@ never a security boundary.
 
 ## Amendment 2026-12-01 — user operations as typed transitions
 
-Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF9;
+Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF15;
 arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #1650
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
@@ -338,7 +338,9 @@ replace the mark because the macro erased them to strings.
 - **UT1 — membership is derived.** An operation is on a general surface (slash menu,
   action bar, radial menu, command palette, MCP) when it is a user action and every
   argument the context does not give can be entered there. A surface decides only
-  order and density. `MenuExposure`, `SurfaceSet` and `NonMenuSurface` go away.
+  order and density. "User action" is a declared closed set until the writer family
+  exists (OPSURF14); usage counts for the order stay on the device (OPSURF13).
+  `MenuExposure`, `SurfaceSet` and `NonMenuSurface` go away.
 - **UT2 — ordinary types, entry kind on the type.** The macro keeps real parameter
   types (enums for closed sets, newtypes for domain values). Every parameter type
   implements one trait that names how a person enters it (block picker, choice, text,
@@ -348,7 +350,10 @@ replace the mark because the macro erased them to strings.
 - **UT3 — context by role.** The operation's entity id is the subject. Other context
   roles are types of their own (`Placement`, `CursorOffset`, `Selection`). Every other
   parameter is asked for. A marked context place wins over an ask; the context may
-  prefill an ask but never binds a value unseen. `ParamMapping` goes away.
+  prefill an ask but never binds a value unseen. `ParamMapping` goes away. Share
+  operations are block operations, so the focused block is their subject (OPSURF15).
+  A `Placement` from the placement picker may cross a container boundary like a drop
+  (ADR 0028 D1, OPSURF10).
 - **UT4 — consent covers a plan.** An operation that may lose data the device cannot
   restore, or widen an audience, has a pure plan function. The person confirms the
   plan; the method takes it as an ordinary parameter, re-plans inside its write
@@ -360,7 +365,9 @@ replace the mark because the macro erased them to strings.
   `TransitionDescriptor.irreversible` and `user_gesture_only_ops` go away.
 - **UT5 — undo before confirm.** Block deletes become reversible. Consent remains for
   effects that leave the device: audience growth, secrets, device-key replacement,
-  share revocation. `Secret<T>` is a redacted type and a handle in the net: never in
+  share revocation. Undo of a share is unshare plus the ADR 0028 D3 disclosure
+  (OPSURF11). Ingest stays outside consent; the ADR 0028 crossing log covers it
+  (OPSURF12). `Secret<T>` is a redacted type and a handle in the net: never in
   token content, the marking, logs or an MCP read.
 - **UT6 — the Rust type gives the arc kind.** `T` by value takes, `&mut T` holds
   (takes and puts back when the firing ends), `&T` reads, the returned or `Ok` value

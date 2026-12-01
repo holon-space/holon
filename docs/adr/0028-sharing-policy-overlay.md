@@ -3,7 +3,8 @@
 **Status:** Accepted 2026-07-20 (Martin), following adversarial senior review
 (ENDORSE-WITH-AMENDMENTS; review artifact: orchestrator session 2026-07-20,
 `sharing-synthesis-fable-review.md`).
-**Amended 2026-11-22:** D5 and §9 (threat model).
+**Amended 2026-11-22:** D5 and §9 (threat model). **Amended 2026-12-02:** D1
+(a placement picker crossing is deliberate; holon-work #1650, OPSURF10).
 **Amends:** ADR 0003 (all-in-LoroTree) — formally reopened for the multi-container
 shape; casualties named in §7.
 **Supersedes (direction):** the extract-prune-mount `share_subtree` mechanism as
@@ -45,7 +46,8 @@ the owner side.
 
 - **D1 — crossings are deliberate.** Outdent on a *direct page child* becomes a
   forbidden op (today it silently re-parents out of the page). Boundary
-  crossings happen via drag-and-drop only; crossings that add a **new
+  crossings happen only by a deliberate placement: a drop or
+  the placement picker (ADR 0031 UT3); crossings that add a **new
   audience** require explicit confirmation (Drive-style). Device-sync (self)
   never prompts.
 - **D2 — metadata-tight boundaries.** Crossings re-encode as
