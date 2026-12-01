@@ -58,9 +58,13 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
     root = root.child(
         // `id` + `overflow_x_scroll`: the bar carries one op_button per
         // action-bar-exposed op, across both tiers, which can outrun a phone
-        // width, so it scrolls sideways instead of wrapping or clipping.
+        // width, so it scrolls sideways instead of wrapping or clipping. A
+        // flex row, because a block container stretches its child to its own
+        // width and so has nothing to scroll.
         div()
             .id("bottom-dock-scroll")
+            .flex()
+            .flex_row()
             .w_full()
             .flex_shrink_0()
             .overflow_x_scroll()
@@ -83,7 +87,7 @@ fn render_dock_slot(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> gpui::
         return super::column::eager_collection_div(view, ctx).into_any_element();
     }
     if node.children.iter().any(|c| c.collection.is_some()) {
-        let mut row = div().flex().flex_row().items_center();
+        let mut row = div().flex().flex_row().items_center().flex_shrink_0();
         for child in &node.children {
             row = row.child(render_dock_slot(child, ctx));
         }

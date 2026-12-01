@@ -45,6 +45,8 @@ use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::touch::touch_drag;
+use crate::pbt_harness::touch::touch_tap;
 
 fn settle_frame(
     app: &HeadlessAppContext,
@@ -71,7 +73,7 @@ fn settle_frame(
 /// the synthesized layout takes its `bottom_dock` branch. Tall enough that the
 /// outline still paints with the keyboard up (the geometry pinned by
 /// `block_focus_keeps_outline_windowed`).
-const PHONE_WINDOW: &str = "393x852";
+pub(crate) const PHONE_WINDOW: &str = "393x852";
 /// A desktop window — above both breakpoints, so no dock branch at all.
 const DESKTOP_WINDOW: &str = "1200x900";
 /// [`PHONE_WINDOW`]'s width — the edge past which a bar button has scrolled out
@@ -88,7 +90,7 @@ const RESTING_INSET_PX: f32 = 34.0;
 
 /// The row `graft_displayed_text_tree` puts the caret in. A child, not the page
 /// title, so the tap is the gesture that focuses an ordinary outline row.
-const FOCUSED_ROW: &str = "c1";
+pub(crate) const FOCUSED_ROW: &str = "c1";
 /// Its sibling — `move_down` on `c1` must push it past this one.
 const SIBLING_ROW: &str = "c2";
 
@@ -110,7 +112,7 @@ const MIN_PANEL_BOX_PX: f32 = 200.0;
 /// the named tracker alone. Its `x`, `y` and `height` are the button's own;
 /// only its width is absent, which is why clicks go through [`press_point`]
 /// rather than a centre.
-fn painted_op_buttons(bounds: &BoundsRegistry) -> Vec<(String, String, ElementInfo)> {
+pub(crate) fn painted_op_buttons(bounds: &BoundsRegistry) -> Vec<(String, String, ElementInfo)> {
     let mut found: Vec<(String, String, ElementInfo)> = bounds
         .all_elements()
         .into_iter()
@@ -132,7 +134,7 @@ fn painted_op_buttons(bounds: &BoundsRegistry) -> Vec<(String, String, ElementIn
 /// [`painted_op_buttons`]), so the centre of that box sits on the button's left
 /// edge, where a click can fall into the gap between two buttons. Nudging in by
 /// a few px lands inside even the narrowest button the bar renders.
-fn press_point(info: &ElementInfo) -> Point<Pixels> {
+pub(crate) fn press_point(info: &ElementInfo) -> Point<Pixels> {
     Point {
         x: Pixels::from(info.x + 4.0),
         y: Pixels::from(info.y + info.height / 2.0),
@@ -141,7 +143,7 @@ fn press_point(info: &ElementInfo) -> Point<Pixels> {
 
 /// Human-readable inventory of what the frame painted — the evidence that tells
 /// "the bar never rendered" apart from "it rendered the wrong ops".
-fn op_button_census(bounds: &BoundsRegistry) -> String {
+pub(crate) fn op_button_census(bounds: &BoundsRegistry) -> String {
     let buttons = painted_op_buttons(bounds);
     if buttons.is_empty() {
         // Which widgets DID paint separates "the dock is there and empty" from
@@ -185,7 +187,7 @@ fn op_button_census(bounds: &BoundsRegistry) -> String {
 
 /// The box of a painted entity, by URI. Tallest match wins — the entity's own
 /// wrapper rather than one of the inner text runs.
-fn entity_box(bounds: &BoundsRegistry, uri: &str) -> Option<ElementInfo> {
+pub(crate) fn entity_box(bounds: &BoundsRegistry, uri: &str) -> Option<ElementInfo> {
     bounds
         .all_elements()
         .into_iter()
@@ -244,18 +246,18 @@ fn click_at(
 
 /// What a rung gets to drive: the live window, its rebind seam (the inset), the
 /// bounds registry it paints into, and a driver for real gestures.
-struct Fixture<'a> {
-    app: &'a mut HeadlessAppContext,
-    rebind: &'a RebindHandle,
-    bounds: BoundsRegistry,
-    runtime: Arc<tokio::runtime::Runtime>,
-    env: &'a TestEnvironment,
-    driver: SimUserDriver,
-    window: gpui::AnyWindowHandle,
+pub(crate) struct Fixture<'a> {
+    pub(crate) app: &'a mut HeadlessAppContext,
+    pub(crate) rebind: &'a RebindHandle,
+    pub(crate) bounds: BoundsRegistry,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) env: &'a TestEnvironment,
+    pub(crate) driver: SimUserDriver,
+    pub(crate) window: gpui::AnyWindowHandle,
 }
 
 impl Fixture<'_> {
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         settle_frame(
             self.app,
             &self.bounds,
@@ -270,7 +272,7 @@ impl Fixture<'_> {
     /// signals move, because they answer different questions — the inset is the
     /// whole unusable strip (resting chrome PLUS keyboard), the height is the
     /// keyboard alone.
-    fn raise_keyboard(&mut self) {
+    pub(crate) fn raise_keyboard(&mut self) {
         let rebind = self.rebind;
         self.app.update(|cx| {
             rebind.set_safe_area_bottom(RESTING_INSET_PX + KEYBOARD_HEIGHT_PX, cx);
@@ -294,7 +296,7 @@ impl Fixture<'_> {
 
     /// Put the caret in an outline row — the gesture that raises the keyboard
     /// on a phone and the one that gives `chain_ops(0)` a focused entity.
-    fn focus_row(&mut self, id: &str) {
+    pub(crate) fn focus_row(&mut self, id: &str) {
         let entity = EntityUri::block(id);
         self.runtime
             .clone()
@@ -307,7 +309,7 @@ impl Fixture<'_> {
 /// Boot a window over a seeded environment, graft the three-row outline, and
 /// hand the live fixture to `run`. `app` stays pinned on this frame for the
 /// whole call, so the `*const HeadlessAppContext` the driver holds stays valid.
-fn with_action_bar_window(window_size: &str, run: impl FnOnce(&mut Fixture<'_>)) {
+pub(crate) fn with_action_bar_window(window_size: &str, run: impl FnOnce(&mut Fixture<'_>)) {
     // Read by `launch_holon_window_impl`; must be set before the window opens.
     // SAFETY: single-threaded test setup, before any window or runtime thread
     // reads the environment.
@@ -524,21 +526,56 @@ fn the_global_tier_renders_with_nothing_focused() {
 /// main region's focused block, which is the effect the op exists to produce —
 /// and the one that would silently not happen if the tap opened a region picker
 /// instead (the navigation ops carry a `region` param that only their
-/// `bound_params` satisfy).
+/// `bound_params` satisfy). `go_home` is the last button and starts past the
+/// phone's right edge, so the finger first drags the bar to it.
 #[test]
 fn tapping_a_global_op_button_dispatches_it() {
     with_action_bar_window(PHONE_WINDOW, |f| {
         f.focus_row(FOCUSED_ROW);
         f.raise_keyboard();
 
-        let census = op_button_census(&f.bounds);
-        let button = painted_op_buttons(&f.bounds)
-            .into_iter()
-            .find(|(op, _, _)| op == "go_home")
-            .unwrap_or_else(|| panic!("the bar must offer `go_home`; painted: {census}"))
-            .2;
+        let go_home = |f: &Fixture<'_>| {
+            let census = op_button_census(&f.bounds);
+            painted_op_buttons(&f.bounds)
+                .into_iter()
+                .find(|(op, _, _)| op == "go_home")
+                .unwrap_or_else(|| panic!("the bar must offer `go_home`; painted: {census}"))
+                .2
+        };
+        let mut button = go_home(f);
+        for _ in 0..4 {
+            if f32::from(press_point(&button).x) < PHONE_WIDTH_PX - 1.0 {
+                break;
+            }
+            let y = button.y + button.height / 2.0;
+            touch_drag(
+                f.app,
+                f.window,
+                Point {
+                    x: Pixels::from(PHONE_WIDTH_PX - 2.0),
+                    y: Pixels::from(y),
+                },
+                Point {
+                    x: Pixels::from(PHONE_WIDTH_PX - 202.0),
+                    y: Pixels::from(y),
+                },
+                4,
+            );
+            f.settle();
+            button = go_home(f);
+        }
 
-        click_at(f.app, f.window, press_point(&button), "go_home");
+        let engine = f
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine after start_app");
+        assert!(
+            engine.ui_state().focused_block().is_some(),
+            "the caret must sit in {FOCUSED_ROW} before the tap, else clearing it proves nothing"
+        );
+        touch_tap(f.app, f.window, press_point(&button));
         f.settle();
 
         // A param popup means the tap resolved nothing and asked the user which
@@ -554,6 +591,12 @@ fn tapping_a_global_op_button_dispatches_it() {
             "tapping `go_home` opened a param-collection popup: its `region` param was not \
              satisfied from the descriptor's bound_params, so the bar asked the user which \
              region they meant instead of just going home"
+        );
+        assert_eq!(
+            engine.ui_state().focused_block(),
+            None,
+            "tapping `go_home` at {:?} did not dispatch it: the focus stays",
+            press_point(&button)
         );
     });
 }

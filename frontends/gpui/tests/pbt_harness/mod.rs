@@ -18,6 +18,7 @@ pub mod capture;
 pub mod settle;
 pub mod sim_windowed_replay;
 pub mod text_fit;
+pub mod touch;
 pub mod windowed_wide;
 
 // This module is compiled into every test binary that includes it by `#[path]`.
