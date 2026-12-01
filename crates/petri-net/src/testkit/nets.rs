@@ -93,7 +93,10 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
     let place_set = |max| prop::collection::vec(0..n, 0..=max);
     let out_kind = prop_oneof![
         (0u32..4).prop_map(OutS::New),
-        (0usize..3, prop_oneof![Just(At::Front), Just(At::Back)])
+        (
+            0usize..3,
+            prop_oneof![(0usize..3).prop_map(At::Index), Just(At::Back)]
+        )
             .prop_map(|(i, at)| OutS::Moved(i, at)),
         Just(OutS::Unit)
     ];
@@ -363,4 +366,133 @@ pub fn arb_plan_case() -> impl Strategy<Value = PlanCase> {
 /// (capped by the discipline when seeded).
 pub fn arb_capped_need_case() -> impl Strategy<Value = (Discipline, usize, u32)> {
     (arb_discipline(), 1usize..=3, 0u32..=3)
+}
+
+/// One step of a restore case: a write appends a newer token to the feed, a
+/// take moves the feed's head into a free Running row, a fail moves an open
+/// take's token back, a commit ends an open take with its token gone. Fail
+/// and Commit pick an open take by index modulo the open count, oldest first.
+#[derive(Clone, Debug)]
+pub enum RestoreOp {
+    Write,
+    Take,
+    Fail(usize),
+    Commit(usize),
+}
+
+pub fn arb_restore_ops() -> impl Strategy<Value = Vec<RestoreOp>> {
+    let op = prop_oneof![
+        Just(RestoreOp::Write),
+        Just(RestoreOp::Take),
+        (0usize..3).prop_map(RestoreOp::Fail),
+        (0usize..3).prop_map(RestoreOp::Commit),
+    ];
+    prop::collection::vec(op, 0..24)
+}
+
+pub const FEED: u8 = 0;
+pub const RUNNING: u8 = 1;
+/// The feed's only row.
+pub const FEED_KEY: u8 = 0;
+
+/// The external transitions of the restore net, by id.
+pub struct RestoreNet {
+    pub net: Net<TestKinds>,
+    pub write: TransitionId,
+    pub take: TransitionId,
+    pub fail: TransitionId,
+    pub commit: TransitionId,
+}
+
+/// A Fifo feed whose tokens grow with write order; a take moves the head into
+/// `Running[key]`; a fail puts it back at the index its write order gives.
+pub fn restore_net() -> RestoreNet {
+    let mut b = NetBuilder::default();
+    b.place(FEED, Discipline::Fifo);
+    b.place(RUNNING, Discipline::Single);
+    let feed = ArcSpec {
+        place: FEED,
+        key: KeySel::Fixed(FEED_KEY),
+    };
+    let external = |name: &str| Transition {
+        name: name.into(),
+        trigger: Trigger::External,
+        priority: 0,
+        consumes: vec![],
+        reads: vec![],
+        same_key_reads: vec![],
+        inhibits: vec![],
+        produces: vec![],
+        bind: Arc::new(|_, _, _| None),
+    };
+    let write = b.transition(Transition {
+        produces: vec![FEED],
+        bind: Arc::new(|_, _, binding| {
+            Some(Fire {
+                outputs: vec![(FEED, FEED_KEY, Out::New(*binding.unwrap()))],
+            })
+        }),
+        ..external("write")
+    });
+    let take = b.transition(Transition {
+        consumes: vec![feed.clone()],
+        produces: vec![RUNNING],
+        bind: Arc::new(|_, key, _| {
+            Some(Fire {
+                outputs: vec![(
+                    RUNNING,
+                    *key,
+                    Out::Moved {
+                        from: 0,
+                        at: At::Back,
+                    },
+                )],
+            })
+        }),
+        ..external("take")
+    });
+    let fail = b.transition(Transition {
+        consumes: vec![ArcSpec {
+            place: RUNNING,
+            key: KeySel::Own,
+        }],
+        reads: vec![FEED],
+        produces: vec![FEED],
+        bind: Arc::new(|view, key, _| {
+            let Some(RowView::Tokens(held)) = view.row(&RUNNING, key) else {
+                unreachable!("Running is a token place the fail consumes")
+            };
+            let token = *held[0];
+            let Some(RowView::Tokens(feed)) = view.row(&FEED, &FEED_KEY) else {
+                unreachable!("the fail reads the feed")
+            };
+            let index = feed.iter().filter(|t| ***t < token).count();
+            Some(Fire {
+                outputs: vec![(
+                    FEED,
+                    FEED_KEY,
+                    Out::Moved {
+                        from: 0,
+                        at: At::Index(index),
+                    },
+                )],
+            })
+        }),
+        ..external("fail")
+    });
+    let commit = b.transition(Transition {
+        consumes: vec![ArcSpec {
+            place: RUNNING,
+            key: KeySel::Own,
+        }],
+        bind: Arc::new(|_, _, _| Some(Fire { outputs: vec![] })),
+        ..external("commit")
+    });
+    RestoreNet {
+        net: b.build().expect("the restore net builds"),
+        write,
+        take,
+        fail,
+        commit,
+    }
 }

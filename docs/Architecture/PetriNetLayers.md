@@ -109,14 +109,15 @@ Constraints:
 - **Arcs.** Consume, read, inhibit and produce, declared per transition.
 - **Bind.** Guard and binding in one predicate. It reads through a view.
 - **Footprint.** The view records every row it read, every row it found
-  absent and every place it scanned. It also holds the output rows whose
-  discipline can refuse. `enabled` returns the footprint also for a disabled
+  absent and every place it scanned. It also holds the output rows that can
+  refuse: Single and Counted rows, and Fifo rows an index move lands in. `enabled` returns the footprint also for a disabled
   pair, because a change-driven scheduler must check that pair again when
   one of these rows changes. Reading an undeclared place is a refusal.
 - **Fire.** Pure and atomic. It returns the outputs of one firing.
-- **Outputs.** A new token, or `Moved { from, at: Front | Back }`: a token
-  that the firing consumed, with its stamp, put at the front or the back of
-  the row. `Front` is legal only on Fifo places. Ruled in
+- **Outputs.** A new token, or `Moved { from, at: Index(i) | Back }`: a
+  token that the firing consumed, with its stamp, put at position `i` or at
+  the back of the row. `Index` is legal only on Fifo places and at most the
+  row's length; a FIFO restore computes it from the write order. Ruled in
   [holon-work#1476](https://github.com/holon-space/holon-work/issues/1476#issuecomment-7205138440).
 - **Triggers.** Auto and External. An external transition fires with a
   binding that the caller supplies; a manual transition is an external one.
@@ -175,7 +176,8 @@ Constraints:
     row:
     - when a newer token was written to the row while the take ran, a
       Single or Register row drops the old token;
-    - a Fifo row moves the old token back with `Front`;
+    - a Fifo row moves the old token back with `Index`, at its write-order
+      position;
     - the old token is also dropped when the newer token is now held by
       another take;
   - undo: UndoRow tokens and compiled inverse transitions;

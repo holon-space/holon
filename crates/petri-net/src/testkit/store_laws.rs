@@ -22,14 +22,15 @@ type Row = (u8, u8);
 pub enum StoreOp {
     Write(Row),
     Drop(Row),
-    /// Front applies only when `to` is Fifo.
+    /// An index applies only when `to` is Fifo and the index is at most its
+    /// length after the consume.
     Move {
         from: Row,
         to: Row,
         at: At,
     },
     /// Move the head of `from` into the back of `to`, then the head of `to`
-    /// back to the front of `from` (the back unless `from` is Fifo).
+    /// back to index 0 of `from` (the back unless `from` is Fifo).
     Bounce {
         from: Row,
         to: Row,
@@ -46,7 +47,7 @@ pub fn arb_store_case() -> impl Strategy<Value = (Vec<(u8, Discipline)>, Vec<Sto
         let op = prop_oneof![
             3 => row.clone().prop_map(StoreOp::Write),
             1 => row.clone().prop_map(StoreOp::Drop),
-            2 => (row.clone(), row.clone(), prop_oneof![Just(At::Front), Just(At::Back)])
+            2 => (row.clone(), row.clone(), prop_oneof![(0usize..3).prop_map(At::Index), Just(At::Back)])
                 .prop_map(|(from, to, at)| StoreOp::Move { from, to, at }),
             2 => (row.clone(), row.clone()).prop_map(|(from, to)| StoreOp::Bounce { from, to }),
             1 => (row.clone(), row.clone()).prop_map(|(a, b)| StoreOp::Swap(a, b)),
@@ -94,7 +95,7 @@ pub fn check_store_laws_on<S: Store<TestKinds>>(
                 store.apply(there);
                 case.observe(&store)?;
                 let at = if case.discipline(from.0) == Discipline::Fifo {
-                    At::Front
+                    At::Index(0)
                 } else {
                     At::Back
                 };
@@ -192,7 +193,11 @@ impl<R: Clone + Eq + std::fmt::Debug> Case<'_, R> {
                     && (at == At::Back || self.discipline(to.0) == Discipline::Fifo) =>
             {
                 let after = len(to) - usize::from(from == to);
-                accepts(to, after)
+                let fits = match at {
+                    At::Index(i) => i <= after,
+                    At::Back => true,
+                };
+                (fits && accepts(to, after))
                     .then(|| firing(vec![from], vec![(to, Out::Moved { from: 0, at })]))
             }
             StoreOp::Swap(a, b) if a != b && tokens(a) && tokens(b) && len(a) > 0 && len(b) > 0 => {

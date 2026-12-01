@@ -83,11 +83,12 @@ impl Discipline {
 }
 
 /// Where a moved token lands in its row. Stamps have no order, so a token
-/// that must go back before newer ones says so here.
+/// that must go back between others says so here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
-    /// Before every token of the row; legal only on Fifo places.
-    Front,
+    /// At this position of the row as the earlier outputs left it; legal only
+    /// on Fifo places, and at most the row's length.
+    Index(usize),
     Back,
 }
 

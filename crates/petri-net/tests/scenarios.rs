@@ -533,7 +533,7 @@ fn a_store_whose_places_differ_from_the_net_is_refused_at_bind() {
 }
 
 /// A take from Fifo `Feed[s]`; an outside write appends k2 while the take
-/// runs; the fail moves k back to the front, so a read of the head finds k.
+/// runs; the fail moves k back to index 0, so a read of the head finds k.
 #[test]
 fn a_failed_take_puts_its_token_before_a_newer_write() {
     let mut b = NetBuilder::default();
@@ -552,7 +552,7 @@ fn a_failed_take_puts_its_token_before_a_newer_write() {
             k,
             Out::Moved {
                 from: 0,
-                at: At::Front,
+                at: At::Index(0),
             },
         ))
     });
@@ -581,7 +581,7 @@ fn a_failed_take_puts_its_token_before_a_newer_write() {
 }
 
 #[test]
-fn a_move_to_the_front_of_a_non_fifo_row_is_refused() {
+fn an_index_move_into_a_non_fifo_row_is_refused() {
     let mut b = NetBuilder::default();
     b.place("A", Discipline::Fifo)
         .place("Reg", Discipline::Register);
@@ -592,7 +592,7 @@ fn a_move_to_the_front_of_a_non_fifo_row_is_refused() {
             k,
             Out::Moved {
                 from: 0,
-                at: At::Front,
+                at: At::Index(0),
             },
         ))
     });
@@ -607,7 +607,38 @@ fn a_move_to_the_front_of_a_non_fifo_row_is_refused() {
     bound.settle(10).unwrap();
     assert_eq!(
         bound.fire_external(front, "s", 0).unwrap_err(),
-        WhyNot::FrontNotFifo("Reg")
+        WhyNot::IndexNotFifo("Reg")
+    );
+    assert_eq!(tokens(bound.store(), "A", "s"), vec![1]);
+}
+
+#[test]
+fn an_index_move_past_the_end_of_a_fifo_row_is_refused() {
+    let mut b = NetBuilder::default();
+    b.place("A", Discipline::Fifo).place("B", Discipline::Fifo);
+    let w = b.transition(writer("A"));
+    let mut past = t("past", Trigger::External, |_, k, _| {
+        Some(out(
+            "B",
+            k,
+            Out::Moved {
+                from: 0,
+                at: At::Index(1),
+            },
+        ))
+    });
+    past.consumes = vec![own("A")];
+    past.produces = vec!["B"];
+    let past = b.transition(past);
+    let net = b.build().unwrap();
+    let mut s = store(&net);
+    let mut bound = net.bind(&mut s).unwrap();
+    bound.settle(10).unwrap();
+    bound.fire_external(w, "s", 1).unwrap();
+    bound.settle(10).unwrap();
+    assert_eq!(
+        bound.fire_external(past, "s", 0).unwrap_err(),
+        WhyNot::IndexPastRow("B", "s")
     );
     assert_eq!(tokens(bound.store(), "A", "s"), vec![1]);
 }

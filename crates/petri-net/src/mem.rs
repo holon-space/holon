@@ -69,7 +69,7 @@ impl<K: Kinds> MemStore<K> {
         let discipline = self.discipline(&place);
         assert!(
             at == At::Back || discipline == Discipline::Fifo,
-            "a move to the front of the non-Fifo place {place:?}"
+            "an index move into the non-Fifo place {place:?}"
         );
         let row = self.tokens.entry((place, key)).or_default();
         match discipline {
@@ -81,8 +81,13 @@ impl<K: Kinds> MemStore<K> {
                 row.clear();
                 row.push_back(entry);
             }
-            Discipline::Fifo if at == At::Front => row.push_front(entry),
-            Discipline::Fifo => row.push_back(entry),
+            Discipline::Fifo => match at {
+                At::Index(i) => {
+                    assert!(i <= row.len(), "an index move past the end of a Fifo row");
+                    row.insert(i, entry);
+                }
+                At::Back => row.push_back(entry),
+            },
             Discipline::Counted { .. } => panic!("a token output into a Counted place"),
         }
     }

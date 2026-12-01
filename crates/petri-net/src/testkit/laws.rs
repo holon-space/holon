@@ -16,6 +16,12 @@ use super::NetSpec;
 use super::SETTLE_BOUND;
 use super::TestKinds;
 use super::content;
+use super::nets::FEED;
+use super::nets::FEED_KEY;
+use super::nets::RUNNING;
+use super::nets::RestoreNet;
+use super::nets::RestoreOp;
+use super::nets::restore_net;
 use crate::Applied;
 use crate::At;
 use crate::Bound;
@@ -86,7 +92,7 @@ thread_local! {
     static FIFO_MOVES_INTO_NON_EMPTY: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// How many predicted moves (Front, Back) landed in a non-empty Fifo row on
+/// How many predicted moves (index, back) landed in a non-empty Fifo row on
 /// this thread since the last call; resets the count.
 pub fn take_fifo_moves_into_non_empty() -> (usize, usize) {
     FIFO_MOVES_INTO_NON_EMPTY.with(|c| c.replace((0, 0)))
@@ -127,7 +133,7 @@ fn predict(
         };
         if places[p] == Discipline::Fifo && !v.is_empty() {
             FIFO_MOVES_INTO_NON_EMPTY.with(|c| match token.1 {
-                At::Front => c.set((c.get().0 + 1, c.get().1)),
+                At::Index(_) => c.set((c.get().0 + 1, c.get().1)),
                 At::Back => c.set((c.get().0, c.get().1 + 1)),
             });
         }
@@ -135,7 +141,7 @@ fn predict(
             v.clear();
         }
         match token.1 {
-            At::Front => v.insert(0, token.0),
+            At::Index(i) => v.insert(i, token.0),
             At::Back => v.push(token.0),
         }
     }
@@ -252,15 +258,31 @@ fn probe<S: Store<TestKinds>>(
                 }
             }
             let outputs = match &eval {
-                Ok(fire) => fire.outputs.iter().map(|(p, k, _)| (*p, *k)).collect(),
-                Err(WhyNot::OutputFull(p, k)) => vec![(*p, *k)],
+                Ok(fire) => fire
+                    .outputs
+                    .iter()
+                    .map(|(p, k, o)| {
+                        let index = matches!(
+                            o,
+                            Out::Moved {
+                                at: At::Index(_),
+                                ..
+                            }
+                        );
+                        (*p, *k, index)
+                    })
+                    .collect(),
+                Err(WhyNot::OutputFull(p, k)) => vec![(*p, *k, false)],
+                Err(WhyNot::IndexPastRow(p, k)) => vec![(*p, *k, true)],
                 Err(_) => vec![],
             };
-            for (p, k) in outputs {
-                if matches!(
-                    net.places().nth(p as usize).unwrap().1,
-                    Discipline::Single | Discipline::Counted { .. }
-                ) {
+            for (p, k, index) in outputs {
+                if index
+                    || matches!(
+                        net.places().nth(p as usize).unwrap().1,
+                        Discipline::Single | Discipline::Counted { .. }
+                    )
+                {
                     prop_assert!(
                         fp.outputs.contains_key(&(p, k)),
                         "{:?}: output row ({}, {}) can refuse but is not in the footprint",
@@ -431,5 +453,80 @@ pub fn check_settle_laws<S: Store<TestKinds> + Clone>(
         let mut bound = net.bind(&mut store).unwrap();
         prop_assert_eq!(bound.settle(0).unwrap(), vec![]);
         let _ = bound.fire_external(externals[i % externals.len()], k, b);
+    }
+}
+
+/// Failed takes put their tokens back in write order, whatever order the
+/// takes fail in and whatever was written meanwhile: after every step the
+/// feed holds exactly the tokens no take holds or committed, oldest first.
+pub fn check_restore_order<S: Store<TestKinds>>(
+    factory: impl Fn(&[(u8, Discipline)]) -> S,
+    ops: &[RestoreOp],
+) -> Result<(), TestCaseError> {
+    let RestoreNet {
+        net,
+        write,
+        take,
+        fail,
+        commit,
+    } = restore_net();
+    let mut store = factory(&net.places().collect::<Vec<_>>());
+    let mut bound = net.bind(&mut store).unwrap();
+    bound.settle(0).unwrap();
+    let mut written = 0u32;
+    let mut open: Vec<u8> = Vec::new();
+    let mut committed: BTreeSet<u32> = BTreeSet::new();
+    for op in ops {
+        match op {
+            RestoreOp::Write => {
+                written += 1;
+                bound.fire_external(write, FEED_KEY, written).unwrap();
+            }
+            RestoreOp::Take => {
+                let Some(key) = (0..KEYS).find(|k| !open.contains(k)) else {
+                    continue;
+                };
+                if bound.store().row(&FEED, &FEED_KEY).is_empty() {
+                    continue;
+                }
+                bound.fire_external(take, key, 0).unwrap();
+                open.push(key);
+            }
+            RestoreOp::Fail(which) | RestoreOp::Commit(which) => {
+                if open.is_empty() {
+                    continue;
+                }
+                let key = open.remove(which % open.len());
+                if matches!(op, RestoreOp::Commit(_)) {
+                    committed.insert(held_token(bound.store(), key));
+                    bound.fire_external(commit, key, 0).unwrap();
+                } else {
+                    bound.fire_external(fail, key, 0).unwrap();
+                }
+            }
+        }
+        bound.settle(0).unwrap();
+        let held: BTreeSet<u32> = open.iter().map(|k| held_token(bound.store(), *k)).collect();
+        let expected: Vec<u32> = (1..=written)
+            .filter(|t| !held.contains(t) && !committed.contains(t))
+            .collect();
+        let Content::Tokens(feed) = content(bound.store(), (FEED, FEED_KEY)) else {
+            unreachable!()
+        };
+        prop_assert_eq!(
+            &feed,
+            &expected,
+            "the feed after {:?}; open takes hold {:?}",
+            op,
+            held
+        );
+    }
+    Ok(())
+}
+
+fn held_token<S: Store<TestKinds>>(store: &S, key: u8) -> u32 {
+    match store.row(&RUNNING, &key) {
+        RowView::Tokens(t) => *t[0],
+        RowView::Count(_) => unreachable!("Running is a token place"),
     }
 }

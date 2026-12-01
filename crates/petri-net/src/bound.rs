@@ -35,8 +35,10 @@ pub enum WhyNot<P, Key> {
         arc: usize,
     },
     OutputFull(P, Key),
-    /// A move to the front of a row whose place is not Fifo.
-    FrontNotFifo(P),
+    /// An index move into a row whose place is not Fifo.
+    IndexNotFifo(P),
+    /// An index move past the end of its Fifo row.
+    IndexPastRow(P, Key),
 }
 
 /// What an evaluation looked at, so a cache knows when to look again.
@@ -47,7 +49,8 @@ pub struct Footprint<P: Ord, Key: Ord, R> {
     pub rows: BTreeMap<(P, Key), R>,
     /// Places the bind listed the keys of.
     pub scans: BTreeSet<P>,
-    /// Output rows whose discipline can refuse (Single, Counted).
+    /// Output rows that can refuse: Single and Counted rows, and Fifo rows an
+    /// index move lands in.
     pub outputs: BTreeMap<(P, Key), R>,
 }
 
@@ -191,7 +194,7 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
             return (Err(WhyNot::BindDeclined), fp);
         };
         let mut moved = vec![false; consumes.len()];
-        let mut sizes: BTreeMap<(K::Place, K::Key), usize> = BTreeMap::new();
+        let mut outputs_into: BTreeMap<(K::Place, K::Key), usize> = BTreeMap::new();
         for (p, k, out) in &fire.outputs {
             if !tr.produces.contains(p) {
                 return (Err(WhyNot::ProducesUndeclared(p.clone())), fp);
@@ -204,8 +207,10 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
                 Out::New(_) | Out::Moved { .. } if discipline.is_counted() => {
                     return (Err(WhyNot::OutputKind(p.clone())), fp);
                 }
-                Out::Moved { at: At::Front, .. } if discipline != Discipline::Fifo => {
-                    return (Err(WhyNot::FrontNotFifo(p.clone())), fp);
+                Out::Moved {
+                    at: At::Index(_), ..
+                } if discipline != Discipline::Fifo => {
+                    return (Err(WhyNot::IndexNotFifo(p.clone())), fp);
                 }
                 Out::Moved { from: i, .. } => {
                     assert!(
@@ -223,19 +228,31 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
                 _ => {}
             }
             let max = match discipline {
-                Discipline::Single => 1,
-                Discipline::Counted { size } => size as usize,
-                Discipline::Register | Discipline::Fifo => continue,
+                Discipline::Single => Some(1),
+                Discipline::Counted { size } => Some(size as usize),
+                Discipline::Fifo => None,
+                Discipline::Register => continue,
             };
             let row = (p.clone(), k.clone());
-            fp.outputs.insert(row.clone(), store.row_stamp(p, k));
-            let len = sizes.entry(row.clone()).or_insert_with(|| {
-                store.row(p, k).len() - consumes.iter().filter(|c| **c == row).count()
-            });
-            *len += 1;
-            if *len > max {
-                return (Err(WhyNot::OutputFull(p.clone(), k.clone())), fp);
+            let index = match out {
+                Out::Moved {
+                    at: At::Index(i), ..
+                } => Some(*i),
+                _ => None,
+            };
+            let added = outputs_into.entry(row.clone()).or_insert(0);
+            if max.is_some() || index.is_some() {
+                fp.outputs.insert(row.clone(), store.row_stamp(p, k));
+                let consumed = consumes.iter().filter(|c| **c == row).count();
+                let len = store.row(p, k).len() - consumed + *added;
+                if index.is_some_and(|i| i > len) {
+                    return (Err(WhyNot::IndexPastRow(p.clone(), k.clone())), fp);
+                }
+                if max.is_some_and(|max| len + 1 > max) {
+                    return (Err(WhyNot::OutputFull(p.clone(), k.clone())), fp);
+                }
             }
+            *added += 1;
         }
         (Ok(fire), fp)
     }

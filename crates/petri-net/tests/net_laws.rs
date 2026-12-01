@@ -1,8 +1,11 @@
 use petri_net::MemStore;
+use petri_net::testkit::RestoreOp;
 use petri_net::testkit::TestKinds;
 use petri_net::testkit::arb_net_case;
+use petri_net::testkit::arb_restore_ops;
 use petri_net::testkit::check_atomicity;
 use petri_net::testkit::check_footprint;
+use petri_net::testkit::check_restore_order;
 use petri_net::testkit::check_settle_laws;
 use petri_net::testkit::take_fifo_moves_into_non_empty;
 use proptest::prelude::*;
@@ -31,10 +34,29 @@ proptest! {
     fn settle_is_level_dead_crash_safe_and_deterministic(case in arb_net_case()) {
         check_settle_laws(mem, &case)?;
     }
+
+    #[test]
+    fn failed_takes_from_one_fifo_row_restore_in_write_order(ops in arb_restore_ops()) {
+        for fixed in restore_examples() {
+            check_restore_order(mem, &fixed)?;
+        }
+        check_restore_order(mem, &ops)?;
+    }
 }
 
-/// The atomicity law proves little for Front unless drawn nets move tokens
-/// into Fifo rows that already hold tokens, both to the front and the back.
+/// Two takes from one row fail older first, then a newer write lands between
+/// two takes' fails.
+fn restore_examples() -> [Vec<RestoreOp>; 2] {
+    use RestoreOp::*;
+    [
+        vec![Write, Write, Take, Take, Fail(0), Fail(0)],
+        vec![Write, Write, Take, Take, Fail(1), Write, Fail(0)],
+    ]
+}
+
+/// The atomicity law proves little for index moves unless drawn nets move
+/// tokens into Fifo rows that already hold tokens, both by index and to the
+/// back.
 #[test]
 fn the_generator_moves_into_non_empty_fifo_rows() {
     let config = Config {
@@ -49,7 +71,7 @@ fn the_generator_moves_into_non_empty_fifo_rows() {
     runner
         .run(&arb_net_case(), |case| check_atomicity(mem, &case))
         .unwrap();
-    let (front, back) = take_fifo_moves_into_non_empty();
-    eprintln!("moves into non-empty Fifo rows: front {front}, back {back}");
-    assert!(front > 0 && back > 0, "front {front}, back {back}");
+    let (index, back) = take_fifo_moves_into_non_empty();
+    eprintln!("moves into non-empty Fifo rows: index {index}, back {back}");
+    assert!(index > 0 && back > 0, "index {index}, back {back}");
 }
