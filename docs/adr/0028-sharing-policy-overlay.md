@@ -3,7 +3,7 @@
 **Status:** Accepted 2026-07-20 (Martin), following adversarial senior review
 (ENDORSE-WITH-AMENDMENTS; review artifact: orchestrator session 2026-07-20,
 `sharing-synthesis-fable-review.md`).
-**Amended 2026-11-22:** D5 and §9 (threat model). **Amended 2026-12-02:** D1
+**Amended 2026-11-22:** D5 and §9 (threat model). **Amended 2026-12-01:** D1
 (a placement picker crossing is deliberate; holon-work #1650, OPSURF10).
 **Amends:** ADR 0003 (all-in-LoroTree) — formally reopened for the multi-container
 shape; casualties named in §7.
@@ -113,8 +113,8 @@ the owner side.
 - **C2 — directional alignment invariant as keystone oracle, red-first**, in
   the H3 form (never over-approximate audience), before share code lands.
 - **C3 — fail-closed boundary classification.** Every structural op declares
-  its boundary behavior; unclassified ops cannot ship (precedent: mandatory
-  `MenuExposure`).
+  its boundary behavior; unclassified ops cannot ship (precedent: the entry-kind
+  trait bound of ADR 0031 UT2).
 - **C4 — two-peer offline move-storm keystone, red-first**, gating the device
   sync fast path itself. Includes undo-across-a-crossing-then-merge cases.
   Sharpest justification: prod has cycle prevention + detection but **no repair

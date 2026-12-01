@@ -331,9 +331,9 @@ arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #165
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
 
-Hiding an operation needed a hand-set `menu_exposure` mark, so a phone surface showed
-a hand-picked list and share operations were hidden. The parameter types could not
-replace the mark because the macro erased them to strings.
+Hiding an operation needs a hand-set `menu_exposure` mark, so a phone surface shows
+a hand-picked list and share operations are hidden. The parameter types cannot
+replace the mark because the macro erases them to strings.
 
 - **UT1 — membership is derived.** An operation is on a general surface (slash menu,
   action bar, radial menu, command palette, MCP) when it is a user action and every
@@ -366,9 +366,9 @@ replace the mark because the macro erased them to strings.
 - **UT5 — undo before confirm.** Block deletes become reversible. Consent remains for
   effects that leave the device: audience growth, secrets, device-key replacement,
   share revocation. Undo of a share is unshare plus the ADR 0028 D3 disclosure
-  (OPSURF11). Ingest stays outside consent; the ADR 0028 crossing log covers it
-  (OPSURF12). `Secret<T>` is a redacted type and a handle in the net: never in
-  token content, the marking, logs or an MCP read.
+  (OPSURF11). Ingest stays outside consent; the ADR 0028 crossing log and the
+  directional-alignment oracle cover it (OPSURF12). `Secret<T>` is a redacted type
+  and a handle in the net: never in token content, the marking, logs or an MCP read.
 - **UT6 — the Rust type gives the arc kind.** `T` by value takes, `&mut T` holds
   (takes and puts back when the firing ends), `&T` reads, the returned or `Ok` value
   puts. A newtype or `#[place]` names the place when two places hold one type. The

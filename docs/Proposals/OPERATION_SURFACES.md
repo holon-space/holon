@@ -25,28 +25,36 @@ Constraints:
 
 ## Current state (what this replaces)
 
+Line numbers refer to the base commit 7fc32bbd.
+
 - `MenuExposure` on every `OperationDescriptor` decides membership per surface
   (`Listed { SurfaceSet { slash_menu, action_bar } }`, `PickerBacked`,
   `NotListed { … }`). A missing mark is `NotListed(ProviderDefault)`: hidden
-  everywhere (crates/holon-api/src/render_types.rs, `MenuExposure`;
-  crates/holon-macros/src/operations_trait.rs).
+  everywhere (crates/holon-api/src/render_types.rs:213 `MenuExposure`, :238
+  `SurfaceSet`, :290 `ProviderDefault`; macro sites
+  crates/holon-macros/src/operations_trait.rs:2137,2142).
 - The mobile action bar shows only ops marked `action_bar`
-  (crates/holon-frontend/src/value_fns/ops_of.rs).
+  (crates/holon-frontend/src/value_fns/ops_of.rs:58-71,108).
 - Three separate collectors fill missing arguments: the slash-menu entity
-  search (crates/holon-frontend/src/command_provider.rs), the GPUI
-  `ParamCollector` (crates/holon-frontend/src/param_collection.rs), and the
+  search (crates/holon-frontend/src/command_provider.rs:620), the GPUI
+  `ParamCollector` (crates/holon-frontend/src/param_collection.rs:65), and the
   Flutter gesture param providers ([GESTURE_PARAM_PROVIDERS.md](GESTURE_PARAM_PROVIDERS.md)).
 - The context fills parameters by NAME (`ParamMapping { from, provides }`,
-  crates/holon-api/src/render_types.rs; `find_operations` in
-  crates/holon-core/src/traits.rs).
+  crates/holon-api/src/render_types.rs:689; `find_operations` in
+  crates/holon-core/src/traits.rs:124-141).
 - The macro erases `String`, `Value`, `DateTime` and `StorageEntity` into
-  `TypeHint::String`, so a closed set such as the share `retention`
-  ("full" / "none") cannot offer its choices.
-- Share operations are hidden; the desktop reaches them through hand-made UI
-  (frontends/gpui/src/share_ui.rs).
-- Irreversible deletes are on the slash menu without a confirm step.
+  `TypeHint::String` (crates/holon-macros/src/operations_trait.rs:2064-2083),
+  so a closed set such as the share `retention` cannot offer its choices. The
+  parser accepts only "none" today; it refuses "full" and "since"
+  (crates/holon-loro/src/loro_share_backend.rs:1745). `Retention` holds only
+  the values the parser accepts.
+- Share operations are hidden: they carry no mark
+  (crates/holon-loro/src/loro_share_backend.rs:205-239); the desktop reaches
+  them through hand-made UI (frontends/gpui/src/share_ui.rs:312).
+- Irreversible deletes are on the slash menu without a confirm step
+  (crates/holon-core/src/traits.rs:2858,2866).
 - Irreversibility is known only after the run (`UndoAction::DeclaredIrreversible`
-  in the result, crates/holon-core/src/traits.rs).
+  in the result, crates/holon-core/src/traits.rs:302).
 
 A source-level classification of the whole catalog refuted the first idea
 "membership is derivable from parameter types alone": with erased types, a
@@ -71,10 +79,13 @@ A surface decides only ORDER and DENSITY (section 6), never membership.
 
 Parameters and results are ordinary domain types. Tests call the methods
 directly. The Petri net appears only in the lowered transition that the macro
-emits beside the method, never in the signature.
+emits beside the method, never in the signature. The delete is reversible
+(OPSURF7); its consent covers only the shares the delete ends. Where the
+subject of an operation with a plan parameter lives is open (OPSURF16, see
+"Open questions").
 
 ```rust
-#[consent(irreversible, "Children cannot be restored")]
+#[consent(ends_shares, "Shares inside the subtree end for their recipients")]
 async fn delete_subtree(&self, plan: DeletePlan) -> Result<OperationResult>;
 async fn move_block(&self, id: BlockId, to: Placement) -> Result<OperationResult>;
 async fn share_subtree(&self, id: BlockId, retention: Retention) -> Result<Secret<ShareTicket>>;
@@ -154,7 +165,7 @@ guard, evaluated per candidate.
 
 - Default order: the nearest `TargetScope` first (Block, then Page, then
   Global), then usage frequency on this device. Counts stay on the device;
-  pins and the stored order sync (OPSURF13).
+  pins sync (OPSURF13).
 - The user can pin and reorder; the order is stored as data.
 - The end of a small surface (phone action bar, radial menu) opens the full
   command palette, so every operation stays reachable.
@@ -232,15 +243,40 @@ guard, evaluated per candidate.
 - `MenuExposure`, `SurfaceSet`, `NonMenuSurface` in
   crates/holon-api/src/render_types.rs: DELETE; their fail-closed property
   moves to the entry-kind trait bound.
-- Hand-built `SurfaceSet` literals in tests (crates/holon-core/src/type_write_rule.rs,
-  crates/holon-frontend/src/command_provider.rs, focus_path.rs, input_trigger.rs):
-  DELETE with the type.
+- Hand-built `OperationDescriptor`s in PRODUCTION code. Each one decides
+  membership per surface by hand, and some bind parameters by hand. DERIVE:
+  each becomes a macro-declared operation, its membership derived (UT1), its
+  hand bindings replaced by role types (UT3):
+  - crates/holon/src/navigation/provider.rs:163,196,229 (go back, go
+    forward, go home: action bar only, `region` bound by
+    hand; the region becomes a context role of the bar);
+  - crates/holon/src/core/sql_operation_provider.rs:3274 (`cycle_task_state`);
+  - crates/holon/src/api/operation_engine.rs:3795 (`convert_block_to_page`,
+    hand `ParamMapping` from `id` to `target`; the subject rule replaces it);
+  - crates/holon-core/src/type_write_rule.rs:467 (`crud_descriptors`, the
+    CRUD `delete`), and its `menu_exposure: internal()` marks at :420, :440,
+    :494, :533 (internal CRUD ops are not user actions, UT1).
+- Hand-built `SurfaceSet` literals in TESTS: DELETE with the type; each test
+  builds its descriptor through the derived path:
+  crates/holon-frontend/src/command_provider.rs:654,868,
+  crates/holon-frontend/src/focus_path.rs:1436,1530,
+  crates/holon-frontend/src/input_trigger.rs:401,
+  crates/holon-frontend/src/reactive_view_model.rs:2591,
+  crates/holon-integration-tests/src/pbt/reference_domain_state.rs:358,
+  crates/holon/tests/e2e_backend_engine_test.rs:146,
+  frontends/gpui/tests/popup_row_click_windowed.rs:65,
+  frontends/gpui/tests/slash_command_text_hidden_windowed.rs:59.
+- The macro's own `SurfaceSet` emission
+  (crates/holon-macros/src/operations_trait.rs:2137,2142): DELETE with the type.
 - The action-bar filter in crates/holon-frontend/src/value_fns/ops_of.rs:
   DERIVE from membership plus the order rule.
 - `ParamMapping`: DELETE; role types replace it.
 - `TransitionDescriptor.irreversible` and `user_gesture_only_ops`: DELETE;
   consent plans and gesture-only types replace them.
 - frontends/gpui/src/share_ui.rs: DELETE; the general surfaces render share.
+- `op_button` (crates/holon-frontend/src/shadow_builders/op_button.rs:19,
+  frontends/gpui/src/render/builders/op_button.rs:71): KEEP as a renderer; it
+  fires the operation and shows the asks from the one ask model.
 - `ParamCollector`, the slash-menu param phase, the Flutter param providers:
   KEEP as renderers of the one ask model.
 - `BoundaryBehavior`: KEEP; widens-audience consent reads it.
@@ -257,12 +293,28 @@ guard, evaluated per candidate.
 - **OPSURF12 — org import into a shared subtree.** Ingest stays outside
   consent. The ADR 0028 crossing log and the directional-alignment oracle
   cover it; a file edit can widen an audience without a confirm, logged.
-- **OPSURF13 — usage counts.** Per device. Pins and the stored order sync.
+- **OPSURF13 — usage counts.** Per device. Pins sync; counts do not.
 - **OPSURF14 — "is a user action".** A declared closed set until the writer
   family (ingest, device sync, UI/MCP, migration) is built; derive it then.
 - **OPSURF15 — share operations.** `share_subtree`, `accept_shared_subtree`
   and `unshare` move from the `tree` entity to the block entity, so the
   focused block is the subject.
+
+## Open questions
+
+- **OPSURF16 — the subject of an operation with a plan parameter.** UT3 says
+  the subject is the operation's entity id parameter, and UT2 says every
+  parameter type has an entry kind. `delete_subtree(&self, plan: DeletePlan)`
+  has no entity id parameter, and `DeletePlan` has no entry kind. The same
+  holds for share, revoke and device-key replacement. Both options give plan
+  types a new entry kind CONFIRM: the operation's plan function builds the
+  plan from the other arguments, the surface shows it, the person confirms it.
+  - (a) A subject parameter beside the plan:
+    `delete_subtree(&self, id: BlockId, plan: DeletePlan)`. The plan lists
+    only what is lost and which shares end; it holds no copy of `id`.
+    Recommended: the subject rule stays one rule.
+  - (b) The plan carries the subject; the descriptor finds the subject inside
+    the plan type. A second subject rule, only for consent operations.
 
 ## Experiments before implementation
 
