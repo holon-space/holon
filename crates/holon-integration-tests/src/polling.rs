@@ -99,6 +99,26 @@ where
     }
 }
 
+/// Wait until `reached()` holds or `task` ends, probing once and again after
+/// each `wake` and at the task's end. `Some` holds the task's output when it
+/// ended first.
+pub async fn until_woken_or_joined<T>(
+    wake: &mut Wake,
+    task: &mut tokio::task::JoinHandle<T>,
+    mut reached: impl FnMut() -> bool,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    loop {
+        let woken = wake();
+        if reached() {
+            return None;
+        }
+        tokio::select! {
+            joined = &mut *task => return Some(joined),
+            () = woken => {}
+        }
+    }
+}
+
 /// Wakes on each change of a watch: the engine's progress, the write-back
 /// net's change counter, an integration's sync health.
 pub fn watch_wake<T: Send + Sync + 'static>(rx: tokio::sync::watch::Receiver<T>) -> Wake {
@@ -389,6 +409,124 @@ mod tests {
             changes in proptest::collection::vec(moment(), 0..6),
         ) {
             each_change_wakes_once(source, changes)?;
+        }
+    }
+
+    /// A task that moves a watch after each of `moves` (ms after the move
+    /// before), sets the target after move `reached_at`, and ends `gap` ms
+    /// after its last move.
+    #[derive(Debug, Clone)]
+    struct Run {
+        moves: Vec<u64>,
+        reached_at: Option<usize>,
+        gap: u64,
+    }
+
+    fn run() -> impl Strategy<Value = Run> {
+        (proptest::collection::vec(0u64..2_000, 0..5), 0u64..2_000)
+            .prop_flat_map(|(moves, gap)| {
+                let len = moves.len();
+                let reached_at = if len == 0 {
+                    Just(None).boxed()
+                } else {
+                    proptest::option::of(0..len).boxed()
+                };
+                (Just(moves), reached_at, Just(gap))
+            })
+            .prop_map(|(moves, reached_at, gap)| Run {
+                moves,
+                reached_at,
+                gap,
+            })
+    }
+
+    /// The wait returns at the first of the target and the task's end, at
+    /// the clock time that event happened, whatever wakes came before it.
+    fn the_wait_ends_on_the_first_event(run: Run) -> Result<(), TestCaseError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (ended, took) = rt.block_on({
+            let run = run.clone();
+            async move {
+                let (tx, rx) = tokio::sync::watch::channel(0usize);
+                // The source outlives the task, as the engine outlives a write.
+                let tx = std::sync::Arc::new(tx);
+                let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut task = tokio::spawn({
+                    let reached = reached.clone();
+                    let tx = tx.clone();
+                    async move {
+                        for (n, ms) in run.moves.iter().enumerate() {
+                            tokio::time::sleep(Duration::from_millis(*ms)).await;
+                            if run.reached_at == Some(n) {
+                                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            tx.send_replace(n + 1);
+                        }
+                        tokio::time::sleep(Duration::from_millis(run.gap)).await;
+                        "ended"
+                    }
+                });
+                let started = tokio::time::Instant::now();
+                let ended = tokio::time::timeout(
+                    Duration::from_secs(3_600),
+                    until_woken_or_joined(&mut watch_wake(rx), &mut task, || {
+                        reached.load(std::sync::atomic::Ordering::SeqCst)
+                    }),
+                )
+                .await
+                .map(|joined| joined.map(|output| output.expect("the task does not panic")));
+                (ended, started.elapsed())
+            }
+        });
+        let (expected, at) = match run.reached_at {
+            Some(n) => (None, run.moves[..=n].iter().sum::<u64>()),
+            None => (Some("ended"), run.moves.iter().sum::<u64>() + run.gap),
+        };
+        prop_assert_eq!(ended.map_err(|_| "the wait hung"), Ok(expected));
+        prop_assert_eq!(took, Duration::from_millis(at));
+        Ok(())
+    }
+
+    fn fixed_run_examples() -> Vec<Run> {
+        vec![
+            Run {
+                moves: vec![10],
+                reached_at: None,
+                gap: 200,
+            },
+            Run {
+                moves: vec![],
+                reached_at: None,
+                gap: 0,
+            },
+            Run {
+                moves: vec![5, 5],
+                reached_at: Some(0),
+                gap: 100,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_wait_ends_on_the_first_event_for_the_fixed_examples() {
+        for run in fixed_run_examples() {
+            the_wait_ends_on_the_first_event(run.clone())
+                .unwrap_or_else(|e| panic!("{run:?}: {e}"));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+        /// A task that ends after its last wake still ends the wait: the
+        /// task's end is an event of the wait, not a state it may miss.
+        #[test]
+        fn the_wait_ends_on_the_target_or_the_task_end_never_later(run in run()) {
+            the_wait_ends_on_the_first_event(run)?;
         }
     }
 }

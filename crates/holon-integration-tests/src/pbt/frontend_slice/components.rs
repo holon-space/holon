@@ -9851,28 +9851,40 @@ impl holon_pbt_core::capabilities::SutShapeEdit for HeadlessFrontendComponent {
         .await
         .expect("[SutShapeEdit::apply_held_shape_pair] the first write never parked");
         let waiting_before = engine.admission().census().waiting;
-        let second = spawn(second);
-        let mut wake = self.store_wake();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let woken = wake();
-                if second.is_finished() || engine.admission().census().waiting != waiting_before {
-                    break;
-                }
-                woken.await;
-            }
-        })
+        let mut second = spawn(second);
+        let second_joined = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::polling::until_woken_or_joined(&mut self.store_wake(), &mut second, || {
+                engine.admission().census().waiting != waiting_before
+            }),
+        )
         .await
-        .expect(
-            "[SutShapeEdit::apply_held_shape_pair] the second write neither waited nor finished",
-        );
+        .unwrap_or_else(|_| {
+            let census = engine.admission().census();
+            panic!(
+                "[SutShapeEdit::apply_held_shape_pair] the second write neither waited nor \
+                 finished: census waiting {} (before {waiting_before}), released {}; parked \
+                 runs {:?}",
+                census.waiting,
+                census.released,
+                hold.parked_names()
+            )
+        });
         hold.release(1, Duration::from_secs(10))
             .await
             .unwrap_or_else(|e| panic!("[SutShapeEdit::apply_held_shape_pair] {e:#}"));
-        for write in [first, second] {
-            let outcome = tokio::time::timeout(Duration::from_secs(30), write)
+        let joined = |write| async move {
+            tokio::time::timeout(Duration::from_secs(30), write)
                 .await
                 .expect("[SutShapeEdit::apply_held_shape_pair] a write never finished")
+        };
+        let first = joined(first).await;
+        let second = match second_joined {
+            Some(second) => second,
+            None => joined(second).await,
+        };
+        for outcome in [first, second] {
+            let outcome = outcome
                 .expect("[SutShapeEdit::apply_held_shape_pair] a write's task panicked")
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"));
