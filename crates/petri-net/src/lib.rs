@@ -17,6 +17,7 @@ use std::fmt::Debug;
 mod bound;
 mod mem;
 mod net;
+mod plan;
 mod store;
 mod view;
 
@@ -42,6 +43,10 @@ pub use net::NetBuilder;
 pub use net::Transition;
 pub use net::TransitionId;
 pub use net::Trigger;
+pub use plan::Plan;
+pub use plan::PlanResult;
+pub use plan::Row;
+pub use plan::Unfillable;
 pub use store::Applied;
 pub use store::RowView;
 pub use store::Store;

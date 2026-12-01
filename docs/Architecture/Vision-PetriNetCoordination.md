@@ -167,8 +167,10 @@ step becomes a task block through the dispatcher (an effect, ADR 0024
 (ADR 0034). The recipe transition can come from a `.cook` file: its
 ingredients are the input arcs.
 
-Not built: recipe transitions, pantry places, a calendar place, and the pull
-itself.
+Not built: recipe transitions, pantry places, a calendar place. The pull
+itself is built in L0 as `Bound::plan` (crates/petri-net/src/plan.rs), without
+`Failed` tokens, generations and the ADR 0017 ranking; this example is one of
+its fixed test cases (crates/petri-net/tests/plan_laws.rs).
 
 ### 2.5 Time
 

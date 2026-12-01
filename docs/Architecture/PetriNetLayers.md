@@ -129,6 +129,14 @@ Constraints:
 - **Analysis.** Structural analysis over the declared arcs: conflicts, cycles,
   the self-feed check (ADR 0032 §9.3).
 - **Why-not.** Structural: which arc or bind blocks a pair.
+- **Pull.** `Bound::plan(goal, key)` chains backward from a goal pair over
+  the arcs and the marking and changes nothing. It returns the steps in
+  firing order with the external steps as the frontier, or an `Unfillable`
+  with the path: no producer (an environment place), a cycle, every producer
+  failed, or a marked inhibitor row. Structural: binds are not evaluated; a
+  producer fires at the needed row's key; a need takes one token; the first
+  producer whose needs solve wins, in priority, then declaration order.
+  Vision-PetriNetCoordination.md §2.
 - **Not in L0:** time, effects, failure, retry, undo, answers, token classes,
   record fields, conditions.
 

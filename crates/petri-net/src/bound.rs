@@ -135,6 +135,10 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
         self.store
     }
 
+    pub(crate) fn net(&self) -> &Net<K> {
+        self.net
+    }
+
     pub fn enabled(
         &self,
         t: TransitionId,

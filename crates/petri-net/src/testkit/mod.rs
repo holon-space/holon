@@ -3,6 +3,7 @@
 
 mod laws;
 mod nets;
+mod plan_laws;
 mod store_laws;
 
 pub use laws::Recording;
@@ -17,10 +18,15 @@ pub use nets::Guard;
 pub use nets::NetCase;
 pub use nets::NetSpec;
 pub use nets::OutS;
+pub use nets::PlanCase;
 pub use nets::SETTLE_BOUND;
 pub use nets::TSpec;
 pub use nets::arb_net_case;
 pub use nets::arb_net_spec;
+pub use nets::arb_plan_case;
+pub use plan_laws::check_plan_case;
+pub use plan_laws::check_plan_laws;
+pub use plan_laws::take_completeness_hits;
 use proptest::prelude::*;
 pub use store_laws::StoreOp;
 pub use store_laws::arb_store_case;

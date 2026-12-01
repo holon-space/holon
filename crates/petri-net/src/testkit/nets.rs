@@ -222,11 +222,17 @@ fn sum_of(row: Option<RowView<'_, TestKinds>>) -> u64 {
 
 impl NetSpec {
     pub fn build(&self) -> Net<TestKinds> {
+        self.build_with_writers(true)
+    }
+
+    /// Without writers, places that only the drawn transitions produce, or
+    /// none, stay hard to fill.
+    pub fn build_with_writers(&self, writers: bool) -> Net<TestKinds> {
         let mut b = NetBuilder::default();
         for &(p, d) in &self.places {
             b.place(p, d);
         }
-        for &(p, d) in &self.places {
+        for &(p, d) in self.places.iter().filter(|_| writers) {
             b.transition(Transition {
                 name: format!("write{p}"),
                 trigger: Trigger::External,
@@ -301,4 +307,52 @@ impl NetSpec {
             .chain(generated.map(|(i, _)| TransitionId(n + i)))
             .collect()
     }
+}
+
+/// A goal pair over a drawn net and marking.
+#[derive(Clone, Debug)]
+pub struct PlanCase {
+    pub net: NetSpec,
+    pub writers: bool,
+    /// Tokens (Counted: units) per row, capped by the discipline when seeded.
+    pub marking: Vec<((u8, u8), u32)>,
+    /// An index into the built net's transitions (modulo).
+    pub goal: usize,
+    pub key: u8,
+}
+
+/// Each place in at most one need slot (consume or same-key read) of the
+/// whole net, every consume at its own key: no two needs share a row.
+fn without_contention(mut net: NetSpec) -> NetSpec {
+    let mut used = BTreeSet::new();
+    for t in &mut net.transitions {
+        t.consumes.retain(|a| used.insert(a.0));
+        for a in &mut t.consumes {
+            a.1 = None;
+        }
+        t.same_key_reads.retain(|p| used.insert(*p));
+        if t.trigger == Trigger::Auto && t.consumes.is_empty() && t.same_key_reads.is_empty() {
+            t.trigger = Trigger::External;
+        }
+    }
+    net
+}
+
+pub fn arb_plan_case() -> impl Strategy<Value = PlanCase> {
+    let net = (arb_net_spec(), any::<bool>())
+        .prop_map(|(net, free)| if free { without_contention(net) } else { net });
+    let marking = prop::collection::vec(((0u8..4, 0..KEYS), 1u32..=2), 0..=4);
+    (net, any::<bool>(), marking, 0usize..16, 0..KEYS).prop_map(
+        |(net, writers, marking, goal, key)| {
+            let n = net.places.len() as u8;
+            let marking = marking.into_iter().filter(|((p, _), _)| *p < n).collect();
+            PlanCase {
+                net,
+                writers,
+                marking,
+                goal,
+                key,
+            }
+        },
+    )
 }
