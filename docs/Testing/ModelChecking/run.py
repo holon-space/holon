@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -623,6 +624,15 @@ def check_work_runtime(jar, out, numbers):
     return mismatches
 
 
+def canon():
+    """The justfile's CANON build options: every compiling call takes them, so the gate builds one unit set."""
+    done = subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--evaluate", "CANON"],
+                          capture_output=True, text=True)
+    if done.returncode != 0 or not done.stdout.strip():
+        raise ToolError(f"just --evaluate CANON: exit {done.returncode}: {done.stderr.strip()}")
+    return shlex.split(done.stdout)
+
+
 def cargo(args, log, env_extra=None):
     """Runs cargo in this repository; a failure is a ToolError naming the log."""
     cmd = ["nice", "cargo", *args]
@@ -638,7 +648,7 @@ def cargo(args, log, env_extra=None):
 def generator(out):
     """The built net-to-TLA+ generator of this repository."""
     log = out / "generator-build.log"
-    cargo(["build", "--locked", "-j", "2", "-p", "petri-workflow", "--example", "net_to_tla"], log)
+    cargo(["build", "--locked", "-j", "2", *canon(), "--example", "net_to_tla"], log)
     target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
     return (REPO / target / "debug/examples/net_to_tla").resolve()
 
@@ -655,7 +665,7 @@ def derive_generator_inputs():
         return done.stdout
 
     meta = json.loads(run_cargo("metadata", "--format-version", "1", "--locked"))
-    built = run_cargo("build", "--locked", "-j", "2", "-p", "petri-workflow", "--example", "net_to_tla",
+    built = run_cargo("build", "--locked", "-j", "2", *canon(), "--example", "net_to_tla",
                       "--test", "net_to_tla", "--message-format=json")
     dep_infos = [Path(m["executable"]).with_suffix(".d") for m in map(json.loads, built.splitlines())
                  if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "net_to_tla"
@@ -742,7 +752,7 @@ def check_generator_pbt(jar, out):
     """The drawn-net property of the generator: SANY parses every module or the
     generator names what it cannot express."""
     log = out / "generator-pbt.log"
-    cargo(["test", "--locked", "-j", "2", "-p", "petri-workflow", "--test", "net_to_tla", "--", "--include-ignored",
+    cargo(["test", "--locked", "-j", "2", *canon(), "--test", "net_to_tla", "--", "--include-ignored",
            "--test-threads", "2", "--nocapture"], log, {"TLA2TOOLS_JAR": str(jar.resolve())})
     print(f"generator PBT: passed, log {log}", flush=True)
 

@@ -497,6 +497,28 @@ def test_every_file_cargo_reads_by_name_runs_the_drift_check_present_or_absent()
     assert not wrong, f"(path, present, expected, exit, output) of files that run the wrong check: {wrong}"
 
 
+def unusable_canon_justfiles():
+    """Every justfile whose CANON gives no build options: empty, blank, absent, unparsable."""
+    yield "empty", 'CANON := ""\n'
+    yield "blank", 'CANON := "  \\t "\n'
+    yield "absent", 'OTHER := "--workspace"\n'
+    yield "unparsable", 'CANON := \n'
+
+
+def test_a_justfile_without_build_options_is_a_tool_error():
+    run = load_run()
+    accepted = []
+    for name, text in unusable_canon_justfiles():
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "justfile").write_text(text)
+            run.REPO = Path(tmp)
+            try:
+                accepted.append((name, run.canon()))
+            except run.ToolError:
+                pass
+    assert not accepted, f"justfiles whose CANON gave build options: {accepted}"
+
+
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
 NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
 
