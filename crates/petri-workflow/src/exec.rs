@@ -1741,11 +1741,20 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         if self.fifo.contains(place) {
             return;
         }
-        let rows: Vec<(Place, Subject)> = self
-            .owned
-            .iter()
-            .flat_map(|h| self.store.keys(h).into_iter().map(move |k| (h.clone(), k)))
-            .collect();
+        let all_keys = |h: &Place| {
+            let h = h.clone();
+            self.store.keys(&h).into_iter().map(move |k| (h.clone(), k))
+        };
+        // A Running row holds the spans of its key's subject; a Parked marker
+        // sits in a row keyed by its occurrence and names its subject.
+        let rows: BTreeSet<(Place, Subject)> = if self.pools.contains_key(place) {
+            self.owned.iter().flat_map(all_keys).collect()
+        } else {
+            let in_rows = self.owned.iter().map(|h| (h.clone(), subject.clone()));
+            in_rows
+                .chain(all_keys(&Place::new(OUTCOME_UNKNOWN)))
+                .collect()
+        };
         for (h, k) in rows {
             let mut row: Vec<Token<V>> = self.row(&h, &k).cloned().collect();
             let mut changed = BTreeSet::new();
@@ -1770,7 +1779,10 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
                 let out = if changed.contains(&i) {
                     Out::New(t)
                 } else {
-                    Out::Moved { from: i, at: At::Back }
+                    Out::Moved {
+                        from: i,
+                        at: At::Back,
+                    }
                 };
                 (h.clone(), k.clone(), out)
             });
@@ -4349,7 +4361,9 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         for span in self.spans(subject) {
             for token in &span.tokens {
                 let from = span.held.iter();
-                let Some(e) = from.into_iter().find(|e| &e.place == place && e.token == token.id)
+                let Some(e) = from
+                    .into_iter()
+                    .find(|e| &e.place == place && e.token == token.id)
                 else {
                     continue;
                 };
@@ -4480,8 +4494,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             };
             for s in self.tokens.subjects(&answered) {
                 for p in &t.consumes {
-                    let Some(take) = self.front_taker(p, &s).filter(|h| h.parked)
-                    else {
+                    let Some(take) = self.front_taker(p, &s).filter(|h| h.parked) else {
                         continue;
                     };
                     let reader_occurrence =

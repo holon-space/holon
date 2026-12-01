@@ -22,14 +22,16 @@ pub enum MemRowStamp {
     Count(u32),
 }
 
-type TokenRows<K> =
-    BTreeMap<(<K as Kinds>::Place, <K as Kinds>::Key), VecDeque<(<K as Kinds>::Token, MemStamp)>>;
+/// Rows grouped by place, so the keys of one place are found without a scan
+/// of every row.
+type Rows<K, R> = BTreeMap<<K as Kinds>::Place, BTreeMap<<K as Kinds>::Key, R>>;
+type TokenRows<K> = Rows<K, VecDeque<(<K as Kinds>::Token, MemStamp)>>;
 
 /// The marking in memory. Rows that become empty are removed: no tombstones.
 pub struct MemStore<K: Kinds> {
     places: BTreeMap<K::Place, Discipline>,
     tokens: TokenRows<K>,
-    counts: BTreeMap<(K::Place, K::Key), u32>,
+    counts: Rows<K, u32>,
     seed: u64,
     issued: u64,
 }
@@ -71,7 +73,12 @@ impl<K: Kinds> MemStore<K> {
             at == At::Back || discipline == Discipline::Fifo,
             "an index move into the non-Fifo place {place:?}"
         );
-        let row = self.tokens.entry((place, key)).or_default();
+        let row = self
+            .tokens
+            .entry(place)
+            .or_default()
+            .entry(key)
+            .or_default();
         match discipline {
             Discipline::Single => {
                 assert!(row.is_empty(), "produce into a full Single row");
@@ -91,6 +98,15 @@ impl<K: Kinds> MemStore<K> {
             Discipline::Counted { .. } => panic!("a token output into a Counted place"),
         }
     }
+}
+
+fn row_of<'a, K: Kinds, R>(rows: &'a Rows<K, R>, place: &K::Place, key: &K::Key) -> Option<&'a R> {
+    rows.get(place)?.get(key)
+}
+
+fn keys_of<K: Kinds, R>(rows: &Rows<K, R>, place: &K::Place) -> Vec<K::Key> {
+    rows.get(place)
+        .map_or(vec![], |r| r.keys().cloned().collect())
 }
 
 impl<K: Kinds> Clone for MemStore<K> {
@@ -119,41 +135,41 @@ impl<K: Kinds> Store<K> for MemStore<K> {
     type RowStamp = MemRowStamp;
 
     fn row(&self, place: &K::Place, key: &K::Key) -> RowView<'_, K> {
-        let at = (place.clone(), key.clone());
         if self.discipline(place).is_counted() {
-            RowView::Count(self.counts.get(&at).copied().unwrap_or(0))
+            RowView::Count(
+                row_of::<K, _>(&self.counts, place, key)
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             RowView::Tokens(
-                self.tokens
-                    .get(&at)
+                row_of::<K, _>(&self.tokens, place, key)
                     .map_or(vec![], |r| r.iter().map(|(t, _)| t).collect()),
             )
         }
     }
 
     fn row_stamp(&self, place: &K::Place, key: &K::Key) -> MemRowStamp {
-        let at = (place.clone(), key.clone());
         if self.discipline(place).is_counted() {
-            MemRowStamp::Count(self.counts.get(&at).copied().unwrap_or(0))
+            MemRowStamp::Count(
+                row_of::<K, _>(&self.counts, place, key)
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             MemRowStamp::Tokens(
-                self.tokens
-                    .get(&at)
+                row_of::<K, _>(&self.tokens, place, key)
                     .map_or(vec![], |r| r.iter().map(|(_, s)| *s).collect()),
             )
         }
     }
 
     fn keys(&self, place: &K::Place) -> Vec<K::Key> {
-        let rows = if self.discipline(place).is_counted() {
-            self.counts.keys().cloned().collect::<Vec<_>>()
+        if self.discipline(place).is_counted() {
+            keys_of::<K, _>(&self.counts, place)
         } else {
-            self.tokens.keys().cloned().collect()
-        };
-        rows.into_iter()
-            .filter(|(p, _)| p == place)
-            .map(|(_, k)| k)
-            .collect()
+            keys_of::<K, _>(&self.tokens, place)
+        }
     }
 
     fn places(&self) -> Vec<(K::Place, Discipline)> {
@@ -164,22 +180,24 @@ impl<K: Kinds> Store<K> for MemStore<K> {
         let mut consumed: Vec<Option<(K::Token, MemStamp)>> =
             Vec::with_capacity(firing.consumes.len());
         for (place, key) in firing.consumes {
-            let at = (place, key);
-            if self.discipline(&at.0).is_counted() {
-                let n = self
-                    .counts
-                    .get_mut(&at)
+            if self.discipline(&place).is_counted() {
+                let rows = self.counts.get_mut(&place);
+                let rows = rows.expect("consume from an empty Counted row");
+                let n = rows
+                    .get_mut(&key)
                     .expect("consume from an empty Counted row");
                 *n -= 1;
                 if *n == 0 {
-                    self.counts.remove(&at);
+                    rows.remove(&key);
                 }
                 consumed.push(None);
             } else {
-                let row = self.tokens.get_mut(&at).expect("consume from an empty row");
+                let rows = self.tokens.get_mut(&place);
+                let rows = rows.expect("consume from an empty row");
+                let row = rows.get_mut(&key).expect("consume from an empty row");
                 consumed.push(row.pop_front());
                 if row.is_empty() {
-                    self.tokens.remove(&at);
+                    rows.remove(&key);
                 }
             }
         }
@@ -190,7 +208,12 @@ impl<K: Kinds> Store<K> for MemStore<K> {
                     let Discipline::Counted { size } = self.discipline(&place) else {
                         panic!("a unit output into the token place {place:?}");
                     };
-                    let n = self.counts.entry((place, key)).or_insert(0);
+                    let n = self
+                        .counts
+                        .entry(place)
+                        .or_default()
+                        .entry(key)
+                        .or_insert(0);
                     *n += 1;
                     assert!(*n <= size, "a Counted row above its size");
                 }
