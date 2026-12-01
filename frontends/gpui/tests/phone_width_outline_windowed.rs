@@ -11,10 +11,10 @@
 //! - Desktop (w >= 600): the desktop offsets are unchanged: text start sits
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
 //!   [`DESKTOP_TEXT_START_AT_1200`].
-//! - Creation slot (every w): each painted creation slot leads with a bullet box at
-//!   the x and size of a block bullet of some depth. The journals path must
-//!   paint one: the feed holds an empty day. The main panel's slot comes and
-//!   goes across resizes, so this judges it only when it is painted.
+//! - Creation slot (every w): each painted creation slot leads with a bullet
+//!   box at the x and size of a block bullet of some depth. The journals path
+//!   must paint one: the feed holds an empty day. The main panel's slot comes
+//!   and goes across resizes, so this judges it only when it is painted.
 //!
 //! Each case checks every depth 0..=3 of a fixed tree instead of a generated
 //! depth: the tree is grafted once per boot, and checking all depths each case
@@ -463,10 +463,10 @@ fn phone_width_outline_text_start() {
 // One booted window shows four long-text slots (two plain, two tasks) and a
 // one-line park block on the graft page. Each case writes generated contents
 // into the slots, resizes the window and reads the painted boxes:
-// - Right edge: each slot's text box ends at or before the right edge of every tracked
-//   ancestor (the block row, the tree item, the panel).
-// - Edit box: after a click on a slot, its `editable_text` box has the x and width of
-//   its `rendered_text` box.
+// - Right edge: each slot's text box ends at or before the right edge of every
+//   tracked ancestor (the block row, the tree item, the panel).
+// - Edit box: after a click on a slot, its `editable_text` box has the x and
+//   width of its `rendered_text` box.
 // A content-only column parent is
 // `block_text_in_a_column_keeps_its_width`.
 

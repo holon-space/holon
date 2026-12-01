@@ -52,7 +52,6 @@ use gpui::AssetSource;
 use gpui::HeadlessAppContext;
 use gpui::PlatformTextSystem;
 use holon_api::EntityUri;
-use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::row_origin::RowOrigin;
 use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
@@ -620,7 +619,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     };
     let mut clicked = runtime.block_on(async { sut.rendered_elements().await });
     for _ in 0..10 {
-        if born(&*engine).is_some_and(|b| bullet_box(&clicked, b.as_str()).is_some())
+        if born(&engine).is_some_and(|b| bullet_box(&clicked, b.as_str()).is_some())
             && slot_painted(&clicked, &late_page)
         {
             break;
@@ -628,8 +627,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
         clicked = runtime.block_on(async { sut.rendered_elements().await });
     }
-    let newborn =
-        born(&*engine).expect("a click on the slot births a block and seats the caret");
+    let newborn = born(&engine).expect("a click on the slot births a block and seats the caret");
     assert_ne!(
         newborn, entry_row,
         "vacuity: S3 judges the newborn, not the entry"
