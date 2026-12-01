@@ -14,7 +14,7 @@ use gpui::Point;
 
 /// The distance a finger travels before a touch is a scroll, not a tap.
 /// shortcut: a copy of gpui-mobile `SCROLL_SLOP` (src/android/window.rs:1602),
-/// replace when the fork exports its touch classifier (#1617).
+/// replace when the gpui fork exports its touch classifier.
 pub const SCROLL_SLOP: f32 = 8.0;
 
 fn dispatch(

@@ -92,7 +92,7 @@ fn frame(tokens: &[ThemeToken]) -> Arc<ReactiveViewModel> {
 }
 
 /// The theme slot each token means. THE CONTRACT, spelled out. `None` for a
-/// token whose painted colour is not judged in the UI (Martin, #1591).
+/// token whose painted colour is not judged in the UI (Martin).
 fn expected_slot(cx: &mut TestAppContext, token: ThemeToken) -> Option<Hsla> {
     cx.update(|cx| {
         use gpui_component::theme::ActiveTheme;

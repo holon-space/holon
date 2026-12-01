@@ -498,9 +498,9 @@ mod tests {
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
     }
 
-    /// P1: dark glyphs iff black contrasts strictly more than white, i.e. the
+    /// Dark glyphs iff black contrasts strictly more than white, i.e. the
     /// luminance is above the crossover sqrt(1.05 * 0.05) - 0.05 (a tie gives
-    /// light glyphs). P2: the chosen glyph pole clears the body-text floor.
+    /// light glyphs). The chosen glyph pole clears the body-text floor.
     fn judge_status_bar_icons(bg: Rgba8) -> Result<(), String> {
         let crossover = (1.05f64 * 0.05).sqrt() - 0.05;
         let lum = wcag_luminance(bg);
@@ -668,7 +668,7 @@ mod tests {
 
     /// `primary_muted` is the `primaryMuted` key's value when the theme sets
     /// it, primary at alpha 0x33 when it does not, and a key that does not
-    /// parse refuses the theme by name (#1591, ruling SLOTCOLOR1591).
+    /// parse refuses the theme by name.
     /// Static examples first: every builtin theme as its file states it.
     #[test]
     fn primary_muted_is_the_key_or_primary_at_alpha_0x33() {

@@ -1,5 +1,5 @@
 //! A finger drag scrolls the mobile action bar sideways and the outline
-//! up and down (#1619).
+//! up and down.
 //!
 //! The bar's buttons are observed through their laid-out (unclipped) boxes,
 //! `clip.layout`: `op-button-{op}-..` names the button, `op_button#{seq}` at

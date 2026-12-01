@@ -7,12 +7,12 @@ use proptest::prelude::*;
 /// Texts as the phone painted them past its right edge, kept as explicit
 /// states so a change to the generator cannot turn them into other cases.
 pub const DISCLOSURE_TEXT_EXAMPLES: &[&str] = &[
-    // The device-key banner body on the phone (#1585 d5 main-screen.png); the
+    // The device-key banner body on the phone; the
     // screenshot cuts the id after `8dae2`, the rest is a 32-hex id.
     "the keychain failed to load space.holon.device-key/device/8dae27c41b9e4f06a1d35c7e90b2f4a8: \
      Android Keystore entry could not be decrypted",
     // The cause `UnavailableKeychainStore` gives on Android, behind the
-    // Settings note (#1585 d5 settings.png).
+    // Settings note.
     "keychain is not implemented on android yet (op: load): no keychain backend is compiled in \
      for this platform; refusing to keep the secret in the clear instead",
     // One unbreakable 32-hex id that is wider than nothing else around it.

@@ -1,21 +1,20 @@
-//! A top-level block's text starts near the left edge on a phone-width window
-//! (#1586).
+//! A top-level block's text starts near the left edge on a phone-width window.
 //!
 //! The real app renders the journals feed and a plain page in the main panel.
 //! For each window width `outline_width()` draws, the test resizes the ONE
 //! booted window (a resize is what a phone rotation does) and reads the painted
 //! x of each row's `rendered_text`:
-//! - P1 (w < 600): a top-level block's text starts at or before
-//!   [`PHONE_TEXT_START_BUDGET`]. P1 reads the clipped x; clipping can only
+//! - Phone (w < 600): a top-level block's text starts at or before
+//!   [`PHONE_TEXT_START_BUDGET`]. This reads the clipped x; clipping can only
 //!   raise a left edge, so a pass holds for the laid-out box too.
-//! - P2 (every w): text start grows strictly with depth.
-//! - P3 (w >= 600): the desktop offsets are unchanged: text start sits
+//! - Depth (every w): text start grows strictly with depth.
+//! - Desktop (w >= 600): the desktop offsets are unchanged: text start sits
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
 //!   [`DESKTOP_TEXT_START_AT_1200`].
-//! - P4 (every w; #1591): each painted creation slot leads with a bullet box at
+//! - Creation slot (every w): each painted creation slot leads with a bullet box at
 //!   the x and size of a block bullet of some depth. The journals path must
 //!   paint one: the feed holds an empty day. The main panel's slot comes and
-//!   goes across resizes, so P4 judges it only when it is painted.
+//!   goes across resizes, so this judges it only when it is painted.
 //!
 //! Each case checks every depth 0..=3 of a fixed tree instead of a generated
 //! depth: the tree is grafted once per boot, and checking all depths each case
@@ -65,7 +64,7 @@ const SLOT_BULLET: &str = "block_bullet::__virtual:";
 const TEXT_PAD: f32 = 12.0;
 /// Layout px from taffy floats: 1 px covers rounding, nothing else.
 const TOLERANCE: f32 = 1.0;
-/// Martin's BUDGETB1586 ruling (holon-work #1586).
+/// Martin's ruling on the phone text-start budget.
 const PHONE_TEXT_START_BUDGET: f32 = 80.0;
 /// Measured on the base at 1200 px, both paths (target/1586/d1-measure.md §3).
 const DESKTOP_TEXT_START_AT_1200: f32 = 388.0;
@@ -242,7 +241,7 @@ impl Outline<'_> {
                 .collect();
             proptest::prop_assert!(
                 path != "journals" || !slots.is_empty(),
-                "P4 at {width}px: the empty journal day's creation slot paints no bullet; \
+                "Slot bullet at {width}px: the empty journal day's creation slot paints no bullet; \
                  painted slot \
                  elements: {:?}",
                 elements
@@ -256,7 +255,7 @@ impl Outline<'_> {
                     blocks.iter().any(|b| (slot.x - b.x).abs() <= TOLERANCE
                         && (slot.width - b.width).abs() <= TOLERANCE
                         && (slot.height - b.height).abs() <= TOLERANCE),
-                    "P4 at {width}px: slot bullet {} (x {}, {}x{}) must match the box of a \
+                    "Slot bullet at {width}px: slot bullet {} (x {}, {}x{}) must match the box of a \
                      block bullet at some depth; block bullets: {:?}",
                     slot.el_id,
                     slot.x,
@@ -272,27 +271,27 @@ impl Outline<'_> {
         for pair in starts.windows(2) {
             proptest::prop_assert!(
                 pair[1] > pair[0],
-                "P2 at {width}px on {path}: text start must grow with depth, got {starts:?}"
+                "Depth at {width}px on {path}: text start must grow with depth, got {starts:?}"
             );
         }
         let top = starts[0];
         if width < PHONE_WIDTH_BREAKPOINT_PX {
             proptest::prop_assert!(
                 top <= PHONE_TEXT_START_BUDGET + TOLERANCE,
-                "P1 at {width}px on {path}: a top-level block's text starts at {top}px, past the \
+                "Phone budget at {width}px on {path}: a top-level block's text starts at {top}px, past the \
                  {PHONE_TEXT_START_BUDGET}px phone budget (panel x {panel}, all depths {starts:?})"
             );
         } else {
             proptest::prop_assert!(
                 (top - panel - DESKTOP_TEXT_OFFSET).abs() <= TOLERANCE,
-                "P3 at {width}px on {path}: text starts {}px right of the main panel, the \
+                "Desktop offset at {width}px on {path}: text starts {}px right of the main panel, the \
                  desktop layout puts it {DESKTOP_TEXT_OFFSET}px right",
                 top - panel
             );
             if width == 1200.0 {
                 proptest::prop_assert!(
                     (top - DESKTOP_TEXT_START_AT_1200).abs() <= TOLERANCE,
-                    "P3 at 1200px on {path}: text starts at {top}px, the base desktop layout \
+                    "Desktop offset at 1200px on {path}: text starts at {top}px, the base desktop layout \
                      puts it at {DESKTOP_TEXT_START_AT_1200}px"
                 );
             }
@@ -459,16 +458,16 @@ fn phone_width_outline_text_start() {
     .shutdown();
 }
 
-// Long block text wraps inside its row (#1587).
+// Long block text wraps inside its row.
 //
 // One booted window shows four long-text slots (two plain, two tasks) and a
 // one-line park block on the graft page. Each case writes generated contents
 // into the slots, resizes the window and reads the painted boxes:
-// - Q1: each slot's text box ends at or before the right edge of every tracked
+// - Right edge: each slot's text box ends at or before the right edge of every tracked
 //   ancestor (the block row, the tree item, the panel).
-// - Q2: after a click on a slot, its `editable_text` box has the x and width of
+// - Edit box: after a click on a slot, its `editable_text` box has the x and width of
 //   its `rendered_text` box.
-// Q3 (a content-only column parent) is
+// A content-only column parent is
 // `block_text_in_a_column_keeps_its_width`.
 
 /// Tall enough that four wrapped slots paint without a scroll.
@@ -643,7 +642,7 @@ fn layout_box(bounds: &BoundsRegistry, id: &str) -> holon_frontend::geometry::Re
         .layout
 }
 
-/// Q1: `text`'s laid-out box ends at or before the right edge of each tracked
+/// The `text`'s laid-out box ends at or before the right edge of each tracked
 /// ancestor's laid-out box and of the window.
 fn check_inside_row(
     bounds: &BoundsRegistry,
@@ -662,7 +661,7 @@ fn check_inside_row(
     let right = t.x + t.width;
     proptest::prop_assert!(
         right <= window_w + TOLERANCE,
-        "Q1 {label}: the text box ends at {right}px, past the {window_w}px window (layout x {} \
+        "Text box {label}: the text box ends at {right}px, past the {window_w}px window (layout x {} \
          width {})",
         t.x,
         t.width
@@ -671,7 +670,7 @@ fn check_inside_row(
         let b = layout_box(bounds, &a.el_id);
         proptest::prop_assert!(
             right <= b.x + b.width + TOLERANCE,
-            "Q1 {label}: the text box ends at {right}px, {}px past its ancestor {} `{}` (layout \
+            "Text box {label}: the text box ends at {right}px, {}px past its ancestor {} `{}` (layout \
              x {} width {}); text box layout x {} width {}",
             right - (b.x + b.width),
             a.widget_type,
@@ -950,7 +949,7 @@ impl Wrap<'_> {
         )?;
         proptest::prop_assert!(
             (edit.x - read.x).abs() <= TOLERANCE && (edit.width - read.width).abs() <= TOLERANCE,
-            "Q2 at {width}px on {target_uri}: the read box is x {} width {}, the edit box is x {} \
+            "Edit box at {width}px on {target_uri}: the read box is x {} width {}, the edit box is x {} \
              width {}",
             read.x,
             read.width,
@@ -993,7 +992,7 @@ impl Wrap<'_> {
         }
         assert!(
             self.wrapped_cases.get() > 0,
-            "vacuity on {}: no case drew a content that wraps, so Q1 judged no wrapping text",
+            "vacuity on {}: no case drew a content that wraps, so the right-edge check judged no wrapping text",
             self.tree.path
         );
         for (id, _) in self.tree.slots {
@@ -1153,7 +1152,7 @@ fn fixture_text(
     (text, parent)
 }
 
-/// Q3: in a content-only `column` parent the text box keeps the column's width,
+/// In a content-only `column` parent the text box keeps the column's width,
 /// and it is as tall as the same text alone in a `row` (no vertical growth).
 #[gpui::test]
 fn block_text_in_a_column_keeps_its_width(cx: &mut gpui::TestAppContext) {
@@ -1181,11 +1180,11 @@ fn block_text_in_a_column_keeps_its_width(cx: &mut gpui::TestAppContext) {
         let (text_w, column_w) = (in_column.clip.layout.width, column.clip.layout.width);
         proptest::prop_assert!(
             (text_w - column_w).abs() <= TOLERANCE,
-            "Q3 at {width}px: the text box is laid out {text_w}px wide in a {column_w}px column"
+            "Column text at {width}px: the text box is laid out {text_w}px wide in a {column_w}px column"
         );
         proptest::prop_assert!(
             (in_column.height - in_row.height).abs() <= TOLERANCE,
-            "Q3 at {width}px: the text box is {}px tall in a column but {}px in a row",
+            "Column text at {width}px: the text box is {}px tall in a column but {}px in a row",
             in_column.height,
             in_row.height
         );
@@ -1210,6 +1209,6 @@ fn block_text_in_a_column_keeps_its_width(cx: &mut gpui::TestAppContext) {
     }
     assert!(
         wrapped.get() > 0,
-        "vacuity: no fixture text wrapped, so Q3 never judged a multi-line box"
+        "vacuity: no fixture text wrapped, so the column check never judged a multi-line box"
     );
 }

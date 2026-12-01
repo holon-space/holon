@@ -7,7 +7,7 @@
 //!
 //! The banners (device key, deferred re-import, oracle) carry the same kind of
 //! text: a keychain cause with a device id, an archive path, a finding. On a
-//! phone the right part of each was off screen (#1584).
+//! phone the right part of each was off screen.
 //!
 //! `share_ui`'s own tests judge the STRINGS `toast_lines` returns; only a real
 //! window judges where those strings land.

@@ -629,14 +629,14 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         clicked = runtime.block_on(async { sut.rendered_elements().await });
     }
     let newborn =
-        born(&*engine).expect("S3: a click on the slot births a block and seats the caret");
+        born(&*engine).expect("a click on the slot births a block and seats the caret");
     assert_ne!(
         newborn, entry_row,
         "vacuity: S3 judges the newborn, not the entry"
     );
     let newborn_chrome = holon_frontend::geometry::tree_bullet_id_for(newborn.as_str());
     if clicked.iter().any(|e| e.el_id == newborn_chrome) {
-        req6.push(format!("S3: the newborn paints {newborn_chrome}"));
+        req6.push(format!("the newborn paints {newborn_chrome}"));
     }
     match (
         bullet_box(&clicked, newborn.as_str()),
@@ -645,13 +645,13 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         (Some(born_bullet), Some(slot_bullet)) => {
             if slot_bullet.y <= born_bullet.y {
                 req6.push(format!(
-                    "S3: the slot bullet (y {}) must trail the newborn's (y {})",
+                    "the slot bullet (y {}) must trail the newborn's (y {})",
                     slot_bullet.y, born_bullet.y
                 ));
             }
         }
         other => req6.push(format!(
-            "S3: newborn bullet painted {}, trailing slot bullet painted {}",
+            "newborn bullet painted {}, trailing slot bullet painted {}",
             other.0.is_some(),
             other.1.is_some()
         )),

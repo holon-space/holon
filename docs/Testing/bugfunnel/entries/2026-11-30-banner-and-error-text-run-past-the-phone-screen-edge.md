@@ -45,7 +45,7 @@ FIXED.
   2026-12-01-toast-pushed-from-a-click-is-dropped-silently.
 
 Locked by `every_banner_line_is_inside_a_phone_window`
-(pairing_toast_fits_the_window_windowed.rs, over `disclosure_text()`),
+(pairing_toast_fits_the_window_windowed.rs, over `disclosure_text`),
 `settings_paint_and_disclose_a_secret_store_that_cannot_be_read` and
 `a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text`, which read
 the laid-out box (`clip.layout`) and the host clipboard. The shared check is

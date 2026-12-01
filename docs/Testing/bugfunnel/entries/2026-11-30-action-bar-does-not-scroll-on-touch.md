@@ -22,7 +22,7 @@ stayed off screen.
 - The bar's scroll container (`frontends/gpui/src/render/builders/bottom_dock.rs`,
   `bottom-dock-scroll`) was a block element with one row child. A block
   stretches its child to its own width, so the content was never wider than
-  the container: gpui's scroll max on x was 0 (gpui `elements/div.rs:2468-2475`).
+  the container: gpui's scroll max on x was 0 (the gpui fork, crates/gpui/src/elements/div.rs lines 2468-2475).
 - Input was not the cause: a mouse-wheel event on the bar did not move it
   either, while the same touch path scrolled the outline by exactly the drag
   length (probe target/1619/1619-probe.log).

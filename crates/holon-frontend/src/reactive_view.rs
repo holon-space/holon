@@ -4862,7 +4862,7 @@ mod tests {
         );
     }
 
-    /// #1591: the creation slot draws the block's own bullet, faded, and no
+    /// The creation slot draws the block's own bullet, faded, and no
     /// tree-chrome bullet, on the snapshot and the streaming tree path.
     ///
     /// Not a proptest: the input space (path × parent × caret) is finite and

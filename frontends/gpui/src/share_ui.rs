@@ -1525,7 +1525,7 @@ pub const DEFERRED_REIMPORT_LOCATION: &str = "deferred-reimport-location";
 pub const COPY_LABEL: &str = "Copy";
 
 /// A control that puts `text` on the clipboard and confirms with an info toast.
-/// On Android the clipboard is a stub until holon-work #11.
+/// On Android the clipboard is a stub until Android has a clipboard.
 pub(crate) fn copy_button(
     id: String,
     text: String,

@@ -90,7 +90,7 @@ impl LayoutStyle {
         if !holon_api::perspective::is_phone_width(width_px) {
             return default;
         }
-        // Budget 80 px text start at phone width (holon-work #1586): panel
+        // Budget 80 px text start at phone width: panel
         // padding 12 clears the 12 px drawer toggle, the chevron tap box stays
         // 20.
         Self {

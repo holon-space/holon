@@ -39,6 +39,6 @@ viewport width, so a resize or a rotation re-selects it. Text start at
 
 Locked by `phone_width_outline_text_start`
 (`frontends/gpui/tests/phone_width_outline_windowed.rs`): the real app over
-`outline_width()` from 300 to 1600 px, journals feed and main panel; text
+`outline_width` from 300 to 1600 px, journals feed and main panel; text
 start <= 80 px below 600, strictly growing with depth, desktop offsets
 unchanged.

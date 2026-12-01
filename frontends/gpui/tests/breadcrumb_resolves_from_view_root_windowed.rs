@@ -559,7 +559,7 @@ enum CaretBy {
 }
 
 /// The caret on a creation slot is a legal state: the bar shows the view
-/// root's trail, never "Breadcrumb unavailable" (#1583).
+/// root's trail, never "Breadcrumb unavailable".
 ///
 /// A fixed list, not a proptest: each case drives a real window (seconds per
 /// case), and the observable's input space is these four cells (empty leaf or
@@ -732,7 +732,7 @@ const TAP_W: f32 = 480.0;
 const MIN_TAP_W: f32 = 24.0;
 
 /// A tap on the clipped breadcrumb error line opens a toast with the full
-/// text; at phone width the toast lies inside the window (#1584 Q2 = a).
+/// text; at phone width the toast lies inside the window.
 ///
 /// One fixed case, not a proptest: the error text comes from the query layer,
 /// not from a value the test can draw; the toast's own wrapping is judged by
