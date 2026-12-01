@@ -91,7 +91,9 @@ const TLC_NAMES: &[&str] = &[
 /// The names the hand-written modules over the generated work-runtime modules
 /// declare (definitions and constants), and TLC's names when one extends TLC.
 fn environment_names() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/Testing/ModelChecking");
+    let manifest =
+        std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR at run time");
+    let dir = Path::new(&manifest).join("../../docs/Testing/ModelChecking");
     let generated = ["WorkRuntimeShape", "WorkRuntimeNet"];
     let mut names = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
