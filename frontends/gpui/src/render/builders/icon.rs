@@ -141,7 +141,11 @@ fn icon_char(name: &str) -> &'static str {
     crate::icon(glyph)
 }
 
-pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
+/// The icon names a row's leading bullet takes (block_profile.yaml
+/// `bullet_shape`).
+const BULLET_SHAPES: [&str; 2] = ["circle", "orgmode"];
+
+pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     let name = node
         .prop_str("name")
         .unwrap_or_else(|| "circle".to_string());
@@ -152,7 +156,24 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     let color = super::theme::optional_colour_prop(ctx, node.prop_str("color").as_deref())
         .unwrap_or_else(|| tc(ctx, |t| t.muted_foreground));
     let mt = node.prop_f64("mt").unwrap_or(0.0) as f32;
-    render_icon_styled(&name, size, color, mt, ctx)
+    let opacity = node.prop_f64("opacity").unwrap_or(1.0) as f32;
+    let el = render_icon_styled(&name, size, color, mt, ctx).opacity(opacity);
+    match node.row_id() {
+        Some(row) if BULLET_SHAPES.contains(&name.as_str()) => crate::geometry::tracked(
+            holon_frontend::block_bullet_id_for(row.as_str()),
+            el.into_any_element(),
+            &ctx.bounds_registry,
+            "block_bullet",
+            // No entity id: entity lookups (clicks) must keep finding the row,
+            // not this 12 px glyph.
+            None,
+            true,
+            None,
+        )
+        .with_opacity(opacity)
+        .into_any_element(),
+        _ => el.into_any_element(),
+    }
 }
 
 /// Internal helper for rendering an icon by name and size, used by other
@@ -195,8 +216,8 @@ fn render_icon_styled(name: &str, size: f32, color: Hsla, mt: f32, ctx: &GpuiRen
         }
     }
 
-    // Unicode fallback // ALLOW(fallback): describes default-branch path, not error
-    // swallowing
+    // Unicode fallback // ALLOW(fallback): describes default-branch path, not
+    // error swallowing
     div()
         .flex_shrink_0()
         .mt(px(mt))

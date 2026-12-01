@@ -548,8 +548,13 @@ pub(crate) fn advice_readonly_template() -> holon_api::render_types::RenderExpr 
     call("selectable", vec![pos(inner), named("action", action)])
 }
 
-/// The creation affordance's template: a selectable empty row, deliberately
-/// with NO `editable_text`.
+/// The paint weight of an unfocused creation slot's bullet: the block bullet,
+/// faded so the slot reads as an invitation rather than a block.
+pub const CREATION_SLOT_BULLET_WEIGHT: f64 = 0.35;
+
+/// The creation affordance's template: a selectable row that leads with the
+/// block bullet (block_profile.yaml `default`), faded, and deliberately has
+/// NO `editable_text`.
 ///
 /// It paints no text (ruling D5B-8.a): the trailing row IS the affordance, and
 /// a sentence inside it only narrated the click it already invites. The empty
@@ -561,41 +566,21 @@ pub(crate) fn advice_readonly_template() -> holon_api::render_types::RenderExpr 
 /// (`caret_block_for_edit` → `ReactiveEngine::birth_creation_affordance`). A
 /// reader that needs a block (the breadcrumb trail) asks `Caret::block()`.
 pub(crate) fn creation_affordance_template() -> holon_api::render_types::RenderExpr {
-    use holon_api::Value;
-    use holon_api::render_types::Arg;
-    use holon_api::render_types::RenderExpr;
+    static TEMPLATE: std::sync::LazyLock<holon_api::render_types::RenderExpr> =
+        std::sync::LazyLock::new(|| {
+            holon_api::render_dsl::parse_render_dsl(&format!(
+                r#"selectable(row(#{{gap: 2, align: "start"}}, icon("circle", #{{size: 12, color: "primary", mt: 12, opacity: {CREATION_SLOT_BULLET_WEIGHT}}}), text("")), #{{action: navigation_focus(#{{block_id: col("id")}})}})"#
+            ))
+            .expect("the creation affordance template parses")
+        });
+    TEMPLATE.clone()
+}
 
-    let body = RenderExpr::FunctionCall {
-        name: "text".to_string(),
-        args: vec![Arg {
-            name: None,
-            value: RenderExpr::Literal {
-                value: Value::String(String::new()),
-            },
-        }],
-    };
-    let action = RenderExpr::FunctionCall {
-        name: "navigation.focus".to_string(),
-        args: vec![Arg {
-            name: Some("block_id".to_string()),
-            value: RenderExpr::ColumnRef {
-                name: "id".to_string(),
-            },
-        }],
-    };
-    RenderExpr::FunctionCall {
-        name: "selectable".to_string(),
-        args: vec![
-            Arg {
-                name: None,
-                value: body,
-            },
-            Arg {
-                name: Some("action".to_string()),
-                value: action,
-            },
-        ],
-    }
+/// The `tree_item` chrome of a creation-slot row: no tree bullet, because the
+/// slot draws the block bullet itself (S1 template, S2 item template). The
+/// slot skips the tree rules, so it would otherwise keep the default bullet.
+pub(crate) fn creation_slot_chrome() -> HashMap<String, holon_api::Value> {
+    HashMap::from([("show_bullet".to_string(), holon_api::Value::Boolean(false))])
 }
 
 /// Whether the caret is seated on this creation-slot row.
@@ -1393,6 +1378,11 @@ impl ReactiveView {
                         );
                     node.interpret_fn = Some(nif.clone());
                     node.occurrence = occurrence;
+                    let overrides = if is_virtual {
+                        creation_slot_chrome()
+                    } else {
+                        overrides
+                    };
                     (Arc::new(node), overrides)
                 },
             )
@@ -4873,5 +4863,361 @@ mod tests {
                 .any(|w| w.contains("`row` stands where a value is needed")),
             "the reason the item is re-interpreted whole must be logged, got {warnings:?}"
         );
+    }
+
+    /// #1591: the creation slot draws the block's own bullet, faded, and no
+    /// tree-chrome bullet, on the snapshot and the streaming tree path.
+    ///
+    /// Not a proptest: the input space (path × parent × caret) is finite and
+    /// small, so every case runs every time.
+    mod creation_slot_bullet {
+        use super::*;
+
+        const BLOCK_PROFILE_YAML: &str =
+            include_str!("../../../assets/default/types/block_profile.yaml");
+        const COLLECTION_PROFILE_YAML: &str =
+            include_str!("../../../assets/default/types/collection_profile.yaml");
+        const PAGE: &str = "block:page-1591";
+        const DAY: &str = "block:day-2026-12-01";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Path {
+            Snapshot,
+            Streaming,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Parent {
+            JournalDayExplicit,
+            PageFocusRootDerived,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Caret {
+            S1Elsewhere,
+            S2OnSlot,
+        }
+
+        fn variant_render(yaml: &str, name: &str) -> String {
+            let profile: serde_yaml::Value = serde_yaml::from_str(yaml).expect("profile parses");
+            profile["variants"]
+                .as_sequence()
+                .expect("profile has variants")
+                .iter()
+                .find(|v| v["name"].as_str() == Some(name))
+                .and_then(|v| v["render"].as_str())
+                .unwrap_or_else(|| panic!("profile has a `{name}` variant with a render"))
+                .to_string()
+        }
+
+        /// The shipped `editing` block variant; its bullet icon is the
+        /// `default` variant's, byte for byte.
+        fn block_template() -> String {
+            variant_render(BLOCK_PROFILE_YAML, "editing")
+        }
+
+        /// The shipped main-panel tree with the block template in place of
+        /// `render_entity()`, and for a journal day the container the live
+        /// path resolves `virtual_parent: true` to.
+        fn tree_dsl(parent: Parent) -> String {
+            let tree = variant_render(COLLECTION_PROFILE_YAML, "tree_view")
+                .replace("render_entity()", &block_template());
+            assert!(tree.contains("virtual_parent: true") && tree.contains("always()"));
+            match parent {
+                Parent::JournalDayExplicit => tree.replace(
+                    "virtual_parent: true",
+                    &format!("virtual_parent: \"{DAY}\""),
+                ),
+                Parent::PageFocusRootDerived => tree,
+            }
+        }
+
+        fn block_row(id: &str, parent: &str, content: &str) -> Arc<DataRow> {
+            let mut r = DataRow::new();
+            r.insert("id".into(), Value::String(id.into()));
+            r.insert("parent_id".into(), Value::String(parent.into()));
+            r.insert("content".into(), Value::String(content.into()));
+            r.insert("sort_key".into(), Value::String(content.into()));
+            // SQL computes this for every stored block (block_profile.yaml).
+            r.insert("bullet_shape".into(), Value::String("circle".into()));
+            Arc::new(r)
+        }
+
+        fn page_row() -> Arc<DataRow> {
+            block_row(PAGE, "block:root-layout", "Page")
+        }
+
+        fn rows(parent: Parent, newborn: bool) -> Vec<Arc<DataRow>> {
+            match parent {
+                Parent::JournalDayExplicit => vec![],
+                Parent::PageFocusRootDerived => {
+                    let mut rows = vec![page_row(), block_row("block:child-1591", PAGE, "Child")];
+                    if newborn {
+                        rows.push(block_row("block:newborn-1591", PAGE, "Newborn"));
+                    }
+                    rows
+                }
+            }
+        }
+
+        fn services(caret: Option<EntityUri>) -> Arc<dyn crate::reactive::BuilderServices> {
+            let stub = StubBuilderServices::new().with_block_virtual_child(
+                holon_api::entity_profile::VirtualChildConfig {
+                    defaults: HashMap::from([(
+                        "content".to_string(),
+                        Value::String(String::new()),
+                    )]),
+                },
+            );
+            Arc::new(match caret {
+                Some(uri) => stub.with_focused_block(uri),
+                None => stub,
+            })
+        }
+
+        fn collection_of(vm: &ReactiveViewModel) -> Arc<ReactiveView> {
+            if let Some(view) = vm.collection.as_ref() {
+                return view.clone();
+            }
+            vm.children
+                .iter()
+                .find_map(|c| c.collection.clone())
+                .unwrap_or_else(|| {
+                    panic!("the tree rendered no collection: {:?}", vm.widget_name())
+                })
+        }
+
+        /// The tree's items, in render order.
+        async fn render(
+            path: Path,
+            parent: Parent,
+            caret: Option<EntityUri>,
+            rows: Vec<Arc<DataRow>>,
+        ) -> Vec<Arc<ReactiveViewModel>> {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let expr = holon_api::render_dsl::parse_render_dsl(&tree_dsl(parent))
+                .expect("the shipped tree DSL parses");
+            let services = services(caret);
+            let expected = rows.len() + 1;
+            match path {
+                Path::Snapshot => {
+                    let ctx = crate::RenderContext::default().with_data_rows(rows);
+                    collection_of(&services.interpret(&expr, &ctx)).children_snapshot()
+                }
+                Path::Streaming => {
+                    let source = MutableVec::new();
+                    source
+                        .lock_mut()
+                        .replace_cloned(rows.into_iter().map(keyed).collect());
+                    let mut ctx = match parent {
+                        Parent::JournalDayExplicit => crate::RenderContext::default(),
+                        Parent::PageFocusRootDerived => crate::RenderContext::for_row(page_row()),
+                    };
+                    ctx.data_source = Some(Arc::new(ScriptedRows(source)));
+                    let view = collection_of(&services.interpret(&expr, &ctx));
+                    view.start(services.clone(), &tokio::runtime::Handle::current());
+                    settle_until(
+                        || view.items.lock_ref().len() == expected,
+                        "every row plus the creation slot",
+                    )
+                    .await;
+                    view.children_snapshot()
+                }
+            }
+        }
+
+        /// The snapshot path leaves a caret-held slot's `tree_item` without
+        /// an entity, so the slot row is looked up in the item's subtree.
+        fn is_slot(item: &ReactiveViewModel) -> bool {
+            crate::row_origin::RowOrigin::from_row(&item.entity()).is_creation_placeholder()
+                || item.children.iter().any(|c| is_slot(c))
+        }
+
+        fn the_slot(items: &[Arc<ReactiveViewModel>], case: &str) -> Arc<ReactiveViewModel> {
+            let slots: Vec<_> = items.iter().filter(|i| is_slot(i)).cloned().collect();
+            assert_eq!(slots.len(), 1, "{case}: exactly one creation slot renders");
+            slots[0].clone()
+        }
+
+        /// `tree_item.rs` draws its chrome `bullet_dot` unless `show_bullet` is
+        /// false.
+        fn draws_chrome_bullet(item: &ReactiveViewModel) -> bool {
+            assert_eq!(item.widget_name().as_deref(), Some("tree_item"));
+            item.prop_bool("show_bullet").unwrap_or(true)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Icon {
+            name: Option<String>,
+            size: Option<f64>,
+            color: Option<String>,
+            mt: Option<f64>,
+            opacity: Option<f64>,
+        }
+
+        fn icons(vm: &ReactiveViewModel, out: &mut Vec<Icon>) {
+            if vm.widget_name().as_deref() == Some("icon") {
+                out.push(Icon {
+                    name: vm.prop_str("name"),
+                    size: vm.prop_f64("size"),
+                    color: vm.prop_str("color"),
+                    mt: vm.prop_f64("mt"),
+                    opacity: vm.prop_f64("opacity"),
+                });
+            }
+            for c in &vm.children {
+                icons(c, out);
+            }
+            if let Some(slot) = vm.slot.as_ref() {
+                icons(&slot.content.get_cloned(), out);
+            }
+        }
+
+        fn icons_of(vm: &ReactiveViewModel) -> Vec<Icon> {
+            let mut out = Vec::new();
+            icons(vm, &mut out);
+            out
+        }
+
+        /// The bullet a stored block draws.
+        fn block_icon() -> Icon {
+            let expr = holon_api::render_dsl::parse_render_dsl(&block_template())
+                .expect("the block template parses");
+            let vm = services(None).interpret(
+                &expr,
+                &crate::RenderContext::for_row(block_row("block:ref-1591", PAGE, "Ref")),
+            );
+            let mut found = icons_of(&vm);
+            assert_eq!(found.len(), 1, "a block draws one bullet icon: {found:?}");
+            let icon = found.remove(0);
+            assert_eq!(icon.name.as_deref(), Some("circle"));
+            icon
+        }
+
+        fn same_glyph(a: &Icon, b: &Icon) -> bool {
+            (&a.name, a.size, &a.color, a.mt) == (&b.name, b.size, &b.color, b.mt)
+        }
+
+        #[tokio::test]
+        async fn creation_slot_bullet_is_the_block_bullet_and_no_chrome_bullet() {
+            let reference = block_icon();
+            let mut failures: Vec<String> = Vec::new();
+            for path in [Path::Snapshot, Path::Streaming] {
+                for parent in [Parent::JournalDayExplicit, Parent::PageFocusRootDerived] {
+                    let s1 = render(path, parent, None, rows(parent, false)).await;
+                    let slot_id = the_slot(&s1, "S1")
+                        .row_id()
+                        .expect("an S1 slot item carries its row id");
+                    for caret in [Caret::S1Elsewhere, Caret::S2OnSlot] {
+                        let case = format!("{path:?}/{parent:?}/{caret:?}");
+                        let items = match caret {
+                            Caret::S1Elsewhere => s1.clone(),
+                            Caret::S2OnSlot => {
+                                render(path, parent, Some(slot_id.clone()), rows(parent, false))
+                                    .await
+                            }
+                        };
+                        let slot = the_slot(&items, &case);
+                        // An empty snapshot tree also renders one id-less
+                        // item from the bare context (`shared_tree_build`).
+                        let real_rows: Vec<_> = items
+                            .iter()
+                            .filter(|i| !is_slot(i) && i.row_id().is_some())
+                            .collect();
+                        assert_eq!(
+                            real_rows.len(),
+                            rows(parent, false).len(),
+                            "{case}: every stored row renders"
+                        );
+                        for real in real_rows {
+                            assert!(
+                                !draws_chrome_bullet(real),
+                                "{case}: the tree rules must reach the real rows, else P1 \
+                                 judges nothing; row {:?} widget {:?} children {:?}",
+                                real.row_id(),
+                                real.widget_name(),
+                                real.children
+                                    .iter()
+                                    .map(|c| c.widget_name())
+                                    .collect::<Vec<_>>()
+                            );
+                            let icons = icons_of(real);
+                            assert!(
+                                icons.len() == 1 && same_glyph(&icons[0], &reference),
+                                "{case}: a real row draws the block bullet: {icons:?}"
+                            );
+                        }
+                        if draws_chrome_bullet(&slot) {
+                            failures.push(format!(
+                                "P1 {case}: the slot tree_item draws the chrome bullet \
+                                 (show_bullet={:?})",
+                                slot.prop_bool("show_bullet")
+                            ));
+                        }
+                        let slot_icons = icons_of(&slot);
+                        match caret {
+                            Caret::S1Elsewhere => {
+                                let ok = slot_icons.len() == 1
+                                    && same_glyph(&slot_icons[0], &reference)
+                                    && slot_icons[0].opacity.is_some_and(|o| o > 0.0 && o < 1.0);
+                                if !ok {
+                                    failures.push(format!(
+                                        "P2 {case}: want one faded block bullet {reference:?}, \
+                                         got {slot_icons:?}"
+                                    ));
+                                }
+                            }
+                            Caret::S2OnSlot => {
+                                let ok =
+                                    slot_icons.len() == 1 && same_glyph(&slot_icons[0], &reference);
+                                if !ok {
+                                    failures.push(format!(
+                                        "P3 {case}: want one block bullet {reference:?}, got \
+                                         {slot_icons:?}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let case = format!("{path:?}/PageFocusRootDerived/newborn");
+                let items = render(
+                    path,
+                    Parent::PageFocusRootDerived,
+                    None,
+                    rows(Parent::PageFocusRootDerived, true),
+                )
+                .await;
+                let newborn = items
+                    .iter()
+                    .position(|i| {
+                        i.row_id()
+                            .is_some_and(|id| id.as_str() == "block:newborn-1591")
+                    })
+                    .unwrap_or_else(|| panic!("{case}: the newborn renders"));
+                let slot = items
+                    .iter()
+                    .position(|i| is_slot(i))
+                    .unwrap_or_else(|| panic!("{case}: a slot renders"));
+                let born = &items[newborn];
+                let occurrence = born.children[0].occurrence.clone();
+                if draws_chrome_bullet(born)
+                    || occurrence != holon_api::Occurrence::Canonical
+                    || slot < newborn
+                {
+                    failures.push(format!(
+                        "P4 {case}: newborn show_bullet={:?} occurrence={occurrence:?} at \
+                         {newborn}, slot at {slot}",
+                        born.prop_bool("show_bullet"),
+                    ));
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} creation-slot bullet failures:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
     }
 }

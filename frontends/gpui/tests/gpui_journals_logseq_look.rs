@@ -52,6 +52,7 @@ use gpui::AssetSource;
 use gpui::HeadlessAppContext;
 use gpui::PlatformTextSystem;
 use holon_api::EntityUri;
+use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::row_origin::RowOrigin;
 use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
@@ -179,6 +180,67 @@ fn slot_painted(elements: &[RenderedElement], day: &EntityUri) -> bool {
     elements
         .iter()
         .any(|e| e.entity_id.as_ref().map(EntityUri::as_str) == Some(slot.as_str()))
+}
+
+/// `row`'s tracked leading bullet in `frame`, with the paint alpha the
+/// registry records for it now.
+fn bullet_box(
+    frame: &[RenderedElement],
+    bounds: &BoundsRegistry,
+    row: &str,
+) -> Option<(RenderedElement, Option<f32>)> {
+    let id = holon_frontend::block_bullet_id_for(row);
+    let el = frame.iter().find(|e| e.el_id == id)?.clone();
+    let alpha = bounds.element_info(&id).and_then(|info| info.opacity);
+    Some((el, alpha))
+}
+
+/// REQ6a-c findings for one creation `slot` in `frame`: no chrome bullet, and
+/// a `block_bullet` box at the late entry's x and size, faded or at full alpha.
+fn judge_slot(
+    state: &str,
+    frame: &[RenderedElement],
+    bounds: &BoundsRegistry,
+    slot: &EntityUri,
+    faded: bool,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let chrome = holon_frontend::geometry::tree_bullet_id_for(slot.as_str());
+    if frame.iter().any(|e| e.el_id == chrome) {
+        found.push(format!("REQ6a {state}: {chrome} painted"));
+    }
+    let entry = bullet_box(frame, bounds, LATE_ENTRY_ID)
+        .unwrap_or_else(|| panic!("vacuity {state}: the entry row's bullet is not painted"));
+    match bullet_box(frame, bounds, slot.as_str()) {
+        None => found.push(format!("REQ6b/c {state}: the slot paints no block bullet")),
+        Some(bullet) => {
+            let alpha_ok = match faded {
+                true => bullet.1.is_some_and(|o| o < 1.0),
+                false => bullet.1 == Some(1.0),
+            };
+            if !same_box(&bullet.0, &entry.0) || !alpha_ok {
+                found.push(format!(
+                    "REQ6b/c {state}: slot bullet x {} {}x{} alpha {:?}, entry bullet x {} {}x{} \
+                     (faded wanted: {faded})",
+                    bullet.0.x,
+                    bullet.0.width,
+                    bullet.0.height,
+                    bullet.1,
+                    entry.0.x,
+                    entry.0.width,
+                    entry.0.height
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// Same x and size, within a layout px.
+fn same_box(a: &RenderedElement, b: &RenderedElement) -> bool {
+    (a.x - b.x).abs() <= 1.0
+        && (a.width - b.width).abs() <= 1.0
+        && (a.height - b.height).abs() <= 1.0
 }
 
 #[test]
@@ -479,6 +541,177 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
          giving the row TWO dots. The journals `tree(...)` variants in `block_profile.yaml` \
          (`embedded_page_expanded`, `embedded_page`) need \
          `rules: [#{{when: always(), override: #{{show_bullet: false}}}}]`",
+    );
+
+    // ── REQ6: a creation slot leads with the block bullet, never the chrome ─
+    // States: the EMPTY day's slot unfocused (S1) and holding the caret (S2);
+    // the main panel's derived slot unfocused (S1), then clicked (S3). S2 is
+    // seated through `BuilderServices::set_focus`, the door arrow-nav and
+    // Enter-on-a-row use; S3 dispatches the slot's own `navigation.focus`,
+    // which is what a click on it does.
+    //   REQ6a: no `tree_bullet::<slot>` is painted.
+    //   REQ6b: in S1 the slot's `block_bullet` box has the x and size of a
+    //          real entry's bullet, and a paint alpha below 1.
+    //   REQ6c: in S2 the slot's `block_bullet` box matches the entry's, alpha
+    // 1. S3: the newborn leads with its block bullet and no chrome bullet,
+    // and       an S1 slot trails it.
+    let entry_row = EntityUri::block(LATE_ENTRY_ID);
+    let empty_slot = EntityUri::parse(&RowOrigin::creation_placeholder_id(&empty))
+        .expect("the creation placeholder id parses");
+    let mut req6: Vec<String> = Vec::new();
+    req6.extend(judge_slot(
+        "S1 journal day",
+        &elements,
+        &bounds,
+        &empty_slot,
+        true,
+    ));
+
+    holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(empty_slot.clone()));
+    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    let mut seated = runtime.block_on(async { sut.rendered_elements().await });
+    for _ in 0..10 {
+        if slot_painted(&seated, &empty) {
+            break;
+        }
+        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        seated = runtime.block_on(async { sut.rendered_elements().await });
+    }
+    assert_eq!(
+        holon_frontend::reactive::BuilderServices::focused_block(&*engine),
+        Some(empty_slot.clone()),
+        "vacuity: S2 needs the caret on the slot"
+    );
+    assert!(
+        slot_painted(&seated, &empty),
+        "vacuity: the slot must still paint in S2 (focus alone creates nothing)"
+    );
+    req6.extend(judge_slot(
+        "S2 journal day",
+        &seated,
+        &bounds,
+        &empty_slot,
+        false,
+    ));
+
+    // The main panel's own slot sits on the DERIVED path: on a non-empty
+    // page `virtual_parent: true` stays unresolved, so the slot trails the
+    // page's rows instead of affording only on an empty container.
+    let late_page = EntityUri::block(&late_day.0);
+    runtime
+        .block_on(async {
+            driver
+                .apply_intent(holon_frontend::operations::OperationIntent::new(
+                    holon_api::EntityName::new("navigation"),
+                    "focus".to_string(),
+                    std::collections::HashMap::from([
+                        (
+                            "region".to_string(),
+                            holon_api::Value::String("main".into()),
+                        ),
+                        (
+                            "block_id".to_string(),
+                            holon_api::Value::String(late_page.as_str().to_string()),
+                        ),
+                    ]),
+                ))
+                .await
+        })
+        .expect("navigate the main panel to the late day's page");
+    let page_slot = EntityUri::parse(&RowOrigin::creation_placeholder_id(&late_page))
+        .expect("the creation placeholder id parses");
+    let mut on_page = runtime.block_on(async { sut.rendered_elements().await });
+    for _ in 0..10 {
+        if slot_painted(&on_page, &late_page)
+            && bullet_box(&on_page, &bounds, LATE_ENTRY_ID).is_some()
+        {
+            break;
+        }
+        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        on_page = runtime.block_on(async { sut.rendered_elements().await });
+    }
+    assert!(
+        slot_painted(&on_page, &late_page),
+        "vacuity: the main panel must paint the derived slot {page_slot} on a non-empty page"
+    );
+    assert_ne!(
+        holon_frontend::reactive::BuilderServices::focused_block(&*engine),
+        Some(page_slot.clone()),
+        "vacuity: the derived slot is read unfocused (S1)"
+    );
+    req6.extend(judge_slot(
+        "S1 main panel",
+        &on_page,
+        &bounds,
+        &page_slot,
+        true,
+    ));
+
+    holon_frontend::reactive::BuilderServices::dispatch_intent(
+        &*engine,
+        holon_frontend::operations::OperationIntent::new(
+            holon_api::EntityName::new("navigation"),
+            "focus".to_string(),
+            std::collections::HashMap::from([(
+                "block_id".to_string(),
+                holon_api::Value::String(page_slot.as_str().to_string()),
+            )]),
+        ),
+    );
+    let born = |engine: &holon_frontend::reactive::ReactiveEngine| {
+        holon_frontend::reactive::BuilderServices::focused_block(engine)
+            .filter(|b| !RowOrigin::from_id(b.as_str()).is_creation_placeholder())
+    };
+    let mut clicked = runtime.block_on(async { sut.rendered_elements().await });
+    for _ in 0..10 {
+        if born(&*engine).is_some_and(|b| bullet_box(&clicked, &bounds, b.as_str()).is_some())
+            && slot_painted(&clicked, &late_page)
+        {
+            break;
+        }
+        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        clicked = runtime.block_on(async { sut.rendered_elements().await });
+    }
+    let newborn =
+        born(&*engine).expect("S3: a click on the slot births a block and seats the caret");
+    assert_ne!(
+        newborn, entry_row,
+        "vacuity: S3 judges the newborn, not the entry"
+    );
+    let newborn_chrome = holon_frontend::geometry::tree_bullet_id_for(newborn.as_str());
+    if clicked.iter().any(|e| e.el_id == newborn_chrome) {
+        req6.push(format!("S3: the newborn paints {newborn_chrome}"));
+    }
+    match (
+        bullet_box(&clicked, &bounds, newborn.as_str()),
+        bullet_box(&clicked, &bounds, page_slot.as_str()),
+    ) {
+        (Some(born_bullet), Some(slot_bullet)) => {
+            if slot_bullet.0.y <= born_bullet.0.y {
+                req6.push(format!(
+                    "S3: the slot bullet (y {}) must trail the newborn's (y {})",
+                    slot_bullet.0.y, born_bullet.0.y
+                ));
+            }
+        }
+        other => req6.push(format!(
+            "S3: newborn bullet painted {}, trailing slot bullet painted {}",
+            other.0.is_some(),
+            other.1.is_some()
+        )),
+    }
+    req6.extend(judge_slot(
+        "S3 trailing slot",
+        &clicked,
+        &bounds,
+        &page_slot,
+        true,
+    ));
+
+    assert!(
+        req6.is_empty(),
+        "REQ6 a creation slot leads with the block bullet (faded while unfocused) and never the \
+         tree chrome bullet — {req6:#?}",
     );
 
     // Clean shutdown, then leak the app/env: dropping the gpui HeadlessApp's

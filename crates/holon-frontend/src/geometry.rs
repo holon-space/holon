@@ -524,6 +524,14 @@ pub fn tree_bullet_id_for(target_id: &str) -> String {
     format!("tree_bullet::{}", bare_target(target_id))
 }
 
+/// Canonical element-id for the bullet a row leads with (a block's
+/// `bullet_shape` icon, a creation slot's faded bullet). It carries the
+/// icon's own box and paint alpha, which the `selectable` around it cannot
+/// report (child margins are invisible to the registry).
+pub fn block_bullet_id_for(target_id: &str) -> String {
+    format!("block_bullet::{}", bare_target(target_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

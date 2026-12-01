@@ -5113,6 +5113,10 @@ pub struct StubBuilderServices {
     /// Subjects `write_tier_admits` refuses, standing in for a write tier.
     write_refused: std::collections::HashSet<EntityUri>,
     provider_cache: Option<Arc<crate::provider_cache::ProviderCache>>,
+    /// The caret `focused_block` answers with.
+    focused: Option<EntityUri>,
+    /// The virtual-child config `virtual_child_config("block")` answers with.
+    block_virtual_child: Option<holon_api::entity_profile::VirtualChildConfig>,
 }
 
 fn stub_runtime_handle() -> tokio::runtime::Handle {
@@ -5145,6 +5149,8 @@ impl StubBuilderServices {
             profile: None,
             write_refused: std::collections::HashSet::new(),
             provider_cache: None,
+            focused: None,
+            block_virtual_child: None,
         }
     }
 
@@ -5157,6 +5163,8 @@ impl StubBuilderServices {
             profile: None,
             write_refused: std::collections::HashSet::new(),
             provider_cache: None,
+            focused: None,
+            block_virtual_child: None,
         }
     }
 
@@ -5170,6 +5178,22 @@ impl StubBuilderServices {
     /// (`render_entity` → `pick_active_variant`) is reachable from a test.
     pub fn with_profile(mut self, profile: holon_api::RenderProfile) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    /// Seat the caret on `uri`, as `BuilderServices::set_focus` does.
+    pub fn with_focused_block(mut self, uri: EntityUri) -> Self {
+        self.focused = Some(uri);
+        self
+    }
+
+    /// Declare a `block` virtual child, so a `creation_slot: true` tree can
+    /// offer its slot on the snapshot path.
+    pub fn with_block_virtual_child(
+        mut self,
+        config: holon_api::entity_profile::VirtualChildConfig,
+    ) -> Self {
+        self.block_virtual_child = Some(config);
         self
     }
 
@@ -5230,7 +5254,22 @@ impl BuilderServices for StubBuilderServices {
             profile: self.profile.clone(),
             write_refused: self.write_refused.clone(),
             provider_cache: self.provider_cache.clone(),
+            focused: self.focused.clone(),
+            block_virtual_child: self.block_virtual_child.clone(),
         })
+    }
+
+    fn focused_block(&self) -> Option<EntityUri> {
+        self.focused.clone()
+    }
+
+    fn virtual_child_config(
+        &self,
+        entity_name: &str,
+    ) -> Option<holon_api::entity_profile::VirtualChildConfig> {
+        (entity_name == "block")
+            .then(|| self.block_virtual_child.clone())
+            .flatten()
     }
 
     fn provider_cache(&self) -> Option<Arc<crate::provider_cache::ProviderCache>> {

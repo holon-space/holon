@@ -55,7 +55,7 @@ holon_macros::widget_builder! {
                     Err(msg) => return ViewModel::error("tree", msg),
                 };
                 if let Some(vc) = vc {
-                    flat.push((vc, 0, std::collections::HashMap::new()));
+                    flat.push((vc, 0, crate::reactive_view::creation_slot_chrome()));
                 }
                 if flat.is_empty() {
                     return ViewModel::leaf("text", Value::String("[tree: no item_template]".into()));

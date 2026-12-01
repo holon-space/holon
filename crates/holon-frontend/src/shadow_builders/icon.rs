@@ -6,9 +6,10 @@ holon_macros::widget_builder! {
         #[default = 16.0] size: f32,
         #[default = ""] color: String,
         #[default = 0.0] mt: f32,
+        #[default = 1.0] opacity: f32,
     ) {
         // The props below are exactly what the macro's `resolve_props_from_args`
-        // produces for these four typed params, so this full build and a
+        // produces for these typed params, so this full build and a
         // props-only fast-path recompute write the same map. The colour is the
         // one prop that differs: it is validated here instead of being carried
         // through verbatim.
@@ -25,6 +26,12 @@ holon_macros::widget_builder! {
         __props.insert("size".to_string(), Value::Float(size as f64));
         __props.insert("color".to_string(), Value::String(color));
         __props.insert("mt".to_string(), Value::Float(mt as f64));
-        ViewModel::from_widget("icon", __props)
+        __props.insert("opacity".to_string(), Value::Float(opacity as f64));
+        // The row lets a renderer name the bullet after its block
+        // (`block_bullet_id_for`).
+        ViewModel {
+            data: ba.ctx.data_mutable(),
+            ..ViewModel::from_widget("icon", __props)
+        }
     }
 }

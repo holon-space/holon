@@ -12,6 +12,11 @@
 //! - P3 (w >= 600): the desktop offsets are unchanged: text start sits
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
 //!   [`DESKTOP_TEXT_START_AT_1200`].
+//! - P4 (every w; #1591): each painted creation slot leads with a bullet box at
+//!   the x and size of a block bullet of some depth, faded (opacity < 1). The
+//!   journals path must paint one: the feed holds an empty day. The main
+//!   panel's slot comes and goes across resizes, so P4 judges it only when it
+//!   is painted.
 //!
 //! Each case checks every depth 0..=3 of a fixed tree instead of a generated
 //! depth: the tree is grafted once per boot, and checking all depths each case
@@ -55,6 +60,7 @@ use crate::pbt_harness::capture::FrameSink;
 use crate::pbt_harness::settle::settle_window;
 
 const WINDOW_H: f32 = 800.0;
+const SLOT_BULLET: &str = "block_bullet::__virtual:";
 /// `rendered_text`'s inner left padding (rendered_text.rs): the glyphs start
 /// this far right of the tracked box.
 const TEXT_PAD: f32 = 12.0;
@@ -148,7 +154,12 @@ struct Outline<'a> {
 impl Outline<'_> {
     /// Resize to `width`, settle until every row paints, and return the main
     /// panel's x and each row's text start, in row order.
-    fn measure(&self, path: &str, rows: &[EntityUri], width: f32) -> (f32, Vec<f32>) {
+    fn measure(
+        &self,
+        path: &str,
+        rows: &[EntityUri],
+        width: f32,
+    ) -> (f32, Vec<f32>, Vec<RenderedElement>) {
         let engine = self
             .env
             .reactive_engine
@@ -179,6 +190,7 @@ impl Outline<'_> {
             if rows
                 .iter()
                 .all(|r| painted(&elements, r, "rendered_text").is_some())
+                && (path != "journals" || elements.iter().any(|e| e.el_id.starts_with(SLOT_BULLET)))
             {
                 break;
             }
@@ -209,11 +221,61 @@ impl Outline<'_> {
         .unwrap_or_else(|| panic!("vacuity: at {width}px no {MAIN_PANEL} live_block painted"))
         .x;
         eprintln!("[phone-width] path={path} width={width} panel_x={panel} text_starts={starts:?}");
-        (panel, starts)
+        (panel, starts, elements)
     }
 
     fn check(&self, path: &str, rows: &[EntityUri], width: f32) -> Result<(), TestCaseError> {
-        let (panel, starts) = self.measure(path, rows, width);
+        let (panel, starts, elements) = self.measure(path, rows, width);
+        {
+            let blocks: Vec<&RenderedElement> = rows
+                .iter()
+                .map(|r| {
+                    let id = holon_frontend::block_bullet_id_for(r.as_str());
+                    elements
+                        .iter()
+                        .find(|e| e.el_id == id)
+                        .unwrap_or_else(|| panic!("vacuity: at {width}px {id} is not painted"))
+                })
+                .collect();
+            let slots: Vec<&RenderedElement> = elements
+                .iter()
+                .filter(|e| e.el_id.starts_with(SLOT_BULLET))
+                .collect();
+            proptest::prop_assert!(
+                path != "journals" || !slots.is_empty(),
+                "P4 at {width}px: the empty journal day's creation slot paints no bullet; \
+                 painted slot \
+                 elements: {:?}",
+                elements
+                    .iter()
+                    .filter(|e| e.el_id.contains("__virtual"))
+                    .map(|e| (e.el_id.as_str(), e.x, e.y, e.width, e.height))
+                    .collect::<Vec<_>>()
+            );
+            for slot in slots {
+                let opacity = self
+                    .bounds
+                    .element_info(&slot.el_id)
+                    .and_then(|info| info.opacity);
+                proptest::prop_assert!(
+                    blocks.iter().any(|b| (slot.x - b.x).abs() <= TOLERANCE
+                        && (slot.width - b.width).abs() <= TOLERANCE
+                        && (slot.height - b.height).abs() <= TOLERANCE)
+                        && opacity.is_some_and(|o| o < 1.0),
+                    "P4 at {width}px: slot bullet {} (x {}, {}x{}, opacity {:?}) must match \
+                     the box of a block bullet at some depth and be faded; block bullets: {:?}",
+                    slot.el_id,
+                    slot.x,
+                    slot.width,
+                    slot.height,
+                    opacity,
+                    blocks
+                        .iter()
+                        .map(|b| (b.el_id.as_str(), b.x, b.width, b.height))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
         for pair in starts.windows(2) {
             proptest::prop_assert!(
                 pair[1] > pair[0],
