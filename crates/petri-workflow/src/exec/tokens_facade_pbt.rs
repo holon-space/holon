@@ -217,7 +217,11 @@ impl Reference {
         place: &Place,
         subject: &Subject,
         hidden: bool,
+        retry: bool,
     ) -> (u64, Token<i32>) {
+        if retry {
+            self.row(&Place::new(Q), subject).tokens.clear();
+        }
         let marker_id = self.next_id;
         self.next_id += 1;
         let row = self.row(place, subject);
@@ -496,6 +500,36 @@ fn toggle_park(sut: &mut Tokens<i32>, reference: &mut Reference, o: &mut Open) {
 }
 
 /// `hidden`: the hidden-reservation twin, which reserves on every take.
+/// A kernel of one take of `place` by `T`, fired by the L0 atomic fire as
+/// the executor fires its takes; with `retry` it consumes the pending retry.
+fn take_kernel(
+    sut: &Tokens<i32>,
+    place: &Place,
+    hidden: bool,
+    retry: bool,
+) -> petri_net::Net<TokenKinds<i32>> {
+    let mut b = petri_net::NetBuilder::default();
+    for (p, d) in sut.store.places() {
+        b.place(p, d);
+    }
+    b.transition(
+        TakeSpec {
+            name: Arc::from("T"),
+            trigger: petri_net::Trigger::Auto,
+            priority: 0,
+            consumes: vec![place.clone()],
+            units: sut.units(),
+            hidden,
+            retry,
+            stored: sut.places.clone(),
+            same_key_reads: vec![place.clone()],
+            gate: Arc::new(|_, _| true),
+        }
+        .transition(),
+    );
+    b.build().expect("a one-take kernel builds")
+}
+
 fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
     let mut sut = Tokens::new(&places(), &owned());
     let mut reference = Reference::new();
@@ -526,11 +560,21 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 let holding = running(&s);
                 let before = (ids(&sut, &p, &s), sut.row_stamp(&p, &s));
                 let taken_at = sut.version(&p, &s);
+                let retry = sut.holds(Q, &s);
+                let kernel = take_kernel(&sut, &p, hidden, retry);
                 let sut_token = sut
-                    .take(&holding, &occurrence, &[(p.clone(), s.clone())], hidden)
+                    .start(
+                        &kernel,
+                        TransitionId(0),
+                        &s,
+                        &occurrence,
+                        std::slice::from_ref(&p),
+                        hidden,
+                    )
                     .pop()
                     .expect("one input");
-                let (ref_at, ref_token) = reference.take(&holding, &occurrence, &p, &s, hidden);
+                let (ref_at, ref_token) =
+                    reference.take(&holding, &occurrence, &p, &s, hidden, retry);
                 prop_assert_eq!(taken_at, ref_at, "{} take version", what);
                 open.push(Open {
                     place: p,

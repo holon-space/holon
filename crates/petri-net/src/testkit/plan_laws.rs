@@ -79,6 +79,7 @@ where
             same_key_reads: tr.same_key_reads.clone(),
             inhibits: arcs(&tr.inhibits),
             produces: tr.produces.clone(),
+            key_order: tr.key_order.clone(),
             bind: Arc::new(move |view, key, _| {
                 let marked = reads
                     .iter()
