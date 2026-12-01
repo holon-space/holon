@@ -99,9 +99,10 @@ Seed ==
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:ingest_file
 \* (the initial scan calls skip_registered_mount) and
 \* crates/holon-filesystem/src/file_sync_controller.rs:skip_registered_mount
-\* (a registered mount file is skipped and gets no last_projection entry, so
-\* no Base). Model.md invariant 11 keeps the skip in both designs: only the
-\* Base differs.
+\* (a registered mount file is not ingested; its skipped text is recorded as
+\* its last_projection Base). BaseDesign "fixed" is that code; "today"
+\* replays a skip that records no Base. Model.md invariant 11 keeps the skip
+\* in both designs: only the Base differs.
 BootScan ==
     /\ ~scanned
     /\ scanned' = TRUE
