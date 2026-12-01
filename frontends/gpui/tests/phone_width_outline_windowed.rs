@@ -5,7 +5,7 @@
 //! booted window (a resize is what a phone rotation does) and reads the painted
 //! x of each row's `rendered_text`:
 //! - Phone (w < 600): a top-level block's text starts at or before
-//!   [`PHONE_TEXT_START_BUDGET`]. This reads the clipped x; clipping can only
+//!   [`PHONE_TEXT_START_MAX_PX`]. This reads the clipped x; clipping can only
 //!   raise a left edge, so a pass holds for the laid-out box too.
 //! - Depth (every w): text start grows strictly with depth.
 //! - Desktop (w >= 600): the desktop offsets are unchanged: text start sits
@@ -65,7 +65,7 @@ const TEXT_PAD: f32 = 12.0;
 /// Layout px from taffy floats: 1 px covers rounding, nothing else.
 const TOLERANCE: f32 = 1.0;
 /// Martin's ruling on the phone text-start budget.
-const PHONE_TEXT_START_BUDGET: f32 = 80.0;
+const PHONE_TEXT_START_MAX_PX: f32 = 80.0;
 /// Measured on the base at 1200 px, both paths (target/1586/d1-measure.md §3).
 const DESKTOP_TEXT_START_AT_1200: f32 = 388.0;
 /// Text start minus the main panel's x on the base desktop layout: indent 20 +
@@ -277,9 +277,9 @@ impl Outline<'_> {
         let top = starts[0];
         if width < PHONE_WIDTH_BREAKPOINT_PX {
             proptest::prop_assert!(
-                top <= PHONE_TEXT_START_BUDGET + TOLERANCE,
+                top <= PHONE_TEXT_START_MAX_PX + TOLERANCE,
                 "Phone budget at {width}px on {path}: a top-level block's text starts at {top}px, past the \
-                 {PHONE_TEXT_START_BUDGET}px phone budget (panel x {panel}, all depths {starts:?})"
+                 {PHONE_TEXT_START_MAX_PX}px phone budget (panel x {panel}, all depths {starts:?})"
             );
         } else {
             proptest::prop_assert!(
