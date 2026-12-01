@@ -40,8 +40,9 @@ pub(crate) fn nested_page_file(n: usize) -> (String, String) {
     )
 }
 
-/// Fails unless `text` is a headline or body line of some org file of the vault:
-/// a file-equals-render oracle passes when both sides leave the edit out.
+/// Fails unless `text` is a headline or body line of some org file of the
+/// vault: a file-equals-render oracle passes when both sides leave the edit
+/// out.
 pub(crate) async fn text_on_disk(env: &TestEnvironment, text: &str) -> Result<(), String> {
     let root = env.org_file_path("");
     let scanned = env
