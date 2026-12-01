@@ -1,13 +1,14 @@
-//! Where batched rounds and interleaved firing differ: an auto transition
-//! inhibited by a place that another auto transition of the same round
-//! produces.
+//! Interleaving: one auto firing at a time, then evaluate again, so an auto
+//! transition inhibited by a place that an earlier firing produced does not
+//! fire.
 //!
 //! Each drawn net has auto transitions in file order, all of one priority.
 //! `T<i>` consumes its own input, reads `Go`, produces `Out<i>` and may be
 //! inhibited by `Out<h>` of another transition, so one write of `Go` enables
-//! the drawn set at once. The reference is the executor's round rule: every
-//! transition enabled on the marking the round starts from fires, in file
-//! order, before any body's outputs land.
+//! the drawn set at once. The reference fires, one at a time, the first
+//! transition in file order that is enabled on the marking the earlier
+//! firings left. The executor and the reference model each must fire that
+//! order.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,6 +25,8 @@ use holon_net::load::net_def;
 use proptest::prelude::*;
 
 use crate::exec_support::Checked;
+use crate::exec_support::OrderT;
+use crate::exec_support::model_fire_order;
 
 #[derive(Debug, Clone)]
 struct Drawn {
@@ -49,10 +52,29 @@ fn yaml(ts: &[Drawn]) -> String {
 }
 
 fn reference(ts: &[Drawn]) -> Vec<String> {
-    (0..ts.len())
-        .filter(|&i| ts[i].enabled)
-        .map(|i| format!("T{i}"))
-        .collect()
+    let mut fired: Vec<usize> = Vec::new();
+    while let Some(i) = (0..ts.len()).find(|&i| {
+        ts[i].enabled
+            && !fired.contains(&i)
+            && ts[i].inhibited_by.is_none_or(|h| !fired.contains(&h))
+    }) {
+        fired.push(i);
+    }
+    fired.into_iter().map(|i| format!("T{i}")).collect()
+}
+
+fn model_fired(ts: &[Drawn]) -> Vec<String> {
+    let order: Vec<OrderT> = ts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| OrderT {
+            priority: 0,
+            inhibits: t.inhibited_by.map(|h| format!("Out{h}")),
+            out: format!("Out{i}"),
+            enabled: t.enabled,
+        })
+        .collect();
+    model_fire_order(&order)
 }
 
 fn fired(ts: &[Drawn]) -> Vec<String> {
@@ -122,10 +144,10 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
     #[test]
-    fn a_round_fires_every_transition_enabled_at_its_start(ts in drawn()) {
-        for ts in fixed() {
-            prop_assert_eq!(fired(&ts), reference(&ts), "net:\n{}", yaml(&ts));
+    fn a_firing_that_fills_an_inhibitor_stops_the_later_transition(ts in drawn()) {
+        for ts in fixed().into_iter().chain([ts]) {
+            prop_assert_eq!(model_fired(&ts), reference(&ts), "model, net:\n{}", yaml(&ts));
+            prop_assert_eq!(fired(&ts), reference(&ts), "executor, net:\n{}", yaml(&ts));
         }
-        prop_assert_eq!(fired(&ts), reference(&ts), "net:\n{}", yaml(&ts));
     }
 }

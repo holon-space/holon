@@ -21,7 +21,7 @@
 //! outside a firing.
 
 use std::borrow::Borrow;
-use std::cmp::Reverse;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -32,19 +32,23 @@ use std::time::Duration;
 use petri_net::Applied;
 use petri_net::At;
 use petri_net::Discipline;
+use petri_net::Fire;
+use petri_net::KeySel;
 use petri_net::MemRowStamp;
 use petri_net::MemStamp;
 use petri_net::MemStore;
 use petri_net::Out;
 use petri_net::RowView;
 use petri_net::Store;
+use petri_net::TransitionId;
+use petri_net::View;
 
 use crate::ids::AnswerId;
 use crate::ids::AskHash;
 pub use crate::ids::OccurrenceId;
 
-/// A round fires every transition its marking enables. A net still enabled
-/// after this many rounds of one call does not terminate.
+/// A call fires its enabled auto pairs one at a time; a net still enabled
+/// after this many firings of one call does not terminate.
 pub const MAX_ROUNDS: usize = 1000;
 
 /// The place where an effect with an unknown outcome parks its inputs
@@ -1145,7 +1149,11 @@ impl<V: Clone + fmt::Debug + 'static> petri_net::Kinds for TokenKinds<V> {
     type Place = Place;
     type Key = Subject;
     type Token = Token<V>;
-    type Binding = ();
+    type Binding = Start;
+
+    fn arrival(token: &Token<V>) -> u64 {
+        token.id
+    }
 }
 
 /// What the executor keeps of a row beside its tokens.
@@ -1199,8 +1207,6 @@ pub struct Tokens<V: Clone + fmt::Debug + 'static> {
     pools: BTreeMap<Place, (u32, Token<V>)>,
     /// Pool tokens a running firing holds; they count against the size.
     lent: BTreeMap<Place, u32>,
-    /// Every row changed since the executor last looked: what it decides again.
-    touched: BTreeSet<(Place, Subject)>,
     /// The executor's own places; the holding rows are among them.
     owned: BTreeSet<Place>,
 }
@@ -1225,7 +1231,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> PartialEq for Tokens<V> {
             && self.fifo == other.fifo
             && self.pools == other.pools
             && self.lent == other.lent
-            && self.touched == other.touched
             && rows(self) == rows(other)
     }
 }
@@ -1253,7 +1258,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
                 .collect(),
             pools: BTreeMap::new(),
             lent: BTreeMap::new(),
-            touched: BTreeSet::new(),
             owned: owned.clone(),
         };
         let pool_subject = Subject::new(POOL_SUBJECT);
@@ -1315,7 +1319,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         self.store.keys(&place)
     }
 
-    /// The row a (place, subject) is stored and touched under: a pool is one
+    /// The row a (place, subject) is stored under: a pool is one
     /// row shared by every subject.
     fn at(&self, place: &str, subject: &str) -> (Place, Subject) {
         let subject = if self.pools.contains_key(place) {
@@ -1338,10 +1342,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         self.meta.get(&self.at(place, subject))
     }
 
-    /// The row's meta, the row marked touched.
     fn meta_mut(&mut self, place: &Place, subject: &Subject) -> &mut RowMeta {
         let at = self.at(place, subject);
-        self.touched.insert(at.clone());
         self.meta.entry(at).or_default()
     }
 
@@ -1418,64 +1420,49 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         Ok(())
     }
 
-    /// The take: each input's head token moves behind a new `marker` at the
-    /// back of the `holding` row, with no version change; a pool gives a
-    /// unit, which the holding row records as the pool's unit token. Returns
-    /// each input's row version and token. The hidden-reservation twin
-    /// leaves the tokens in their rows, reserved.
-    fn take(
+    /// Fires the take `l0` of `kernel` for `subject`, then lends the pool units
+    /// it took. Returns the head token of each input. The hidden-reservation
+    /// twin leaves the tokens in their rows, reserved.
+    fn start(
         &mut self,
-        holding: &(Place, Subject),
+        kernel: &petri_net::Net<TokenKinds<V>>,
+        l0: TransitionId,
+        subject: &Subject,
         occurrence: &OccurrenceId,
-        inputs: &[(Place, Subject)],
+        inputs: &[Place],
         hidden: bool,
     ) -> Vec<Token<V>> {
-        let marker = self.fresh(Payload::Running {
+        let heads: Vec<Token<V>> = inputs
+            .iter()
+            .map(|p| {
+                let token = self.token(p, subject).cloned();
+                token.expect("decide checked every consumed token")
+            })
+            .collect();
+        let start = Start {
+            marker: self.next_id,
             occurrence: occurrence.clone(),
-            held: Vec::new(),
-        });
-        let mut consumes = Vec::new();
-        let mut outputs = vec![];
-        let mut taken = Vec::new();
-        for (place, subject) in inputs {
-            let (p, s) = self.at(place, subject);
-            let token = self
-                .token(&p, &s)
-                .cloned()
-                .expect("decide checked every consumed token");
-            if !hidden {
-                let out = if self.pools.contains_key(&p) {
-                    Out::New(token.clone())
-                } else {
-                    Out::Moved {
-                        from: consumes.len(),
-                        at: At::Back,
-                    }
-                };
-                consumes.push((p.clone(), s.clone()));
-                outputs.push((holding.0.clone(), holding.1.clone(), out));
-            }
-            self.meta_mut(&p, &s).reserved |= hidden;
-            taken.push(token);
-            self.lend(&p);
-        }
-        let held = inputs.iter().zip(&taken);
-        let held = held.map(|((place, _), t)| HeldFrom {
-            place: place.clone(),
-            token: t.id,
-            superseded: false,
-        });
-        let marker = Token {
-            payload: Payload::Running {
-                occurrence: occurrence.clone(),
-                held: held.collect(),
-            },
-            ..marker
         };
-        outputs.insert(0, (holding.0.clone(), holding.1.clone(), Out::New(marker)));
-        self.meta_mut(&holding.0, &holding.1);
-        self.apply(consumes, outputs);
-        taken
+        self.next_id += 1;
+        let name = kernel.transition(l0).name.clone();
+        let mut bound = kernel
+            .bind(&mut self.store)
+            .expect("the kernel binds the executor's store");
+        if let Err(why) = bound.fire_chosen(l0, subject.clone(), start) {
+            panic!("L0 refuses the start of {name} for {subject}: {why:?}");
+        }
+        for p in inputs {
+            self.meta_mut(p, subject).reserved |= hidden;
+            self.lend(p);
+        }
+        self.meta_mut(&Place::running(&name), subject);
+        heads
+    }
+
+    /// The id of the token every unit of each pool reads as.
+    fn units(&self) -> BTreeMap<Place, u64> {
+        let units = self.pools.iter();
+        units.map(|(p, (_, unit))| (p.clone(), unit.id)).collect()
     }
 
     /// A new token of `payload` with the next id.
@@ -1579,9 +1566,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
                 Dest::To(p, s, to) => outputs.push(at(&p, &s, to)),
                 Dest::Unit(p, s) => outputs.push((p, s, Out::Unit)),
             }
-        }
-        for (p, s, _) in &outputs {
-            self.touched.insert((p.clone(), s.clone()));
         }
         self.meta_mut(h, k);
         self.apply(vec![holding.clone(); row.len()], outputs);
@@ -1868,6 +1852,642 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
     }
 }
 
+/// What a decision reads the marking through: the executor's tokens, or the
+/// view of an L0 bind.
+trait Rows<V: Clone + fmt::Debug + 'static> {
+    /// Every token of the row, oldest first; a pool is one row whatever the
+    /// subject.
+    fn row(&self, place: &str, subject: &str) -> Vec<&Token<V>>;
+    fn subjects(&self, place: &str) -> Vec<Subject>;
+    /// The L1 row version a trace records; a bind keeps no trace.
+    fn version(&self, place: &str, subject: &str) -> u64;
+}
+
+impl<V: Clone + PartialEq + fmt::Debug + 'static> Rows<V> for Tokens<V> {
+    fn row(&self, place: &str, subject: &str) -> Vec<&Token<V>> {
+        Tokens::row(self, place, subject).collect()
+    }
+
+    fn subjects(&self, place: &str) -> Vec<Subject> {
+        Tokens::subjects(self, place)
+    }
+
+    fn version(&self, place: &str, subject: &str) -> u64 {
+        Tokens::version(self, place, subject)
+    }
+}
+
+/// The marking as an L0 bind sees it. A place the store does not hold reads
+/// as empty, as in [`Tokens::row`].
+struct ViewRows<'v, 's, V: Clone + fmt::Debug + 'static> {
+    view: RefCell<&'v mut View<'s, TokenKinds<V>>>,
+    /// The token every unit of a pool reads as.
+    units: &'v BTreeMap<Place, Token<V>>,
+    stored: &'v BTreeSet<Place>,
+}
+
+impl<V: Clone + PartialEq + fmt::Debug + 'static> Rows<V> for ViewRows<'_, '_, V> {
+    fn row(&self, place: &str, subject: &str) -> Vec<&Token<V>> {
+        let place = Place::new(place);
+        if !self.stored.contains(&place) {
+            return Vec::new();
+        }
+        let subject = Subject::new(if self.units.contains_key(&place) {
+            POOL_SUBJECT
+        } else {
+            subject
+        });
+        let row = self.view.borrow_mut().row(&place, &subject);
+        match row.expect("a bind reads every stored place") {
+            RowView::Tokens(tokens) => tokens,
+            RowView::Count(n) => vec![&self.units[&place]; n as usize],
+        }
+    }
+
+    fn subjects(&self, place: &str) -> Vec<Subject> {
+        let place = Place::new(place);
+        if !self.stored.contains(&place) {
+            return Vec::new();
+        }
+        let keys = self.view.borrow_mut().keys(&place);
+        keys.expect("a bind reads every stored place")
+    }
+
+    fn version(&self, _: &str, _: &str) -> u64 {
+        0
+    }
+}
+
+/// The net, a row source and the twin: everything a decision reads.
+struct Marking<'a, V: Clone + fmt::Debug + 'static> {
+    net: &'a NetDef<V>,
+    rows: &'a dyn Rows<V>,
+    twin: Option<Twin>,
+}
+
+impl<V: Clone + fmt::Debug + 'static> Clone for Marking<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V: Clone + fmt::Debug + 'static> Copy for Marking<'_, V> {}
+
+impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Marking<'a, V> {
+    fn twin(&self, twin: Twin) -> bool {
+        self.twin == Some(twin)
+    }
+
+    fn token(&self, place: &str, subject: &str) -> Option<&'a Token<V>> {
+        self.rows.row(place, subject).into_iter().next()
+    }
+
+    fn is_pool(&self, place: &str) -> bool {
+        self.net.places.get(place).is_some_and(|d| d.pool.is_some())
+    }
+
+    fn is_fifo(&self, place: &str) -> bool {
+        self.net
+            .places
+            .get(place)
+            .is_some_and(|d| d.pool.is_none() && d.capacity == Capacity::Fifo)
+    }
+
+    fn free(&self, place: &str) -> usize {
+        self.rows.row(place, POOL_SUBJECT).len()
+    }
+
+    pub fn mark(&self, transition: &str, subject: &str) -> Option<&'a Mark> {
+        let token = self.token(&Place::mark(transition), subject)?;
+        Some(Self::mark_of(token))
+    }
+
+    /// The enabledness check that decides a firing: its read trace and its
+    /// bound input, or the first reason it cannot fire.
+    fn decide(&self, t: &TransitionDef<V>, s: &Subject) -> Result<(Trace<V>, Record<V>), WhyNot> {
+        let mut trace = Trace::default();
+        let input = self.decide_into(t, s, &mut trace)?;
+        Ok((trace, input))
+    }
+
+    /// [`decide`](Self::decide) that leaves in `trace` what a refusal read
+    /// beyond the transition's own rows of `s`.
+    fn decide_into(
+        &self,
+        t: &TransitionDef<V>,
+        s: &Subject,
+        trace: &mut Trace<V>,
+    ) -> Result<Record<V>, WhyNot> {
+        if self.token(&t.running(), s).is_some() {
+            return Err(WhyNot::InFlight);
+        }
+        let bound = self.bind_input(t, s, trace);
+        if matches!(
+            bound,
+            Err(WhyNot::ReadsUndeclared(_) | WhyNot::DerivedCycle(_))
+        ) {
+            return bound;
+        }
+        let mark = self.mark(&t.name, s);
+        let same_input = bound.is_ok() && mark.is_some_and(|m| m.key == self.key(trace));
+        // ADR 0032 Q6.a: new input starts a new run at once, not after the
+        // backoff.
+        if let Some(due) = self.retry_due(&t.name, s)
+            && (bound.is_err() || same_input || mark.is_none())
+        {
+            return Err(WhyNot::RetryPending { due });
+        }
+        let mut input = bound?;
+        if t.trigger == Trigger::Auto
+            && same_input
+            && let Some(mark) = mark
+        {
+            return Err(WhyNot::FailedOnThisInput(mark.cause.clone()));
+        }
+        if let Some(p) = &self.net.answered_of(&t.name) {
+            let key = self.net.host.answer.keys.input;
+            if input.contains_key(key) {
+                return Err(WhyNot::BindsAnswerInput);
+            }
+            input.insert(key.to_owned(), self.answered(p, s).input.clone());
+        }
+        Ok(input)
+    }
+
+    /// The bound input of `t` for `s` from its arcs, its answer and its bind,
+    /// with every row read in `trace`.
+    fn bind_input(
+        &self,
+        t: &TransitionDef<V>,
+        s: &Subject,
+        trace: &mut Trace<V>,
+    ) -> Result<Record<V>, WhyNot> {
+        let present = |p: &Place| self.token(p, s).is_some();
+        let asked = self.net.answered_of(&t.name).is_some();
+        if let Some(p) = t
+            .consumes
+            .iter()
+            .find(|p| !self.available(p, s) || asked && self.front_taker(p, s).is_some())
+        {
+            return Err(WhyNot::Needs {
+                place: p.clone(),
+                held_by: self.holder(p, s),
+            });
+        }
+        if let Some(p) = t.reads.iter().find(|p| !present(p)) {
+            return Err(WhyNot::Needs {
+                place: p.clone(),
+                held_by: self.holder(p, s),
+            });
+        }
+        if let Some(p) = t.inhibits.iter().find(|p| present(p)) {
+            return Err(WhyNot::Inhibited(p.clone()));
+        }
+        for p in t.consumes.iter().chain(&t.reads).chain(&t.inhibits) {
+            trace.row(self, p, s);
+        }
+        let answered = self.net.answered_of(&t.name);
+        if let Some(p) = &answered
+            && !self.twin(Twin::OccurrenceNotInTrace)
+        {
+            let id = (self.net.host.text)(&self.answered(p, s).id);
+            let field = self.net.host.answer.keys.id.to_owned();
+            trace.row(self, p, s).fields.insert(field, Some(id));
+        }
+        let bound = (t.bind)(&mut self.reader(trace), s);
+        if let Some(place) = &trace.undeclared {
+            return Err(WhyNot::ReadsUndeclared(place.clone()));
+        }
+        if let Some(cycle) = &trace.cycle {
+            return Err(WhyNot::DerivedCycle(cycle.clone()));
+        }
+        bound.ok_or(WhyNot::Guard)
+    }
+
+    /// The `Answered` token a work firing consumes.
+    fn answered(&self, place: &Place, subject: &Subject) -> &'a Answered<V> {
+        let token = self
+            .token(place, subject)
+            .expect("decide checked every consumed token");
+        match &token.payload {
+            Payload::Answered(a) => a,
+            other => panic!("the {place} token of {subject} holds {other:?}"),
+        }
+    }
+
+    fn reader<'r>(&self, trace: &'r mut Trace<V>) -> Reader<'r, V>
+    where
+        'a: 'r,
+    {
+        Reader {
+            m: *self,
+            trace,
+            hide_value: !self.twin(Twin::ValueBeforeBind),
+            committed: false,
+        }
+    }
+
+    /// The content hash of a read trace: blake3 over a canonical encoding of
+    /// what was read, never of versions.
+    fn key(&self, trace: &Trace<V>) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        encode_rows(
+            &mut h,
+            trace,
+            self.twin(Twin::MarkByVersion),
+            self.net.host.encode,
+        );
+        h.finalize()
+    }
+
+    /// Whether the row's head is free to bind. Only the hidden-reservation
+    /// twin leaves a taken token in its row, listed by the take's marker.
+    fn available(&self, place: &Place, subject: &Subject) -> bool {
+        let Some(head) = self.token(place, subject) else {
+            return false;
+        };
+        let held = |sp: &Span<'_, V>| {
+            sp.held
+                .iter()
+                .any(|e| &e.place == place && e.token == head.id)
+        };
+        !(self.twin(Twin::HiddenReservation) && self.spans(subject).iter().any(held))
+    }
+
+    fn holder(&self, place: &Place, subject: &Subject) -> Option<Holder> {
+        let held = self.held_by_takes(place, subject);
+        if let Some(h) = held.iter().find(|h| !h.parked) {
+            return Some(Holder::Running(h.transition.clone()));
+        }
+        held.first()
+            .map(|h| Holder::OutcomeUnknown(h.occurrence.clone()))
+    }
+
+    fn retry_due(&self, transition: &str, subject: &Subject) -> Option<Duration> {
+        let token = self.token(&Place::retry_pending(transition), subject)?;
+        let Payload::RetryPending { due } = token.payload else {
+            panic!("'{transition}.RetryPending' of {subject} holds {token:?}");
+        };
+        Some(due)
+    }
+
+    /// The open takes of `subject` as the holding rows show them: the spans
+    /// of `<T>.Running` for each transition in net order, then the parked
+    /// spans by occurrence.
+    fn spans(&self, subject: &Subject) -> Vec<Span<'a, V>> {
+        let running = self
+            .net
+            .transitions
+            .iter()
+            .map(|t| (Some(&t.name), Place::running(&t.name), subject.clone()));
+        let parked = self.rows.subjects(OUTCOME_UNKNOWN).into_iter();
+        let parked = parked.map(|k| (None, Place::new(OUTCOME_UNKNOWN), k));
+        let mut spans = Vec::new();
+        for (transition, h, k) in running.chain(parked) {
+            let mut row = self.rows.row(&h, &k).into_iter().peekable();
+            while let Some(marker) = row.next() {
+                let mut tokens = Vec::new();
+                while let Some(t) = row.next_if(|t| !t.payload.is_marker()) {
+                    tokens.push(t);
+                }
+                let span = match &marker.payload {
+                    Payload::Running { occurrence, held } => Span {
+                        transition: transition.expect("a Running row").clone(),
+                        occurrence,
+                        parked: false,
+                        held,
+                        tokens,
+                    },
+                    Payload::Parked {
+                        transition,
+                        occurrence,
+                        subject: of,
+                        held,
+                        ..
+                    } if of == subject => Span {
+                        transition: transition.clone(),
+                        occurrence,
+                        parked: true,
+                        held,
+                        tokens,
+                    },
+                    Payload::Parked { .. } => continue,
+                    other => panic!("{h} of {k} holds {other:?} where a span starts"),
+                };
+                spans.push(span);
+            }
+        }
+        let parked = |sp: &Span<'_, V>| sp.parked.then(|| sp.occurrence.clone());
+        spans.sort_by_key(parked);
+        spans
+    }
+
+    /// The tokens of `place` of `subject` that open takes hold in their
+    /// spans, each with its take.
+    fn held_by_takes(&self, place: &Place, subject: &Subject) -> Vec<HeldBy<'a, V>> {
+        let mut out = Vec::new();
+        for span in self.spans(subject) {
+            for token in &span.tokens {
+                let from = span.held.iter();
+                let Some(e) = from
+                    .into_iter()
+                    .find(|e| &e.place == place && e.token == token.id)
+                else {
+                    continue;
+                };
+                out.push(HeldBy {
+                    transition: span.transition.clone(),
+                    occurrence: span.occurrence,
+                    parked: span.parked,
+                    token,
+                    superseded: e.superseded,
+                });
+            }
+        }
+        out
+    }
+
+    /// The token a row shows in the committed state: its own, or one that an
+    /// open take holds from it and would put back on failure. In a FIFO row
+    /// that is the oldest by token id; a single-token row's own token is
+    /// newer than a held one.
+    fn committed_front(&self, place: &str, subject: &str) -> Option<&'a Token<V>> {
+        let (place, subject) = (Place::new(place), Subject::new(subject));
+        if self.is_pool(&place) {
+            return self.token(&place, &subject);
+        }
+        let held = self
+            .held_by_takes(&place, &subject)
+            .into_iter()
+            .filter(|h| !h.superseded)
+            .map(|h| h.token);
+        if self.is_fifo(&place) {
+            held.chain(self.token(&place, &subject))
+                .min_by_key(|t| t.id)
+        } else {
+            self.token(&place, &subject)
+                .or_else(|| held.max_by_key(|t| t.id))
+        }
+    }
+
+    /// The open take that holds the committed front of a row ahead of the
+    /// row's own head. An asked work takes only the front its situation
+    /// showed, so it waits for that take.
+    fn front_taker(&self, place: &Place, subject: &Subject) -> Option<HeldBy<'a, V>> {
+        let front = self.committed_front(place, subject)?.id;
+        if self.token(place, subject).is_some_and(|t| t.id == front) {
+            return None;
+        }
+        self.held_by_takes(place, subject)
+            .into_iter()
+            .find(|h| h.token.id == front)
+    }
+
+    fn mark_of(token: &Token<V>) -> &Mark {
+        let Payload::Mark(mark) = &token.payload else {
+            panic!("a mark place holds {token:?}");
+        };
+        mark
+    }
+}
+
+/// The binding of a start: the marker id and occurrence L1 minted for it.
+#[derive(Clone, Debug)]
+struct Start {
+    marker: u64,
+    occurrence: OccurrenceId,
+}
+
+/// Whether a bind may fire for a subject, read from the bind's rows.
+type Gate<V> = Arc<dyn Fn(&dyn Rows<V>, &Subject) -> bool + Send + Sync>;
+
+/// The L0 transition of a take: when `gate` lets it, the heads of
+/// `consumes` move behind a new Running marker at the back of `<T>.Running`
+/// of the subject (a pool gives a unit). With `retry`, it also consumes the
+/// row's pending retry as its last arc; without, that row must be empty.
+struct TakeSpec<V> {
+    name: Arc<str>,
+    trigger: petri_net::Trigger,
+    priority: i32,
+    consumes: Vec<Place>,
+    /// The unit token id of each pool place of the net.
+    units: BTreeMap<Place, u64>,
+    /// The tokens stay in their rows (hidden-reservation twin).
+    hidden: bool,
+    retry: bool,
+    stored: BTreeSet<Place>,
+    same_key_reads: Vec<Place>,
+    gate: Gate<V>,
+}
+
+fn unit_token<V>(id: u64) -> Token<V> {
+    Token {
+        id,
+        envelope: Envelope::default(),
+        payload: Payload::Record(Record::new()),
+    }
+}
+
+impl<V: Clone + PartialEq + fmt::Debug + 'static> TakeSpec<V> {
+    fn transition(self) -> petri_net::Transition<TokenKinds<V>> {
+        let TakeSpec {
+            name,
+            trigger,
+            priority,
+            consumes: inputs,
+            units,
+            hidden,
+            retry,
+            stored,
+            same_key_reads,
+            gate,
+        } = self;
+        let running = Place::running(&name);
+        let pending = petri_net::ArcSpec {
+            place: Place::retry_pending(&name),
+            key: KeySel::Own,
+        };
+        let mut consumes: Vec<_> = inputs
+            .iter()
+            .filter(|_| !hidden)
+            .map(|p| petri_net::ArcSpec {
+                place: p.clone(),
+                key: if units.contains_key(p) {
+                    KeySel::Fixed(Subject::new(POOL_SUBJECT))
+                } else {
+                    KeySel::Own
+                },
+            })
+            .collect();
+        let mut inhibits = Vec::new();
+        if retry {
+            consumes.push(pending);
+        } else {
+            inhibits.push(pending);
+        }
+        let reads = stored.iter().cloned().collect();
+        let to = running.clone();
+        let minted = name.clone();
+        // A pool serves its waiters oldest first.
+        let waiter = inputs.iter().find(|p| !units.contains_key(*p));
+        let key_order = match waiter {
+            Some(w) if !hidden && inputs.iter().any(|p| units.contains_key(p)) => {
+                petri_net::KeyOrder::ByHead(w.clone())
+            }
+            _ => petri_net::KeyOrder::Ascending,
+        };
+        let bind: petri_net::Bind<TokenKinds<V>> = Arc::new(move |view, s, start| {
+            let units: BTreeMap<Place, Token<V>> = units
+                .iter()
+                .map(|(p, &id)| (p.clone(), unit_token(id)))
+                .collect();
+            let rows = ViewRows {
+                view: RefCell::new(view),
+                units: &units,
+                stored: &stored,
+            };
+            if !gate(&rows, s) {
+                return None;
+            }
+            let held = inputs
+                .iter()
+                .map(|p| {
+                    Some(HeldFrom {
+                        place: p.clone(),
+                        token: rows.row(p, s).first()?.id,
+                        superseded: false,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            // `settle` and `next_enabled` fire without a start; their marker
+            // is a stand-in.
+            let (id, occurrence) = match start {
+                Some(start) => (start.marker, start.occurrence.clone()),
+                None => (
+                    0,
+                    OccurrenceId::Minted {
+                        transition: minted.clone(),
+                        n: 0,
+                    },
+                ),
+            };
+            let marker = Token {
+                id,
+                envelope: Envelope::default(),
+                payload: Payload::Running { occurrence, held },
+            };
+            let mut outputs = vec![(to.clone(), s.clone(), Out::New(marker))];
+            if !hidden {
+                for (i, p) in inputs.iter().enumerate() {
+                    let out = match units.get(p) {
+                        Some(unit) => Out::New(unit.clone()),
+                        None => Out::Moved {
+                            from: i,
+                            at: At::Back,
+                        },
+                    };
+                    outputs.push((to.clone(), s.clone(), out));
+                }
+            }
+            Some(Fire { outputs })
+        });
+        petri_net::Transition {
+            name: name.to_string(),
+            trigger,
+            priority,
+            consumes,
+            reads,
+            same_key_reads,
+            inhibits,
+            produces: vec![running],
+            key_order,
+            bind,
+        }
+    }
+}
+
+/// The L0 net of an executor: per L1 transition, a take without and one
+/// with a pending retry to consume. Every start fires through it.
+struct Kernel<V: Clone + fmt::Debug + 'static> {
+    net: petri_net::Net<TokenKinds<V>>,
+    /// Per L1 transition: its L0 take without, and with, a pending retry.
+    /// `None` for an auto transition with no stored input: it has no
+    /// subject to fire for.
+    starts: Vec<[Option<TransitionId>; 2]>,
+    /// Per L0 transition, its L1 transition.
+    l1: Vec<usize>,
+}
+
+impl<V: Clone + PartialEq + fmt::Debug + 'static> Kernel<V> {
+    fn new(net: &Arc<NetDef<V>>, tokens: &Tokens<V>, twin: Option<Twin>) -> Self {
+        let mut b = petri_net::NetBuilder::default();
+        for (p, d) in tokens.store.places() {
+            b.place(p, d);
+        }
+        let stored: BTreeSet<Place> = tokens.places.clone();
+        let units = tokens.units();
+        let failure_ports: BTreeSet<&Place> = net
+            .transitions
+            .iter()
+            .filter_map(|d| d.on_failure.as_ref())
+            .collect();
+        let mut starts = Vec::new();
+        let mut l1 = Vec::new();
+        for (i, t) in net.transitions.iter().enumerate() {
+            let same_key_reads: Vec<Place> = t
+                .consumes
+                .iter()
+                .chain(&t.reads)
+                .filter(|p| stored.contains(*p))
+                .cloned()
+                .collect();
+            let auto = t.trigger == Trigger::Auto;
+            if auto && same_key_reads.is_empty() {
+                starts.push([None, None]);
+                continue;
+            }
+            let skip = twin == Some(Twin::KeepWorkFailed)
+                && t.consumes.iter().any(|p| failure_ports.contains(p));
+            let pair = [false, true].map(|retry| {
+                let net = net.clone();
+                let gate: Gate<V> = Arc::new(move |rows, s| {
+                    let m = Marking {
+                        net: &net,
+                        rows,
+                        twin,
+                    };
+                    !skip && m.decide(&net.transitions[i], s).is_ok()
+                });
+                let spec = TakeSpec {
+                    name: t.name.clone(),
+                    trigger: if auto {
+                        petri_net::Trigger::Auto
+                    } else {
+                        petri_net::Trigger::External
+                    },
+                    priority: t.priority,
+                    consumes: t.consumes.clone(),
+                    units: units.clone(),
+                    hidden: twin == Some(Twin::HiddenReservation),
+                    retry,
+                    stored: stored.clone(),
+                    same_key_reads: if auto {
+                        same_key_reads.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    gate,
+                };
+                l1.push(i);
+                Some(b.transition(spec.transition()))
+            });
+            starts.push(pair);
+        }
+        let net = b.build().expect("the kernel of a checked net builds");
+        Kernel { net, starts, l1 }
+    }
+}
+
 /// Everything a firing's enabledness check read, captured once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace<V> {
@@ -1918,8 +2538,8 @@ impl<V> Default for RowRead<V> {
 }
 
 impl<V: Clone + PartialEq + fmt::Debug + 'static> Trace<V> {
-    fn row(&mut self, exec: &Executor<V>, place: &str, subject: &str) -> &mut RowRead<V> {
-        let row = self.committed_row(exec, place, subject, exec.tokens.token(place, subject));
+    fn row(&mut self, m: &Marking<'_, V>, place: &str, subject: &str) -> &mut RowRead<V> {
+        let row = self.committed_row(m, place, subject, m.token(place, subject));
         row.committed = false;
         row
     }
@@ -1927,7 +2547,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Trace<V> {
     /// The row as the committed view `front` shows it.
     fn committed_row(
         &mut self,
-        exec: &Executor<V>,
+        m: &Marking<'_, V>,
         place: &str,
         subject: &str,
         front: Option<&Token<V>>,
@@ -1935,7 +2555,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Trace<V> {
         self.rows
             .entry((Place::new(place), Subject::new(subject)))
             .or_insert_with(|| RowRead {
-                version: exec.tokens.version(place, subject),
+                version: m.rows.version(place, subject),
                 present: front.is_some(),
                 fields: BTreeMap::new(),
                 cause: None,
@@ -1957,7 +2577,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Trace<V> {
 
 /// The view a guard, a binding or a derived place reads the marking through.
 pub struct Reader<'a, V: Clone + fmt::Debug + 'static> {
-    exec: &'a Executor<V>,
+    m: Marking<'a, V>,
     trace: &'a mut Trace<V>,
     /// The value of an `Answered` token reads as absent.
     hide_value: bool,
@@ -1967,7 +2587,7 @@ pub struct Reader<'a, V: Clone + fmt::Debug + 'static> {
 
 impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
     pub fn field(&mut self, place: &str, subject: &str, field: &str) -> Option<V> {
-        let net = &self.exec.net;
+        let net = self.m.net;
         if !self.declared(place) {
             return None;
         }
@@ -2010,8 +2630,8 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
         if !self.declared(place) {
             return 0;
         }
-        self.trace.row(self.exec, place, POOL_SUBJECT);
-        self.exec.tokens.free(place)
+        self.trace.row(&self.m, place, POOL_SUBJECT);
+        self.m.free(place)
     }
 
     /// The cause in the header of a failure or timeout port token.
@@ -2019,15 +2639,11 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
         if !self.declared(place) {
             return None;
         }
-        let cause = self
-            .exec
-            .tokens
-            .token(place, subject)
-            .and_then(|t| match &t.payload {
-                Payload::Failure { cause } => Some(cause.clone()),
-                _ => None,
-            });
-        self.trace.row(self.exec, place, subject).cause = Some(cause.clone());
+        let cause = self.m.token(place, subject).and_then(|t| match &t.payload {
+            Payload::Failure { cause } => Some(cause.clone()),
+            _ => None,
+        });
+        self.trace.row(&self.m, place, subject).cause = Some(cause.clone());
         cause
     }
 
@@ -2037,20 +2653,16 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
         if !self.declared(place) {
             return None;
         }
-        let output = self
-            .exec
-            .tokens
-            .token(place, subject)
-            .and_then(|t| match &t.payload {
-                Payload::Candidate(c) => Some(c.output.clone()),
-                _ => None,
-            });
-        self.trace.row(self.exec, place, subject).candidate = Some(output.clone());
+        let output = self.m.token(place, subject).and_then(|t| match &t.payload {
+            Payload::Candidate(c) => Some(c.output.clone()),
+            _ => None,
+        });
+        self.trace.row(&self.m, place, subject).candidate = Some(output.clone());
         output
     }
 
     pub fn present(&mut self, place: &str, subject: &str) -> bool {
-        let net = &self.exec.net;
+        let net = self.m.net;
         if !self.declared(place) {
             return false;
         }
@@ -2072,24 +2684,24 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
 
     fn token(&self, place: &str, subject: &str) -> Option<&'a Token<V>> {
         if self.committed {
-            self.exec.committed_front(place, subject)
+            self.m.committed_front(place, subject)
         } else {
-            self.exec.tokens.token(place, subject)
+            self.m.token(place, subject)
         }
     }
 
     fn row(&mut self, place: &str, subject: &str) -> &mut RowRead<V> {
         if self.committed {
-            let front = self.exec.committed_front(place, subject);
-            self.trace.committed_row(self.exec, place, subject, front)
+            let front = self.m.committed_front(place, subject);
+            self.trace.committed_row(&self.m, place, subject, front)
         } else {
-            self.trace.row(self.exec, place, subject)
+            self.trace.row(&self.m, place, subject)
         }
     }
 
     /// An undeclared place reads as empty and refuses the firing that read it.
     fn declared(&mut self, place: &str) -> bool {
-        let declared = self.exec.net.places.contains_key(place);
+        let declared = self.m.net.places.contains_key(place);
         if !declared {
             self.trace
                 .undeclared
@@ -2101,7 +2713,7 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
     /// A derived row that reads itself reads as empty and refuses what
     /// evaluated it.
     fn derived(&mut self, place: &str, s: &Subject) -> Option<Record<V>> {
-        let PlaceKind::Derived(derive) = &self.exec.net.place_def(place).kind else {
+        let PlaceKind::Derived(derive) = &self.m.net.place_def(place).kind else {
             panic!("'{place}' is no derived place");
         };
         let row = (Place::new(place), s.clone());
@@ -2141,7 +2753,7 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
             ..Trace::default()
         };
         let r = f(&mut Reader {
-            exec: self.exec,
+            m: self.m,
             trace: &mut sub,
             hide_value: self.hide_value,
             committed: self.committed,
@@ -2174,7 +2786,7 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Reader<'a, V> {
     /// A field as a string; `None` when absent or not a string.
     pub fn text(&mut self, place: &str, subject: &str, field: &str) -> Option<String> {
         let value = self.field(place, subject, field)?;
-        (self.exec.net.host.as_text)(&value).map(str::to_owned)
+        (self.m.net.host.as_text)(&value).map(str::to_owned)
     }
 }
 
@@ -2748,7 +3360,7 @@ struct Attempt<V> {
 }
 
 pub struct Executor<V: Clone + fmt::Debug + 'static> {
-    net: NetDef<V>,
+    net: Arc<NetDef<V>>,
     tokens: Tokens<V>,
     runs: BTreeMap<(Arc<str>, Subject), Run>,
     in_flight: BTreeMap<AttemptId, Attempt<V>>,
@@ -2766,31 +3378,13 @@ pub struct Executor<V: Clone + fmt::Debug + 'static> {
     deltas: BTreeMap<OccurrenceId, Delta<V>>,
     conditions: Vec<Condition>,
     requests: Vec<EffectRequest<V>>,
-    /// The auto transitions whose enabledness reads each place for the
-    /// subject it decides (its inputs, inhibitors and run state).
-    watchers: Watchers,
-    /// Who declined on a read of a row: decided again when the row changes.
-    waiters: BTreeMap<(Place, Subject), BTreeSet<Decision>>,
-    /// Per transition, the auto producers of a place it produces that come
-    /// before it in priority order.
-    preferred: Vec<Vec<usize>>,
-    /// The (transition, subject) pairs to decide again. A pair outside it
-    /// decides as it did last time, because no row it read changed since.
-    pending: BTreeMap<Arc<str>, BTreeSet<Subject>>,
-    /// Transitions to decide again for every subject: a pool they take from
-    /// changed, which is one row shared by every subject.
-    pending_all: BTreeSet<Arc<str>>,
+    kernel: Kernel<V>,
     now: Duration,
     next_attempt: u64,
     next_minted: u64,
     #[cfg(feature = "naive-twins")]
     twin: Option<Twin>,
 }
-
-type Watchers = BTreeMap<Place, Vec<Arc<str>>>;
-
-/// A (transition, subject) pair: one enabledness decision.
-type Decision = (Arc<str>, Subject);
 
 /// What the commit of a work occurrence of an ask changed: the content before
 /// it and the version after it, per (place, subject).
@@ -2830,51 +3424,23 @@ pub fn hash_from_text(text: &str) -> Result<AskHash, blake3::HexError> {
     Ok(AskHash(*blake3::Hash::from_hex(text)?.as_bytes()))
 }
 
-/// Per place, the auto transitions that watch it; per transition, its
-/// preferred producers.
-fn caches<V: Clone + PartialEq + fmt::Debug + 'static>(
-    net: &NetDef<V>,
-) -> (Watchers, Vec<Vec<usize>>) {
-    let mut watchers = Watchers::new();
-    for t in net
-        .transitions
-        .iter()
-        .filter(|t| t.trigger == Trigger::Auto)
-    {
-        let run_state = [t.running(), Place::retry_pending(&t.name)];
-        for p in (t
-            .consumes
-            .iter()
-            .chain(&t.reads)
-            .chain(&t.inhibits)
-            .cloned())
-        .chain(run_state)
-        .chain(net.answered_of(&t.name))
-        {
-            watchers.entry(p).or_default().push(t.name.clone());
+impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
+    pub fn mark(&self, transition: &str, subject: &str) -> Option<&Mark> {
+        self.marking().mark(transition, subject)
+    }
+
+    pub(crate) fn holder(&self, place: &Place, subject: &Subject) -> Option<Holder> {
+        self.marking().holder(place, subject)
+    }
+
+    fn marking(&self) -> Marking<'_, V> {
+        Marking {
+            net: &self.net,
+            rows: &self.tokens,
+            twin: self.twin_flag(),
         }
     }
-    let preferred = net
-        .transitions
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            net.transitions
-                .iter()
-                .enumerate()
-                .filter(|&(j, u)| {
-                    u.trigger == Trigger::Auto
-                        && u.produces.iter().any(|p| t.produces.contains(p))
-                        && (u.priority, Reverse(j)) > (t.priority, Reverse(i))
-                })
-                .map(|(j, _)| j)
-                .collect()
-        })
-        .collect();
-    (watchers, preferred)
-}
 
-impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     pub fn new(mut net: NetDef<V>) -> Result<Self, LoadError> {
         net.check()?;
         let exec = Self::on(net);
@@ -2885,7 +3451,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// The executor of a checked net, on its initial marking.
     fn on(net: NetDef<V>) -> Self {
         let tokens = Tokens::new(&net.places, &net.owned);
-        let (watchers, preferred) = caches(&net);
+        let net = Arc::new(net);
+        let kernel = Kernel::new(&net, &tokens, None);
         Self {
             net,
             tokens,
@@ -2900,11 +3467,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             deltas: BTreeMap::new(),
             conditions: Vec::new(),
             requests: Vec::new(),
-            watchers,
-            waiters: BTreeMap::new(),
-            preferred,
-            pending: BTreeMap::new(),
-            pending_all: BTreeSet::new(),
+            kernel,
             now: Duration::ZERO,
             next_attempt: 0,
             next_minted: 0,
@@ -2918,36 +3481,14 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         Self {
             #[cfg(feature = "naive-twins")]
             twin: self.twin,
-            ..Self::on(self.net.clone())
+            ..Self::on((*self.net).clone())
         }
     }
 
-    /// Drops every cache the executor rebuilds from its net and marking, as
-    /// a restart does (Crash law): the next quiescence decides every auto
-    /// pair again.
+    /// Rebuilds what the executor derives from its net, as a restart does
+    /// (Crash law): the L0 kernel. It remembers no decision.
     pub fn crash(&mut self) {
-        (self.watchers, self.preferred) = caches(&self.net);
-        self.waiters.clear();
-        self.pending.clear();
-        self.pending_all = self
-            .net
-            .transitions
-            .iter()
-            .filter(|t| t.trigger == Trigger::Auto)
-            .map(|t| t.name.clone())
-            .collect();
-    }
-
-    /// Whether no decline is remembered and every auto transition decides
-    /// again for every subject: the state `crash` leaves.
-    pub fn decides_all_again(&self) -> bool {
-        self.waiters.is_empty()
-            && self
-                .net
-                .transitions
-                .iter()
-                .filter(|t| t.trigger == Trigger::Auto)
-                .all(|t| self.pending_all.contains(&t.name))
+        self.kernel = Kernel::new(&self.net, &self.tokens, self.twin_flag());
     }
 
     /// Evaluates every derived place once on the initial marking: a cycle it
@@ -2958,7 +3499,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         for (place, def) in &self.net.places {
             if let PlaceKind::Derived(_) = def.kind {
                 let mut trace = Trace::default();
-                self.reader(&mut trace).derived(place, &probe);
+                self.marking().reader(&mut trace).derived(place, &probe);
                 if let Some(cycle) = trace.cycle {
                     return Err(LoadError::DerivedCycle(cycle));
                 }
@@ -2970,12 +3511,23 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     #[cfg(feature = "naive-twins")]
     pub fn with_twin(mut self, twin: Twin) -> Self {
         self.twin = Some(twin);
+        self.crash();
         self
     }
 
     #[cfg(feature = "naive-twins")]
     fn twin(&self, twin: Twin) -> bool {
         self.twin == Some(twin)
+    }
+
+    #[cfg(feature = "naive-twins")]
+    fn twin_flag(&self) -> Option<Twin> {
+        self.twin
+    }
+
+    #[cfg(not(feature = "naive-twins"))]
+    fn twin_flag(&self) -> Option<Twin> {
+        None
     }
 
     #[cfg(not(feature = "naive-twins"))]
@@ -2996,21 +3548,17 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// Empty after every successful quiescence (Level-dead law). It runs the
     /// bind of every such pair.
     pub fn level_violations(&self) -> Vec<LevelViolation> {
-        let none = BTreeSet::new();
         let mut found = Vec::new();
-        for (i, t) in self.net.transitions.iter().enumerate() {
+        for t in &self.net.transitions {
             if t.trigger != Trigger::Auto
                 || self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(t)
             {
                 continue;
             }
             for s in self.subjects(t) {
-                let Ok((_, input)) = self.decide(t, &s) else {
+                let Ok((_, input)) = self.marking().decide(t, &s) else {
                     continue;
                 };
-                if self.preferred_enabled(i, &s, &none).is_some() {
-                    continue;
-                }
                 let rows = |ps: &[Place]| {
                     ps.iter()
                         .map(|p| {
@@ -3035,11 +3583,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         found
     }
 
-    pub fn mark(&self, transition: &str, subject: &str) -> Option<&Mark> {
-        let token = self.tokens.token(&Place::mark(transition), subject)?;
-        Some(Self::mark_of(token))
-    }
-
     pub fn marks(&self) -> impl Iterator<Item = (&str, &Subject, &Mark)> {
         let mut names: Vec<&str> = self.net.transitions.iter().map(|t| &*t.name).collect();
         names.sort_unstable();
@@ -3047,16 +3590,13 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             self.tokens
                 .subjects_of(Place::mark(t))
                 .filter_map(move |s| {
-                    Some((t, s, Self::mark_of(self.tokens.token(&Place::mark(t), s)?)))
+                    Some((
+                        t,
+                        s,
+                        Marking::mark_of(self.tokens.token(&Place::mark(t), s)?),
+                    ))
                 })
         })
-    }
-
-    fn mark_of(token: &Token<V>) -> &Mark {
-        let Payload::Mark(mark) = &token.payload else {
-            panic!("a mark place holds {token:?}");
-        };
-        mark
     }
 
     /// The retries running now, with the cause of the attempt they retry: the
@@ -3224,7 +3764,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     pub fn derive(&self, place: &str, subject: &Subject) -> Result<Option<Record<V>>, DeriveError> {
         self.derived_place(place)?;
         let mut trace = Trace::default();
-        let row = self.reader(&mut trace).derived(place, subject);
+        let row = self.marking().reader(&mut trace).derived(place, subject);
         match (trace.undeclared, trace.cycle) {
             (Some(read), _) => Err(DeriveError::ReadsUndeclared {
                 place: Place::new(place),
@@ -3310,7 +3850,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 ReversalOutcome::NotProcessClass
             } else if self.tokens.version(&place, &subject) != version {
                 ReversalOutcome::Changed
-            } else if let Some(holder) = self.holder(&place, &subject) {
+            } else if let Some(holder) = self.marking().holder(&place, &subject) {
                 ReversalOutcome::Held(holder)
             } else if let Some(content) = before {
                 match self.tokens.put_with(&place, &subject, content, None) {
@@ -3408,7 +3948,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         subject: &str,
     ) -> Result<Option<WhyNot>, UnknownTransition> {
         let t = self.net.find_transition(transition)?;
-        Ok(self.decide(t, &Subject::new(subject)).err())
+        Ok(self.marking().decide(t, &Subject::new(subject)).err())
     }
 
     /// Runs timers due at `now`, then the auto transitions to quiescence.
@@ -3432,8 +3972,9 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .any(|port| t.consumes.contains(port))
     }
 
-    /// Fires every enabled auto transition until none is enabled, and takes
-    /// the effect requests; `Err` holds the rounds run. It fires no timer.
+    /// Fires the auto pair L0 names next, one at a time, until none is
+    /// enabled, and takes the effect requests; `Err` holds the firings run.
+    /// It fires no timer.
     fn quiesce(&mut self, now: Duration) -> Result<Vec<EffectRequest<V>>, usize> {
         if self.twin(Twin::NoQuiescence) {
             return Ok(std::mem::take(&mut self.requests));
@@ -3441,95 +3982,66 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         for _ in 0..MAX_ROUNDS {
             self.apply_pending_undos();
             self.release_held(now);
-            let mut started = Vec::new();
-            let mut fired = BTreeSet::new();
-            for i in 0..self.net.transitions.len() {
-                let t = &self.net.transitions[i];
-                if t.trigger != Trigger::Auto
-                    || self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(t)
-                {
-                    continue;
-                }
-                let name = t.name.clone();
-                for s in self.due(i) {
-                    let t = &self.net.transitions[i];
-                    let mut trace = Trace::default();
-                    match self.decide_into(t, &s, &mut trace) {
-                        Ok(input) => {
-                            if let Some(j) = self.preferred_enabled(i, &s, &fired) {
-                                let first = self.net.transitions[j].name.clone();
-                                self.pending.entry(first).or_default().insert(s.clone());
-                                self.pending.entry(name.clone()).or_default().insert(s);
-                                continue;
-                            }
-                            fired.insert((i, s.clone()));
-                            let occurrence = match self.net.answered_of(&name) {
-                                Some(p) => work_occurrence(&name, &self.answered(&p, &s).id),
-                                None => self.mint(&name),
-                            };
-                            started.push(self.start(&name, s, occurrence, trace, input, now));
-                        }
-                        Err(why) => {
-                            let c = match why {
-                                WhyNot::ReadsUndeclared(place) => {
-                                    Some(Condition::ReadsUndeclared {
-                                        transition: name.clone(),
-                                        subject: s.clone(),
-                                        place,
-                                    })
-                                }
-                                WhyNot::BindsAnswerInput => Some(Condition::BindsAnswerInput {
-                                    work: name.clone(),
-                                    subject: s.clone(),
-                                }),
-                                WhyNot::DerivedCycle(cycle) => Some(Condition::DerivedCycle {
-                                    transition: name.clone(),
-                                    subject: s.clone(),
-                                    cycle,
-                                }),
-                                _ => None,
-                            };
-                            if let Some(c) = c
-                                && !self.conditions.contains(&c)
-                            {
-                                self.conditions.push(c);
-                            }
-                            for (place, subject) in trace.rows.into_keys() {
-                                let subject = self.tokens.at(&place, &subject).1;
-                                self.waiters
-                                    .entry((place, subject))
-                                    .or_default()
-                                    .insert((name.clone(), s.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-            if started.is_empty() {
+            let next = self
+                .kernel
+                .net
+                .bind(&mut self.tokens.store)
+                .expect("the kernel binds the executor's store")
+                .next_enabled();
+            let Some((l0, s)) = next else {
+                self.disclose_declines();
                 self.derive_parked_waits();
                 return Ok(std::mem::take(&mut self.requests));
-            }
-            for id in started {
-                self.run_body(id, now);
-            }
+            };
+            let t = &self.net.transitions[self.kernel.l1[l0.0]];
+            let name = t.name.clone();
+            let mut trace = Trace::default();
+            let input = self
+                .marking()
+                .decide_into(t, &s, &mut trace)
+                .unwrap_or_else(|why| panic!("L0 fires {name} for {s}, L1 refuses: {why:?}"));
+            let occurrence = match self.net.answered_of(&name) {
+                Some(p) => work_occurrence(&name, &self.marking().answered(&p, &s).id),
+                None => self.mint(&name),
+            };
+            let id = self.start(&name, s, occurrence, trace, input, now);
+            self.run_body(id, now);
         }
         Err(MAX_ROUNDS)
     }
 
-    /// A producer that comes before `i` in priority order and fires for `s`
-    /// in this round, or did.
-    fn preferred_enabled(
-        &self,
-        i: usize,
-        s: &Subject,
-        fired: &BTreeSet<(usize, Subject)>,
-    ) -> Option<usize> {
-        self.preferred[i].iter().copied().find(|&j| {
-            let u = &self.net.transitions[j];
-            fired.contains(&(j, s.clone()))
-                || !(self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(u))
-                    && self.decide(u, s).is_ok()
-        })
+    /// Discloses the auto pairs whose bind breaks a rule of the net.
+    fn disclose_declines(&mut self) {
+        for t in self.net.clone().transitions.iter() {
+            if t.trigger != Trigger::Auto
+                || self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(t)
+            {
+                continue;
+            }
+            let name = &t.name;
+            for s in self.subjects(t) {
+                let c = match self.marking().decide(t, &s) {
+                    Err(WhyNot::ReadsUndeclared(place)) => Condition::ReadsUndeclared {
+                        transition: name.clone(),
+                        subject: s,
+                        place,
+                    },
+                    Err(WhyNot::BindsAnswerInput) => Condition::BindsAnswerInput {
+                        work: name.clone(),
+                        subject: s,
+                    },
+                    Err(WhyNot::DerivedCycle(cycle)) => Condition::DerivedCycle {
+                        transition: name.clone(),
+                        subject: s,
+                        cycle,
+                    },
+                    _ => continue,
+                };
+                if !self.conditions.contains(&c) {
+                    self.conditions.push(c);
+                }
+            }
+        }
     }
 
     /// Settles what an undo could not reverse while a later firing held the
@@ -3555,7 +4067,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 let occurrence = work_occurrence(&work, &answer.to_string());
                 let mut keep = Vec::new();
                 for (place, subject, holder) in held {
-                    if self.holder(&place, &subject).is_some() {
+                    if self.marking().holder(&place, &subject).is_some() {
                         keep.push((place, subject, holder));
                         continue;
                     }
@@ -3630,13 +4142,14 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             return Err(FireError::DuplicateOccurrence(occurrence));
         }
         let subject = Subject::new(subject);
-        let (trace, mut input) = self
-            .decide(t, &subject)
-            .map_err(|why| FireError::NotEnabled {
-                transition: transition.to_string(),
-                subject: subject.clone(),
-                why,
-            })?;
+        let (trace, mut input) =
+            self.marking()
+                .decide(t, &subject)
+                .map_err(|why| FireError::NotEnabled {
+                    transition: transition.to_string(),
+                    subject: subject.clone(),
+                    why,
+                })?;
         let name = t.name.clone();
         if let Some(field) = value.keys().find(|k| input.contains_key(*k)) {
             return Err(FireError::ValueCollides {
@@ -3946,228 +4459,17 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
     }
 
-    /// The subjects to decide `transitions[i]` for: those it may fire for
-    /// whose decision may have changed since it was last taken.
-    fn due(&mut self, i: usize) -> Vec<Subject> {
-        let t = &self.net.transitions[i];
-        for row in std::mem::take(&mut self.tokens.touched) {
-            let (place, subject) = &row;
-            for name in self.watchers.get(place).into_iter().flatten() {
-                if self.tokens.pools.contains_key(place) {
-                    self.pending_all.insert(name.clone());
-                } else {
-                    self.pending
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(subject.clone());
-                }
-            }
-            for (name, s) in self.waiters.remove(&row).into_iter().flatten() {
-                self.pending.entry(name).or_default().insert(s);
-            }
-        }
-        let pending = self.pending.remove(&t.name).unwrap_or_default();
-        if self.pending_all.remove(&t.name) {
-            return self.subjects(t);
-        }
-        let due = pending
-            .into_iter()
-            .filter(|s| {
-                t.consumes
-                    .iter()
-                    .chain(&t.reads)
-                    .any(|p| self.tokens.holds(p, s))
-            })
-            .collect();
-        self.in_pool_order(t, due)
-    }
-
-    /// Decides `(transition, subject)` again in the next quiescence.
-    fn redecide(&mut self, (transition, subject): &(Arc<str>, Subject)) {
-        self.pending
-            .entry(transition.clone())
-            .or_default()
-            .insert(subject.clone());
-    }
-
     /// The subjects `t` may fire for.
-    fn subjects(&self, t: &TransitionDef<V>) -> Vec<Subject> {
-        let all = t
-            .consumes
+    fn subjects(&self, t: &TransitionDef<V>) -> BTreeSet<Subject> {
+        t.consumes
             .iter()
             .chain(&t.reads)
             .flat_map(|p| self.tokens.subjects(p))
-            .collect();
-        self.in_pool_order(t, all)
+            .collect()
     }
 
-    /// A firing that takes from a pool serves the subject with the oldest
-    /// waiting token first.
-    fn in_pool_order(&self, t: &TransitionDef<V>, subjects: BTreeSet<Subject>) -> Vec<Subject> {
-        let mut subjects: Vec<_> = subjects.into_iter().collect();
-        if t.consumes.iter().any(|p| self.tokens.pools.contains_key(p)) {
-            subjects.sort_by_key(|s| {
-                t.consumes
-                    .iter()
-                    .filter(|p| !self.tokens.pools.contains_key(*p))
-                    .filter_map(|p| self.tokens.token(p, s))
-                    .map(|token| token.id)
-                    .min()
-            });
-        }
-        subjects
-    }
-
-    fn available(&self, place: &Place, subject: &Subject) -> bool {
-        self.tokens.available(place, subject)
-    }
-
-    pub(crate) fn holder(&self, place: &Place, subject: &Subject) -> Option<Holder> {
-        let held = self.held_by_takes(place, subject);
-        if let Some(h) = held.iter().find(|h| !h.parked) {
-            return Some(Holder::Running(h.transition.clone()));
-        }
-        held.first()
-            .map(|h| Holder::OutcomeUnknown(h.occurrence.clone()))
-    }
-
-    /// The enabledness check that decides a firing: its read trace and its
-    /// bound input, or the first reason it cannot fire.
-    fn decide(&self, t: &TransitionDef<V>, s: &Subject) -> Result<(Trace<V>, Record<V>), WhyNot> {
-        let mut trace = Trace::default();
-        let input = self.decide_into(t, s, &mut trace)?;
-        Ok((trace, input))
-    }
-
-    /// [`decide`](Self::decide) that leaves in `trace` what a refusal read
-    /// beyond the transition's own rows of `s`.
-    fn decide_into(
-        &self,
-        t: &TransitionDef<V>,
-        s: &Subject,
-        trace: &mut Trace<V>,
-    ) -> Result<Record<V>, WhyNot> {
-        if self.tokens.token(&t.running(), s).is_some() {
-            return Err(WhyNot::InFlight);
-        }
-        let bound = self.bind_input(t, s, trace);
-        if matches!(
-            bound,
-            Err(WhyNot::ReadsUndeclared(_) | WhyNot::DerivedCycle(_))
-        ) {
-            return bound;
-        }
-        let mark = self.mark(&t.name, s);
-        let same_input = bound.is_ok() && mark.is_some_and(|m| m.key == self.key(trace));
-        // ADR 0032 Q6.a: new input starts a new run at once, not after the
-        // backoff.
-        if let Some(due) = self.retry_due(&t.name, s)
-            && (bound.is_err() || same_input || mark.is_none())
-        {
-            return Err(WhyNot::RetryPending { due });
-        }
-        let mut input = bound?;
-        if t.trigger == Trigger::Auto
-            && same_input
-            && let Some(mark) = mark
-        {
-            return Err(WhyNot::FailedOnThisInput(mark.cause.clone()));
-        }
-        if let Some(p) = &self.net.answered_of(&t.name) {
-            let key = self.net.host.answer.keys.input;
-            if input.contains_key(key) {
-                return Err(WhyNot::BindsAnswerInput);
-            }
-            input.insert(key.to_owned(), self.answered(p, s).input.clone());
-        }
-        Ok(input)
-    }
-
-    /// The bound input of `t` for `s` from its arcs, its answer and its bind,
-    /// with every row read in `trace`.
-    fn bind_input(
-        &self,
-        t: &TransitionDef<V>,
-        s: &Subject,
-        trace: &mut Trace<V>,
-    ) -> Result<Record<V>, WhyNot> {
-        let present = |p: &Place| self.tokens.token(p, s).is_some();
-        let asked = self.net.answered_of(&t.name).is_some();
-        if let Some(p) = t
-            .consumes
-            .iter()
-            .find(|p| !self.available(p, s) || asked && self.front_taker(p, s).is_some())
-        {
-            return Err(WhyNot::Needs {
-                place: p.clone(),
-                held_by: self.holder(p, s),
-            });
-        }
-        if let Some(p) = t.reads.iter().find(|p| !present(p)) {
-            return Err(WhyNot::Needs {
-                place: p.clone(),
-                held_by: self.holder(p, s),
-            });
-        }
-        if let Some(p) = t.inhibits.iter().find(|p| present(p)) {
-            return Err(WhyNot::Inhibited(p.clone()));
-        }
-        for p in t.consumes.iter().chain(&t.reads).chain(&t.inhibits) {
-            trace.row(self, p, s);
-        }
-        let answered = self.net.answered_of(&t.name);
-        if let Some(p) = &answered
-            && !self.twin(Twin::OccurrenceNotInTrace)
-        {
-            let id = (self.net.host.text)(&self.answered(p, s).id);
-            let field = self.net.host.answer.keys.id.to_owned();
-            trace.row(self, p, s).fields.insert(field, Some(id));
-        }
-        let bound = (t.bind)(&mut self.reader(trace), s);
-        if let Some(place) = &trace.undeclared {
-            return Err(WhyNot::ReadsUndeclared(place.clone()));
-        }
-        if let Some(cycle) = &trace.cycle {
-            return Err(WhyNot::DerivedCycle(cycle.clone()));
-        }
-        bound.ok_or(WhyNot::Guard)
-    }
-
-    /// The `Answered` token a work firing consumes.
-    fn answered(&self, place: &Place, subject: &Subject) -> &Answered<V> {
-        let token = self
-            .tokens
-            .token(place, subject)
-            .expect("decide checked every consumed token");
-        match &token.payload {
-            Payload::Answered(a) => a,
-            other => panic!("the {place} token of {subject} holds {other:?}"),
-        }
-    }
-
-    fn reader<'a>(&'a self, trace: &'a mut Trace<V>) -> Reader<'a, V> {
-        Reader {
-            exec: self,
-            trace,
-            hide_value: !self.twin(Twin::ValueBeforeBind),
-            committed: false,
-        }
-    }
-
-    /// The content hash of a read trace: blake3 over a canonical encoding of
-    /// what was read, never of versions.
-    fn key(&self, trace: &Trace<V>) -> blake3::Hash {
-        let mut h = blake3::Hasher::new();
-        encode_rows(
-            &mut h,
-            trace,
-            self.twin(Twin::MarkByVersion),
-            self.net.host.encode,
-        );
-        h.finalize()
-    }
-
-    /// The take: inputs move into `<T>.Running`, with no version change.
+    /// The take: L0 fires the kernel's take of `transition`, which moves
+    /// the inputs into `<T>.Running` with no version change.
     fn start(
         &mut self,
         transition: &Arc<str>,
@@ -4177,26 +4479,29 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         input: Record<V>,
         now: Duration,
     ) -> AttemptId {
-        let t = self.net.transition_def(transition);
-        let consumes = t.consumes.clone();
-        let mut taken = Vec::new();
-        let key = (transition.clone(), subject.clone());
-        if self.retry_due(transition, &subject).is_some() {
-            self.end_run(&key);
-        }
-        let inputs: Vec<_> = consumes
+        let i = self
+            .net
+            .transitions
             .iter()
-            .map(|p| (p.clone(), subject.clone()))
-            .collect();
+            .position(|t| &t.name == transition)
+            .expect("a started transition is in the net");
+        let t = &self.net.transitions[i];
+        let key = (transition.clone(), subject.clone());
+        let retry = self.marking().retry_due(transition, &subject).is_some();
+        let l0 = self.kernel.starts[i][usize::from(retry)]
+            .unwrap_or_else(|| panic!("{transition} starts with no L0 take"));
         let hidden = self.twin(Twin::HiddenReservation);
-        let held = self.tokens.take(
-            &(Place::running(transition), subject.clone()),
+        let held = self.tokens.start(
+            &self.kernel.net,
+            l0,
+            &subject,
             &occurrence,
-            &inputs,
+            &t.consumes,
             hidden,
         );
-        for (p, token) in consumes.into_iter().zip(held) {
-            taken.push((p, token));
+        let taken: Vec<_> = t.consumes.iter().cloned().zip(held).collect();
+        if retry {
+            self.runs.remove(&key);
         }
         let waits_on = self.held_from_read_rows(&trace, &taken, &subject, now);
         let run = self.runs.entry(key).or_insert(Run {
@@ -4253,16 +4558,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         held
     }
 
-    fn retry_due(&self, transition: &str, subject: &Subject) -> Option<Duration> {
-        let token = self
-            .tokens
-            .token(&Place::retry_pending(transition), subject)?;
-        let Payload::RetryPending { due } = token.payload else {
-            panic!("'{transition}.RetryPending' of {subject} holds {token:?}");
-        };
-        Some(due)
-    }
-
     fn set_retry_due(&mut self, key: &(Arc<str>, Subject), due: Option<Duration>) {
         let payload = due.map(|due| Payload::RetryPending { due });
         self.tokens
@@ -4303,88 +4598,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         self.tokens.release(&running, &a.occurrence);
     }
 
-    /// The open takes of `subject` as the holding rows show them: the spans
-    /// of `<T>.Running` for each transition in net order, then the parked
-    /// spans by occurrence.
-    fn spans(&self, subject: &Subject) -> Vec<Span<'_, V>> {
-        let running = self
-            .net
-            .transitions
-            .iter()
-            .map(|t| (Some(&t.name), Place::running(&t.name), subject.clone()));
-        let parked = self.tokens.subjects(OUTCOME_UNKNOWN).into_iter();
-        let parked = parked.map(|k| (None, Place::new(OUTCOME_UNKNOWN), k));
-        let mut spans = Vec::new();
-        for (transition, h, k) in running.chain(parked) {
-            let mut row = self.tokens.row(&h, &k).peekable();
-            while let Some(marker) = row.next() {
-                let mut tokens = Vec::new();
-                while let Some(t) = row.next_if(|t| !t.payload.is_marker()) {
-                    tokens.push(t);
-                }
-                let span = match &marker.payload {
-                    Payload::Running { occurrence, held } => Span {
-                        transition: transition.expect("a Running row").clone(),
-                        occurrence,
-                        parked: false,
-                        held,
-                        tokens,
-                    },
-                    Payload::Parked {
-                        transition,
-                        occurrence,
-                        subject: of,
-                        held,
-                        ..
-                    } if of == subject => Span {
-                        transition: transition.clone(),
-                        occurrence,
-                        parked: true,
-                        held,
-                        tokens,
-                    },
-                    Payload::Parked { .. } => continue,
-                    other => panic!("{h} of {k} holds {other:?} where a span starts"),
-                };
-                spans.push(span);
-            }
-        }
-        let parked = |sp: &Span<'_, V>| sp.parked.then(|| sp.occurrence.clone());
-        spans.sort_by_key(parked);
-        spans
-    }
-
-    /// The tokens of `place` of `subject` that open takes hold in their
-    /// spans, each with its take.
-    fn held_by_takes(&self, place: &Place, subject: &Subject) -> Vec<HeldBy<'_, V>> {
-        let mut out = Vec::new();
-        for span in self.spans(subject) {
-            for token in &span.tokens {
-                let from = span.held.iter();
-                let Some(e) = from
-                    .into_iter()
-                    .find(|e| &e.place == place && e.token == token.id)
-                else {
-                    continue;
-                };
-                out.push(HeldBy {
-                    transition: span.transition.clone(),
-                    occurrence: span.occurrence,
-                    parked: span.parked,
-                    token,
-                    superseded: e.superseded,
-                });
-            }
-        }
-        out
-    }
-
     /// Whether a failed `take` drops its token of `place` rather than put it
     /// back, as its marker records: a content change of a single-token row
     /// since the take, which only a newer token makes, whether it is still
     /// in the row, held by a later take, or already consumed.
     fn superseded(&self, place: &Place, subject: &Subject, take: &Attempt<V>) -> bool {
-        let spans = self.spans(subject);
+        let spans = self.marking().spans(subject);
         let span = spans
             .iter()
             .find(|sp| *sp.occurrence == take.occurrence)
@@ -4394,47 +4613,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .find(|e| &e.place == place)
             .unwrap_or_else(|| panic!("{} took nothing from {place}", take.occurrence))
             .superseded
-    }
-
-    /// The token a row shows in the committed state: its own, or one that an
-    /// open take holds from it and would put back on failure. In a FIFO row
-    /// that is the oldest by token id; a single-token row's own token is
-    /// newer than a held one.
-    fn committed_front(&self, place: &str, subject: &str) -> Option<&Token<V>> {
-        let (place, subject) = (Place::new(place), Subject::new(subject));
-        if self.tokens.pools.contains_key(&place) {
-            return self.tokens.token(&place, &subject);
-        }
-        let held = self
-            .held_by_takes(&place, &subject)
-            .into_iter()
-            .filter(|h| !h.superseded)
-            .map(|h| h.token);
-        if self.tokens.fifo.contains(&place) {
-            held.chain(self.tokens.token(&place, &subject))
-                .min_by_key(|t| t.id)
-        } else {
-            self.tokens
-                .token(&place, &subject)
-                .or_else(|| held.max_by_key(|t| t.id))
-        }
-    }
-
-    /// The open take that holds the committed front of a row ahead of the
-    /// row's own head. An asked work takes only the front its situation
-    /// showed, so it waits for that take.
-    fn front_taker(&self, place: &Place, subject: &Subject) -> Option<HeldBy<'_, V>> {
-        let front = self.committed_front(place, subject)?.id;
-        if self
-            .tokens
-            .token(place, subject)
-            .is_some_and(|t| t.id == front)
-        {
-            return None;
-        }
-        self.held_by_takes(place, subject)
-            .into_iter()
-            .find(|h| h.token.id == front)
     }
 
     /// The attempts whose takes are open: in flight, parked or held.
@@ -4494,11 +4672,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             };
             for s in self.tokens.subjects(&answered) {
                 for p in &t.consumes {
-                    let Some(take) = self.front_taker(p, &s).filter(|h| h.parked) else {
+                    let Some(take) = self.marking().front_taker(p, &s).filter(|h| h.parked) else {
                         continue;
                     };
                     let reader_occurrence =
-                        work_occurrence(&t.name, &self.answered(&answered, &s).id);
+                        work_occurrence(&t.name, &self.marking().answered(&answered, &s).id);
                     waits.insert(
                         (take.occurrence.clone(), reader_occurrence.clone()),
                         Condition::WaitsOnParkedTake {
@@ -4698,10 +4876,9 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         let run_key = (a.transition.clone(), a.subject.clone());
         if self
             .mark(&run_key.0, &run_key.1)
-            .is_some_and(|m| m.key != self.key(&a.trace))
+            .is_some_and(|m| m.key != self.marking().key(&a.trace))
         {
             self.set_mark_token(&run_key.0, &run_key.1, None);
-            self.redecide(&run_key);
         }
         let occurrence = a.occurrence.clone();
         // No kept row can bypass the compare-and-set: a candidate place is
@@ -4927,7 +5104,6 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .collect();
         for key in lifted {
             self.set_mark_token(&key.0, &key.1, None);
-            self.redecide(&key);
         }
     }
 
@@ -4935,9 +5111,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         if self.twin(Twin::NoMark) {
             return;
         }
-        let key = self.key(&a.trace);
-        let run_key = (a.transition.clone(), a.subject.clone());
-        self.redecide(&run_key);
+        let key = self.marking().key(&a.trace);
         let mark = Mark {
             key,
             cause: cause.clone(),
@@ -5081,10 +5255,13 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                     let cause = Cause::definite(format!("run timer of '{}' expired", key.0));
                     self.put_port(&port, &key.1, cause, &key.0);
                 }
-            } else if self.retry_due(&key.0, &key.1).is_some_and(|due| due <= now) {
+            } else if self
+                .marking()
+                .retry_due(&key.0, &key.1)
+                .is_some_and(|due| due <= now)
+            {
                 self.set_retry_due(&key, None);
                 self.set_mark_token(&key.0, &key.1, None);
-                self.redecide(&key);
             }
         }
     }

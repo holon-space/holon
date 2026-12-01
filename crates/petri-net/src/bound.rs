@@ -5,9 +5,11 @@ use crate::Applied;
 use crate::At;
 use crate::Discipline;
 use crate::Fire;
+use crate::KeyOrder;
 use crate::Kinds;
 use crate::Net;
 use crate::Out;
+use crate::RowView;
 use crate::Store;
 use crate::TransitionId;
 use crate::Trigger;
@@ -169,6 +171,24 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
         if (tr.trigger == Trigger::Auto) != binding.is_none() {
             return (Err(WhyNot::WrongTrigger), fp);
         }
+        self.evaluate(t, key, binding, fp)
+    }
+
+    fn evaluate(
+        &self,
+        t: TransitionId,
+        key: &K::Key,
+        binding: Option<&K::Binding>,
+        mut fp: Footprint<K::Place, K::Key, S::RowStamp>,
+    ) -> Evaluation<K, S::RowStamp> {
+        let net = self.net;
+        let store = &*self.store;
+        let tr = net.transition(t);
+        let stamped = |row: (K::Place, K::Key)| {
+            let stamp = store.row_stamp(&row.0, &row.1);
+            (row, stamp)
+        };
+        let consumes: Vec<_> = tr.consumes.iter().map(|a| a.row(key)).collect();
         let mut taken: BTreeMap<&(K::Place, K::Key), usize> = BTreeMap::new();
         for (arc, row) in consumes.iter().enumerate() {
             let n = taken.entry(row).or_insert(0);
@@ -293,6 +313,25 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
         Ok(self.apply(t, key, fire))
     }
 
+    /// Fires a pair its caller chose, with a binding the caller chose (e.g.
+    /// a minted id), whatever its trigger and with no quiescence check: the
+    /// caller orders its firings. A refusal leaves the store unchanged.
+    pub fn fire_chosen(
+        &mut self,
+        t: TransitionId,
+        key: K::Key,
+        binding: K::Binding,
+    ) -> Result<FiredOf<K, S>, WhyNot<K::Place, K::Key>> {
+        let fp = Footprint {
+            rows: BTreeMap::new(),
+            scans: BTreeSet::new(),
+            outputs: BTreeMap::new(),
+        };
+        let fire = self.evaluate(t, &key, Some(&binding), fp).0?;
+        self.settled = false;
+        Ok(self.apply(t, key, fire))
+    }
+
     fn first_enabled(&self) -> Option<(TransitionId, K::Key, Fire<K>)> {
         for &t in &self.net.auto_order {
             let tr = self.net.transition(t);
@@ -305,6 +344,14 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
                 .chain(&tr.same_key_reads)
                 .flat_map(|p| self.store.keys(p))
                 .collect();
+            let mut keys: Vec<K::Key> = keys.into_iter().collect();
+            if let KeyOrder::ByHead(place) = &tr.key_order {
+                // Stable: equal ranks stay ascending.
+                keys.sort_by_cached_key(|k| match self.store.row(place, k) {
+                    RowView::Tokens(t) => t.first().map(|t| K::arrival(t)),
+                    RowView::Count(_) => unreachable!("ByHead names a token place"),
+                });
+            }
             for key in keys {
                 if let Ok(fire) = self.enabled(t, &key, None).0 {
                     return Some((t, key, fire));
@@ -315,7 +362,7 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
     }
 
     /// The pair `settle` fires next: highest priority, then declaration order,
-    /// then key order.
+    /// then the transition's key order.
     pub fn next_enabled(&self) -> Option<(TransitionId, K::Key)> {
         self.first_enabled().map(|(t, k, _)| (t, k))
     }

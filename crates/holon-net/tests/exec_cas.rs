@@ -230,10 +230,13 @@ fn n_of(r: &mut dyn Reads, place: &str, s: &str) -> Option<i64> {
     }
 }
 
-/// Two pure firings decided in one round: `Mirror` writes the `Mid` row that
-/// `Double` read, so `Double` is stale, rolls back and fires again.
+/// `Double` reads the `Mid` row that `Mirror` writes. Firings interleave,
+/// so a pure firing records before the next pair is chosen and never reads
+/// a row that a later commit changes; an effect can: an outside write makes
+/// `Mirror` commit a new `Mid` while `Double`'s effect is out, so `Double`
+/// is stale, rolls back and fires again.
 #[test]
-fn a_stale_pure_firing_rolls_back_and_refires() {
+fn a_stale_effect_rolls_back_and_refires() {
     let n = |v: i64| content(&[("n", Value::Integer(v))]);
     let net = Spec::default()
         .place("Src", Class::Process)
@@ -261,13 +264,19 @@ fn a_stale_pure_firing_rolls_back_and_refires() {
                     (r.field("Out", s, "src") != Some(src.clone()))
                         .then(|| content(&[("n", doubled), ("src", src)]))
                 }),
-                Body::pure(|s, input| Ok(vec![Output::new("Out", s, input.clone())])),
+                Body::Effectful(Receiver::None),
             )
             .reads("Src"),
         );
     let mut d = Driver::new(net);
     d.write("Src", "x", n(1)).expect("the net quiesces");
     d.write("Src", "x", n(2)).expect("the net quiesces");
+    for _ in 0..4 {
+        d.complete_oldest(|req| {
+            EffectResult::Done(vec![Output::new("Out", &req.subject, req.input.clone())])
+        })
+        .expect("the net quiesces");
+    }
 
     let out = int(
         d.exec()
@@ -285,7 +294,7 @@ fn a_stale_pure_firing_rolls_back_and_refires() {
         .count();
     assert_eq!(
         stale, 1,
-        "stale_pure_rolls_back: Double read Mid before Mirror wrote it in the same round"
+        "Double's effect returned after Mirror committed the Mid it read"
     );
 }
 
