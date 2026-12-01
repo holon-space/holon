@@ -345,6 +345,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 
 ### Known reds
 
+- `accordion-backlink-rows-short-paint`
 - `adoption-missing-owner-disclosure-load`
 - `advice-dismiss-prod-session-row-missing`
 - `advice-gate-weave-row-missing`

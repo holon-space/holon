@@ -470,7 +470,7 @@ fn phone_width_outline_text_start() {
 // A content-only column parent is
 // `block_text_in_a_column_keeps_its_width`.
 
-/// Tall enough that four wrapped slots paint without a scroll.
+/// A row below this height paints only after `Wrap::reveal` scrolls to it.
 const WRAP_WINDOW_H: f32 = 4000.0;
 const WRAP_CASES: u32 = 12;
 /// The block row's chrome left of a plain block's text: bullet 16 + gap 2 +
@@ -564,6 +564,18 @@ fn wrap_case() -> impl proptest::strategy::Strategy<Value = WrapCase> {
             contents,
             keyword: keyword.to_string(),
         })
+}
+
+/// Four slots of six card sentences each. At the 600px breakpoint the
+/// sidebar leaves a depth-4 task 84px of text, so the main-deep slots paint
+/// taller than the window together.
+fn tall_case(width: f32) -> WrapCase {
+    let tall = [CARD_LEFT_SPACE; 6].join(" ");
+    WrapCase {
+        width,
+        contents: [tall.clone(), tall.clone(), tall.clone(), tall],
+        keyword: "TODO".to_string(),
+    }
 }
 
 /// The card's two contents, each as a plain block and as a task.
@@ -721,7 +733,7 @@ impl Wrap<'_> {
     /// a watermark change or a window task; the deadline is a hang guard.
     fn frame_until(
         &self,
-        what: &str,
+        what: impl FnOnce() -> String,
         ready: impl Fn(&[RenderedElement]) -> bool,
     ) -> Vec<RenderedElement> {
         const HANG_GUARD: Duration = Duration::from_secs(45);
@@ -745,7 +757,7 @@ impl Wrap<'_> {
             },
             HANG_GUARD,
         );
-        assert!(reached, "hang guard: after {HANG_GUARD:?} {what}");
+        assert!(reached, "hang guard: after {HANG_GUARD:?} {}", what());
         painted.expect("wait_until tried ready at least once")
     }
 
@@ -786,9 +798,94 @@ impl Wrap<'_> {
         self.settle();
     }
 
-    /// Write the case into the slots, resize, and return a frame where every
-    /// slot and the park block paint a text box.
-    fn apply(&self, case: &WrapCase) -> Vec<RenderedElement> {
+    /// The main panel's painted box.
+    fn main_panel(&self, elements: &[RenderedElement]) -> RenderedElement {
+        let panel = EntityUri::block("default-main-panel");
+        elements
+            .iter()
+            .find(|e| e.widget_type == "live_block" && e.entity_id.as_ref() == Some(&panel))
+            .expect("the main panel paints a live_block")
+            .clone()
+    }
+
+    /// A mouse wheel over the main panel: `dy > 0` scrolls toward the top.
+    fn wheel(&self, dy: f32) {
+        use gpui::InputEvent;
+        let panel = self.main_panel(&self.elements());
+        let position = gpui::Point {
+            x: gpui::px(panel.x + panel.width / 2.0),
+            y: gpui::px(panel.y + panel.height / 2.0),
+        };
+        let window = self.window;
+        self.app.borrow_mut().update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        gpui::MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers: Default::default(),
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::ScrollWheelEvent {
+                            position,
+                            delta: gpui::ScrollDelta::Pixels(gpui::Point {
+                                x: gpui::px(0.0),
+                                y: gpui::px(dy),
+                            }),
+                            modifiers: Default::default(),
+                            touch_phase: gpui::TouchPhase::Moved,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .expect("window alive for a wheel")
+        });
+        self.settle();
+    }
+
+    /// Scroll the main panel until `uri`'s text box starts inside it, and
+    /// return that frame. The panel is a virtualized list: a row far below
+    /// the window paints no box. Scroll-into-view does not find rows nested
+    /// this deep, so the test scrolls with the wheel.
+    fn reveal(&self, uri: &EntityUri, width: f32) -> Vec<RenderedElement> {
+        const MAX_STEPS: u32 = 64;
+        self.wheel(1.0e6);
+        for _ in 0..MAX_STEPS {
+            let elements = self.elements();
+            let panel = self.main_panel(&elements);
+            match text_box(&elements, uri).map(|b| b.y) {
+                Some(y) if y >= panel.y && y + 8.0 <= panel.y + panel.height => return elements,
+                Some(y) => self.wheel(panel.y - y),
+                None => self.wheel(-WRAP_WINDOW_H / 2.0),
+            }
+        }
+        panic!(
+            "hang guard: after {MAX_STEPS} wheel steps at {width}px the text box of {uri} does not \
+             start inside the main panel"
+        )
+    }
+
+    /// Click the park block, then wait until `slot` paints read mode.
+    fn leave_edit(&self, slot: &EntityUri, width: f32) {
+        let park_uri = EntityUri::block(self.tree.park);
+        let park = text_box(&self.reveal(&park_uri, width), &park_uri)
+            .expect("park painted")
+            .clone();
+        self.click(park.x + 4.0, park.y + 4.0);
+        self.reveal(slot, width);
+        self.frame_until(
+            || format!("at {width}px {slot} did not leave its edit"),
+            |els| painted(els, slot, "rendered_text").is_some(),
+        );
+    }
+
+    /// Write the case into the slots and resize the window.
+    fn apply(&self, case: &WrapCase) {
         for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
             if self.current.borrow()[i] != case.contents[i] {
                 set_block_field(self.runtime, self.env, id, "content", &case.contents[i]);
@@ -827,23 +924,31 @@ impl Wrap<'_> {
             "UiState viewport is {}px but the window is {}px",
             viewport.width_px, case.width
         );
-        let uris: Vec<EntityUri> = self
-            .tree
-            .slots
-            .iter()
-            .map(|(id, _)| EntityUri::block(id))
-            .chain([EntityUri::block(self.tree.park)])
-            .collect();
-        self.frame_until(
-            &format!("at {}px not every slot painted a text box", case.width),
-            |els| uris.iter().all(|u| text_box(els, u).is_some()),
-        )
     }
 
     fn check(&self, case: &WrapCase) -> Result<(), TestCaseError> {
         let width = case.width;
-        let elements = self.apply(case);
-        let park = text_box(&elements, &EntityUri::block(self.tree.park)).expect("park painted");
+        let engine = self
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine");
+        // A case that failed after its click leaves that slot editing.
+        let editing = engine.ui_state().focused_block().filter(|f| {
+            self.tree
+                .slots
+                .iter()
+                .any(|(id, _)| EntityUri::block(id) == *f)
+        });
+        if let Some(slot) = editing {
+            self.leave_edit(&slot, width);
+        }
+        self.apply(case);
+        let park_uri = EntityUri::block(self.tree.park);
+        let park = text_box(&self.reveal(&park_uri, width), &park_uri)
+            .expect("park painted")
+            .clone();
         if self.one_line_h.get().is_none() {
             assert_eq!(
                 park.widget_type, "rendered_text",
@@ -852,10 +957,10 @@ impl Wrap<'_> {
             self.one_line_h.set(Some(park.height));
         }
         let one_line_h = self.one_line_h.get().expect("one-line height");
-        let mut boxes = Vec::new();
         let mut wrapped = false;
         for (i, (id, is_task)) in self.tree.slots.iter().enumerate() {
             let uri = EntityUri::block(id);
+            let elements = self.reveal(&uri, width);
             let text = painted(&elements, &uri, "rendered_text").unwrap_or_else(|| {
                 panic!(
                     "vacuity: at {width}px slot {id} paints no rendered_text (it should not edit)"
@@ -879,13 +984,14 @@ impl Wrap<'_> {
                 .collect();
             eprintln!(
                 "[wrap] path={} width={width} slot={id} task={is_task} chars={} marks={} spaceless_run={} \
-                 shown={} text_x={} text_w={} text_h={} right={} chain={chain:?}",
+                 shown={} text_x={} text_y={} text_w={} text_h={} right={} chain={chain:?}",
                 self.tree.path,
                 content.len(),
                 content.contains("[["),
                 content.split(' ').any(|w| w.len() >= 60),
                 text.displayed_text.is_some(),
                 text.x,
+                text.y,
                 text.width,
                 text.height,
                 text.x + text.width
@@ -919,7 +1025,6 @@ impl Wrap<'_> {
                 width,
                 &format!("on {} at {width}px slot {id}", self.tree.path),
             )?;
-            boxes.push(text.clone());
         }
         if wrapped {
             self.wrapped_cases.set(self.wrapped_cases.get() + 1);
@@ -929,10 +1034,16 @@ impl Wrap<'_> {
             .max_by_key(|i| case.contents[*i].len())
             .expect("four slots");
         let target_uri = EntityUri::block(self.tree.slots[target].0);
-        let read = boxes[target].clone();
+        let read = painted(
+            &self.reveal(&target_uri, width),
+            &target_uri,
+            "rendered_text",
+        )
+        .expect("the target paints read mode")
+        .clone();
         self.click(read.x + 4.0, read.y + 4.0);
         let after = self.frame_until(
-            &format!("at {width}px a click on {target_uri} painted no editable_text"),
+            || format!("at {width}px a click on {target_uri} painted no editable_text"),
             |els| painted(els, &target_uri, "editable_text").is_some(),
         );
         let edit = painted(&after, &target_uri, "editable_text").expect("editable painted");
@@ -956,14 +1067,7 @@ impl Wrap<'_> {
             edit.x,
             edit.width
         );
-        let park = text_box(&after, &EntityUri::block(self.tree.park))
-            .expect("park painted")
-            .clone();
-        self.click(park.x + 4.0, park.y + 4.0);
-        self.frame_until(
-            &format!("at {width}px {target_uri} did not leave its edit"),
-            |els| painted(els, &target_uri, "rendered_text").is_some(),
-        );
+        self.leave_edit(&target_uri, width);
         Ok(())
     }
 }
@@ -982,6 +1086,12 @@ impl Wrap<'_> {
             self.sink
                 .capture_pass(&format!("wrap-{}-card-{width}px", self.tree.path));
         }
+        self.check(&tall_case(600.0)).unwrap_or_else(|e| {
+            panic!(
+                "static example on {}: tall contents at 600px: {e}",
+                self.tree.path
+            )
+        });
         let mut runner = TestRunner::new(Config {
             cases: WRAP_CASES,
             failure_persistence: None,
