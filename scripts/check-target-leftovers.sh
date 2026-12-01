@@ -16,7 +16,7 @@ prune=()
 for d in target/*/; do
     d=${d%/}
     case ${d#target/} in
-        nextest | gate-logs | jobs | c[0-9]* | verify-*) prune+=(-path "$d" -o) ;;
+        nextest | model-checking | gate-logs | jobs | c[0-9]* | verify-*) prune+=(-path "$d" -o) ;;
         *) if [ -e "$d/.cargo-lock" ] || compgen -G "$d/*/.cargo-lock" >/dev/null; then
                prune+=(-path "$d" -o)
            fi ;;
