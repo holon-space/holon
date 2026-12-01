@@ -1,7 +1,9 @@
 //! The `Tokens` facade over the L0 store keeps the marking rules of the
-//! executor's own row map: `Reference` below is that map. Every drawn call
-//! runs on both; after each one every row, version, writer, subject list,
-//! pool count and the call's answer agree.
+//! executor's own row map: `Reference` below is that map, with a take's
+//! tokens held in a span of `<T>.Running` or `OutcomeUnknown`. Every drawn
+//! call runs on both; after each one every row, version, writer, subject
+//! list, pool count and the call's answer agree, and a restore that brings a
+//! row back to the tokens it held at the take brings back its L0 stamp.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -17,8 +19,10 @@ const R: &str = "R";
 const F: &str = "F";
 const P: &str = "P";
 const O: &str = "T.Running";
+const U: &str = OUTCOME_UNKNOWN;
+const Q: &str = "T.RetryPending";
 const POOL_SIZE: u32 = 2;
-const PLACES: [&str; 5] = [S, R, F, P, O];
+const PLACES: [&str; 7] = [S, R, F, P, O, U, Q];
 const SUBJECTS: [&str; 2] = ["a", "b"];
 
 fn places() -> BTreeMap<Place, PlaceDef<i32>> {
@@ -34,7 +38,13 @@ fn places() -> BTreeMap<Place, PlaceDef<i32>> {
         (Place::new(F), def(Capacity::Fifo, None)),
         (Place::new(P), def(Capacity::Fifo, Some(POOL_SIZE))),
         (Place::new(O), def(Capacity::Single, None)),
+        (Place::new(U), def(Capacity::Single, None)),
+        (Place::new(Q), def(Capacity::Single, None)),
     ])
+}
+
+fn owned() -> BTreeSet<Place> {
+    [O, U, Q].into_iter().map(Place::new).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +61,9 @@ enum Op {
     },
     Restore(usize),
     Commit(usize),
+    /// Parks an open take into `OutcomeUnknown`, or takes a parked one back
+    /// into `<T>.Running`.
+    Park(usize),
     Remove {
         place: usize,
         subject: usize,
@@ -70,6 +83,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         3 => (place.clone(), subject.clone()).prop_map(|(place, subject)| Op::Take { place, subject }),
         2 => any::<usize>().prop_map(Op::Restore),
         2 => any::<usize>().prop_map(Op::Commit),
+        1 => any::<usize>().prop_map(Op::Park),
         1 => (place, subject.clone()).prop_map(|(place, subject)| Op::Remove { place, subject }),
         1 => (subject, any::<bool>()).prop_map(|(subject, on)| Op::Mark { subject, on }),
     ]
@@ -166,7 +180,17 @@ impl Reference {
         Ok(())
     }
 
-    fn take(&mut self, place: &Place, subject: &Subject, hidden: bool) -> (u64, Token<i32>) {
+    fn take(
+        &mut self,
+        holding: &(Place, Subject),
+        occurrence: &OccurrenceId,
+        place: &Place,
+        subject: &Subject,
+        hidden: bool,
+    ) -> (u64, Token<i32>) {
+        let marker = self.fresh(Payload::Running {
+            occurrence: occurrence.clone(),
+        });
         let row = self.row(place, subject);
         let version = row.version;
         let token = if hidden {
@@ -179,7 +203,81 @@ impl Reference {
         if self.pools.contains_key(place) {
             *self.lent.entry(place.clone()).or_default() += 1;
         }
+        let span = self.row(&holding.0, &holding.1);
+        span.tokens.push_back(marker);
+        if !hidden {
+            span.tokens.push_back(token.clone());
+        }
         (version, token)
+    }
+
+    fn fresh(&mut self, payload: Payload<i32>) -> Token<i32> {
+        self.next_id += 1;
+        Token {
+            id: self.next_id - 1,
+            envelope: Envelope::default(),
+            payload,
+        }
+    }
+
+    /// The span of `occurrence` in the holding row: its marker and the
+    /// tokens behind it up to the next marker.
+    fn span(
+        &mut self,
+        holding: &(Place, Subject),
+        occurrence: &OccurrenceId,
+    ) -> std::ops::Range<usize> {
+        let row = &self.row(&holding.0, &holding.1).tokens;
+        let marker =
+            |t: &Token<i32>| matches!(t.payload, Payload::Running { .. } | Payload::Parked { .. });
+        let start = row
+            .iter()
+            .position(|t| match &t.payload {
+                Payload::Running { occurrence: o } => o == occurrence,
+                Payload::Parked { .. } => true,
+                _ => false,
+            })
+            .expect("a span");
+        let end = (start + 1..row.len())
+            .find(|&i| marker(&row[i]))
+            .unwrap_or(row.len());
+        start..end
+    }
+
+    /// Takes token `id` out of the span; `None` when the take left it in its
+    /// row (the hidden twin).
+    fn unhold(
+        &mut self,
+        holding: &(Place, Subject),
+        occurrence: &OccurrenceId,
+        id: u64,
+    ) -> Option<Token<i32>> {
+        let span = self.span(holding, occurrence);
+        let row = &mut self.row(&holding.0, &holding.1).tokens;
+        let i = (span.start + 1..span.end).find(|&i| row[i].id == id)?;
+        row.remove(i)
+    }
+
+    fn release(&mut self, holding: &(Place, Subject), occurrence: &OccurrenceId) {
+        let span = self.span(holding, occurrence);
+        assert_eq!(span.len(), 1, "a released span holds no token");
+        self.row(&holding.0, &holding.1).tokens.remove(span.start);
+    }
+
+    fn rehold(
+        &mut self,
+        from: &(Place, Subject),
+        occurrence: &OccurrenceId,
+        to: &(Place, Subject),
+        marker: Payload<i32>,
+    ) {
+        let span = self.span(from, occurrence);
+        let marker = self.fresh(marker);
+        let row = &mut self.row(&from.0, &from.1).tokens;
+        let moved: Vec<Token<i32>> = row.drain(span).skip(1).collect();
+        let to = &mut self.row(&to.0, &to.1).tokens;
+        to.push_back(marker);
+        to.extend(moved);
     }
 
     fn unlend(&mut self, place: &Place) {
@@ -190,11 +288,14 @@ impl Reference {
 
     fn restore(
         &mut self,
+        holding: &(Place, Subject),
+        occurrence: &OccurrenceId,
         place: &Place,
         subject: &Subject,
         token: &Token<i32>,
         superseded: bool,
     ) -> bool {
+        self.unhold(holding, occurrence, token.id);
         self.unlend(place);
         let fifo = self.fifo.contains(place);
         let row = self.row(place, subject);
@@ -220,10 +321,14 @@ impl Reference {
 
     fn commit_consumption(
         &mut self,
+        holding: &(Place, Subject),
+        occurrence: &OccurrenceId,
         place: &Place,
         subject: &Subject,
+        token: u64,
         by: &Arc<str>,
     ) -> (u64, u64) {
+        self.unhold(holding, occurrence, token);
         self.unlend(place);
         let fifo = self.fifo.contains(place);
         let row = self.row(place, subject);
@@ -267,19 +372,55 @@ fn payload(place: &str, value: i32) -> Payload<i32> {
     }
 }
 
-/// One open take on both sides: the place, subject, the version it took at
-/// and the token each side handed out.
+/// One open take on both sides: the place, subject, the version it took at,
+/// the token each side handed out, the row holding it, and the origin row's
+/// token ids and L0 stamp just before the take.
 struct Open {
     place: Place,
     subject: Subject,
     taken_at: u64,
     sut: Token<i32>,
     reference: Token<i32>,
+    occurrence: OccurrenceId,
+    holding: (Place, Subject),
+    before: (Vec<u64>, MemRowStamp),
+}
+
+fn ids(sut: &Tokens<i32>, p: &Place, s: &Subject) -> Vec<u64> {
+    sut.row(p, s).map(|t| t.id).collect()
+}
+
+fn running(s: &Subject) -> (Place, Subject) {
+    (Place::new(O), s.clone())
+}
+
+/// Moves an open take's span between `<T>.Running` and `OutcomeUnknown` on
+/// both sides.
+fn toggle_park(sut: &mut Tokens<i32>, reference: &mut Reference, o: &mut Open) {
+    let (to, marker) = if o.holding.0.as_str() == O {
+        let parked = Payload::Parked {
+            transition: Arc::from("T"),
+            subject: o.subject.clone(),
+            cause: Cause::definite("unknown"),
+        };
+        (
+            (Place::new(U), Subject::new(&o.occurrence.to_string())),
+            parked,
+        )
+    } else {
+        let marker = Payload::Running {
+            occurrence: o.occurrence.clone(),
+        };
+        (running(&o.subject), marker)
+    };
+    sut.rehold(&o.holding, &o.occurrence, &to, marker.clone());
+    reference.rehold(&o.holding, &o.occurrence, &to, marker);
+    o.holding = to;
 }
 
 /// `hidden`: the hidden-reservation twin, which reserves on every take.
 fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
-    let mut sut = Tokens::new(&places());
+    let mut sut = Tokens::new(&places(), &owned());
     let mut reference = Reference::new();
     let mut open: Vec<Open> = Vec::new();
     let net: Arc<str> = Arc::from("T");
@@ -304,8 +445,17 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 if !sut.available(&p, &s) {
                     continue;
                 }
-                let (taken_at, sut_token) = sut.take(&p, &s, hidden);
-                let (ref_at, ref_token) = reference.take(&p, &s, hidden);
+                let occurrence = OccurrenceId::caller(&format!("o{i}"));
+                let holding = running(&s);
+                let before = (ids(&sut, &p, &s), sut.row_stamp(&p, &s));
+                let marker = Payload::Running {
+                    occurrence: occurrence.clone(),
+                };
+                let (taken_at, sut_token) = sut
+                    .take(&holding, marker, &[(p.clone(), s.clone())], hidden)
+                    .pop()
+                    .expect("one input");
+                let (ref_at, ref_token) = reference.take(&holding, &occurrence, &p, &s, hidden);
                 prop_assert_eq!(taken_at, ref_at, "{} take version", what);
                 open.push(Open {
                     place: p,
@@ -313,22 +463,78 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                     taken_at,
                     sut: sut_token,
                     reference: ref_token,
+                    occurrence,
+                    holding,
+                    before,
                 });
             }
-            Op::Restore(_) | Op::Commit(_) if open.is_empty() => continue,
+            Op::Restore(_) | Op::Commit(_) | Op::Park(_) if open.is_empty() => continue,
+            Op::Park(k) => {
+                let n = open.len();
+                toggle_park(&mut sut, &mut reference, &mut open[k % n]);
+            }
             Op::Restore(k) => {
-                let o = open.remove(k % open.len());
+                let mut o = open.remove(k % open.len());
+                if o.holding.0.as_str() != O {
+                    toggle_park(&mut sut, &mut reference, &mut o);
+                }
                 let superseded =
                     !sut.fifo.contains(&o.place) && sut.version(&o.place, &o.subject) != o.taken_at;
-                let a = sut.restore(&o.place, &o.subject, &o.sut, superseded);
-                let b = reference.restore(&o.place, &o.subject, &o.reference, superseded);
+                let a = sut.restore(
+                    &o.holding,
+                    &o.occurrence,
+                    &o.place,
+                    &o.subject,
+                    &o.sut,
+                    superseded,
+                );
+                let b = reference.restore(
+                    &o.holding,
+                    &o.occurrence,
+                    &o.place,
+                    &o.subject,
+                    &o.reference,
+                    superseded,
+                );
                 prop_assert_eq!(a, b, "{} restore answer", what);
+                sut.release(&o.holding, &o.occurrence);
+                reference.release(&o.holding, &o.occurrence);
+                if a && !hidden
+                    && o.place.as_str() != P
+                    && ids(&sut, &o.place, &o.subject) == o.before.0
+                {
+                    prop_assert_eq!(
+                        sut.row_stamp(&o.place, &o.subject),
+                        o.before.1,
+                        "{} a restore back to the row at the take keeps its stamp",
+                        what
+                    );
+                }
             }
             Op::Commit(k) => {
-                let o = open.remove(k % open.len());
-                let a = sut.commit_consumption(&o.place, &o.subject, &net);
-                let b = reference.commit_consumption(&o.place, &o.subject, &net);
+                let mut o = open.remove(k % open.len());
+                if o.holding.0.as_str() != O {
+                    toggle_park(&mut sut, &mut reference, &mut o);
+                }
+                let a = sut.commit_consumption(
+                    &o.holding,
+                    &o.occurrence,
+                    &o.place,
+                    &o.subject,
+                    o.sut.id,
+                    &net,
+                );
+                let b = reference.commit_consumption(
+                    &o.holding,
+                    &o.occurrence,
+                    &o.place,
+                    &o.subject,
+                    o.reference.id,
+                    &net,
+                );
                 prop_assert_eq!(a, b, "{} versions before and after", what);
+                sut.release(&o.holding, &o.occurrence);
+                reference.release(&o.holding, &o.occurrence);
             }
             Op::Remove { place, subject } => {
                 let (p, s) = (Place::new(PLACES[place]), Subject::new(SUBJECTS[subject]));
@@ -339,14 +545,14 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 reference.remove(&p, &s, None);
             }
             Op::Mark { subject, on } => {
-                let (p, s) = (Place::new(O), Subject::new(SUBJECTS[subject]));
-                let running = || {
-                    on.then(|| Payload::Running {
-                        occurrence: OccurrenceId::caller(&format!("o{i}")),
+                let (p, s) = (Place::new(Q), Subject::new(SUBJECTS[subject]));
+                let pending = || {
+                    on.then_some(Payload::RetryPending {
+                        due: Duration::from_secs(i as u64),
                     })
                 };
-                sut.mark_slot(&p, &s, running());
-                reference.mark_slot(&p, &s, running());
+                sut.mark_slot(&p, &s, pending());
+                reference.mark_slot(&p, &s, pending());
             }
         }
         agree(&sut, &reference, &what)?;
@@ -371,11 +577,23 @@ fn agree(sut: &Tokens<i32>, reference: &Reference, what: &str) -> Result<(), Tes
             what,
             place
         );
-        for subject in SUBJECTS.iter().copied().chain([POOL_SUBJECT]) {
+        let parked: Vec<String> = reference
+            .rows
+            .keys()
+            .filter(|(rp, _)| *rp == p)
+            .map(|(_, s)| s.to_string())
+            .collect();
+        for subject in SUBJECTS
+            .iter()
+            .copied()
+            .chain([POOL_SUBJECT])
+            .chain(parked.iter().map(String::as_str))
+        {
             let at = reference.at(&p, &Subject::new(subject));
             let empty = RefRow::default();
             let row = reference.rows.get(&at).unwrap_or(&empty);
-            let shown = |t: &Token<i32>| (if pool { 0 } else { t.id }, t.payload.clone());
+            let unit = |t: &Token<i32>| pool || t.payload == pool_payload();
+            let shown = |t: &Token<i32>| (if unit(t) { 0 } else { t.id }, t.payload.clone());
             prop_assert_eq!(
                 sut.row(place, subject).map(shown).collect::<Vec<_>>(),
                 row.tokens.iter().map(shown).collect::<Vec<_>>(),
@@ -425,7 +643,8 @@ fn agree(sut: &Tokens<i32>, reference: &Reference, what: &str) -> Result<(), Tes
 }
 
 /// One fixed case per cell: Single, Register, Fifo and Pool, each under a
-/// take with its restore and commit, a put, and a write of equal content.
+/// take with its restore and commit, parked or not, a put, and a write of
+/// equal content.
 fn cells() -> Vec<Vec<Op>> {
     let put = |place, value| Op::Put {
         place,
@@ -442,6 +661,8 @@ fn cells() -> Vec<Vec<Op>> {
                 vec![put(place, 1), put(place, 2)],
                 vec![put(place, 1), put(place, 1)],
                 vec![put(place, 1), take(place), put(place, 2), Op::Restore(0)],
+                vec![put(place, 1), take(place), Op::Park(0), Op::Restore(0)],
+                vec![put(place, 1), take(place), Op::Park(0), Op::Commit(0)],
             ]
         })
         .chain([
@@ -451,6 +672,15 @@ fn cells() -> Vec<Vec<Op>> {
                 take(2),
                 take(2),
                 Op::Restore(1),
+                Op::Restore(0),
+            ],
+            vec![
+                put(2, 1),
+                put(2, 2),
+                take(2),
+                take(2),
+                Op::Park(0),
+                Op::Commit(1),
                 Op::Restore(0),
             ],
             vec![
