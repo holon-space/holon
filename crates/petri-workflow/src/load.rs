@@ -29,12 +29,12 @@ use crate::file::TransitionSpec;
 
 /// The Rust a net file cannot hold: a transition's guard and binding, and the
 /// firing of one that runs no declared effect.
-pub struct Logic<V> {
+pub struct Logic<V: Clone + fmt::Debug + 'static> {
     bind: Read<V>,
     body: Option<PureBody<V>>,
 }
 
-impl<V> Logic<V> {
+impl<V: Clone + fmt::Debug + 'static> Logic<V> {
     /// A transition whose firing is this body. The file declares no effect for
     /// it.
     pub fn pure(bind: Read<V>, body: PureBody<V>) -> Self {
@@ -52,7 +52,7 @@ impl<V> Logic<V> {
 
 /// Builds the net the file at `path` declares into `net`. `logic` is asked
 /// for every transition the file holds, by name.
-pub fn load<V: Clone + PartialEq + fmt::Debug>(
+pub fn load<V: Clone + PartialEq + fmt::Debug + 'static>(
     net: NetDef<V>,
     path: &Path,
     logic: impl FnMut(&str) -> Logic<V>,
@@ -66,7 +66,7 @@ pub fn load<V: Clone + PartialEq + fmt::Debug>(
 }
 
 /// [`load`] on text already in hand. `path` is what the refusals name.
-pub fn net_def<V: Clone + PartialEq + fmt::Debug>(
+pub fn net_def<V: Clone + PartialEq + fmt::Debug + 'static>(
     mut net: NetDef<V>,
     path: &str,
     text: &str,
@@ -100,7 +100,7 @@ pub fn net_def<V: Clone + PartialEq + fmt::Debug>(
 
 /// The transition `spec` declares with the caller's `logic`, or why the
 /// logic does not fit the declaration.
-fn transition<V: Clone + PartialEq + fmt::Debug>(
+fn transition<V: Clone + PartialEq + fmt::Debug + 'static>(
     name: &str,
     spec: &TransitionSpec,
     logic: Logic<V>,

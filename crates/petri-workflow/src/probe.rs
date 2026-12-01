@@ -117,7 +117,7 @@ impl Probes {
     /// Commits the facts of a run of `probe` that ended at `now`, and
     /// schedules its next run one interval later. Returns the effects the
     /// changed facts enabled.
-    pub fn settle<V: Clone + PartialEq + fmt::Debug>(
+    pub fn settle<V: Clone + PartialEq + fmt::Debug + 'static>(
         &mut self,
         exec: &mut Executor<V>,
         probe: &str,

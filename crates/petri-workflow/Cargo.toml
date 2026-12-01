@@ -9,6 +9,7 @@ description = "Workflow nets over a token value V: effects, retry, timers, undo 
 [dependencies]
 blake3.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
+petri-net = { path = "../petri-net" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
