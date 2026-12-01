@@ -238,8 +238,9 @@ CanStart0(s) ==
     /\ \A r \in Rows : row[s][r] /= <<>>
     /\ \E r \in Rows : Front(s, r).id /= t0[s].mark[r]
 
-\* Models: crates/petri-workflow/src/exec.rs:start (a take pops the front
-\* token of each consumed row into the attempt; the row's version stays).
+\* Models: crates/petri-workflow/src/exec.rs:start (the L0 take moves the
+\* front token of each consumed row into `<T>.Running`, stamp kept; the row's
+\* version stays).
 TakeFronts(s, att, unk) ==
     /\ t0' = [t0 EXCEPT ![s] = [@ EXCEPT !.st = "run", !.hold = [r \in Rows |-> Front(s, r)],
                                          !.att = att, !.unk = unk, !.tk = @ + 1]]
@@ -345,7 +346,8 @@ CommitTake(s) ==
        /\ UNCHANGED <<row, nid>>
 
 \* Models: crates/petri-workflow/src/exec.rs:rollback -> Tokens::restore with
-\* H2: a token put back makes each reader with an edge on it stale (I5).
+\* H2 (an L0 move back, into a FIFO at its index): a token put back makes
+\* each reader with an edge on it stale (I5).
 RestoreTake(s, next) ==
     LET o == t1[s]
         back == [r \in Rows |-> Holds0(s, r) /\ PutsBack(s, r)]

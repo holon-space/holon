@@ -80,7 +80,8 @@ RetryDue ==
 
 \* Occurrence rule: after an Unknown attempt, a failure parks the take.
 \* Models: crates/petri-workflow/src/exec.rs:set_mark and crates/petri-workflow/src/exec.rs:fail
-\* (`fail` calls `set_mark`: a definite failure marks the run's read trace).
+\* (`fail` calls `set_mark`: a definite failure marks the run's read trace
+\* with a token of `<T>.Mark`).
 Fail ==
     /\ t0.st = "running"
     /\ IF t0.unk

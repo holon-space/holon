@@ -359,7 +359,18 @@ adds the two laws as invariants.
    and ask-hash ids, and `holon-transition-contract` re-exports them.
    Typed bookkeeping tokens follow in this step.
 2. Carve the kernel under the executor into `petri-net`: marking, stores,
-   arcs, atomic fire, level semantics with interleaving.
+   arcs, atomic fire, level semantics with interleaving. Marking done:
+   `petri-workflow` depends on `petri-net`. `Tokens` is a read facade over
+   a `MemStore`, and every marking change is one atomic `Store::apply`
+   (Single and Register rows are L0 Register rows; pools are Counted units
+   with an L1 lent count). A take moves its inputs into `<T>.Running`
+   (`Out::Moved`, stamps kept); a failed take moves them back, into a FIFO
+   at its write-order index. The Running markers carry each held token's
+   origin and supersession, and failure marks are tokens of `<T>.Mark`, so
+   a bind reads only the marking. The stale check compares the L1 version
+   counter. Next: the executor's round scheduler (waiters, pending sets,
+   `preferred`) gives way to L0 firing order, with change-driven candidates
+   so that a write does not decide every pair again.
 3. Compile one feature at a time down to L0: timers, the effect lifecycle,
    retry, asks, undo. Each step is green on the existing executor PBT plus
    the Level-dead and Crash laws.

@@ -1,6 +1,17 @@
 .cargo/config.toml
 Cargo.lock
 Cargo.toml
+crates/petri-net/Cargo.toml
+crates/petri-net/src/bound.rs
+crates/petri-net/src/lib.rs
+crates/petri-net/src/mem.rs
+crates/petri-net/src/net.rs
+crates/petri-net/src/store.rs
+crates/petri-net/src/testkit/laws.rs
+crates/petri-net/src/testkit/mod.rs
+crates/petri-net/src/testkit/nets.rs
+crates/petri-net/src/testkit/store_laws.rs
+crates/petri-net/src/view.rs
 crates/petri-workflow/Cargo.toml
 crates/petri-workflow/examples/net_to_tla/generate.rs
 crates/petri-workflow/examples/net_to_tla/main.rs
