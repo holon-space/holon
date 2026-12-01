@@ -182,55 +182,29 @@ fn slot_painted(elements: &[RenderedElement], day: &EntityUri) -> bool {
         .any(|e| e.entity_id.as_ref().map(EntityUri::as_str) == Some(slot.as_str()))
 }
 
-/// `row`'s tracked leading bullet in `frame`, with the colour the registry
-/// records it painted with now.
-fn bullet_box(
-    frame: &[RenderedElement],
-    bounds: &BoundsRegistry,
-    row: &str,
-) -> Option<(RenderedElement, Option<holon_frontend::theme::Rgba8>)> {
+/// `row`'s tracked leading bullet in `frame`.
+fn bullet_box(frame: &[RenderedElement], row: &str) -> Option<RenderedElement> {
     let id = holon_frontend::block_bullet_id_for(row);
-    let el = frame.iter().find(|e| e.el_id == id)?.clone();
-    let painted = bounds.element_info(&id).and_then(|info| info.painted_fg);
-    Some((el, painted))
+    frame.iter().find(|e| e.el_id == id).cloned()
 }
 
 /// REQ6a-c findings for one creation `slot` in `frame`: no chrome bullet, and
-/// a `block_bullet` box at the late entry's x and size, painted in `muted` or
-/// in the entry bullet's colour (`muted: None`).
-fn judge_slot(
-    state: &str,
-    frame: &[RenderedElement],
-    bounds: &BoundsRegistry,
-    slot: &EntityUri,
-    muted: Option<holon_frontend::theme::Rgba8>,
-) -> Vec<String> {
+/// a `block_bullet` box at the late entry's x and size.
+fn judge_slot(state: &str, frame: &[RenderedElement], slot: &EntityUri) -> Vec<String> {
     let mut found = Vec::new();
     let chrome = holon_frontend::geometry::tree_bullet_id_for(slot.as_str());
     if frame.iter().any(|e| e.el_id == chrome) {
         found.push(format!("REQ6a {state}: {chrome} painted"));
     }
-    let entry = bullet_box(frame, bounds, LATE_ENTRY_ID)
+    let entry = bullet_box(frame, LATE_ENTRY_ID)
         .unwrap_or_else(|| panic!("vacuity {state}: the entry row's bullet is not painted"));
-    match bullet_box(frame, bounds, slot.as_str()) {
+    match bullet_box(frame, slot.as_str()) {
         None => found.push(format!("REQ6b/c {state}: the slot paints no block bullet")),
         Some(bullet) => {
-            let want = muted.or(entry.1);
-            assert!(
-                want.is_some(),
-                "vacuity {state}: the entry bullet records no colour"
-            );
-            if !same_box(&bullet.0, &entry.0) || bullet.1 != want {
+            if !same_box(&bullet, &entry) {
                 found.push(format!(
-                    "REQ6b/c {state}: slot bullet x {} {}x{} colour {:?}, entry bullet x {} {}x{} \
-                     (colour wanted: {want:?})",
-                    bullet.0.x,
-                    bullet.0.width,
-                    bullet.0.height,
-                    bullet.1,
-                    entry.0.x,
-                    entry.0.width,
-                    entry.0.height
+                    "REQ6b/c {state}: slot bullet x {} {}x{}, entry bullet x {} {}x{}",
+                    bullet.x, bullet.width, bullet.height, entry.x, entry.width, entry.height
                 ));
             }
         }
@@ -553,22 +527,15 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     // which is what a click on it does.
     //   REQ6a: no `tree_bullet::<slot>` is painted.
     //   REQ6b: in S1 the slot's `block_bullet` box has the x and size of a
-    //          real entry's bullet, painted in the theme's primaryMuted.
-    //   REQ6c: in S2 the slot's `block_bullet` box matches the entry's, in the
-    // entry's colour. S3: the newborn leads with its block bullet and no chrome
-    // bullet, and       an S1 slot trails it.
+    //          real entry's bullet.
+    //   REQ6c: in S2 the slot's `block_bullet` box matches the entry's. S3: the
+    // newborn leads with its block bullet and no chrome bullet, and       an S1
+    // slot trails it.
     let entry_row = EntityUri::block(LATE_ENTRY_ID);
     let empty_slot = EntityUri::parse(&RowOrigin::creation_placeholder_id(&empty))
         .expect("the creation placeholder id parses");
-    let muted = pbt_harness::windowed_wide::theme_primary_muted(&mut app);
     let mut req6: Vec<String> = Vec::new();
-    req6.extend(judge_slot(
-        "S1 journal day",
-        &elements,
-        &bounds,
-        &empty_slot,
-        Some(muted),
-    ));
+    req6.extend(judge_slot("S1 journal day", &elements, &empty_slot));
 
     holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(empty_slot.clone()));
     settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
@@ -589,13 +556,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         slot_painted(&seated, &empty),
         "vacuity: the slot must still paint in S2 (focus alone creates nothing)"
     );
-    req6.extend(judge_slot(
-        "S2 journal day",
-        &seated,
-        &bounds,
-        &empty_slot,
-        None,
-    ));
+    req6.extend(judge_slot("S2 journal day", &seated, &empty_slot));
 
     // The main panel's own slot sits on the DERIVED path: on a non-empty
     // page `virtual_parent: true` stays unresolved, so the slot trails the
@@ -625,9 +586,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         .expect("the creation placeholder id parses");
     let mut on_page = runtime.block_on(async { sut.rendered_elements().await });
     for _ in 0..10 {
-        if slot_painted(&on_page, &late_page)
-            && bullet_box(&on_page, &bounds, LATE_ENTRY_ID).is_some()
-        {
+        if slot_painted(&on_page, &late_page) && bullet_box(&on_page, LATE_ENTRY_ID).is_some() {
             break;
         }
         settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
@@ -642,13 +601,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         Some(page_slot.clone()),
         "vacuity: the derived slot is read unfocused (S1)"
     );
-    req6.extend(judge_slot(
-        "S1 main panel",
-        &on_page,
-        &bounds,
-        &page_slot,
-        Some(muted),
-    ));
+    req6.extend(judge_slot("S1 main panel", &on_page, &page_slot));
 
     holon_frontend::reactive::BuilderServices::dispatch_intent(
         &*engine,
@@ -667,7 +620,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     };
     let mut clicked = runtime.block_on(async { sut.rendered_elements().await });
     for _ in 0..10 {
-        if born(&*engine).is_some_and(|b| bullet_box(&clicked, &bounds, b.as_str()).is_some())
+        if born(&*engine).is_some_and(|b| bullet_box(&clicked, b.as_str()).is_some())
             && slot_painted(&clicked, &late_page)
         {
             break;
@@ -686,14 +639,14 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         req6.push(format!("S3: the newborn paints {newborn_chrome}"));
     }
     match (
-        bullet_box(&clicked, &bounds, newborn.as_str()),
-        bullet_box(&clicked, &bounds, page_slot.as_str()),
+        bullet_box(&clicked, newborn.as_str()),
+        bullet_box(&clicked, page_slot.as_str()),
     ) {
         (Some(born_bullet), Some(slot_bullet)) => {
-            if slot_bullet.0.y <= born_bullet.0.y {
+            if slot_bullet.y <= born_bullet.y {
                 req6.push(format!(
                     "S3: the slot bullet (y {}) must trail the newborn's (y {})",
-                    slot_bullet.0.y, born_bullet.0.y
+                    slot_bullet.y, born_bullet.y
                 ));
             }
         }
@@ -703,17 +656,11 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
             other.1.is_some()
         )),
     }
-    req6.extend(judge_slot(
-        "S3 trailing slot",
-        &clicked,
-        &bounds,
-        &page_slot,
-        Some(muted),
-    ));
+    req6.extend(judge_slot("S3 trailing slot", &clicked, &page_slot));
 
     assert!(
         req6.is_empty(),
-        "REQ6 a creation slot leads with the block bullet (in primaryMuted while unfocused) and never the \
+        "REQ6 a creation slot leads with the block bullet and never the \
          tree chrome bullet — {req6:#?}",
     );
 

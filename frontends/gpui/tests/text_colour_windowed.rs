@@ -91,31 +91,23 @@ fn frame(tokens: &[ThemeToken]) -> Arc<ReactiveViewModel> {
     Arc::new(column)
 }
 
-/// The theme slot each token means. THE CONTRACT, spelled out.
-fn expected_slot(cx: &mut TestAppContext, token: ThemeToken) -> Hsla {
+/// The theme slot each token means. THE CONTRACT, spelled out. `None` for a
+/// token whose painted colour is not judged in the UI (Martin, #1591).
+fn expected_slot(cx: &mut TestAppContext, token: ThemeToken) -> Option<Hsla> {
     cx.update(|cx| {
         use gpui_component::theme::ActiveTheme;
         let t = &cx.theme().colors;
-        match token {
+        Some(match token {
+            ThemeToken::PrimaryMuted => return None,
             ThemeToken::Accent => t.accent,
             ThemeToken::Error => t.danger,
             ThemeToken::Foreground => t.foreground,
             ThemeToken::Info => t.info,
             ThemeToken::Muted | ThemeToken::Secondary => t.muted_foreground,
             ThemeToken::Primary => t.primary,
-            // The fixture applies no holon theme, so the theme-file rule
-            // derives it: primary's RGB at alpha 0x33.
-            ThemeToken::PrimaryMuted => {
-                let p: gpui::Rgba = t.primary.into();
-                gpui::Rgba {
-                    a: 0x33 as f32 / 255.0,
-                    ..p
-                }
-                .into()
-            }
             ThemeToken::Success => t.success,
             ThemeToken::Warning => t.warning,
-        }
+        })
     })
 }
 
@@ -149,7 +141,10 @@ fn a_token_paints_the_theme_slot_it_names(cx: &mut TestAppContext) {
 
     for token in tokens {
         let got = painted_fg(&snap, token.as_str());
-        let want = hsla_to_rgba8(expected_slot(cx, token));
+        let Some(want) = expected_slot(cx, token) else {
+            continue;
+        };
+        let want = hsla_to_rgba8(want);
         assert_eq!(
             got,
             want,

@@ -456,25 +456,3 @@ pub fn replay_fixture_windowed(
     });
     result
 }
-
-/// The active holon theme's `primaryMuted`, the creation-slot bullet colour.
-/// Panics unless it is a builtin theme's value, so it is a theme file's colour.
-pub fn theme_primary_muted(app: &mut HeadlessAppContext) -> holon_frontend::theme::Rgba8 {
-    let got = holon_gpui::geometry::hsla_to_rgba8(app.update(|cx| {
-        cx.global::<holon_gpui::render::builders::theme::PrimaryMuted>()
-            .0
-    }));
-    let registry = holon_frontend::theme::ThemeRegistry::load(None);
-    assert!(
-        registry.available().iter().any(|(name, _)| {
-            registry
-                .get(name)
-                .expect("listed theme loads")
-                .colors
-                .primary_muted
-                == got
-        }),
-        "the applied primaryMuted {got:?} is no builtin theme's value"
-    );
-    got
-}

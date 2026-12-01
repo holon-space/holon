@@ -13,10 +13,9 @@
 //!   [`DESKTOP_TEXT_OFFSET`] right of the main panel, and at 1200 px it is
 //!   [`DESKTOP_TEXT_START_AT_1200`].
 //! - P4 (every w; #1591): each painted creation slot leads with a bullet box at
-//!   the x and size of a block bullet of some depth, in the theme's
-//!   `primaryMuted`. The journals path must paint one: the feed holds an empty
-//!   day. The main panel's slot comes and goes across resizes, so P4 judges it
-//!   only when it is painted.
+//!   the x and size of a block bullet of some depth. The journals path must
+//!   paint one: the feed holds an empty day. The main panel's slot comes and
+//!   goes across resizes, so P4 judges it only when it is painted.
 //!
 //! Each case checks every depth 0..=3 of a fixed tree instead of a generated
 //! depth: the tree is grafted once per boot, and checking all depths each case
@@ -252,25 +251,17 @@ impl Outline<'_> {
                     .map(|e| (e.el_id.as_str(), e.x, e.y, e.width, e.height))
                     .collect::<Vec<_>>()
             );
-            let muted = pbt_harness::windowed_wide::theme_primary_muted(&mut self.app.borrow_mut());
             for slot in slots {
-                let painted = self
-                    .bounds
-                    .element_info(&slot.el_id)
-                    .and_then(|info| info.painted_fg);
                 proptest::prop_assert!(
                     blocks.iter().any(|b| (slot.x - b.x).abs() <= TOLERANCE
                         && (slot.width - b.width).abs() <= TOLERANCE
-                        && (slot.height - b.height).abs() <= TOLERANCE)
-                        && painted == Some(muted),
-                    "P4 at {width}px: slot bullet {} (x {}, {}x{}, colour {:?}) must match \
-                     the box of a block bullet at some depth and paint primaryMuted {muted:?}; \
-                     block bullets: {:?}",
+                        && (slot.height - b.height).abs() <= TOLERANCE),
+                    "P4 at {width}px: slot bullet {} (x {}, {}x{}) must match the box of a \
+                     block bullet at some depth; block bullets: {:?}",
                     slot.el_id,
                     slot.x,
                     slot.width,
                     slot.height,
-                    painted,
                     blocks
                         .iter()
                         .map(|b| (b.el_id.as_str(), b.x, b.width, b.height))
@@ -727,21 +718,36 @@ impl Wrap<'_> {
         settle_frame(&self.app.borrow(), self.bounds, self.runtime, self.env);
     }
 
-    /// Settle until `ready` holds on the painted elements; panic after 10
-    /// frames, naming `what`.
+    /// Settle until `ready` holds on the painted elements. Each retry waits for
+    /// a watermark change or a window task; the deadline is a hang guard.
     fn frame_until(
         &self,
         what: &str,
         ready: impl Fn(&[RenderedElement]) -> bool,
     ) -> Vec<RenderedElement> {
-        for _ in 0..10 {
-            let elements = self.elements();
-            if ready(&elements) {
-                return elements;
-            }
-            self.settle();
-        }
-        panic!("vacuity: after 10 frames {what}");
+        const HANG_GUARD: Duration = Duration::from_secs(45);
+        let engine = self
+            .env
+            .reactive_engine
+            .get()
+            .cloned()
+            .expect("reactive engine");
+        let app = self.app.borrow();
+        let mut painted = None;
+        let reached = crate::pbt_harness::settle::wait_until(
+            &**app,
+            engine.ui_watermark(),
+            &mut || self.settle(),
+            &mut || {
+                let elements = self.elements();
+                let ok = ready(&elements);
+                painted = Some(elements);
+                ok
+            },
+            HANG_GUARD,
+        );
+        assert!(reached, "hang guard: after {HANG_GUARD:?} {what}");
+        painted.expect("wait_until tried ready at least once")
     }
 
     fn click(&self, x: f32, y: f32) {
