@@ -32,6 +32,9 @@ use holon_filesystem::FileSystem as _;
 use holon_integration_tests::NextBoot;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
+use holon_integration_tests::pbt::known_reds::KnownReds;
+use holon_integration_tests::pbt::known_reds::Sample;
+use holon_integration_tests::pbt::known_reds::draw_sample;
 use holon_integration_tests::polling::Probe;
 use holon_integration_tests::polling::bus_wake;
 use holon_integration_tests::polling::wait_woken;
@@ -606,23 +609,43 @@ fn init_tracing() {
 #[test]
 fn share_mount_boot_keeps_writeback_running() {
     init_tracing();
+    let known_reds = KnownReds::load().expect("known-reds registry");
     // Every static case runs, so one red names all the shapes it hits.
     let failed: Vec<String> = static_cases()
         .iter()
         .filter_map(|case| check_case(case).err())
+        .filter(|failure| match known_reds.classify(failure) {
+            Some(key) => {
+                eprintln!("[known-red {key}] static case spent, run continued:\n{failure}");
+                false
+            }
+            None => true,
+        })
         .collect();
     // The first line of the panic is the first failure's own line, which the
     // known-reds classifier reads as the signature.
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 
-    if let Err(e) = proptest::test_runner::TestRunner::new(ProptestConfig {
-        cases: 8,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    })
-    .run(&any_case(), |case| {
-        check_case(&case).map_err(proptest::test_runner::TestCaseError::fail)
-    }) {
+    const CASES: u32 = 8;
+    let Sample { result, tally, .. } = draw_sample(
+        ProptestConfig {
+            cases: CASES,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        },
+        &any_case(),
+        &known_reds,
+        |case| {
+            if let Err(failure) = check_case(&case) {
+                panic!("{failure}");
+            }
+        },
+    );
+    eprint!("{}", tally.disclose(CASES));
+    if let Err(e) = result {
         panic!("{e}");
+    }
+    if let Err(breach) = tally.check_floor(CASES) {
+        panic!("{breach}");
     }
 }

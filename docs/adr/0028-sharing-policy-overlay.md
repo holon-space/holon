@@ -103,6 +103,7 @@ the owner side.
 - **H7 — recipient side**: accepted shares attach under a dedicated
   **"Shared with me" root** (also the correct home for the 2026-07-20 orphaned
   mount bug N3).
+- **Sharer side**: on the sharer, a block share's blocks live in `<Page>/Shared tree (<stid>).org`.
 
 ## 4. Non-negotiable conditions
 
