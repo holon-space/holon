@@ -93,6 +93,7 @@ with a plan keeps its subject parameter beside the plan (OPSURF16).
 async fn delete_subtree(&self, id: BlockId, plan: DeletePlan) -> Result<OperationResult>;
 async fn move_block(&self, id: BlockId, to: Placement) -> Result<OperationResult>;
 #[consent(widens_audience, "The recipient sees the subtree")]
+#[consent(reveals_secret, "Anyone with the ticket can join the share")]
 async fn share_subtree(&self, id: BlockId, retention: Retention, plan: SharePlan) -> Result<Secret<ShareTicket>>;
 #[consent(ends_shares, "The recipients lose access to the subtree")]
 async fn unshare(&self, id: BlockId, plan: UnsharePlan) -> Result<OperationResult>;
@@ -144,10 +145,10 @@ guard, evaluated per candidate.
 
 - **Consent covers a plan.** An operation with an effect from the consent
   list under "Prefer undo over confirm" (`widens_audience`, `ends_shares`,
-  `replaces_device_key`) has a pure plan function (for example
+  `replaces_device_key`, `reveals_secret`) has a pure plan function (for example
   `plan_delete(id) -> DeletePlan`). The plan lists the effects the person
-  consents to: who gains access, which shares end, which device key changes;
-  it holds no copy of the subject (OPSURF16). The person confirms the plan.
+  consents to: who gains access, which shares end, which device key changes,
+  which secret leaves the device; it holds no copy of the subject (OPSURF16). The person confirms the plan.
   The method takes the plan as an ordinary parameter, computes it again inside
   its write transaction, and returns `Err(Stale)` if it differs.
 - **The `#[consent(…)]` attribute is the conservative upper bound** ("this
@@ -168,10 +169,13 @@ guard, evaluated per candidate.
   (a subtree inverse with ids and order, or a trash). Consent then remains only
   for effects that leave the device: audience growth (`widens_audience`),
   share revocation (`ends_shares`: an unshare, and the shares a deleted subtree
-  ends), device-key replacement (`replaces_device_key`), and secrets.
+  ends), device-key replacement (`replaces_device_key`), and a secret result that
+  leaves the device (`reveals_secret`: a share ticket, an exported key). A
+  secret input needs no consent.
 - **Secrets.** `Secret<T>` is a redacted wrapper and a handle in the net. A
   secret result never enters token content, the marking, logs or an MCP read.
-  The surface copies it and shows the warning. A secret input is a paste field
+  After the `reveals_secret` consent, the surface copies it and shows the
+  warning. A secret input is a paste field
   that does not echo.
 - **Audit.** Each consent event (who, which plan digest, when) is recorded as
   an event. The handle itself is never recorded.
@@ -231,14 +235,14 @@ guard, evaluated per candidate.
 
 | Scenario (who does what, where) | Works / breaks | Why | Rule or question |
 |---|---|---|---|
-| Phone: share the focused block | works | subject = focused block; `retention` is an enum → choice; widens audience → plan + D1 confirm; `Secret<ShareTicket>` → copy + warning | section 5 |
+| Phone: share the focused block | works | subject = focused block; `retention` is an enum → choice; widens audience → plan + D1 confirm; `Secret<ShareTicket>` → `reveals_secret` consent, copy + warning | section 5 |
 | Phone: accept a share under the focused block | works once the Android clipboard exists (#11) | `parent` = subject; `ticket` = paste field prefilled from the clipboard, shown before use | section 4 |
 | Desktop slash menu: delete a subtree | works | reversible delete → no confirm; a share inside the subtree → plan + consent for the revocation | OPSURF7 |
 | Move a block far away without dragging | works | `Placement` from the placement picker instead of a drop | OPSURF10: a placement picker crossing is deliberate; a new audience gets the D1 confirm |
 | Sync: a remote delete or move arrives | outside consent | devices sync effects, not operations; consent guards local intent only | stated limit |
-| Two devices: confirm "delete A (3 children)", sync adds 40 children | works | the run re-plans and returns `Stale`; the person sees a fresh plan | OPSURF6 |
-| Agent asks to delete, the person approves, the agent never calls | works | consent is bound to the asking call and expires | OPSURF6 |
-| Delete 50 selected blocks | works | one plan over the `Selection`, one consent | OPSURF6 |
+| Two devices: confirm "delete A, which ends the share of B", sync adds a second share inside A | works | the run re-plans and returns `Stale`; the person sees a fresh plan | OPSURF6, OPSURF7 |
+| Agent asks to unshare, the person approves, the agent never calls | works | consent is bound to the asking call and expires | OPSURF6 |
+| Delete 50 selected blocks | works | reversible delete → no confirm; if the selection holds shares, one plan over the `Selection` and one consent for the shares it ends | OPSURF6, OPSURF7 |
 | Undo a share | works | undo is unshare (revoke) with the D3 disclosure: the recipient keeps what it already received | OPSURF11 |
 | Redo a consented operation | works | redo asks again; consent is taken once | section 5 |
 | The subject is deleted (by sync) while an ask is open | works in stage 2 | the ask retracts; an unconsumed consent is dropped | stage 2 |
