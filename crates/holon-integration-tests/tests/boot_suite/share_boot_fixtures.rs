@@ -139,14 +139,16 @@ impl PageShape {
 /// Weighted to the shared block being its parent's only child: siblings hide
 /// a lost container write.
 pub(crate) fn any_page_shape() -> impl Strategy<Value = PageShape> {
+    any_page_shape_of_depth(1..=2)
+}
+
+/// [`any_page_shape`] with the subtree depth drawn from `depth`; depth 0
+/// shares a leaf, which has no [`child_id`].
+pub(crate) fn any_page_shape_of_depth(
+    depth: std::ops::RangeInclusive<usize>,
+) -> impl Strategy<Value = PageShape> {
     let siblings = || prop_oneof![2 => Just(0usize), 1 => 1..=2usize];
-    (
-        siblings(),
-        siblings(),
-        any::<bool>(),
-        1..=2usize,
-        1..=2usize,
-    )
+    (siblings(), siblings(), any::<bool>(), depth, 1..=2usize)
         .prop_map(|(before, after, under_block, depth, fan)| PageShape {
             before,
             after,

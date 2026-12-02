@@ -157,12 +157,13 @@ WORK_RUNTIME = {
         "NeverEditWrittenAfterBootOverMount": ("INVARIANT", True, "witness of EditsUnderMountReachDisk"),
     },
     "ShareBootWriteback_block_alone_fails": {
-        "SharedSubtreeReachesDisk": ("PROPERTY", True, "known defect: a live block share of the only "
-                                     "child of its page leaves the shared root out of the container "
-                                     "document's holder, the fold gate skips and nothing re-triggers "
-                                     "the write (bugfunnel "
+        "SharedSubtreeReachesDisk": ("PROPERTY", True, "replay of a fold whose children read goes "
+                                     "through the mount: a live block share of the only child of its "
+                                     "page leaves the shared root out of the container document's "
+                                     "holder, the fold gate skips and nothing re-triggers the write "
+                                     "(bugfunnel "
                                      "2026-12-02-block-share-leaves-shared-blocks-on-no-org-file)"),
-        "FoldGateNeverSkips": ("INVARIANT", True, "the defect's fold-gate skip"),
+        "FoldGateNeverSkips": ("INVARIANT", True, "the replayed fold-gate skip"),
     },
     "ShareBootWriteback_block_alone_fixed_holds": {
         "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),

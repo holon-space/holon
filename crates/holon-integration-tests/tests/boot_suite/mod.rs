@@ -21,6 +21,7 @@ mod pairing_deferred_reimport_boots;
 mod phantom_loro_exists_repro;
 mod share_boot_fixtures;
 mod share_mount_boot_writeback;
+mod share_mount_row_tree;
 mod stop_writes_late_delivered_edits;
 mod watch_context_boot_purge;
 mod wiki_link_ingest_marks_junction;
