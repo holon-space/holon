@@ -3384,6 +3384,8 @@ pub struct Executor<V: Clone + fmt::Debug + 'static> {
     next_minted: u64,
     #[cfg(feature = "naive-twins")]
     twin: Option<Twin>,
+    #[cfg(feature = "crash-points")]
+    crash_after_take: bool,
 }
 
 /// What the commit of a work occurrence of an ask changed: the content before
@@ -3473,6 +3475,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             next_minted: 0,
             #[cfg(feature = "naive-twins")]
             twin: None,
+            #[cfg(feature = "crash-points")]
+            crash_after_take: false,
         }
     }
 
@@ -3485,10 +3489,18 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
     }
 
-    /// Rebuilds what the executor derives from its net, as a restart does
-    /// (Crash law): the L0 kernel. It remembers no decision.
+    /// A restart (Crash law): it remembers no decision. The L0 kernel is a
+    /// function of the net and the places, which a restart does not change,
+    /// so only the agenda starts over.
     pub fn crash(&mut self) {
-        self.kernel = Kernel::new(&self.net, &self.tokens, self.twin_flag());
+        *self.tokens.store.agenda() = petri_net::Agenda::default();
+    }
+
+    /// From now on, [`crash`](Self::crash) between the L0 take of each auto
+    /// firing and its body, where a pure body's record is not yet written.
+    #[cfg(feature = "crash-points")]
+    pub fn crash_after_each_take(&mut self) {
+        self.crash_after_take = true;
     }
 
     /// Evaluates every derived place once on the initial marking: a cycle it
@@ -3511,7 +3523,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     #[cfg(feature = "naive-twins")]
     pub fn with_twin(mut self, twin: Twin) -> Self {
         self.twin = Some(twin);
-        self.crash();
+        self.kernel = Kernel::new(&self.net, &self.tokens, self.twin_flag());
         self
     }
 
@@ -3537,6 +3549,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
 
     pub fn host(&self) -> Host<V> {
         self.net.host
+    }
+
+    /// The places of the loaded net, the executor's reserved ones included.
+    pub fn places(&self) -> &BTreeMap<Place, PlaceDef<V>> {
+        &self.net.places
     }
 
     pub fn tokens(&self) -> &Tokens<V> {
@@ -4005,41 +4022,50 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 None => self.mint(&name),
             };
             let id = self.start(&name, s, occurrence, trace, input, now);
+            #[cfg(feature = "crash-points")]
+            if self.crash_after_take {
+                self.crash();
+            }
             self.run_body(id, now);
         }
         Err(MAX_ROUNDS)
     }
 
-    /// Discloses the auto pairs whose bind breaks a rule of the net.
+    /// Discloses the auto pairs whose bind breaks a rule of the net, among the
+    /// pairs L0 evaluated since the last disclosure: a pair L0 did not
+    /// evaluate read nothing that changed, so its disclosure stands.
     fn disclose_declines(&mut self) {
-        for t in self.net.clone().transitions.iter() {
-            if t.trigger != Trigger::Auto
-                || self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(t)
-            {
+        let decided = self.tokens.store.agenda().take_decided();
+        let pairs: BTreeSet<(usize, Subject)> = decided
+            .into_iter()
+            .map(|(l0, s)| (self.kernel.l1[l0.0], s))
+            .collect();
+        let net = self.net.clone();
+        for (i, s) in pairs {
+            let t = &net.transitions[i];
+            if self.twin(Twin::KeepWorkFailed) && self.takes_failure_port(t) {
                 continue;
             }
             let name = &t.name;
-            for s in self.subjects(t) {
-                let c = match self.marking().decide(t, &s) {
-                    Err(WhyNot::ReadsUndeclared(place)) => Condition::ReadsUndeclared {
-                        transition: name.clone(),
-                        subject: s,
-                        place,
-                    },
-                    Err(WhyNot::BindsAnswerInput) => Condition::BindsAnswerInput {
-                        work: name.clone(),
-                        subject: s,
-                    },
-                    Err(WhyNot::DerivedCycle(cycle)) => Condition::DerivedCycle {
-                        transition: name.clone(),
-                        subject: s,
-                        cycle,
-                    },
-                    _ => continue,
-                };
-                if !self.conditions.contains(&c) {
-                    self.conditions.push(c);
-                }
+            let c = match self.marking().decide(t, &s) {
+                Err(WhyNot::ReadsUndeclared(place)) => Condition::ReadsUndeclared {
+                    transition: name.clone(),
+                    subject: s,
+                    place,
+                },
+                Err(WhyNot::BindsAnswerInput) => Condition::BindsAnswerInput {
+                    work: name.clone(),
+                    subject: s,
+                },
+                Err(WhyNot::DerivedCycle(cycle)) => Condition::DerivedCycle {
+                    transition: name.clone(),
+                    subject: s,
+                    cycle,
+                },
+                _ => continue,
+            };
+            if !self.conditions.contains(&c) {
+                self.conditions.push(c);
             }
         }
     }

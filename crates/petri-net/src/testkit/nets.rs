@@ -3,6 +3,7 @@
 //! drawn external firings. Faults the net must refuse (undeclared reads and
 //! produces, wrong output kinds, full output rows) are drawn on purpose.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -85,6 +86,47 @@ pub struct NetCase {
 }
 
 pub const SETTLE_BOUND: usize = 24;
+
+thread_local! {
+    static BIND_LOG: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Starts a log of the keys the drawn transitions' binds are called with, on
+/// this thread.
+pub(crate) fn log_binds() {
+    BIND_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+}
+
+/// Ends the log `log_binds` started.
+pub(crate) fn take_bind_log() -> Vec<u8> {
+    BIND_LOG.with(|log| log.borrow_mut().take().expect("log_binds started a log"))
+}
+
+/// One write into a marking of `keys` keys, on a net whose arcs, bind reads
+/// and outputs all stay at their own key and whose binds scan no place.
+#[derive(Clone, Debug)]
+pub struct WriteCostCase {
+    pub net: NetSpec,
+    pub keys: u8,
+    /// The written row: a place (its writer fires) and a key.
+    pub write: (u8, u8),
+}
+
+pub fn arb_write_cost_case() -> impl Strategy<Value = WriteCostCase> {
+    (arb_net_spec(), 2u8..=24, any::<(u8, u8)>()).prop_map(|(mut net, keys, (p, k))| {
+        for t in &mut net.transitions {
+            let arcs = t.consumes.iter_mut().chain(&mut t.inhibits);
+            let bind = t.bind.reads.iter_mut();
+            let outputs = t.bind.outputs.iter_mut().map(|(a, _)| a);
+            for arc in arcs.chain(bind).chain(outputs) {
+                arc.1 = None;
+            }
+            t.bind.scan = None;
+        }
+        let write = (p % net.places.len() as u8, k % keys);
+        WriteCostCase { net, keys, write }
+    })
+}
 
 fn arb_arc(n: u8) -> impl Strategy<Value = ArcS> {
     (0..n, prop::option::weighted(0.3, 0..KEYS))
@@ -281,6 +323,7 @@ impl NetSpec {
                 produces: t.produces.clone(),
                 key_order: t.by_head.map_or(KeyOrder::Ascending, KeyOrder::ByHead),
                 bind: Arc::new(move |view, key, binding| {
+                    BIND_LOG.with(|log| log.borrow_mut().as_mut().map(|log| log.push(*key)));
                     let row = |a: &ArcS| arc(a).row(key);
                     let mut sum = u64::from(binding.copied().unwrap_or(0));
                     for (p, k) in spec.consumes.iter().chain(&spec.bind.reads).map(row) {
@@ -342,6 +385,7 @@ fn without_contention(mut net: NetSpec) -> NetSpec {
     let mut used = BTreeSet::new();
     for t in &mut net.transitions {
         t.consumes.retain(|a| used.insert(a.0));
+        t.by_head = t.by_head.filter(|p| t.consumes.iter().any(|a| a.0 == *p));
         for a in &mut t.consumes {
             a.1 = None;
         }

@@ -132,6 +132,19 @@ Constraints:
   arrival of the head token of an own-key consume of `place` (the host's
   `Kinds::arrival`, total and deterministic). A pool take serves the oldest
   waiter first this way.
+- **Agenda (change-driven).** The firing rule looks only at candidate pairs.
+  The store holds an agenda: a pair is pending until an evaluation finds it
+  not enabled, then dead with the rows that evaluation read (present or
+  absent, outputs that can refuse included) and the places it scanned. Every
+  `Store::apply` marks the rows it changes; before the next pick, a changed
+  row wakes its readers, the scanners of its place, and the pairs whose key
+  it can make a candidate of. A bind is a pure function of its view, so a
+  dead pair stays not enabled until a read row changes, and the pick equals
+  a full scan. A write costs the binds of the pairs it can change, not of
+  every pair. The full scan stays as the test oracle (testkit
+  `agenda_laws`). An agenda of another net, or a fresh one (boot, crash,
+  clone), makes every pair pending. Every store carries an agenda and marks
+  every row it changes (store law touch-complete).
 - **Analysis.** Structural analysis over the declared arcs: conflicts, cycles,
   the self-feed check (ADR 0032 §9.3).
 - **Why-not.** Structural: which arc or bind blocks a pair.
@@ -198,9 +211,6 @@ Constraints:
 - **Typed place ids.** A user place, or (transition, role).
 - **Decompile.** A first-class map from an L0 marking back to high-level
   state. The viewer, why-not and the differential test use it.
-- **ChangeDriven.** Re-check only the pairs whose footprint changed. A pure
-  optimisation over L0's level semantics. Its waiter index is a rebuildable
-  cache.
 - **Driver.** Sans-IO. It turns Running tokens into effect requests. It fires
   the external transitions for results and answers, and `Tick` for time.
 - **Also L1:** occurrence ids, conditions, derived places, token class
@@ -291,7 +301,7 @@ Rules:
 | effectful body, receiver, Running, attempts, OutcomeUnknown | | compiled to places | |
 | facts, failure and timeout ports, retry, run timer, abandon | | compiled | |
 | reader and read trace | footprint: rows, absent rows, place scans | field values, witness | |
-| re-check through waiters | level semantics, interleaving, priority order | ChangeDriven (cache) | |
+| re-check through waiters | level semantics, interleaving, priority order, agenda | discloses declines of re-evaluated pairs | |
 | round bound | firing bound, error | NoQuiescence condition | |
 | write and retract from outside | external transitions | | |
 | `step(now)`, `complete`, `resolve` | external transitions | driver | |
@@ -331,7 +341,7 @@ Laws, checked as PBT invariants:
 
 - **Level-dead.** At quiescence, no auto pair is enabled when checked again
   from scratch. So every auto transition disables itself by firing, and
-  ChangeDriven equals level semantics.
+  the L0 agenda equals level semantics.
 - **Crash.** Drop the driver and every cache, rebuild from the marking: the
   observable run is the same. Today the executor PBTs check it with a shadow
   executor that crashes before every call; a drawn `Crash` action is planned.
@@ -375,8 +385,8 @@ adds the two laws as invariants.
    of `<T>.Mark`, so a bind reads only the marking. `quiesce` loops on
    `Bound::next_enabled()` and fires each pair through the L0 atomic fire;
    L1 keeps the occurrence, attempt and read trace. The stale check still
-   compares the L1 version counter, and every pair is decided again after
-   each firing (no change-driven cache).
+   compares the L1 version counter. The L0 agenda picks the next pair, and
+   L1 discloses a declined bind only for the pairs L0 evaluated again.
 3. Compile one feature at a time down to L0: timers, the effect lifecycle,
    retry, asks, undo. Each step is green on the existing executor PBT plus
    the Level-dead and Crash laws.
@@ -399,7 +409,7 @@ Measured on today's executor, with its PBT:
 - **Today's executor is already level for every pair that fired.** A firing
   touches `<T>.Running[s]`, which the transition watches, so a fired pair is
   always checked again. An auto transition that does not disable itself does
-  not settle and is refused with NoQuiescence. ChangeDriven is only an
+  not settle and is refused with NoQuiescence. The agenda is only an
   optimisation.
 - **The per-place producer-priority rule exists because rounds are step
   semantics.** Without it, only the priority PBT fails: two producers with an
@@ -466,7 +476,7 @@ A Loro merge from another device changes rows outside any local firing.
 
 - (a) The store reports the changed rows, and the driver fires an external
   merge transition for them. The durable-state rule holds.
-- (b) The report only invalidates the ChangeDriven cache. The merge is not a
+- (b) The report only wakes pairs in the L0 agenda. The merge is not a
   firing, an exception to the rule.
 
 Recommendation: (a). It keeps "every change is a firing" without an

@@ -423,7 +423,8 @@ pub fn load(net: NetDef) -> Result<Checked, LoadError> {
 /// `Deref`; there is no `DerefMut`, so no change skips the checks.
 ///
 /// Crash law: a second executor on the same net drops its caches before
-/// every call and must answer and look the same. Its bodies run too, so a
+/// every call and between the take and the body of every auto firing, and
+/// must answer and look the same. Its bodies run too, so a
 /// body with a side effect runs twice per firing.
 pub struct Checked {
     exec: Executor,
@@ -433,7 +434,8 @@ pub struct Checked {
 impl From<Executor> for Checked {
     /// `exec` is on its initial marking: the crashed twin starts there.
     fn from(exec: Executor) -> Self {
-        let crashed = exec.fresh();
+        let mut crashed = exec.fresh();
+        crashed.crash_after_each_take();
         assert_same("load", &observable(&exec), &observable(&crashed));
         Self {
             exec,
