@@ -1136,6 +1136,7 @@ pub struct FileSyncController {
     /// The outcome of the last net ingest of each document, for the
     /// [`on_file_changed`](Self::on_file_changed) that asked for it.
     ingest_results: HashMap<EntityUri, Result<IngestOutcome>>,
+    disk_generations: crate::writeback_net::DiskGenerations,
     /// The write-back stall shown for each document: its path and cause.
     stall_disclosed: HashMap<EntityUri, (PathBuf, String)>,
     /// Documents cascade-deleted because their file vanished, until they gain
@@ -1334,6 +1335,7 @@ impl FileSyncController {
             write_owed: HashSet::new(),
             mount_skipped: HashMap::new(),
             ingest_results: HashMap::new(),
+            disk_generations: Default::default(),
             stall_disclosed: HashMap::new(),
             vanished: HashSet::new(),
             refused_disclosed: HashMap::new(),
@@ -3618,11 +3620,9 @@ impl FileSyncController {
         }
         if let Some(doc) = self.net_owns(&canonical) {
             self.ingest_results.remove(&doc);
-            self.net.write(
-                crate::writeback_net::DISK_CHANGED,
-                doc.as_str(),
-                holon_net::exec::Content::new(),
-            );
+            let change = self.disk_generations.changed(doc.as_str());
+            self.net
+                .write(crate::writeback_net::DISK_CHANGED, doc.as_str(), change);
             self.drive_writeback_net().await?;
             return self
                 .ingest_results

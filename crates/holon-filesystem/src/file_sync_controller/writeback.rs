@@ -60,11 +60,16 @@ fn on_disk(doc: &Subject, hash: &str) -> Output {
     output(wn::ON_DISK, doc, [("hash", hash)])
 }
 
-fn disk_changed(doc: &Subject) -> Output {
-    output(wn::DISK_CHANGED, doc, [])
-}
-
 impl FileSyncController {
+    /// A newly observed change of `doc`'s file.
+    fn disk_changed(&mut self, doc: &Subject) -> Output {
+        Output::new(
+            wn::DISK_CHANGED,
+            doc,
+            self.disk_generations.changed(doc.as_str()),
+        )
+    }
+
     fn net_token(&self, place: &str, doc: &EntityUri, name: &str) -> Option<String> {
         self.net.read(|exec| {
             exec.tokens()
@@ -117,7 +122,8 @@ impl FileSyncController {
         self.net
             .write(wn::ON_DISK, subject, wn::content([("hash", &hash)]));
         if held.is_none() {
-            self.net.write(wn::DISK_CHANGED, subject, wn::content([]));
+            let change = self.disk_generations.changed(subject);
+            self.net.write(wn::DISK_CHANGED, subject, change);
         }
     }
 
@@ -404,7 +410,7 @@ impl FileSyncController {
             Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
         };
         if at_home && hash_of(basis.content.as_deref()) != disk {
-            return EffectResult::Done(vec![disk_changed(subject)]);
+            return EffectResult::Done(vec![self.disk_changed(subject)]);
         }
         let disk_text = basis.content.clone().unwrap_or_default();
         let rendered = match self.owed.get(doc) {
@@ -497,7 +503,7 @@ impl FileSyncController {
                     self.disclose_stall(doc, &path, &cause);
                     EffectResult::Failed(Cause::retryable(cause))
                 }
-                Ok(_) => EffectResult::Done(vec![disk_changed(subject)]),
+                Ok(_) => EffectResult::Done(vec![self.disk_changed(subject)]),
                 Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
             },
             Ok(ProjectionWrite::Written) => {
@@ -739,7 +745,7 @@ impl FileSyncController {
             return result;
         }
         let Some(home) = self.doc_home.get(doc).cloned() else {
-            return EffectResult::Done(vec![disk_changed(subject)]);
+            return EffectResult::Done(vec![self.disk_changed(subject)]);
         };
         let path = home.as_path_buf().clone();
         self.accepting_removal = Some(home.clone());
@@ -762,7 +768,7 @@ impl FileSyncController {
                 if let Some(disclosure) = &self.writeback_disclosure {
                     disclosure.removal_not_accepted(&path, &cause);
                 }
-                EffectResult::Done(vec![disk_changed(subject)])
+                EffectResult::Done(vec![self.disk_changed(subject)])
             }
         }
     }
@@ -788,7 +794,7 @@ impl FileSyncController {
                 if let (Some(home), Some(disclosure)) = (&home, &self.writeback_disclosure) {
                     disclosure.rewrite_from_store_failed(home, &format!("{e:#}"));
                 }
-                EffectResult::Done(vec![disk_changed(subject)])
+                EffectResult::Done(vec![self.disk_changed(subject)])
             }
         }
     }
@@ -824,3 +830,6 @@ impl FileSyncController {
         }
     }
 }
+
+#[cfg(test)]
+mod disk_generation_tests;

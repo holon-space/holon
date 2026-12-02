@@ -2,6 +2,9 @@
 //! document's URI. The controller runs the effects; this module holds the
 //! places, the transitions and the reads of the marking.
 //!
+//! - `DiskChanged{generation}`: the newest observed change of the file that no
+//!   read took yet. A register: a newer report replaces an unread one (see
+//!   [`DiskGenerations`]).
 //! - `OnDisk{hash}`: the file as `ReadDisk` last read it. A register
 //!   (322/E3.b): the disk read and the catch-up replace the token. Every
 //!   transition that rewrites it also reads it, so each rewrite is a
@@ -18,6 +21,7 @@
 //!   render of a store that moved over a file at its base. Each keeps its own
 //!   retry, so a write the disk does not take never holds back an ingest.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +39,7 @@ use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
 
 pub const DISK_CHANGED: &str = "DiskChanged";
+pub const GENERATION: &str = "generation";
 pub const ON_DISK: &str = "OnDisk";
 pub const BASE: &str = "Base";
 pub const AUTHORITY: &str = "Authority";
@@ -93,6 +98,22 @@ pub fn field<'c>(content: &'c Content, field: &str) -> &'c str {
     }
 }
 
+/// The disk generation of each document, raised on every observed change of
+/// its file, so a change after a failed or running read is new input. Not a
+/// hash: equal bytes after a failure must be read again. Shell state, never
+/// persisted: on boot every document starts at its first generation.
+#[derive(Debug, Default)]
+pub struct DiskGenerations(HashMap<String, u64>);
+
+impl DiskGenerations {
+    /// The `DiskChanged` content of a new observed change of `doc`'s file.
+    pub fn changed(&mut self, doc: &str) -> Content {
+        let generation = self.0.entry(doc.to_string()).or_default();
+        *generation += 1;
+        content([(GENERATION, &generation.to_string())])
+    }
+}
+
 fn behind(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let disk = r.text(ON_DISK, s, "hash")?;
     let base = r.text(BASE, s, "hash")?;
@@ -116,8 +137,15 @@ fn store_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     behind(r, s).filter(|c| field(c, "disk") == field(c, "base"))
 }
 
+/// Reads the generation, so a failure mark holds for its generation only.
 fn disk_changed(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
-    r.present(DISK_CHANGED, s).then(Content::new)
+    if !r.present(DISK_CHANGED, s) {
+        return None;
+    }
+    let generation = r
+        .text(DISK_CHANGED, s, GENERATION)
+        .expect("a DiskChanged token carries its generation");
+    Some(content([(GENERATION, &generation)]))
 }
 
 fn resume(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
@@ -149,7 +177,7 @@ pub fn net() -> NetDef {
 /// take, so a test can hold a retry pending for as long as it runs.
 pub fn net_with_backoff(backoff: Duration) -> NetDef {
     holon_net::exec::new_net()
-        .place(DISK_CHANGED, Class::Process)
+        .register(DISK_CHANGED, Class::Process)
         .register(ON_DISK, Class::Process)
         .register(BASE, Class::Process)
         .place(AUTHORITY, Class::Data)
@@ -549,7 +577,7 @@ mod tests {
             one(&mut exec, 0).is_empty(),
             "the catch-up is inhibited by Refused"
         );
-        exec.write(DISK_CHANGED, DOC, Content::new());
+        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
         let reqs = one(&mut exec, 1);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -566,6 +594,34 @@ mod tests {
         let reqs = one(&mut exec, 4);
         assert!(refused_docs(&exec).is_empty(), "Resume consumed Refused");
         assert_eq!(&*reqs[0].transition, CATCH_UP_INGEST);
+    }
+
+    /// An example, not a PBT: the shared generation writer never repeats a
+    /// generation, so no generator draws the same report twice.
+    #[test]
+    fn a_disk_change_is_new_input_once_per_generation() {
+        let mut exec = seeded();
+        let mut generations = DiskGenerations::default();
+        let first = generations.changed(DOC);
+        exec.write(DISK_CHANGED, DOC, first.clone());
+        let reqs = one(&mut exec, 0);
+        assert_eq!(&*reqs[0].transition, READ_DISK);
+        exec.complete(
+            reqs[0].attempt,
+            EffectResult::Failed(holon_net::exec::Cause::definite("unreadable")),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        exec.write(DISK_CHANGED, DOC, first);
+        assert!(
+            one(&mut exec, 2).is_empty(),
+            "the same report is no new input"
+        );
+        assert_eq!(converged(&exec, DOC), Err(NotConverged::ReadFailed));
+        exec.write(DISK_CHANGED, DOC, generations.changed(DOC));
+        let reqs = one(&mut exec, 3);
+        let fired: Vec<_> = reqs.iter().map(|r| &*r.transition).collect();
+        assert_eq!(fired, [READ_DISK], "a new generation is read again");
     }
 
     #[test]
@@ -679,7 +735,7 @@ mod tests {
     fn a_read_disk_whose_hash_differs_rewrites_on_disk() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, Content::new());
+        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.complete(
@@ -747,7 +803,7 @@ mod tests {
     fn a_read_disk_fact_loses_to_the_absent_token_written_while_it_ran() {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
-        exec.write(DISK_CHANGED, DOC, Content::new());
+        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
         let reqs = one(&mut exec, 0);
         assert_eq!(&*reqs[0].transition, READ_DISK);
         exec.write(ON_DISK, DOC, content([("hash", ABSENT)]));
@@ -817,7 +873,7 @@ mod tests {
         exec.write(AUTHORITY, DOC, content([("hash", "a2")]));
         let write = one(&mut exec, 0);
         assert_eq!(&*write[0].transition, CATCH_UP_WRITE);
-        exec.write(DISK_CHANGED, DOC, Content::new());
+        exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
         let read = one(&mut exec, 1);
         assert_eq!(&*read[0].transition, READ_DISK);
         exec.complete(
@@ -957,12 +1013,15 @@ mod tests {
             /// at [`READ_TRIES`] its `DiskChanged` stays and inhibits every
             /// catch-up until the file changes again.
             read_failures: u32,
+            /// The generation of the last reported change.
+            reported: String,
         }
 
         struct Model {
             net: Net,
             outstanding: Vec<EffectRequest>,
             seen: BTreeMap<&'static str, Seen>,
+            generations: DiskGenerations,
             counter: u32,
         }
 
@@ -982,6 +1041,7 @@ mod tests {
                     net,
                     outstanding: Vec::new(),
                     seen: DOCS.iter().map(|d| (*d, Seen::default())).collect(),
+                    generations: DiskGenerations::default(),
                     counter: 0,
                 }
             }
@@ -1025,19 +1085,11 @@ mod tests {
                             .write(AUTHORITY, DOCS[d], content([("hash", &base)]));
                     }
                     Step::FileChanges(d) => {
-                        // A catch-up may still run when the watcher reports;
-                        // a running read already took the last report.
-                        if self.running(READ_DISK, DOCS[d]) {
-                            return;
-                        }
-                        // shortcut: a report while `DiskChanged` is still held
-                        // is not new input to the net, so a read that failed
-                        // for good stays failed; skipped until a disk-change
-                        // report is a new level.
-                        if self.net.tokens().token(DISK_CHANGED, DOCS[d]).is_some() {
-                            return;
-                        }
-                        self.net.write(DISK_CHANGED, DOCS[d], Content::new());
+                        let change = self.generations.changed(DOCS[d]);
+                        let seen = self.seen.get_mut(DOCS[d]).unwrap();
+                        seen.read_failures = 0;
+                        seen.reported = field(&change, GENERATION).to_string();
+                        self.net.write(DISK_CHANGED, DOCS[d], change);
                     }
                     Step::Complete(i, outcome) => {
                         if self.outstanding.is_empty() {
@@ -1048,7 +1100,11 @@ mod tests {
                         let subject = Subject::new(doc);
                         let read = self.fresh("h");
                         let seen = self.seen.get_mut(doc).unwrap();
-                        if &*req.transition == READ_DISK {
+                        // A read of an older generation leaves the newer one
+                        // unread.
+                        if &*req.transition == READ_DISK
+                            && field(&req.input, GENERATION) == seen.reported
+                        {
                             seen.read_failures = match outcome {
                                 Outcome::Done => 0,
                                 Outcome::Retryable => seen.read_failures + 1,
@@ -1217,8 +1273,7 @@ mod tests {
                 // A disk read runs while the ingest of the file waits for its
                 // retry.
                 vec![DiskMoves(1), Complete(0, Retryable), FileChanges(1)],
-                // A change reported again while its read waits for a retry: the
-                // generator skips the second report.
+                // A change reported again while its read waits for a retry.
                 vec![
                     FileChanges(0),
                     Complete(0, Retryable),
@@ -1226,6 +1281,9 @@ mod tests {
                     FileChanges(0),
                     Advance(88),
                 ],
+                // A change reported while its read runs, then that read fails
+                // for good.
+                vec![FileChanges(0), FileChanges(0), Complete(0, Definite)],
                 // A write retry is due over a file back at its base after its
                 // ingest failed.
                 vec![
@@ -1422,7 +1480,7 @@ mod tests {
                             .unwrap();
                         }
                         let effect = remedy.unwrap_or_else(|| {
-                            exec.write(DISK_CHANGED, DOC, Content::new());
+                            exec.write(DISK_CHANGED, DOC, content([(GENERATION, "1")]));
                             one(&mut exec, 2)
                                 .into_iter()
                                 .find(|r| &*r.transition == READ_DISK)
@@ -1543,8 +1601,8 @@ mod tests {
             unread: bool,
             /// The failed tries of the disk read of the last reported change.
             read_failures: u32,
-            /// A catch-up reported a file change while the disk read ran.
-            read_overtaken: bool,
+            /// The changes of the file the watcher or a catch-up reported.
+            reported: u32,
         }
 
         struct Model<D> {
@@ -1552,9 +1610,10 @@ mod tests {
             backoff: Duration,
             now: Duration,
             docs: BTreeMap<&'static str, Doc>,
+            generations: DiskGenerations,
             /// Each effect the net asked for, with the base and disk versions
-            /// it read.
-            outstanding: Vec<(EffectRequest, u32, u32)>,
+            /// and the reported changes it read.
+            outstanding: Vec<(EffectRequest, u32, u32, u32)>,
             /// When the retry of a failed (transition, document) comes due.
             retries: BTreeMap<(String, &'static str), Duration>,
             counter: u32,
@@ -1579,7 +1638,7 @@ mod tests {
                             disk_version: 0,
                             unread: false,
                             read_failures: 0,
-                            read_overtaken: false,
+                            reported: 0,
                         },
                     );
                 }
@@ -1588,6 +1647,7 @@ mod tests {
                     backoff,
                     now: Duration::ZERO,
                     docs,
+                    generations: DiskGenerations::default(),
                     outstanding: Vec::new(),
                     retries: BTreeMap::new(),
                     counter: 0,
@@ -1614,8 +1674,8 @@ mod tests {
                         self.docs.get_mut(doc).unwrap().unread = false;
                     }
                     let d = &self.docs[doc];
-                    let read = (d.base_version, d.disk_version);
-                    self.outstanding.push((req, read.0, read.1));
+                    let read = (d.base_version, d.disk_version, d.reported);
+                    self.outstanding.push((req, read.0, read.1, read.2));
                 }
                 let now = self.now;
                 self.retries.retain(|_, due| *due > now);
@@ -1645,6 +1705,15 @@ mod tests {
             fn write_disk(&mut self, doc: &'static str, text: &str) {
                 self.put_disk(doc, text);
                 self.net.write(ON_DISK, doc, content([("hash", text)]));
+            }
+
+            /// A new observed change of the file: the `DiskChanged` content.
+            fn report(&mut self, doc: &'static str) -> Content {
+                let d = self.docs.get_mut(doc).unwrap();
+                d.unread = true;
+                d.read_failures = 0;
+                d.reported += 1;
+                self.generations.changed(doc)
             }
 
             fn land_disk(&mut self, doc: &'static str, read: u32, text: &str) {
@@ -1679,58 +1748,34 @@ mod tests {
                         self.write_disk(DOCS[d], &text);
                     }
                     Step::FileChanges(d) => {
-                        // A catch-up may still run when the watcher reports;
-                        // a running read already took the last report.
-                        if self.busy(READ_DISK, DOCS[d]) {
-                            return;
-                        }
-                        // shortcut: a report while `DiskChanged` is still held
-                        // is not new input to the net, so a read that failed
-                        // for good stays failed; skipped until a disk-change
-                        // report is a new level.
-                        if self
-                            .net
-                            .exec(|exec| exec.tokens().token(DISK_CHANGED, DOCS[d]).is_some())
-                        {
-                            return;
-                        }
                         let text = self.fresh();
-                        let doc = self.docs.get_mut(DOCS[d]).unwrap();
-                        doc.file = text;
-                        doc.unread = true;
-                        doc.read_failures = 0;
-                        self.net.write(DISK_CHANGED, DOCS[d], Content::new());
+                        self.docs.get_mut(DOCS[d]).unwrap().file = text;
+                        let change = self.report(DOCS[d]);
+                        self.net.write(DISK_CHANGED, DOCS[d], change);
                     }
                     Step::Complete(i, outcome) => {
                         if self.outstanding.is_empty() {
                             return;
                         }
-                        let (req, read, disk) = self.outstanding.remove(i % self.outstanding.len());
-                        // shortcut: a `DiskChanged` that a catch-up outputs
-                        // while the read runs is not new input to the net
-                        // either (see `FileChanges`), so such a read succeeds;
-                        // drawn as Done until a disk-change report is a new
-                        // level.
-                        let doc = doc_of(&req);
-                        let outcome =
-                            if &*req.transition == READ_DISK && self.docs[doc].read_overtaken {
-                                Outcome::Done
-                            } else {
-                                outcome
-                            };
-                        self.complete(&req, read, disk, outcome);
+                        let (req, read, disk, reported) =
+                            self.outstanding.remove(i % self.outstanding.len());
+                        self.complete(&req, read, disk, reported, outcome);
                     }
                     Step::Advance(ms) => self.now += Duration::from_millis(ms),
                 }
                 self.step_net();
             }
 
-            fn complete(&mut self, req: &EffectRequest, read: u32, disk: u32, outcome: Outcome) {
+            fn complete(
+                &mut self,
+                req: &EffectRequest,
+                read: u32,
+                disk: u32,
+                reported: u32,
+                outcome: Outcome,
+            ) {
                 let doc = doc_of(req);
                 let subject = Subject::new(doc);
-                if &*req.transition == READ_DISK {
-                    self.docs.get_mut(doc).unwrap().read_overtaken = false;
-                }
                 let failed = |cause| {
                     let cause = match cause {
                         Outcome::Retryable => Cause::retryable("disk busy"),
@@ -1741,6 +1786,10 @@ mod tests {
                 if !matches!(outcome, Outcome::Done) {
                     self.net.complete(req, failed(outcome), self.now);
                     let read = &*req.transition == READ_DISK;
+                    // A newer report is new input: the net reads it at once.
+                    if read && reported != self.docs[doc].reported {
+                        return;
+                    }
                     if read {
                         let d = self.docs.get_mut(doc).unwrap();
                         d.read_failures = match outcome {
@@ -1777,13 +1826,9 @@ mod tests {
                         self.render(doc);
                     }
                     CATCH_UP_WRITE if file != field(&req.input, "disk") => {
-                        let reading = self.busy(READ_DISK, doc);
-                        let d = self.docs.get_mut(doc).unwrap();
-                        // shortcut: a report over a read that failed for good
-                        // is not new input either (see `FileChanges`).
-                        d.unread |= d.read_failures < READ_TRIES;
-                        d.read_overtaken |= reading;
-                        let result = EffectResult::Done(vec![output(DISK_CHANGED, &subject, [])]);
+                        let change = self.report(doc);
+                        let result =
+                            EffectResult::Done(vec![Output::new(DISK_CHANGED, &subject, change)]);
                         self.net.complete(req, result, self.now);
                     }
                     // The write lands the render the store held when the net
@@ -1833,6 +1878,18 @@ mod tests {
                 Ok(())
             }
 
+            /// The step that brings the net closer to settled: complete an
+            /// effect, else let a retry come due.
+            fn settling(&self) -> Option<Step> {
+                if !self.outstanding.is_empty() {
+                    return Some(Step::Complete(0, Outcome::Done));
+                }
+                let due = self.retries.values().min()?;
+                Some(Step::Advance(
+                    (due.saturating_sub(self.now)).as_millis() as u64 + 1,
+                ))
+            }
+
             fn observed(&self) -> Vec<Result<(), NotConverged>> {
                 self.net
                     .exec(|exec| DOCS.iter().map(|doc| converged(exec, doc)).collect())
@@ -1873,12 +1930,32 @@ mod tests {
             doc_named(req.subject.as_str())
         }
 
+        /// After the steps, the net settles: every document read its newest
+        /// reported change, or that read failed for good.
         fn run(steps: &[Step]) -> Result<(), TestCaseError> {
             let mut model = Model::new(seeded_net(), CATCH_UP_BACKOFF);
             model.check()?;
             for step in steps {
                 model.apply(step);
                 model.check()?;
+            }
+            let mut rounds = 0;
+            while let Some(step) = model.settling() {
+                rounds += 1;
+                prop_assert!(rounds < 1000, "the net does not settle: {:?}", model.docs);
+                model.apply(&step);
+                model.check()?;
+            }
+            for (doc, observed) in DOCS.iter().zip(model.observed()) {
+                prop_assert!(
+                    !matches!(
+                        observed,
+                        Err(NotConverged::ReadingDisk | NotConverged::CatchingUp(_))
+                    ),
+                    "{}: owes work after settling: {:?}",
+                    doc,
+                    observed
+                );
             }
             Ok(())
         }
@@ -1942,8 +2019,30 @@ mod tests {
         fn converged_is_the_file_and_the_store_agreeing_with_nothing_owed() {
             cases(
                 run,
-                // A disk read that outlasts a quiet window, then its catch-up.
                 &[
+                    // The file changes again while its read runs, and that read
+                    // fails for good.
+                    vec![
+                        Step::FileChanges(0),
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Definite),
+                    ],
+                    // A read fails for good, then the file changes again.
+                    vec![
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Definite),
+                        Step::FileChanges(0),
+                    ],
+                    // A read fails retryably, then the file changes again
+                    // while the retry waits.
+                    vec![
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Definite),
+                    ],
+                    // A disk read that outlasts a quiet window, then its
+                    // catch-up.
                     vec![
                         Step::FileChanges(0),
                         Step::Advance(150),
