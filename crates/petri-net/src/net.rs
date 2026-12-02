@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::Discipline;
 use crate::Kinds;
@@ -202,22 +204,51 @@ impl<K: Kinds> NetBuilder<K> {
             .map(TransitionId)
             .collect();
         auto_order.sort_by_key(|id| std::cmp::Reverse(self.transitions[id.0].priority));
+        let key_places: Vec<Vec<K::Place>> = auto_order
+            .iter()
+            .map(|id| {
+                let t = &self.transitions[id.0];
+                let own = t.consumes.iter().filter(|a| matches!(a.key, KeySel::Own));
+                let places: BTreeSet<K::Place> = own
+                    .map(|a| a.place.clone())
+                    .chain(t.same_key_reads.iter().cloned())
+                    .collect();
+                places.into_iter().collect()
+            })
+            .collect();
+        let mut keyed_by: BTreeMap<K::Place, Vec<usize>> = BTreeMap::new();
+        for (rank, places) in key_places.iter().enumerate() {
+            for p in places {
+                keyed_by.entry(p.clone()).or_default().push(rank);
+            }
+        }
+        static NETS: AtomicU64 = AtomicU64::new(0);
         Ok(Net {
+            id: NETS.fetch_add(1, Ordering::Relaxed),
             places,
             transitions: self.transitions,
             readable,
             auto_order,
+            key_places,
+            keyed_by,
         })
     }
 }
 
 /// A checked net. Bind it to a store with `Net::bind`.
 pub struct Net<K: Kinds> {
+    /// Unique per built net: an agenda holds the decisions of one net.
+    pub(crate) id: u64,
     pub(crate) places: BTreeMap<K::Place, Discipline>,
     pub(crate) transitions: Vec<Transition<K>>,
     pub(crate) readable: Vec<BTreeSet<K::Place>>,
     /// Priority descending, then declaration order (the sort is stable).
     pub(crate) auto_order: Vec<TransitionId>,
+    /// Per rank of `auto_order`: the places whose keys are its candidate
+    /// keys (own-key consumes and same-key reads).
+    pub(crate) key_places: Vec<Vec<K::Place>>,
+    /// Per place, the ranks it is a key place of.
+    pub(crate) keyed_by: BTreeMap<K::Place, Vec<usize>>,
 }
 
 impl<K: Kinds> Net<K> {

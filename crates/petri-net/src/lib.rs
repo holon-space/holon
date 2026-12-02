@@ -14,6 +14,7 @@
 
 use std::fmt::Debug;
 
+mod agenda;
 mod bound;
 mod mem;
 mod net;
@@ -21,6 +22,7 @@ mod plan;
 mod store;
 mod view;
 
+pub use agenda::Agenda;
 pub use bound::Bound;
 pub use bound::Evaluation;
 pub use bound::Fired;

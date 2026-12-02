@@ -1,11 +1,14 @@
 //! Shared generators and laws, for this crate's tests and for stores in other
 //! crates (behind the `testkit` feature).
 
+mod agenda_laws;
 mod laws;
 mod nets;
 mod plan_laws;
 mod store_laws;
 
+pub use agenda_laws::check_agenda_matches_full_scan;
+pub use agenda_laws::check_write_cost;
 pub use laws::Recording;
 pub use laws::check_atomicity;
 pub use laws::check_footprint;
@@ -25,12 +28,14 @@ pub use nets::RestoreOp;
 pub use nets::SETTLE_BOUND;
 pub use nets::TSpec;
 pub use nets::WaiterOp;
+pub use nets::WriteCostCase;
 pub use nets::arb_capped_need_case;
 pub use nets::arb_net_case;
 pub use nets::arb_net_spec;
 pub use nets::arb_plan_case;
 pub use nets::arb_restore_ops;
 pub use nets::arb_waiter_ops;
+pub use nets::arb_write_cost_case;
 pub use plan_laws::check_plan_case;
 pub use plan_laws::check_plan_laws;
 pub use plan_laws::take_completeness_hits;
