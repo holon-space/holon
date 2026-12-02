@@ -5140,11 +5140,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "petri-net"
+version = "0.1.0"
+
+[[package]]
 name = "petri-workflow"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "indexmap",
+ "petri-net",
  "serde",
  "serde_json",
  "serde_yaml",
