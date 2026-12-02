@@ -27,18 +27,21 @@ Constraints:
 
 Line numbers refer to the base commit 7fc32bbd.
 
-- `MenuExposure` on every `OperationDescriptor` decides membership per surface
-  (`Listed { SurfaceSet { slash_menu, action_bar } }`, `PickerBacked`,
-  `NotListed { … }`). A missing mark is `NotListed(ProviderDefault)`: hidden
-  everywhere (crates/holon-api/src/render_types.rs:213 `MenuExposure`, :238
-  `SurfaceSet`, :290 `ProviderDefault`; macro sites
+- `MenuExposure` on every `OperationDescriptor` decides membership per surface:
+  `Listed { SurfaceSet { slash_menu, action_bar } }`, `PickerBacked` or
+  `NotListed { … }` (crates/holon-api/src/render_types.rs:213, :222, :226,
+  :230, :238). A missing mark is `NotListed(ProviderDefault)`: hidden
+  everywhere (crates/holon-api/src/render_types.rs:290; macro sites
   crates/holon-macros/src/operations_trait.rs:2137,2142).
 - The mobile action bar shows only ops marked `action_bar`
   (crates/holon-frontend/src/value_fns/ops_of.rs:58-71,108).
-- Three separate collectors fill missing arguments: the slash-menu entity
-  search (crates/holon-frontend/src/command_provider.rs:620), the GPUI
-  `ParamCollector` (crates/holon-frontend/src/param_collection.rs:65), and the
-  Flutter gesture param providers ([GESTURE_PARAM_PROVIDERS.md](GESTURE_PARAM_PROVIDERS.md)).
+- Two separate collectors fill missing arguments: the slash-menu entity
+  search (crates/holon-frontend/src/command_provider.rs:620) and the GPUI
+  `ParamCollector` (crates/holon-frontend/src/param_collection.rs:65). The
+  Flutter gesture param providers of
+  [GESTURE_PARAM_PROVIDERS.md](GESTURE_PARAM_PROVIDERS.md) are not in this
+  repository (no frontends/flutter directory on 7fc32bbd:
+  `git ls-tree 7fc32bbd frontends/`).
 - The context fills parameters by NAME (`ParamMapping { from, provides }`,
   crates/holon-api/src/render_types.rs:689; `find_operations` in
   crates/holon-core/src/traits.rs:124-141).
@@ -57,10 +60,6 @@ Line numbers refer to the base commit 7fc32bbd.
 - Irreversibility is known only after the run (`UndoAction::DeclaredIrreversible`
   in the result, crates/holon-core/src/traits.rs:302).
 
-A source-level classification of the whole catalog refuted the first idea
-"membership is derivable from parameter types alone": with erased types, a
-type-only rule admits internal, gesture-only and effectful ops alike.
-
 ## Model
 
 One sentence: **a user operation is a typed transition; the type of a
@@ -73,6 +72,11 @@ An operation is on a general surface when both hold:
 - it is a user action (sync steps, internal planner steps and test ops are not;
   a declared closed set until the writer family exists, OPSURF14);
 - every argument the context does not give can be entered on this surface.
+
+Parameter types alone cannot decide membership: the internal CRUD operations
+(crates/holon-core/src/type_write_rule.rs:420,440,494,533, marked
+`internal()`) take the same parameter types as user operations. So the first
+condition is needed.
 
 A surface decides only ORDER and DENSITY (section 6), never membership.
 
@@ -113,7 +117,7 @@ type:
 | `Placement { parent, after }` | placement picker ("drop by search") or a drop gesture |
 | `CursorOffset` | none: only a gesture gives it |
 | a system-only type | none: only the system gives it |
-| a plan type (`DeletePlan`, `SharePlan`) | CONFIRM: the operation's plan function builds the plan from the other arguments, the surface shows it, the person confirms it |
+| a plan type (`DeletePlan`, `SharePlan`, `UnsharePlan`, `DeviceKeyPlan`) | CONFIRM: the operation's plan function builds the plan from the other arguments, the surface shows it, the person confirms it |
 
 A type without the trait does not compile. This is the fail-closed rule, held
 by a trait bound instead of a list.
@@ -138,13 +142,14 @@ guard, evaluated per candidate.
 
 ### 5. Effects (OPSURF5, OPSURF6, OPSURF7)
 
-- **Consent covers a plan.** An operation that may lose data the device cannot
-  restore, or that widens an audience, has a pure plan function (for example
-  `plan_delete(id) -> DeletePlan`). The plan lists what is lost and who
-  gains access; it holds no copy of the subject (OPSURF16). The person
-  confirms the plan. The method takes the plan as an ordinary parameter,
-  computes it again inside its write transaction, and returns `Err(Stale)` if
-  it differs.
+- **Consent covers a plan.** An operation with an effect from the consent
+  list under "Prefer undo over confirm" (`widens_audience`, `ends_shares`,
+  `replaces_device_key`) has a pure plan function (for example
+  `plan_delete(id) -> DeletePlan`). The plan lists the effects the person
+  consents to: who gains access, which shares end, which device key changes;
+  it holds no copy of the subject (OPSURF16). The person confirms the plan.
+  The method takes the plan as an ordinary parameter, computes it again inside
+  its write transaction, and returns `Err(Stale)` if it differs.
 - **The `#[consent(…)]` attribute is the conservative upper bound** ("this
   operation may need consent"), in the same way as
   `BoundaryBehavior::Crossing { widens_audience }`. The plan decides whether it
@@ -155,8 +160,10 @@ guard, evaluated per candidate.
   never built from data: an agent cannot send `consent: true`.
 - **Rust callers** of a consent method are guarded by a dylint
   (archlint/dylint): a direct call outside the allowed callers (sync, undo,
-  migration, tests) is refused. A catalog PBT checks that every operation that
-  returns `DeclaredIrreversible` declares consent.
+  migration, tests) is refused. A catalog PBT checks that every operation
+  with an effect from the consent list declares its consent kind. A local
+  effect that undo cannot restore gets no consent (OPSURF7): it is a gap to
+  close with an inverse, as for the block deletes.
 - **Prefer undo over confirm** (OPSURF7). Block deletes become reversible
   (a subtree inverse with ids and order, or a trash). Consent then remains only
   for effects that leave the device: audience growth (`widens_audience`),
@@ -181,7 +188,7 @@ guard, evaluated per candidate.
 ### 7. One ask model, many renderers
 
 - The slash menu, action bar, radial menu, command palette and MCP render the
-  same asks. The three collectors become renderers of one model (the #167
+  same asks. The two collectors become renderers of one model (the #167
   `AskDecl` / `AnswerCall` / `parse_input` shape, parse at the boundary).
 - A failed run puts the given answers into a refused place with the cause; the
   surface shows the error and offers "retry with these answers".
@@ -307,32 +314,83 @@ guard, evaluated per candidate.
     confirm surface of `replaces_device_key`).
   - Settings and theme, KEEP: `OpenSettings` (:599), `open_settings_id`
     (:2418), `OverlayTheme` (:1279).
-  - Every other `share_ui` hit of the contract Shape command uses a KEEP item
-    or the `ShareUiState` entity (the `share_ui` field of the app model):
-    frontends/gpui/src/lib.rs (module, entity, undo/redo key bindings,
-    bridges), main.rs, search_ui.rs, views/editor_view.rs,
-    render/builders/input_box.rs, render/builders/pref_field.rs and the
-    windowed tests. KEEP; they follow the KEEP items when the share part goes.
-- `op_button`, classified by item. All KEEP: the button fires one operation
+  - `ShareUiState` and `render_overlays` are in both classes: their share part
+    goes, the rest stays. A hit that uses them is classified by the part it
+    uses.
+  - Every `share_ui` hit of the contract Shape command outside share_ui.rs,
+    by the item it uses. DELETE hits use a share item (or the `ShareUiState`
+    share fields); they go with it, and share starts from the general surfaces:
+    - frontends/gpui/src/lib.rs:1607,1624,3435,3440,3443,3447 (:1607 and
+      :1624 are the accept-ticket toggle that opens the accept modal; :3435 to
+      :3447 install `ShareTrigger` with `dispatch_share`);
+    - frontends/gpui/src/views/editor_view.rs:39 (`ShareTrigger`, used by the
+      block right-click share entry at :235);
+    - frontends/gpui/src/search_ui.rs:233 (a comment that names
+      `dispatch_share`);
+    - frontends/gpui/tests/settle_waits_for_one_shot_dispatches_windowed.rs:33,37
+      (`dispatch_accept`, `dispatch_share`; the share and accept cases at :167
+      and :179 go with them).
+  - KEEP hits use a KEEP item, the module, or the `ShareUiState` entity for
+    its toast, banner, undo/redo or overlay part:
+    - frontends/gpui/src/lib.rs:31,129,414,965,967,968,1703,1708,1712,1725,1730,1734,1747,1752,1756,1769,1774,1778,1853,1860,1861,1865,1872,1873,1877,1927,1929,1934,1936,1937,2369,2370,2925,2954,3011,3012,3019,3020,3021,3113,3168,3177,3181,3192,3201,3205,3355,3358,3360,3365,3378,3380,3393,3395,3396,3418,3419,3422;
+    - frontends/gpui/src/main.rs:248;
+    - frontends/gpui/src/render/builders/input_box.rs:197,198,199,200;
+    - frontends/gpui/src/render/builders/pref_field.rs:53,54,55,56;
+    - frontends/gpui/src/search_ui.rs:9;
+    - frontends/gpui/src/views/editor_view.rs:219,220,221,222,1723,1724,1725,1726,2149,2150,2151,2152,2196,2197,2198,2199;
+    - frontends/gpui/tests/banner_conditions_draw_as_toasts_windowed.rs:24;
+    - frontends/gpui/tests/degraded_bus_bridge_windowed.rs:8;
+    - frontends/gpui/tests/input_box_windowed.rs:570,573,590,925,928;
+    - frontends/gpui/tests/pairing_deferred_reimport_windowed.rs:39,40,41;
+    - frontends/gpui/tests/pairing_toast_fits_the_window_windowed.rs:8,30,43;
+    - frontends/gpui/tests/panic_records_seen_after_a_drawn_frame_windowed.rs:42,43,44;
+    - frontends/gpui/tests/refusal_toasts_reach_the_user_windowed.rs:33,55,109,185,201;
+    - frontends/gpui/tests/settle_waits_for_condition_bridge_windowed.rs:33,34;
+    - frontends/gpui/tests/settle_waits_for_one_shot_dispatches_windowed.rs:32,34,35,36,38;
+    - frontends/gpui/tests/toast_stack_order_windowed.rs:43;
+    - frontends/gpui/tests/undo_redo_keybinding.rs:11,27,30.
+- `op_button`, classified by file. All KEEP: the button fires one operation
   and shows the asks from the one ask model.
   - The renderers: crates/holon-frontend/src/shadow_builders/op_button.rs:19
     and frontends/gpui/src/render/builders/op_button.rs:71 with `OP_ICONS`
     (:555) and its `op_button_icon` element id (:119).
-  - The `op_button(...)` uses in render expressions and authored views
-    (crates/holon-api/src/perspective.rs, crates/holon-app/src/integrations_section.rs,
-    crates/holon-frontend/src/widget_gallery.rs, advice_weaver.rs,
-    shadow_builders/bottom_dock.rs, frontends/gpui/src/render/builders/bottom_dock.rs,
-    table.rs) and the view-kind mapping (view_model.rs, reactive.rs,
-    reactive_view.rs, reactive_view_model.rs, render_interpreter.rs).
-  - The parameter phase it opens (crates/holon-frontend/src/param_collection.rs)
-    and the headless services that refuse it (crates/holon-app/src/headless_builder_services.rs,
-    integrations_operations.rs, crates/holon/src/core/sql_operation_provider.rs).
-  - Test helpers and tests that observe the renderer: `painted_op_buttons`
-    and `op_button_census` (frontends/gpui/tests/action_bar_windowed.rs:113,144),
-    the tests whose names contain `op_button`, and the other windowed and
-    integration tests of the Shape command.
-- `ParamCollector`, the slash-menu param phase, the Flutter param providers:
-  KEEP as renderers of the one ask model.
+  - The `op_button(...)` uses in render expressions, authored views and their
+    registration: crates/holon-api/src/perspective.rs,
+    crates/holon-app/src/integrations_section.rs,
+    crates/holon-frontend/src/widget_gallery.rs,
+    crates/holon-frontend/src/advice_weaver.rs,
+    crates/holon-frontend/src/shadow_builders/bottom_dock.rs,
+    frontends/gpui/src/render/builders/bottom_dock.rs,
+    frontends/gpui/src/render/builders/table.rs, frontends/gpui/src/lib.rs,
+    frontends/dioxus-web/README.md, and the comments that name the
+    `op_buttons` of a row.
+  - The view-kind mapping: crates/holon-frontend/src/view_model.rs,
+    crates/holon-frontend/src/reactive.rs,
+    crates/holon-frontend/src/reactive_view.rs,
+    crates/holon-frontend/src/reactive_view_model.rs,
+    crates/holon-frontend/src/render_interpreter.rs.
+  - The parameter phase it opens and the headless services that refuse it:
+    crates/holon-frontend/src/param_collection.rs,
+    crates/holon-app/src/headless_builder_services.rs,
+    crates/holon-app/src/integrations_operations.rs,
+    crates/holon/src/core/sql_operation_provider.rs.
+  - The tests that observe it: `painted_op_buttons` and `op_button_census`
+    (frontends/gpui/tests/action_bar_windowed.rs:113,144),
+    crates/holon-frontend/tests/authored_builder_input_draws_error.rs,
+    crates/holon-frontend/tests/bottom_dock.rs,
+    crates/holon-integration-tests/src/pbt/composed/wide_e2e.rs,
+    crates/holon-integration-tests/tests/advice_live_mcp_gate.rs,
+    crates/holon-integration-tests/tests/catalog_suite/advice_dismiss_prod_session_wiring.rs,
+    crates/holon-integration-tests/tests/catalog_suite/advice_step4_red.rs,
+    frontends/gpui/tests/settings_integrations_ops_windowed.rs,
+    frontends/gpui/tests/settings_integrations_row_op_alignment_windowed.rs,
+    frontends/gpui/tests/settings_integrations_setfield_popup_windowed.rs,
+    frontends/gpui/tests/settings_integrations_table_fits_windowed.rs,
+    frontends/gpui/tests/settings_setup_column_wraps_windowed.rs,
+    frontends/gpui/tests/support/mod.rs.
+- `ParamCollector` and the slash-menu param phase: KEEP as renderers of the
+  one ask model. The Flutter param providers (not in this repository) follow
+  the same rule where a Flutter frontend exists.
 - `BoundaryBehavior`: KEEP; widens-audience consent reads it.
 - `TargetScope`: KEEP; it is the first sort key.
 
@@ -356,17 +414,19 @@ guard, evaluated per candidate.
 - **OPSURF16 — the subject of an operation with a plan.** The subject is a
   parameter beside the plan: `delete_subtree(&self, id: BlockId, plan:
   DeletePlan)`; `share_subtree`, `unshare` and `replace_device_key` follow
-  the same form (section 2). The subject rule stays one rule. Plan types have the entry
-  kind CONFIRM: the operation's plan function builds the plan from the other
-  arguments, the surface shows it, the person confirms it. The plan lists only
-  what is lost and which audience changes; it holds no copy of the subject.
+  the same form (section 2). The subject rule stays one rule. Plan types have
+  the entry kind CONFIRM: the operation's plan function builds the plan from
+  the other arguments, the surface shows it, the person confirms it. The plan lists only
+  the effects the person consents to; it holds no copy of the subject.
 
 ## Experiments before implementation
 
 - A stateful two-peer PBT with one shared subtree. Oracles: the audience set
   per block, and the set of blocks undo cannot restore. Property: every
-  transition that grows an audience or loses a block comes from an operation
-  that declares consent, and a person saw the lost or exposed blocks. Include
+  transition that grows or shrinks an audience comes from an operation that
+  declares the matching kind from the consent list (section 5), a person saw
+  the exposed blocks or the ending shares, and the set of blocks undo cannot
+  restore stays empty. Include
   move and indent into the shared subtree, org ingest, and the race between an
   automatic consent and a concurrent add of children.
 - A spike: can Loro revive a deleted subtree with its ids and order (the cheap

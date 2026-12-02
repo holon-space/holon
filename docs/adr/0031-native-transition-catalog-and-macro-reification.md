@@ -331,9 +331,12 @@ arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #165
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
 
-Hiding an operation needs a hand-set `menu_exposure` mark, so a phone surface shows
-a hand-picked list and share operations are hidden. The parameter types cannot
-replace the mark because the macro erases them to strings.
+Hiding an operation needs a hand-set `menu_exposure` mark
+(crates/holon-api/src/render_types.rs:213 on 7fc32bbd). So a phone surface shows a
+hand-picked list (crates/holon-frontend/src/value_fns/ops_of.rs:58-71), and share
+operations are hidden (crates/holon-loro/src/loro_share_backend.rs:205-239). The
+parameter types cannot replace the mark because the macro erases them to strings
+(crates/holon-macros/src/operations_trait.rs:2064-2083).
 
 - **UT1 — membership is derived.** An operation is on a general surface (slash menu,
   action bar, radial menu, command palette, MCP) when it is a user action and every
@@ -345,9 +348,9 @@ replace the mark because the macro erases them to strings.
   types (enums for closed sets, newtypes for domain values). Every parameter type
   implements one trait that names how a person enters it (block picker, choice, text,
   number, non-echo paste, CONFIRM for a plan type) or that only a gesture or the
-  system gives it. A type
-  without the trait does not compile: this is the fail-closed rule. The guard of the
-  operation filters the candidates; the type gives only the renderer.
+  system gives it. A type without the trait does not compile: this is the
+  fail-closed rule. The guard of the operation filters the candidates; the type gives
+  only the renderer.
 - **UT3 — context by role.** The operation's entity id is the subject. Other context
   roles are types of their own (`Placement`, `CursorOffset`, `Selection`). Every other
   parameter is asked for. A marked context place wins over an ask; the context may
@@ -356,11 +359,11 @@ replace the mark because the macro erases them to strings.
   A `Placement` from the placement picker may cross a container boundary like a drop
   (ADR 0028 D1, OPSURF10). An operation with a plan keeps its subject parameter
   beside the plan (OPSURF16).
-- **UT4 — consent covers a plan.** An operation that may lose data the device cannot
-  restore, or widen an audience, has a pure plan function that builds the plan from
-  the other arguments; the plan holds no copy of the subject. The person confirms the
-  plan; the method takes it as an ordinary parameter, re-plans inside its write
-  transaction and returns `Err(Stale)` on a difference. `#[consent(…)]` is the
+- **UT4 — consent covers a plan.** An operation with an effect from the UT5 consent
+  list (`widens_audience`, `ends_shares`, `replaces_device_key`) has a pure plan
+  function that builds the plan from the other arguments; the plan holds no copy of
+  the subject. The person confirms the plan; the method takes it as an ordinary
+  parameter, re-plans inside its write transaction and returns `Err(Stale)` on a difference. `#[consent(…)]` is the
   conservative upper bound; widens-audience consent is the ADR 0028 D1 confirm. In the
   lowered transition consent is a handle token bound to the plan digest and the asking
   call, taken once, expiring, never built from data. A dylint refuses direct Rust calls
@@ -371,8 +374,9 @@ replace the mark because the macro erases them to strings.
   revocation (`ends_shares`: an unshare, and the shares a deleted subtree ends),
   device-key replacement (`replaces_device_key`), and secrets. Undo of a share is
   unshare plus the ADR 0028 D3 disclosure (OPSURF11). Ingest stays outside consent;
-  the ADR 0028 crossing log and the directional-alignment oracle cover it (OPSURF12). `Secret<T>` is a redacted type
-  and a handle in the net: never in token content, the marking, logs or an MCP read.
+  the ADR 0028 crossing log and the directional-alignment oracle cover it (OPSURF12).
+  `Secret<T>` is a redacted type and a handle in the net: never in token content, the
+  marking, logs or an MCP read.
 - **UT6 — the Rust type gives the arc kind.** `T` by value takes, `&mut T` holds
   (takes and puts back when the firing ends), `&T` reads, the returned or `Ok` value
   puts. A newtype or `#[place]` names the place when two places hold one type. The
