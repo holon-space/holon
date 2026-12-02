@@ -14,9 +14,11 @@ summary: >-
 ## Bug
 Found by the Android iroh spike (holon-space/holon-work #1664, finding D2),
 not by a test. The desktop peer shared the block `spike1664-root` (two
-children) of page `spike1664`. Afterwards `vault/spike1664.org` held only
+children) of page `spike1664`. Afterwards the page's org file held only
 `#+TITLE`/`#+ID`, the vault held no other file with the shared blocks, and
-SQL still showed all three rows. Card #1667.
+SQL still showed all three rows (spike result:
+https://github.com/holon-space/holon-work/issues/1664#issuecomment-7329615627).
+Card #1667.
 
 ## Root cause
 Two parts, measured on main 8a20e151.
