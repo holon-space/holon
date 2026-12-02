@@ -1,10 +1,16 @@
-//! A restart over a store that holds a share mount keeps org write-back
-//! running: after every boot, edits under the mount and outside it reach their
-//! org files, wherever the share rehydration falls in the boot order. When the
-//! share's document fails to load, edits under the mount are refused, and edits
-//! outside it still reach disk.
+//! A live share reaches disk at the first write-back settle after it: every
+//! block is in exactly one org file, and a block share's container file equals
+//! the store's render of the container. A restart over a store that holds a
+//! share mount keeps org write-back running: after every boot, edits under the
+//! mount and outside it reach their org files, wherever the share rehydration
+//! falls in the boot order. When the share's document fails to load, edits
+//! under the mount are refused, and edits outside it still reach disk.
 //!
 //! @pbt kind harness
+//! @pbt covers share-live-container-write — a live share of a page or of a
+//! block in a drawn page shape (siblings, nesting under a block, subtree depth
+//! and fan), then an optional edit of a subtree block: each block in exactly
+//! one org file, and the container file equal to the store's render
 //! @pbt covers share-mount-boot-writeback — restarts over a store with a share
 //! mount, the share rehydration released at a generated point of the boot,
 //! then edits under and outside the mount: every org file equals the store's
@@ -14,12 +20,15 @@
 //! only through SutTwoInstance, and Reboot is off by default and replaces the
 //! whole CapMap, so it cannot draw a boot over a store with a mount
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use holon_api::EntityUri;
 use holon_conditions::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
+use holon_filesystem::FileSystem as _;
 use holon_integration_tests::NextBoot;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
@@ -32,9 +41,11 @@ use holon_loro_wiring::ShareRehydrationHold;
 use proptest::prelude::*;
 
 use super::share_boot_fixtures::PageEdit;
+use super::share_boot_fixtures::PageShape;
 use super::share_boot_fixtures::ReleasePoint;
 use super::share_boot_fixtures::ShareTarget;
 use super::share_boot_fixtures::any_page_edit;
+use super::share_boot_fixtures::any_page_shape;
 use super::share_boot_fixtures::any_release_point;
 use super::share_boot_fixtures::any_share_target;
 use super::share_boot_fixtures::block_id;
@@ -61,10 +72,22 @@ struct Boot {
     edits: Vec<PageEdit>,
 }
 
+/// A content edit right after the live share settled.
+#[derive(Clone, Copy, Debug)]
+enum LiveEdit {
+    /// The shared block itself.
+    Root,
+    /// The shared block's first child.
+    Child,
+}
+
 #[derive(Clone, Debug)]
 struct Case {
     shared: usize,
     target: ShareTarget,
+    /// The shape of the shared page; every other page is [`PageShape::nested`].
+    shape: PageShape,
+    live_edit: Option<LiveEdit>,
     boots: Vec<Boot>,
 }
 
@@ -98,14 +121,30 @@ fn any_boot(shared: usize) -> impl Strategy<Value = Boot> {
         )
 }
 
+fn any_live_edit() -> impl Strategy<Value = Option<LiveEdit>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(LiveEdit::Root)),
+        Just(Some(LiveEdit::Child)),
+    ]
+}
+
 fn any_case() -> impl Strategy<Value = Case> {
-    (0..PAGES, any_share_target()).prop_flat_map(|(shared, target)| {
-        prop::collection::vec(any_boot(shared), 1..=2).prop_map(move |boots| Case {
-            shared,
-            target,
-            boots,
+    (
+        0..PAGES,
+        any_share_target(),
+        any_page_shape(),
+        any_live_edit(),
+    )
+        .prop_flat_map(|(shared, target, shape, live_edit)| {
+            prop::collection::vec(any_boot(shared), 1..=2).prop_map(move |boots| Case {
+                shared,
+                target,
+                shape: shape.clone(),
+                live_edit,
+                boots,
+            })
         })
-    })
 }
 
 /// One case per release point and share target, the outcome-gated block
@@ -114,6 +153,8 @@ fn static_cases() -> Vec<Case> {
     let case = |target, release, fail_load| Case {
         shared: 0,
         target,
+        shape: PageShape::nested(),
+        live_edit: None,
         boots: vec![Boot {
             release,
             fail_load,
@@ -126,6 +167,14 @@ fn static_cases() -> Vec<Case> {
         edits: vec![PageEdit::Content { page: 0 }, PageEdit::Content { page: 1 }],
     };
     vec![
+        // The device's live share: a page whose only block holds two children.
+        Case {
+            shape: PageShape {
+                fan: 2,
+                ..PageShape::nested()
+            },
+            ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
+        },
         case(
             ShareTarget::Block,
             ReleasePoint::AfterWritebackOutcome,
@@ -255,7 +304,11 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
     let mut builder =
         TestEnvironmentBuilder::new().with_clock(Arc::new(holon_api::TestClock::new(BOOT_MILLIS)));
     for n in 0..PAGES {
-        let (file, content) = nested_page_file(n);
+        let (file, content) = if n == case.shared {
+            case.shape.page_file(n)
+        } else {
+            nested_page_file(n)
+        };
         builder = builder.with_org_file(file, content);
     }
     let mut env = builder
@@ -275,7 +328,24 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
     share_id(&env, &mount)
         .await
         .map_err(|e| format!("share {mount}: {e:#}"))?;
+    // The first settle after the share: no later event may heal a lost write.
     env.settle().await;
+    share_on_disk(&env, case)
+        .await
+        .map_err(|e| format!("after the live share of {mount}: {e}"))?;
+    if let Some(edit) = case.live_edit {
+        let id = match edit {
+            LiveEdit::Root => block_id(case.shared),
+            LiveEdit::Child => child_id(case.shared),
+        };
+        env.update_block_content(&id, "live edit")
+            .await
+            .map_err(|e| format!("live edit of {id}: {e:#}"))?;
+        env.settle().await;
+        share_on_disk(&env, case)
+            .await
+            .map_err(|e| format!("after the live edit of {id}: {e}"))?;
+    }
     let snapshots = injector(&env).resolve::<Arc<SharedSnapshotStore>>();
     let mut load_failed = false;
 
@@ -367,6 +437,107 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Every authored block of the vault is a headline of exactly one org file,
+/// every page file equals the store's render, and a block share's container
+/// file `Dk<n>/Shared tree (<stid>).org` equals the store's render of the
+/// container.
+async fn share_on_disk(env: &TestEnvironment, case: &Case) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let root = env.org_file_path("");
+    let scanned = env
+        .org_fs
+        .scan_directory(&root)
+        .await
+        .map_err(|e| format!("scan {}: {e}", root.display()))?;
+
+    if case.target == ShareTarget::Block {
+        let shared = block_id(case.shared);
+        let rows = env
+            .query_sql(&format!(
+                "SELECT c.id, c.content FROM block_raw b JOIN block_raw c ON c.id = b.parent_id \
+                 WHERE b.id = '{shared}'"
+            ))
+            .await
+            .map_err(|e| format!("read the container of {shared}: {e:#}"))?;
+        let [row] = rows.as_slice() else {
+            return Err(format!("{shared} has no single parent row: {rows:?}"));
+        };
+        let field = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+                .ok_or_else(|| format!("the container row of {shared} has no {key}: {row:?}"))
+        };
+        let container = EntityUri::parse(&field("id")?)
+            .map_err(|e| format!("container id of {shared}: {e:#}"))?;
+        let title = field("content")?;
+        let path = env.org_file_path(&format!("Dk{}/{title}.org", case.shared));
+        match env.org_fs.read_to_string(&path).await {
+            Err(e) => problems.push(format!(
+                "the container file {} is MISSING ({e}); vault files: {:?}",
+                path.display(),
+                scanned.files
+            )),
+            Ok(disk) => {
+                let rendered = injector(env)
+                    .resolve::<holon_filesystem::WritebackRenderer>()
+                    .render_document(&container, &path)
+                    .await
+                    .map_err(|e| format!("render {container}: {e:#}"))?;
+                if rendered.text != disk {
+                    problems.push(format!(
+                        "the container file {} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
+                        path.display(),
+                        rendered.text
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file in &scanned.files {
+        let raw = env
+            .org_fs
+            .read_to_string(file)
+            .await
+            .map_err(|e| format!("read {}: {e}", file.display()))?;
+        let parsed = holon_orgmode::parse_org_file(file, &raw, &EntityUri::no_parent(), &root)
+            .map_err(|e| format!("parse {}: {e:#}", file.display()))?;
+        for block in parsed.blocks {
+            homes
+                .entry(block.id.to_string())
+                .or_default()
+                .push(file.display().to_string());
+        }
+    }
+    for n in 0..PAGES {
+        let ids = if n == case.shared {
+            case.shape.block_ids(n)
+        } else {
+            PageShape::nested().block_ids(n)
+        };
+        for id in ids {
+            match homes.get(&id).map(Vec::as_slice) {
+                Some([_]) => {}
+                files => problems.push(format!(
+                    "{id} is in {} org files, not one: {files:?}",
+                    files.map_or(0, <[String]>::len)
+                )),
+            }
+        }
+    }
+
+    if let Err(e) = files_match_store(env, 0..PAGES, |n| n == case.shared).await {
+        problems.push(e);
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
 }
 
 /// The block an edit addresses: the one it rewrites, or the parent it adds to.

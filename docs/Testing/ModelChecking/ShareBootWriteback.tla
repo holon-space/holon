@@ -18,16 +18,22 @@
 (*   "today" - only the live share keeps the Base of its pre-share ingest; *)
 (*             a boot over the mount leaves the document outside the net   *)
 (*   "fixed" - the boot scan gives the skipped mount file its Base too     *)
+(*                                                                         *)
+(* ShareShape selects what a live share shares. A "block" share moves the  *)
+(* shared root and its children into a container document of their own.   *)
+(* RootAlone says the shared root is the only child of its page.           *)
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS Design, Loads, MaxRestarts, BaseDesign, MaxEdits
+CONSTANTS Design, Loads, MaxRestarts, BaseDesign, MaxEdits, ShareShape, RootAlone
 
 ASSUME /\ Design \in {"today", "ordered"}
        /\ Loads \in BOOLEAN
        /\ MaxRestarts \in Nat
        /\ BaseDesign \in {"today", "fixed"}
        /\ MaxEdits \in Nat
+       /\ ShareShape \in {"page", "block"}
+       /\ RootAlone \in BOOLEAN
 
 VARIABLES
     rehyd,      \* "pending", "loaded", "failed"
@@ -39,10 +45,31 @@ VARIABLES
     scanned,    \* the boot scan has run
     inNet,      \* the page document has a Base in the write-back net
     store,      \* the version of the page the store holds
-    disk        \* the version of the page its org file holds
+    disk,       \* the version of the page its org file holds
+    held,       \* the rows of the container document its write-back holder holds
+    cStore,     \* the version of the container document the store holds; 0 = none
+    cDisk,      \* the version of the container document its org file holds; 0 = no file
+    fold,       \* a diff of the container document waits for its fold-gate check
+    skips       \* consecutive fold-gate skips of the same difference
 
-vars == <<rehyd, wb, deaths, disclosed, bootOverMount, mounted, scanned, inNet, store, disk>>
-pageVars == <<bootOverMount, mounted, scanned, inNet, store, disk>>
+vars == <<rehyd, wb, deaths, disclosed, bootOverMount, mounted, scanned, inNet, store, disk,
+          held, cStore, cDisk, fold, skips>>
+containerVars == <<held, cStore, cDisk, fold, skips>>
+pageVars == <<bootOverMount, mounted, scanned, inNet, store, disk, held, cStore, cDisk, fold, skips>>
+
+\* The container document's rows as SQL holds them: the shared root under the
+\* container row, its children under the root.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:holder_fold_is_complete
+\* (the authority is `doc_block_topology`).
+Authority == {"root", "children"}
+
+\* Models: crates/holon-loro/src/loro_backend.rs:list_children (Loro answers the
+\* mount with the shared root's children; the container row exists only in SQL).
+LoroChildrenOfMount == {"children"}
+
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:holder_fold_is_complete
+\* (GATE_SKIPS_BEFORE_AUTHORITY_RESYNC).
+ResyncAfter == 8
 
 Init ==
     /\ rehyd = "pending"
@@ -55,6 +82,11 @@ Init ==
     /\ inNet = FALSE
     /\ store = 0
     /\ disk = 0
+    /\ held = {}
+    /\ cStore = 0
+    /\ cDisk = 0
+    /\ fold = FALSE
+    /\ skips = 0
 
 \* Models: crates/holon-orgmode/src/di.rs:register_org_file_sync_core (the
 \* `spawn_supervised("org-writeback", …)` call) and
@@ -109,12 +141,25 @@ BootScan ==
     /\ inNet' = (BaseDesign = "fixed" \/ ~mounted)
     /\ UNCHANGED <<bootOverMount, mounted, store, disk>>
     /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
+    /\ UNCHANGED containerVars
 
 \* Models: crates/holon-loro/src/loro_share_backend.rs:share_subtree (a live
-\* share of the page; the org side keeps the Base of the pre-share ingest).
+\* share; the org side keeps the Base of the pre-share ingest). A block share
+\* creates the container document, and the `home_by` fold emits into it only
+\* the rows that `children_of` lists: the mount's children. It also emits the
+\* root when the root's document-relative predecessor changes, which happens
+\* only when a sibling precedes it under the page.
+\* Models: crates/holon-api/src/live_data/home_by.rs:process_diff and
+\* crates/holon-api/src/live_data/home_by.rs:reassign_group.
 Share ==
     /\ scanned /\ ~mounted
     /\ mounted' = TRUE
+    /\ IF ShareShape = "block"
+         THEN /\ cStore' = 1
+              /\ held' = LoroChildrenOfMount \cup (IF RootAlone THEN {} ELSE {"root"})
+              /\ fold' = TRUE
+         ELSE UNCHANGED <<held, cStore, fold>>
+    /\ UNCHANGED <<cDisk, skips>>
     /\ UNCHANGED <<bootOverMount, scanned, inNet, store, disk>>
     /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
 
@@ -124,6 +169,53 @@ Edit ==
     /\ store' = store + 1
     /\ UNCHANGED <<bootOverMount, mounted, scanned, inNet, disk>>
     /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
+    /\ UNCHANGED containerVars
+
+\* An edit of a child of the shared root: its Upsert reaches the holder, which
+\* already holds the children.
+EditShared ==
+    /\ cStore > 0 /\ cStore <= MaxEdits
+    /\ cStore' = cStore + 1
+    /\ fold' = TRUE
+    /\ UNCHANGED <<held, cDisk, skips>>
+    /\ UNCHANGED <<bootOverMount, mounted, scanned, inNet, store, disk>>
+    /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
+
+\* An edit of the shared root's own row: `home_by` re-emits the root into the
+\* container document.
+\* Models: crates/holon-api/src/live_data/home_by.rs:process_diff (the
+\* not-moved Upsert).
+EditRoot ==
+    /\ cStore > 0 /\ cStore <= MaxEdits
+    /\ cStore' = cStore + 1
+    /\ held' = held \cup {"root"}
+    /\ fold' = TRUE
+    /\ UNCHANGED <<cDisk, skips>>
+    /\ UNCHANGED <<bootOverMount, mounted, scanned, inNet, store, disk>>
+    /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
+
+\* The fold gate writes the container document only when the holder holds
+\* every row the authority holds; else it skips and counts the skip. After
+\* ResyncAfter skips of the same difference it resyncs the holder from the
+\* authority and checks again.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:holder_fold_is_complete
+FoldWrite ==
+    /\ wb = "live" /\ fold
+    /\ IF held = Authority
+         THEN /\ cDisk' = cStore
+              /\ fold' = FALSE
+              /\ skips' = 0
+              /\ UNCHANGED held
+         ELSE IF skips + 1 >= ResyncAfter
+              THEN /\ held' = Authority
+                   /\ skips' = 0
+                   /\ UNCHANGED <<fold, cDisk>>
+              ELSE /\ skips' = skips + 1
+                   /\ fold' = FALSE
+                   /\ UNCHANGED <<held, cDisk>>
+    /\ UNCHANGED cStore
+    /\ UNCHANGED <<bootOverMount, mounted, scanned, inNet, store, disk>>
+    /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_write
 \* (the write-back net writes a document it holds a Base for).
@@ -132,13 +224,15 @@ Write ==
     /\ disk' = store
     /\ UNCHANGED <<bootOverMount, mounted, scanned, inNet, store>>
     /\ UNCHANGED <<rehyd, wb, deaths, disclosed>>
+    /\ UNCHANGED containerVars
 
 Next == StartWriteback \/ Rehydrate \/ Seed \/ BootScan \/ Share \/ Edit \/ Write
+        \/ EditShared \/ EditRoot \/ FoldWrite
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(StartWriteback) /\ WF_vars(Rehydrate) /\ WF_vars(Seed)
-    /\ WF_vars(BootScan) /\ WF_vars(Write)
+    /\ WF_vars(BootScan) /\ WF_vars(Write) /\ WF_vars(FoldWrite)
 
 \* If the shared document loads in the end, writeback runs in the end.
 WritebackRunsOnceLoaded == <>[](rehyd = "loaded") => <>[](wb = "live")
@@ -161,4 +255,12 @@ EditsUnderMountReachDisk == <>[](disk = store)
 \* Witness of EditsUnderMountReachDisk: after a boot over the share, an edit
 \* of the page reaches its org file.
 NeverEditWrittenAfterBootOverMount == ~(bootOverMount /\ store > 0 /\ disk = store)
+
+\* Every block shared by a block share reaches its container file in the end:
+\* once the system is quiet, the shared root and its children are on disk in
+\* the container file and in no other.
+SharedSubtreeReachesDisk == <>[](cDisk = cStore)
+
+\* Witness of SharedSubtreeReachesDisk: a block share writes its container file.
+NeverContainerWritten == cDisk = 0
 ================================================================================
