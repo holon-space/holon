@@ -307,7 +307,7 @@ MCP Server (e.g. ai.todoist.net/mcp)
 │  McpOperationProvider       │◄────│  YAML Sidecar            │
 │  • descriptors (cached)     │     │  • entity mapping        │
 │  • tool_name_map            │     │  • affected_fields       │
-│  • peer (rmcp connection)   │     │  • triggered_by          │
+│  • peer (rmcp connection)   │     │                          │
 │  • _connection (keep-alive) │     │  • preconditions (Rhai)  │
 └──────────┬──────────────────┘     │  • param_overrides       │
            │                        └──────────────────────────┘
@@ -326,7 +326,7 @@ MCP Server (e.g. ai.todoist.net/mcp)
 | `IntegrationFileConfig`    | `integration_config.rs`               | Top-level YAML structure: `transport`, `auth`, `entities`, `tools`. `${VAR}` references expanded from env / app settings.                                             |
 | `McpIntegrationsModule`    | `holon-app/mcp_integrations.rs`       | DI module: loads the enablement store and the YAML dir, registers the `IntegrationSupervisor`.                                                                         |
 | `IntegrationSupervisor`    | `holon-app/mcp_integrations.rs`       | Started by the session factory: connects each enabled integration in its own task and installs it into the running engine on connect; holds the connected `McpIntegration` handles (keeps services alive). |
-| `McpSidecar`               | `mcp_sidecar.rs`                      | Entity and tool annotations parsed from the YAML `entities`/`tools` maps: entity mapping, `affected_fields`, `triggered_by`, `precondition` (Rhai), `undo` config.   |
+| `McpSidecar`               | `mcp_sidecar.rs`                      | Entity and tool annotations parsed from the YAML `entities`/`tools` maps: entity mapping, `affected_fields`, `precondition` (Rhai), `undo` config.   |
 | `RhaiPrecondition`         | `mcp_sidecar.rs`                      | Parse-don't-validate wrapper: Rhai expressions are validated at YAML deserialization time. Invalid syntax fails immediately, not at operation execution.               |
 | `mcp_schema_mapping`       | `mcp_schema_mapping.rs`               | Converts JSON Schema types to `TypeHint` (String, Bool, Number, Enum, EntityId via overrides). Walks `inputSchema.properties` to build `Vec<OperationParam>`.        |
 | `connect_mcp()`            | `mcp_provider.rs`                     | Establishes Streamable HTTP connection to an MCP server, returns `Peer<RoleClient>` + `McpRunningService`.                                                             |
@@ -394,9 +394,6 @@ tools:
   complete-tasks:
     entity: todoist_tasks
     affected_fields: [completed]
-    triggered_by:
-      - from: completed
-        provides: [ids]
     precondition: "completed == false"  # Rhai expression, validated at parse time
     undo:
       reversible: false
@@ -459,7 +456,8 @@ transitions:
 The top-level file is `IntegrationFileConfig`; the `entities` and `tools` maps
 are deserialized into `McpSidecar` (in `holon-mcp-client`).  Tools without sidecar
 entries still appear as operations, but with no gesture bindings (affected_fields,
-triggered_by, preconditions).
+preconditions). A tool that declares `triggered_by` fails the load: the context
+fills a parameter by its role, never by name.
 
 #### Tool Name Normalization
 

@@ -234,11 +234,7 @@ mod tests {
     use super::*;
 
     fn param(name: &str, hint: TypeHint) -> OperationParam {
-        OperationParam {
-            name: name.to_string(),
-            type_hint: hint,
-            description: String::new(),
-        }
+        OperationParam::from_hint(name.to_string(), hint, String::new())
     }
 
     fn descriptor(entity: &str, name: &str, params: Vec<OperationParam>) -> OperationDescriptor {
@@ -249,7 +245,6 @@ mod tests {
             display_name: name.into(),
             required_params: params,
             optional_params: vec![],
-            param_mappings: vec![],
             id_column: "id".to_string(),
             description: String::new(),
             affected_fields: vec![],

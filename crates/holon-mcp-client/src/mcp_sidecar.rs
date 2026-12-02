@@ -501,7 +501,10 @@ pub struct ToolConfig {
     pub entity: Option<String>,
     pub display_name: Option<String>,
     pub affected_fields: Option<Vec<String>>,
-    pub triggered_by: Option<Vec<TriggerConfig>>,
+    /// No longer accepted: the context fills a parameter by its role, never
+    /// by name. Read only so the load refuses it.
+    #[serde(default, skip_serializing)]
+    triggered_by: Option<serde_yaml::Value>,
     pub precondition: Option<RhaiPrecondition>,
     #[serde(default, deserialize_with = "unique_param_overrides")]
     pub param_overrides: Option<HashMap<String, ParamOverride>>,
@@ -754,12 +757,6 @@ impl<'de> Deserialize<'de> for UndoConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TriggerConfig {
-    pub from: String,
-    pub provides: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ParamOverride {
     /// e.g. "entity_id:project" → TypeHint::EntityId { entity_name:
     /// "todoist_projects" }
@@ -951,6 +948,17 @@ impl McpSidecar {
 
     pub fn from_yaml(yaml: &str) -> anyhow::Result<Self> {
         let mut sidecar: McpSidecar = serde_yaml::from_str(yaml)?;
+        if let Some(tool) = sidecar
+            .tools
+            .iter()
+            .find_map(|(name, tool)| tool.triggered_by.is_some().then_some(name))
+        {
+            anyhow::bail!(
+                "tool '{tool}' declares `triggered_by`, which is no longer accepted: the \
+                 context fills a parameter by its role (subject, placement), never by name. \
+                 Remove the field."
+            );
+        }
         sidecar.validate_entity_names()?;
         sidecar.validate_write_policy()?;
         sidecar.parse_entity_schemas()?;
@@ -1277,6 +1285,30 @@ tools:
         assert_eq!(sidecar.entities.len(), 1);
         assert_eq!(sidecar.tools.len(), 2);
         assert!(sidecar.tools["complete-tasks"].precondition.is_some());
+    }
+
+    /// A by-name context fill is not accepted: a sidecar that still declares
+    /// one fails the load, naming the field and the file.
+    #[test]
+    fn a_sidecar_declaring_triggered_by_fails_the_load() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+entities:
+  todoist_tasks:
+    short_name: task
+tools:
+  complete-tasks:
+    entity: todoist_tasks
+    triggered_by:
+      - { from: completed, provides: [ids] }
+"#,
+        )
+        .unwrap();
+        let err = format!("{:#}", McpSidecar::load(file.path()).unwrap_err());
+        assert!(err.contains("`triggered_by`"), "{err}");
+        assert!(err.contains(&file.path().display().to_string()), "{err}");
     }
 
     #[test]

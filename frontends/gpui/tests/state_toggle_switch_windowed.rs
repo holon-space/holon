@@ -66,14 +66,13 @@ fn set_field_wiring() -> OperationWiring {
             id_column: "id".to_string(),
             display_name: String::new(),
             description: String::new(),
-            required_params: vec![OperationParam {
-                name: "value".to_string(),
-                type_hint: holon_api::TypeHint::String,
-                description: String::new(),
-            }],
+            required_params: vec![OperationParam::from_hint(
+                "value".to_string(),
+                holon_api::TypeHint::String,
+                String::new(),
+            )],
             optional_params: vec![],
             affected_fields: vec!["enabled".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {

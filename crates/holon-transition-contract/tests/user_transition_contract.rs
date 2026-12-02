@@ -106,11 +106,7 @@ fn name() -> impl Strategy<Value = String> {
 }
 
 fn field(type_hint: TypeHint) -> OperationParam {
-    OperationParam {
-        name: "f".into(),
-        type_hint,
-        description: String::new(),
-    }
+    OperationParam::from_hint("f", type_hint, String::new())
 }
 
 fn type_hint() -> impl Strategy<Value = Option<TypeHint>> {

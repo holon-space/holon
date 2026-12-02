@@ -44,14 +44,13 @@ fn descriptor(op: OpId, display_name: &str, description: &str) -> OperationDescr
         name: op.op().to_string(),
         display_name: display_name.to_string(),
         description: description.to_string(),
-        required_params: vec![OperationParam {
-            name: "doc".to_string(),
-            type_hint: TypeHint::String,
-            description: "The document of the emptied file".to_string(),
-        }],
+        required_params: vec![OperationParam::from_hint(
+            "doc".to_string(),
+            TypeHint::String,
+            "The document of the emptied file".to_string(),
+        )],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         // Reached from the condition's remedy slot, never from a block menu.
         menu_exposure: holon_api::MenuExposure::NotListed {

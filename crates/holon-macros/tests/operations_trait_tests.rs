@@ -28,39 +28,36 @@ where
     async fn no_affects(&self, id: &str) -> Result<OperationResult>;
 }
 
-// ---- Test trait: triggered_by attribute ----
+// ---- Test trait: a placement parameter ----
 
 #[holon_macros::operations_trait]
 #[async_trait]
-pub trait TriggeredByTestOps<T>: MaybeSendSync
+pub trait PlacementTestOps<T>: MaybeSendSync
 where
     T: MaybeSendSync + 'static,
 {
-    /// Identity mode: triggered_by provides the same parameter
-    #[holon_macros::affects("title")]
-    #[holon_macros::triggered_by(availability_of = "title")]
-    async fn identity_trigger(&self, id: &str, title: &str) -> Result<OperationResult>;
-
-    /// Transform mode: triggered_by maps to different parameters
     #[holon_macros::affects("parent_id", "sort_key")]
-    #[holon_macros::triggered_by(availability_of = "tree_position", providing = ["parent_id", "after_id"])]
-    async fn transform_trigger(
+    async fn place_it(
         &self,
         id: &str,
-        parent_id: &str,
-        after_id: Option<&str>,
+        #[may_be_root]
+        #[placement(parent = "parent_id", after = "after_id")]
+        to: holon_api::render_types::Placement,
     ) -> Result<OperationResult>;
+}
 
-    /// Multiple triggered_by on same method
-    #[holon_macros::affects("parent_id", "depth")]
-    #[holon_macros::triggered_by(availability_of = "tree_position", providing = ["parent_id", "after_id"])]
-    #[holon_macros::triggered_by(availability_of = "selected_id", providing = ["parent_id"])]
-    async fn multi_trigger(
+struct RecordPlacement(std::sync::Mutex<Option<holon_api::render_types::Placement>>);
+
+#[async_trait]
+impl PlacementTestOps<()> for RecordPlacement {
+    async fn place_it(
         &self,
-        id: &str,
-        parent_id: &str,
-        after_id: Option<&str>,
-    ) -> Result<OperationResult>;
+        _: &str,
+        to: holon_api::render_types::Placement,
+    ) -> Result<OperationResult> {
+        *self.0.lock().unwrap() = Some(to);
+        Ok(OperationResult::irreversible(vec![]))
+    }
 }
 
 // ---- Test trait: enum_from attribute ----
@@ -194,35 +191,57 @@ fn affects_empty_when_absent() {
     assert!(op.affected_fields.is_empty());
 }
 
-// ======== #[triggered_by] tests ========
+// ======== #[placement] tests ========
 
 #[test]
-fn triggered_by_identity() {
-    let ops = __operations_triggered_by_test_ops::triggered_by_test_ops("test", "t", "tests", "id");
-    let op = ops.iter().find(|o| o.name == "identity_trigger").unwrap();
-    assert_eq!(op.param_mappings.len(), 1);
-    assert_eq!(op.param_mappings[0].from, "title");
-    assert_eq!(op.param_mappings[0].provides, vec!["title"]);
+fn a_placement_is_a_required_parent_and_an_optional_anchor() {
+    use holon_api::ParamEntryKind;
+    use holon_api::ParamRole;
+    use holon_api::TypeHint;
+    let ops = __operations_placement_test_ops::placement_test_ops("test", "t", "tests", "id");
+    let op = ops.iter().find(|o| o.name == "place_it").unwrap();
+    let names =
+        |ps: &[holon_api::OperationParam]| ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&op.required_params), ["id", "parent_id"]);
+    assert_eq!(names(&op.optional_params), ["after_id"]);
+    let parent = &op.required_params[1];
+    let after = &op.optional_params[0];
+    for p in [parent, after] {
+        assert_eq!(p.entry, ParamEntryKind::PlacementPicker, "{}", p.name);
+        assert_eq!(p.role, ParamRole::Placement, "{}", p.name);
+    }
+    assert_eq!(
+        parent.type_hint,
+        TypeHint::EntityIdOrRoot {
+            entity_name: "test".into()
+        },
+        "#[may_be_root] admits the root as the parent"
+    );
+    assert_eq!(
+        after.type_hint,
+        TypeHint::EntityId {
+            entity_name: "test".into()
+        }
+    );
 }
 
-#[test]
-fn triggered_by_transform() {
-    let ops = __operations_triggered_by_test_ops::triggered_by_test_ops("test", "t", "tests", "id");
-    let op = ops.iter().find(|o| o.name == "transform_trigger").unwrap();
-    assert_eq!(op.param_mappings.len(), 1);
-    assert_eq!(op.param_mappings[0].from, "tree_position");
-    assert_eq!(op.param_mappings[0].provides, vec!["parent_id", "after_id"]);
-}
-
-#[test]
-fn triggered_by_multiple() {
-    let ops = __operations_triggered_by_test_ops::triggered_by_test_ops("test", "t", "tests", "id");
-    let op = ops.iter().find(|o| o.name == "multi_trigger").unwrap();
-    assert_eq!(op.param_mappings.len(), 2);
-    assert_eq!(op.param_mappings[0].from, "tree_position");
-    assert_eq!(op.param_mappings[0].provides, vec!["parent_id", "after_id"]);
-    assert_eq!(op.param_mappings[1].from, "selected_id");
-    assert_eq!(op.param_mappings[1].provides, vec!["parent_id"]);
+#[tokio::test]
+async fn a_placement_crosses_the_wire_as_flat_keys() {
+    use holon_api::EntityUri;
+    use holon_api::render_types::Placement;
+    let to = Placement::new(
+        EntityUri::parse("block:p").unwrap(),
+        Some(EntityUri::parse("block:a").unwrap()),
+    );
+    let op = __operations_placement_test_ops::place_it_op("test", "block:x", to.clone());
+    let params: holon_api::StorageEntity =
+        op.params.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    assert!(params.contains_key("parent_id") && params.contains_key("after_id"));
+    let recorder = RecordPlacement(std::sync::Mutex::new(None));
+    __operations_placement_test_ops::dispatch_operation(&recorder, "place_it", &params)
+        .await
+        .unwrap();
+    assert_eq!(recorder.0.lock().unwrap().clone(), Some(to));
 }
 
 // ======== #[enum_from] tests ========
@@ -253,6 +272,11 @@ fn enum_from_resolver() {
         }
         other => panic!("Expected TypeHint::Enum, got {:?}", other),
     }
+    assert_eq!(
+        param.entry,
+        holon_api::ParamEntryKind::of_hint(&param.type_hint),
+        "the resolved states are offered as a choice"
+    );
 }
 
 /// `TypeHint::Enum::type_name` names the set a refusal talks about. The macro

@@ -38,7 +38,7 @@ const ANALYZABLE_BLOCK_OPS: &[&str] = &[
 /// Production SqlOnly block wiring, identical to the
 /// `arc_affects_consistency` and `authority_place_reservation` precedents —
 /// so all three oracles read the catalog a live block's profile carries.
-async fn block_engine() -> Arc<BackendEngine> {
+pub(crate) async fn block_engine() -> Arc<BackendEngine> {
     create_test_engine_with_providers(":memory:".into(), |module| {
         module
             .with_operation_provider_factory(|backend| {

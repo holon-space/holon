@@ -52,7 +52,6 @@ fn op(name: &str, display: &str, params: Vec<OperationParam>) -> OperationWiring
             id_column: "id".to_string(),
             description: String::new(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::Listed {
@@ -71,11 +70,7 @@ fn op(name: &str, display: &str, params: Vec<OperationParam>) -> OperationWiring
 }
 
 fn param(name: &str, hint: TypeHint) -> OperationParam {
-    OperationParam {
-        name: name.into(),
-        type_hint: hint,
-        description: String::new(),
-    }
+    OperationParam::from_hint(name, hint, String::new())
 }
 
 /// `embed_entity` is the shape the ruling is about: its `target_uri` is an

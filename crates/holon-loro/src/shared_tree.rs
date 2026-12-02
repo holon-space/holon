@@ -1187,7 +1187,7 @@ mod tests {
         }
 
         // Contrast: `Full` retention DOES leak it — which is exactly why the
-        // op boundary (`parse_retention`) rejects "full". This keeps the
+        // op boundary (`Retention::from_param`) rejects "full". This keeps the
         // assertion above from being vacuous.
         let full = extract_subtree(&doc, shared_root, HistoryRetention::Full).unwrap();
         let full_bytes = full.shared_doc.export(ExportMode::Snapshot).unwrap();
@@ -1319,9 +1319,9 @@ mod tests {
     /// TRIPWIRE, not a guarantee. `commit_share_prune` purges only when the
     /// source's copy is dead, so a `Full`/`Since` share still leaves the
     /// orphaned roots behind and the leak the test above closes stays open on
-    /// that path. Prod cannot reach it — `parse_retention` rejects "full" and
-    /// "since" (see `loro_share_backend::tests::
-    /// parse_retention_full_is_rejected_as_leaky`) — so nothing today makes the
+    /// that path. Prod cannot reach it — `Retention::from_param` rejects "full"
+    /// and "since" (see `loro_share_backend::tests::
+    /// retention_full_is_refused_as_leaky`) — so nothing today makes the
     /// gap visible if someone re-enables them.
     ///
     /// If you make `Full` purge, this test flips and the deferred ruling on

@@ -298,13 +298,13 @@ fn default_block_operations() -> Vec<holon_api::render_types::OperationDescripto
 
     let entity_name = "block".to_string();
     let entity_short_name = "block".to_string();
-    let id_param = OperationParam {
-        name: "id".to_string(),
-        type_hint: TypeHint::EntityId {
+    let id_param = OperationParam::from_hint(
+        "id".to_string(),
+        TypeHint::EntityId {
             entity_name: holon_api::EntityName::new("block"),
         },
-        description: "Entity ID".to_string(),
-    };
+        "Entity ID".to_string(),
+    );
 
     vec![
         OperationDescriptor {
@@ -315,21 +315,20 @@ fn default_block_operations() -> Vec<holon_api::render_types::OperationDescripto
             description: "Set a field on block".to_string(),
             required_params: vec![
                 id_param.clone(),
-                OperationParam {
-                    name: "field".to_string(),
-                    type_hint: TypeHint::String,
-                    description: "Field name".to_string(),
-                },
-                OperationParam {
-                    name: "value".to_string(),
-                    type_hint: TypeHint::String,
-                    description: "Field value".to_string(),
-                },
+                OperationParam::from_hint(
+                    "field".to_string(),
+                    TypeHint::String,
+                    "Field name".to_string(),
+                ),
+                OperationParam::from_hint(
+                    "value".to_string(),
+                    TypeHint::String,
+                    "Field value".to_string(),
+                ),
             ],
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -351,7 +350,6 @@ fn default_block_operations() -> Vec<holon_api::render_types::OperationDescripto
             optional_params: vec![],
             affected_fields: vec!["task_state".to_string()],
             id_column: "id".to_string(),
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::Listed {

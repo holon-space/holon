@@ -377,12 +377,14 @@ pub fn crud_descriptors(
     schema: &WriteSchema,
     declarations: CrudDeclarations,
 ) -> Vec<OperationDescriptor> {
-    let id_param = || OperationParam {
-        name: "id".to_string(),
-        type_hint: TypeHint::EntityId {
-            entity_name: entity_name.clone(),
-        },
-        description: "Entity ID".to_string(),
+    let id_param = || {
+        OperationParam::from_hint(
+            "id".to_string(),
+            TypeHint::EntityId {
+                entity_name: entity_name.clone(),
+            },
+            "Entity ID".to_string(),
+        )
     };
     let internal = || holon_api::MenuExposure::NotListed {
         surface: holon_api::NonMenuSurface::Internal,
@@ -400,21 +402,20 @@ pub fn crud_descriptors(
             description: format!("Set a field on {entity_short_name}"),
             required_params: vec![
                 id_param(),
-                OperationParam {
-                    name: "field".to_string(),
-                    type_hint: TypeHint::String,
-                    description: "Field name".to_string(),
-                },
-                OperationParam {
-                    name: "value".to_string(),
-                    type_hint: schema.set_field_value.clone(),
-                    description: "Field value".to_string(),
-                },
+                OperationParam::from_hint(
+                    "field".to_string(),
+                    TypeHint::String,
+                    "Field name".to_string(),
+                ),
+                OperationParam::from_hint(
+                    "value".to_string(),
+                    schema.set_field_value.clone(),
+                    "Field value".to_string(),
+                ),
             ],
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: internal(),
@@ -434,7 +435,6 @@ pub fn crud_descriptors(
             required_params: vec![],
             optional_params: schema.create_references.clone(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: internal(),
@@ -460,7 +460,6 @@ pub fn crud_descriptors(
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: holon_api::MenuExposure::Listed {
@@ -488,7 +487,6 @@ pub fn crud_descriptors(
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: internal(),
@@ -501,10 +499,8 @@ pub fn crud_descriptors(
     }
     // A scope is a set of rows in one table, which only a global type has.
     if target_scope == TargetScope::Global {
-        let text_param = |name: &str, description: &str| OperationParam {
-            name: name.to_string(),
-            type_hint: TypeHint::String,
-            description: description.to_string(),
+        let text_param = |name: &str, description: &str| {
+            OperationParam::from_hint(name.to_string(), TypeHint::String, description.to_string())
         };
         ops.push(OperationDescriptor {
             entity_name: entity_name.clone(),
@@ -518,16 +514,15 @@ pub fn crud_descriptors(
             required_params: vec![
                 text_param("owner_column", "The column that scopes the rows"),
                 text_param("owner_value", "The value the scope's rows hold in it"),
-                OperationParam {
-                    name: "rows".to_string(),
-                    type_hint: TypeHint::Collection,
-                    description: "The scope's new rows".to_string(),
-                },
+                OperationParam::from_hint(
+                    "rows".to_string(),
+                    TypeHint::Collection,
+                    "The scope's new rows".to_string(),
+                ),
             ],
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: internal(),
