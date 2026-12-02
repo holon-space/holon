@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use anyhow::Result;
 use async_trait::async_trait;
 use holon_api::EntityUri;
+use holon_api::block::Block;
 use holon_api::live_data::home_by::HomeAuthority;
 use holon_api::live_data::home_by::Placement;
 use holon_core::block_ordering::BlockOrdering;
@@ -303,13 +304,98 @@ impl BlockHomeAuthority {
     ) -> Result<Vec<EntityUri>> {
         if let Some(hit) = memo.children.get(parent).cloned() {
             if memo.dual_read() {
-                agree("children", parent, &hit, &self.read_children(parent).await?)?;
+                let live = self.row_tree_children(parent, memo).await?;
+                agree("children", parent, &hit, &live)?;
             }
             return Ok(hit);
         }
-        let live = self.read_children(parent).await?;
+        let live = self.row_tree_children(parent, memo).await?;
         memo.children.insert(parent.clone(), live.clone());
         Ok(live)
+    }
+
+    /// `parent`'s children as the ROWS name them, in the ordering seam's order.
+    ///
+    /// `locate` reads parents from the rows, and the fold needs `children_of`
+    /// to answer the same tree. The ordering seam differs at a block-share
+    /// mount: it lists the shared root in the mount's place and answers the
+    /// mount with the root's children, while the rows hang the root under the
+    /// mount row.
+    async fn row_tree_children(
+        &self,
+        parent: &EntityUri,
+        memo: &mut HomeBurstMemo,
+    ) -> Result<Vec<EntityUri>> {
+        let mount = match parent.is_block() {
+            true => self
+                .row(parent, memo)
+                .await?
+                .filter(|row| row.is_share_mount()),
+            false => None,
+        };
+        let listed = match &mount {
+            Some(m) => self.read_children(parent).await.map_err(|e| {
+                let stid = m
+                    .shared_tree_id()
+                    .unwrap_or_else(|| "<mount row without shared-tree-id>".into());
+                e.context(format!(
+                    "block-share mount {parent} (shared tree {stid}, file \
+                     `Shared tree ({stid}).org`): its shared document is not readable"
+                ))
+            })?,
+            None => self.read_children(parent).await?,
+        };
+        memo.rows
+            .prefetch_batch(self.reader.as_ref(), &listed)
+            .await?;
+        let mut out = Vec::new();
+        for k in listed {
+            let Some(row) = self.row(&k, memo).await? else {
+                // The ordering seam is ahead of the rows; no row disagrees.
+                out.push(k);
+                continue;
+            };
+            if row.parent_id == *parent {
+                out.push(k);
+                continue;
+            }
+            // A shared root stands in for its mount, a mount's listing names
+            // the root's children: lift one level to the block the rows hang
+            // under `parent`. Anything else is a row the ordering seam has not
+            // caught up with, and the rows do not put it here.
+            let lifted = self.row(&row.parent_id, memo).await?;
+            if let Some(up) = lifted
+                .filter(|up| up.parent_id == *parent && (up.is_share_mount() || mount.is_some()))
+            {
+                out.push(up.id);
+            }
+        }
+        if let Some(m) = mount.as_ref().filter(|_| out.is_empty()) {
+            // A shared LEAF: the mount lists nothing, the root sits in the
+            // mount's place under the mount's own parent.
+            let around = self.read_children(&m.parent_id).await?;
+            memo.rows
+                .prefetch_batch(self.reader.as_ref(), &around)
+                .await?;
+            for k in around {
+                if self
+                    .row(&k, memo)
+                    .await?
+                    .is_some_and(|row| row.parent_id == *parent)
+                {
+                    out.push(k);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|k| seen.insert(k.clone()));
+        Ok(out)
+    }
+
+    async fn row(&self, id: &EntityUri, memo: &mut HomeBurstMemo) -> Result<Option<Block>> {
+        memo.rows
+            .get(self.reader.as_ref(), id, Some(&self.locate_reads))
+            .await
     }
 
     /// `prev` derived from the two reads the burst already performs: the row

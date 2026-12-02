@@ -162,6 +162,17 @@ WORK_RUNTIME = {
                                      "document's holder, the fold gate skips and nothing re-triggers "
                                      "the write (bugfunnel "
                                      "2026-12-02-block-share-leaves-shared-blocks-on-no-org-file)"),
+        "FoldGateNeverSkips": ("INVARIANT", True, "the defect's fold-gate skip"),
+    },
+    "ShareBootWriteback_block_alone_fixed_holds": {
+        "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
+        "FoldGateNeverSkips": ("INVARIANT", False, "the fix does not lean on the authority resync"),
+        "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
+    },
+    "ShareBootWriteback_block_sibling_fixed_holds": {
+        "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
+        "FoldGateNeverSkips": ("INVARIANT", False, "the fix does not lean on the authority resync"),
+        "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
     },
     "ShareBootWriteback_block_sibling_holds": {
         "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),

@@ -22,10 +22,14 @@
 (* ShareShape selects what a live share shares. A "block" share moves the  *)
 (* shared root and its children into a container document of their own.   *)
 (* RootAlone says the shared root is the only child of its page.           *)
+(* FoldChildren selects whose tree the write-back holder's children read   *)
+(* answers: "loro" (the mount stands in for the shared root) or "sql" (the *)
+(* rows' tree, the one the fold gate's authority reads).                   *)
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS Design, Loads, MaxRestarts, BaseDesign, MaxEdits, ShareShape, RootAlone
+CONSTANTS Design, Loads, MaxRestarts, BaseDesign, MaxEdits, ShareShape, RootAlone,
+          FoldChildren
 
 ASSUME /\ Design \in {"today", "ordered"}
        /\ Loads \in BOOLEAN
@@ -34,6 +38,7 @@ ASSUME /\ Design \in {"today", "ordered"}
        /\ MaxEdits \in Nat
        /\ ShareShape \in {"page", "block"}
        /\ RootAlone \in BOOLEAN
+       /\ FoldChildren \in {"loro", "sql"}
 
 VARIABLES
     rehyd,      \* "pending", "loaded", "failed"
@@ -149,14 +154,19 @@ BootScan ==
 \* the rows that `children_of` lists: the mount's children. It also emits the
 \* root when the root's document-relative predecessor changes, which happens
 \* only when a sibling precedes it under the page.
-\* Models: crates/holon-api/src/live_data/home_by.rs:process_diff and
-\* crates/holon-api/src/live_data/home_by.rs:reassign_group.
+\* With FoldChildren = "sql" `children_of` answers the rows' tree, so the fold
+\* emits the root too.
+\* Models: crates/holon-api/src/live_data/home_by.rs:process_diff,
+\* crates/holon-api/src/live_data/home_by.rs:reassign_group and
+\* crates/holon-orgmode/src/home_authority.rs:row_tree_children.
 Share ==
     /\ scanned /\ ~mounted
     /\ mounted' = TRUE
     /\ IF ShareShape = "block"
          THEN /\ cStore' = 1
-              /\ held' = LoroChildrenOfMount \cup (IF RootAlone THEN {} ELSE {"root"})
+              /\ held' = IF FoldChildren = "sql"
+                           THEN Authority
+                           ELSE LoroChildrenOfMount \cup (IF RootAlone THEN {} ELSE {"root"})
               /\ fold' = TRUE
          ELSE UNCHANGED <<held, cStore, fold>>
     /\ UNCHANGED <<cDisk, skips>>
@@ -260,6 +270,10 @@ NeverEditWrittenAfterBootOverMount == ~(bootOverMount /\ store > 0 /\ disk = sto
 \* once the system is quiet, the shared root and its children are on disk in
 \* the container file and in no other.
 SharedSubtreeReachesDisk == <>[](cDisk = cStore)
+
+\* The fold gate never skips: the container file does not wait for the
+\* authority resync.
+FoldGateNeverSkips == skips = 0
 
 \* Witness of SharedSubtreeReachesDisk: a block share writes its container file.
 NeverContainerWritten == cDisk = 0

@@ -192,7 +192,32 @@ fn static_cases() -> Vec<Case> {
         // From the 2nd boot on, a block share's container file is a
         // registered mount file at scan time.
         Case {
-            boots: vec![second_boot.clone(), second_boot],
+            boots: vec![second_boot.clone(), second_boot.clone()],
+            ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
+        },
+        // A block share whose load fails, booted twice: the 2nd boot still
+        // refuses edits under the mount.
+        Case {
+            shared: 1,
+            shape: PageShape {
+                before: 0,
+                after: 1,
+                under_block: false,
+                depth: 2,
+                fan: 1,
+            },
+            live_edit: Some(LiveEdit::Child),
+            boots: vec![
+                Boot {
+                    edits: vec![PageEdit::Content { page: 1 }, PageEdit::Content { page: 2 }],
+                    fail_load: true,
+                    ..second_boot.clone()
+                },
+                Boot {
+                    edits: vec![PageEdit::Content { page: 1 }, PageEdit::Content { page: 2 }],
+                    ..second_boot
+                },
+            ],
             ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
         },
     ]

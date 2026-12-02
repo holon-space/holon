@@ -11,6 +11,7 @@ mod dotted_page_title_writeback;
 mod empty_file_is_not_a_document;
 mod file_level_drawer_seam;
 mod home_authority_ancestor_walk_cost;
+mod home_authority_mount_topology;
 mod idonly_title_heal;
 mod incremental_org_writeback_smoke;
 mod ingest_contract;
