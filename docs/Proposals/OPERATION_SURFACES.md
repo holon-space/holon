@@ -1,6 +1,6 @@
 # Operation surfaces: every user operation on every surface
 
-Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF15). Not built.
+Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF16). Not built.
 Implementation goes to the sub-cards of #1650. The decisions that change the
 transition catalog are recorded in
 [ADR 0031](../adr/0031-native-transition-catalog-and-macro-reification.md)
@@ -46,8 +46,9 @@ Line numbers refer to the base commit 7fc32bbd.
   `TypeHint::String` (crates/holon-macros/src/operations_trait.rs:2064-2083),
   so a closed set such as the share `retention` cannot offer its choices. The
   parser accepts only "none" today; it refuses "full" and "since"
-  (crates/holon-loro/src/loro_share_backend.rs:1745). `Retention` holds only
-  the values the parser accepts.
+  (crates/holon-loro/src/loro_share_backend.rs:1745), while the enum
+  `HistoryRetention` still has `Full`, `Since` and `None`
+  (crates/holon-loro/src/shared_tree.rs:233).
 - Share operations are hidden: they carry no mark
   (crates/holon-loro/src/loro_share_backend.rs:205-239); the desktop reaches
   them through hand-made UI (frontends/gpui/src/share_ui.rs:312).
@@ -105,7 +106,7 @@ type:
 | Type | Entry kind |
 |---|---|
 | `BlockId` | block picker |
-| an enum (`Retention`, task state, …) | choice |
+| an enum (the proposed `Retention` with only the values the parser accepts, task state, …) | choice |
 | `String` | text field |
 | a number | number field |
 | `Secret<T>` | paste field that does not echo |
@@ -158,8 +159,9 @@ guard, evaluated per candidate.
   returns `DeclaredIrreversible` declares consent.
 - **Prefer undo over confirm** (OPSURF7). Block deletes become reversible
   (a subtree inverse with ids and order, or a trash). Consent then remains only
-  for effects that leave the device: audience growth, secrets, device-key
-  replacement, and the share revocation inside a deleted subtree.
+  for effects that leave the device: audience growth (`widens_audience`),
+  share revocation (`ends_shares`: an unshare, and the shares a deleted subtree
+  ends), device-key replacement (`replaces_device_key`), and secrets.
 - **Secrets.** `Secret<T>` is a redacted wrapper and a handle in the net. A
   secret result never enters token content, the marking, logs or an MCP read.
   The surface copies it and shows the warning. A secret input is a paste field
@@ -279,10 +281,56 @@ guard, evaluated per candidate.
 - `ParamMapping`: DELETE; role types replace it.
 - `TransitionDescriptor.irreversible` and `user_gesture_only_ops`: DELETE;
   consent plans and gesture-only types replace them.
-- frontends/gpui/src/share_ui.rs: DELETE; the general surfaces render share.
-- `op_button` (crates/holon-frontend/src/shadow_builders/op_button.rs:19,
-  frontends/gpui/src/render/builders/op_button.rs:71): KEEP as a renderer; it
-  fires the operation and shows the asks from the one ask model.
+- frontends/gpui/src/share_ui.rs, classified by item (line numbers on
+  7fc32bbd). The module holds share UI and app-wide UI:
+  - Share UI, DELETE; the general surfaces render share (OPSURF15, UT5):
+    `dispatch_share` (:980), `dispatch_accept` (:1035), `ShareTrigger` (:608),
+    `ShareTicket` (:71; the result becomes `Secret<ShareTicket>`), and in
+    `ShareUiState` (:312) the fields `share_modal`, `show_accept_modal`,
+    `share_error`, `accept_error` with `open_share`, `open_accept`,
+    `close_share`, `close_accept`, plus the share and accept modals that
+    `render_overlays` (:1289) draws.
+  - Toasts, KEEP (app-wide; not share UI): `DegradedToast` (:186),
+    `ToastDetail` (:124), `ToastKind` (:212), `LocalToastKind` (:223),
+    `DegradedToastSink` (:636), `NotifyShareUi` (:595), `toast_message`
+    (:2315), `DEGRADED_TOAST_STACK` (:2403), `TOAST_LINE` (:2409),
+    `PREVIOUS_RUN_TOAST` (:2415), and the toast part of `ShareUiState` and
+    `render_overlays`.
+  - Bridges, KEEP: `spawn_degraded_bus_bridge` (:681),
+    `spawn_op_failure_toast_bridge` (:768), `PendingWritesGlobal` (:811),
+    `spawn_pending_writes_bridge` (:819), `dispatch_approve` (:911).
+  - Undo and redo, KEEP: `dispatch_undo` (:1228), `dispatch_redo` (:1252).
+  - Banners, KEEP: `render_deferred_reimport_bar` (:1400),
+    `DEFERRED_REIMPORT_BANNER` (:1494), `DEFERRED_REIMPORT_RETRY` (:1495),
+    `dispatch_retry_reimport` (:1690), `QuarantineEvent` (:306),
+    `render_device_key_bar` (:1563) (the device-key bar can become the
+    confirm surface of `replaces_device_key`).
+  - Settings and theme, KEEP: `OpenSettings` (:599), `open_settings_id`
+    (:2418), `OverlayTheme` (:1279).
+  - Every other `share_ui` hit of the contract Shape command uses a KEEP item
+    or the `ShareUiState` entity (the `share_ui` field of the app model):
+    frontends/gpui/src/lib.rs (module, entity, undo/redo key bindings,
+    bridges), main.rs, search_ui.rs, views/editor_view.rs,
+    render/builders/input_box.rs, render/builders/pref_field.rs and the
+    windowed tests. KEEP; they follow the KEEP items when the share part goes.
+- `op_button`, classified by item. All KEEP: the button fires one operation
+  and shows the asks from the one ask model.
+  - The renderers: crates/holon-frontend/src/shadow_builders/op_button.rs:19
+    and frontends/gpui/src/render/builders/op_button.rs:71 with `OP_ICONS`
+    (:555) and its `op_button_icon` element id (:119).
+  - The `op_button(...)` uses in render expressions and authored views
+    (crates/holon-api/src/perspective.rs, crates/holon-app/src/integrations_section.rs,
+    crates/holon-frontend/src/widget_gallery.rs, advice_weaver.rs,
+    shadow_builders/bottom_dock.rs, frontends/gpui/src/render/builders/bottom_dock.rs,
+    table.rs) and the view-kind mapping (view_model.rs, reactive.rs,
+    reactive_view.rs, reactive_view_model.rs, render_interpreter.rs).
+  - The parameter phase it opens (crates/holon-frontend/src/param_collection.rs)
+    and the headless services that refuse it (crates/holon-app/src/headless_builder_services.rs,
+    integrations_operations.rs, crates/holon/src/core/sql_operation_provider.rs).
+  - Test helpers and tests that observe the renderer: `painted_op_buttons`
+    and `op_button_census` (frontends/gpui/tests/action_bar_windowed.rs:113,144),
+    the tests whose names contain `op_button`, and the other windowed and
+    integration tests of the Shape command.
 - `ParamCollector`, the slash-menu param phase, the Flutter param providers:
   KEEP as renderers of the one ask model.
 - `BoundaryBehavior`: KEEP; widens-audience consent reads it.

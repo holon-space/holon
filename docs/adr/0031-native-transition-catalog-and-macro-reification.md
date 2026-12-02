@@ -326,7 +326,7 @@ never a security boundary.
 
 ## Amendment 2026-12-01 — user operations as typed transitions
 
-Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF15;
+Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF16;
 arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #1650
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
@@ -367,10 +367,11 @@ replace the mark because the macro erases them to strings.
   of consent methods outside sync, undo, migration and tests.
   `TransitionDescriptor.irreversible` and `user_gesture_only_ops` go away.
 - **UT5 — undo before confirm.** Block deletes become reversible. Consent remains for
-  effects that leave the device: audience growth, secrets, device-key replacement,
-  share revocation. Undo of a share is unshare plus the ADR 0028 D3 disclosure
-  (OPSURF11). Ingest stays outside consent; the ADR 0028 crossing log and the
-  directional-alignment oracle cover it (OPSURF12). `Secret<T>` is a redacted type
+  effects that leave the device: audience growth (`widens_audience`), share
+  revocation (`ends_shares`: an unshare, and the shares a deleted subtree ends),
+  device-key replacement (`replaces_device_key`), and secrets. Undo of a share is
+  unshare plus the ADR 0028 D3 disclosure (OPSURF11). Ingest stays outside consent;
+  the ADR 0028 crossing log and the directional-alignment oracle cover it (OPSURF12). `Secret<T>` is a redacted type
   and a handle in the net: never in token content, the marking, logs or an MCP read.
 - **UT6 — the Rust type gives the arc kind.** `T` by value takes, `&mut T` holds
   (takes and puts back when the firing ends), `&T` reads, the returned or `Ok` value
