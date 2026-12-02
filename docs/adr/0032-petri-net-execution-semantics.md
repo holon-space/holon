@@ -776,7 +776,9 @@ on other devices.
   the controller keeps those bytes (`last_projection`) only as the text of
   the base.
 - **The watcher is a lossy hint.** Correctness never depends on one event. Its
-  feed emits only a contentless `DiskChanged`. Other sources of `DiskChanged`:
+  feed emits only `DiskChanged{generation}`: the next value of a per-document
+  counter that the shell holds in memory and never persists, so each report is a
+  new level and makes a running or failed read stale. Other sources of `DiskChanged`:
   every write the content compare-and-set rejects (it proves the disk moved),
   boot, and a slow stat sweep (mtime + size).
 - **`ReadDisk` reads the file once** and puts `OnDisk{hash}`. A read with
@@ -1042,8 +1044,11 @@ after it.
     before the user resolves the refusal makes their firing refuse loudly.
     Options: (a) declare `DiskChanged` a register — a second change notice says
     nothing the first does not; (b) inhibit `DiskChanged` on the manual
-    transitions, which defers the resolution until the notice is drained. Not
-    ruled; the ruling named only `Base` and `OnDisk`.
+    transitions, which defers the resolution until the notice is drained.
+    **Ruled (DISKREG1477.a, 2026-12-03):** `DiskChanged` is a register that
+    holds the newest disk generation (`crates/holon-filesystem/src/writeback_net.rs`);
+    a newer notice replaces the held one, so the manual transitions no longer
+    refuse on a waiting notice.
 
 ## Consequences
 
