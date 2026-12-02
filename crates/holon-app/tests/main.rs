@@ -50,6 +50,7 @@ mod move_guard_no_turso;
 mod move_guard_policy;
 mod org_store_org_round_trip;
 mod page_slot_completes_a_placeholder;
+mod param_entry_catalog;
 mod platform_capabilities_disclosure;
 mod quick_open_search_at_vault_scale;
 mod real_db_shape_dryrun;

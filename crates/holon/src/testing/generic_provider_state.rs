@@ -312,14 +312,13 @@ mod tests {
                 name: "create_project".to_string(),
                 display_name: "Create Project".to_string(),
                 description: "Create a new project".to_string(),
-                required_params: vec![holon_api::OperationParam {
-                    name: "name".to_string(),
-                    type_hint: TypeHint::String,
-                    description: "Project name".to_string(),
-                }],
+                required_params: vec![holon_api::OperationParam::from_hint(
+                    "name".to_string(),
+                    TypeHint::String,
+                    "Project name".to_string(),
+                )],
                 optional_params: vec![],
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::NotListed {
@@ -338,16 +337,15 @@ mod tests {
                 name: "create_task".to_string(),
                 display_name: "Create Task".to_string(),
                 description: "Create a new task".to_string(),
-                required_params: vec![holon_api::OperationParam {
-                    name: "project_id".to_string(),
-                    type_hint: TypeHint::EntityId {
+                required_params: vec![holon_api::OperationParam::from_hint(
+                    "project_id".to_string(),
+                    TypeHint::EntityId {
                         entity_name: "project".into(),
                     },
-                    description: "Project ID".to_string(),
-                }],
+                    "Project ID".to_string(),
+                )],
                 optional_params: vec![],
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::NotListed {

@@ -34,14 +34,13 @@ pub fn drop_refused_table_descriptor() -> OperationDescriptor {
                       all their rows, and serve the type from a new empty table. NOT UNDOABLE: \
                       the rows are deleted."
             .to_string(),
-        required_params: vec![OperationParam {
-            name: "type".to_string(),
-            type_hint: TypeHint::String,
-            description: "The refused type's name".to_string(),
-        }],
+        required_params: vec![OperationParam::from_hint(
+            "type".to_string(),
+            TypeHint::String,
+            "The refused type's name".to_string(),
+        )],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         // Reached from the condition's remedy slot, never from a block menu.
         menu_exposure: holon_api::MenuExposure::NotListed {

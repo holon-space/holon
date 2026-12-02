@@ -10,7 +10,6 @@ use holon_api::EntityName;
 use holon_api::Value;
 use holon_api::render_types::Operation;
 use holon_api::render_types::OperationDescriptor;
-use holon_api::render_types::ParamMapping;
 use holon_core::OperationProvider;
 use holon_core::storage::types::StorageEntity;
 use holon_core::traits::Delivery;
@@ -380,20 +379,6 @@ impl McpOperationProvider {
                 .and_then(|tc| tc.affected_fields.clone())
                 .unwrap_or_default();
 
-            let param_mappings: Vec<ParamMapping> = tool_config
-                .and_then(|tc| tc.triggered_by.as_ref())
-                .map(|triggers| {
-                    triggers
-                        .iter()
-                        .map(|t| ParamMapping {
-                            from: t.from.clone(),
-                            provides: t.provides.clone(),
-                            defaults: HashMap::new(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
             let descriptor = OperationDescriptor {
                 // The CANONICAL name, the same one the entity's type and table
                 // carry. Routing by the raw key would give one entity two
@@ -409,7 +394,6 @@ impl McpOperationProvider {
                 required_params,
                 optional_params: vec![],
                 affected_fields,
-                param_mappings,
                 // A sidecar's Rhai `precondition:` is parameter-shaped, which
                 // ADR 0031 P6=A makes illegal as a descriptor guard (guards are
                 // relational). It stays a parse-time-validated declaration on

@@ -984,7 +984,10 @@ mod tests {
             seed(&b, "root-b", None, "root-b").await;
 
             let share_resp = a
-                .share_subtree("block:shared-parent", "none".into())
+                .share_subtree(
+                    "block:shared-parent",
+                    holon_loro::loro_share_backend::Retention::None,
+                )
                 .await
                 .unwrap();
             let j: JsonValue = match share_resp.response.unwrap() {
@@ -1624,7 +1627,10 @@ mod tests {
                 seed(&a, "child-1", Some("shared-parent"), "Child 1").await;
                 seed(&b, "root-b", None, "root-b").await;
                 let resp = a
-                    .share_subtree("block:shared-parent", "none".into())
+                    .share_subtree(
+                        "block:shared-parent",
+                        holon_loro::loro_share_backend::Retention::None,
+                    )
                     .await
                     .unwrap();
                 let j: JsonValue = match resp.response.unwrap() {

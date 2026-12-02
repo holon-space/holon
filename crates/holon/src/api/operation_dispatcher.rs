@@ -2376,7 +2376,6 @@ impl BroadcastOp {
             required_params: vec![],
             optional_params: vec![],
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -2605,19 +2604,9 @@ impl OperationProvider for OperationDispatcher {
                         .any(|p| p.name == "id" && available_args.contains(&p.name));
                 }
 
-                // For other operations, a param is considered available if:
-                // 1. It's directly in available_args, OR
-                // 2. It has a param_mapping that can provide it at runtime
-                op.required_params.iter().all(|p| {
-                    // Direct availability
-                    if available_args.contains(&p.name) {
-                        return true;
-                    }
-                    // Can be provided via param_mapping at runtime
-                    op.param_mappings
-                        .iter()
-                        .any(|m| m.provides.contains(&p.name))
-                })
+                op.required_params
+                    .iter()
+                    .all(|p| available_args.contains(&p.name))
             })
             .collect()
     }
@@ -2937,7 +2926,6 @@ mod tests {
             required_params: vec![],
             optional_params: vec![],
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {

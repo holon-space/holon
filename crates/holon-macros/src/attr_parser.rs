@@ -161,40 +161,6 @@ pub fn extract_reference_attribute(attrs: &[syn::Attribute]) -> Option<Reference
     None
 }
 
-/// Parsed #[triggered_by(availability_of = "...", providing = ["...", "..."])]
-pub struct ParsedParamMapping {
-    pub availability_of: String,
-    pub providing: Vec<String>,
-}
-
-/// Extract triggered_by annotations from method attributes.
-pub fn extract_param_mappings(attrs: &[syn::Attribute]) -> Vec<ParsedParamMapping> {
-    let mut mappings = Vec::new();
-
-    for attr in attrs {
-        let is_triggered_by_attr = attr.path().is_ident("triggered_by")
-            || (attr.path().segments.len() == 2
-                && attr.path().segments[0].ident == "holon_macros"
-                && attr.path().segments[1].ident == "triggered_by");
-
-        if is_triggered_by_attr
-            && let syn::Meta::List(meta_list) = &attr.meta
-            && let Some(args) = parse_meta_list_args(meta_list)
-            && let Some(availability_of) = args.get_str("availability_of")
-        {
-            let providing = args
-                .get_list("providing")
-                .unwrap_or_else(|| vec![availability_of.clone()]);
-            mappings.push(ParsedParamMapping {
-                availability_of,
-                providing,
-            });
-        }
-    }
-
-    mappings
-}
-
 /// Parsed #[enum_from(method = "...", param = "...")]
 pub struct ParsedEnumFrom {
     pub method_name: String,

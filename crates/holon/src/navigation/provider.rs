@@ -42,14 +42,14 @@ pub const HOME_HISTORY_ID: i64 = 0;
 
 /// The `region` operation parameter shared by every navigation op.
 fn region_param() -> OperationParam {
-    OperationParam {
-        name: "region".to_string(),
-        type_hint: TypeHint::Enum {
+    OperationParam::from_hint(
+        "region".to_string(),
+        TypeHint::Enum {
             type_name: "Region".to_string(),
             variants: Region::ALL.iter().map(|r| r.as_str().to_string()).collect(),
         },
-        description: "UI region to navigate".to_string(),
-    }
+        "UI region to navigate".to_string(),
+    )
 }
 
 /// The navigation entity's full operation descriptor set: the manual focus /
@@ -67,17 +67,16 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             description: "Navigate to focus on a specific block".to_string(),
             required_params: vec![
                 region_param(),
-                OperationParam {
-                    name: "block_id".to_string(),
-                    type_hint: TypeHint::EntityId {
+                OperationParam::from_hint(
+                    "block_id".to_string(),
+                    TypeHint::EntityId {
                         entity_name: EntityName::new("block"),
                     },
-                    description: "Block ID to focus on".to_string(),
-                },
+                    "Block ID to focus on".to_string(),
+                ),
             ],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -99,17 +98,16 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
                 .to_string(),
             required_params: vec![
                 region_param(),
-                OperationParam {
-                    name: "block_id".to_string(),
-                    type_hint: TypeHint::EntityId {
+                OperationParam::from_hint(
+                    "block_id".to_string(),
+                    TypeHint::EntityId {
                         entity_name: EntityName::new("block"),
                     },
-                    description: "Block ID to pin".to_string(),
-                },
+                    "Block ID to pin".to_string(),
+                ),
             ],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -128,16 +126,13 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             name: NavigationOp::Close.as_str().to_string(),
             display_name: "Close Pin".to_string(),
             description: "Soft-close a navigation_history row by id (sidebar X button)".to_string(),
-            required_params: vec![OperationParam {
-                name: "history_id".to_string(),
-                // `navigation_history.id`, this provider's own row key — not a
-                // reference to an entity called "history".
-                type_hint: TypeHint::RowKey,
-                description: "navigation_history.id to close".to_string(),
-            }],
+            required_params: vec![OperationParam::from_hint(
+                "history_id".to_string(),
+                TypeHint::RowKey,
+                "navigation_history.id to close".to_string(),
+            )],
             optional_params: vec![],
             affected_fields: vec!["closed_at".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -159,7 +154,6 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             required_params: vec![region_param()],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             // Action-bar only: a phone has no keyboard chord for history
@@ -192,7 +186,6 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             required_params: vec![region_param()],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             // Action-bar only: a phone has no keyboard chord for history
@@ -225,7 +218,6 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             required_params: vec![region_param()],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             // Action-bar only: a phone has no keyboard chord for history
@@ -259,16 +251,14 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
                 .to_string(),
             required_params: vec![
                 region_param(),
-                OperationParam {
-                    name: "history_id".to_string(),
-                    // This provider's own row key (see `close` above).
-                    type_hint: TypeHint::RowKey,
-                    description: "navigation_history.id of the open tab to activate".to_string(),
-                },
+                OperationParam::from_hint(
+                    "history_id".to_string(),
+                    TypeHint::RowKey,
+                    "navigation_history.id of the open tab to activate".to_string(),
+                ),
             ],
             optional_params: vec![],
             affected_fields: vec!["history_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             // Navigation moves only the reader's own view cursor; it never
             // touches a shared container or widens an audience (ADR 0028 A2).
@@ -293,17 +283,16 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
                 .to_string(),
             required_params: vec![
                 region_param(),
-                OperationParam {
-                    name: "block_id".to_string(),
-                    type_hint: TypeHint::EntityId {
+                OperationParam::from_hint(
+                    "block_id".to_string(),
+                    TypeHint::EntityId {
                         entity_name: EntityName::new("block"),
                     },
-                    description: "Block ID to open in a new tab".to_string(),
-                },
+                    "Block ID to open in a new tab".to_string(),
+                ),
             ],
             optional_params: vec![],
             affected_fields: vec!["block_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             // Opens a page in the reader's own view; no sharing boundary
             // crossing (ADR 0028 A2).
@@ -328,7 +317,6 @@ pub fn navigation_operation_descriptors() -> Vec<OperationDescriptor> {
             required_params: vec![region_param()],
             optional_params: vec![],
             affected_fields: vec!["history_id".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Global,
             // Opens a blank view of the reader's own; no sharing boundary
             // crossing (ADR 0028 A2).

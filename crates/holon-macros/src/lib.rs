@@ -7,15 +7,9 @@
 //! derives.
 
 use proc_macro::TokenStream;
-use quote::format_ident;
-use quote::quote;
 use syn::DeriveInput;
-use syn::FnArg;
 use syn::ItemFn;
 use syn::ItemTrait;
-use syn::Meta;
-use syn::Pat;
-use syn::Type;
 use syn::parse_macro_input;
 
 pub(crate) mod attr_parser;
@@ -117,145 +111,11 @@ pub fn capability_pair(item: TokenStream) -> TokenStream {
     TokenStream::from(capability_pair::capability_pair_impl(decl))
 }
 
-/// Extract doc comments from attributes
-fn extract_doc_comments(attrs: &[syn::Attribute]) -> String {
-    let mut docs = Vec::new();
-    for attr in attrs {
-        if attr.path().is_ident("doc") {
-            // Handle both NameValue (/// doc) and List (/// doc) formats
-            match &attr.meta {
-                Meta::NameValue(meta) => {
-                    if let syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }) = &meta.value
-                    {
-                        let doc = s.value();
-                        let cleaned = doc.trim();
-                        if !cleaned.is_empty() {
-                            docs.push(cleaned.to_string());
-                        }
-                    }
-                }
-                Meta::List(meta_list) => {
-                    // Try to parse as a string literal
-                    let tokens = &meta_list.tokens;
-                    let token_str = quote! { #tokens }.to_string();
-                    // Remove quotes if present
-                    let cleaned = token_str
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .unwrap_or(&token_str)
-                        .trim();
-                    if !cleaned.is_empty() {
-                        docs.push(cleaned.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    docs.join(" ")
-}
-
-fn extract_affected_fields(attrs: &[syn::Attribute]) -> Vec<String> {
-    attr_parser::extract_affected_fields(attrs)
-}
-
-/// Extract parameter name from pattern
-fn extract_param_name(pat: &Pat) -> String {
-    match pat {
-        Pat::Ident(pat_ident) => pat_ident.ident.to_string(),
-        Pat::Wild(_) => "_".to_string(),
-        _ => {
-            // Fallback: try to stringify the pattern // ALLOW(fallback):
-            // describes default-branch path, not error swallowing
-            quote! { #pat }.to_string()
-        }
-    }
-}
-
-/// Infer type string and required flag from Rust type
-fn infer_type(ty: &Type) -> (String, bool) {
-    let type_str = quote! { #ty }.to_string();
-    let cleaned = type_str.replace(" ", "");
-
-    // Check if it's an Option type
-    if cleaned.starts_with("Option<") {
-        let inner = cleaned
-            .strip_prefix("Option<")
-            .and_then(|s| s.strip_suffix(">"))
-            .unwrap_or(&cleaned);
-        let inner_type = infer_type_string(inner);
-        return (inner_type, false);
-    }
-
-    // Check for reference types (strip & but don't affect required flag)
-    let inner = if cleaned.starts_with("&") {
-        cleaned.strip_prefix("&").unwrap_or(&cleaned)
-    } else {
-        cleaned.as_str()
-    };
-
-    let type_str = infer_type_string(inner);
-    (type_str, true)
-}
-
-/// Infer type string from cleaned type name
-fn infer_type_string(type_str: &str) -> String {
-    // Remove lifetime parameters
-    let without_lifetime = type_str.split('<').next().unwrap_or(type_str);
-
-    match without_lifetime {
-        "str" => "String".to_string(),
-        "String" => "String".to_string(),
-        "i64" => "i64".to_string(),
-        "i32" => "i32".to_string(),
-        "u64" => "u64".to_string(),
-        "u32" => "u32".to_string(),
-        "usize" => "usize".to_string(),
-        "bool" => "bool".to_string(),
-        "f64" => "f64".to_string(),
-        "f32" => "f32".to_string(),
-        s if s.contains("StorageEntity") => "HashMap".to_string(),
-        s if s.contains("HashMap") => "HashMap".to_string(),
-        s if s.contains("Vec") => "Vec".to_string(),
-        s if s.contains("DateTime") => "DateTime".to_string(),
-        s if s.contains("Value") => "Value".to_string(),
-        _ => type_str.to_string(),
-    }
-}
-
 /// Pass-through attribute for #[affects(...)] - allows Rust to accept the
 /// attribute The actual parsing is done by extract_affected_fields() in the
 /// operations_trait macro.
 #[proc_macro_attribute]
 pub fn affects(_: TokenStream, item: TokenStream) -> TokenStream {
-    // Pass through unchanged - this just allows Rust to accept the attribute
-    item
-}
-
-/// Pass-through attribute for #[triggered_by(...)] - allows Rust to accept the
-/// attribute The actual parsing is done by extract_param_mappings() in the
-/// operations_trait macro.
-///
-/// This attribute declares that an operation is triggered by the availability
-/// of a contextual parameter. When that parameter is present (e.g., from a
-/// gesture like drag-drop), only operations that declare they're triggered by
-/// it will be considered.
-///
-/// Usage:
-/// ```rust
-/// // Transform case: tree_position provides parent_id and after_block_id
-/// #[triggered_by(availability_of = "tree_position", providing = ["parent_id", "after_block_id"])]
-/// async fn move_block(&self, id: &str, parent_id: &str, after_block_id: Option<&str>) -> Result<()>
-///
-/// // Identity case: completed triggers and provides itself
-/// #[triggered_by(availability_of = "completed")]
-/// async fn set_completion(&self, id: &str, completed: bool) -> Result<()>
-/// ```
-#[proc_macro_attribute]
-pub fn triggered_by(_: TokenStream, item: TokenStream) -> TokenStream {
     // Pass through unchanged - this just allows Rust to accept the attribute
     item
 }
@@ -308,106 +168,6 @@ pub fn menu_exposure(_: TokenStream, item: TokenStream) -> TokenStream {
 pub fn boundary_behavior(_: TokenStream, item: TokenStream) -> TokenStream {
     // Pass through unchanged - this just allows Rust to accept the attribute
     item
-}
-
-/// Generate an OperationDescriptor for a standalone async function
-///
-/// This macro generates a const `OPERATION_NAME_OP: OperationDescriptor` for a
-/// single function. Useful for operations that aren't part of a trait.
-///
-/// Usage:
-/// ```rust
-/// #[operation]
-/// /// Delete a block by ID
-/// async fn delete_block(id: &str) -> Result<()> {
-///     // Implementation
-/// }
-/// ```
-///
-/// The generated descriptor can be accessed via:
-/// ```rust
-/// use crate::operations::DELETE_BLOCK_OP;
-/// let op = DELETE_BLOCK_OP();
-/// ```
-#[proc_macro_attribute]
-pub fn operation(_: TokenStream, item: TokenStream) -> TokenStream {
-    let fn_item = parse_macro_input!(item as ItemFn);
-
-    // Detect crate path (same logic as Entity macro)
-    let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
-    let is_internal = pkg_name == "holon" || pkg_name == "holon-core";
-    let crate_path = if is_internal {
-        quote! { crate }
-    } else {
-        quote! { holon }
-    };
-
-    let fn_name = &fn_item.sig.ident;
-    let const_name = format_ident!("{}_OP", fn_name.to_string().to_uppercase());
-
-    // Extract doc comments for description
-    let description = extract_doc_comments(&fn_item.attrs);
-
-    // Extract parameters (skip &self if present)
-    let params: Vec<_> = fn_item
-        .sig
-        .inputs
-        .iter()
-        .filter_map(|arg| match arg {
-            FnArg::Receiver(_) => None, // Skip &self
-            FnArg::Typed(pat_type) => {
-                let param_name = extract_param_name(&pat_type.pat);
-                let (type_str, _required) = infer_type(&pat_type.ty);
-                let param_name_lit = param_name.clone();
-                let type_str_lit = type_str.clone();
-                Some(quote! {
-                    #crate_path::core::datasource::OperationParam {
-                        name: #param_name_lit.to_string(),
-                        type_hint: holon_api::TypeHint::from_string(#type_str_lit),
-                        description: String::new(),
-                    }
-                })
-            }
-        })
-        .collect();
-
-    let name_lit = fn_name.to_string();
-    let desc_lit = if description.is_empty() {
-        String::new()
-    } else {
-        description.clone()
-    };
-
-    // Extract affected fields from #[operation(affects = [...])] attribute
-    let affected_fields = extract_affected_fields(&fn_item.attrs);
-    let affected_fields_expr = if affected_fields.is_empty() {
-        quote! { vec![] }
-    } else {
-        let fields: Vec<_> = affected_fields
-            .iter()
-            .map(|s| quote! { #s.to_string() })
-            .collect();
-        quote! { vec![#(#fields),*] }
-    };
-
-    let expanded = quote! {
-        // Original function (unchanged)
-        #fn_item
-
-        // Generated operation descriptor
-        pub fn #const_name() -> #crate_path::core::datasource::OperationDescriptor {
-            #crate_path::core::datasource::OperationDescriptor {
-                name: #name_lit.to_string(),
-                description: #desc_lit.to_string(),
-                params: vec![
-                    #(#params),*
-                ],
-                affected_fields: #affected_fields_expr,
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
 }
 
 /// No-op proc macro for `#[require("<guard>")]`, so Rust's parser accepts the

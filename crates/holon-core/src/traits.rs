@@ -18,6 +18,7 @@ use holon_api::OperationDescriptor;
 use holon_api::StreamPosition;
 use holon_api::Tags;
 use holon_api::Value;
+use holon_api::render_types::Placement;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -132,14 +133,9 @@ pub trait OperationProvider: Send + Sync {
                 if op.entity_name != *entity_name {
                     return false;
                 }
-                op.required_params.iter().all(|p| {
-                    if available_args.contains(&p.name) {
-                        return true;
-                    }
-                    op.param_mappings
-                        .iter()
-                        .any(|mapping| mapping.provides.contains(&p.name))
-                })
+                op.required_params
+                    .iter()
+                    .all(|p| available_args.contains(&p.name))
             })
             .collect()
     }
@@ -1621,8 +1617,9 @@ where
     async fn move_to_position(
         &self,
         id: &EntityUri,
-        #[may_be_root] parent_id: &EntityUri,
-        after_block_id: Option<&EntityUri>,
+        #[may_be_root]
+        #[placement(parent = "parent_id", after = "after_block_id")]
+        to: Placement,
     ) -> Result<Vec<FieldDelta>> {
         let ordering = self.ordering().ok_or_else(|| {
             anyhow::anyhow!(
@@ -1630,7 +1627,7 @@ where
                  None from ordering()"
             )
         })?;
-        ordering.place(id, parent_id, after_block_id).await?;
+        ordering.place(id, &to.parent, to.after.as_ref()).await?;
         Ok(Vec::new())
     }
 
@@ -1639,12 +1636,9 @@ where
     ///
     /// # Parameters
     /// * `id` - Block ID to move
-    /// * `parent_id` - Target parent ID (must always have a parent)
-    /// * `after_block_id` - Optional anchor block (move after this block, or
-    ///   beginning if None)
+    /// * `to` - Target parent and optional anchor block (move after this block,
+    ///   or to the beginning if None)
     #[holon_macros::affects("parent_id", "sort_key")]
-    #[holon_macros::triggered_by(availability_of = "tree_position", providing = ["parent_id", "after_block_id"])]
-    #[holon_macros::triggered_by(availability_of = "selected_id", providing = ["parent_id"])]
     #[holon_macros::menu_exposure(pointer_gesture)]
     #[holon_macros::boundary_behavior(crossing_widens)]
     #[holon_macros::reads("block.id", "block.parent_id", "block.sort_key")]
@@ -1661,10 +1655,11 @@ where
     async fn move_block(
         &self,
         id: &EntityUri,
-        #[may_be_root] parent_id: &EntityUri,
-        after_block_id: Option<&EntityUri>,
+        #[may_be_root]
+        #[placement(parent = "parent_id", after = "after_block_id")]
+        to: Placement,
     ) -> Result<OperationResult> {
-        self.move_block_prefetched(id, parent_id, after_block_id, MovePrefetch::default())
+        self.move_block_prefetched(id, &to.parent, to.after.as_ref(), MovePrefetch::default())
             .await
     }
 
@@ -1753,8 +1748,7 @@ where
                                 * debug-asserts on empty/invalid scheme, so we use a valid
                                 * placeholder. */
                 id,
-                &old_parent_uri,
-                old_pred_uri.as_ref(),
+                Placement::new(old_parent_uri.clone(), old_pred_uri.clone()),
             ),
         ))
     }
@@ -2304,7 +2298,10 @@ where
                 ordered_child_ids(self, &move_target_uri).await?.pop();
             for child_uri in block_children {
                 let move_changes = self
-                    .move_to_position(&child_uri, &move_target_uri, last_after_uri.as_ref())
+                    .move_to_position(
+                        &child_uri,
+                        Placement::new(move_target_uri.clone(), last_after_uri.clone()),
+                    )
                     .await?;
                 changes.extend(move_changes);
                 last_after_uri = Some(child_uri);
@@ -2378,8 +2375,7 @@ where
                 target_content.clone(),
                 id,
                 block_content.clone(),
-                &block_parent,
-                after.as_ref(),
+                Placement::new(block_parent.clone(), after.clone()),
             ))
         } else {
             UndoAction::DeclaredIrreversible(
@@ -2445,9 +2441,12 @@ where
         target_content: String,
         block_id: &EntityUri,
         block_content: String,
-        #[may_be_root] block_parent: &EntityUri,
-        after_id: Option<&EntityUri>,
+        #[may_be_root]
+        #[placement(parent = "block_parent", after = "after_id")]
+        to: Placement,
     ) -> Result<OperationResult> {
+        let block_parent = &to.parent;
+        let after_id = to.after.as_ref();
         // Capture the target's current content so the returned inverse can put
         // it back on redo.
         let target_prior = match read_content_via_cells(self.cells(), target_id) {
@@ -2643,8 +2642,7 @@ where
                 target_prior,
                 deleted_id,
                 block_content,
-                &block_parent,
-                after.as_ref(),
+                Placement::new(block_parent.clone(), after.clone()),
             ),
         ))
     }
@@ -2689,10 +2687,15 @@ where
         // Execute move and collect FieldDeltas
         let move_result = if let Some(before_id) = before_prev {
             let before_uri = before_id.id().clone();
-            self.move_block(id, &parent_uri, Some(&before_uri)).await?
+            self.move_block(
+                id,
+                Placement::new(parent_uri.clone(), Some(before_uri.clone())),
+            )
+            .await?
         } else {
             // Move to beginning
-            self.move_block(id, &parent_uri, None).await?
+            self.move_block(id, Placement::new(parent_uri.clone(), None))
+                .await?
         };
 
         // Return inverse (move down - restore original position) using
@@ -2709,8 +2712,7 @@ where
                                 * debug-asserts on empty/invalid scheme, so we use a valid
                                 * placeholder. */
                 id,
-                &parent_uri,
-                old_pred_uri.as_ref(),
+                Placement::new(parent_uri.clone(), old_pred_uri.clone()),
             ),
         ))
     }
@@ -2725,7 +2727,6 @@ where
     /// The transclusion marker is appended through `set_field("content")`, so
     /// text is the one place written; the subject is read as a full row.
     #[holon_macros::affects("content")]
-    #[holon_macros::triggered_by(availability_of = "selected_id", providing = ["target_uri"])]
     #[holon_macros::menu_exposure(listed)]
     #[holon_macros::boundary_behavior(private_only)]
     #[holon_macros::reads("block.id", "block.parent_id", "block.sort_key")]
@@ -2819,7 +2820,10 @@ where
         // Execute move after next_sibling and collect FieldDeltas
         let next_sibling_uri = next_sibling.id().clone();
         let move_result = self
-            .move_block(id, &parent_uri, Some(&next_sibling_uri))
+            .move_block(
+                id,
+                Placement::new(parent_uri.clone(), Some(next_sibling_uri.clone())),
+            )
             .await?;
 
         // Return inverse (move up - restore original position) using
@@ -2835,8 +2839,7 @@ where
                                 * debug-asserts on empty/invalid scheme, so we use a valid
                                 * placeholder. */
                 id,
-                &parent_uri,
-                old_pred_uri.as_ref(),
+                Placement::new(parent_uri.clone(), old_pred_uri.clone()),
             ),
         ))
     }
@@ -2996,7 +2999,10 @@ where
             .map(|p| p.id().clone());
         for child in children {
             let move_changes = self
-                .move_to_position(&child, &parent_uri, last_after.as_ref())
+                .move_to_position(
+                    &child,
+                    Placement::new(parent_uri.clone(), last_after.clone()),
+                )
                 .await?;
             changes.extend(move_changes);
             last_after = Some(child);
@@ -3135,7 +3141,12 @@ where
             .into());
         }
 
-        let mut changes = self.move_to_position(id, parent_id, after_block_id).await?;
+        let mut changes = self
+            .move_to_position(
+                id,
+                Placement::new(parent_id.clone(), after_block_id.cloned()),
+            )
+            .await?;
         // Disclose the reparent itself: `move_to_position` reports no deltas
         // (ordering-internal), but parent_id DID change — propagation consumers
         // and the undo precondition both need the true field-level change.
@@ -3158,8 +3169,7 @@ where
                                 * debug-asserts on empty/invalid scheme, so we use a valid
                                 * placeholder. */
                 id,
-                &old_parent_uri,
-                old_predecessor.as_ref(),
+                Placement::new(old_parent_uri.clone(), old_predecessor.clone()),
             ),
         ))
     }
@@ -3203,16 +3213,14 @@ where
     ///
     /// # Parameters
     /// * `id` - Entity ID to move
-    /// * `parent_id` - Target parent ID
-    /// * `after_id` - Optional anchor entity (move after this entity, or
-    ///   beginning if None)
+    /// * `to` - Target parent and optional anchor entity (move after this
+    ///   entity, or to the beginning if None)
     #[holon_macros::affects("parent_id", "sort_key")]
     #[holon_macros::boundary_behavior(crossing_widens)]
     async fn move_entity(
         &self,
         id: &str,
-        parent_id: &str,
-        after_id: Option<&str>,
+        #[placement(parent = "parent_id", after = "after_id")] to: Placement,
     ) -> Result<OperationResult>;
 }
 
@@ -3308,7 +3316,6 @@ where
 {
     /// Set task title
     #[holon_macros::affects("title")]
-    #[holon_macros::triggered_by(availability_of = "title")]
     #[holon_macros::boundary_behavior(private_only)]
     async fn set_title(&self, id: &str, title: &str) -> Result<OperationResult>;
 
@@ -3323,7 +3330,6 @@ where
 
     /// Set task state (e.g., "completed", "TODO", "DOING", "DONE", "WAITING")
     #[holon_macros::affects("task_state")]
-    #[holon_macros::triggered_by(availability_of = "task_state")]
     #[holon_macros::enum_from(method = "completion_states_with_progress", param = "task_state")]
     #[holon_macros::boundary_behavior(private_only)]
     async fn set_state(&self, id: &str, task_state: String) -> Result<OperationResult>;
@@ -3336,7 +3342,6 @@ where
 
     /// Set task priority (1=highest, 4=lowest)
     #[holon_macros::affects("priority")]
-    #[holon_macros::triggered_by(availability_of = "priority")]
     #[holon_macros::boundary_behavior(private_only)]
     async fn set_priority(&self, id: &str, priority: i64) -> Result<OperationResult>;
 
@@ -3631,7 +3636,6 @@ pub fn generate_sync_operation(provider_name: &str) -> OperationDescriptor {
         required_params: vec![],
         optional_params: vec![],
         affected_fields: vec![], // Sync operations don't affect specific fields
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Block,
         boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
         menu_exposure: holon_api::MenuExposure::NotListed {

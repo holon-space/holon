@@ -174,25 +174,24 @@ pub fn rehome_entity_descriptor() -> OperationDescriptor {
         description: "Move a leaf block out of the file that holds it, into Holon's own storage"
             .to_string(),
         required_params: vec![
-            OperationParam {
-                name: "id".to_string(),
-                type_hint: TypeHint::EntityId {
+            OperationParam::from_hint(
+                "id".to_string(),
+                TypeHint::EntityId {
                     entity_name: EntityName::new("block"),
                 },
-                description: "The leaf block to re-home".to_string(),
-            },
-            OperationParam {
-                name: "target".to_string(),
-                type_hint: TypeHint::Enum {
+                "The leaf block to re-home".to_string(),
+            ),
+            OperationParam::from_hint(
+                "target".to_string(),
+                TypeHint::Enum {
                     type_name: "RehomeTarget".to_string(),
                     variants: vec!["holon-native".to_string()],
                 },
-                description: "The home to move it into".to_string(),
-            },
+                "The home to move it into".to_string(),
+            ),
         ],
         optional_params: vec![],
         affected_fields: vec!["parent_id".to_string(), "sort_key".to_string()],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Block,
         boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
         menu_exposure: holon_api::MenuExposure::NotListed {

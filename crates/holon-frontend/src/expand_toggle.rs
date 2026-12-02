@@ -119,16 +119,15 @@ pub(crate) fn test_set_field_wiring() -> OperationWiring {
             entity_short_name: "block".into(),
             name: "set_field".into(),
             display_name: "set_field".into(),
-            required_params: vec![OperationParam {
-                name: "value".into(),
-                type_hint: TypeHint::Bool,
-                description: String::new(),
-            }],
+            required_params: vec![OperationParam::from_hint(
+                "value",
+                TypeHint::Bool,
+                String::new(),
+            )],
             optional_params: vec![],
             affected_fields: vec!["collapsed".to_string()],
             id_column: "id".to_string(),
             description: String::new(),
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {

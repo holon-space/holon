@@ -1,11 +1,19 @@
 use std::collections::HashMap;
 
 use holon_api::EntityName;
+use holon_api::ParamEntryKind;
+use holon_api::ParamRole;
 use holon_api::Value;
 use holon_api::render_types::OperationDescriptor;
 use holon_api::render_types::OperationParam;
 use holon_api::render_types::OperationWiring;
 use holon_api::render_types::TypeHint;
+
+/// The context key of a drop position: an object with `parent` and, when the
+/// drop lands after a sibling, `after`.
+pub const TREE_POSITION: &str = "tree_position";
+/// The context key of the selected block, which prefills a picker ask.
+pub const SELECTED_ID: &str = "selected_id";
 
 /// Result of matching an operation against available parameters.
 #[derive(Debug, Clone)]
@@ -13,6 +21,13 @@ pub struct MatchedOperation {
     pub descriptor: OperationDescriptor,
     pub resolved_params: HashMap<String, Value>,
     pub missing_params: Vec<OperationParam>,
+    /// Suggested answers for missing picker params: shown in the ask, never
+    /// bound without the person seeing them.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no ask renderer shows a prefill yet")
+    )]
+    pub prefill: HashMap<String, Value>,
 }
 
 impl MatchedOperation {
@@ -43,21 +58,20 @@ impl MatchedOperation {
 
 /// Find operations satisfiable with the given available params.
 ///
-/// Intent filtering: if gesture-specific params are present (those declared in
-/// `param_mappings.from`), only operations that USE those params are
-/// considered. This prevents e.g. `delete` from matching during drag-drop just
+/// Intent filtering: a drop position in the context keeps only the operations
+/// that take a placement, so e.g. `delete` does not match during a drag just
 /// because it only needs `id`.
 pub fn find_satisfiable(
     operations: &[OperationWiring],
     available_params: &HashMap<String, Value>,
 ) -> Vec<MatchedOperation> {
-    let descriptors: Vec<&OperationDescriptor> =
-        operations.iter().map(|ow| &ow.descriptor).collect();
-    let filtered = filter_by_intent_params(&descriptors, available_params);
-
-    let mut results: Vec<MatchedOperation> = filtered
-        .into_iter()
-        .filter_map(|op| try_match(op, available_params))
+    let mut results: Vec<MatchedOperation> = operations
+        .iter()
+        .map(|ow| &ow.descriptor)
+        .filter(|op| !available_params.contains_key(TREE_POSITION) || takes_placement(op))
+        .map(|op| try_match_from_context(op, available_params))
+        // Only keep an op that resolved at least something useful.
+        .filter(|m| !m.resolved_params.is_empty() || m.descriptor.required_params.is_empty())
         .collect();
 
     results.sort_by(|a, b| {
@@ -79,155 +93,83 @@ pub fn find_satisfiable(
     results
 }
 
-fn filter_by_intent_params<'a>(
-    operations: &[&'a OperationDescriptor],
-    available_params: &HashMap<String, Value>,
-) -> Vec<&'a OperationDescriptor> {
-    // Collect all "intent param sources" — GESTURE params that any operation
-    // maps from (e.g. `tree_position`, drop targets). The universal id column
-    // is explicitly NOT one: it is present in EVERY block's context, so
-    // treating an `id`-keyed mapping (e.g. `convert_block_to_page`'s
-    // `target` ← `id`) as a gesture source made `present` always contain `id`,
-    // which then filtered the menu down to only the id-mapped op ("Turn into
-    // page") and dropped every plain op (indent/outdent/move/delete). Intent
-    // filtering exists to stop `delete` matching during a drag, not to react to
-    // a column that is always there.
-    let mut intent_param_sources = std::collections::HashSet::new();
-    for op in operations {
-        for mapping in &op.param_mappings {
-            if mapping.from == op.id_column || mapping.from == "id" {
-                continue;
-            }
-            intent_param_sources.insert(mapping.from.as_str());
-        }
-    }
-
-    // Which intent params are actually present?
-    let present: Vec<&str> = intent_param_sources
+fn takes_placement(op: &OperationDescriptor) -> bool {
+    op.required_params
         .iter()
-        .copied()
-        .filter(|p| available_params.contains_key(*p))
-        .collect();
-
-    // No intent params present → return all operations
-    if present.is_empty() {
-        return operations.to_vec();
-    }
-
-    // Filter to operations that use at least one present intent param
-    operations
-        .iter()
-        .copied()
-        .filter(|op| {
-            op.param_mappings
-                .iter()
-                .any(|m| present.contains(&m.from.as_str()))
-        })
-        .collect()
-}
-
-fn try_match(
-    op: &OperationDescriptor,
-    available: &HashMap<String, Value>,
-) -> Option<MatchedOperation> {
-    let mut resolved = HashMap::new();
-    let mut missing = Vec::new();
-
-    for param in &op.required_params {
-        if let Some(value) = resolve_param(&param.name, op, available) {
-            resolved.insert(param.name.clone(), value);
-        } else {
-            missing.push(param.clone());
-        }
-    }
-
-    // Only return if we resolved at least something useful
-    if resolved.is_empty() && !op.required_params.is_empty() {
-        return None;
-    }
-
-    Some(MatchedOperation {
-        descriptor: op.clone(),
-        resolved_params: resolved,
-        missing_params: missing,
-    })
+        .any(|p| p.role == ParamRole::Placement)
 }
 
 /// Match an operation against `ctx_params`, always returning a
-/// `MatchedOperation`. Unlike `try_match`, this never returns `None` —
-/// an op with zero resolvable params still produces a `MatchedOperation`
-/// with all params in `missing_params`. Used by `present_op` to decide
-/// between direct dispatch and param-collection popup.
+/// `MatchedOperation`. An op with zero resolvable params still produces a
+/// `MatchedOperation` with all params in `missing_params`. Used by
+/// `present_op` to decide between direct dispatch and param-collection popup.
 pub fn try_match_from_context(
     op: &OperationDescriptor,
     ctx_params: &HashMap<String, Value>,
 ) -> MatchedOperation {
     let mut resolved = HashMap::new();
     let mut missing = Vec::new();
+    let mut prefill = HashMap::new();
     for param in &op.required_params {
-        if let Some(value) = resolve_param(&param.name, op, ctx_params) {
+        if let Some(value) = resolve_param(param, "parent", op, ctx_params) {
             resolved.insert(param.name.clone(), value);
         } else {
+            let pickable = matches!(
+                param.entry,
+                ParamEntryKind::BlockPicker | ParamEntryKind::PlacementPicker
+            );
+            if let (true, Some(selected)) = (pickable, ctx_params.get(SELECTED_ID)) {
+                prefill.insert(param.name.clone(), selected.clone());
+            }
             missing.push(param.clone());
+        }
+    }
+    for param in op
+        .optional_params
+        .iter()
+        .filter(|p| p.role == ParamRole::Placement)
+    {
+        if let Some(value) = resolve_param(param, "after", op, ctx_params) {
+            resolved.insert(param.name.clone(), value);
         }
     }
     MatchedOperation {
         descriptor: op.clone(),
         resolved_params: resolved,
         missing_params: missing,
+        prefill,
     }
 }
 
+/// A param's value from the context: by its own name, by its role (the
+/// subject from the context's id, a placement half from the drop position).
 fn resolve_param(
-    param_name: &str,
+    param: &OperationParam,
+    placement_field: &str,
     op: &OperationDescriptor,
     available: &HashMap<String, Value>,
 ) -> Option<Value> {
-    // Direct match
-    if let Some(value) = available.get(param_name) {
+    if let Some(value) = available.get(&param.name) {
         return Some(value.clone());
     }
-
-    // Try param mappings
-    for mapping in &op.param_mappings {
-        if !mapping.provides.iter().any(|i: &String| i == param_name) {
-            continue;
-        }
-
-        if let Some(source_value) = available.get(&mapping.from) {
-            // Extract from structured source (e.g., tree_position map)
-            if let Value::Object(map) = source_value {
-                if let Some(val) = map.get(param_name) {
-                    return Some(val.clone());
-                }
-            }
-            // Use source directly if it provides a single thing
-            if mapping.provides.len() == 1 {
-                return Some(source_value.clone());
-            }
-        }
-
-        // Check defaults
-        if let Some(default_value) = mapping.defaults.get(param_name) {
-            return Some(default_value.clone());
-        }
+    match param.role {
+        ParamRole::Subject => available.get(&op.id_column).cloned(),
+        ParamRole::Placement => match available.get(TREE_POSITION) {
+            Some(Value::Object(position)) => position.get(placement_field).cloned(),
+            _ => None,
+        },
+        ParamRole::Ask => None,
     }
-
-    None
 }
 
 #[cfg(test)]
 mod tests {
-    use holon_api::render_types::ParamMapping;
     use holon_api::types::EntityName;
+    use proptest::prelude::*;
 
     use super::*;
 
-    fn make_op(
-        name: &str,
-        params: Vec<OperationParam>,
-        mappings: Vec<ParamMapping>,
-    ) -> OperationWiring {
+    fn make_op(name: &str, params: Vec<OperationParam>) -> OperationWiring {
         OperationWiring {
             modified_param: String::new(),
             descriptor: OperationDescriptor {
@@ -237,7 +179,6 @@ mod tests {
                 display_name: name.into(),
                 required_params: params,
                 optional_params: vec![],
-                param_mappings: mappings,
                 id_column: "id".to_string(),
                 description: String::new(),
                 affected_fields: vec![],
@@ -256,10 +197,145 @@ mod tests {
     }
 
     fn param(name: &str, hint: TypeHint) -> OperationParam {
-        OperationParam {
-            name: name.into(),
-            type_hint: hint,
-            description: String::new(),
+        OperationParam::from_hint(name, hint, "")
+    }
+
+    /// The real block catalog plus a hand-built op whose subject is not named
+    /// `id`, as the engine's `convert_block_to_page` is.
+    fn catalog() -> Vec<OperationWiring> {
+        let mut ops: Vec<OperationWiring> =
+            holon_core::__operations_block_operations::block_operations(
+                "block", "block", "block", "id",
+            )
+            .into_iter()
+            .chain(holon_core::__operations_crud_operations::crud_operations(
+                "block", "block", "block", "id",
+            ))
+            .chain(holon_core::__operations_task_operations::task_operations(
+                "block", "block", "block", "id",
+            ))
+            .map(|d| d.to_default_wiring())
+            .collect();
+        ops.push(make_op(
+            "convert_block_to_page",
+            vec![OperationParam {
+                role: ParamRole::Subject,
+                ..param(
+                    "target",
+                    TypeHint::EntityId {
+                        entity_name: EntityName::new("block"),
+                    },
+                )
+            }],
+        ));
+        ops
+    }
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    /// A context as a surface marks it: the focused block's id, maybe a drop
+    /// position, maybe a selection, maybe row columns named like op params.
+    fn context() -> impl Strategy<Value = HashMap<String, Value>> {
+        (
+            any::<bool>(),
+            prop::option::of(prop::option::of("[a-z]{1,4}")),
+            prop::option::of("[a-z]{1,4}"),
+            prop::sample::subsequence(
+                vec!["title", "task_state", "priority", "field", "value"],
+                0..=5,
+            ),
+        )
+            .prop_map(|(focused, position, selected, columns)| {
+                let mut ctx = HashMap::new();
+                if focused {
+                    ctx.insert("id".to_string(), text("block:focused"));
+                }
+                if let Some(after) = position {
+                    let mut drop =
+                        HashMap::from([("parent".to_string(), text("block:drop-parent"))]);
+                    if let Some(after) = after {
+                        drop.insert("after".to_string(), text(&format!("block:{after}")));
+                    }
+                    ctx.insert(TREE_POSITION.to_string(), Value::Object(drop));
+                }
+                if let Some(selected) = selected {
+                    ctx.insert(SELECTED_ID.to_string(), text(&format!("block:{selected}")));
+                }
+                for column in columns {
+                    ctx.insert(column.to_string(), text(&format!("{column}-value")));
+                }
+                ctx
+            })
+    }
+
+    /// Where the context says a param's value comes from.
+    fn source(
+        op: &OperationDescriptor,
+        p: &OperationParam,
+        ctx: &HashMap<String, Value>,
+        half: &str,
+    ) -> Option<Value> {
+        if let Some(v) = ctx.get(&p.name) {
+            return Some(v.clone());
+        }
+        match p.role {
+            ParamRole::Subject => ctx.get(&op.id_column).cloned(),
+            ParamRole::Placement => match ctx.get(TREE_POSITION) {
+                Some(Value::Object(drop)) => drop.get(half).cloned(),
+                _ => None,
+            },
+            ParamRole::Ask => None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn context_fills_params_by_role_and_prefills_asks(ctx in context()) {
+            let ops = catalog();
+            let matches = find_satisfiable(&ops, &ctx);
+            let names: Vec<&str> = matches.iter().map(|m| m.operation_name()).collect();
+
+            for wiring in &ops {
+                let op = &wiring.descriptor;
+                let m = try_match_from_context(op, &ctx);
+                for p in &op.required_params {
+                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), source(op, p, &ctx, "parent"), "{}.{}", op.name, p.name);
+                    let picker = matches!(p.entry, ParamEntryKind::BlockPicker | ParamEntryKind::PlacementPicker);
+                    let missing = !m.resolved_params.contains_key(&p.name);
+                    prop_assert_eq!(
+                        m.prefill.get(&p.name).cloned(),
+                        (missing && picker).then(|| ctx.get(SELECTED_ID).cloned()).flatten(),
+                        "{}.{}: the selection prefills a missing picker and never binds", op.name, p.name
+                    );
+                }
+                for p in op.optional_params.iter().filter(|p| p.role == ParamRole::Placement) {
+                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), source(op, p, &ctx, "after"));
+                }
+
+                let useful = !m.resolved_params.is_empty() || op.required_params.is_empty();
+                let intended = !ctx.contains_key(TREE_POSITION)
+                    || op.required_params.iter().any(|p| p.role == ParamRole::Placement);
+                prop_assert_eq!(names.contains(&op.name.as_str()), useful && intended, "{} offered", op.name);
+            }
+
+            if ctx.contains_key(TREE_POSITION) {
+                let mv = matches.iter().find(|m| m.operation_name() == "move_block").expect("a drop offers move_block");
+                prop_assert_eq!(mv.resolved_params.get("parent_id"), Some(&text("block:drop-parent")));
+            }
+            if ctx.contains_key("id") && !ctx.contains_key(TREE_POSITION) {
+                for expected in ["indent", "outdent", "move_up", "move_down", "convert_block_to_page"] {
+                    prop_assert!(names.contains(&expected), "{expected} offered on a focused block: {names:?}");
+                }
+                let convert = matches.iter().find(|m| m.operation_name() == "convert_block_to_page").unwrap();
+                prop_assert_eq!(convert.resolved_params.get("target"), Some(&text("block:focused")));
+            }
         }
     }
 
@@ -272,13 +348,12 @@ mod tests {
                 param("field", TypeHint::String),
                 param("value", TypeHint::String),
             ],
-            vec![],
         )];
 
         let available: HashMap<String, Value> = [
-            ("id".into(), Value::String("block-1".into())),
-            ("field".into(), Value::String("content".into())),
-            ("value".into(), Value::String("hello".into())),
+            ("id".into(), text("block-1")),
+            ("field".into(), text("content")),
+            ("value".into(), text("hello")),
         ]
         .into();
 
@@ -300,11 +375,9 @@ mod tests {
                     },
                 ),
             ],
-            vec![],
         )];
 
-        let available: HashMap<String, Value> =
-            [("id".into(), Value::String("block-1".into()))].into();
+        let available: HashMap<String, Value> = [("id".into(), text("block-1"))].into();
 
         let matches = find_satisfiable(&ops, &available);
         assert_eq!(matches.len(), 1);
@@ -318,161 +391,18 @@ mod tests {
     }
 
     #[test]
-    fn intent_filtering_excludes_non_intent_ops() {
-        let move_op = make_op(
-            "move_block",
-            vec![
-                param("id", TypeHint::String),
-                param("parent_id", TypeHint::String),
-            ],
-            vec![ParamMapping {
-                from: "tree_position".into(),
-                provides: vec!["parent_id".into()],
-                defaults: HashMap::new(),
-            }],
-        );
-        let delete_op = make_op("delete", vec![param("id", TypeHint::String)], vec![]);
-
-        let ops = vec![move_op, delete_op];
-
-        // When tree_position is provided, delete should be filtered out
-        let available: HashMap<String, Value> = [
-            ("id".into(), Value::String("block-1".into())),
-            (
-                "tree_position".into(),
-                Value::Object(HashMap::from([(
-                    "parent_id".into(),
-                    Value::String("parent-1".into()),
-                )])),
-            ),
-        ]
-        .into();
-
-        let matches = find_satisfiable(&ops, &available);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].operation_name(), "move_block");
-    }
-
-    #[test]
-    fn no_intent_params_returns_all() {
-        let ops = vec![
-            make_op("set_field", vec![param("id", TypeHint::String)], vec![]),
-            make_op("delete", vec![param("id", TypeHint::String)], vec![]),
-        ];
-
-        let available: HashMap<String, Value> =
-            [("id".into(), Value::String("block-1".into()))].into();
-
-        let matches = find_satisfiable(&ops, &available);
-        assert_eq!(matches.len(), 2);
-    }
-
-    #[test]
-    fn universal_id_mapping_does_not_filter_out_plain_ops() {
-        // Bug (A) (GPUI dogfood 2026-07-20): `convert_block_to_page` maps its
-        // `target` param FROM the universal `id` column. `id` is present in
-        // every block's editor context, so the intent filter treated it as a
-        // gesture-intent source and dropped EVERY op without an `id` mapping —
-        // leaving the slash menu with only "Turn into page". The casualties are
-        // the REAL, macro-generated block ops
-        // (indent/outdent/move_up/move_down), which carry no `id` mapping.
-        // Intent filtering is meant for GESTURE params (tree_position, drop
-        // targets), never a universal column.
-        //
-        // (The fully-real registry↔menu correspondence — feeding the resolved
-        // block profile through `build_command_items` — lives in the holon-app
-        // tier, which can reach the real convert descriptor; here we lock the
-        // pure filter against the real block-op descriptors it wrongly
-        // dropped.)
-        let mut ops: Vec<OperationWiring> =
-            holon_core::__operations_block_operations::block_operations(
-                "block", "block", "block", "id",
-            )
-            .into_iter()
-            .map(|d| d.to_default_wiring())
-            .collect();
-        // The id-mapped op whose arrival regressed the menu (convert's shape:
-        // `target` mapped from the always-present `id`).
-        ops.push(make_op(
-            "convert_block_to_page",
-            vec![param("target", TypeHint::String)],
-            vec![ParamMapping {
-                from: "id".into(),
-                provides: vec!["target".into()],
-                defaults: HashMap::new(),
-            }],
-        ));
-
-        let ctx: HashMap<String, Value> = [("id".into(), Value::String("block-1".into()))].into();
-        let names: Vec<String> = find_satisfiable(&ops, &ctx)
-            .into_iter()
-            .map(|m| m.operation_name().to_string())
-            .collect();
-
-        for expected in ["indent", "outdent", "move_up", "move_down"] {
-            assert!(
-                names.iter().any(|n| n == expected),
-                "id-only block op {expected:?} must survive: a universal `id` \
-                 mapping must not collapse the menu to the id-mapped op. Got: {names:?}"
-            );
-        }
-        assert!(
-            names.iter().any(|n| n == "convert_block_to_page"),
-            "the id-mapped op itself must still resolve. Got: {names:?}"
-        );
-    }
-
-    #[test]
-    fn param_mapping_with_defaults() {
-        let ops = vec![make_op(
-            "create",
-            vec![
-                param("id", TypeHint::String),
-                param("parent_id", TypeHint::String),
-                param("predecessor", TypeHint::String),
-            ],
-            vec![ParamMapping {
-                from: "tree_position".into(),
-                provides: vec!["parent_id".into(), "predecessor".into()],
-                defaults: HashMap::from([("predecessor".into(), Value::String("__last__".into()))]),
-            }],
-        )];
-
-        let available: HashMap<String, Value> = [
-            ("id".into(), Value::String("new-block".into())),
-            (
-                "tree_position".into(),
-                Value::Object(HashMap::from([(
-                    "parent_id".into(),
-                    Value::String("parent-1".into()),
-                )])),
-            ),
-        ]
-        .into();
-
-        let matches = find_satisfiable(&ops, &available);
-        assert_eq!(matches.len(), 1);
-        assert!(matches[0].is_fully_satisfied());
-        assert_eq!(
-            matches[0].resolved_params["predecessor"],
-            Value::String("__last__".into())
-        );
-    }
-
-    #[test]
     fn sorted_by_satisfaction() {
-        let fully_satisfied = make_op("simple", vec![param("id", TypeHint::String)], vec![]);
+        let fully_satisfied = make_op("simple", vec![param("id", TypeHint::String)]);
         let partially_satisfied = make_op(
             "complex",
             vec![
                 param("id", TypeHint::String),
                 param("target", TypeHint::String),
             ],
-            vec![],
         );
 
         let ops = vec![partially_satisfied, fully_satisfied];
-        let available: HashMap<String, Value> = [("id".into(), Value::String("x".into()))].into();
+        let available: HashMap<String, Value> = [("id".into(), text("x"))].into();
 
         let matches = find_satisfiable(&ops, &available);
         assert_eq!(matches.len(), 2);

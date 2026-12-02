@@ -140,12 +140,14 @@ struct SecondIndentAuthority;
 #[async_trait::async_trait]
 impl holon_core::OperationProvider for SecondIndentAuthority {
     fn operations(&self) -> Vec<holon_api::OperationDescriptor> {
-        let block_ref = |name: &str, description: &str| holon_api::OperationParam {
-            name: name.to_string(),
-            type_hint: holon_api::TypeHint::EntityId {
-                entity_name: EntityName::new("block"),
-            },
-            description: description.to_string(),
+        let block_ref = |name: &str, description: &str| {
+            holon_api::OperationParam::from_hint(
+                name.to_string(),
+                holon_api::TypeHint::EntityId {
+                    entity_name: EntityName::new("block"),
+                },
+                description.to_string(),
+            )
         };
         vec![holon_api::OperationDescriptor {
             entity_name: "block".into(),
@@ -162,7 +164,6 @@ impl holon_core::OperationProvider for SecondIndentAuthority {
             required_params: vec![block_ref("after_id", "The sibling it lands under")],
             optional_params: vec![],
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
