@@ -251,6 +251,28 @@ collectors and op buttons as renderers of the one ask model. The
 implementation sub-issues #1656, #1657, #1658, #1659, #1660 and #1661 in
 holon-space/holon-work find the instances in the code.
 
+- The `#[menu_exposure(...)]` marks go after stage 1.
+- Hand-built production descriptors become macro-declared operations: the
+  navigation operations go back, go forward and go home, `cycle_task_state`,
+  `convert_block_to_page` and the CRUD `delete`. Their membership is derived
+  (UT1), and role types replace their hand bindings (UT3). For
+  `convert_block_to_page`, the subject rule replaces the hand mapping from `id`
+  to `target`.
+- The `region` of the navigation bar operations becomes a context role of the
+  bar.
+- The action-bar filter is derived from membership plus the order rule
+  (section 6).
+- Tests that build a `SurfaceSet` literal build their descriptor through the
+  derived path.
+- The share-UI deletion removes only share UI: share and accept start from the
+  general surfaces (OPSURF15), and the tests of the share and accept dispatch
+  go with it. Toasts, banners, undo and redo, and the settings and theme UI
+  are app-wide and stay. `ShareUiState` and `render_overlays` lose only their
+  share part.
+- The device-key bar can become the confirm surface of `replaces_device_key`.
+- The Flutter param providers follow the same rule where a Flutter frontend
+  exists.
+
 ## Rulings on the former open questions
 
 - **OPSURF10 — placement picker.** A deliberate placement (a drop or the
