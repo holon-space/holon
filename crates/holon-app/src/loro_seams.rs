@@ -108,7 +108,7 @@ impl LoroBlockReader {
         out: &'a mut Vec<Block>,
     ) -> Pin<Box<dyn Future<Output = AnyhowResult<()>> + Send + 'a>> {
         Box::pin(async move {
-            let child_ids = self.backend.list_children(parent.as_str()).await?;
+            let child_ids = self.backend.list_row_children(parent.as_str()).await?;
             let children = self.backend.get_blocks(child_ids).await?;
             for child in children {
                 if child.is_page() {
@@ -149,7 +149,7 @@ impl BlockReader for LoroBlockReader {
         // The Loro tree is the write authority (no matview/`block_raw` split);
         // a direct node read is the authoritative O(1) point lookup used by the
         // org-writeback incremental cache's per-edit refresh.
-        match self.backend.get_block(id.as_str()).await {
+        match self.backend.get_row_block(id.as_str()).await {
             Ok(block) => Ok(Some(block)),
             Err(holon_api::ApiError::BlockNotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -245,7 +245,7 @@ impl DocumentManager for LoroDocumentManager {
         parent_id: &EntityUri,
         title: &str,
     ) -> AnyhowResult<Option<Block>> {
-        let child_ids = self.backend.list_children(parent_id.as_str()).await?;
+        let child_ids = self.backend.list_row_children(parent_id.as_str()).await?;
         let children = self.backend.get_blocks(child_ids).await?;
         holon_filesystem::page_at_position(&children, parent_id, title)
     }
@@ -357,17 +357,21 @@ impl LoroBlockOrdering {
     async fn children_uris(&self, parent_id: &EntityUri) -> BlockOrderingResult<Vec<EntityUri>> {
         let ids = self
             .backend
-            .list_children(parent_id.as_str())
+            .list_row_children(parent_id.as_str())
             .await
             .map_err(boxed)?;
-        // ALLOW(entity_uri_from_raw): ids from backend.list_children()
+        // ALLOW(entity_uri_from_raw): ids from backend.list_row_children()
         // (Vec<String> Loro output)
         Ok(ids.iter().map(|s| EntityUri::from_raw(s)).collect())
     }
 
     /// The block's parent uri, or `None` when it has no block parent (root).
     async fn parent_of(&self, id: &EntityUri) -> BlockOrderingResult<Option<EntityUri>> {
-        let block = self.backend.get_block(id.as_str()).await.map_err(boxed)?;
+        let block = self
+            .backend
+            .get_row_block(id.as_str())
+            .await
+            .map_err(boxed)?;
         let parent = block.parent_id;
         if parent == EntityUri::no_parent() {
             Ok(None)

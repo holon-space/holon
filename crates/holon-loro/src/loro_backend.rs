@@ -2198,14 +2198,50 @@ fn collect_shared_tree_blocks(
     }
 }
 
-/// Project the live members of `tree_ids` out of `tree`. Tombstoned ids are
-/// skipped: a caller naming a deleted block asked for what is no longer there.
-fn read_live_nodes(tree: &loro::LoroTree, tree_ids: &[loro::TreeID]) -> Vec<Block> {
-    tree_ids
-        .iter()
-        .filter(|tid| is_node_alive(tree, **tid))
-        .map(|tid| read_block_from_tree(tree, *tid, get_node_parent(tree, *tid)))
-        .collect()
+/// `block`, read from `node`, as its row: a block-share mount carries the
+/// fields of the row it projects as.
+fn as_row(tree: &loro::LoroTree, node: loro::TreeID, mut block: Block) -> anyhow::Result<Block> {
+    if let Some(info) = read_mount_info(tree, node)?
+        && mount_is_block_share(&info)?
+    {
+        crate::shared_tree::fill_block_share_mount_row(&mut block, info.shared_tree_id.as_str());
+    }
+    Ok(block)
+}
+
+/// Read each live `(slot, node)` of one doc into `out[slot]`. A tombstoned
+/// node stays `None`: a caller naming a deleted block asked for what is no
+/// longer there.
+fn read_alive_into(
+    doc: &LoroDocument,
+    nodes: &[(usize, loro::TreeID)],
+    out: &mut [Option<Block>],
+) -> Result<(), ApiError> {
+    let read = doc
+        .with_read(|doc| {
+            let tree = doc.get_tree(TREE_NAME);
+            nodes
+                .iter()
+                .map(|&(_, tid)| {
+                    is_node_alive(&tree, tid)
+                        .then(|| {
+                            as_row(
+                                &tree,
+                                tid,
+                                read_block_from_tree(&tree, tid, get_node_parent(&tree, tid)),
+                            )
+                        })
+                        .transpose()
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to get blocks: {e:#}"),
+        })?;
+    for (&(slot, _), block) in nodes.iter().zip(read) {
+        out[slot] = block;
+    }
+    Ok(())
 }
 
 /// One sibling level of a tree: the settled children's block uris. A half-born
@@ -2877,8 +2913,8 @@ impl LoroBackend {
     }
 
     /// Is the resolved node a mount node (a pointer into a shared subtree)?
-    /// Mounts are not editable content — deleting/moving/editing one is an
-    /// unshare concern, not a block edit — so writers reject them.
+    /// Mounts are not editable content — editing or deleting one is an unshare
+    /// concern; moving it is placement — so content writers reject them.
     fn target_is_mount(&self, target: &WriteTarget) -> Result<bool, ApiError> {
         match target {
             WriteTarget::Global(tree_id) => self
@@ -3240,12 +3276,12 @@ impl LoroBackend {
 
     /// The node a structural move of `id` relocates, and the uri that node
     /// answers to in its own doc: `id` itself, or — for a page-share root — the
-    /// mount that places it.
+    /// mount that places it. A mount itself moves: moving it is placement.
     async fn resolve_move_subject(
         &self,
         id: &EntityUri,
     ) -> Result<(WriteTarget, EntityUri), ApiError> {
-        let target = self.resolve_write_target_checked(id.as_str()).await?;
+        let target = self.resolve_write_target(id.as_str()).await?;
         match self.placement_mount(&target)? {
             Some(mount) => {
                 let (_, mount_uri) = self.mount_placement(mount)?;
@@ -5124,6 +5160,248 @@ impl ChangeNotifications<Block> for LoroBackend {
 
 // -- CoreOperations --
 
+impl LoroBackend {
+    /// `parent_id`'s children in the rows' tree, the tree the SQL `block` rows
+    /// and every write-authority reader see: a block-share mount is listed as
+    /// itself and lists its shared root; a page-share mount stands for its
+    /// page. Structural ops read [`Self::list_children_through_mount`].
+    pub async fn list_row_children(&self, parent_id: &str) -> Result<Vec<String>, ApiError> {
+        self.list_children_as(parent_id, MountRead::Rows).await
+    }
+
+    /// `parent_id`'s children with every mount read THROUGH: a mount answers
+    /// its shared root's children, and a page lists a mounted share's root in
+    /// the mount's place. For structural ops, which write into the shared doc
+    /// the mount routes to; other readers use [`Self::list_row_children`].
+    pub async fn list_children_through_mount(
+        &self,
+        parent_id: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        self.list_children_as(parent_id, MountRead::Through).await
+    }
+
+    /// The block `id` as its SQL row: a block-share root hangs under its
+    /// mount, a block inside a share carries the share's id, and a
+    /// block-share mount carries its row's fields.
+    pub async fn get_row_block(&self, id: &str) -> Result<Block, ApiError> {
+        let mut block = self.get_block(id).await?;
+        if let Some(mount) = self.block_share_mount_of(id).await? {
+            block.parent_id = mount;
+        }
+        let tid = match self.resolve_write_target(id).await? {
+            WriteTarget::Global(tid) => tid,
+            WriteTarget::Shared { shared_tree_id, .. } => {
+                crate::shared_tree::stamp_shared_row(&mut block, shared_tree_id.as_str());
+                return Ok(block);
+            }
+            WriteTarget::Layout(_) => return Ok(block),
+        };
+        self.collab_doc
+            .with_read(|doc| as_row(&doc.get_tree(TREE_NAME), tid, block))
+            .map_err(|e| ApiError::InternalError {
+                message: format!("get_row_block({id}): {e:#}"),
+            })
+    }
+
+    /// The mount of the block share whose root is `id`; `None` for any other
+    /// block.
+    async fn block_share_mount_of(&self, id: &str) -> Result<Option<EntityUri>, ApiError> {
+        let WriteTarget::Shared {
+            shared_tree_id,
+            doc,
+            tree_id,
+        } = self.resolve_write_target(id).await?
+        else {
+            return Ok(None);
+        };
+        if get_node_parent(&doc.get_tree(TREE_NAME), tree_id).is_some() {
+            return Ok(None);
+        }
+        self.collab_doc
+            .with_read(|global| {
+                let tree = global.get_tree(TREE_NAME);
+                let Some(mount) = crate::shared_tree::find_mount_node(&tree, &shared_tree_id)
+                else {
+                    return Ok(None);
+                };
+                let info = read_mount_info(&tree, mount)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mount {mount:?} of shared tree {shared_tree_id} has no mount record"
+                    )
+                })?;
+                Ok(match mount_is_block_share(&info)? {
+                    true => Some(block_uri_from_meta(&tree.get_meta(mount)?, mount)),
+                    false => None,
+                })
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("block_share_mount_of({id}): {e:#}"),
+            })
+    }
+
+    async fn list_children_as(
+        &self,
+        parent_id: &str,
+        at_mount: MountRead,
+    ) -> Result<Vec<String>, ApiError> {
+        let shared_trees = self.shared_trees.clone();
+
+        // Read through, the mount stands in for the shared root, so ITS
+        // children are the shared root's children: the write path reads the
+        // mount id that way (`route_through_mount`).
+        let mount_route = match self.resolve_to_tree_id(parent_id).await {
+            Some(tree_id) => {
+                // ALLOW(entity_uri_from_raw): id/parent_id &str backend API
+                // param
+                let parent_uri = EntityUri::from_raw(parent_id);
+                self.route_through_mount(&parent_uri, tree_id)?
+                    .map(|route| (route, tree_id))
+            }
+            None => None,
+        };
+        if let Some((route, mount)) = mount_route {
+            let ParentWriteTarget::Shared { doc, .. } = route.target else {
+                unreachable!("route_through_mount only ever resolves to a shared doc");
+            };
+            if at_mount == MountRead::Rows && self.is_block_share_mount(mount)? {
+                return shared_roots(&doc, parent_id).map_err(|e| ApiError::InternalError {
+                    message: format!("list the shared root under mount {parent_id}: {e:#}"),
+                });
+            }
+            let shared_root =
+                uri_to_tree_id(&route.parent).expect("mount info carries the shared root's TreeID");
+            return self.children_in_doc(&doc, shared_root, parent_id);
+        }
+
+        // A parent inside a shared subtree lives in that share's doc, not in
+        // the global tree it was pruned from. Reading its children from the
+        // global tree finds nothing — and `delete_subtree` / `move_block` walk
+        // children, so an unrouted read makes every structural op on shared
+        // content fail.
+        if let Some(WriteTarget::Layout(tree_id)) = self.resolve_layout(parent_id) {
+            return self.children_in_layout(tree_id, parent_id);
+        }
+
+        if let Some((doc, tree_id)) = self.shared_read_target(parent_id).await? {
+            return self.children_in_doc(&doc, tree_id, parent_id);
+        }
+
+        self.collab_doc
+            .with_read(|doc| {
+                let tree = doc.get_tree(TREE_NAME);
+
+                // ALLOW(entity_uri_from_raw): id/parent_id &str backend API
+                // param (accepts both id formats)
+                let parent_uri = EntityUri::from_raw(parent_id);
+                // `Ok(None)` ⇒ no_parent/sentinel ⇒ the tree roots.
+                let children_tids = match resolve_parent_tree_id(doc, &parent_uri)? {
+                    None => tree.roots(),
+                    Some(tree_id) => tree.children(tree_id).unwrap_or_default(),
+                };
+
+                let mut result = Vec::new();
+                for tid in &children_tids {
+                    if at_mount == MountRead::Rows
+                        && is_mount_node(&tree, *tid)
+                        && scan_mount_info(&tree, *tid).is_none()
+                    {
+                        anyhow::bail!(
+                            "mount node {tid:?} under {parent_id} has no readable mount record, so \
+                             its shared tree is unknown"
+                        );
+                    }
+                    if is_mount_node(&tree, *tid)
+                        && let (Some(store), Some(info)) =
+                            (&shared_trees, scan_mount_info(&tree, *tid))
+                        && (at_mount == MountRead::Through || !mount_is_block_share(&info)?)
+                        && let Some(shared_doc) = store.get_shared_doc(&info.shared_tree_id)
+                    {
+                        let shared_tree = shared_doc.get_tree(TREE_NAME);
+                        for shared_root in shared_tree.roots() {
+                            let sid = match classify(&shared_tree, shared_root) {
+                                LiveNode::Settled(sid) => sid,
+                                LiveNode::HalfBorn => {
+                                    warn_half_born("list_children", shared_root, parent_id);
+                                    continue;
+                                }
+                                LiveNode::MetaUnreadable => {
+                                    return Err(anyhow::anyhow!(
+                                        "shared tree root {shared_root:?} has no readable meta"
+                                    ));
+                                }
+                            };
+                            result.push(EntityUri::block(&sid).to_string());
+                        }
+                        continue;
+                    }
+                    // A half-born child is withheld, never an `Err`: callers
+                    // poll `children` until the ids they expect appear, so
+                    // absence is recoverable while an error aborts their
+                    // ingest. Withholding it also withholds its subtree — this
+                    // answer is one sibling level, and a caller that descends
+                    // does so through an id it never received.
+                    let sid = match classify(&tree, *tid) {
+                        LiveNode::Settled(sid) => sid,
+                        LiveNode::HalfBorn => {
+                            warn_half_born("list_children", *tid, parent_id);
+                            continue;
+                        }
+                        LiveNode::MetaUnreadable => {
+                            return Err(anyhow::anyhow!("child {tid:?} has no readable meta"));
+                        }
+                    };
+                    result.push(EntityUri::block(&sid).to_string());
+                }
+                Ok(result)
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to list children: {}", e),
+            })
+    }
+    fn is_block_share_mount(&self, mount: loro::TreeID) -> Result<bool, ApiError> {
+        self.collab_doc
+            .with_read(|doc| {
+                let tree = doc.get_tree(TREE_NAME);
+                let info = read_mount_info(&tree, mount)?
+                    .ok_or_else(|| anyhow::anyhow!("mount {mount:?} has no mount record"))?;
+                mount_is_block_share(&info)
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("is_block_share_mount({mount:?}): {e:#}"),
+            })
+    }
+}
+
+/// How a children read answers a share mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MountRead {
+    /// The rows' tree: [`LoroBackend::list_row_children`].
+    Rows,
+    /// Through the mount: [`LoroBackend::list_children_through_mount`].
+    Through,
+}
+
+fn mount_is_block_share(info: &crate::shared_tree::MountInfo) -> anyhow::Result<bool> {
+    Ok(matches!(info.kind()?, crate::shared_tree::ShareKind::Block))
+}
+
+/// The settled roots of a shared doc, as `block:` uris; `parent_id` names the
+/// reader in the half-born warning.
+fn shared_roots(doc: &loro::LoroDoc, parent_id: &str) -> anyhow::Result<Vec<String>> {
+    let tree = doc.get_tree(TREE_NAME);
+    let mut out = Vec::new();
+    for root in tree.roots() {
+        match classify(&tree, root) {
+            LiveNode::Settled(sid) => out.push(EntityUri::block(&sid).to_string()),
+            LiveNode::HalfBorn => warn_half_born("list_children", root, parent_id),
+            LiveNode::MetaUnreadable => {
+                anyhow::bail!("shared tree root {root:?} has no readable meta")
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[async_trait]
 impl CoreOperations for LoroBackend {
     async fn get_block(&self, id: &str) -> Result<Block, ApiError> {
@@ -5215,104 +5493,7 @@ impl CoreOperations for LoroBackend {
     }
 
     async fn list_children(&self, parent_id: &str) -> Result<Vec<String>, ApiError> {
-        let shared_trees = self.shared_trees.clone();
-
-        // The mount stands in for the shared root, so ITS children are the
-        // shared root's children. The write path already reads the mount id
-        // that way (`route_through_mount`); a read that answered "no children"
-        // would make the two sides disagree about what the mount id means.
-        let mount_route = match self.resolve_to_tree_id(parent_id).await {
-            Some(tree_id) => {
-                // ALLOW(entity_uri_from_raw): id/parent_id &str backend API
-                // param
-                let parent_uri = EntityUri::from_raw(parent_id);
-                self.route_through_mount(&parent_uri, tree_id)?
-            }
-            None => None,
-        };
-        if let Some(route) = mount_route {
-            let ParentWriteTarget::Shared { doc, .. } = route.target else {
-                unreachable!("route_through_mount only ever resolves to a shared doc");
-            };
-            let shared_root =
-                uri_to_tree_id(&route.parent).expect("mount info carries the shared root's TreeID");
-            return self.children_in_doc(&doc, shared_root, parent_id);
-        }
-
-        // A parent inside a shared subtree lives in that share's doc, not in
-        // the global tree it was pruned from. Reading its children from the
-        // global tree finds nothing — and `delete_subtree` / `move_block` walk
-        // children, so an unrouted read makes every structural op on shared
-        // content fail.
-        if let Some(WriteTarget::Layout(tree_id)) = self.resolve_layout(parent_id) {
-            return self.children_in_layout(tree_id, parent_id);
-        }
-
-        if let Some((doc, tree_id)) = self.shared_read_target(parent_id).await? {
-            return self.children_in_doc(&doc, tree_id, parent_id);
-        }
-
-        self.collab_doc
-            .with_read(|doc| {
-                let tree = doc.get_tree(TREE_NAME);
-
-                // ALLOW(entity_uri_from_raw): id/parent_id &str backend API
-                // param (accepts both id formats)
-                let parent_uri = EntityUri::from_raw(parent_id);
-                // `Ok(None)` ⇒ no_parent/sentinel ⇒ the tree roots.
-                let children_tids = match resolve_parent_tree_id(doc, &parent_uri)? {
-                    None => tree.roots(),
-                    Some(tree_id) => tree.children(tree_id).unwrap_or_default(),
-                };
-
-                let mut result = Vec::new();
-                for tid in &children_tids {
-                    if is_mount_node(&tree, *tid)
-                        && let (Some(store), Some(info)) =
-                            (&shared_trees, scan_mount_info(&tree, *tid))
-                        && let Some(shared_doc) = store.get_shared_doc(&info.shared_tree_id)
-                    {
-                        let shared_tree = shared_doc.get_tree(TREE_NAME);
-                        for shared_root in shared_tree.roots() {
-                            let sid = match classify(&shared_tree, shared_root) {
-                                LiveNode::Settled(sid) => sid,
-                                LiveNode::HalfBorn => {
-                                    warn_half_born("list_children", shared_root, parent_id);
-                                    continue;
-                                }
-                                LiveNode::MetaUnreadable => {
-                                    return Err(anyhow::anyhow!(
-                                        "shared tree root {shared_root:?} has no readable meta"
-                                    ));
-                                }
-                            };
-                            result.push(EntityUri::block(&sid).to_string());
-                        }
-                        continue;
-                    }
-                    // A half-born child is withheld, never an `Err`: callers
-                    // poll `children` until the ids they expect appear, so
-                    // absence is recoverable while an error aborts their
-                    // ingest. Withholding it also withholds its subtree — this
-                    // answer is one sibling level, and a caller that descends
-                    // does so through an id it never received.
-                    let sid = match classify(&tree, *tid) {
-                        LiveNode::Settled(sid) => sid,
-                        LiveNode::HalfBorn => {
-                            warn_half_born("list_children", *tid, parent_id);
-                            continue;
-                        }
-                        LiveNode::MetaUnreadable => {
-                            return Err(anyhow::anyhow!("child {tid:?} has no readable meta"));
-                        }
-                    };
-                    result.push(EntityUri::block(&sid).to_string());
-                }
-                Ok(result)
-            })
-            .map_err(|e| ApiError::InternalError {
-                message: format!("Failed to list children: {}", e),
-            })
+        self.list_children_through_mount(parent_id).await
     }
 
     async fn create_block(
@@ -5508,42 +5689,34 @@ impl CoreOperations for LoroBackend {
         Ok(())
     }
 
+    /// The blocks of `ids` as their rows, in input order: a block-share mount
+    /// carries its row's fields. A block inside a shared doc reads through
+    /// [`Self::get_block`] and carries the share's id; an id no doc holds is
+    /// an error; a tombstoned block is left out.
     async fn get_blocks(&self, ids: Vec<String>) -> Result<Vec<Block>, ApiError> {
-        let mut tree_ids = Vec::with_capacity(ids.len());
-        let mut layout_tree_ids = Vec::new();
-        for id in &ids {
-            match self.resolve_layout(id) {
-                Some(WriteTarget::Layout(tid)) => layout_tree_ids.push(tid),
-                _ => {
-                    if let Some(tid) = self.resolve_to_tree_id(id).await {
-                        tree_ids.push(tid);
-                    }
-                }
+        let mut global = Vec::new();
+        let mut layout = Vec::new();
+        let mut shared = Vec::new();
+        for (at, id) in ids.iter().enumerate() {
+            match self.resolve_write_target(id).await? {
+                WriteTarget::Global(tid) => global.push((at, tid)),
+                WriteTarget::Layout(tid) => layout.push((at, tid)),
+                WriteTarget::Shared { shared_tree_id, .. } => shared.push((at, shared_tree_id)),
             }
         }
-        let mut layout_blocks = if layout_tree_ids.is_empty() {
-            Vec::new()
-        } else {
-            self.layout_doc()
-                .with_read(|doc| {
-                    let tree = doc.get_tree(TREE_NAME);
-                    Ok(read_live_nodes(&tree, &layout_tree_ids))
-                })
-                .map_err(|e| ApiError::InternalError {
-                    message: format!("Failed to get layout blocks: {e:#}"),
-                })?
-        };
-        let mut global_blocks = self
-            .collab_doc
-            .with_read(|doc| {
-                let tree = doc.get_tree(TREE_NAME);
-                Ok(read_live_nodes(&tree, &tree_ids))
-            })
-            .map_err(|e| ApiError::InternalError {
-                message: format!("Failed to get blocks: {}", e),
-            })?;
-        global_blocks.append(&mut layout_blocks);
-        Ok(global_blocks)
+        let mut out: Vec<Option<Block>> = vec![None; ids.len()];
+        if !global.is_empty() {
+            read_alive_into(&self.collab_doc, &global, &mut out)?;
+        }
+        if !layout.is_empty() {
+            read_alive_into(self.layout_doc(), &layout, &mut out)?;
+        }
+        for (at, shared_tree_id) in shared {
+            let mut block = self.get_block(&ids[at]).await?;
+            crate::shared_tree::stamp_shared_row(&mut block, shared_tree_id.as_str());
+            out[at] = Some(block);
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     async fn create_blocks(&self, blocks: Vec<NewBlock>) -> Result<Vec<Block>, ApiError> {
