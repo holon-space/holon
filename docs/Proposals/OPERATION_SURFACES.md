@@ -25,40 +25,27 @@ Constraints:
 
 ## Current state (what this replaces)
 
-Line numbers refer to the base commit 7fc32bbd.
-
-- `MenuExposure` on every `OperationDescriptor` decides membership per surface:
-  `Listed { SurfaceSet { slash_menu, action_bar } }`, `PickerBacked` or
-  `NotListed { … }` (crates/holon-api/src/render_types.rs:213, :222, :226,
-  :230, :238). A missing mark is `NotListed(ProviderDefault)`: hidden
-  everywhere (crates/holon-api/src/render_types.rs:290; macro sites
-  crates/holon-macros/src/operations_trait.rs:2137,2142).
-- The mobile action bar shows only ops marked `action_bar`
-  (crates/holon-frontend/src/value_fns/ops_of.rs:58-71,108).
+- A hand-set `MenuExposure` mark on every `OperationDescriptor` decides which
+  surface shows an operation: `Listed { SurfaceSet { slash_menu, action_bar } }`,
+  `PickerBacked` or `NotListed { … }`. An operation without a mark is
+  `NotListed(ProviderDefault)`: it is hidden on every surface.
+- The mobile action bar shows only the operations marked `action_bar`.
 - Two separate collectors fill missing arguments: the slash-menu entity
-  search (crates/holon-frontend/src/command_provider.rs:620) and the GPUI
-  `ParamCollector` (crates/holon-frontend/src/param_collection.rs:65). The
-  Flutter gesture param providers of
+  search and the GPUI `ParamCollector`. The Flutter gesture param providers of
   [GESTURE_PARAM_PROVIDERS.md](GESTURE_PARAM_PROVIDERS.md) are not in this
-  repository (no frontends/flutter directory on 7fc32bbd:
-  `git ls-tree 7fc32bbd frontends/`).
+  repository.
 - The context fills parameters by NAME (`ParamMapping { from, provides }`,
-  crates/holon-api/src/render_types.rs:689; `find_operations` in
-  crates/holon-core/src/traits.rs:124-141).
+  read by `find_operations`).
 - The macro erases `String`, `Value`, `DateTime` and `StorageEntity` into
-  `TypeHint::String` (crates/holon-macros/src/operations_trait.rs:2064-2083),
-  so a closed set such as the share `retention` cannot offer its choices. The
-  parser accepts only "none" today; it refuses "full" and "since"
-  (crates/holon-loro/src/loro_share_backend.rs:1745), while the enum
-  `HistoryRetention` still has `Full`, `Since` and `None`
-  (crates/holon-loro/src/shared_tree.rs:233).
-- Share operations are hidden: they carry no mark
-  (crates/holon-loro/src/loro_share_backend.rs:205-239); the desktop reaches
-  them through hand-made UI (frontends/gpui/src/share_ui.rs:312).
-- Irreversible deletes are on the slash menu without a confirm step
-  (crates/holon-core/src/traits.rs:2858,2866).
+  `TypeHint::String`, so a closed set such as the share `retention` cannot
+  offer its choices. The parser accepts only "none" today; it refuses "full"
+  and "since", while the enum `HistoryRetention` still has `Full`, `Since` and
+  `None`.
+- Share operations are hidden because they carry no mark; the desktop reaches
+  them through a hand-made share UI.
+- Irreversible deletes are on the slash menu without a confirm step.
 - Irreversibility is known only after the run (`UndoAction::DeclaredIrreversible`
-  in the result, crates/holon-core/src/traits.rs:302).
+  in the result).
 
 ## Model
 
@@ -74,8 +61,7 @@ An operation is on a general surface when both hold:
 - every argument the context does not give can be entered on this surface.
 
 Parameter types alone cannot decide membership: the internal CRUD operations
-(crates/holon-core/src/type_write_rule.rs:420,440,494,533, marked
-`internal()`) take the same parameter types as user operations. So the first
+(marked `internal()`) take the same parameter types as user operations. So the first
 condition is needed.
 
 A surface decides only ORDER and DENSITY (section 6), never membership.
@@ -254,149 +240,16 @@ guard, evaluated per candidate.
 | Query / search over operations (command palette) | works | the derived descriptor carries name, entry kinds and roles | section 7 |
 | Internal sync step | not offered | system-only source → `Unfillable` on every surface | section 3 |
 
-## Every instance of the old rule (keep, derive, delete)
+## Mechanisms this design removes and keeps
 
-- `#[menu_exposure(...)]` marks in crates/holon-core/src/traits.rs and the
-  macro sites (crates/holon-macros/src/attr_parser.rs, lib.rs,
-  operations_trait.rs): DELETE after stage 1; membership is derived.
-- `MenuExposure`, `SurfaceSet`, `NonMenuSurface` in
-  crates/holon-api/src/render_types.rs: DELETE; their fail-closed property
-  moves to the entry-kind trait bound.
-- Hand-built `OperationDescriptor`s in PRODUCTION code. Each one decides
-  membership per surface by hand, and some bind parameters by hand. DERIVE:
-  each becomes a macro-declared operation, its membership derived (UT1), its
-  hand bindings replaced by role types (UT3):
-  - crates/holon/src/navigation/provider.rs:163,196,229 (go back, go
-    forward, go home: action bar only, `region` bound by
-    hand; the region becomes a context role of the bar);
-  - crates/holon/src/core/sql_operation_provider.rs:3274 (`cycle_task_state`);
-  - crates/holon/src/api/operation_engine.rs:3795 (`convert_block_to_page`,
-    hand `ParamMapping` from `id` to `target`; the subject rule replaces it);
-  - crates/holon-core/src/type_write_rule.rs:467 (`crud_descriptors`, the
-    CRUD `delete`), and its `menu_exposure: internal()` marks at :420, :440,
-    :494, :533 (internal CRUD ops are not user actions, UT1).
-- Hand-built `SurfaceSet` literals in TESTS: DELETE with the type; each test
-  builds its descriptor through the derived path:
-  crates/holon-frontend/src/command_provider.rs:654,868,
-  crates/holon-frontend/src/focus_path.rs:1436,1530,
-  crates/holon-frontend/src/input_trigger.rs:401,
-  crates/holon-frontend/src/reactive_view_model.rs:2591,
-  crates/holon-integration-tests/src/pbt/reference_domain_state.rs:358,
-  crates/holon/tests/e2e_backend_engine_test.rs:146,
-  frontends/gpui/tests/popup_row_click_windowed.rs:65,
-  frontends/gpui/tests/slash_command_text_hidden_windowed.rs:59.
-- The macro's own `SurfaceSet` emission
-  (crates/holon-macros/src/operations_trait.rs:2137,2142): DELETE with the type.
-- The action-bar filter in crates/holon-frontend/src/value_fns/ops_of.rs:
-  DERIVE from membership plus the order rule.
-- `ParamMapping`: DELETE; role types replace it.
-- `TransitionDescriptor.irreversible` and `user_gesture_only_ops`: DELETE;
-  consent plans and gesture-only types replace them.
-- frontends/gpui/src/share_ui.rs, classified by item (line numbers on
-  7fc32bbd). The module holds share UI and app-wide UI:
-  - Share UI, DELETE; the general surfaces render share (OPSURF15, UT5):
-    `dispatch_share` (:980), `dispatch_accept` (:1035), `ShareTrigger` (:608),
-    `ShareTicket` (:71; the result becomes `Secret<ShareTicket>`), and in
-    `ShareUiState` (:312) the fields `share_modal`, `show_accept_modal`,
-    `share_error`, `accept_error` with `open_share`, `open_accept`,
-    `close_share`, `close_accept`, plus the share and accept modals that
-    `render_overlays` (:1289) draws.
-  - Toasts, KEEP (app-wide; not share UI): `DegradedToast` (:186),
-    `ToastDetail` (:124), `ToastKind` (:212), `LocalToastKind` (:223),
-    `DegradedToastSink` (:636), `NotifyShareUi` (:595), `toast_message`
-    (:2315), `DEGRADED_TOAST_STACK` (:2403), `TOAST_LINE` (:2409),
-    `PREVIOUS_RUN_TOAST` (:2415), and the toast part of `ShareUiState` and
-    `render_overlays`.
-  - Bridges, KEEP: `spawn_degraded_bus_bridge` (:681),
-    `spawn_op_failure_toast_bridge` (:768), `PendingWritesGlobal` (:811),
-    `spawn_pending_writes_bridge` (:819), `dispatch_approve` (:911).
-  - Undo and redo, KEEP: `dispatch_undo` (:1228), `dispatch_redo` (:1252).
-  - Banners, KEEP: `render_deferred_reimport_bar` (:1400),
-    `DEFERRED_REIMPORT_BANNER` (:1494), `DEFERRED_REIMPORT_RETRY` (:1495),
-    `dispatch_retry_reimport` (:1690), `QuarantineEvent` (:306),
-    `render_device_key_bar` (:1563) (the device-key bar can become the
-    confirm surface of `replaces_device_key`).
-  - Settings and theme, KEEP: `OpenSettings` (:599), `open_settings_id`
-    (:2418), `OverlayTheme` (:1279).
-  - `ShareUiState` and `render_overlays` are in both classes: their share part
-    goes, the rest stays. A hit that uses them is classified by the part it
-    uses.
-  - Every `share_ui` hit of the contract Shape command outside share_ui.rs,
-    by the item it uses. DELETE hits use a share item (or the `ShareUiState`
-    share fields); they go with it, and share starts from the general surfaces:
-    - frontends/gpui/src/lib.rs:1607,1624,3435,3440,3443,3447 (:1607 and
-      :1624 are the accept-ticket toggle that opens the accept modal; :3435 to
-      :3447 install `ShareTrigger` with `dispatch_share`);
-    - frontends/gpui/src/views/editor_view.rs:39 (`ShareTrigger`, used by the
-      block right-click share entry at :235);
-    - frontends/gpui/src/search_ui.rs:233 (a comment that names
-      `dispatch_share`);
-    - frontends/gpui/tests/settle_waits_for_one_shot_dispatches_windowed.rs:33,37
-      (`dispatch_accept`, `dispatch_share`; the share and accept cases at :167
-      and :179 go with them).
-  - KEEP hits use a KEEP item, the module, or the `ShareUiState` entity for
-    its toast, banner, undo/redo or overlay part:
-    - frontends/gpui/src/lib.rs:31,129,414,965,967,968,1703,1708,1712,1725,1730,1734,1747,1752,1756,1769,1774,1778,1853,1860,1861,1865,1872,1873,1877,1927,1929,1934,1936,1937,2369,2370,2925,2954,3011,3012,3019,3020,3021,3113,3168,3177,3181,3192,3201,3205,3355,3358,3360,3365,3378,3380,3393,3395,3396,3418,3419,3422;
-    - frontends/gpui/src/main.rs:248;
-    - frontends/gpui/src/render/builders/input_box.rs:197,198,199,200;
-    - frontends/gpui/src/render/builders/pref_field.rs:53,54,55,56;
-    - frontends/gpui/src/search_ui.rs:9;
-    - frontends/gpui/src/views/editor_view.rs:219,220,221,222,1723,1724,1725,1726,2149,2150,2151,2152,2196,2197,2198,2199;
-    - frontends/gpui/tests/banner_conditions_draw_as_toasts_windowed.rs:24;
-    - frontends/gpui/tests/degraded_bus_bridge_windowed.rs:8;
-    - frontends/gpui/tests/input_box_windowed.rs:570,573,590,925,928;
-    - frontends/gpui/tests/pairing_deferred_reimport_windowed.rs:39,40,41;
-    - frontends/gpui/tests/pairing_toast_fits_the_window_windowed.rs:8,30,43;
-    - frontends/gpui/tests/panic_records_seen_after_a_drawn_frame_windowed.rs:42,43,44;
-    - frontends/gpui/tests/refusal_toasts_reach_the_user_windowed.rs:33,55,109,185,201;
-    - frontends/gpui/tests/settle_waits_for_condition_bridge_windowed.rs:33,34;
-    - frontends/gpui/tests/settle_waits_for_one_shot_dispatches_windowed.rs:32,34,35,36,38;
-    - frontends/gpui/tests/toast_stack_order_windowed.rs:43;
-    - frontends/gpui/tests/undo_redo_keybinding.rs:11,27,30.
-- `op_button`, classified by file. All KEEP: the button fires one operation
-  and shows the asks from the one ask model.
-  - The renderers: crates/holon-frontend/src/shadow_builders/op_button.rs:19
-    and frontends/gpui/src/render/builders/op_button.rs:71 with `OP_ICONS`
-    (:555) and its `op_button_icon` element id (:119).
-  - The `op_button(...)` uses in render expressions, authored views and their
-    registration: crates/holon-api/src/perspective.rs,
-    crates/holon-app/src/integrations_section.rs,
-    crates/holon-frontend/src/widget_gallery.rs,
-    crates/holon-frontend/src/advice_weaver.rs,
-    crates/holon-frontend/src/shadow_builders/bottom_dock.rs,
-    frontends/gpui/src/render/builders/bottom_dock.rs,
-    frontends/gpui/src/render/builders/table.rs, frontends/gpui/src/lib.rs,
-    frontends/dioxus-web/README.md, and the comments that name the
-    `op_buttons` of a row.
-  - The view-kind mapping: crates/holon-frontend/src/view_model.rs,
-    crates/holon-frontend/src/reactive.rs,
-    crates/holon-frontend/src/reactive_view.rs,
-    crates/holon-frontend/src/reactive_view_model.rs,
-    crates/holon-frontend/src/render_interpreter.rs.
-  - The parameter phase it opens and the headless services that refuse it:
-    crates/holon-frontend/src/param_collection.rs,
-    crates/holon-app/src/headless_builder_services.rs,
-    crates/holon-app/src/integrations_operations.rs,
-    crates/holon/src/core/sql_operation_provider.rs.
-  - The tests that observe it: `painted_op_buttons` and `op_button_census`
-    (frontends/gpui/tests/action_bar_windowed.rs:113,144),
-    crates/holon-frontend/tests/authored_builder_input_draws_error.rs,
-    crates/holon-frontend/tests/bottom_dock.rs,
-    crates/holon-integration-tests/src/pbt/composed/wide_e2e.rs,
-    crates/holon-integration-tests/tests/advice_live_mcp_gate.rs,
-    crates/holon-integration-tests/tests/catalog_suite/advice_dismiss_prod_session_wiring.rs,
-    crates/holon-integration-tests/tests/catalog_suite/advice_step4_red.rs,
-    frontends/gpui/tests/settings_integrations_ops_windowed.rs,
-    frontends/gpui/tests/settings_integrations_row_op_alignment_windowed.rs,
-    frontends/gpui/tests/settings_integrations_setfield_popup_windowed.rs,
-    frontends/gpui/tests/settings_integrations_table_fits_windowed.rs,
-    frontends/gpui/tests/settings_setup_column_wraps_windowed.rs,
-    frontends/gpui/tests/support/mod.rs.
-- `ParamCollector` and the slash-menu param phase: KEEP as renderers of the
-  one ask model. The Flutter param providers (not in this repository) follow
-  the same rule where a Flutter frontend exists.
-- `BoundaryBehavior`: KEEP; widens-audience consent reads it.
-- `TargetScope`: KEEP; it is the first sort key.
+The design removes `MenuExposure`, `SurfaceSet`, `NonMenuSurface`,
+`ParamMapping`, the hand-made share UI, `TransitionDescriptor.irreversible` and
+`user_gesture_only_ops`: derived membership, role types, consent plans and
+gesture-only types replace them. It keeps `BoundaryBehavior` (widens-audience
+consent reads it), `TargetScope` (the first sort key), and the existing
+collectors and op buttons as renderers of the one ask model. The
+implementation sub-issues #1656, #1657, #1658, #1659, #1660 and #1661 in
+holon-space/holon-work find the instances in the code.
 
 ## Rulings on the former open questions
 
