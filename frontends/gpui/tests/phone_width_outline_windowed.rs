@@ -64,13 +64,13 @@ const SLOT_BULLET: &str = "block_bullet::__virtual:";
 const TEXT_PAD: f32 = 12.0;
 /// Layout px from taffy floats: 1 px covers rounding, nothing else.
 const TOLERANCE: f32 = 1.0;
-/// Martin's ruling on the phone text-start budget.
+/// Upper limit of the text start in a phone-width window.
 const PHONE_TEXT_START_MAX_PX: f32 = 80.0;
-/// Measured on the base at 1200 px, both paths (target/1586/d1-measure.md §3).
+/// Text start on the desktop layout at 1200 px, measured on both paths.
 const DESKTOP_TEXT_START_AT_1200: f32 = 388.0;
 /// Text start minus the main panel's x on the base desktop layout: indent 20 +
-/// gutter 20 + gap 4 + bullet 16 + row gaps 4 + text padding 12
-/// (target/1586/d1-measure.md §2).
+/// gutter 20 + gap 4 + bullet 16 + row gaps 4 + text padding 12, on the
+/// desktop layout.
 const DESKTOP_TEXT_OFFSET: f32 = 76.0;
 const MAIN_PANEL: &str = "block:default-main-panel";
 const CASES: u32 = 16;
@@ -528,7 +528,7 @@ const JOURNAL_DEEP: WrapTree = WrapTree {
     park: "day-park",
     chained: true,
 };
-/// The visible prefixes of the two clipped blocks on the card, plus filler
+/// The visible prefixes of two blocks that clipped on a phone, plus filler
 /// words.
 const CARD_GREY_BULLET: &str = "Make grey bullet for empty block so that a row with no text still \
                                 reads as a block on a narrow phone screen and the user can tap it";
@@ -566,7 +566,7 @@ fn wrap_case() -> impl proptest::strategy::Strategy<Value = WrapCase> {
         })
 }
 
-/// Four slots of six card sentences each. At the 600px breakpoint the
+/// Four slots of six such sentences each. At the 600px breakpoint the
 /// sidebar leaves a depth-4 task 84px of text, so the main-deep slots paint
 /// taller than the window together.
 fn tall_case(width: f32) -> WrapCase {
@@ -578,7 +578,7 @@ fn tall_case(width: f32) -> WrapCase {
     }
 }
 
-/// The card's two contents, each as a plain block and as a task.
+/// The two clipped contents, each as a plain block and as a task.
 fn card_case(width: f32) -> WrapCase {
     WrapCase {
         width,

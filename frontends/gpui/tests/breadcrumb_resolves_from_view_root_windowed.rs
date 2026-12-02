@@ -902,8 +902,8 @@ fn path_of(env: &TestEnvironment, runtime: &tokio::runtime::Runtime, block: &Ent
 
 /// A block the caret names before its `block_with_path` row lands is pending,
 /// not broken: once the row exists, the bar shows that block's trail and no
-/// error (device finding D-1583-STICKY). Every gesture that seats the caret on
-/// a block it creates in the same step takes this order.
+/// error, even when the row lands after the caret. Every gesture that seats
+/// the caret on a block it creates in the same step takes this order.
 ///
 /// A fixed list, not a proptest: each case drives a real window (seconds per
 /// case), and the input space is the set of gestures that create the caret's
