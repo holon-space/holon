@@ -1,12 +1,16 @@
-//! Laws of `Bound::plan`. The oracle models a firing structurally on its own
-//! (consume one per arc, produce one per produced place at the firing key,
-//! same-key reads and inhibitors as conditions) and never calls the planner's
-//! code to derive needs.
+//! Laws of `Bound::plan`. The oracle replays a plan, and searches for a
+//! witness, through the kernel itself (`Bound::fire_external` and
+//! `Bound::enabled` on a clone of the store), never through a model of the
+//! store. Binds are outside the planner's claim, so the kernel runs a twin of
+//! the net: every transition External, with a bind that accepts when its
+//! same-key reads are marked and puts one output into each produced place at
+//! its own key; places, arcs and disciplines stay the net's.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
@@ -15,97 +19,146 @@ use super::KEYS;
 use super::PlanCase;
 use super::TestKinds;
 use crate::Applied;
+use crate::ArcSpec;
 use crate::Discipline;
+use crate::Fire;
+use crate::KeySel;
 use crate::Kinds;
 use crate::MemStore;
 use crate::Net;
+use crate::NetBuilder;
 use crate::Out;
 use crate::Plan;
 use crate::PlanResult;
 use crate::Store;
+use crate::Transition;
 use crate::TransitionId;
 use crate::Trigger;
 use crate::Unfillable;
 
-type Counts<K> = BTreeMap<(<K as Kinds>::Place, <K as Kinds>::Key), usize>;
 type Pair<K> = (TransitionId, <K as Kinds>::Key);
 
 /// The witness search fires at most this many steps.
 const WITNESS_DEPTH: usize = 4;
 
-fn count<K: Kinds>(m: &Counts<K>, row: &(K::Place, K::Key)) -> usize {
-    m.get(row).copied().unwrap_or(0)
+fn arcs<K: Kinds>(arcs: &[ArcSpec<K>]) -> Vec<ArcSpec<K>> {
+    arcs.iter()
+        .map(|a| ArcSpec {
+            place: a.place.clone(),
+            key: match &a.key {
+                KeySel::Own => KeySel::Own,
+                KeySel::Fixed(k) => KeySel::Fixed(k.clone()),
+            },
+        })
+        .collect()
 }
 
-fn structurally_enabled<K: Kinds>(net: &Net<K>, m: &Counts<K>, (t, k): &Pair<K>) -> bool {
-    let tr = net.transition(*t);
-    let mut taken: Counts<K> = BTreeMap::new();
-    for a in &tr.consumes {
-        let row = a.row(k);
-        let n = taken.entry(row.clone()).or_insert(0);
-        *n += 1;
-        if count::<K>(m, &row) < *n {
-            return false;
-        }
+fn twin<K: Kinds>(net: &Net<K>) -> Net<K>
+where
+    K::Place: Send + Sync,
+    K::Token: Default,
+{
+    let mut b = NetBuilder::default();
+    for (p, d) in net.places() {
+        b.place(p, d);
     }
-    let reads_marked = tr
-        .same_key_reads
-        .iter()
-        .all(|p| count::<K>(m, &(p.clone(), k.clone())) > 0);
-    let inhibits_empty = tr.inhibits.iter().all(|a| count::<K>(m, &a.row(k)) == 0);
-    reads_marked && inhibits_empty
+    for t in net.transition_ids() {
+        let tr = net.transition(t);
+        let produced: BTreeSet<&K::Place> = tr.produces.iter().collect();
+        let outputs: Vec<(K::Place, bool)> = produced
+            .into_iter()
+            .map(|p| (p.clone(), net.places[p].is_counted()))
+            .collect();
+        let reads = tr.same_key_reads.clone();
+        b.transition(Transition {
+            name: tr.name.clone(),
+            trigger: Trigger::External,
+            priority: tr.priority,
+            consumes: arcs(&tr.consumes),
+            reads: tr.reads.clone(),
+            same_key_reads: tr.same_key_reads.clone(),
+            inhibits: arcs(&tr.inhibits),
+            produces: tr.produces.clone(),
+            bind: Arc::new(move |view, key, _| {
+                let marked = reads
+                    .iter()
+                    .all(|p| view.row(p, key).is_some_and(|r| !r.is_empty()));
+                let out = |counted| {
+                    if counted {
+                        Out::Unit
+                    } else {
+                        Out::New(K::Token::default())
+                    }
+                };
+                marked.then(|| Fire {
+                    outputs: outputs
+                        .iter()
+                        .map(|(p, counted)| (p.clone(), key.clone(), out(*counted)))
+                        .collect(),
+                })
+            }),
+        });
+    }
+    b.build().expect("the twin has the net's places and arcs")
 }
 
-fn fire<K: Kinds>(net: &Net<K>, m: &mut Counts<K>, (t, k): &Pair<K>) {
-    let tr = net.transition(*t);
-    for a in &tr.consumes {
-        *m.get_mut(&a.row(k)).unwrap() -= 1;
-    }
-    let places: BTreeSet<&K::Place> = tr.produces.iter().collect();
-    for p in places {
-        *m.entry((p.clone(), k.clone())).or_insert(0) += 1;
-    }
+fn enabled<K: Kinds, S: Store<K>>(twin: &Net<K>, store: &mut S, (t, k): &Pair<K>) -> bool
+where
+    K::Binding: Default,
+{
+    let bound = twin.bind(store).expect("the store matches the net");
+    bound.enabled(*t, k, Some(&K::Binding::default())).0.is_ok()
 }
 
-fn initial<K: Kinds, S: Store<K>>(store: &S, keys: &[K::Key]) -> Counts<K> {
-    let rows = store
+fn fire<K: Kinds, S: Store<K>>(twin: &Net<K>, store: &mut S, (t, k): &Pair<K>) -> bool
+where
+    K::Binding: Default,
+{
+    let mut bound = twin.bind(store).expect("the store matches the net");
+    bound.settle(0).expect("the twin has no auto transition");
+    bound
+        .fire_external(*t, k.clone(), K::Binding::default())
+        .is_ok()
+}
+
+/// Token counts of the rows at `keys`: the twin's binds read no token, so
+/// they are the whole state the twin fires on.
+fn counts<K: Kinds, S: Store<K>>(store: &S, keys: &[K::Key]) -> Vec<usize> {
+    store
         .places()
         .into_iter()
-        .flat_map(|(p, _)| keys.iter().map(move |k| (p.clone(), k.clone())));
-    rows.map(|r| {
-        let n = store.row(&r.0, &r.1).len();
-        (r, n)
-    })
-    .filter(|(_, n)| *n > 0)
-    .collect()
+        .flat_map(|(p, _)| keys.iter().map(move |k| (p.clone(), k.clone())))
+        .map(|(p, k)| store.row(&p, &k).len())
+        .collect()
 }
 
 /// A shortest firing sequence (at most `WITNESS_DEPTH`) after which the goal
-/// is structurally enabled.
-fn witness<K: Kinds>(
-    net: &Net<K>,
-    start: Counts<K>,
+/// is enabled in the twin.
+fn witness<K: Kinds, S: Store<K> + Clone>(
+    twin: &Net<K>,
+    start: &S,
     goal: &Pair<K>,
     keys: &[K::Key],
-) -> Option<Vec<Pair<K>>> {
-    let pairs: Vec<Pair<K>> = net
+) -> Option<Vec<Pair<K>>>
+where
+    K::Binding: Default,
+{
+    let pairs: Vec<Pair<K>> = twin
         .transition_ids()
         .flat_map(|t| keys.iter().map(move |k| (t, k.clone())))
         .collect();
-    let mut seen = BTreeSet::from([start.clone()]);
-    let mut queue = VecDeque::from([(start, vec![])]);
-    while let Some((m, seq)) = queue.pop_front() {
-        if structurally_enabled(net, &m, goal) {
+    let mut seen = BTreeSet::from([counts(start, keys)]);
+    let mut queue = VecDeque::from([(start.clone(), vec![])]);
+    while let Some((mut m, seq)) = queue.pop_front() {
+        if enabled(twin, &mut m, goal) {
             return Some(seq);
         }
         if seq.len() == WITNESS_DEPTH {
             continue;
         }
-        for pair in pairs.iter().filter(|p| structurally_enabled(net, &m, p)) {
+        for pair in &pairs {
             let mut next = m.clone();
-            fire(net, &mut next, pair);
-            next.retain(|_, n| *n > 0);
-            if seen.insert(next.clone()) {
+            if fire(twin, &mut next, pair) && seen.insert(counts(&next, keys)) {
                 let mut seq = seq.clone();
                 seq.push(pair.clone());
                 queue.push_back((next, seq));
@@ -132,13 +185,15 @@ fn contention_free<K: Kinds>(net: &Net<K>) -> bool {
     })
 }
 
-fn contains_inhibited<P, Key>(e: &Unfillable<P, Key>) -> bool {
+/// The failure would need a row emptied first: a marked inhibitor, or a full
+/// output row.
+fn needs_emptying<P, Key>(e: &Unfillable<P, Key>) -> bool {
     match e {
-        Unfillable::Inhibited { .. } => true,
-        Unfillable::AllFailed { failures, .. } => {
-            failures.iter().any(|(_, f)| contains_inhibited(f))
-        }
-        Unfillable::NoProducer { .. } | Unfillable::Cycle { .. } => false,
+        Unfillable::Inhibited { .. } | Unfillable::RowFull { .. } => true,
+        Unfillable::AllFailed { failures, .. } => failures.iter().any(|(_, f)| needs_emptying(f)),
+        Unfillable::NoProducer { .. }
+        | Unfillable::Cycle { .. }
+        | Unfillable::OverCapacity { .. } => false,
     }
 }
 
@@ -201,28 +256,61 @@ fn check_accurate<K: Kinds>(
             let tr = net.transition(*transition);
             prop_assert!(tr.inhibits.iter().any(|a| a.row(key) == *row), "{:?}", e);
         }
+        Unfillable::OverCapacity {
+            transition,
+            key,
+            row,
+            needed,
+            capacity,
+            ..
+        } => {
+            let tr = net.transition(*transition);
+            let consumed = tr.consumes.iter().filter(|a| a.row(key) == *row).count();
+            let read = tr.same_key_reads.contains(&row.0) && row.1 == *key;
+            let slots = if consumed == 0 && read { 1 } else { consumed };
+            let held = match net.places[&row.0] {
+                Discipline::Single | Discipline::Register => Some(1),
+                Discipline::Counted { size } => Some(size as usize),
+                Discipline::Fifo => None,
+            };
+            prop_assert_eq!((slots, held), (*needed, Some(*capacity)), "{:?}", e);
+            prop_assert!(needed > capacity, "{:?}", e);
+        }
+        Unfillable::RowFull {
+            transition,
+            key,
+            row,
+            ..
+        } => {
+            let tr = net.transition(*transition);
+            prop_assert!(tr.produces.contains(&row.0) && row.1 == *key, "{:?}", e);
+            prop_assert_ne!(net.places[&row.0], Discipline::Fifo, "{:?}", e);
+        }
     }
     Ok(())
 }
 
-fn check_sound<K: Kinds>(
+fn check_sound<K: Kinds, S: Store<K> + Clone>(
     net: &Net<K>,
-    start: &Counts<K>,
+    twin: &Net<K>,
+    start: &S,
     goal: &Pair<K>,
     plan: &Plan<K::Key>,
-) -> Result<(), TestCaseError> {
+) -> Result<(), TestCaseError>
+where
+    K::Binding: Default,
+{
     let mut m = start.clone();
     for step in &plan.steps {
         prop_assert!(
-            structurally_enabled(net, &m, step),
-            "step {:?} of {:?} not enabled at its turn",
+            fire(twin, &mut m, step),
+            "step {:?} of {:?} refused at its turn",
             step,
             plan
         );
-        fire(net, &mut m, step);
     }
     prop_assert!(
-        structurally_enabled(net, &m, goal),
+        enabled(twin, &mut m, goal),
         "goal {:?} not enabled after {:?}",
         goal,
         plan
@@ -248,14 +336,20 @@ pub fn take_completeness_hits() -> usize {
 }
 
 /// Pure, deterministic, sound, accurate, and complete up to the named gaps:
-/// planning to empty an inhibitor row, and needs that share a row (the first
-/// producer and the first supply win, no search across siblings).
-pub fn check_plan_laws<K: Kinds, S: Store<K>>(
+/// planning to empty a row (a marked inhibitor, a full output row), and needs
+/// that share a row (the first producer and the first supply win, no search
+/// across siblings).
+pub fn check_plan_laws<K: Kinds, S: Store<K> + Clone>(
     net: &Net<K>,
     store: &mut S,
     goal: Pair<K>,
     keys: &[K::Key],
-) -> Result<PlanResult<K>, TestCaseError> {
+) -> Result<PlanResult<K>, TestCaseError>
+where
+    K::Place: Send + Sync,
+    K::Token: Default,
+    K::Binding: Default,
+{
     let rows: Vec<_> = store
         .places()
         .into_iter()
@@ -264,12 +358,13 @@ pub fn check_plan_laws<K: Kinds, S: Store<K>>(
     let stamps =
         |s: &S| -> Vec<S::RowStamp> { rows.iter().map(|(p, k)| s.row_stamp(p, k)).collect() };
     let before = stamps(store);
-    let start = initial(store, keys);
+    let start = store.clone();
+    let twin = twin(net);
     let bound = net.bind(store).expect("the store matches the net");
     let result = bound.plan(goal.0, &goal.1);
     prop_assert_eq!(&bound.plan(goal.0, &goal.1), &result, "not deterministic");
     prop_assert_eq!(stamps(bound.store()), before, "plan changed the store");
-    if structurally_enabled(net, &start, &goal) {
+    if enabled(&twin, &mut start.clone(), &goal) {
         let solved = Plan {
             steps: vec![],
             frontier: vec![],
@@ -277,22 +372,17 @@ pub fn check_plan_laws<K: Kinds, S: Store<K>>(
         prop_assert_eq!(&result, &Ok(solved), "marked = solved");
     }
     match &result {
-        Ok(plan) => check_sound(net, &start, &goal, plan)?,
+        Ok(plan) => check_sound(net, &twin, &start, &goal, plan)?,
         Err(e) => check_accurate(net, e)?,
     }
-    if let Some(w) = witness(net, start, &goal, keys) {
+    if let Some(w) = witness(&twin, &start, &goal, keys) {
         let free = contention_free(net);
         match &result {
             Ok(plan) if free && !plan.steps.is_empty() => {
                 COMPLETENESS_HITS.with(|c| c.set(c.get() + 1));
             }
             Ok(_) => {}
-            Err(e) => prop_assert!(
-                contains_inhibited(e) || !free,
-                "witness {:?} but {:?}",
-                w,
-                e
-            ),
+            Err(e) => prop_assert!(needs_emptying(e) || !free, "witness {:?} but {:?}", w, e),
         }
     }
     Ok(result)

@@ -21,6 +21,7 @@ pub use nets::OutS;
 pub use nets::PlanCase;
 pub use nets::SETTLE_BOUND;
 pub use nets::TSpec;
+pub use nets::arb_capped_need_case;
 pub use nets::arb_net_case;
 pub use nets::arb_net_spec;
 pub use nets::arb_plan_case;

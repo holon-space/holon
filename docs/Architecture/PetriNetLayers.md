@@ -133,8 +133,11 @@ Constraints:
   the arcs and the marking and changes nothing. It returns the steps in
   firing order with the external steps as the frontier, or an `Unfillable`
   with the path: no producer (an environment place), a cycle, every producer
-  failed, or a marked inhibitor row. Structural: binds are not evaluated; a
-  producer fires at the needed row's key; a need takes one token; the first
+  failed, a marked inhibitor row, more needs of one row than its place holds,
+  or a full output row. Each step puts one token into each produced place as
+  the kernel stores it: a Single or Counted row at capacity refuses the step,
+  a Register row is overwritten and gains no token. Binds are not evaluated;
+  a producer fires at the needed row's key; a need takes one token; the first
   producer whose needs solve wins, in priority, then declaration order.
   Vision-PetriNetCoordination.md §2.
 - **Not in L0:** time, effects, failure, retry, undo, answers, token classes,

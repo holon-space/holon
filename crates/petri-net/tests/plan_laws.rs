@@ -18,12 +18,14 @@ use petri_net::Transition;
 use petri_net::TransitionId;
 use petri_net::Trigger;
 use petri_net::Unfillable;
+use petri_net::testkit::arb_capped_need_case;
 use petri_net::testkit::arb_plan_case;
 use petri_net::testkit::check_plan_case;
 use petri_net::testkit::check_plan_laws;
 use petri_net::testkit::take_completeness_hits;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
+use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRng;
 use proptest::test_runner::TestRunner;
 
@@ -315,6 +317,131 @@ fn a_marked_inhibitor_of_the_goal_is_reported() {
             key: "s",
             row: ("Busy", "s"),
             path: vec![],
+        })
+    );
+}
+
+/// A plan fired through the kernel (`fire_external`, binds that accept)
+/// leaves the goal enabled: the planner counts supply the way the place's
+/// discipline stores it. The writer can always fill the row up to its
+/// capacity, so the goal is planned exactly when its needs fit.
+fn fire_plan_through_the_kernel(
+    (discipline, arcs, marked): (Discipline, usize, u32),
+) -> Result<(), TestCaseError> {
+    let counted = matches!(discipline, Discipline::Counted { .. });
+    let cap = match discipline {
+        Discipline::Fifo => u32::MAX,
+        Discipline::Single | Discipline::Register => 1,
+        Discipline::Counted { size } => size,
+    };
+    let mut b = NetBuilder::default();
+    b.place("P", discipline).place("G", Discipline::Fifo);
+    let mut goal = t("goal", Trigger::External, vec![own("P"); arcs], &["G"]);
+    goal.bind = Arc::new(|_, _, _| Some(petri_net::Fire { outputs: vec![] }));
+    let goal = b.transition(goal);
+    let mut write = t("write", Trigger::External, vec![], &["P"]);
+    write.bind = Arc::new(move |_, key, _| {
+        let out = if counted { Out::Unit } else { Out::New(1) };
+        Some(petri_net::Fire {
+            outputs: vec![("P", *key, out)],
+        })
+    });
+    b.transition(write);
+    let net = b.build().unwrap();
+    let mut s = MemStore::new(net.places(), 1);
+    for _ in 0..marked.min(cap) {
+        put(
+            &mut s,
+            "P",
+            "s",
+            if counted { Out::Unit } else { Out::New(1) },
+        );
+    }
+    let result = check_plan_laws(&net, &mut s, (goal, "s"), &["s"])?;
+    if arcs as u32 > cap {
+        let over = Unfillable::OverCapacity {
+            transition: goal,
+            key: "s",
+            row: ("P", "s"),
+            needed: arcs,
+            capacity: cap as usize,
+            path: vec![],
+        };
+        prop_assert_eq!(result, Err(over));
+        return Ok(());
+    }
+    let plan = result.expect("needs that fit the row are planned");
+    let mut bound = net.bind(&mut s).unwrap();
+    for (step, key) in plan.steps {
+        bound.settle(8).unwrap();
+        let fired = bound.fire_external(step, key, 0);
+        prop_assert!(fired.is_ok(), "step {:?} refused: {:?}", step, fired);
+    }
+    bound.settle(8).unwrap();
+    let (enabled, _) = bound.enabled(goal, &"s", Some(&0));
+    prop_assert!(
+        enabled.is_ok(),
+        "goal not enabled after the plan: {:?}",
+        enabled
+    );
+    Ok(())
+}
+
+#[test]
+fn a_plan_fired_through_the_kernel_enables_the_goal() {
+    fire_plan_through_the_kernel((Discipline::Single, 2, 0)).unwrap();
+    let config = Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&arb_capped_need_case(), fire_plan_through_the_kernel)
+        .unwrap();
+}
+
+/// The goal and the producer of Q each need the Register row P. A second
+/// write overwrites the token reserved for the goal, so it supplies no second
+/// token: the planner reports the full row instead of a plan the kernel
+/// refuses.
+#[test]
+fn a_register_overwrite_supplies_no_second_token() {
+    let mut b = NetBuilder::default();
+    b.place("P", Discipline::Register)
+        .place("Q", Discipline::Fifo)
+        .place("G", Discipline::Fifo);
+    let goal = b.transition(t(
+        "goal",
+        Trigger::External,
+        vec![own("P"), own("Q")],
+        &["G"],
+    ));
+    let make_q = b.transition(t("make_q", Trigger::Auto, vec![own("P")], &["Q"]));
+    let write_p = b.transition(t("write_p", Trigger::External, vec![], &["P"]));
+    let net = b.build().unwrap();
+    let mut s = MemStore::new(net.places(), 1);
+    let (p, q) = (("P", "s"), ("Q", "s"));
+    assert_eq!(
+        planned(&net, &mut s, goal, "s", &["s"]),
+        Err(Unfillable::AllFailed {
+            row: q,
+            path: vec![q],
+            failures: vec![(
+                make_q,
+                Unfillable::AllFailed {
+                    row: p,
+                    path: vec![q, p],
+                    failures: vec![(
+                        write_p,
+                        Unfillable::RowFull {
+                            transition: write_p,
+                            key: "s",
+                            row: p,
+                            path: vec![q, p],
+                        }
+                    )],
+                }
+            )],
         })
     );
 }

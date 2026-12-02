@@ -10,6 +10,7 @@ use proptest::prelude::*;
 
 use super::KEYS;
 use super::TestKinds;
+use super::arb_discipline;
 use super::arb_places;
 use crate::ArcSpec;
 use crate::At;
@@ -355,4 +356,11 @@ pub fn arb_plan_case() -> impl Strategy<Value = PlanCase> {
             }
         },
     )
+}
+
+/// One need place of a drawn discipline, needed by 1..=3 consume arcs of the
+/// goal and filled by an external writer, with a marking of 0..=3 tokens
+/// (capped by the discipline when seeded).
+pub fn arb_capped_need_case() -> impl Strategy<Value = (Discipline, usize, u32)> {
+    (arb_discipline(), 1usize..=3, 0u32..=3)
 }

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::Bound;
+use crate::Discipline;
 use crate::Kinds;
 use crate::Net;
 use crate::Store;
@@ -37,6 +38,25 @@ pub enum Unfillable<P, Key> {
         path: Vec<Row<P, Key>>,
         failures: Vec<(TransitionId, Unfillable<P, Key>)>,
     },
+    /// One firing of the pair needs more tokens of `row` than its place can
+    /// hold.
+    OverCapacity {
+        transition: TransitionId,
+        key: Key,
+        row: Row<P, Key>,
+        needed: usize,
+        capacity: usize,
+        path: Vec<Row<P, Key>>,
+    },
+    /// The pair's output row is full at its turn: Single and Counted refuse
+    /// the firing, and a Register overwrite of the needed row adds no free
+    /// token. The planner does not plan to empty rows.
+    RowFull {
+        transition: TransitionId,
+        key: Key,
+        row: Row<P, Key>,
+        path: Vec<Row<P, Key>>,
+    },
     /// An inhibitor row of the pair is marked at its turn; the planner does
     /// not plan to empty rows.
     Inhibited {
@@ -50,8 +70,8 @@ pub enum Unfillable<P, Key> {
 pub type PlanResult<K> =
     Result<Plan<<K as Kinds>::Key>, Unfillable<<K as Kinds>::Place, <K as Kinds>::Key>>;
 
-/// The plan so far: its steps, and the marking they leave counted
-/// structurally, for the rows the planner touched.
+/// The plan so far: its steps, and the token counts they leave, for the rows
+/// the planner touched.
 #[derive(Clone)]
 struct Draft<P, Key> {
     steps: Vec<(TransitionId, Key)>,
@@ -71,7 +91,20 @@ struct Planner<'a, K: Kinds, S> {
     order: Vec<TransitionId>,
 }
 
+/// How many tokens a row of the discipline holds; Fifo is unbounded.
+fn capacity(d: Discipline) -> Option<usize> {
+    match d {
+        Discipline::Fifo => None,
+        Discipline::Single | Discipline::Register => Some(1),
+        Discipline::Counted { size } => Some(size as usize),
+    }
+}
+
 impl<K: Kinds, S: Store<K>> Planner<'_, K, S> {
+    fn capacity(&self, place: &K::Place) -> Option<usize> {
+        capacity(self.net.places[place])
+    }
+
     fn tokens<'d>(&self, d: &'d mut DraftOf<K>, row: &RowOf<K>) -> &'d mut usize {
         d.tokens
             .entry(row.clone())
@@ -124,8 +157,9 @@ impl<K: Kinds, S: Store<K>> Planner<'_, K, S> {
         })
     }
 
-    /// Solves the needs of (t, k). With `output_for`, t then fires as a step
-    /// and its new token for that row is reserved for the need that asked.
+    /// Solves the needs of (t, k) and applies its firing to the draft, as the
+    /// kernel checks it. With `output_for`, t fires as a step and its new
+    /// token for that row is reserved for the need that asked.
     fn pair(
         &self,
         d: &mut DraftOf<K>,
@@ -144,6 +178,22 @@ impl<K: Kinds, S: Store<K>> Planner<'_, K, S> {
             .map(|p| (p.clone(), k.clone()))
             .filter(|r| !consumes.contains(r))
             .collect();
+        let mut needed: BTreeMap<&RowOf<K>, usize> = BTreeMap::new();
+        for row in consumes.iter().chain(&reads) {
+            *needed.entry(row).or_insert(0) += 1;
+        }
+        for (row, n) in needed {
+            if let Some(capacity) = self.capacity(&row.0).filter(|c| n > *c) {
+                return Err(Unfillable::OverCapacity {
+                    transition: t,
+                    key: k.clone(),
+                    row: row.clone(),
+                    needed: n,
+                    capacity,
+                    path: path.to_vec(),
+                });
+            }
+        }
         for row in consumes.iter().chain(&reads) {
             self.solve(d, row.clone(), path)?;
         }
@@ -157,18 +207,37 @@ impl<K: Kinds, S: Store<K>> Planner<'_, K, S> {
                 });
             }
         }
-        let Some(target) = output_for else {
-            return Ok(());
-        };
         for row in consumes.iter().chain(&reads) {
             *d.reserved.get_mut(row).expect("solve reserved every need") -= 1;
         }
         for row in &consumes {
             *self.tokens(d, row) -= 1;
         }
+        let full = |row: RowOf<K>| Unfillable::RowFull {
+            transition: t,
+            key: k.clone(),
+            row,
+            path: path.to_vec(),
+        };
         let produced: BTreeSet<&K::Place> = tr.produces.iter().collect();
         for p in produced {
-            *self.tokens(d, &(p.clone(), k.clone())) += 1;
+            let row = (p.clone(), k.clone());
+            let capacity = self.capacity(p);
+            let n = self.tokens(d, &row);
+            match capacity {
+                Some(c) if *n >= c => {
+                    if self.net.places[p] != Discipline::Register {
+                        return Err(full(row));
+                    }
+                }
+                _ => *n += 1,
+            }
+        }
+        let Some(target) = output_for else {
+            return Ok(());
+        };
+        if self.available(d, target) == 0 {
+            return Err(full(target.clone()));
         }
         *d.reserved.entry(target.clone()).or_insert(0) += 1;
         d.steps.push((t, k.clone()));
@@ -184,9 +253,16 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
     /// solve, fired at the needed row's key. There is no search across sibling
     /// needs, and the planner does not plan to empty an inhibitor row.
     ///
-    /// The plan is structural: binds are not evaluated, so a step can still be
-    /// refused when fired (a guard, or a bind that puts its output at another
-    /// key); the caller re-plans.
+    /// Each step puts one token into every place it produces, at its key, as
+    /// the place's discipline stores it: a Single or Counted row at capacity
+    /// refuses the step, a Register row is overwritten. A pair that needs more
+    /// tokens of one row than its place holds is `OverCapacity`; a step whose
+    /// output row is full, or whose Register overwrite leaves the needed row
+    /// without a free token, is `RowFull`.
+    ///
+    /// Binds are not evaluated, so a step can still be refused when fired (a
+    /// guard, or a bind that puts its output at another key); the caller
+    /// re-plans.
     pub fn plan(&self, goal: TransitionId, key: &K::Key) -> PlanResult<K> {
         let net = self.net();
         let mut order: Vec<TransitionId> = net.transition_ids().collect();
