@@ -81,7 +81,10 @@ fn reference(ts: &[T], subjects: usize) -> BTreeMap<String, Vec<String>> {
             filled.extend(outs(i));
             seq.push(i);
         }
-        all.insert(format!("s{s}"), seq.iter().map(|i| format!("T{i}")).collect());
+        all.insert(
+            format!("s{s}"),
+            seq.iter().map(|i| format!("T{i}")).collect(),
+        );
     }
     all
 }

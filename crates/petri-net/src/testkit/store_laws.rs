@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -58,8 +61,8 @@ pub fn arb_store_case() -> impl Strategy<Value = (Vec<(u8, Discipline)>, Vec<Sto
     })
 }
 
-/// Runs the store laws (stamp-sound, move-neutral) over drawn cases on stores
-/// that `factory` makes for the drawn places.
+/// Runs the store laws (stamp-sound, move-neutral, touch-complete) over drawn
+/// cases on stores that `factory` makes for the drawn places.
 pub fn check_store_laws<S: Store<TestKinds>>(factory: impl Fn(&[(u8, Discipline)]) -> S) {
     let mut runner = TestRunner::new(Config {
         failure_persistence: None,
@@ -79,6 +82,7 @@ pub fn check_store_laws_on<S: Store<TestKinds>>(
     ops: &[StoreOp],
 ) -> Result<(), TestCaseError> {
     let mut store = factory(places);
+    store.agenda().reset(u64::MAX, BTreeMap::new());
     let mut case = Case {
         places,
         next_token: 0,
@@ -92,7 +96,7 @@ pub fn check_store_laws_on<S: Store<TestKinds>>(
                 let Some(there) = case.plan_move(&store, *from, *to, At::Back) else {
                     continue;
                 };
-                store.apply(there);
+                touching_apply(&mut store, places, there)?;
                 case.observe(&store)?;
                 let at = if case.discipline(from.0) == Discipline::Fifo {
                     At::Index(0)
@@ -102,7 +106,7 @@ pub fn check_store_laws_on<S: Store<TestKinds>>(
                 let Some(back) = case.plan_move(&store, *to, *from, at) else {
                     continue;
                 };
-                store.apply(back);
+                touching_apply(&mut store, places, back)?;
                 case.observe(&store)?;
                 if content(&store, *from) == before.0 {
                     prop_assert_eq!(
@@ -116,11 +120,36 @@ pub fn check_store_laws_on<S: Store<TestKinds>>(
             }
             op => {
                 if let Some(firing) = case.plan(&store, op) {
-                    store.apply(firing);
+                    touching_apply(&mut store, places, firing)?;
                     case.observe(&store)?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Touch-complete: an apply touches every row whose content it changes, so an
+/// agenda over the store sees the write.
+fn touching_apply<S: Store<TestKinds>>(
+    store: &mut S,
+    places: &[(u8, Discipline)],
+    firing: Applied<TestKinds>,
+) -> Result<(), TestCaseError> {
+    let rows = || {
+        places
+            .iter()
+            .flat_map(|&(p, _)| (0..KEYS).map(move |k| (p, k)))
+    };
+    let before: Vec<Content> = rows().map(|r| content(store, r)).collect();
+    store.apply(firing);
+    let touched: BTreeSet<Row> = store.agenda().take_touched().into_iter().collect();
+    for (row, before) in rows().zip(before) {
+        prop_assert!(
+            content(store, row) == before || touched.contains(&row),
+            "touch-complete: row {:?} changed but is not touched",
+            row
+        );
     }
     Ok(())
 }

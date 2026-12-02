@@ -30,6 +30,7 @@ use super::nets::WaiterNet;
 use super::nets::WaiterOp;
 use super::nets::restore_net;
 use super::nets::waiter_net;
+use crate::Agenda;
 use crate::Applied;
 use crate::At;
 use crate::Bound;
@@ -78,6 +79,9 @@ impl<S: Store<TestKinds>> Store<TestKinds> for Recording<S> {
     }
     fn apply(&mut self, firing: Applied<TestKinds>) -> Vec<S::Stamp> {
         self.inner.apply(firing)
+    }
+    fn agenda(&mut self) -> &mut Agenda<TestKinds> {
+        self.inner.agenda()
     }
 }
 

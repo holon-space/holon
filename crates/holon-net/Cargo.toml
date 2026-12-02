@@ -34,6 +34,7 @@ proptest.workspace = true
 proptest-state-machine.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 holon-storage-provider.workspace = true
+petri-workflow = { workspace = true, features = ["crash-points"] }
 
 [features]
 # Each twin breaks one executor rule, so a property test shows red for that rule.

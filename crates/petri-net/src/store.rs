@@ -1,3 +1,4 @@
+use crate::Agenda;
 use crate::Discipline;
 use crate::Kinds;
 use crate::Out;
@@ -39,7 +40,8 @@ pub struct Applied<K: Kinds> {
 /// Laws every store satisfies (checked by `testkit::check_store_laws`):
 /// - stamp-sound: equal row stamps mean equal row content;
 /// - move-neutral: equal row content reached only by moves gives equal row
-///   stamps, so a token that moves out and back leaves the row stamp as it was.
+///   stamps, so a token that moves out and back leaves the row stamp as it was;
+/// - touch-complete: `apply` touches every row it changes in its `agenda`.
 ///
 /// `apply` is atomic. Its caller has checked the firing against the
 /// disciplines; a store asserts them.
@@ -56,4 +58,7 @@ pub trait Store<K: Kinds> {
     fn places(&self) -> Vec<(K::Place, Discipline)>;
     /// Returns the stamps of the `New` outputs, in output order.
     fn apply(&mut self, firing: Applied<K>) -> Vec<Self::Stamp>;
+    /// The kernel's agenda over this marking. A copy of the store may start
+    /// with a fresh one.
+    fn agenda(&mut self) -> &mut Agenda<K>;
 }
