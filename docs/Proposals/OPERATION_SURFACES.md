@@ -80,15 +80,19 @@ A surface decides only ORDER and DENSITY (section 6), never membership.
 Parameters and results are ordinary domain types. Tests call the methods
 directly. The Petri net appears only in the lowered transition that the macro
 emits beside the method, never in the signature. The delete is reversible
-(OPSURF7); its consent covers only the shares the delete ends. Where the
-subject of an operation with a plan parameter lives is open (OPSURF16, see
-"Open questions").
+(OPSURF7); its consent covers only the shares the delete ends. An operation
+with a plan keeps its subject parameter beside the plan (OPSURF16).
 
 ```rust
 #[consent(ends_shares, "Shares inside the subtree end for their recipients")]
-async fn delete_subtree(&self, plan: DeletePlan) -> Result<OperationResult>;
+async fn delete_subtree(&self, id: BlockId, plan: DeletePlan) -> Result<OperationResult>;
 async fn move_block(&self, id: BlockId, to: Placement) -> Result<OperationResult>;
-async fn share_subtree(&self, id: BlockId, retention: Retention) -> Result<Secret<ShareTicket>>;
+#[consent(widens_audience, "The recipient sees the subtree")]
+async fn share_subtree(&self, id: BlockId, retention: Retention, plan: SharePlan) -> Result<Secret<ShareTicket>>;
+#[consent(ends_shares, "The recipients lose access to the subtree")]
+async fn unshare(&self, id: BlockId, plan: UnsharePlan) -> Result<OperationResult>;
+#[consent(replaces_device_key, "Peers must accept the new device key")]
+async fn replace_device_key(&self, device: DeviceId, plan: DeviceKeyPlan) -> Result<OperationResult>;
 async fn accept_shared_subtree(&self, parent: BlockId, ticket: Secret<ShareTicket>) -> Result<OperationResult>;
 async fn rename(&self, id: BlockId, title: String) -> Result<OperationResult>;
 ```
@@ -108,6 +112,7 @@ type:
 | `Placement { parent, after }` | placement picker ("drop by search") or a drop gesture |
 | `CursorOffset` | none: only a gesture gives it |
 | a system-only type | none: only the system gives it |
+| a plan type (`DeletePlan`, `SharePlan`) | CONFIRM: the operation's plan function builds the plan from the other arguments, the surface shows it, the person confirms it |
 
 A type without the trait does not compile. This is the fail-closed rule, held
 by a trait bound instead of a list.
@@ -134,10 +139,11 @@ guard, evaluated per candidate.
 
 - **Consent covers a plan.** An operation that may lose data the device cannot
   restore, or that widens an audience, has a pure plan function (for example
-  `plan_delete(subject) -> DeletePlan`). The plan lists what is lost and who
-  gains access. The person confirms the plan. The method takes the plan as an
-  ordinary parameter, computes it again inside its write transaction, and
-  returns `Err(Stale)` if it differs.
+  `plan_delete(id) -> DeletePlan`). The plan lists what is lost and who
+  gains access; it holds no copy of the subject (OPSURF16). The person
+  confirms the plan. The method takes the plan as an ordinary parameter,
+  computes it again inside its write transaction, and returns `Err(Stale)` if
+  it differs.
 - **The `#[consent(…)]` attribute is the conservative upper bound** ("this
   operation may need consent"), in the same way as
   `BoundaryBehavior::Crossing { widens_audience }`. The plan decides whether it
@@ -299,22 +305,13 @@ guard, evaluated per candidate.
 - **OPSURF15 — share operations.** `share_subtree`, `accept_shared_subtree`
   and `unshare` move from the `tree` entity to the block entity, so the
   focused block is the subject.
-
-## Open questions
-
-- **OPSURF16 — the subject of an operation with a plan parameter.** UT3 says
-  the subject is the operation's entity id parameter, and UT2 says every
-  parameter type has an entry kind. `delete_subtree(&self, plan: DeletePlan)`
-  has no entity id parameter, and `DeletePlan` has no entry kind. The same
-  holds for share, revoke and device-key replacement. Both options give plan
-  types a new entry kind CONFIRM: the operation's plan function builds the
-  plan from the other arguments, the surface shows it, the person confirms it.
-  - (a) A subject parameter beside the plan:
-    `delete_subtree(&self, id: BlockId, plan: DeletePlan)`. The plan lists
-    only what is lost and which shares end; it holds no copy of `id`.
-    Recommended: the subject rule stays one rule.
-  - (b) The plan carries the subject; the descriptor finds the subject inside
-    the plan type. A second subject rule, only for consent operations.
+- **OPSURF16 — the subject of an operation with a plan.** The subject is a
+  parameter beside the plan: `delete_subtree(&self, id: BlockId, plan:
+  DeletePlan)`; `share_subtree`, `unshare` and `replace_device_key` follow
+  the same form (section 2). The subject rule stays one rule. Plan types have the entry
+  kind CONFIRM: the operation's plan function builds the plan from the other
+  arguments, the surface shows it, the person confirms it. The plan lists only
+  what is lost and which audience changes; it holds no copy of the subject.
 
 ## Experiments before implementation
 

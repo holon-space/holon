@@ -344,7 +344,8 @@ replace the mark because the macro erases them to strings.
 - **UT2 — ordinary types, entry kind on the type.** The macro keeps real parameter
   types (enums for closed sets, newtypes for domain values). Every parameter type
   implements one trait that names how a person enters it (block picker, choice, text,
-  number, non-echo paste) or that only a gesture or the system gives it. A type
+  number, non-echo paste, CONFIRM for a plan type) or that only a gesture or the
+  system gives it. A type
   without the trait does not compile: this is the fail-closed rule. The guard of the
   operation filters the candidates; the type gives only the renderer.
 - **UT3 — context by role.** The operation's entity id is the subject. Other context
@@ -353,9 +354,11 @@ replace the mark because the macro erases them to strings.
   prefill an ask but never binds a value unseen. `ParamMapping` goes away. Share
   operations are block operations, so the focused block is their subject (OPSURF15).
   A `Placement` from the placement picker may cross a container boundary like a drop
-  (ADR 0028 D1, OPSURF10).
+  (ADR 0028 D1, OPSURF10). An operation with a plan keeps its subject parameter
+  beside the plan (OPSURF16).
 - **UT4 — consent covers a plan.** An operation that may lose data the device cannot
-  restore, or widen an audience, has a pure plan function. The person confirms the
+  restore, or widen an audience, has a pure plan function that builds the plan from
+  the other arguments; the plan holds no copy of the subject. The person confirms the
   plan; the method takes it as an ordinary parameter, re-plans inside its write
   transaction and returns `Err(Stale)` on a difference. `#[consent(…)]` is the
   conservative upper bound; widens-audience consent is the ADR 0028 D1 confirm. In the
