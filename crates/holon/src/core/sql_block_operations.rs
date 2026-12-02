@@ -1191,8 +1191,10 @@ impl BlockOrdering for SqlBlockOperations {
         // the org-scan place loop sees `create_in_tree` blocks immediately —
         // the outbound projector that fills the SQL cache is not running during
         // the initial scan, so a cache read returns `[]` for freshly-created
-        // blocks and the poll times out. Steady-state, the cache is just a
-        // projection of this same tree, so the answer is identical.
+        // blocks and the poll times out. At a block-share mount this answer
+        // differs from the SQL rows: Loro lists the shared root in the mount's
+        // place and answers the mount with the root's children, while the
+        // rows hang the root under the mount row.
         if let Some(kids) = self.cell_registry.live_children(parent_id).await.map_err(
             |e| -> Box<dyn std::error::Error + Send + Sync> {
                 format!("children({parent_id}): {e:#}").into()
