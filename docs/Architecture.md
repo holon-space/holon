@@ -247,7 +247,7 @@ The ones that govern how Holon reaches other devices and other systems:
 | ADR | Covers |
 | --- | --- |
 | [0028](adr/0028-sharing-policy-overlay.md) | Container-scoped sharing: policy overlay, capability vocabulary |
-| [0033](adr/0033-own-device-pairing-whole-store-replication.md) | Own-device pairing: whole-store replication, device-local layout doc, acceptor-enforced capabilities, archive-and-re-import for a phone used before pairing |
+| [0033](adr/0033-own-device-pairing-whole-store-replication.md) | Own-device pairing: whole-store replication, device-local layout doc, acceptor-enforced capabilities, archive-and-re-import for a phone used before pairing, continuous sync between the paired devices after the pair |
 | [0034](adr/0034-low-code-connections-formats-and-systems-as-sidecars.md) | Low-code connections: JSON-Lines typed rows as the neutral contract, one wasm provider host, jaq as the mapping language, UTCP-manual-plus-`holon` sidecars |
 
 The one that governs the block write path:
