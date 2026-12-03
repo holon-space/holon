@@ -5690,9 +5690,9 @@ impl CoreOperations for LoroBackend {
     }
 
     /// The blocks of `ids` as their rows, in input order: a block-share mount
-    /// carries its row's fields. A block inside a shared doc reads through
-    /// [`Self::get_block`] and carries the share's id; an id no doc holds is
-    /// an error; a tombstoned block is left out.
+    /// carries its row's fields, a block inside a shared doc reads as
+    /// [`LoroBackend::get_row_block`]; an id no doc holds is an error; a
+    /// tombstoned block is left out.
     async fn get_blocks(&self, ids: Vec<String>) -> Result<Vec<Block>, ApiError> {
         let mut global = Vec::new();
         let mut layout = Vec::new();
@@ -5701,7 +5701,7 @@ impl CoreOperations for LoroBackend {
             match self.resolve_write_target(id).await? {
                 WriteTarget::Global(tid) => global.push((at, tid)),
                 WriteTarget::Layout(tid) => layout.push((at, tid)),
-                WriteTarget::Shared { shared_tree_id, .. } => shared.push((at, shared_tree_id)),
+                WriteTarget::Shared { .. } => shared.push(at),
             }
         }
         let mut out: Vec<Option<Block>> = vec![None; ids.len()];
@@ -5711,10 +5711,8 @@ impl CoreOperations for LoroBackend {
         if !layout.is_empty() {
             read_alive_into(self.layout_doc(), &layout, &mut out)?;
         }
-        for (at, shared_tree_id) in shared {
-            let mut block = self.get_block(&ids[at]).await?;
-            crate::shared_tree::stamp_shared_row(&mut block, shared_tree_id.as_str());
-            out[at] = Some(block);
+        for at in shared {
+            out[at] = Some(self.get_row_block(&ids[at]).await?);
         }
         Ok(out.into_iter().flatten().collect())
     }

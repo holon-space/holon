@@ -134,9 +134,9 @@ fn any_case() -> impl Strategy<Value = Case> {
         })
 }
 
-/// Page [Before, Root(A, B), After], Root shared: the case where move_up and
-/// indent of the mount were refused with "no previous sibling", and the delete
-/// and the unpaging of the page above the mount.
+/// Page [Before, Root(A, B), After], Root shared, which puts the mount last:
+/// move_up, move_down and indent of the mount, and the delete and the
+/// unpaging of the page above the mount.
 fn static_cases() -> Vec<Case> {
     let shape = PageShape {
         before: 1,
@@ -147,6 +147,7 @@ fn static_cases() -> Vec<Case> {
     };
     let mut cases: Vec<Case> = [
         MountOp::MoveUp,
+        MountOp::MoveDown,
         MountOp::Indent,
         MountOp::DeleteParent,
         MountOp::UnpageParent,
@@ -353,6 +354,33 @@ async fn reads_answer_the_rows(
             ));
         }
         sibling_reads(&ops, &rows, &id, page, &mut mismatches).await?;
+        let batch = ops
+            .children_ordered(&u)
+            .await
+            .map_err(|e| format!("children_ordered({id}): {e}"))?;
+        let got: Vec<String> = batch.iter().map(|b| b.id.as_str().to_string()).collect();
+        if got != want {
+            mismatches.push(format!(
+                "children_ordered({id}) = {got:?}, the rows name {want:?}"
+            ));
+        }
+        for child in &batch {
+            let cid = child.id.as_str();
+            if child.parent_id.as_str() != id {
+                mismatches.push(format!(
+                    "children_ordered({id}) gives {cid} the parent {}, the rows name {id}",
+                    child.parent_id
+                ));
+            }
+            let got_fields = RowFields::of(child);
+            match fields.get(cid) {
+                Some(want_fields) if got_fields == *want_fields => {}
+                want_fields => mismatches.push(format!(
+                    "children_ordered({id}) gives {cid} the fields {got_fields:?}, the row has \
+                     {want_fields:?}"
+                )),
+            }
+        }
     }
     match mismatches.is_empty() {
         true => Ok(()),
@@ -640,6 +668,12 @@ async fn run_op(
     let got = user_op(env, op, &target).await;
     env.settle().await;
     let name = op.name();
+    let verdict = match &want {
+        Expect::Accept(_) => "accept",
+        Expect::Refuse(cause) => cause,
+        Expect::Delete { .. } => "delete",
+    };
+    eprintln!("[row-tree op] {name}: the rows' tree says {verdict}");
     let touched: Vec<String> = match (got, want) {
         (got, Expect::Delete { parent, gone }) => {
             let got = got.map_err(|e| format!("{e:#}"));
