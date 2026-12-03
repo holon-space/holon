@@ -75,8 +75,6 @@ use crate::shared_tree::ExitRoot;
 use crate::shared_tree::HistoryRetention;
 use crate::shared_tree::MountRole;
 use crate::shared_tree::NestedShareRefusal;
-use crate::shared_tree::SHARE_ROLE_MOUNT;
-use crate::shared_tree::SHARE_ROLE_PROPERTY;
 use crate::shared_tree::SHARED_TREE_ID_PROPERTY;
 use crate::shared_tree::ShareKind;
 use crate::shared_tree::SharedTreeId;
@@ -493,8 +491,13 @@ enum RootPlacement {
     /// it lends the row its parent and position and nothing else.
     Page { parent: EntityUri, sort_key: String },
     /// Block share: the shared block sits under the synthetic container page
-    /// the mount projects as.
-    Container { mount: EntityUri },
+    /// the mount projects as, and the mount's own row sits at `parent` /
+    /// `sort_key`, where the mount node is.
+    Container {
+        mount: EntityUri,
+        parent: EntityUri,
+        sort_key: String,
+    },
 }
 
 impl RootPlacement {
@@ -506,10 +509,7 @@ impl RootPlacement {
         shared_tree_id: &str,
     ) {
         for snap in blocks.values_mut() {
-            snap.block
-                .properties
-                .entry(SHARED_TREE_ID_PROPERTY.to_string())
-                .or_insert_with(|| Value::String(shared_tree_id.to_string()));
+            crate::shared_tree::stamp_shared_row(&mut snap.block, shared_tree_id);
             if !(snap.block.parent_id.is_no_parent() || snap.block.parent_id.is_sentinel()) {
                 continue;
             }
@@ -518,7 +518,7 @@ impl RootPlacement {
                     snap.block.parent_id = parent.clone();
                     snap.sort_key = sort_key.clone();
                 }
-                RootPlacement::Container { mount } => snap.block.parent_id = mount.clone(),
+                RootPlacement::Container { mount, .. } => snap.block.parent_id = mount.clone(),
             }
         }
     }
@@ -557,24 +557,49 @@ impl ShareRoot {
     /// The placement the mount currently gives the root.
     fn placement(&self, global: &LoroDoc) -> anyhow::Result<RootPlacement> {
         let tree = global.get_tree(crate::loro_backend::TREE_NAME);
+        let parent = crate::loro_backend::node_parent_uri(&tree, self.mount)?;
+        let sort_key = crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
+            anyhow::anyhow!(
+                "mount node {:?} has no fractional index, so the row it places has no position",
+                self.mount
+            )
+        })?;
         if !self.root_is_page {
             let mount = read_stable_id(&tree, self.mount).ok_or_else(|| {
                 anyhow::anyhow!("mount node {:?} has no readable STABLE_ID", self.mount)
             })?;
             return Ok(RootPlacement::Container {
                 mount: EntityUri::parse(&block_uri_from_bare(&mount))?,
+                parent,
+                sort_key,
             });
         }
-        Ok(RootPlacement::Page {
-            parent: crate::loro_backend::node_parent_uri(&tree, self.mount)?,
-            sort_key: crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "mount node {:?} has no fractional index, so the page it places has no \
-                     position",
-                    self.mount
-                )
-            })?,
-        })
+        Ok(RootPlacement::Page { parent, sort_key })
+    }
+
+    /// The write that moves a block share's mount row to where `placement`
+    /// puts the mount node: its `parent_id` and `sort_key`, nothing else.
+    /// `None` for a page share, or when the mount has not moved since `prior`.
+    fn mount_row_move(
+        prior: &RootPlacement,
+        placement: &RootPlacement,
+    ) -> Option<(String, StorageEntity)> {
+        let RootPlacement::Container {
+            mount,
+            parent,
+            sort_key,
+        } = placement
+        else {
+            return None;
+        };
+        if prior == placement {
+            return None;
+        }
+        let mut params = StorageEntity::new();
+        params.insert("id".into(), Value::String(mount.to_string()));
+        params.insert("parent_id".into(), Value::String(parent.to_string()));
+        params.insert("sort_key".into(), Value::String(sort_key.clone()));
+        Some(("update".to_string(), params))
     }
 }
 
@@ -638,13 +663,14 @@ impl ShareProjection {
         let mut unreadable = Vec::new();
         let (ops, after_settled) =
             share_diff_ops(&self.doc, &before, &placement, stid, &mut unreadable);
+        let mount_move = ShareRoot::mount_row_move(&mark.placement, &placement);
         crate::loro_sync_controller::disclose_unreadable_fields(
             &self.bus,
             &mut mark.unreadable,
             |_| true,
             unreadable,
         );
-        if !ops.is_empty() {
+        if !ops.is_empty() || mount_move.is_some() {
             // Integrity guard (see `first_local_collision`): a synced-in
             // remote edit must never project a block whose id shadows a
             // LIVE local block. Refuse loudly (banner + `Err` freezes the
@@ -673,8 +699,11 @@ impl ShareProjection {
             // `position: None` — the Loro tree owns order, this sink
             // never mints re-keys, so a peer block's `_order_rekeys`
             // property is structurally unable to reach the re-key channel.
+            // The mount row is a local row by design, so it joins the batch
+            // after the collision guard.
             let batch: Vec<holon_core::BatchOp> = ops
                 .into_iter()
+                .chain(mount_move)
                 .map(|(op_name, params)| holon_core::BatchOp::data(op_name, params))
                 .collect();
             if let Err(e) = self
@@ -1060,32 +1089,41 @@ impl LoroShareBackend {
         let Some(sql_ops) = self.sql_ops.as_ref() else {
             return Ok(());
         };
+        let mount = EntityUri::parse(mount_block_uri)?;
+        let sort_key = self
+            .global_doc()
+            .await?
+            .with_read(|doc| {
+                let node = find_tree_id_by_stable_id(doc, &mount)
+                    .ok_or_else(|| anyhow::anyhow!("no mount node in the global doc"))?;
+                crate::loro_backend::node_sort_key(
+                    &doc.get_tree(crate::loro_backend::TREE_NAME),
+                    node,
+                )
+                .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
+            })
+            .map_err(|e| err(format!("read the position of mount {mount}: {e:#}")))?;
+        let mut row = holon_api::Block::new_text(mount, EntityUri::parse(parent_block_uri)?, "");
+        crate::shared_tree::fill_block_share_mount_row(&mut row, shared_tree_id);
         let mut params = StorageEntity::new();
         params.insert("id".into(), Value::String(mount_block_uri.to_string()));
         params.insert(
             "parent_id".into(),
             Value::String(parent_block_uri.to_string()),
         );
-        params.insert(
-            "content".into(),
-            Value::String(format!("Shared tree ({shared_tree_id})")),
-        );
-        params.insert("content_type".into(), Value::String("text".to_string()));
+        params.insert("sort_key".into(), Value::String(sort_key));
+        params.insert("content".into(), Value::String(row.content));
+        params.insert("content_type".into(), row.content_type.into());
         params.insert(
             "tags".into(),
-            Value::Array(vec![Value::String(holon_api::block::PAGE_TAG.to_string())]),
+            Value::Array(row.tags.to_vec().into_iter().map(Value::String).collect()),
         );
         // Custom properties — `SqlOperationProvider::prepare_create` packs
         // any key not in the schema-derived block columns into the `properties`
         // JSON.
-        params.insert(
-            SHARE_ROLE_PROPERTY.into(),
-            Value::String(SHARE_ROLE_MOUNT.to_string()),
-        );
-        params.insert(
-            SHARED_TREE_ID_PROPERTY.into(),
-            Value::String(shared_tree_id.to_string()),
-        );
+        for (key, value) in row.properties {
+            params.insert(key.into(), value);
+        }
 
         // A share accepted UNDER a block of a read-only-homed document puts the
         // container itself inside that document.
@@ -3460,6 +3498,8 @@ mod tests {
     use super::*;
     use crate::loro_backend::STABLE_ID;
     use crate::loro_document_store::LoroDocumentStore;
+    use crate::shared_tree::SHARE_ROLE_MOUNT;
+    use crate::shared_tree::SHARE_ROLE_PROPERTY;
 
     /// A device's keychain, as a value a restart can be handed again. The
     /// production keychain outlives the process; an in-memory double only
@@ -3665,6 +3705,8 @@ mod tests {
             &before,
             &RootPlacement::Container {
                 mount: EntityUri::block("mount"),
+                parent: EntityUri::block("page"),
+                sort_key: "a0".to_string(),
             },
             "test-tree",
             &mut Vec::new(),
@@ -3708,6 +3750,8 @@ mod tests {
             &before,
             &RootPlacement::Container {
                 mount: EntityUri::block("mount"),
+                parent: EntityUri::block("page"),
+                sort_key: "a0".to_string(),
             },
             "test-tree",
             &mut Vec::new(),
@@ -6584,7 +6628,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mount_projected_under_a_read_only_homed_parent_is_adopted() {
         let (backend, sql, documents, step, _dir) = make_backend_with_tier();
-        let mount = "block:mount-in-recipe";
+        plant_mount(backend.test_global_doc().await.as_ref(), "stid-mount", None);
+        let mount = "block:mount";
 
         backend
             .project_container_to_sql(mount, step.as_str(), "stid-mount")

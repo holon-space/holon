@@ -299,7 +299,7 @@ impl LoroBlockOperations {
         // (cascade-unmark is a surprising bulk mutation — deliberately not
         // done).
         if tag == holon_api::PAGE_TAG && block.is_page() {
-            let child_ids = backend.list_children(id).await?;
+            let child_ids = backend.list_row_children(id).await?;
             let children = backend.get_blocks(child_ids).await?;
             if children.iter().any(|c| c.is_page()) {
                 return Err(holon_core::block_op_catalog::remove_page_tag_rejection(id).into());
@@ -348,7 +348,7 @@ impl DataSource<Block> for LoroBlockOperations {
     async fn get_by_id(&self, id: &str) -> Result<Option<Block>> {
         parse_block_id(id)?;
         let backend = self.get_backend("").await?;
-        match backend.get_block(id).await {
+        match backend.get_row_block(id).await {
             Ok(block) => Ok(Some(block)),
             Err(ApiError::BlockNotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -376,7 +376,7 @@ impl holon_core::WriteAuthorityReads for LoroBlockOperations {
 
     async fn block(&self, id: &holon_api::EntityUri) -> Result<Option<Block>> {
         let backend = self.get_backend("").await?;
-        match backend.get_block(id.as_str()).await {
+        match backend.get_row_block(id.as_str()).await {
             Ok(block) => Ok(Some(block)),
             Err(ApiError::BlockNotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -385,7 +385,7 @@ impl holon_core::WriteAuthorityReads for LoroBlockOperations {
 
     async fn subtree(&self, root: &holon_api::EntityUri) -> Result<Option<Vec<Block>>> {
         let backend = self.get_backend("").await?;
-        let root = match backend.get_block(root.as_str()).await {
+        let root = match backend.get_row_block(root.as_str()).await {
             Ok(root) => root,
             Err(ApiError::BlockNotFound { .. }) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -394,8 +394,8 @@ impl holon_core::WriteAuthorityReads for LoroBlockOperations {
         let mut next = 0;
         while next < nodes.len() {
             let parent = nodes[next].id.clone();
-            for child in backend.list_children(parent.as_str()).await? {
-                nodes.push(backend.get_block(&child).await?);
+            for child in backend.list_row_children(parent.as_str()).await? {
+                nodes.push(backend.get_row_block(&child).await?);
             }
             next += 1;
         }
@@ -404,7 +404,7 @@ impl holon_core::WriteAuthorityReads for LoroBlockOperations {
 
     async fn children(&self, parent: &holon_api::EntityUri) -> Result<Vec<holon_api::EntityUri>> {
         let backend = self.get_backend("").await?;
-        let mut ids = backend.list_children(parent.as_str()).await?;
+        let mut ids = backend.list_row_children(parent.as_str()).await?;
         if parent.is_no_parent() {
             ids.extend(backend.layout_root_ids()?);
         }
@@ -433,10 +433,9 @@ impl BlockQueryHelpers<Block> for LoroBlockOperations {
         // Read child order straight from the Loro tree — its fractional index
         // is the source of truth for sibling order (ADR 0005), even when Turso
         // is also wired (the Turso `sort_key` column is only a projection of
-        // it). `list_children` returns child URIs in tree order; `get_blocks`
-        // preserves that input order.
+        // it). `get_blocks` preserves the input order.
         let backend = self.get_backend("").await?;
-        let child_ids = backend.list_children(parent_id.as_str()).await?;
+        let child_ids = backend.list_row_children(parent_id.as_str()).await?;
         let blocks = backend.get_blocks(child_ids).await?;
         Ok(blocks)
     }
@@ -1247,7 +1246,7 @@ impl CrudOperations<Block> for LoroBlockOperations {
 
         // Leaf: read the pre-delete sibling predecessor for the exact inverse.
         let siblings = backend
-            .list_children(block.parent_id.as_str())
+            .list_children_through_mount(block.parent_id.as_str())
             .await
             .map_err(|e| format!("delete: list siblings under {}: {e}", block.parent_id))?;
         // ALLOW(entity_uri_from_raw): sibling ids read back from the Loro tree
@@ -1297,7 +1296,7 @@ impl LoroBlockOperations {
     /// A bare `delete` never cascades: refuse `id` when it has children.
     async fn refuse_cascade(backend: &LoroBackend, id: &str) -> Result<()> {
         let children = backend
-            .list_children(id)
+            .list_children_through_mount(id)
             .await
             .map_err(|e| format!("delete: list children of {id}: {e}"))?;
         if !children.is_empty() {
