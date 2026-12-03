@@ -5,6 +5,9 @@
 FOLD-scope.a, 2026-10-12). §8 and the §4/§5 amendments (sync after the pair)
 follow Martin's rulings SEC1670 = a, SHARES1670 = a, ORGFILES1670 = a and
 DEVLIST1691, 2026-12-03 (#1690), and S2PAIR1665 = a (#1665); not built yet.
+**Amended 2026-12-03:** §9 (enrollment and removal, holon-work #1671; rulings
+REMOVE1671, OWNERKEY1671, CONFIRM1671, RECOVERY1671, SURFACE1671, SEC1670,
+RELAYGATE1672, PAIR1618, DEVLIST1691, SELFREC1691)
 **Date:** 2026-09-03
 **Deciders:** Martin (decision-inbox rulings D68–D78)
 **Relates to:**
@@ -164,7 +167,10 @@ nothing at all.
 
 `BlobSig` (module `acceptor` of `holon-sharing`) carries a blake3 digest
 with no sender authentication. Own-device pairing ships over direct iroh/QUIC
-only, where the QUIC peer identity is the authentication. `BlobSig` becomes keyed
+only, where the QUIC peer identity is the authentication and the device list of
+§9 is the admission: a peer is admitted only when its authenticated key has an
+`Enrolled` record and no `Removed` record (proposed record names, §9).
+`BlobSig` becomes keyed
 — Ed25519 over the canonical bytes, signer = the chain's terminal grantee —
 before any relay-backed or third-party share lands. This is tracked as an open
 security item, not a closed one.
@@ -207,26 +213,7 @@ device list on BOTH devices.
 
 #### The device list (the hand-over point to #1671)
 
-There is ONE device list (DEVLIST1691); each device holds its copy, persisted
-beside the store. #1671 owns it; the sync worker only reads it, to decide which
-devices it dials and admits. Its shape, stated once here so that #1671 can sign it without a change
-of shape:
-
-- `Enrolled { device key, added_at }`: a device of the same owner. The device
-  key is the peer's network identity (a typed key, not a string).
-- `Removed { device key, removed_at }`: a device the owner removed. Only #1671
-  writes it.
-
-Until #1671 lands (SEC1670 = a), the list is unsigned and holds only `Enrolled`
-records, written by today's invite-based pair in the module #1671 will own.
-When #1671 lands, the app refuses an unsigned list loudly with "pair this
-device again". There is no conversion code: each device pairs once more.
-Until then, a changed list file or a stolen 15-minute invite can add a device;
-#1671 closes that.
-
-The last address at which a peer was reachable is the sync worker's own cache,
-not part of the list. A list that cannot be read or parsed fails the start
-loudly and names the path; it never reads as "no paired device".
+The device list, its records and its unsigned first version are stated in §9, "The device list".
 
 #### When a round runs
 
@@ -319,6 +306,194 @@ The design card (#1690) is the first sub-issue of #1670; the impl cards follow.
 Out of scope here: the trust ceremony, the signature and removal (#1671); other
 networks and Android background work (#1672); the pairing UI (#1618); chunked
 snapshots (#1182).
+
+### 9. Enrolling and removing an own device
+
+A device joins the owner's vault only after a human confirms it on the device
+that holds the owner key. That device signs a record for it. The owner can
+remove a device, and the removal is final. This section is decided; the code
+does not have it yet. Names marked "proposed" do not exist in code.
+
+#### Rulings
+
+REMOVE1671 = a, OWNERKEY1671 = a, CONFIRM1671 = a, RECOVERY1671 = a,
+SURFACE1671 = a (Martin, 2026-12-03,
+https://github.com/holon-space/holon-work/issues/1691#issuecomment-7361645211);
+SEC1670 = a, RELAYGATE1672 = b, PAIR1618 = a (Martin); DEVLIST1691 and
+SELFREC1691 (settled 2026-12-03).
+
+#### Identity
+
+An own device is its device key. The device key lives in the OS keychain, and
+on Android in the Keystore (`docs/Reference/SUBTREE_SHARING.md`, "Device key
+custody"). The device key is the device's iroh node key, so QUIC authenticates
+it on every connection. Every pairing dial and every later dial uses the device
+key. A throw-away network key never becomes a paired identity.
+
+#### Authority
+
+Only the founding device holds the owner key (OWNERKEY1671). The first founding
+device is the device on which the owner offers the first pairing. The owner key
+is kept in the founding device's keychain. Only the founding device adds or
+removes a device. A device that does not hold the owner key refuses to offer a
+pairing (proposed refusal `NotFoundingDevice`), because an offer there would
+found a second owner key.
+
+The owner key has a recovery code. The founding device shows the recovery code
+once, at the first pairing offer, before it shows the invite (RECOVERY1671). The
+user gives consent to reveal the secret, and then confirms that the code is
+stored. The invite comes only after that confirmation.
+
+#### The device list
+
+There is ONE device list (DEVLIST1691). It holds two kinds of records:
+
+- proposed record `Enrolled { device key, added_at }`: a device of the owner.
+- proposed record `Removed { device key, removed_at }`: a device the owner
+  removed.
+
+The device key in a record is the peer's network identity. It is a typed key,
+not a string.
+
+The owner key signs every record, so only the founding device creates a
+record. Every device holds a copy of the list. A device checks every signature
+when it loads the list, against the owner public key it pinned at enrollment.
+The founding device signs an `Enrolled` record for its own key too
+(SELFREC1691). So every device runs the same admission rule:
+
+> A peer is admitted, and dialled, only when its QUIC-authenticated device key
+> has an `Enrolled` record and no `Removed` record.
+
+The set of records only grows. A merge of two copies is their union, so no merge
+can admit a removed device again.
+
+The paired-device sync worker creates and removes no record: it reads the list
+to admit and dial. The last address at which a peer was reachable is the sync
+worker's own cache. That cache is not part of the list, and it holds no
+secret.
+
+The first version of the list is unsigned (SEC1670). It has the same shape and
+holds only `Enrolled` records. A completed pair writes the record on both
+devices. While the list is unsigned, a changed copy of the list or a stolen
+invite can add a device. The signed version closes that. The signed version
+refuses an unsigned list loudly with "pair this device again". No code converts
+an unsigned list: each device pairs once more.
+
+A device list that cannot be read or parsed fails the start loudly and names
+the source of the list. It never reads as "no paired device".
+
+#### The ceremony
+
+The invite is a one-time capability: one peer, a short expiry. It also carries
+the owner public key. The invite does not admit a device. A device that proves
+the invite's capability becomes PENDING. CONFIRM1671 decides the rest:
+
+1. Both devices derive a short code from both device keys (commit, then reveal).
+   The phone shows the code.
+2. The human types the phone's code on the founding device (proposed operation
+   `pair_confirm`). The founding device compares it in constant time.
+3. A wrong code refuses loudly and drops the pending device.
+4. A matching code: the founding device signs `Enrolled` for the phone's device
+   key, persists the list, and only then sends the signed list to the phone.
+5. The phone checks the record against the owner public key of the invite.
+6. The phone shows that the founding device reports it paired. The human taps OK
+   on the phone.
+7. Only then does the phone persist the owner public key and the list, and adopt
+   the owner's store (§6, unchanged).
+
+```
+Founding device (owner key)                 Phone (device key)
+device.pair_offer
+  recovery code, once (first offer only)
+  invite: one-time capability + owner key
+          ---- invite (secret) ---------->  device.pair_with_owner(invite)
+          <--- dial with the device key,
+               capability proof -----------
+  phone is PENDING, not admitted
+          <=== short code: commit, reveal ===>
+                                            shows the code
+device.pair_confirm(code)  <-- human types the phone's code
+  match: sign Enrolled(phone key),
+  persist the list
+          ---- signed list -------------->  check the signature
+                                            human taps OK
+                                            persist owner key + list
+                                            archive, bootstrap, re-import (§6)
+```
+
+A stolen invite reaches PENDING only. Its holder cannot show the code that the
+human reads off the real phone. The pending slot holds one device, so a thief
+who dials first takes the slot and the real phone is refused loudly. The owner
+then cancels and offers again. This is a denial of service, and the pending list
+shows it.
+
+#### Reconnect
+
+After a restart of either device, the devices dial with their device keys. The
+receiving device admits the dial by the device list. No capability and no expiry
+take part.
+
+#### Removal
+
+The owner removes a device on the founding device (REMOVE1671, proposed
+operation `remove`). The consent states that the removed device keeps what it
+already holds. The founding device signs a `Removed` record, persists it, and
+then closes every live connection from that key. The founding device refuses
+that key at once and for good. Every other device refuses that key from the
+moment it holds the `Removed` record, and for good. A `Removed` record is never
+undone. Removal is forward-only (ADR 0028 K2 and D3): the removed device keeps
+its copy. A device that holds the `Removed` record sends it no change and takes
+no change from it. That device refuses its dial with a typed refusal (proposed
+`DeviceRemoved`), and the removed device shows that refusal as a visible
+condition. The same hardware joins again only with a new device key, which is a
+new identity, through a new ceremony.
+
+#### Failure
+
+A device list whose signature does not verify, or whose owner key does not match
+the pinned key, is refused as a whole. The device then refuses every own-device
+dial and raises a visible condition that names the source of the list. It
+never loads such a list "anyway". This is fail closed and fail loud.
+
+#### Surface
+
+MCP and the generic operation menus come first; a QR code comes later
+(SURFACE1671). The operations are on entity `device`. The Settings "Devices"
+section, with "Pair a new device" and "Join another device's store", is the GUI
+home of pairing (PAIR1618). Enrollment runs through the same operations there.
+
+| Operation | In code | Result |
+| --- | --- | --- |
+| `pair_offer` | exists | the invite: a secret; the recovery code on the first offer: a secret |
+| `pair_with_owner(invite)` | exists | takes the invite as a secret input |
+| `pair_pending` | proposed | the pending device: short key form, offer time, code state |
+| `pair_confirm(code)` | proposed | the signed `Enrolled` record |
+| `pair_reject` | proposed | drops the pending device |
+| `devices` | proposed | the device list, with added and removed times |
+| `remove(device)` | proposed | the signed `Removed` record; needs consent |
+| `pair_cancel` | exists | ends the offer |
+| `pair_retry_reimport` | exists | re-runs the re-import of §6 |
+
+A secret result follows the operation surfaces proposal
+(`docs/Proposals/OPERATION_SURFACES.md`): it needs the proposed
+`reveals_secret` consent, and it never enters a log, token content or an MCP
+read.
+
+#### Consequence for the relay
+
+The relay default switches to iroh's n0 relay when the signed device list ships
+(RELAYGATE1672). The n0 relay carries QUIC end to end, so the admission rule
+above holds unchanged.
+
+#### Open questions
+
+- **Recovery target.** On which device does the recovery code restore the owner
+  key? (a) Only on a new install, which then becomes the founding device. (b) On
+  an already enrolled device, which then becomes the founding device.
+- **List updates on other devices.** How does a non-founding device learn of a
+  `Removed` record for a third device? (a) The founding device sends the whole
+  signed list on every connection. (b) The list replicates as a container of the
+  store.
 
 ## Consequences
 
