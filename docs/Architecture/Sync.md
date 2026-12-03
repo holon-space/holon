@@ -221,6 +221,8 @@ Iroh P2P is independently optional (bundled with Loro; future: separate env var)
 
 **History trim rule.** Each sync handshake (`holon-sync/2`) carries the sender's version vector and its map `device -> last known version vector` (`crates/holon-loro/src/peer_versions.rs`); the receiver merges it, per device the larger vector, after it imported the sender's delta, and persists it beside the store. The global document's compacting snapshot trims only below the meet of that map and its own version, so no paired device can send an update that depends on trimmed history. A device with no recorded peer does not trim. A peer the store would still refuse (one that joined after a trim without adopting the history, or one that speaks an older protocol) raises a `PeerUpdateRefused` or `SyncProtocolMismatch` condition on the refusing device.
 
+**Paired-device sync.** Two devices of one owner keep the whole global document equal after the pair: one worker per device runs one bidirectional round with every paired device after a local commit (debounced), at start and at resume; imports never start a round; an unreachable peer raises a sticky condition. The worker reads the ONE device list that #1671 owns. Model, scenarios and the impl cards: [ADR 0033 §8](../adr/0033-own-device-pairing-whole-store-replication.md) (rulings SEC1670 = a, SHARES1670 = a, ORGFILES1670 = a, DEVLIST1691, S2PAIR1665 = a). Proposed, not built: today the pair copies the store once and no round runs after it.
+
 ### LoroBackend (Document Repository)
 
 The high-level repository implementation that provides the primary API for block document operations. `LoroBackend` wraps `LoroDocument` (an internal thin wrapper around `loro::LoroDoc`) and implements the repository trait hierarchy.
