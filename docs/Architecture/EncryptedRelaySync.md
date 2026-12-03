@@ -79,7 +79,9 @@ for Holon; fully-blind with client-side compaction is the chosen point.
 - **D4 leases + owner-signed policy** → key distribution: a valid lease is
   what entitles a peer to the current container key; revocation =
   non-renewal.
-- **H5 enrollment ceremony (W4 lane)** → the key-exchange bootstrap.
+- **H5 enrollment ceremony** ([ADR 0033 §9](../adr/0033-own-device-pairing-whole-store-replication.md))
+  → the key-exchange bootstrap. Its owner-signed device list is what a relay
+  blob signer is checked against.
 - **iroh** (already in-tree) has blob-store + gossip layers; a self-hosted
   blind relay is a small service, not a platform.
 

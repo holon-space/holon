@@ -214,6 +214,10 @@ the sharing device — the ticket's `addr`, or one leaked via `remember_peer`
 into the `.peers.json` sidecar. This raises the bar in practice but is not a
 security boundary: LAN addresses are observable and are persisted to disk.
 
+The own-device pairing invite is not a bearer admission: a device that
+presents it reaches PENDING only, and a human confirms it on the founding
+device ([ADR 0033 §9](../adr/0033-own-device-pairing-whole-store-replication.md)).
+
 Phase 1 assumes the ticket travels over a trusted channel (iMessage, Signal,
 in-person QR scan). UIs that generate a ticket **must** surface a warning that
 the ticket should not be posted publicly — **and**, until B1 is fixed, that the
