@@ -6,8 +6,14 @@ Two operations let peers collaborate on a subtree of the global Loro tree:
   rooted at `id` into its own `LoroDoc`, replace it locally with a mount node,
   advertise the shared doc over Iroh. Returns a base64 ticket.
 - `accept_shared_subtree(parent_id, ticket)` on entity `shared_tree` — pull
-  the shared doc from the sharing peer and create a mount node under
-  `parent_id`.
+  the shared doc from the sharing peer and create a mount node.
+
+A mount never sits under a non-page: it bubbles to the nearest page ancestor
+([Model.md](../Architecture/Model.md), Amendment A). Accept puts the mount
+under the nearest page of `parent_id` (itself when it is a page), else under
+the "Shared with me" root; share puts it under the nearest page of `id`'s
+parent, else at the top level. Both responses name that parent in
+`placed_under` (`share_subtree`: `null` at the top level).
 
 Both are implemented by `LoroShareBackend` and registered as an
 `OperationProvider` by `LoroModule` behind the `iroh-sync` feature flag
@@ -395,10 +401,11 @@ A                                   B
                               |      start advertiser (long-lived endpoint)
                               |      sync_doc_initiate — pull state (timeout-bounded)
                               |      save shared snapshot
-                              |      create mount node under parent_Y
+                              |      create mount node under the nearest
+                              |        page of parent_Y, else "Shared with me"
                               |      project the shared subtree into SQL
                               |      register + attach save/sync/projection workers
-                              |    <-- returns mount_block_id
+                              |    <-- returns mount_block_id, placed_under
 ```
 
 `share_subtree` sequences fork → snapshot-save → prune and claims to do so
