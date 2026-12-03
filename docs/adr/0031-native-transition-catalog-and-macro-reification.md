@@ -326,8 +326,8 @@ never a security boundary.
 
 ## Amendment 2026-12-01 — user operations as typed transitions
 
-Status: accepted (Martin, holon-work #1650, rulings OPSURF1 and OPSURF5-OPSURF16;
-arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #1650
+Status: accepted (Martin, holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF16 and,
+for UT5, DELREC1650 of 2026-12-03; arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #1650
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
 
@@ -367,7 +367,11 @@ replace the mark because the macro erases them to strings.
   call, taken once, expiring, never built from data. A dylint refuses direct Rust calls
   of consent methods outside sync, undo, migration and tests.
   `TransitionDescriptor.irreversible` and `user_gesture_only_ops` go away.
-- **UT5 — undo before confirm.** Block deletes become reversible. Consent remains for
+- **UT5 — undo before confirm.** Block deletes write a delete record; undo removes
+  it. The record holds the root, the blocks visible under the root when the person
+  decided, and the actor; a block is dead only while a record covers it and it is
+  still under that root, so the result does not depend on merge order and undo
+  re-creates nothing. The rule is the same on every storage. Consent remains for
   effects that leave the device: audience growth (`widens_audience`), share
   revocation (`ends_shares`: an unshare, and the shares a deleted subtree ends),
   device-key replacement (`replaces_device_key`), and a secret result that leaves the

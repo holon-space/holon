@@ -372,6 +372,14 @@ worst case is not "LWW per field": create the container with its node
     identity collision, task-keyword prior state, proposals) and the MCP
     `dense_patch` read-back still decide on the projection. The M5 plan
     lists each one and moves it before SqlOnly moves onto Loro.
+19. **A delete is a record; deadness is derived** (ruling DELREC1650,
+    [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md) section 5).
+    A delete writes a record: the root, the blocks visible under the root
+    when the person decided, the actor. A block is dead only while a record
+    covers it and it is still under that root; a block that arrives later
+    stays alive, kept under the deleted root. Undo removes only its own
+    record; block ids stay. The same rule holds on Loro, Turso and Org
+    files. Ruled, not built.
 
 ## Conditions: how a degradation reaches the user (ADR 0035)
 
@@ -491,3 +499,6 @@ command log; `id_mappings` is the `OwnForeign(map)` ID capability of
 Replication §2. What we keep warm today are the hard-to-retrofit invariants:
 client-minted operation IDs, serializable ops with provenance, inverse ops,
 anchored (not offset) positions.
+A delete record (invariant 19) makes the result independent of merge order,
+so a delete made offline needs no replay check; `based_on` (an Observation,
+BASEDON1650) is the early ask while the person is present.
