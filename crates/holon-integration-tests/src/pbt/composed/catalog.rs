@@ -214,6 +214,7 @@ fn central_invariants() -> Vec<Box<dyn CapInvariant>> {
         // teeth assert it by id.
         holon_pbt_core::capabilities::inv_pair_focus_current_focus_rows(),
         invariants::focus_roots::wire(),
+        invariants::main_panel_shows_home::wire(),
         invariants::typed_matview_matches_ref::wire(),
         invariants::typed_loro_matches_ref::wire(),
         invariants::typed_operations_reach_profiles::wire(),

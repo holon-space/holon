@@ -3112,6 +3112,11 @@ pub trait RefNavHistory {
     /// True iff the drawer panel `panel_id` is open — sidebar clicks only reach
     /// their targets while the panel is expanded. Defaults open when untracked.
     fn drawer_is_open(&self, panel_id: &str) -> bool;
+    /// The page Go Home shows, read from the `:home:` property of the Main
+    /// Panel layout block; `Err` says why there is none.
+    fn home_target(&self) -> Result<EntityUri, String>;
+    /// The kind of the transition applied last; `None` before the first.
+    fn last_transition(&self) -> Option<&'static str>;
 }
 
 /// Reference-side navigation-history + focus mutation surface for the
@@ -3264,7 +3269,8 @@ pub trait RefBootMut: RefBoot {
     fn mark_jj_initialized(&mut self);
     /// `StartApp`: the whole boot reference effect — flip `app_started`, seed
     /// the bundled default layout / seed profile / sidebar watch, and
-    /// (fresh boot only) open the default drawers + focus `block:journals`.
+    /// (fresh boot only) open the default drawers, then Go Home on a blank
+    /// Main.
     fn boot_app(&mut self);
 }
 
