@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use holon_api::EntityName;
+use holon_api::MenuExposure;
+use holon_api::NonMenuSurface;
 use holon_api::ParamEntryKind;
 use holon_api::ParamRole;
 use holon_api::Value;
@@ -58,9 +60,9 @@ impl MatchedOperation {
 
 /// Find operations satisfiable with the given available params.
 ///
-/// Intent filtering: a drop position in the context keeps only the operations
-/// that take a placement, so e.g. `delete` does not match during a drag just
-/// because it only needs `id`.
+/// Intent filtering: a drop position in the context keeps only the drop
+/// operations, so e.g. `delete` does not match during a drag just because it
+/// only needs `id`.
 pub fn find_satisfiable(
     operations: &[OperationWiring],
     available_params: &HashMap<String, Value>,
@@ -68,7 +70,7 @@ pub fn find_satisfiable(
     let mut results: Vec<MatchedOperation> = operations
         .iter()
         .map(|ow| &ow.descriptor)
-        .filter(|op| !available_params.contains_key(TREE_POSITION) || takes_placement(op))
+        .filter(|op| !available_params.contains_key(TREE_POSITION) || is_drop_op(op))
         .map(|op| try_match_from_context(op, available_params))
         // Only keep an op that resolved at least something useful.
         .filter(|m| !m.resolved_params.is_empty() || m.descriptor.required_params.is_empty())
@@ -93,8 +95,16 @@ pub fn find_satisfiable(
     results
 }
 
-fn takes_placement(op: &OperationDescriptor) -> bool {
-    op.required_params
+/// A drop is the pointer gesture that gives a placement. Taking a placement
+/// alone is not enough: undo inverses and programmatic moves take one too.
+fn is_drop_op(op: &OperationDescriptor) -> bool {
+    matches!(
+        op.menu_exposure,
+        MenuExposure::NotListed {
+            surface: NonMenuSurface::PointerGesture
+        }
+    ) && op
+        .required_params
         .iter()
         .any(|p| p.role == ParamRole::Placement)
 }
@@ -200,8 +210,9 @@ mod tests {
         OperationParam::from_hint(name, hint, "")
     }
 
-    /// The real block catalog plus a hand-built op whose subject is not named
-    /// `id`, as the engine's `convert_block_to_page` is.
+    /// The real block catalog plus hand-built ops: a subject not named `id`,
+    /// as the engine's `convert_block_to_page` has, and a pointer gesture
+    /// with no params, as a selectable's click is.
     fn catalog() -> Vec<OperationWiring> {
         let mut ops: Vec<OperationWiring> =
             holon_core::__operations_block_operations::block_operations(
@@ -228,6 +239,11 @@ mod tests {
                 )
             }],
         ));
+        let mut click = make_op("select_row", vec![]);
+        click.descriptor.menu_exposure = MenuExposure::NotListed {
+            surface: NonMenuSurface::PointerGesture,
+        };
+        ops.push(click);
         ops
     }
 
@@ -270,24 +286,61 @@ mod tests {
             })
     }
 
-    /// Where the context says a param's value comes from.
-    fn source(
-        op: &OperationDescriptor,
-        p: &OperationParam,
-        ctx: &HashMap<String, Value>,
-        half: &str,
-    ) -> Option<Value> {
-        if let Some(v) = ctx.get(&p.name) {
+    #[derive(Clone, Copy)]
+    enum Source {
+        Focused,
+        DropParent,
+        DropAfter,
+    }
+
+    /// The params the context fills under another name than their own: the
+    /// subject, and every parent/after pair as a placement. Every other param
+    /// is filled by its own name or not at all.
+    const FILLS: &[(&str, &str, Source)] = &[
+        ("convert_block_to_page", "target", Source::Focused),
+        ("move_block", "parent_id", Source::DropParent),
+        ("move_block", "after_block_id", Source::DropAfter),
+        ("move_to_position", "parent_id", Source::DropParent),
+        ("move_to_position", "after_block_id", Source::DropAfter),
+        ("restore_split", "block_parent", Source::DropParent),
+        ("restore_split", "after_id", Source::DropAfter),
+    ];
+
+    fn expected_fill(op: &str, param: &str, ctx: &HashMap<String, Value>) -> Option<Value> {
+        if let Some(v) = ctx.get(param) {
             return Some(v.clone());
         }
-        match p.role {
-            ParamRole::Subject => ctx.get(&op.id_column).cloned(),
-            ParamRole::Placement => match ctx.get(TREE_POSITION) {
-                Some(Value::Object(drop)) => drop.get(half).cloned(),
-                _ => None,
-            },
-            ParamRole::Ask => None,
+        let (_, _, source) = FILLS.iter().find(|(o, p, _)| *o == op && *p == param)?;
+        let drop_half = |half: &str| match ctx.get(TREE_POSITION) {
+            Some(Value::Object(drop)) => drop.get(half).cloned(),
+            _ => None,
+        };
+        match source {
+            Source::Focused => ctx.get("id").cloned(),
+            Source::DropParent => drop_half("parent"),
+            Source::DropAfter => drop_half("after"),
         }
+    }
+
+    /// The expected offers, written down apart from the matcher: a present
+    /// key keeps only its ops. The selection and the column keys filter
+    /// nothing: they only prefill an ask or match a param by name.
+    const INTENT: &[(&str, &[&str])] = &[
+        (TREE_POSITION, &["move_block"]),
+        (SELECTED_ID, &["move_block", "embed_entity"]),
+        ("title", &["set_title"]),
+        ("task_state", &["set_state"]),
+        ("priority", &["set_priority"]),
+    ];
+    const UNFILTERED: &[&str] = &[SELECTED_ID, "title", "task_state", "priority"];
+
+    fn intended(op: &str, ctx: &HashMap<String, Value>) -> bool {
+        let present: Vec<&[&str]> = INTENT
+            .iter()
+            .filter(|(key, _)| ctx.contains_key(*key) && !UNFILTERED.contains(key))
+            .map(|(_, ops)| *ops)
+            .collect();
+        present.is_empty() || present.iter().any(|ops| ops.contains(&op))
     }
 
     proptest! {
@@ -306,7 +359,7 @@ mod tests {
                 let op = &wiring.descriptor;
                 let m = try_match_from_context(op, &ctx);
                 for p in &op.required_params {
-                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), source(op, p, &ctx, "parent"), "{}.{}", op.name, p.name);
+                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), expected_fill(&op.name, &p.name, &ctx), "{}.{}", op.name, p.name);
                     let picker = matches!(p.entry, ParamEntryKind::BlockPicker | ParamEntryKind::PlacementPicker);
                     let missing = !m.resolved_params.contains_key(&p.name);
                     prop_assert_eq!(
@@ -315,14 +368,13 @@ mod tests {
                         "{}.{}: the selection prefills a missing picker and never binds", op.name, p.name
                     );
                 }
-                for p in op.optional_params.iter().filter(|p| p.role == ParamRole::Placement) {
-                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), source(op, p, &ctx, "after"));
+                for p in &op.optional_params {
+                    let fill = FILLS.iter().any(|(o, n, _)| *o == op.name && *n == p.name);
+                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), fill.then(|| expected_fill(&op.name, &p.name, &ctx)).flatten(), "{}.{}", op.name, p.name);
                 }
 
                 let useful = !m.resolved_params.is_empty() || op.required_params.is_empty();
-                let intended = !ctx.contains_key(TREE_POSITION)
-                    || op.required_params.iter().any(|p| p.role == ParamRole::Placement);
-                prop_assert_eq!(names.contains(&op.name.as_str()), useful && intended, "{} offered", op.name);
+                prop_assert_eq!(names.contains(&op.name.as_str()), useful && intended(&op.name, &ctx), "{} offered", op.name);
             }
 
             if ctx.contains_key(TREE_POSITION) {
@@ -408,5 +460,37 @@ mod tests {
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].operation_name(), "simple"); // fully satisfied first
         assert_eq!(matches[1].operation_name(), "complex");
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        /// On a drop the base offered only the ops that mapped the drop or a
+        /// present context key (`move_block`, plus the selection and identity
+        /// maps): never an undo inverse or a second move op.
+        #[test]
+        fn a_drop_offers_only_the_ops_the_base_offered(
+            ctx in context(),
+            after in prop::option::of("[a-z]{1,4}"),
+        ) {
+            let mut ctx = ctx;
+            let mut drop = HashMap::from([("parent".to_string(), text("block:drop-parent"))]);
+            if let Some(after) = after {
+                drop.insert("after".to_string(), text(&format!("block:{after}")));
+            }
+            ctx.insert(TREE_POSITION.to_string(), Value::Object(drop));
+            let base_offers = ["move_block", "embed_entity", "set_title", "set_state", "set_priority"];
+            for m in find_satisfiable(&catalog(), &ctx) {
+                prop_assert!(
+                    base_offers.contains(&m.operation_name()),
+                    "{} is offered on a drop; the base offered only {:?}",
+                    m.operation_name(),
+                    base_offers
+                );
+            }
+        }
     }
 }
