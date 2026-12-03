@@ -1157,16 +1157,22 @@ impl Model {
             .collect()
     }
 
-    /// The auto transitions to quiescence, no timer.
+    /// The auto transitions to quiescence, no timer: one firing at a time,
+    /// then evaluate again. The pair: highest priority, then declaration
+    /// order, then subject order. `MAX_ROUNDS` bounds the firings.
     fn quiesce(&mut self, now: Duration) -> Result<Vec<EffectRequest>, usize> {
+        let mut autos: Vec<Transition> = self
+            .spec
+            .transitions
+            .iter()
+            .filter(|t| t.trigger == Trigger::Auto)
+            .cloned()
+            .collect();
+        autos.sort_by_key(|t| std::cmp::Reverse(t.priority));
         for _ in 0..MAX_ROUNDS {
             self.apply_pending_undos();
             self.release_held();
-            let mut started = Vec::new();
-            for t in self.spec.transitions.clone() {
-                if t.trigger != Trigger::Auto {
-                    continue;
-                }
+            let next = autos.iter().find_map(|t| {
                 let subjects: BTreeSet<String> = self
                     .slots
                     .iter()
@@ -1176,32 +1182,31 @@ impl Model {
                     })
                     .map(|((_, s), _)| s.clone())
                     .collect();
-                for s in subjects {
-                    if let Ok((trace, input)) = self.decide(&t, &s) {
-                        let occ = match self.answered_of(&t.name) {
-                            Some(p) => match self.answered_field(&p, &s, ANSWER_ID_KEY) {
-                                Value::String(answer) => work_occurrence(&t.name, &answer),
-                                other => panic!("the answer id is {other:?}"),
-                            },
-                            None => {
-                                self.next_minted += 1;
-                                OccurrenceId::Minted {
-                                    transition: Arc::from(t.name.as_str()),
-                                    n: self.next_minted,
-                                }
-                            }
-                        };
-                        started.push(self.start(&t, &s, occ, trace, input, now));
-                    }
-                }
-            }
-            if started.is_empty() {
+                subjects.into_iter().find_map(|s| {
+                    let (trace, input) = self.decide(t, &s).ok()?;
+                    Some((t, s, trace, input))
+                })
+            });
+            let Some((t, s, trace, input)) = next else {
                 self.derive_parked_waits();
                 return Ok(std::mem::take(&mut self.requests));
-            }
-            for id in started {
-                self.run_body(id, now);
-            }
+            };
+            let t = t.clone();
+            let occ = match self.answered_of(&t.name) {
+                Some(p) => match self.answered_field(&p, &s, ANSWER_ID_KEY) {
+                    Value::String(answer) => work_occurrence(&t.name, &answer),
+                    other => panic!("the answer id is {other:?}"),
+                },
+                None => {
+                    self.next_minted += 1;
+                    OccurrenceId::Minted {
+                        transition: Arc::from(t.name.as_str()),
+                        n: self.next_minted,
+                    }
+                }
+            };
+            let id = self.start(&t, &s, occ, trace, input, now);
+            self.run_body(id, now);
         }
         Err(MAX_ROUNDS)
     }

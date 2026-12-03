@@ -1,12 +1,17 @@
 use petri_net::MemStore;
 use petri_net::testkit::RestoreOp;
 use petri_net::testkit::TestKinds;
+use petri_net::testkit::WaiterOp;
+use petri_net::testkit::arb_by_head_case;
 use petri_net::testkit::arb_net_case;
 use petri_net::testkit::arb_restore_ops;
+use petri_net::testkit::arb_waiter_ops;
 use petri_net::testkit::check_atomicity;
+use petri_net::testkit::check_by_head_refusal;
 use petri_net::testkit::check_footprint;
 use petri_net::testkit::check_restore_order;
 use petri_net::testkit::check_settle_laws;
+use petri_net::testkit::check_waiter_order;
 use petri_net::testkit::take_fifo_moves_into_non_empty;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -19,6 +24,11 @@ fn mem(places: &[(u8, petri_net::Discipline)]) -> MemStore<TestKinds> {
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_net_orders_by_head_only_of_an_own_key_token_consume(case in arb_by_head_case()) {
+        check_by_head_refusal(&case)?;
+    }
 
     #[test]
     fn a_firing_applies_all_outputs_or_none(case in arb_net_case()) {
@@ -42,6 +52,24 @@ proptest! {
         }
         check_restore_order(mem, &ops)?;
     }
+
+    #[test]
+    fn a_freed_pool_unit_goes_to_the_oldest_waiter(ops in arb_waiter_ops()) {
+        for fixed in waiter_examples() {
+            check_waiter_order(mem, &fixed)?;
+        }
+        check_waiter_order(mem, &ops)?;
+    }
+}
+
+/// The older waiter holds the higher key; then a newer waiter arrives
+/// between two frees.
+fn waiter_examples() -> [Vec<WaiterOp>; 2] {
+    use WaiterOp::*;
+    [
+        vec![Arrive(2), Arrive(0), Free],
+        vec![Arrive(2), Arrive(1), Free, Arrive(0), Free, Free],
+    ]
 }
 
 /// Two takes from one row fail older first, then a newer write lands between

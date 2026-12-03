@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use crate::Agenda;
 use crate::Applied;
 use crate::At;
 use crate::Discipline;
 use crate::Fire;
+use crate::KeyOrder;
 use crate::Kinds;
 use crate::Net;
 use crate::Out;
+use crate::RowView;
 use crate::Store;
 use crate::TransitionId;
 use crate::Trigger;
@@ -90,11 +93,31 @@ pub type Evaluation<K, R> = (
 );
 
 impl<K: Kinds> Net<K> {
-    /// Checks the store against the net (places, disciplines, row sizes).
+    /// The first bind of a store to this net checks the store against the net
+    /// (places, disciplines, row sizes) and puts every candidate pair on the
+    /// store's agenda; later binds find the agenda kept by the store's writes.
     pub fn bind<'a, S: Store<K>>(
         &'a self,
         store: &'a mut S,
     ) -> Result<Bound<'a, K, S>, StoreMismatch<K::Place, K::Key>> {
+        if !store.agenda().is_for(self.id) {
+            self.check(store)?;
+            let pending = self.key_places.iter().enumerate().map(|(rank, places)| {
+                let keys = places.iter().flat_map(|p| store.keys(p)).collect();
+                (rank, keys)
+            });
+            let pending = pending.filter(|(_, keys): &(_, BTreeSet<_>)| !keys.is_empty());
+            let pending = pending.collect();
+            store.agenda().reset(self.id, pending);
+        }
+        Ok(Bound {
+            net: self,
+            store,
+            settled: false,
+        })
+    }
+
+    fn check<S: Store<K>>(&self, store: &S) -> Result<(), StoreMismatch<K::Place, K::Key>> {
         let net: Vec<_> = self.places().collect();
         let in_store = store.places();
         if net != in_store {
@@ -116,11 +139,7 @@ impl<K: Kinds> Net<K> {
                 }
             }
         }
-        Ok(Bound {
-            net: self,
-            store,
-            settled: false,
-        })
+        Ok(())
     }
 }
 
@@ -169,6 +188,24 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
         if (tr.trigger == Trigger::Auto) != binding.is_none() {
             return (Err(WhyNot::WrongTrigger), fp);
         }
+        self.evaluate(t, key, binding, fp)
+    }
+
+    fn evaluate(
+        &self,
+        t: TransitionId,
+        key: &K::Key,
+        binding: Option<&K::Binding>,
+        mut fp: Footprint<K::Place, K::Key, S::RowStamp>,
+    ) -> Evaluation<K, S::RowStamp> {
+        let net = self.net;
+        let store = &*self.store;
+        let tr = net.transition(t);
+        let stamped = |row: (K::Place, K::Key)| {
+            let stamp = store.row_stamp(&row.0, &row.1);
+            (row, stamp)
+        };
+        let consumes: Vec<_> = tr.consumes.iter().map(|a| a.row(key)).collect();
         let mut taken: BTreeMap<&(K::Place, K::Key), usize> = BTreeMap::new();
         for (arc, row) in consumes.iter().enumerate() {
             let n = taken.entry(row).or_insert(0);
@@ -293,21 +330,63 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
         Ok(self.apply(t, key, fire))
     }
 
-    fn first_enabled(&self) -> Option<(TransitionId, K::Key, Fire<K>)> {
-        for &t in &self.net.auto_order {
-            let tr = self.net.transition(t);
-            let own = tr
-                .consumes
-                .iter()
-                .filter(|a| matches!(a.key, crate::KeySel::Own))
-                .map(|a| &a.place);
-            let keys: BTreeSet<K::Key> = own
-                .chain(&tr.same_key_reads)
-                .flat_map(|p| self.store.keys(p))
-                .collect();
+    /// Fires a pair its caller chose, with a binding the caller chose (e.g.
+    /// a minted id), whatever its trigger and with no quiescence check: the
+    /// caller orders its firings. A refusal leaves the store unchanged.
+    pub fn fire_chosen(
+        &mut self,
+        t: TransitionId,
+        key: K::Key,
+        binding: K::Binding,
+    ) -> Result<FiredOf<K, S>, WhyNot<K::Place, K::Key>> {
+        let fp = Footprint {
+            rows: BTreeMap::new(),
+            scans: BTreeSet::new(),
+            outputs: BTreeMap::new(),
+        };
+        let fire = self.evaluate(t, &key, Some(&binding), fp).0?;
+        self.settled = false;
+        Ok(self.apply(t, key, fire))
+    }
+
+    fn first_enabled(&mut self) -> Option<(TransitionId, K::Key, Fire<K>)> {
+        let mut agenda = std::mem::take(self.store.agenda());
+        let first = self.first_on(&mut agenda);
+        *self.store.agenda() = agenda;
+        first
+    }
+
+    /// Tries the pending pairs in firing order; a pair not tried is not
+    /// enabled, so the first enabled pending pair is the first enabled pair.
+    fn first_on(&self, agenda: &mut Agenda<K>) -> Option<(TransitionId, K::Key, Fire<K>)> {
+        let net = self.net;
+        agenda.sync(&net.keyed_by);
+        for rank in agenda.ranks() {
+            let t = net.auto_order[rank];
+            let candidate = |k: &K::Key| {
+                let rows = net.key_places[rank].iter();
+                rows.into_iter().any(|p| !self.store.row(p, k).is_empty())
+            };
+            let (mut keys, idle): (Vec<K::Key>, Vec<K::Key>) =
+                agenda.keys(rank).into_iter().partition(candidate);
+            for k in &idle {
+                agenda.forget(rank, k);
+            }
+            if let KeyOrder::ByHead(place) = &net.transition(t).key_order {
+                // Stable: equal ranks stay ascending.
+                keys.sort_by_cached_key(|k| match self.store.row(place, k) {
+                    RowView::Tokens(t) => t.first().map(|t| K::arrival(t)),
+                    RowView::Count(_) => unreachable!("ByHead names a token place"),
+                });
+            }
             for key in keys {
-                if let Ok(fire) = self.enabled(t, &key, None).0 {
-                    return Some((t, key, fire));
+                agenda.evaluated(t, &key);
+                match self.enabled(t, &key, None) {
+                    (Ok(fire), _) => return Some((t, key, fire)),
+                    (Err(_), fp) => {
+                        let rows = fp.rows.into_keys().chain(fp.outputs.into_keys());
+                        agenda.die(rank, key, rows, fp.scans);
+                    }
                 }
             }
         }
@@ -315,8 +394,8 @@ impl<K: Kinds, S: Store<K>> Bound<'_, K, S> {
     }
 
     /// The pair `settle` fires next: highest priority, then declaration order,
-    /// then key order.
-    pub fn next_enabled(&self) -> Option<(TransitionId, K::Key)> {
+    /// then the transition's key order.
+    pub fn next_enabled(&mut self) -> Option<(TransitionId, K::Key)> {
         self.first_enabled().map(|(t, k, _)| (t, k))
     }
 

@@ -1,5 +1,6 @@
 //! Verifier probe: producers of several places, manual co-producers, and
-//! several subjects enabled in the same round.
+//! several subjects enabled by one write; priority orders every enabled auto
+//! transition.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -64,40 +65,26 @@ fn yaml(ts: &[T]) -> String {
     format!("name: priority\nplaces:\n{places}transitions:\n{transitions}")
 }
 
+/// Per subject, one firing at a time: the enabled auto transition with the
+/// highest priority, the earlier in the file on equal priority.
 fn reference(ts: &[T], subjects: usize) -> BTreeMap<String, Vec<String>> {
-    let pref = |j: usize, i: usize| {
-        (ts[j].priority, std::cmp::Reverse(j)) > (ts[i].priority, std::cmp::Reverse(i))
-    };
     let outs = |i: usize| -> BTreeSet<String> { ts[i].outs.iter().map(|&o| place(i, o)).collect() };
     let mut all = BTreeMap::new();
     for s in 0..subjects {
         let mut filled = BTreeSet::new();
-        let mut done = BTreeSet::new();
         let mut seq = Vec::new();
-        loop {
-            let cand: Vec<usize> = (0..ts.len())
-                .filter(|&i| !ts[i].manual && ts[i].enabled[s] && !done.contains(&i))
-                .filter(|&i| outs(i).is_disjoint(&filled))
-                .collect();
-            let fire: Vec<usize> = cand
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    !cand
-                        .iter()
-                        .any(|&j| j != i && !outs(j).is_disjoint(&outs(i)) && pref(j, i))
-                })
-                .collect();
-            if fire.is_empty() {
-                break;
-            }
-            for &i in &fire {
-                filled.extend(outs(i));
-                done.insert(i);
-                seq.push(format!("T{i}"));
-            }
+        while let Some(i) = (0..ts.len())
+            .filter(|&i| !ts[i].manual && ts[i].enabled[s] && !seq.contains(&i))
+            .filter(|&i| outs(i).is_disjoint(&filled))
+            .min_by_key(|&i| (std::cmp::Reverse(ts[i].priority), i))
+        {
+            filled.extend(outs(i));
+            seq.push(i);
         }
-        all.insert(format!("s{s}"), seq);
+        all.insert(
+            format!("s{s}"),
+            seq.iter().map(|i| format!("T{i}")).collect(),
+        );
     }
     all
 }

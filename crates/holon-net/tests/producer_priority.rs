@@ -1,12 +1,14 @@
-//! ADR 0032 §9.1: priority acts only among the producers of one place.
+//! The firing rule: priority orders every enabled auto transition, not only
+//! the producers of one place; one firing at a time, then evaluate again.
 //!
 //! Each drawn net has auto transitions in file order. A transition either
 //! shares an output place with other producers or has an output place of its
 //! own. Every one consumes its own input, reads `Go` and is inhibited by its
-//! output, so one write of `Go` enables the drawn set in one round. The
-//! reference: per shared place the enabled producer with the highest priority
-//! fires, the earlier in the file on equal priority; every other enabled
-//! transition fires too; all fire in file order.
+//! output, so one write of `Go` enables the drawn set at once. The reference:
+//! per shared place the enabled producer with the highest priority fires
+//! (the earlier in the file on equal priority) and inhibits the others; every
+//! other enabled transition fires too; all fire by priority, then file order.
+//! The executor and the reference model each must fire that order.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -23,6 +25,8 @@ use holon_net::load::net_def;
 use proptest::prelude::*;
 
 use crate::exec_support::Checked;
+use crate::exec_support::OrderT;
+use crate::exec_support::model_fire_order;
 
 const SHARED: usize = 3;
 
@@ -65,7 +69,7 @@ fn reference(ts: &[Drawn]) -> Vec<String> {
     let preferred = |j: usize, i: usize| {
         (ts[j].priority, std::cmp::Reverse(j)) > (ts[i].priority, std::cmp::Reverse(i))
     };
-    (0..ts.len())
+    let mut fire: Vec<usize> = (0..ts.len())
         .filter(|&i| ts[i].enabled)
         .filter(|&i| {
             !(0..ts.len()).any(|j| {
@@ -75,8 +79,23 @@ fn reference(ts: &[Drawn]) -> Vec<String> {
                     && preferred(j, i)
             })
         })
-        .map(|i| format!("T{i}"))
-        .collect()
+        .collect();
+    fire.sort_by_key(|&i| (std::cmp::Reverse(ts[i].priority), i));
+    fire.into_iter().map(|i| format!("T{i}")).collect()
+}
+
+fn model_fired(ts: &[Drawn]) -> Vec<String> {
+    let order: Vec<OrderT> = ts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| OrderT {
+            priority: t.priority,
+            inhibits: Some(output(i, t)),
+            out: output(i, t),
+            enabled: t.enabled,
+        })
+        .collect();
+    model_fire_order(&order)
 }
 
 fn fired(ts: &[Drawn]) -> Vec<String> {
@@ -127,11 +146,31 @@ fn drawn() -> impl Strategy<Value = Vec<Drawn>> {
     )
 }
 
+/// Two transitions with outputs of their own: the higher priority fires
+/// first although it comes later in the file.
+fn fixed() -> Vec<Vec<Drawn>> {
+    vec![vec![
+        Drawn {
+            shares: None,
+            priority: 0,
+            enabled: true,
+        },
+        Drawn {
+            shares: None,
+            priority: 1,
+            enabled: true,
+        },
+    ]]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
 
     #[test]
-    fn priority_orders_only_the_producers_of_one_place(ts in drawn()) {
-        prop_assert_eq!(fired(&ts), reference(&ts), "net:\n{}", yaml(&ts));
+    fn priority_orders_every_enabled_auto_transition(ts in drawn()) {
+        for ts in fixed().into_iter().chain([ts]) {
+            prop_assert_eq!(model_fired(&ts), reference(&ts), "model, net:\n{}", yaml(&ts));
+            prop_assert_eq!(fired(&ts), reference(&ts), "executor, net:\n{}", yaml(&ts));
+        }
     }
 }

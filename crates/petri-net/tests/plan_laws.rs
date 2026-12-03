@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use petri_net::ArcSpec;
 use petri_net::Discipline;
+use petri_net::KeyOrder;
 use petri_net::KeySel;
 use petri_net::Kinds;
 use petri_net::MemStore;
@@ -66,6 +67,10 @@ impl Kinds for K {
     type Key = &'static str;
     type Token = u32;
     type Binding = u32;
+
+    fn arrival(token: &u32) -> u64 {
+        u64::from(*token)
+    }
 }
 
 fn own(place: &'static str) -> ArcSpec<K> {
@@ -90,6 +95,7 @@ fn t(
         same_key_reads: vec![],
         inhibits: vec![],
         produces: produces.to_vec(),
+        key_order: KeyOrder::Ascending,
         bind: Arc::new(|_, _, _| None),
     }
 }
