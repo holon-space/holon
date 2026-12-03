@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
+use super::ByHeadCase;
 use super::Content;
 use super::KEYS;
 use super::NetCase;
@@ -34,6 +35,7 @@ use crate::Agenda;
 use crate::Applied;
 use crate::At;
 use crate::Bound;
+use crate::BuildError;
 use crate::Discipline;
 use crate::Net;
 use crate::Out;
@@ -598,6 +600,28 @@ pub fn check_waiter_order<S: Store<TestKinds>>(
         let expected: Vec<u8> = waiting.drain(..n).collect();
         units -= n as u32;
         prop_assert_eq!(&took, &expected, "takes after {:?}", op);
+    }
+    Ok(())
+}
+
+/// A net builds with `KeyOrder::ByHead(p)` exactly when `p` is an own-key
+/// consume of a token place: a counted place has no head to order by.
+pub fn check_by_head_refusal(case: &ByHeadCase) -> Result<(), TestCaseError> {
+    let t = &case.net.transitions[case.transition];
+    let counted = case.net.places[case.place as usize].1.is_counted();
+    let own = t
+        .consumes
+        .iter()
+        .any(|&(p, k)| p == case.place && k.is_none());
+    match case.net.try_build_with_writers(true) {
+        Ok(_) => prop_assert!(own && !counted, "built with ByHead({})", case.place),
+        Err(e) => prop_assert_eq!(
+            e,
+            BuildError::ByHeadNotOwnTokenConsume {
+                transition: format!("t{}", case.transition),
+                place: case.place,
+            }
+        ),
     }
     Ok(())
 }

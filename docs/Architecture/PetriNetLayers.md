@@ -301,7 +301,7 @@ Rules:
 | effectful body, receiver, Running, attempts, OutcomeUnknown | | compiled to places | |
 | facts, failure and timeout ports, retry, run timer, abandon | | compiled | |
 | reader and read trace | footprint: rows, absent rows, place scans | field values, witness | |
-| re-check through waiters | level semantics, interleaving, priority order, agenda | discloses declines of re-evaluated pairs | |
+| re-check of auto pairs | level semantics, interleaving, priority order, agenda | discloses declines of re-evaluated pairs | |
 | round bound | firing bound, error | NoQuiescence condition | |
 | write and retract from outside | external transitions | | |
 | `step(now)`, `complete`, `resolve` | external transitions | driver | |
@@ -346,12 +346,12 @@ Laws, checked as PBT invariants:
   observable run is the same. Today the executor PBTs check it with a shadow
   executor that crashes before every call; a drawn `Crash` action is planned.
   Of the fields of `Executor` (crates/petri-workflow/src/exec.rs), `net` is the
-  definition and `tokens` the marking. `crash()` rebuilds the caches
-  `watchers`, `preferred`, `waiters`, `pending` and `pending_all`. Every other
-  field is state outside the marking that later carve steps compile into
-  tokens: `runs`, `marks`, `in_flight`, `parked`, `attempts`, `occurrences`,
-  `answers`, `undone`, `deltas`, `conditions`, `requests`, `now` (the Clock
-  place), `next_attempt` and `next_minted`.
+  definition, `tokens` the marking with the store's L0 agenda, and `kernel`
+  the L0 net, a function of the definition and its places. `crash()` starts
+  the agenda over, so no decision survives, and keeps the kernel;
+  `with_twin` rebuilds the kernel. The other fields, except the test
+  switches, are state outside the marking that later carve steps compile into
+  tokens.
 - **Witness.** The witness is a digest of the read trace. The host gives
   `NetDef` an encoder function from `V` to bytes, so `V` needs no `Eq + Hash`
   bound and no trait (Holon's `Value` holds floats and is only `PartialEq`).
