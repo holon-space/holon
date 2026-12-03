@@ -15,6 +15,7 @@ use super::arb_discipline;
 use super::arb_places;
 use crate::ArcSpec;
 use crate::At;
+use crate::BuildError;
 use crate::Discipline;
 use crate::Fire;
 use crate::KeyOrder;
@@ -283,6 +284,11 @@ impl NetSpec {
     /// Without writers, places that only the drawn transitions produce, or
     /// none, stay hard to fill.
     pub fn build_with_writers(&self, writers: bool) -> Net<TestKinds> {
+        self.try_build_with_writers(writers)
+            .expect("the generator draws only nets that build")
+    }
+
+    pub fn try_build_with_writers(&self, writers: bool) -> Result<Net<TestKinds>, BuildError<u8>> {
         let mut b = NetBuilder::default();
         for &(p, d) in &self.places {
             b.place(p, d);
@@ -350,7 +356,7 @@ impl NetSpec {
                 }),
             });
         }
-        b.build().expect("the generator draws only nets that build")
+        b.build()
     }
 
     pub fn externals(&self) -> Vec<TransitionId> {
@@ -365,6 +371,33 @@ impl NetSpec {
             .chain(generated.map(|(i, _)| TransitionId(n + i)))
             .collect()
     }
+}
+
+/// A drawn net whose transition `transition` (an index into
+/// `NetSpec::transitions`) orders its keys by the head of any drawn place.
+#[derive(Clone, Debug)]
+pub struct ByHeadCase {
+    pub net: NetSpec,
+    pub transition: usize,
+    pub place: u8,
+}
+
+pub fn arb_by_head_case() -> impl Strategy<Value = ByHeadCase> {
+    (
+        arb_net_spec(),
+        any::<prop::sample::Index>(),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(mut net, t, p)| {
+            let transition = t.index(net.transitions.len());
+            let place = net.places[p.index(net.places.len())].0;
+            net.transitions[transition].by_head = Some(place);
+            ByHeadCase {
+                net,
+                transition,
+                place,
+            }
+        })
 }
 
 /// A goal pair over a drawn net and marking.
