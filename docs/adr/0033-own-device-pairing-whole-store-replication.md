@@ -145,7 +145,8 @@ nothing at all.
 with no sender authentication. Own-device pairing ships over direct iroh/QUIC
 only, where the QUIC peer identity is the authentication and the device list of
 §9 is the admission: a peer is admitted only when its authenticated key has an
-`Enrolled` record and no `Removed` record. `BlobSig` becomes keyed
+`Enrolled` record and no `Removed` record (proposed record names, §9).
+`BlobSig` becomes keyed
 — Ed25519 over the canonical bytes, signer = the chain's terminal grantee —
 before any relay-backed or third-party share lands. This is tracked as an open
 security item, not a closed one.
@@ -175,11 +176,12 @@ key. A throw-away network key never becomes a paired identity.
 
 #### Authority
 
-Only the founding device holds the owner key (OWNERKEY1671). The founding device
-is the device on which the owner offers the first pairing. The owner key stays
-in that device's keychain. Only the founding device adds or removes a device. A
-device that joined as a receiver refuses to offer a pairing (proposed refusal
-`NotFoundingDevice`), because an offer there would found a second owner key.
+Only the founding device holds the owner key (OWNERKEY1671). The first founding
+device is the device on which the owner offers the first pairing. The owner key
+is kept in the founding device's keychain. Only the founding device adds or
+removes a device. A device that does not hold the owner key refuses to offer a
+pairing (proposed refusal `NotFoundingDevice`), because an offer there would
+found a second owner key.
 
 The owner key has a recovery code. The founding device shows the recovery code
 once, at the first pairing offer, before it shows the invite (RECOVERY1671). The
@@ -190,14 +192,15 @@ stored. The invite comes only after that confirmation.
 
 There is ONE device list (DEVLIST1691). It holds two kinds of records:
 
-- `Enrolled { device key, added_at }`: a device of the owner.
-- `Removed { device key, removed_at }`: a device the owner removed.
+- proposed record `Enrolled { device key, added_at }`: a device of the owner.
+- proposed record `Removed { device key, removed_at }`: a device the owner
+  removed.
 
 The owner key signs every record, so only the founding device creates a
-record. Each device keeps its copy of the list beside its store. A
-device checks every signature when it loads the list, against the owner public
-key it pinned at enrollment. The founding device signs an `Enrolled` record for
-its own key too (SELFREC1691). So every device runs the same admission rule:
+record. Every device holds a copy of the list. A device checks every signature
+when it loads the list, against the owner public key it pinned at enrollment.
+The founding device signs an `Enrolled` record for its own key too
+(SELFREC1691). So every device runs the same admission rule:
 
 > A peer is admitted, and dialled, only when its QUIC-authenticated device key
 > has an `Enrolled` record and no `Removed` record.
@@ -205,9 +208,10 @@ its own key too (SELFREC1691). So every device runs the same admission rule:
 The set of records only grows. A merge of two copies is their union, so no merge
 can admit a removed device again.
 
-The paired-device sync worker only reads the list: it admits and dials by it. The last
-address at which a peer was reachable is the sync worker's own cache, beside the
-list and not part of it. That cache holds no secret.
+The paired-device sync worker creates and removes no record: it reads the list
+to admit and dial. The last address at which a peer was reachable is the sync
+worker's own cache. That cache is not part of the list, and it holds no
+secret.
 
 The first version of the list is unsigned (SEC1670). It has the same shape and
 holds only `Enrolled` records. A completed pair writes the record on both
@@ -215,8 +219,8 @@ devices. The signed version refuses an unsigned list
 loudly with "pair this device again". No code converts an unsigned list: each
 device pairs once more.
 
-A device list that cannot be read or parsed fails the start loudly and names the
-path. It never reads as "no paired device".
+A device list that cannot be read or parsed fails the start loudly and names
+the source of the list. It never reads as "no paired device".
 
 #### The ceremony
 
@@ -273,21 +277,23 @@ take part.
 
 The owner removes a device on the founding device (REMOVE1671, proposed
 operation `remove`). The consent states that the removed device keeps what it
-already holds. The founding device signs a `Removed { device key, removed_at }`
-record, persists it, and then closes every live connection from that key. From
-then on every device refuses that key at once and for good. A `Removed` record is
-never undone. Removal is forward-only (ADR 0028 K2 and D3): the removed device
-keeps its copy, and no further change reaches it or comes from it. Its next dial
-is refused with a typed refusal (proposed `DeviceRemoved`), and the removed
-device shows that refusal as a visible condition. The same hardware joins again
-only with a new device key, which is a new identity, through a new ceremony.
+already holds. The founding device signs a `Removed` record, persists it, and
+then closes every live connection from that key. The founding device refuses
+that key at once and for good. Every other device refuses that key from the
+moment it holds the `Removed` record, and for good. A `Removed` record is never
+undone. Removal is forward-only (ADR 0028 K2 and D3): the removed device keeps
+its copy. A device that holds the `Removed` record sends it no change and takes
+no change from it. That device refuses its dial with a typed refusal (proposed
+`DeviceRemoved`), and the removed device shows that refusal as a visible
+condition. The same hardware joins again only with a new device key, which is a
+new identity, through a new ceremony.
 
 #### Failure
 
 A device list whose signature does not verify, or whose owner key does not match
 the pinned key, is refused as a whole. The device then refuses every own-device
-dial and raises a visible condition that names the file. It never loads such a
-list "anyway". This is fail closed and fail loud.
+dial and raises a visible condition that names the source of the list. It
+never loads such a list "anyway". This is fail closed and fail loud.
 
 #### Surface
 
@@ -309,8 +315,9 @@ home of pairing (PAIR1618). Enrollment runs through the same operations there.
 | `pair_retry_reimport` | exists | re-runs the re-import of §6 |
 
 A secret result follows the operation surfaces proposal
-(`docs/Proposals/OPERATION_SURFACES.md`): it needs the `reveals_secret`
-consent, and it never enters a log, token content or an MCP read.
+(`docs/Proposals/OPERATION_SURFACES.md`): it needs the proposed
+`reveals_secret` consent, and it never enters a log, token content or an MCP
+read.
 
 #### Consequence for the relay
 

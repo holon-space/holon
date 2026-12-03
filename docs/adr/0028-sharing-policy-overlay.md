@@ -29,7 +29,9 @@ inside loro 1.11.1), and sharing degrades the owner's own vault (mounts, scars).
   mutates structure.**
 - **Device sync ≠ sharing.** Your own devices are you: same identity, full
   trust, no policy evaluation. The owner can remove an own device: the owner
-  key signs a `Removed` record, and the device is refused at once and for good
+  key signs a proposed `Removed` record. The founding device refuses the
+  removed device at once. Every other device refuses it from the moment it
+  holds that record. The refusal is for good
   (REMOVE1671, [ADR 0033 §9](0033-own-device-pairing-whole-store-replication.md)).
   Third-party shares carry partial trust.
 - Highest-level frame: decentralized information-flow control where policy
