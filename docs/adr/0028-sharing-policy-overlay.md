@@ -5,6 +5,9 @@
 `sharing-synthesis-fable-review.md`).
 **Amended 2026-11-22:** D5 and §9 (threat model). **Amended 2026-12-01:** D1
 (a placement picker crossing is deliberate; holon-work #1650, OPSURF10).
+**Amended 2026-12-03:** §2 and H5 (own-device enrollment and removal; ADR 0033
+§9; rulings REMOVE1671, OWNERKEY1671, CONFIRM1671, RECOVERY1671, SURFACE1671,
+SEC1670, RELAYGATE1672, PAIR1618, DEVLIST1691, SELFREC1691).
 **Amends:** ADR 0003 (all-in-LoroTree) — formally reopened for the multi-container
 shape; casualties named in §7.
 **Supersedes (direction):** the extract-prune-mount `share_subtree` mechanism as
@@ -25,7 +28,10 @@ inside loro 1.11.1), and sharing degrades the owner's own vault (mounts, scars).
 - **Replication-set membership is policy; structure is content. Sharing never
   mutates structure.**
 - **Device sync ≠ sharing.** Your own devices are you: same identity, full
-  trust, no revocation semantics. Third-party shares carry partial trust.
+  trust, no policy evaluation. The owner can remove an own device: the owner
+  key signs a `Removed` record, and the device is refused at once and for good
+  (REMOVE1671, [ADR 0033 §9](0033-own-device-pairing-whole-store-replication.md)).
+  Third-party shares carry partial trust.
 - Highest-level frame: decentralized information-flow control where policy
   labels derive from a **mutable tree**, over **monotone** replication.
   Three kernels: K1 intensional policy over mutable structure; K2 no un-send
@@ -93,7 +99,7 @@ the owner side.
   metadata-tight preserved; owner's history stitches).
 - **H5/C1' — enrollment ceremony precedes the phone fast path.** With sync-path
   overshare made unrepresentable, device enrollment auth is the attack surface;
-  current bearer-ticket + `DefaultHasher` peer-id code is insufficient.
+  the ceremony is [ADR 0033 §9](0033-own-device-pairing-whole-store-replication.md).
   Security-executor work, tightened with PBTs (Martin 2026-07-20).
 - **H6 — RESOLVED BY VERIFICATION, not design**: page identity is minted once
   (`PageId::for_path` has creation-time call sites only) and never re-derived;
