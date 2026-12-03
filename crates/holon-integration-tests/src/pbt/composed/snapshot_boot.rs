@@ -5,13 +5,15 @@
 //! unchanged production session over a copy of that template and then aligns
 //! the focus, so it skips only the work the template already holds on disk.
 //! [`Obs`] is what a restore must reproduce: a restore that observes anything
-//! other than its template's first restore panics.
+//! other than its template's first restore panics. The first restore is the
+//! first case's own, so a template costs one boot beyond its cases.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use holon_api::EntityUri;
@@ -415,7 +417,7 @@ fn loro_text(text: &str, peers: &mut Vec<String>) -> String {
 /// an aligned focus would make the restore's own align a no-op.
 pub struct BootTemplate {
     key: BootKey,
-    obs: Obs,
+    obs: OnceLock<Obs>,
     snapshot: StoreSnapshot,
     peer_ids: BTreeSet<u64>,
 }
@@ -425,9 +427,12 @@ impl BootTemplate {
         &self.key
     }
 
-    /// The [`Obs`] of the first restore of the template.
+    /// The [`Obs`] of the first restore of the template. Panics before the
+    /// first [`ComposedSut::init_restored`] of it.
     pub fn obs(&self) -> &Obs {
-        &self.obs
+        self.obs
+            .get()
+            .expect("[snapshot boot] the template has no restore yet")
     }
 
     /// The copied store: a test corrupts it to show the restore's checks.
@@ -498,12 +503,9 @@ impl BootTemplate {
             "[snapshot boot] the template boot of {key} logged {} error(s) or panic(s): {problems:#?}",
             problems.len()
         );
-        let obs = observe(&ComposedSut::<WideE2E>::boot_restored(
-            ref_state, &snapshot, &peer_ids,
-        ));
         Self {
             key,
-            obs,
+            obs: OnceLock::new(),
             snapshot,
             peer_ids,
         }
@@ -540,7 +542,7 @@ impl ComposedSut<WideE2E> {
     /// [`init_test`](proptest_state_machine::StateMachineTest::init_test) over
     /// a copy of `template` instead of a fresh vault. Panics unless the case's
     /// key is the template's and the restore observes what the template's
-    /// first restore observed.
+    /// first restore observed; the first restore records it.
     pub fn init_restored(template: &BootTemplate, ref_state: &ReferenceState) -> Self {
         let key = BootKey::of(ref_state);
         assert!(
@@ -550,9 +552,10 @@ impl ComposedSut<WideE2E> {
         );
         key.assert_restorable();
         let sut = Self::boot_restored(ref_state, &template.snapshot, &template.peer_ids);
+        let obs = observe(&sut);
         assert_obs_eq(
-            template.obs(),
-            &observe(&sut),
+            template.obs.get_or_init(|| obs.clone()),
+            &obs,
             "the restore differs from its template's first restore",
         );
         sut
