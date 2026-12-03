@@ -100,9 +100,9 @@ the owner side.
   rename is an ordinary edit. Selectors bind stable block ids and survive
   renames by construction. Residual: *bare* `[[Label]]` links dangle after
   rename — alias-track concern (see alias option A), not sharing-critical.
-- **H7 — recipient side**: accepted shares attach under a dedicated
-  **"Shared with me" root** (also the correct home for the 2026-07-20 orphaned
-  mount bug N3).
+- **H7 — recipient side**: an accepted share attaches under the nearest page
+  of the block the recipient names, else under a dedicated **"Shared with me"
+  root** (also the correct home for the 2026-07-20 orphaned mount bug N3).
 - **Sharer side**: on the sharer, a block share's blocks live in `<Page>/Shared tree (<stid>).org`.
 
 ## 4. Non-negotiable conditions
