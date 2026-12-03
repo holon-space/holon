@@ -101,6 +101,25 @@ fn main_root_rows(
         .expect("read the active Main root")
 }
 
+/// The page the layout's `:home:` names: Go Home and a new tab open it.
+fn home_page(env: &TestEnvironment, runtime: &tokio::runtime::Runtime) -> EntityUri {
+    let rows = runtime
+        .block_on(env.query_sql(&format!(
+            "SELECT json_extract(properties, '$.home') AS home FROM block \
+             WHERE parent_id = '{}' AND json_extract(properties, '$.home') IS NOT NULL",
+            holon_api::root_layout_block_uri()
+        )))
+        .expect("read the :home: setting");
+    let [row] = rows.as_slice() else {
+        panic!("exactly one layout block must set :home:, else Home is undefined: {rows:?}");
+    };
+    EntityUri::block(
+        row.get("home")
+            .and_then(|v| v.as_string())
+            .expect(":home: is text"),
+    )
+}
+
 fn active_main_root(env: &TestEnvironment, runtime: &tokio::runtime::Runtime) -> EntityUri {
     let rows = main_root_rows(env, runtime);
     let raw = rows
@@ -478,9 +497,13 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
          bar from a live caret.",
     );
 
-    // Going home clears both the focus and the Main view root, so there is no
-    // path left to show. The bar must let go of the block the user left rather
-    // than keep drawing its trail over the root view.
+    // Going home clears the focus and moves the Main view root to Home. The bar
+    // must let go of the block the user left and follow the new view root.
+    let home = home_page(&env, &runtime);
+    assert_ne!(
+        home, root_before_close,
+        "Home must differ from the page the user is on, else this leg cannot see the move",
+    );
     services.dispatch_intent(OperationIntent::new(
         "navigation".into(),
         "go_home".into(),
@@ -496,26 +519,17 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         None,
         "go_home must clear the focus, else this leg never reaches the view-root fallback",
     );
-    assert!(
-        main_root_rows(&env, &runtime).is_empty(),
-        "go_home must leave Main with no view root, else the claim below is about the wrong \
-         empty state",
-    );
-    let (block, segments) = app.update(|cx| {
-        (
-            rebind.breadcrumb_block(cx),
-            rebind.drawn_breadcrumb_segments(cx),
-        )
-    });
-    eprintln!("[breadcrumb-view-root/home] bar_block={block:?} segments={segments:?}");
     assert_eq!(
-        block, None,
-        "with no focus and no view root the bar has no path to show; it still shows {block:?}",
+        active_main_root(&env, &runtime),
+        home,
+        "go_home must make Home the Main view root, else the claim below is about the wrong root",
     );
+    let block = app.update(|cx| rebind.breadcrumb_block(cx));
+    eprintln!("[breadcrumb-view-root/home] bar_block={block:?}");
     assert_eq!(
-        segments,
-        Some(0),
-        "a bar with nothing to resolve must draw no segments",
+        block.as_ref(),
+        Some(&home),
+        "with no focus the bar follows the view root onto Home; it still shows {block:?}",
     );
 
     drop(driver);

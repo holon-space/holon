@@ -67,6 +67,12 @@ pub fn register_render_services(injector: &Injector) {
             write_tier,
         );
         engine.stop_watchers_on_shutdown(&shutdown);
+        let bus = resolver.resolve::<Arc<holon_conditions::ConditionBus>>();
+        engine
+            .set_row_sources(holon_conditions::condition_source::session_row_sources(
+                &bus,
+            ))
+            .expect("the engine factory is the one place that declares row sources");
         Shared::new(engine)
     }));
 }

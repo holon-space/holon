@@ -72,7 +72,7 @@ mod focus;
 mod integration_connect;
 mod layout;
 mod misc;
-mod nav;
+pub(crate) mod nav;
 mod peers;
 mod read_only_homes;
 mod remote_list;

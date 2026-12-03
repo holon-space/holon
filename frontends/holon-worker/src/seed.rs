@@ -27,7 +27,6 @@ use holon::api::backend_engine::BackendEngine;
 use holon::storage::BLOCK_READ_TABLE;
 use holon::storage::BLOCK_WRITE_TABLE;
 use holon_api::EntityName;
-use holon_api::EntityUri;
 use holon_api::Region;
 use holon_api::Value;
 
@@ -139,7 +138,7 @@ pub async fn seed_default_layout(engine: &Arc<BackendEngine>) -> anyhow::Result<
             "text",
             "",
             "a7",
-            r#"{"sequence":6,"level":2}"#,
+            r#"{"sequence":6,"level":2,"home":"welcome"}"#,
         ),
         (
             "block:default-main-panel::src::0",
@@ -287,29 +286,20 @@ pub async fn seed_default_layout(engine: &Arc<BackendEngine>) -> anyhow::Result<
         .await?;
     }
 
-    // FU-10 browser parity: land first-launch users on `block:welcome`. Going
-    // through `navigation::focus` (rather than raw INSERT into navigation_history)
-    // keeps navigation_history and navigation_cursor atomically in sync, so the
-    // focus_roots / current_focus matviews resolve correctly on first render.
-    // Reached only on the fresh-DB path (after the early return above), so
-    // existing DBs preserve whatever the user last navigated to.
+    // First launch shows Home, the page the Main Panel's `:home:` names.
     let mut nav_params: holon_api::StorageEntity = HashMap::new();
     nav_params.insert("region".into(), Value::from(Region::Main));
-    nav_params.insert(
-        "block_id".into(),
-        Value::String(EntityUri::block("welcome").as_str().to_string()),
-    );
     engine
         .execute_operation(
             &EntityName::from("navigation"),
-            "focus",
+            "go_home",
             nav_params,
             holon_api::OpOrigin::Ingest,
         )
         .await?;
 
     tracing::info!(
-        "[seed] seeded {} default layout blocks; main panel focused on block:welcome",
+        "[seed] seeded {} default layout blocks; main panel on Home",
         stmts.len()
     );
     Ok(())

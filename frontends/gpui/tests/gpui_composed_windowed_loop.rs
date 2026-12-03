@@ -33,6 +33,7 @@ use holon_integration_tests::pbt::run_result::RunResultGuard;
 use holon_integration_tests::pbt::transitions::ClickBlock;
 use holon_integration_tests::pbt::transitions::E2ETransition;
 use holon_integration_tests::pbt::transitions::NavigateFocus;
+use holon_integration_tests::pbt::transitions::NavigateHome;
 use holon_integration_tests::pbt::transitions::ToggleState;
 use holon_pbt_core::TransitionRef;
 use holon_pbt_core::types::CycleTarget;
@@ -334,4 +335,68 @@ fn focused_task_block_shows_its_keyword_surface() {
     if let Some(msg) = out.into_inner() {
         panic!("[keyword-surface-pin] windowed divergence:\n{msg}");
     }
+}
+
+/// Each live list of a region: its watcher and the rows it shows.
+type PanelLists = Vec<(EntityUri, Vec<EntityUri>)>;
+
+/// Go Home from another page makes the window's Main panel hold the page the
+/// seeded `:home:` names.
+///
+/// Example test, not a PBT: the windowed loop above draws `NavigateHome`
+/// already; this pins the one sequence whose drawn result the user sees.
+/// It reads the panel's live rows: the left sidebar also draws `journals`, so
+/// "a widget bound to it was painted" holds on every page.
+///
+/// Gate step: `just windowed-gate` (the `windowed` lane step).
+#[test]
+fn go_home_paints_the_home_page() {
+    let main_panel = EntityUri::block("default-main-panel");
+    let home = EntityUri::block("journals");
+    let elsewhere = EntityUri::block("decision-page");
+    let out: RefCell<Option<String>> = RefCell::new(None);
+    let drawn: RefCell<Vec<PanelLists>> = RefCell::new(Vec::new());
+    with_windowed_wide_sut_live(|sut, _default_oracle, sink, live| {
+        let oracle = wide_e2e_windowed_ref(narrow_to_windowed_alphabet(sut.cap_set()));
+        let away = E2ETransition::NavigateFocus(NavigateFocus {
+            region: Region::Main,
+            block_id: elsewhere.clone(),
+        });
+        let away_ref = <WideE2EMachine as ReferenceStateMachine>::apply(oracle.clone(), &away);
+        let sut = drive_windowed_case(sut, oracle, vec![away], None, &out, sink, live)?;
+        if out.borrow().is_some() {
+            return Some(sut);
+        }
+        drawn.borrow_mut().push(live.lists(Region::Main));
+        let go_home = E2ETransition::NavigateHome(NavigateHome {
+            region: Region::Main,
+        });
+        let sut = drive_windowed_case(sut, away_ref, vec![go_home], None, &out, sink, live);
+        drawn.borrow_mut().push(live.lists(Region::Main));
+        sut
+    });
+    if let Some(msg) = out.into_inner() {
+        panic!("[go-home-paints-home] windowed divergence:\n{msg}");
+    }
+    let panel_rows = |lists: &PanelLists| -> Vec<EntityUri> {
+        lists
+            .iter()
+            .find(|(watcher, _)| *watcher == main_panel)
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_else(|| panic!("[go-home-paints-home] no {main_panel} list: {lists:?}"))
+    };
+    let drawn = drawn.into_inner();
+    let [away, after] = drawn.as_slice() else {
+        panic!("[go-home-paints-home] the drive stopped early: {drawn:?}");
+    };
+    assert_eq!(
+        panel_rows(away),
+        vec![elsewhere.clone()],
+        "[go-home-paints-home] the Main panel must show {elsewhere} before Go Home"
+    );
+    assert_eq!(
+        panel_rows(after),
+        vec![home.clone()],
+        "[go-home-paints-home] Go Home must make the Main panel show {home}"
+    );
 }
