@@ -1,6 +1,7 @@
 # Operation surfaces: every user operation on every surface
 
-Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF16). Not built.
+Status: ruled design (holon-work #1650, rulings OPSURF1, OPSURF5-OPSURF16,
+DELREC1650, BASEDON1650). Not built.
 Implementation goes to the sub-cards of #1650. The decisions that change the
 transition catalog are recorded in
 [ADR 0031](../adr/0031-native-transition-catalog-and-macro-reification.md)
@@ -71,7 +72,8 @@ A surface decides only ORDER and DENSITY (section 6), never membership.
 Parameters and results are ordinary domain types. Tests call the methods
 directly. The Petri net appears only in the lowered transition that the macro
 emits beside the method, never in the signature. The delete is reversible
-(OPSURF7); its consent covers only the shares the delete ends. An operation
+(OPSURF7): it writes a delete record, and undo removes it (DELREC1650); its
+consent covers only the shares the delete ends. An operation
 with a plan keeps its subject parameter beside the plan (OPSURF16).
 
 ```rust
@@ -150,9 +152,10 @@ guard, evaluated per candidate.
   migration, tests) is refused. A catalog PBT checks that every operation
   with an effect from the consent list declares its consent kind. A local
   effect that undo cannot restore gets no consent (OPSURF7): it is a gap to
-  close with an inverse, as for the block deletes.
-- **Prefer undo over confirm** (OPSURF7). Block deletes become reversible
-  (a subtree inverse with ids and order, or a trash). Consent then remains only
+  close with an inverse, as the delete record closes it for block deletes.
+- **Prefer undo over confirm** (OPSURF7). A block delete is reversible because
+  it writes a delete record and undo removes that record (see "The delete
+  record" below). Consent then remains only
   for effects that leave the device: audience growth (`widens_audience`),
   share revocation (`ends_shares`: an unshare, and the shares a deleted subtree
   ends), device-key replacement (`replaces_device_key`), and a secret result that
@@ -165,6 +168,35 @@ guard, evaluated per candidate.
   that does not echo.
 - **Audit.** Each consent event (who, which plan digest, when) is recorded as
   an event. The handle itself is never recorded.
+- **The delete record** (DELREC1650). The ruled model:
+  - A delete writes a delete record: the root, the ids of the blocks alive
+    under the root when the person decided, the actor.
+  - A block is deleted only if a record covers it AND it is still under that
+    root.
+  - A block that arrives later stays alive; it is shown as kept from the
+    deleted root, with a notice to both persons.
+  - Undo removes only its own record. The block ids stay; nothing is
+    re-created.
+  - Plain block ids: the same rule on Loro, Turso and Org files. Holon does
+    not use Loro's own tree delete for blocks.
+  - "Alive under the root when the person decided" means visible in the
+    record's basis: under the root AND not dead there. A block that was
+    already dead in the basis is not covered, so the undo of an older delete
+    is never swallowed by a later delete of an ancestor (the model check
+    found this; see "Experiments").
+  - Deadness is derived from the records and the tree now. The result does
+    not depend on the order in which a delete and a concurrent move merge.
+- **The basis of an operation is an Observation** (BASEDON1650).
+  - `based_on` on an Operation is a storage-neutral Observation: the id set
+    plus one content hash per block, with a subtree hash as the fast
+    nothing-changed check.
+  - Growth: ask again. Shrink (blocks moved out): apply and report. Edited
+    text in a seen block: ask again.
+  - Each storage implements the Version behind one trait; Loro may use its
+    frontier.
+  - Plan stays a separate type for consent effects (OPSURF16 unchanged): the
+    Observation records what the person saw; the plan lists the effects the
+    person consents to.
 
 ### 6. Order and density (OPSURF8)
 
@@ -223,12 +255,16 @@ guard, evaluated per candidate.
 |---|---|---|---|
 | Phone: share the focused block | works | subject = focused block; `retention` is an enum → choice; widens audience → plan + D1 confirm; `Secret<ShareTicket>` → `reveals_secret` consent, copy + warning | section 5 |
 | Phone: accept a share under the focused block | works once the Android clipboard exists (#11) | `parent` = subject; `ticket` = paste field prefilled from the clipboard, shown before use | section 4 |
-| Desktop slash menu: delete a subtree | works | reversible delete → no confirm; a share inside the subtree → plan + consent for the revocation | OPSURF7 |
+| Desktop slash menu: delete a subtree | works | the delete writes a delete record and undo removes it → no confirm; a share inside the subtree → plan + consent for the revocation | OPSURF7, DELREC1650 |
 | Move a block far away without dragging | works | `Placement` from the placement picker instead of a drop | OPSURF10: a placement picker crossing is deliberate; a new audience gets the D1 confirm |
-| Sync: a remote delete or move arrives | outside consent | devices sync effects, not operations; consent guards local intent only | stated limit |
+| Sync: a remote delete or move arrives | outside consent; the delete record decides deadness | devices sync effects, not operations; consent guards local intent only; a block is dead only if a record covers it and it is still under that root, in any merge order | stated limit, DELREC1650 |
 | Two devices: confirm "delete A, which ends the share of B", sync adds a second share inside A | works | the run re-plans and returns `Stale`; the person sees a fresh plan | OPSURF6, OPSURF7 |
 | Agent asks to unshare, the person approves, the agent never calls | works | consent is bound to the asking call and expires | OPSURF6 |
-| Delete 50 selected blocks | works | reversible delete → no confirm; if the selection holds shares, one plan over the `Selection` and one consent for the shares it ends | OPSURF6, OPSURF7 |
+| Delete 50 selected blocks | works | the delete writes delete records for the selected blocks and undo removes them → no confirm; if the selection holds shares, one plan over the `Selection` and one consent for the shares it ends | OPSURF6, OPSURF7, DELREC1650 |
+| A collaborator moves X into A after my delete of A was saved | works | X is not in my record, so X stays alive; it is shown as kept from the deleted A, with a notice to both persons | DELREC1650; display and notice: open questions |
+| A block is moved out of A before my delete of A merges | works | the block is no longer under A, so it stays alive (DELREC1650 record rule); the delete applies to the rest. Whether and where this shrink is reported after the save is open: see the notice-channel open question | DELREC1650 |
+| I undo my delete of A; a second person also deleted the same blocks | works | undo removes only my record; their record stays in force, so the blocks they covered stay dead | DELREC1650 |
+| The same delete on Turso and on Org files | works | plain block ids: the same record rule on Loro, Turso and Org files | DELREC1650; record place per storage: open question |
 | Undo a share | works | undo is unshare (revoke) with the D3 disclosure: the recipient keeps what it already received | OPSURF11 |
 | Redo a consented operation | works | redo asks again; consent is taken once | section 5 |
 | The subject is deleted (by sync) while an ask is open | works in stage 2 | the ask retracts; an unconsumed consent is dropped | stage 2 |
@@ -273,7 +309,7 @@ holon-space/holon-work find the instances in the code.
 - The Flutter param providers follow the same rule where a Flutter frontend
   exists.
 
-## Rulings on the former open questions
+## Rulings
 
 - **OPSURF10 — placement picker.** A deliberate placement (a drop or the
   placement picker) may cross a container boundary; a crossing that adds a new
@@ -297,6 +333,39 @@ holon-space/holon-work find the instances in the code.
   the entry kind CONFIRM: the operation's plan function builds the plan from
   the other arguments, the surface shows it, the person confirms it. The plan lists only
   the effects the person consents to; it holds no copy of the subject.
+- **DELREC1650 — the delete record.** A delete writes a record (root, the
+  blocks visible under the root when the person decided, actor); undo removes
+  only its own record; the same rule on every storage. Ruling:
+  https://github.com/holon-space/holon-work/issues/1650#issuecomment-7374503061 .
+  Changed: section 5 and the scenarios of this document,
+  [ADR 0031](../adr/0031-native-transition-catalog-and-macro-reification.md)
+  UT5, [Model.md](../Architecture/Model.md) (invariant 19, "Offline").
+- **BASEDON1650 — the basis is an Observation.** `based_on` is a
+  storage-neutral Observation (ids, content hashes, subtree hash); growth and
+  edited text ask again, shrink applies and reports; Plan stays separate. Same
+  ruling link. Changed: section 5 of this document,
+  [Model.md](../Architecture/Model.md) ("Offline").
+
+## Open questions
+
+These are not ruled. #1700 holds the options and the 3-device run.
+
+- **Kept-block display.** How the tree view, the SQL projection, search and
+  org files show a block kept under a deleted root. Options: see #1700.
+- **Record place per storage.** Where a delete record lives on Loro, Turso
+  and Org files, so that it syncs with the blocks it covers. Options: see
+  #1700.
+- **Record removal.** When old delete records are removed, when the blocks
+  they cover are purged, and what happens then to an undo entry and to a kept
+  block. Options: see #1700.
+- **Redo of a delete.** Whether redo writes the same record again or is a new
+  delete with a fresh basis. Options: see #1700.
+- **The notice channel.** Where the two persons see the "kept" notice, and
+  whether and where a shrink after the save (a block moved out of the
+  deleted root) is reported.
+  Options: see #1700.
+- **The 3-device model run.** Whether the record rule holds at 3 devices
+  (I1-I5); the run so far stopped without a result. Options: see #1700.
 
 ## Experiments before implementation
 
@@ -308,7 +377,15 @@ holon-space/holon-work find the instances in the code.
   restore stays empty. Include
   move and indent into the shared subtree, org ingest, and the race between an
   automatic consent and a concurrent add of children.
-- A spike: can Loro revive a deleted subtree with its ids and order (the cheap
-  path to a reversible delete)?
+- Done: a TLA+ model of a delete and a concurrent merge (2 devices, 4
+  operations). The delete record is green on I1-I5 (only dead if seen,
+  converge, order-free, undo exact, effective). A guard that refuses the
+  delete before save if the subtree grew is red: a move merged after the save
+  kills a block the person never saw. The model found the visibility
+  correction of section 5.
+- Done: a Loro spike. Loro's undo of a tree delete re-creates the subtree
+  with new node ids, and Loro accepts a local move or create into a deleted
+  node without an error. So Holon does not use Loro's tree delete for blocks.
+- Open: the same model with 3 devices (#1700).
 - Stage 2 gate: the release-build latency of one context-only operation
   through the lowered transition.
