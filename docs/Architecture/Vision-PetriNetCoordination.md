@@ -16,7 +16,7 @@ decide.*
 4. The output of a pull is a **plan**: a partial order of transitions.
 5. Boot and "cook Chicken Teriyaki tonight" use the same algorithm.
 6. Simulation does not search. It checks a pulled plan against uncertainty.
-7. Each engine (fluxdi, Turso IVM, Loro) is a **substitution transition** with
+7. Each engine (Turso IVM, Loro) is a **substitution transition** with
    a three-part contract: interface places, a planner query, a demand.
 8. **Pure** transitions run inline and memoized. **Effectful** transitions go
    through the dispatcher with journal, admission and cancellation.
@@ -30,12 +30,13 @@ Holon has one logical net (ADR 0032 §1, `docs/adr/0032-petri-net-execution-sema
 Today the net covers operations and rules. In the target, the net also
 covers how services, data and documents become available.
 
-The net does not replace the engines. Each engine keeps its fast,
-specialized execution:
+The net executes service construction itself: it replaces fluxdi as the DI
+executor (ruling D-di-2b.replace), so factory chains, cache and scopes become
+places and transitions of the net. The other engines stay. Each keeps its
+fast, specialized execution:
 
 | Engine | Specialty | Stays inside the engine |
 |---|---|---|
-| fluxdi | service construction | factory chains, cache, scopes |
 | Turso IVM | relational data | incremental matview maintenance |
 | Loro | documents | CRDT merge, text edits |
 
@@ -287,13 +288,15 @@ Each engine exposes three things:
 | (c) demand | `produce(P)`: "produce P now". The engine pulls internally. |
 
 The PN sees interface places as **read-only environment places**. The engine
-writes them; no PN transition does. This keeps ADR 0032 §1 intact
-(`:70-82`): a place that a transition writes owes durable state, and a fluxdi
-cell is not durable state.
+writes them; no PN transition does. A place that a net transition writes
+belongs to a class (ADR 0032 §1, §9.4): a data-class place owes durable
+state, a process-class place owes none. So the net writes the DI services
+itself as process-class places, and fluxdi stays an engine with interface
+places only until the net replaces it (ruling D-di-2b.replace).
 
 | Engine | (a) interface places | (b) planner query | (c) demand |
 |---|---|---|---|
-| fluxdi | one live cell per type or set slot: `Pending` / `Partial` / `Ready` / `Failed`, with a generation | a registered provider for `T` and its declared dependencies | `resolve_live::<T>()` |
+| fluxdi, until the net replaces it as DI executor (ruling D-di-2b.replace) | one live cell per type or set slot: `Pending` / `Partial` / `Ready` / `Failed`, with a generation | a registered provider for `T` and its declared dependencies | `resolve_live::<T>()` |
 | Turso IVM | one matview or query result per (query, params), with completeness | the query compiles to a matview over known relations; needs: its schema roots | create or subscribe the matview (start on first observer) |
 | Loro | one document per id: loaded / absent / failed | the document exists in the store; needs: the store | load or check out the document |
 
@@ -317,14 +320,19 @@ that wraps an engine. The effect-body, read-modify-write and time rules are in
 - The marking of these nets is derived at boot, never migrated (recovery is
   resync).
 - Guards compare typed token fields. Rust functions compute domain values.
-- A panic in a pure transition becomes `Poisoned[subject]`, with no retry.
+- A panic in a pure transition lands on its declared failure output, for
+  example `Sidecar[c] := Failed(Panicked)`, with no retry. Only a handle
+  place gets a `Poisoned` companion (ADR 0031 UT6).
 - Keystrokes stay off the net: text edits bypass the dispatcher
   (`docs/adr/0032-petri-net-execution-semantics.md:229-234`, see above).
 
-**First contract, designed:** mirror the fluxdi live-cell states into the
-marking as read-only environment places (`source(vault)`,
-`provider(entity)`, `home(doc)`, `condition(kind, subject)`; boot-always draft
-§7, `~/.claude/plans/adr-draft-boot-always.md:152-188`).
+**First contract (ruling D-di-2b.replace, Martin 2026-10-10):** the net
+replaces fluxdi as the DI executor; it is not a mirror of fluxdi. Services are
+process-class places that DI transitions write (ADR 0032 §9.4), among them
+`source(vault)`, `provider(entity)`, `home(doc)` and `condition(kind, subject)`
+(boot-always draft §7). The first subsystem built this way is the integration
+supervisor ([Integrations.md](Integrations.md), "The integration supervisor
+as a Petri subnet"; epic holon-work #1339).
 
 ## 6. Colored subnets
 
@@ -368,7 +376,7 @@ supersedes it.
 
 | Today | Role in the target |
 |---|---|
-| fluxdi live cells (`Pending`/`Partial`/`Ready`/`Failed`, generations; fluxdi note §4, §15 inc 4) | interface-place marking of the service engine |
+| fluxdi live cells (`Pending`/`Partial`/`Ready`/`Failed`, generations; fluxdi note §4, §15 inc 4) | process-class places that DI transitions write (D-di-2b.replace) |
 | fluxdi `ResolveGuard` (per-task resolve set) | ancestor-path cycle check of a pull |
 | fluxdi wait-for graph (fluxdi note §7) | cycle check across concurrent demands |
 | fluxdi cache and in-flight cells (fluxdi note §15 inc 2) | memo; "marked = solved" |
@@ -380,15 +388,20 @@ supersedes it.
 | `holon_net::evaluate` and `Offer` (`crates/holon-net/src/enabledness.rs`) | forward enabledness; pull is its backward dual |
 | `holon_net::Marking` (`crates/holon-net/src/marking.rs:16`) | read side of the planner's marking |
 | ADR 0035 conditions with declared remedies | recovery transitions on the plan frontier |
-| boot-always env places (draft §7) | first engine contract |
+| boot-always places (draft §7) | first contract: process-class DI places |
 | ADR 0031 one catalog, two consumers | transition source for planner, dispatcher and simulator |
 
-`holon_net::evaluate` has no production caller yet; only tests call it.
+`holon_net::evaluate` has no production caller yet; only tests call it. The
+integration supervisor subnet (epic holon-work #1339) is the first production
+net that derives conditions and the dispatcher's enabledness from its marking.
 
 ## 9. Nudges for any change near these areas
 
-- [ ] Does the change add a hand-written gate or ready-signal? Prefer a live
-      cell or an environment place that the net can read.
+- [ ] Does the change touch a subsystem this vision maps (§6-§8)? Then it
+      states and builds that subsystem's net shape. A smaller fix needs a
+      written reason (ruling PNSHAPE-STANDING, Martin 2026-12-03).
+- [ ] Does the change add a hand-written gate or ready-signal? Prefer a place
+      that the net reads: a process-class place or an environment place.
 - [ ] Does it hide a dependency inside a factory body? Declare it, so a
       planner query can see it.
 - [ ] Does a new failure state look like "empty"? Make it a typed `Failed`

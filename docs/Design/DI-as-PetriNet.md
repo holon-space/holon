@@ -1,6 +1,6 @@
 # Dependency injection as a Petri net
 
-Status: open design question (Martin, 2026-10-08). Nothing here is decided or built.
+Status: open design question (Martin, 2026-10-08), with one ruling: the net replaces fluxdi as the DI executor (D-di-2b.replace, Martin 2026-10-10, holon-work #81). Nothing here is built.
 Direction context: [Vision-PetriNetCoordination.md](../Architecture/Vision-PetriNetCoordination.md).
 
 ## Summary
@@ -9,8 +9,8 @@ Direction context: [Vision-PetriNetCoordination.md](../Architecture/Vision-Petri
 - Services are places. Factories are transitions. Dependencies are read arcs.
 - The states of a live cell (Pending, Partial, Ready, Failed) map onto the marking.
 - "Boot as much as possible" is then the meaning of running the net, not a feature.
-- The current choice is a middle path: fluxdi stays the executor, and its cell states are mirrored into the net as read-only environment places.
-- A full "DI is a net" design is a later step. This note keeps the mapping, the trade-offs and Martin's answers so the discussion can continue.
+- Ruled (D-di-2b.replace): the net replaces fluxdi as the DI executor; no mirror of fluxdi is kept. Services are process-class places (ADR 0032 §9.4) that factory transitions write.
+- This note keeps the mapping, the trade-offs and Martin's answers so the discussion can continue.
 
 ## The mapping
 
@@ -49,11 +49,11 @@ Spike result (2026-10-08, report `~/.claude/plans/pull-planner-spike.md`): pull 
 
 Martin asked whether one net can integrate specialized engines such as fluxdi. The answer is hierarchical nets with substitution transitions (as in CPN Tools). An engine sits behind a transition and offers three things:
 
-1. Its interface places and their marking (for fluxdi: the cell states).
+1. Its interface places and their marking (for Turso IVM: the matview results).
 2. A planner query: "can you produce P, and what do you need?"
 3. A demand: "produce P now". The engine pulls internally.
 
-fluxdi, Turso IVM and Loro are the first candidates. The mirror of fluxdi cell states (boot-always ADR draft) is the first half of this contract.
+Turso IVM and Loro are the first candidates. fluxdi is not one: under D-di-2b.replace the net executes DI itself, so DI services are places of the net, not interface places of an engine. The first subsystem built this way is the integration supervisor ([Integrations.md](../Architecture/Integrations.md), "The integration supervisor as a Petri subnet").
 
 ## Fast transitions
 
@@ -96,11 +96,11 @@ Cons and open points:
 
 ## Current choice and next questions
 
-Current choice (not a decision): fluxdi stays the executor. Its cell states become read-only environment places in the net (ruled: environment places are allowed). The net decides what is enabled and explains what is not.
+Ruled (D-di-2b.replace): the net is the DI executor. The net decides what is enabled and explains what is not. Environment places stay allowed for engines the net does not execute (Turso IVM, Loro).
 
 Questions to discuss next:
 
-1. Should DI bindings be declared as net elements (places and transitions in data), with fluxdi as the engine behind them, or should the net only observe fluxdi?
+1. Which DI bindings are declared in data, and which stay transitions declared in Rust (D-di-1.a: factories declare their reads)?
 2. Where is the boundary between "the kernel net in code" and "subnets in data" for DI?
 3. Does a typed bridge (place per `TypeId`, token = `Arc<dyn Any>` checked at the boundary) keep enough compile-time safety?
 4. Is the planner on the boot path cheap enough once the memoization fix is in (target: boot plan in well under 10 ms)?

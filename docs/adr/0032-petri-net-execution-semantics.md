@@ -1,10 +1,11 @@
 # ADR 0032 — Petri-net execution semantics: one net, derived projection, dispatcher-enforced firing
 
 **Status:** Accepted (ratified by Martin, 2026-08-25). Amended in place
-2026-10-15 and 2026-11-25 — net semantics revisions 1, 1.1 and 2 (§9; changes
+2026-10-15, 2026-11-25 and 2026-12-03 — net semantics revisions 1, 1.1 and 2 (§9; changes
 to §1, §3, §5, §7), the layered engine and the interleaving firing rule (§8
 NET-layers.a, §9 NET-level.a); holon-work #171, experiment #315,
-undo-over-a-held-row #191.
+undo-over-a-held-row #191; the live process-class place (§9.4
+NET-proc-live.a); holon-work #1707.
 **Date:** 2026-08-24
 **Deciders:** Martin (design discussion "PN execution architecture", 2026-08-24)
 **Relates to:**
@@ -736,7 +737,7 @@ rest on the failure mark stay:
   feed its own read-set, unless the transition declares a fixpoint measure. Run
   triggers and retry inputs are declared places.
 
-#### 9.4 Token classes and stores (NET-class.a, REV11-consume.a, REV11-devstore.a, NET-alt-class.a)
+#### 9.4 Token classes and stores (NET-class.a, REV11-consume.a, REV11-devstore.a, NET-alt-class.a, NET-proc-live.a)
 
 **NET-class.a.**
 
@@ -763,6 +764,14 @@ different values is device class. Equivalent alternatives may stay data. A
 recorded result (an agent's web research, a summary the user keeps) is data:
 produced once under a lease with an occurrence id, replicated, never recomputed
 on other devices.
+
+**NET-proc-live.a.** Status: accepted 2026-12-03 (epic holon-work #1339, design #1707; ruling D-di-3.a, holon-work #81).
+
+- A process-class place may hold a live resource that an effectful transition opened: a connection, a session, a child process. The token holds a key into the effect host's handle table, never the handle. Consuming the token, or dropping it as stale, closes the handle.
+- A process-class place starts empty in every process. After a restart its marking is derived again from its inputs; no store holds it.
+- Every process-class place is observable: it exposes its marking (state, generation, cause, elapsed) as a watchable value. A consumer that waits observes the place; a snapshot read never waits.
+- A lowering of a derived place out of the net (a SQL row, a condition-bus entry) runs at one executor write site, in the commit that changes its inputs. A failed lowering raises a condition and is written again at the next commit; it is never only logged.
+- Reason: a live connection is state of the process, and the views that report it must be a function of that state. A token that keys the handle, an observable place and one lowering site make the report follow the state, with no hand-written status write.
 
 #### 9.5 Watched sources (NET-watch.a, REV11-lockless.a, REV11-xfile.a, ARC-subjects.a)
 

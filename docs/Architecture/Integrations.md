@@ -492,6 +492,310 @@ Key pieces registered by `McpIntegrationsModule::configure()`:
 Todoist, Claude History, and any future MCP server — just add a YAML file.  See
 [Adding a New External System](#adding-a-new-external-system) above.
 
+### The integration supervisor as a Petri subnet
+
+Status: target design, the shape of epic holon-work #1339 (design card
+#1707). The code today is the hand-written `IntegrationSupervisor` above. Its
+model is `docs/Testing/ModelChecking/IntegrationSupervisor.tla`.
+Rulings it follows: D-di-2b.replace, D-di-3.a, input arcs (Martin
+2026-11-23), layering (Martin 2026-11-25), read-modify-write in the commit
+(Martin 2026-11-26), PNSHAPE-STANDING, PREMISE1707-F5, CCAP1707-0034.
+
+The supervisor is one colored subnet. Each connection is one instance; its
+color is the connection id (the provider name of the sidecar). The instance
+holds the connection's state as tokens on places. Everything that reports or
+routes a connection reads those places: the conditions, the
+`integration_state` status, the attribution registry and the dispatcher. No
+code writes a status by hand.
+
+#### Places of one instance
+
+Places are aspects of the integration entity (ADR 0032 §4: tokens per
+entity and aspect). All places that the subnet writes are process class
+(ADR 0032 §9.4): they live in this process only, they start empty at boot, and
+nothing persists or syncs them. No storage engine is their home. A restart
+derives the marking again from the inputs.
+
+Inputs. No transition of the subnet writes these places:
+
+| Place | Token | Source |
+|---|---|---|
+| `SidecarSource[c]` | the declarations that name c: the bundled sidecar and the installed file, each with its content and path, and a version that changes with every change of them | a watched source (ADR 0032 §9.5) over the bundled set and the integrations directory |
+| `Enabled[c]` | `enabled`, the configuration state and the state-file path | the enablement store |
+| `Clock` | `now` | the Clock place of the executor |
+| `SyncHealth[c]` | `Untried`, `Healthy` or `Failing`, with the generation that `register` gave the sync loop | the interface place of c's sync loop, which the sync engine writes |
+| `SignalLoss[c]` | the reason the peer's change signals collapsed, with the generation that `register` gave the bound | the interface place of c's inbound signal bound |
+
+Places the subnet writes:
+
+| Place | Token states | Generation |
+|---|---|---|
+| `Sidecar[c]` | `Declared { origin, config }`, `Valid { origin, config }`, `Failed(cause)` | the generation of c when `load` produced the token |
+| `Resolved[c]` | the transport config with its `${VAR}`s resolved | the sidecar generation it was resolved from |
+| `Connection[c]` | `Connected { session, discovery }`, `NeedsAuth { auth_url }`, `Ready { discovery }`, `Ended { reason }`, `Failed(cause)` | the sidecar generation the attempt belongs to |
+| `List[c]` | `Served`, `Failed(cause)` | the connection's generation |
+| `Live[c]` | the effects outside the net that `register` installed | the connection's generation |
+
+- Every `Sidecar[c]` token, `Failed` included, carries `version`: the
+  version of `SidecarSource[c]` that `load` read.
+- `origin` is `Bundled { superseded }` or `Installed { path }`.
+  `superseded` holds the installed path and the incompatibility when an
+  installed file for a bundled provider could not be honored.
+- `session` is a key into the process-local handle table of the subnet's
+  effect host. The table holds the live MCP session (peer, transport and sync
+  engine); a token value never holds the handle. Consuming the token closes
+  the session.
+- `discovery` is `Complete` or `Incomplete(why)`.
+- A `Sidecar` cause is `Unusable { path, why }`, `TypeRefused { types }` or
+  `Panicked(message)`. A `Connection` cause is `Unconfigured(var)`,
+  `Handshake(error)`, `GoLive(error)` or `Panicked(message)`.
+- "Connecting" is a marking, not a token state: a `Running` token of
+  `resolve` or `connect` for c (petri-workflow compiles effects to `Running`
+  places). Its `started` field and the Clock place give the elapsed time.
+- `List[c]` exists only when the sidecar declares `holon.list_sync`.
+
+A generation orders the tokens of one instance. It is a counter per
+instance, the token of the place `Generation[c]`, which no transition
+consumes: `reload` and `switch_off` advance it in their commit, and `load`
+reads it. A generation is never compared with a source version: `reload`
+compares the source's version with the `version` of the `Sidecar[c]` token,
+so the generation advances at most once per change of the source or switch
+of `Enabled[c]`, and `reload` never loops.
+Because the counter never repeats in a process, a token stamped with a
+generation outside the subnet (`SyncHealth[c]`, `SignalLoss[c]`, a `Running`
+token) matches only the generation it was started for. A result of an older
+generation is stale: the executor drops it by the stale-record rule and the
+effect host closes its session. Two generations of one instance never hold
+tokens at the same time: each transition that ends a generation (`reload`,
+`switch_off`) consumes the tokens of c on all five places above, and `end`
+consumes the tokens that a ready connection added. The table "Generation
+arcs" below lists each arc.
+
+#### Transitions
+
+Each transition's input arcs are exactly what it reads (Martin 2026-11-23).
+An arc to a place with "reads" does not consume the token.
+
+| Transition | Kind | Input arcs | Output arcs | Failure port |
+|---|---|---|---|---|
+| `load` | effectful, auto | reads `SidecarSource[c]`, `Enabled[c]` (enabled), `Generation[c]`; fires while `Sidecar[c]`, `Resolved[c]`, `Connection[c]`, `List[c]` and `Live[c]` are empty | `Sidecar[c] := Declared` of the current generation, with the source's version as `version` | `Sidecar[c] := Failed(Unusable)`: the file does not parse, has a stale `schema_version`, names another connection's secret, or two files claim c |
+| `validate` | pure, auto | consumes `Sidecar[c] = Declared`; reads the shipped capability profiles | `Sidecar[c] := Valid` | `Sidecar[c] := Failed(TypeRefused)` or `Failed(Unusable)` |
+| `resolve` | effectful, auto | reads `Sidecar[c] = Valid`, `Enabled[c]` (enabled, configuration); fires while `Connection[c]` and `Resolved[c]` are empty | the resolved transport config (a token on `Resolved[c]`) | `Connection[c] := Failed(Unconfigured)` |
+| `connect` | effectful, auto | consumes `Resolved[c]`; reads `Sidecar[c] = Valid` of the same generation | `Connection[c] := Connected` or `NeedsAuth` | `Connection[c] := Failed(Handshake)` |
+| `authenticate` | effectful, manual | consumes `Connection[c] = NeedsAuth`; the answer is the OAuth callback (code, state) | the grant in the credential store; `Connection[c]` empty, so `resolve` fires again | `Connection[c] := NeedsAuth` restored, with the cause |
+| `register` | effectful, auto | consumes `Connection[c] = Connected`; reads `Sidecar[c] = Valid` of the same generation | `Connection[c] := Ready`, `Live[c]`, `List[c]` | `Connection[c] := Failed(GoLive)`; the teardown retracts every effect it installed |
+| `end` | external | fired by the transport's bound; consumes `Connection[c] = Ready`, `Live[c]` and `List[c]` | `Connection[c] := Ended { reason }` | none: the teardown retracts `Live[c]` |
+| `switch_off` | auto | reads `Enabled[c]` switched off; consumes the tokens of c on `Sidecar`, `Resolved`, `Connection` (in any state), `List` and `Live` | none: every place of c is empty | none: the teardown retracts `Live[c]` |
+| `reload` | auto | reads `SidecarSource[c]` at a version other than the `version` of the `Sidecar[c]` token; consumes the tokens of c on `Sidecar`, `Resolved`, `Connection` (in any state, `Failed` included), `List` and `Live` | every place of c is empty, so `load` fires for the new generation | none: the teardown retracts `Live[c]` |
+| `reconnect` | pure, manual | consumes `Connection[c] = Ended` or `Failed` | `Connection[c]` empty, so `resolve` fires again | none |
+
+- `register` does all its refusals before its first effect: entity types,
+  the duplicate check of the dispatcher catalog, the derived write
+  authorities, the clock grains, the FDW tables, the matview hook, the
+  catalog entry and the remote list, then the initial sync request. An
+  effect it installed and a later step refused is retracted by its teardown
+  (ADR 0032 §9: a failed firing produces nothing inside the net, and an
+  effect outside the net needs a compensation).
+- A remote list that cannot be served is `List[c] := Failed(cause)`; the
+  connection stays `Ready` and serves its other operations.
+- `switch_off` fires from every state of `Connection[c]`: `NeedsAuth`,
+  `Failed` and `Ended` too. Switching on again loads a new generation.
+- `reconnect` consumes only `Connection[c]`: an `Ended` token comes from
+  `end`, which already consumed `Live[c]` and `List[c]`, and a `Failed` token
+  has neither, because `register` retracts what it installed before it fails.
+- A `Running` token of `resolve` or `connect` is not consumed by `reload` or
+  `switch_off`, because an effect in flight cannot be recalled. Its result
+  belongs to an older generation and the stale-record rule drops it. It does
+  not block `resolve` or `connect` of the new generation.
+- The supervisor has no retry today, and this design adds none: a
+  `Failed(Handshake)` waits for `reconnect` or `reload`. A retry is a later
+  behaviour change that needs no new place: `tries` on the token and a guard
+  that bounds them (ADR 0032 §9.1).
+- A read-modify-write is a pure plan inside the executor's commit
+  (Martin 2026-11-26): `reload` and `switch_off` compute the next generation and the derived
+  views below compute their values from the marking of the same commit.
+- A panic in an effectful transition closes its attempt as `Panicked` and
+  lands on the failure port. A panic in the pure `validate` also lands on its
+  failure port, as `Sidecar[c] := Failed(Panicked(message))`, with no retry.
+  There is no `Poisoned[c]` place: `Declared` is a data token, and ADR 0031
+  UT6 gives a `Poisoned` companion only to handle places; a data token goes
+  to the declared failure output. So `IntegrationSidecarUnusable` and the
+  status `Unavailable` name the panic.
+
+#### Generation arcs
+
+Each row is a transition, each column a place that carries the generation
+of c. A cell says what the transition does to the token of c there.
+
+| Transition | `Sidecar` | `Resolved` | `Connection` | `List` | `Live` |
+|---|---|---|---|---|---|
+| `load` | produces `Declared` | untouched (empty) | untouched (empty) | untouched (empty) | untouched (empty) |
+| `validate` | consumes `Declared`, produces `Valid` or `Failed` | untouched | untouched | untouched | untouched |
+| `resolve` | reads `Valid` | produces | produces `Failed(Unconfigured)` on failure | untouched | untouched |
+| `connect` | reads `Valid` | consumes | produces `Connected`, `NeedsAuth` or `Failed` | untouched | untouched |
+| `authenticate` | untouched | untouched (empty) | consumes `NeedsAuth` | untouched (empty) | untouched (empty) |
+| `register` | reads `Valid` | untouched (empty) | consumes `Connected`, produces `Ready` or `Failed(GoLive)` | produces, only when ready | produces, only when ready |
+| `end` | untouched | untouched (empty) | consumes `Ready`, produces `Ended` | consumes | consumes |
+| `reconnect` | untouched | untouched (empty) | consumes `Ended` or `Failed` | untouched (empty) | untouched (empty) |
+| `switch_off` | consumes | consumes | consumes, any state | consumes | consumes |
+| `reload` | consumes | consumes | consumes, any state | consumes | consumes |
+
+- "untouched (empty)" means the place holds no token of c whenever the
+  transition is enabled, so no token of an older generation can stay there.
+- `Generation[c]` is no column: no transition consumes it, and only
+  `reload` and `switch_off` change it.
+- The model checks this table: its invariant `OneGenerationPerInstance` says
+  that `Resolved`, `List` and `Live` hold a token of c only beside the
+  `Sidecar` and `Connection` tokens of the same generation; its invariant
+  `StaleResultsNeverMatch` says that a `Running` connect of an ended
+  generation never matches the current attempt; its invariant
+  `GenerationPerWorldMove` says that the generations advance at most once
+  per source edit or switch, so `reload` never loops; its property
+  `EventuallyCleared` says that a switch-off that stays off empties every
+  place of c for good; and its property `EventuallyLoadsCurrent` says that a
+  source version that stays is eventually the `version` of the `Sidecar[c]`
+  token, after any sequence of edits, switches and failures.
+
+#### Derived views
+
+The conditions, the status and the attribution registry are derived places
+(ADR 0032 §9.4: evaluated in process). Each is a pure function of the
+marking. A derived condition holds exactly while its predicate holds, so its
+all-clear is the moment its input tokens change (no hand-written clear).
+
+| Condition kind | Derived from |
+|---|---|
+| `IntegrationConnectFailed` | `Connection[c] = Failed(cause)`, any cause |
+| `IntegrationConnectSlow` | a `Running` token of `connect` for c whose `started` is at least the slow threshold behind `Clock` |
+| `IntegrationDiscoveryIncomplete` | `Connection[c] = Ready { discovery: Incomplete(why) }` |
+| `IntegrationChangeSignalsCollapsed` | `SignalLoss[c]` of the current generation |
+| `IntegrationConnectionEnded` | `Connection[c] = Ended { reason }` |
+| `IntegrationWaitingOnKeychain` | a `Running` token of `resolve` for c whose `started` is at least the keychain threshold behind `Clock` |
+| `IntegrationNeedsAuth` | `Connection[c] = NeedsAuth { auth_url }` |
+| `IntegrationSidecarSuperseded` | `Sidecar[c]` is `Declared` or `Valid` with origin `Bundled { superseded }` |
+| `IntegrationNotEnabled` | `SidecarSource[c]` holds an installed file and `Enabled[c]` does not say enabled |
+| `IntegrationSidecarNotBundled` | `Enabled[c]` names c and `SidecarSource[c]` holds no declaration |
+| `IntegrationSidecarUnusable` | `Sidecar[c] = Failed(Unusable)` or `Failed(Panicked)`, or `List[c] = Failed(cause)` |
+| `IntegrationTypeRefused` | `Sidecar[c] = Failed(TypeRefused { types })` |
+
+- Every integration condition kind is a derived place. None is a stored
+  token, and none needs a reason for staying outside the net. The two timing
+  conditions are not stored either: they read the `Running` token and the
+  Clock place.
+- The condition subject stays the connection id (the file stem for the two
+  kinds that `Enabled[c]` and `SidecarSource[c]` derive alone).
+- `ConditionBus` is the in-memory lowering of these places: the subnet's
+  lowering raises a condition when its predicate becomes true and clears it
+  when the predicate becomes false.
+
+The status of c is a pure function of the marking. The rows overlap; the
+first row that matches gives the status:
+
+| Marking of c | Status |
+|---|---|
+| `Enabled[c]` off | no status; the row reads disabled |
+| `Sidecar[c]` empty or `Declared` | `Pending` |
+| `Sidecar[c] = Failed`, `Panicked` included | `Unavailable`, with the cause |
+| `Running` of `resolve` past the keychain threshold | `WaitingOnKeychain` |
+| `Sidecar[c] = Valid` and `Connection[c]` empty, `Connected`, or a `Running` token | `Connecting` |
+| `Connection[c] = NeedsAuth` | `NeedsAuth` |
+| `Connection[c] = Ready` and c syncs no entity | `Connected` |
+| `Connection[c] = Ready` and `SyncHealth[c]` of the current generation is `Untried`, `Healthy`, `Failing` | `Syncing`, `Connected`, `SyncFailing` |
+| `Connection[c] = Ended` or `Failed` | `Unavailable`, with the reason or cause |
+
+- The attribution registry is derived from the same marking: the table
+  owners from the entities of `Sidecar[c]` (declared before any connect, so a
+  failed connect stays attributable), and the status and cause of each owner
+  from the status of c.
+- The `integration_state` row of c is one lowering of `Enabled[c]` (the
+  enablement columns) and the status of c (the status column). The lowering
+  is the only writer of the table. It runs in the commit that changes its
+  inputs and writes the diff.
+- A failed lowering is loud. It raises a condition that names c, the table
+  and the error, and the lowering writes again at the next commit; the
+  condition clears with the first write that succeeds. A failed lowering is
+  never only a log line. The condition kind is new; the impl card that
+  derives the status adds it.
+
+#### The dispatcher read
+
+An operation of connection c is enabled only while `Connection[c] = Ready`
+in the current generation of `Sidecar[c]`. The catalog entry of c is
+derived from that marking (one catalog, ADR 0031): it lists the operations of
+c's session while c is ready and none otherwise, and a dispatch binds to the
+session of that generation.
+
+- A call that finds no ready instance for its (entity, operation) is refused.
+  The refusal reads the marking of every instance whose sidecar declares that
+  entity and names the first place that is not ready and its state, for
+  example "todoist: connection Failed(handshake: ...)", "todoist: sidecar
+  Failed(unusable: ...)" or "todoist: connection connecting since 4 s". It
+  names the same cause as the condition.
+- Today the dispatcher refuses a write to a not-yet-connected integration's
+  entity by reading the attribution registry. The refusal reads the marking
+  instead; the attribution registry is a derived view of it (below the
+  derived views table), so both name the same state.
+- The dispatch does not wait. A caller that wants to wait observes the place
+  (the observable place of ruling D-di-3.a) and calls again.
+- A call in flight when `end` fires returns an error that names
+  `Connection[c] = Ended { reason }`.
+- Entity names are prefixed per connection and the catalog refuses a
+  duplicate at `register`, so one (entity, operation) has at most one
+  instance. Routing among instances is the catalog's job.
+- Deleted: the shared list router (`ConfiguredRemoteLists` serving many
+  connections), its `refusals` list, its "many" arm and its `no_route`
+  message. The remote list of c is one more operation of instance c, enabled
+  while `Connection[c] = Ready` and `List[c] = Served`.
+- One list operation per connection replaces the one shared list operation
+  of ADR 0034 when the impl card of the dispatcher read lands; that card
+  amends ADR 0034 (ruling CCAP1707-0034).
+
+#### Layer and start
+
+- The subnet is a `holon-net` net (L2, [PetriNetLayers.md](PetriNetLayers.md)):
+  its tokens are Holon values, its places carry Holon names, and its
+  lowerings write the `ConditionBus` and the `integration_state` table. It runs
+  on the `petri-workflow` executor (L1), which compiles its effects, `Running`
+  tokens, failure ports, the Clock place, derived places and token classes,
+  through the `holon-net-shell` shell, as the device-key net does.
+- The session factory starts it at the step that starts the supervisor today,
+  after the engine exists: it builds the shell, starts its effect driver and
+  writes the first `SidecarSource` and `Enabled` tokens as external writes.
+  Boot does not wait for any connect.
+- The DI module registers the net and its effect host in place of
+  `IntegrationSupervisor`. When the net becomes the DI executor (ruling
+  D-di-2b.replace), the subnet becomes a colored subnet of the kernel net
+  with no change of shape.
+
+#### Scenarios
+
+| Scenario | Outcome |
+|---|---|
+| Two good connections | Each instance runs `load`, `validate`, `resolve`, `connect`, `register` alone; both reach `Ready`, both catalog entries exist, each status reads `Syncing` then `Connected`. |
+| One sidecar broken, and a call for its operation | Its `Sidecar[c] = Failed(Unusable)`; `IntegrationSidecarUnusable` holds and the status reads `Unavailable`. The call is refused with "c: sidecar Failed(unusable: why)", the condition's cause. The other connection is unaffected. |
+| Sidecar fixed at run time | The watched source holds a version other than the `version` of the `Failed` token, also after a switch-off and a switch-on; `reload` consumes the `Failed` token and advances the generation; `load` and `validate` produce the tokens of the next generation with the new version; the condition clears because its predicate is false; the connection reaches `Ready` with no restart. |
+| Boot before the sidecars load | `Sidecar[c]` is empty; the status reads `Pending`; a call is refused with "c: sidecar not loaded yet" and does not wait. |
+| Needs auth, then auth given | `connect` yields `NeedsAuth { auth_url }`; the condition and the `NeedsAuth` status hold. The OAuth callback answers `authenticate`, which stores the grant; `resolve` and `connect` fire again and c reaches `Ready`; the condition clears. |
+| Connection ends mid-call | The transport's bound fires `end`; `Connection[c] = Ended { reason }`; the call in flight returns an error that names it; new calls are refused with the same reason; `IntegrationConnectionEnded` holds; `reconnect` or `reload` brings c back. |
+| Integration disabled | `Enabled[c]` turns off; `switch_off` consumes every token of c, in any state of `Connection[c]`, and retracts `Live[c]`; the catalog entry is gone; `IntegrationNeedsAuth` and every other condition of c clear, except `IntegrationNotEnabled`, which holds while an installed file names c; a call is refused with "c: switched off". |
+| A device without the sidecar binary | `connect` fails to spawn the command; `Connection[c] = Failed(Handshake)` with the cause "not installed" or "not on PATH"; `IntegrationConnectFailed` holds; the other connections run. |
+
+#### What is deleted
+
+- Every hand-written `record_status` call and its "logged, not fatal"
+  branch: the status and the attribution registry are derived.
+- Every hand-written condition emit and clear of the supervisor, the
+  switch-off watcher of `NeedsAuth` included: the conditions are derived.
+- The load-time lists of superseded, ignored, inert and refused sidecars:
+  `load` and `validate` produce `Sidecar[c]`, and an inert connection is
+  `resolve`'s `Failed(Unconfigured)`.
+- The per-connection watcher tasks for sync health, signal loss and
+  transport end: they become the input places `SyncHealth[c]`, `SignalLoss[c]`
+  and the external `end`.
+- The held list of connected integrations: the effect host's handle table,
+  keyed by the session tokens.
+- The shared list router, its `refusals`, its "many" arm and `no_route`.
+
 ### Linking to Integration Entities
 
 Blocks link to integration entities through the ordinary `[[…]]` link surface.

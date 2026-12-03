@@ -19,7 +19,7 @@ that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
 Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
-WORK_RUNTIME, KEYSTROKE) is one property with its expected outcome. The rows of one
+WORK_RUNTIME, INTEGRATION_SUPERVISOR, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
@@ -206,6 +206,21 @@ def replay(entry, *props):
     return keystroke_rows({p: f"replay of {entry}" for p in props})
 
 
+IS_SAFETY = {"TypeOK": "INVARIANT", "StatusDerived": "INVARIANT", "LiveIsCurrent": "INVARIANT",
+             "OneGenerationPerInstance": "INVARIANT", "StaleResultsNeverMatch": "INVARIANT",
+             "GenerationPerWorldMove": "INVARIANT", "OpOnlyWhenReady": "PROPERTY",
+             "RefusalNamesMarking": "PROPERTY", "FailedReadBeforeReplaced": "PROPERTY"}
+INTEGRATION_SUPERVISOR = {
+    "IntegrationSupervisor": {p: (k, False, "property") for p, k in IS_SAFETY.items()},
+    "IntegrationSupervisor_one": {**{p: (k, False, "property") for p, k in IS_SAFETY.items()},
+                                  "EventuallyReady": ("PROPERTY", False, "property"),
+                                  "EventuallyCleared": ("PROPERTY", False, "property"),
+                                  "EventuallyLoadsCurrent": ("PROPERTY", False, "property")},
+    "IntegrationSupervisor_ignores": {"OpOnlyWhenReady": ("PROPERTY", True, "teeth: the dispatcher ignores the marking")},
+    "IntegrationSupervisor_async": {"StatusDerived": ("INVARIANT", True, "teeth: the status is written outside the commit")},
+    "IntegrationSupervisor_keeplive": {"OneGenerationPerInstance": ("INVARIANT", True,
+                                       "teeth: reload and switch_off leave Live[c]")},
+}
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[
         ("NoStaleEcho", "NoLostKeystroke"),
@@ -691,7 +706,7 @@ def all_rows() -> list[Row]:
             for label, cfg, case, kind, names, expected in RI_ROWS]
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
     out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
-            for spec, props in {**WORK_RUNTIME, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+            for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
     keys = [r.key for r in out]
     assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
     return out

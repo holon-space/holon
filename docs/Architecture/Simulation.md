@@ -86,7 +86,7 @@ preview store (a copy plus a list of firings), and copies of external systems
 The Petri net gets more work. It becomes Holon's coordination layer, also on
 the live path. It decides what must happen before a window shows a session,
 why an operation is not available, and what the user must do next. The
-engines (fluxdi, Turso IVM, Loro) still do the work inside
+engines (Turso IVM, Loro) still do the work inside
 ([vision note §1, §5](Vision-PetriNetCoordination.md#1-the-coordination-layer-idea)).
 One model for boot, operations and plans is simpler to understand. It also
 lets data extend Holon: a vault block can declare a new subnet
