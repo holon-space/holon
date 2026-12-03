@@ -334,6 +334,11 @@ holon-block-roundtrip-testing = { path = "crates/holon-block-roundtrip-testing" 
 split-debuginfo = "unpacked"
 debug = "line-tables-only"
 
+# Optimized dependencies make the dogfooded app's latency match what the tests
+# measure, and let `cargo build` and the tests share dependency artifacts.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.dev.build-override]
 opt-level = 3
 # Unset, cargo drops debuginfo only for build units no normal unit shares, and the sharing changes with the
