@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import importlib.util
 import re
-import sys
-import tempfile
 from pathlib import Path
 
 RUN = Path(__file__).resolve().parent / "run.py"
@@ -30,18 +28,11 @@ def liveness_properties(run):
 
 
 def rows_run(run):
-    """(config, row) pairs that check_work_runtime starts TLC for, with a TLC stand-in."""
+    """config -> the properties the gate checks on it, for every keystroke config."""
     ran = {}
-
-    def tlc(jar, spec, prop, out, extra=(), name=None, kind=None):
-        ran.setdefault(spec, set()).add(prop)
-        log = Path(out) / f"{spec}.{prop}.log"
-        log.write_text("No error has been found\n1 distinct states found\n")
-        return run.TLC_HOLDS, log, 0.0
-
-    run.run_tlc, run.WORK_RUNTIME = tlc, {}
-    with tempfile.TemporaryDirectory() as tmp:
-        run.check_work_runtime(None, Path(tmp), {})
+    for row in run.all_rows():
+        if row.config in run.KEYSTROKE:
+            ran.setdefault(row.config, set()).update(row.names)
     return ran
 
 
