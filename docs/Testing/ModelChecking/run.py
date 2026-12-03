@@ -277,7 +277,8 @@ UNGENERATED = {
 NETS = "crates/holon-net/nets"
 # the paths of the generator crate: a change runs every spec
 GENERATOR_SOURCES = ("crates/petri-workflow/src/", "crates/petri-workflow/examples/net_to_tla/",
-                     "crates/petri-workflow/tests/net_to_tla.rs", "crates/petri-workflow/Cargo.toml")
+                     "crates/petri-workflow/tests/net_to_tla.rs", "crates/petri-workflow/tests/drawn_net/",
+                     "crates/petri-workflow/Cargo.toml")
 # every workspace file the build of the generator and its drawn-net test reads, one path per
 # line, derived by derive_generator_inputs; a change outside GENERATOR_SOURCES runs the drift check only
 GENERATOR_INPUTS = HERE / "generator-inputs.txt"
@@ -982,7 +983,7 @@ def never_enabled(net, transition):
 def without_manual_clear(net):
     """The generated module whose manual firings (Continue, Handoff) keep the
     StartJob failure mark."""
-    clear = "StartJob_mark' = [StartJob_mark EXCEPT ![s] = IF StartJob_parked[s] > 0 THEN @ ELSE FALSE]"
+    clear = "StartJob_mark' = [StartJob_mark EXCEPT ![s] = IF StartJob_parked[s] # <<>> THEN @ ELSE FALSE]"
     assert net.count(clear) == 2, f"{net.count(clear)} manual mark clears, expected 2"
     return net.replace(clear, "StartJob_mark' = StartJob_mark")
 

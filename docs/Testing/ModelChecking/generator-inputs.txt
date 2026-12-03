@@ -23,5 +23,6 @@ crates/petri-workflow/src/ids.rs
 crates/petri-workflow/src/lib.rs
 crates/petri-workflow/src/load.rs
 crates/petri-workflow/src/probe.rs
+crates/petri-workflow/tests/drawn_net/mod.rs
 crates/petri-workflow/tests/net_to_tla.rs
 rust-toolchain.toml
