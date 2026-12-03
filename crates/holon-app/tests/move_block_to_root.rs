@@ -141,7 +141,10 @@ fn a_leaf_moves_to_root_through_the_production_read_path() {
         // silently as an orphan.
         let unknown = EntityUri::block("no-such-destination");
         let refused = ops
-            .move_block(&leaf_id, &unknown, None)
+            .move_block(
+                &leaf_id,
+                holon_api::render_types::Placement::new(unknown.clone(), None),
+            )
             .await
             .expect_err("a move to a destination that does not exist must be refused");
         let msg = format!("{refused:#}");
@@ -152,12 +155,15 @@ fn a_leaf_moves_to_root_through_the_production_read_path() {
 
         // The move under test: destination is root, named the way every reader
         // names it.
-        ops.move_block(&leaf_id, &EntityUri::no_parent(), None)
-            .await
-            .expect(
-                "moving a leaf to root must succeed — root is a destination the read path names, \
+        ops.move_block(
+            &leaf_id,
+            holon_api::render_types::Placement::new(EntityUri::no_parent(), None),
+        )
+        .await
+        .expect(
+            "moving a leaf to root must succeed — root is a destination the read path names, \
                  so the write path has to be able to reach it",
-            );
+        );
 
         let after: Block = ops
             .get_by_id(leaf_id.as_str())
@@ -181,7 +187,12 @@ fn a_leaf_moves_to_root_through_the_production_read_path() {
         // root records an inverse that starts here, so a chokepoint that cannot
         // read a sentinel parent makes the move a one-way door — which is how
         // undoing `rehome_entity` failed with "Cannot move root block".
-        ops.move_block(&leaf_id, &page_id, None).await.expect(
+        ops.move_block(
+            &leaf_id,
+            holon_api::render_types::Placement::new(page_id.clone(), None),
+        )
+        .await
+        .expect(
             "moving a leaf back off root must succeed — a block AT the root is not the root, and \
              its inverse move has to be executable",
         );
@@ -355,7 +366,13 @@ fn page_under_non_page_is_refused(start: Start) {
             "fixture is vacuous: the destination must be STORED as a non-page"
         );
 
-        let refused = match ops.move_block(&moved_id, &plain_id, None).await {
+        let refused = match ops
+            .move_block(
+                &moved_id,
+                holon_api::render_types::Placement::new(plain_id.clone(), None),
+            )
+            .await
+        {
             Err(e) => e,
             Ok(_) => panic!(
                 "moving a page under a NON-page was ACCEPTED — the prohibited topology landed in \

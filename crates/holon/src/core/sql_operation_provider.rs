@@ -3257,17 +3257,16 @@ impl OperationProvider for SqlOperationProvider {
                     name: "cycle_task_state".to_string(),
                     display_name: "Cycle Task State".to_string(),
                     description: "Cycle to the next task state".to_string(),
-                    required_params: vec![OperationParam {
-                        name: "id".to_string(),
-                        type_hint: TypeHint::EntityId {
+                    required_params: vec![OperationParam::from_hint(
+                        "id".to_string(),
+                        TypeHint::EntityId {
                             entity_name: EntityName::new(&self.entity_name),
                         },
-                        description: "Entity ID".to_string(),
-                    }],
+                        "Entity ID".to_string(),
+                    )],
                     optional_params: vec![],
                     affected_fields: vec!["task_state".to_string()],
                     id_column: "id".to_string(),
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
                     menu_exposure: holon_api::MenuExposure::Listed {
@@ -3289,15 +3288,14 @@ impl OperationProvider for SqlOperationProvider {
                     display_name: "Page Chain Plan".to_string(),
                     description: "Read-only planner for the create_page_from_link compound"
                         .to_string(),
-                    required_params: vec![OperationParam {
-                        name: "target".to_string(),
-                        type_hint: TypeHint::String,
-                        description: "Wiki-link target (e.g. Projects/X)".to_string(),
-                    }],
+                    required_params: vec![OperationParam::from_hint(
+                        "target".to_string(),
+                        TypeHint::String,
+                        "Wiki-link target (e.g. Projects/X)".to_string(),
+                    )],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
                     menu_exposure: holon_api::MenuExposure::NotListed {
@@ -3317,23 +3315,22 @@ impl OperationProvider for SqlOperationProvider {
                     description: "Resolve the dangling wiki-links a target names to its page"
                         .to_string(),
                     required_params: vec![
-                        OperationParam {
-                            name: "page_id".to_string(),
-                            type_hint: TypeHint::EntityId {
+                        OperationParam::from_hint(
+                            "page_id".to_string(),
+                            TypeHint::EntityId {
                                 entity_name: EntityName::new("block"),
                             },
-                            description: "The page the target names".to_string(),
-                        },
-                        OperationParam {
-                            name: "target".to_string(),
-                            type_hint: TypeHint::String,
-                            description: "Wiki-link target (e.g. Projects/X)".to_string(),
-                        },
+                            "The page the target names".to_string(),
+                        ),
+                        OperationParam::from_hint(
+                            "target".to_string(),
+                            TypeHint::String,
+                            "Wiki-link target (e.g. Projects/X)".to_string(),
+                        ),
                     ],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
                     menu_exposure: holon_api::MenuExposure::NotListed {
@@ -3355,25 +3352,24 @@ impl OperationProvider for SqlOperationProvider {
                         // `block_links.resolved_id` on both sides — a block of
                         // THIS entity under a name the reference rule cannot
                         // see.
-                        OperationParam {
-                            name: "from".to_string(),
-                            type_hint: TypeHint::EntityId {
+                        OperationParam::from_hint(
+                            "from".to_string(),
+                            TypeHint::EntityId {
                                 entity_name: EntityName::new(&self.entity_name),
                             },
-                            description: "Current resolved_id to rewrite".to_string(),
-                        },
-                        OperationParam {
-                            name: "to".to_string(),
-                            type_hint: TypeHint::EntityId {
+                            "Current resolved_id to rewrite".to_string(),
+                        ),
+                        OperationParam::from_hint(
+                            "to".to_string(),
+                            TypeHint::EntityId {
                                 entity_name: EntityName::new(&self.entity_name),
                             },
-                            description: "New resolved_id".to_string(),
-                        },
+                            "New resolved_id".to_string(),
+                        ),
                     ],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::IdentityOp,
                     menu_exposure: holon_api::MenuExposure::NotListed {
@@ -3393,15 +3389,14 @@ impl OperationProvider for SqlOperationProvider {
                     description: "Inverse of rewrite_link_resolution — restore captured \
                      resolved_ids"
                         .to_string(),
-                    required_params: vec![OperationParam {
-                        name: "rows".to_string(),
-                        type_hint: TypeHint::String,
-                        description: "Captured block_links rows to restore".to_string(),
-                    }],
+                    required_params: vec![OperationParam::from_hint(
+                        "rows".to_string(),
+                        TypeHint::String,
+                        "Captured block_links rows to restore".to_string(),
+                    )],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::IdentityOp,
                     menu_exposure: holon_api::MenuExposure::NotListed {
@@ -3420,17 +3415,16 @@ impl OperationProvider for SqlOperationProvider {
                     display_name: "Block To Page Plan".to_string(),
                     description: "Read-only planner for the convert_block_to_page compound"
                         .to_string(),
-                    required_params: vec![OperationParam {
-                        name: "target".to_string(),
-                        type_hint: TypeHint::EntityId {
+                    required_params: vec![OperationParam::from_hint(
+                        "target".to_string(),
+                        TypeHint::EntityId {
                             entity_name: EntityName::new("block"),
                         },
-                        description: "Origin block id to convert".to_string(),
-                    }],
+                        "Origin block id to convert".to_string(),
+                    )],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
                     menu_exposure: holon_api::MenuExposure::NotListed {
@@ -3453,25 +3447,24 @@ impl OperationProvider for SqlOperationProvider {
                         // cannot see them (neither is `id` or `*_id`), so the
                         // declaration is what puts them under the boundary's
                         // parse.
-                        OperationParam {
-                            name: "canonical".to_string(),
-                            type_hint: TypeHint::EntityId {
+                        OperationParam::from_hint(
+                            "canonical".to_string(),
+                            TypeHint::EntityId {
                                 entity_name: EntityName::new(&self.entity_name),
                             },
-                            description: "The surviving block id".to_string(),
-                        },
-                        OperationParam {
-                            name: "duplicate".to_string(),
-                            type_hint: TypeHint::EntityId {
+                            "The surviving block id".to_string(),
+                        ),
+                        OperationParam::from_hint(
+                            "duplicate".to_string(),
+                            TypeHint::EntityId {
                                 entity_name: EntityName::new(&self.entity_name),
                             },
-                            description: "The block id folded away".to_string(),
-                        },
+                            "The block id folded away".to_string(),
+                        ),
                     ],
                     optional_params: vec![],
                     id_column: "id".to_string(),
                     affected_fields: vec![],
-                    param_mappings: vec![],
                     target_scope: self.target_scope(),
                     boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
                     menu_exposure: holon_api::MenuExposure::NotListed {

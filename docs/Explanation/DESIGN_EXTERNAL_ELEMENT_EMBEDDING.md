@@ -57,7 +57,7 @@ Today, Todoist tasks live in a separate table (`todoist_tasks`) with their own s
 
 - **`crates/holon-api/src/render_types.rs`**:
   - `RenderExpr` enum: `FunctionCall`, `BlockRef`, `ColumnRef { name }`, `Literal`, `BinaryOp`, `Array`, `Object`
-  - `OperationDescriptor`: `entity_name`, `entity_short_name`, `name`, `required_params`, `affected_fields`, `param_mappings`
+  - `OperationDescriptor`: `entity_name`, `entity_short_name`, `name`, `required_params`, `affected_fields`
   - `OperationWiring`: connects a UI widget to an operation + modified param
   - `RowTemplate`: per-entity render template for heterogeneous UNION queries (has `entity_name`, `entity_short_name`, `expr`)
   - `RenderableItem`: `row_data: HashMap<String, Value>`, `template: RowTemplate`, `operations: Vec<OperationDescriptor>`

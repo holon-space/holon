@@ -27,7 +27,6 @@ fn descriptor_with(guard: OpGuard) -> OperationDescriptor {
         required_params: vec![],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         menu_exposure: MenuExposure::NotListed {
             surface: NonMenuSurface::Internal,
         },

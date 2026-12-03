@@ -3718,12 +3718,14 @@ impl DispatchingOperationEngine {
         // name rule cannot see them: the declaration is the only thing that
         // tells a READER of this descriptor — MCP discovery, the profile
         // resolver, the net — that these values are entity references.
-        let block_ref = |name: &str, description: &str| holon_api::OperationParam {
-            name: name.to_string(),
-            type_hint: TypeHint::EntityId {
-                entity_name: EntityName::new("block"),
-            },
-            description: description.to_string(),
+        let block_ref = |name: &str, description: &str| {
+            holon_api::OperationParam::from_hint(
+                name.to_string(),
+                TypeHint::EntityId {
+                    entity_name: EntityName::new("block"),
+                },
+                description.to_string(),
+            )
         };
         OperationDescriptor {
             entity_name: EntityName::new("block"),
@@ -3739,7 +3741,6 @@ impl DispatchingOperationEngine {
                 block_ref("duplicate", "The block id folded away"),
             ],
             optional_params: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             // Repair surface, not an authoring gesture: reached through MCP and
             // the identity tooling, never the slash menu.
@@ -3772,24 +3773,20 @@ impl DispatchingOperationEngine {
             description: "Turn this block into a page: move its content and children onto a new \
                           page and leave a link behind."
                 .to_string(),
+            // `target` is the subject, so a plain slash-menu click on a block
+            // turns THAT block into a page. `destination_path` is optional and
+            // defaults, backend-side, to the nearest page ancestor.
             required_params: vec![holon_api::OperationParam {
-                name: "target".to_string(),
-                type_hint: TypeHint::EntityId {
-                    entity_name: EntityName::new("block"),
-                },
-                description: "Origin block id to convert".to_string(),
+                role: holon_api::ParamRole::Subject,
+                ..holon_api::OperationParam::from_hint(
+                    "target",
+                    TypeHint::EntityId {
+                        entity_name: EntityName::new("block"),
+                    },
+                    "Origin block id to convert",
+                )
             }],
             optional_params: vec![],
-            // Resolve `target` from the focused block's `id` (the only key live
-            // context_params reliably carries), so a plain slash-menu click on
-            // a block turns THAT block into a page. `destination_path` is
-            // optional and defaults, backend-side, to the nearest page
-            // ancestor.
-            param_mappings: vec![holon_api::render_types::ParamMapping {
-                from: "id".to_string(),
-                provides: vec!["target".to_string()],
-                defaults: Default::default(),
-            }],
             target_scope: holon_api::TargetScope::Block,
             menu_exposure: holon_api::MenuExposure::Listed {
                 surfaces: holon_api::SurfaceSet {
@@ -3820,13 +3817,12 @@ impl DispatchingOperationEngine {
             name: CREATE_PAGE_FROM_LINK_OP.to_string(),
             display_name: "Create Page From Link".to_string(),
             description: "Create a page chain from a wiki-link target".to_string(),
-            required_params: vec![holon_api::OperationParam {
-                name: "target".to_string(),
-                type_hint: TypeHint::String,
-                description: "Wiki-link target (e.g. Projects/X)".to_string(),
-            }],
+            required_params: vec![holon_api::OperationParam::from_hint(
+                "target".to_string(),
+                TypeHint::String,
+                "Wiki-link target (e.g. Projects/X)".to_string(),
+            )],
             optional_params: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             menu_exposure: holon_api::MenuExposure::NotListed {
                 surface: holon_api::NonMenuSurface::Internal,
@@ -3845,10 +3841,8 @@ impl DispatchingOperationEngine {
     /// `instantiate_template` op so MCP/UI discover it like any provider op.
     fn instantiate_template_descriptor() -> OperationDescriptor {
         use holon_api::render_types::TypeHint;
-        let param = |name: &str, hint: TypeHint, description: &str| holon_api::OperationParam {
-            name: name.to_string(),
-            type_hint: hint,
-            description: description.to_string(),
+        let param = |name: &str, hint: TypeHint, description: &str| {
+            holon_api::OperationParam::from_hint(name.to_string(), hint, description.to_string())
         };
         OperationDescriptor {
             entity_name: EntityName::new("block"),
@@ -3894,7 +3888,6 @@ impl DispatchingOperationEngine {
                 "Id of the empty block the instance root replaces in place",
             )],
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             menu_exposure: holon_api::MenuExposure::PickerBacked {
                 picker: holon_api::PickerKind::Template,

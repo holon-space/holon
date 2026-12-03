@@ -192,7 +192,10 @@ async fn tags_of(handle: &DbHandle, block_id: &str) -> Vec<String> {
 /// Share `block:trip` and return the sharer's mount block id plus the ticket.
 async fn share_trip(backend: &LoroShareBackend) -> (String, String) {
     let resp = backend
-        .share_subtree("block:trip", "none".into())
+        .share_subtree(
+            "block:trip",
+            holon_loro::loro_share_backend::Retention::None,
+        )
         .await
         .expect("share_subtree");
     let json: JsonValue = match resp.response.expect("share response") {

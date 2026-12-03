@@ -121,10 +121,8 @@ pub fn parse_hash_hex(text: &str) -> Result<AskHash, String> {
 /// The answer operation for one ask. `transition`, `subject` and `seen_hash`
 /// come bound from the ask; `value` (when the ask takes input) is collected.
 pub fn answer_descriptor(ask: &AskRow) -> OperationDescriptor {
-    let text = |name: &str, description: &str| OperationParam {
-        name: name.to_string(),
-        type_hint: TypeHint::String,
-        description: description.to_string(),
+    let text = |name: &str, description: &str| {
+        OperationParam::from_hint(name.to_string(), TypeHint::String, description.to_string())
     };
     let mut required_params = vec![
         text(PARAM_TRANSITION, "The transition that asks"),
@@ -135,11 +133,11 @@ pub fn answer_descriptor(ask: &AskRow) -> OperationDescriptor {
         ),
     ];
     if let Some(hint) = &ask.input {
-        required_params.push(OperationParam {
-            name: PARAM_VALUE.to_string(),
-            type_hint: hint.clone(),
-            description: "The answer".to_string(),
-        });
+        required_params.push(OperationParam::from_hint(
+            PARAM_VALUE.to_string(),
+            hint.clone(),
+            "The answer".to_string(),
+        ));
     }
     OperationDescriptor {
         entity_name: holon_api::EntityName::new(ASK_ENTITY),
@@ -148,7 +146,6 @@ pub fn answer_descriptor(ask: &AskRow) -> OperationDescriptor {
         display_name: ask.transition.0.clone(),
         required_params,
         optional_params: vec![],
-        param_mappings: vec![],
         id_column: "id".to_string(),
         description: format!("Answer '{}' on '{}'", ask.transition.0, ask.subject.0),
         affected_fields: vec![],

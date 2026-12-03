@@ -444,7 +444,6 @@ impl IdentityProvider {
             required_params: required,
             optional_params: vec![],
             affected_fields: Vec::new(),
-            param_mappings: Vec::new(),
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {
@@ -479,27 +478,15 @@ impl IdentityProvider {
     /// is) and a proposal id is an integer; either way it names a row HERE,
     /// not an entity elsewhere, which is what `RowKey` states.
     fn row_key_param(name: &str, description: &str) -> OperationParam {
-        OperationParam {
-            name: name.to_string(),
-            type_hint: TypeHint::RowKey,
-            description: description.to_string(),
-        }
+        OperationParam::from_hint(name.to_string(), TypeHint::RowKey, description.to_string())
     }
 
     fn string_param(name: &str, description: &str) -> OperationParam {
-        OperationParam {
-            name: name.to_string(),
-            type_hint: TypeHint::String,
-            description: description.to_string(),
-        }
+        OperationParam::from_hint(name.to_string(), TypeHint::String, description.to_string())
     }
 
     fn integer_param(name: &str, description: &str) -> OperationParam {
-        OperationParam {
-            name: name.to_string(),
-            type_hint: TypeHint::Number,
-            description: description.to_string(),
-        }
+        OperationParam::from_hint(name.to_string(), TypeHint::Number, description.to_string())
     }
 }
 

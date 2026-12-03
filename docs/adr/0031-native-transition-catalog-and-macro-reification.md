@@ -45,7 +45,7 @@ today — the ranking / what-if simulator over the task layer — **fed FROM the
 catalog rather than being the catalog**.
 
 Concretely: the declaration surface is the existing `#[operations_trait]` attribute
-family (`#[affects]`, `#[triggered_by]`, `#[menu_exposure]`, `#[boundary_behavior]`,
+family (`#[affects]`, `#[placement]`, `#[menu_exposure]`, `#[boundary_behavior]`,
 `#[require]` — note `target_scope` is hardcoded to `TargetScope::Block` in the macro, not
 a parsed attribute), extended with guard and arc declarations. The macro's
 output is a plain, serializable value on `OperationDescriptor`. One declaration, every

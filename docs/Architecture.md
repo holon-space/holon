@@ -199,7 +199,6 @@ pub struct OperationDescriptor {
     pub description: String,
     pub required_params: Vec<OperationParam>,
     pub affected_fields: Vec<String>,
-    pub param_mappings: Vec<ParamMapping>,
     pub trigger: Option<Trigger>,
     pub bound_params: HashMap<String, Value>,
     /// The declared precondition (ADR 0031). Non-defaultable: an op that
@@ -211,7 +210,7 @@ pub struct OperationDescriptor {
 }
 ```
 
-The `OperationRegistry` trait lives in `crates/holon-core/src/traits.rs`; the descriptor types (`OperationDescriptor`, `OperationParam`, `ParamMapping`, `Trigger`) live in `crates/holon-api/src/render_types.rs`.
+The `OperationRegistry` trait lives in `crates/holon-core/src/traits.rs`; the descriptor types (`OperationDescriptor`, `OperationParam` with its `ParamEntryKind` and `ParamRole`, `Placement`, `Trigger`) live in `crates/holon-api/src/render_types.rs`.
 
 Operations return `OperationResult` which includes `Vec<FieldDelta>` for CDC-level change tracking and an `UndoAction` for reversible operations. `FieldDelta` captures individual field changes at the operation level, while CDC captures row-level changes at the database level — both exist because operations may affect multiple rows (e.g., `indent` updates depth on descendants).
 
