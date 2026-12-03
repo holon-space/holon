@@ -82,8 +82,12 @@ fn restore_matches_fresh(state: &ReferenceState) {
         let fresh = ComposedSut::<WideE2E>::init_test(state);
         observe(&fresh)
     });
-    let template = tracing::info_span!("boot", phase = "template and its first restore")
-        .in_scope(|| template_for(state));
+    let template =
+        tracing::info_span!("boot", phase = "template and its first restore").in_scope(|| {
+            let template = template_for(state);
+            ComposedSut::<WideE2E>::init_restored(&template, state);
+            template
+        });
     assert_obs_eq(
         &fresh_obs,
         template.obs(),
@@ -352,6 +356,7 @@ fn a_changed_template_store_fails_the_obs_check() {
         ),
     ] {
         let template = BootTemplate::build(&state);
+        ComposedSut::<WideE2E>::init_restored(&template, &state);
         change(template.snapshot());
         let message = panic_message(|| {
             ComposedSut::<WideE2E>::init_restored(&template, &state);
