@@ -206,19 +206,22 @@ Non-blank, non-comment lines (`target/lane-1518/r2/h4-line-counts.log`):
 
 ## Priority rule (D5)
 
+- The executor fires by the L0 rule (`Bound::next_enabled`, one pair at a
+  time), so only the `WorkRuntime_l0*` configs run; the `executor` rows below
+  are the measurement of the earlier executor rule.
 - One definition, `MayFire(t, s)`, switched by the constant `FiringRule`:
   - `"executor"`: among the auto producers of one place, the preferred enabled
-    one blocks the others (the executor's `preferred` set: higher priority,
-    then earlier declaration).
+    one blocks the others (the earlier executor's `preferred` set: higher
+    priority, then earlier declaration).
   - `"L0"`: an auto pair fires only if no earlier auto transition is enabled
     for any subject (fire one pair, check again).
 - In this net the executor rule never binds: no two auto transitions produce
   the same place, so every `Preferred` set is empty.
-- What the real executor does instead: it scans the transitions in
-  declaration order each round, and the first one takes the shared input. For
-  `JobEnded` and `AgentTurnEnded` (the same input arcs) `JobEnded` always wins
-  (`crates/petri-workflow/src/exec.rs`, `quiesce`). The executor rule of the
-  spec does not model that scan, so it over-approximates.
+- What the earlier executor did instead: it scanned the transitions in
+  declaration order each round, and the first one took the shared input. For
+  `JobEnded` and `AgentTurnEnded` (the same input arcs) `JobEnded` always won.
+  The executor rule of the spec does not model that scan, so it
+  over-approximates.
 
 Results (one TLC log per row and rule: `target/lane-1518/r2/d5-<config>-<property>.log`;
 the verdict of each run: `target/lane-1518/r2/matrix-progress.txt`):

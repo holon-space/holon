@@ -8,6 +8,7 @@ use petri_net::At;
 use petri_net::BuildError;
 use petri_net::Discipline;
 use petri_net::Fire;
+use petri_net::KeyOrder;
 use petri_net::KeySel;
 use petri_net::Kinds;
 use petri_net::MemRowStamp;
@@ -30,6 +31,10 @@ impl Kinds for K {
     type Key = &'static str;
     type Token = u32;
     type Binding = u32;
+
+    fn arrival(token: &u32) -> u64 {
+        u64::from(*token)
+    }
 }
 
 type Bind = fn(&mut View<'_, K>, &&'static str, Option<&u32>) -> Option<Fire<K>>;
@@ -51,6 +56,7 @@ fn t(name: &str, trigger: Trigger, bind: Bind) -> Transition<K> {
         same_key_reads: vec![],
         inhibits: vec![],
         produces: vec![],
+        key_order: KeyOrder::Ascending,
         bind: Arc::new(bind),
     }
 }

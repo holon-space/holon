@@ -21,3 +21,5 @@ proptest.workspace = true
 [features]
 # Each twin breaks one executor rule, so a property test shows red for that rule.
 naive-twins = []
+# A restart point between an auto firing's take and its body, for the Crash law.
+crash-points = []

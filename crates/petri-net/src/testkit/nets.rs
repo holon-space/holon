@@ -3,6 +3,7 @@
 //! drawn external firings. Faults the net must refuse (undeclared reads and
 //! produces, wrong output kinds, full output rows) are drawn on purpose.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -14,8 +15,10 @@ use super::arb_discipline;
 use super::arb_places;
 use crate::ArcSpec;
 use crate::At;
+use crate::BuildError;
 use crate::Discipline;
 use crate::Fire;
+use crate::KeyOrder;
 use crate::KeySel;
 use crate::Net;
 use crate::NetBuilder;
@@ -60,6 +63,8 @@ pub struct TSpec {
     pub same_key_reads: Vec<u8>,
     pub inhibits: Vec<ArcS>,
     pub produces: Vec<u8>,
+    /// `KeyOrder::ByHead` of this place, else ascending.
+    pub by_head: Option<u8>,
     pub bind: BindSpec,
 }
 
@@ -82,6 +87,47 @@ pub struct NetCase {
 }
 
 pub const SETTLE_BOUND: usize = 24;
+
+thread_local! {
+    static BIND_LOG: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Starts a log of the keys the drawn transitions' binds are called with, on
+/// this thread.
+pub(crate) fn log_binds() {
+    BIND_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+}
+
+/// Ends the log `log_binds` started.
+pub(crate) fn take_bind_log() -> Vec<u8> {
+    BIND_LOG.with(|log| log.borrow_mut().take().expect("log_binds started a log"))
+}
+
+/// One write into a marking of `keys` keys, on a net whose arcs, bind reads
+/// and outputs all stay at their own key and whose binds scan no place.
+#[derive(Clone, Debug)]
+pub struct WriteCostCase {
+    pub net: NetSpec,
+    pub keys: u8,
+    /// The written row: a place (its writer fires) and a key.
+    pub write: (u8, u8),
+}
+
+pub fn arb_write_cost_case() -> impl Strategy<Value = WriteCostCase> {
+    (arb_net_spec(), 2u8..=24, any::<(u8, u8)>()).prop_map(|(mut net, keys, (p, k))| {
+        for t in &mut net.transitions {
+            let arcs = t.consumes.iter_mut().chain(&mut t.inhibits);
+            let bind = t.bind.reads.iter_mut();
+            let outputs = t.bind.outputs.iter_mut().map(|(a, _)| a);
+            for arc in arcs.chain(bind).chain(outputs) {
+                arc.1 = None;
+            }
+            t.bind.scan = None;
+        }
+        let write = (p % net.places.len() as u8, k % keys);
+        WriteCostCase { net, keys, write }
+    })
+}
 
 fn arb_arc(n: u8) -> impl Strategy<Value = ArcS> {
     (0..n, prop::option::weighted(0.3, 0..KEYS))
@@ -124,8 +170,8 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
         arcs(1),
     );
     let faults = (prop::bool::weighted(0.1), prop::bool::weighted(0.1));
-    (shape, bind, faults).prop_map(
-        move |(shape, bind, (undeclared_read, undeclared_produce))| {
+    (shape, bind, faults, prop::bool::weighted(0.5)).prop_map(
+        move |(shape, bind, (undeclared_read, undeclared_produce), by_head)| {
             let (auto, priority, consumes, extra_reads, mut same_key_reads, inhibits) = shape;
             let (bind_reads, scan, guard, outputs) = bind;
             let mut moved = BTreeSet::new();
@@ -167,6 +213,11 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
             if auto && !own_consume && same_key_reads.is_empty() {
                 same_key_reads.push(0);
             }
+            let by_head = consumes
+                .iter()
+                .find(|(p, k)| k.is_none() && !places[*p as usize].1.is_counted())
+                .filter(|_| by_head)
+                .map(|(p, _)| *p);
             let mut produces: Vec<u8> = outputs.iter().map(|(a, _)| a.0).collect();
             if undeclared_produce && !produces.is_empty() {
                 produces.remove(0);
@@ -183,6 +234,7 @@ fn arb_tspec(places: Vec<(u8, Discipline)>) -> impl Strategy<Value = TSpec> {
                 same_key_reads,
                 inhibits,
                 produces,
+                by_head,
                 bind: BindSpec {
                     reads: bind_reads,
                     scan,
@@ -232,6 +284,11 @@ impl NetSpec {
     /// Without writers, places that only the drawn transitions produce, or
     /// none, stay hard to fill.
     pub fn build_with_writers(&self, writers: bool) -> Net<TestKinds> {
+        self.try_build_with_writers(writers)
+            .expect("the generator draws only nets that build")
+    }
+
+    pub fn try_build_with_writers(&self, writers: bool) -> Result<Net<TestKinds>, BuildError<u8>> {
         let mut b = NetBuilder::default();
         for &(p, d) in &self.places {
             b.place(p, d);
@@ -246,6 +303,7 @@ impl NetSpec {
                 same_key_reads: vec![],
                 inhibits: vec![],
                 produces: vec![p],
+                key_order: KeyOrder::Ascending,
                 bind: Arc::new(move |_, key, binding| {
                     let out = if d.is_counted() {
                         Out::Unit
@@ -269,7 +327,9 @@ impl NetSpec {
                 same_key_reads: t.same_key_reads.clone(),
                 inhibits: t.inhibits.iter().map(arc).collect(),
                 produces: t.produces.clone(),
+                key_order: t.by_head.map_or(KeyOrder::Ascending, KeyOrder::ByHead),
                 bind: Arc::new(move |view, key, binding| {
+                    BIND_LOG.with(|log| log.borrow_mut().as_mut().map(|log| log.push(*key)));
                     let row = |a: &ArcS| arc(a).row(key);
                     let mut sum = u64::from(binding.copied().unwrap_or(0));
                     for (p, k) in spec.consumes.iter().chain(&spec.bind.reads).map(row) {
@@ -296,7 +356,7 @@ impl NetSpec {
                 }),
             });
         }
-        b.build().expect("the generator draws only nets that build")
+        b.build()
     }
 
     pub fn externals(&self) -> Vec<TransitionId> {
@@ -311,6 +371,33 @@ impl NetSpec {
             .chain(generated.map(|(i, _)| TransitionId(n + i)))
             .collect()
     }
+}
+
+/// A drawn net whose transition `transition` (an index into
+/// `NetSpec::transitions`) orders its keys by the head of any drawn place.
+#[derive(Clone, Debug)]
+pub struct ByHeadCase {
+    pub net: NetSpec,
+    pub transition: usize,
+    pub place: u8,
+}
+
+pub fn arb_by_head_case() -> impl Strategy<Value = ByHeadCase> {
+    (
+        arb_net_spec(),
+        any::<prop::sample::Index>(),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(mut net, t, p)| {
+            let transition = t.index(net.transitions.len());
+            let place = net.places[p.index(net.places.len())].0;
+            net.transitions[transition].by_head = Some(place);
+            ByHeadCase {
+                net,
+                transition,
+                place,
+            }
+        })
 }
 
 /// A goal pair over a drawn net and marking.
@@ -331,6 +418,7 @@ fn without_contention(mut net: NetSpec) -> NetSpec {
     let mut used = BTreeSet::new();
     for t in &mut net.transitions {
         t.consumes.retain(|a| used.insert(a.0));
+        t.by_head = t.by_head.filter(|p| t.consumes.iter().any(|a| a.0 == *p));
         for a in &mut t.consumes {
             a.1 = None;
         }
@@ -423,6 +511,7 @@ pub fn restore_net() -> RestoreNet {
         same_key_reads: vec![],
         inhibits: vec![],
         produces: vec![],
+        key_order: KeyOrder::Ascending,
         bind: Arc::new(|_, _, _| None),
     };
     let write = b.transition(Transition {
@@ -494,5 +583,117 @@ pub fn restore_net() -> RestoreNet {
         take,
         fail,
         commit,
+    }
+}
+
+/// One step of a waiter case: a key starts waiting with a token newer than
+/// every earlier one, a unit frees up in the pool, a key that holds a unit
+/// ends and returns nothing. Arrive and Done of a busy or idle key do nothing.
+#[derive(Clone, Debug)]
+pub enum WaiterOp {
+    Arrive(u8),
+    Free,
+    Done(u8),
+}
+
+pub fn arb_waiter_ops() -> impl Strategy<Value = Vec<WaiterOp>> {
+    let op = prop_oneof![
+        (0..KEYS).prop_map(WaiterOp::Arrive),
+        Just(WaiterOp::Free),
+        (0..KEYS).prop_map(WaiterOp::Done),
+    ];
+    prop::collection::vec(op, 0..24)
+}
+
+pub const WAIT: u8 = 0;
+pub const POOL: u8 = 1;
+pub const HELD: u8 = 2;
+pub const POOL_SIZE: u32 = 2;
+/// The pool's only row.
+pub const POOL_KEY: u8 = 0;
+
+pub struct WaiterNet {
+    pub net: Net<TestKinds>,
+    pub arrive: TransitionId,
+    pub free: TransitionId,
+    pub done: TransitionId,
+}
+
+/// Keys wait in `WAIT[key]`; the auto `take` moves a waiter into `HELD[key]`
+/// for one pool unit, trying keys by the arrival of their waiting token.
+pub fn waiter_net() -> WaiterNet {
+    let mut b = NetBuilder::default();
+    b.place(WAIT, Discipline::Single);
+    b.place(POOL, Discipline::Counted { size: POOL_SIZE });
+    b.place(HELD, Discipline::Single);
+    let own = |place| ArcSpec {
+        place,
+        key: KeySel::Own,
+    };
+    let external = |name: &str| Transition {
+        name: name.into(),
+        trigger: Trigger::External,
+        priority: 0,
+        consumes: vec![],
+        reads: vec![],
+        same_key_reads: vec![],
+        inhibits: vec![],
+        produces: vec![],
+        key_order: KeyOrder::Ascending,
+        bind: Arc::new(|_, _, _| None),
+    };
+    let arrive = b.transition(Transition {
+        produces: vec![WAIT],
+        bind: Arc::new(|_, key, binding| {
+            Some(Fire {
+                outputs: vec![(WAIT, *key, Out::New(*binding.unwrap()))],
+            })
+        }),
+        ..external("arrive")
+    });
+    let free = b.transition(Transition {
+        produces: vec![POOL],
+        bind: Arc::new(|_, _, _| {
+            Some(Fire {
+                outputs: vec![(POOL, POOL_KEY, Out::Unit)],
+            })
+        }),
+        ..external("free")
+    });
+    let done = b.transition(Transition {
+        consumes: vec![own(HELD)],
+        bind: Arc::new(|_, _, _| Some(Fire { outputs: vec![] })),
+        ..external("done")
+    });
+    b.transition(Transition {
+        trigger: Trigger::Auto,
+        consumes: vec![
+            own(WAIT),
+            ArcSpec {
+                place: POOL,
+                key: KeySel::Fixed(POOL_KEY),
+            },
+        ],
+        produces: vec![HELD],
+        key_order: KeyOrder::ByHead(WAIT),
+        bind: Arc::new(|_, key, _| {
+            Some(Fire {
+                outputs: vec![(
+                    HELD,
+                    *key,
+                    Out::Moved {
+                        from: 0,
+                        at: At::Back,
+                    },
+                )],
+            })
+        }),
+        ..external("take")
+    });
+    WaiterNet {
+        net: b.build().expect("the waiter net builds"),
+        arrive,
+        free,
+        done,
     }
 }

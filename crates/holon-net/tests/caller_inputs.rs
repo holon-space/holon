@@ -31,6 +31,7 @@ use holon_net::exec::Output;
 use holon_net::exec::POOL_SUBJECT;
 use holon_net::exec::Payload;
 use holon_net::exec::Place;
+use holon_net::exec::PlaceKind;
 use holon_net::exec::Reader;
 use holon_net::exec::Resolution;
 use holon_net::exec::Subject;
@@ -1293,6 +1294,7 @@ fn all_places(net: &NetGen) -> BTreeSet<String> {
         places.insert(Place::retry_pending(&t).to_string());
         places.insert(Place::outcome_unknown(&t).to_string());
         places.insert(Place::undo_pending(&t).to_string());
+        places.insert(Place::mark(&t).to_string());
     }
     places.insert(OUTCOME_UNKNOWN.to_owned());
     places
@@ -2206,7 +2208,7 @@ fn load(net: &NetGen) -> Result<Option<Checked>, TestCaseError> {
 fn no_sequence_of_caller_calls_panics() {
     // The third field: the attempt number of each of T0's requests; a retry
     // of the same run counts on, a new run starts at 1 again.
-    let found: [(&str, FoundCase, Option<&[u32]>); 11] = [
+    let found: [(&str, FoundCase, Option<&[u32]>); 12] = [
         (
             "free_of_an_answer_place_counts_its_answer",
             free_of_an_answer_place_counts_its_answer(),
@@ -2260,6 +2262,11 @@ fn no_sequence_of_caller_calls_panics() {
         (
             "an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed",
             an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed(),
+            None,
+        ),
+        (
+            "a_failure_mark_alone_makes_derive_all_evaluate_its_subject",
+            a_failure_mark_alone_makes_derive_all_evaluate_its_subject(),
             None,
         ),
     ];
@@ -2636,6 +2643,224 @@ fn an_answer_whose_work_waits_on_a_held_front_is_not_yet_disclosed() -> FoundCas
     (net, ops)
 }
 
+/// A generator find, kept as its state: after these calls the only token
+/// of `s` is T1's failure mark, so `derive_all` evaluates `s` and D1's read
+/// of an undeclared place is refused.
+fn a_failure_mark_alone_makes_derive_all_evaluate_its_subject() -> FoundCase {
+    let net = NetGen {
+        places: vec![
+            PlaceGen {
+                capacity: PlaceCapacity::Register,
+                pool: None,
+            },
+            PlaceGen {
+                capacity: PlaceCapacity::Fifo,
+                pool: None,
+            },
+        ],
+        transitions: vec![
+            TransGen {
+                trigger: Trigger::Auto,
+                priority: -1,
+                roles: vec![Role::Consumes, Role::None],
+                produces: vec![],
+                facts: vec![],
+                on_failure: None,
+                on_timeout: None,
+                effect: None,
+                timers: None,
+                bind: BindProg {
+                    reads: vec![],
+                    out: Some(vec![]),
+                },
+                body: BodyProg::Outputs(vec![]),
+            },
+            TransGen {
+                trigger: Trigger::Auto,
+                priority: 0,
+                roles: vec![Role::Consumes, Role::None],
+                produces: vec![],
+                facts: vec![],
+                on_failure: None,
+                on_timeout: None,
+                effect: Some(Receiver::Keyed),
+                timers: None,
+                bind: BindProg {
+                    reads: vec![],
+                    out: Some(vec![]),
+                },
+                body: BodyProg::Outputs(vec![]),
+            },
+            TransGen {
+                trigger: Trigger::Auto,
+                priority: 0,
+                roles: vec![Role::None, Role::Consumes],
+                produces: vec![],
+                facts: vec![],
+                on_failure: None,
+                on_timeout: None,
+                effect: Some(Receiver::Keyed),
+                timers: None,
+                bind: BindProg {
+                    reads: vec![ReadOp::Field(Name::Held(0), Subj::Own, "x".to_owned())],
+                    out: Some(vec![]),
+                },
+                body: BodyProg::Outputs(vec![]),
+            },
+        ],
+        derived: vec![
+            BindProg {
+                reads: vec![],
+                out: None,
+            },
+            BindProg {
+                reads: vec![ReadOp::Free(Name::Other("Nope".to_owned()))],
+                out: None,
+            },
+        ],
+        works: vec![WorkGen {
+            roles: vec![Role::Consumes, Role::Consumes],
+            puts: vec![],
+            effect: None,
+            input: None,
+            irreversible: false,
+            undoes: None,
+            bind: BindProg {
+                reads: vec![],
+                out: None,
+            },
+            body: BodyProg::Outputs(vec![]),
+        }],
+    };
+    let ops = vec![
+        Op::Write {
+            place: Name::Held(0),
+            subject: "s".to_owned(),
+            content: vec![],
+            dt: Dt::Same,
+        },
+        Op::Write {
+            place: Name::Held(0),
+            subject: "s".to_owned(),
+            content: vec![("w".to_owned(), Value::Boolean(true))],
+            dt: Dt::Same,
+        },
+        Op::Complete {
+            attempt: Pick::Known(0),
+            result: ResultGen::Failed(true),
+            dt: Dt::Same,
+        },
+        Op::Write {
+            place: Name::Held(1),
+            subject: "s".to_owned(),
+            content: vec![],
+            dt: Dt::Same,
+        },
+        Op::Step {
+            dt: Dt::Forward(10000000),
+        },
+        Op::Complete {
+            attempt: Pick::Known(0),
+            result: ResultGen::Failed(true),
+            dt: Dt::Same,
+        },
+        Op::Complete {
+            attempt: Pick::Known(1),
+            result: ResultGen::Done(vec![OutGen {
+                place: 0,
+                subject: Subj::Own,
+                fields: vec![("x".to_owned(), Value::Boolean(true))],
+            }]),
+            dt: Dt::Same,
+        },
+        Op::Complete {
+            attempt: Pick::Known(2),
+            result: ResultGen::Failed(true),
+            dt: Dt::Same,
+        },
+        Op::Complete {
+            attempt: Pick::Known(3),
+            result: ResultGen::Failed(false),
+            dt: Dt::Same,
+        },
+        Op::Write {
+            place: Name::Held(8955541255193905656),
+            subject: "".to_owned(),
+            content: vec![(
+                "\0\u{3fc66}\u{d9240}\u{b5ce3}".to_owned(),
+                Value::Array(vec![]),
+            )],
+            dt: Dt::Forward(8345677857),
+        },
+        Op::DeriveAll {
+            place: Name::Held(4491271326282644697),
+        },
+        Op::Complete {
+            attempt: Pick::Known(17232568019482501821),
+            result: ResultGen::Failed(true),
+            dt: Dt::Same,
+        },
+        Op::WhyNot {
+            transition: Name::Other("P0.RetryPending".to_owned()),
+            subject: "s".to_owned(),
+        },
+        Op::Undo {
+            answer: Pick::Known(15531796231428105278),
+            dt: Dt::Forward(7982524578),
+        },
+        Op::Write {
+            place: Name::Held(10439330378664311436),
+            subject: "s".to_owned(),
+            content: vec![
+                (
+                    "y".to_owned(),
+                    Value::Array(vec![Value::Json("i&".to_owned()), Value::Null]),
+                ),
+                ("3\r@".to_owned(), Value::Array(vec![])),
+            ],
+            dt: Dt::Forward(9580924397),
+        },
+        Op::Write {
+            place: Name::Held(810144248387172750),
+            subject: "s".to_owned(),
+            content: vec![],
+            dt: Dt::Back(348301723),
+        },
+        Op::Undo {
+            answer: Pick::Known(18147952659317432968),
+            dt: Dt::Back(694082448),
+        },
+        Op::Derive {
+            place: Name::Held(14590617935661790993),
+            subject: "t".to_owned(),
+        },
+        Op::Answer {
+            work: Name::Held(12245399137509651111),
+            subject: "{\\C".to_owned(),
+            seen: SeenGen::Offered(4079038113239230854),
+            answer: OccGen::Fresh,
+            value: Some(Value::Array(vec![])),
+            forward: 1860479955,
+        },
+        Op::Derive {
+            place: Name::Held(8599620942052277693),
+            subject: "".to_owned(),
+        },
+        Op::Step {
+            dt: Dt::Forward(6365022382),
+        },
+        Op::Complete {
+            attempt: Pick::Known(16176988259622755494),
+            result: ResultGen::Failed(false),
+            dt: Dt::Same,
+        },
+        Op::DeriveAll {
+            place: Name::Held(13508937227520007283),
+        },
+    ];
+    (net, ops)
+}
+
 /// A net and the calls on it; a drained pool reader ([`Drain`]) gets a first
 /// write of its input, which the drawn calls rarely make.
 fn calls() -> impl Strategy<Value = (NetGen, Vec<Op>)> {
@@ -2772,6 +2997,17 @@ fn run_found(net: NetGen, ops: &[Op]) -> Result<Machine, TestCaseError> {
 }
 
 fn run(net: NetGen, exec: Checked, ops: &[Op]) -> Result<Machine, TestCaseError> {
+    let stored: BTreeSet<String> = exec
+        .places()
+        .iter()
+        .filter(|(_, d)| matches!(d.kind, PlaceKind::Stored { .. }))
+        .map(|(p, _)| p.to_string())
+        .collect();
+    prop_assert_eq!(
+        &stored,
+        &all_places(&net),
+        "the oracle's places differ from the stored places of the loaded net"
+    );
     let mut m = Machine::new(net, exec);
     for op in ops {
         m.apply(op)?;

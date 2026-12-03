@@ -272,7 +272,8 @@ impl Spec {
             .fold(net, |net, (work, _)| net.ask(work, ask_places(work)));
         self.transitions.iter().fold(net, |net, t| {
             let mut def =
-                TransitionDef::new(&t.name, t.trigger, t.bind.sut.clone(), t.body.clone());
+                TransitionDef::new(&t.name, t.trigger, t.bind.sut.clone(), t.body.clone())
+                    .priority(t.priority);
             for p in &t.consumes {
                 def = def.consumes(p);
             }
@@ -309,6 +310,8 @@ impl Spec {
 pub struct Transition {
     pub name: String,
     pub trigger: Trigger,
+    /// Higher fires first among the enabled auto transitions.
+    pub priority: i32,
     pub consumes: Vec<String>,
     pub reads: Vec<String>,
     pub inhibits: Vec<String>,
@@ -327,6 +330,7 @@ impl Transition {
         Self {
             name: name.to_string(),
             trigger,
+            priority: 0,
             consumes: Vec::new(),
             reads: Vec::new(),
             inhibits: Vec::new(),
@@ -339,6 +343,11 @@ impl Transition {
             run_timer: None,
             abandon: None,
         }
+    }
+
+    pub fn priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
     }
 
     pub fn consumes(mut self, place: &str) -> Self {
@@ -414,7 +423,8 @@ pub fn load(net: NetDef) -> Result<Checked, LoadError> {
 /// `Deref`; there is no `DerefMut`, so no change skips the checks.
 ///
 /// Crash law: a second executor on the same net drops its caches before
-/// every call and must answer and look the same. Its bodies run too, so a
+/// every call and between the take and the body of every auto firing, and
+/// must answer and look the same. Its bodies run too, so a
 /// body with a side effect runs twice per firing.
 pub struct Checked {
     exec: Executor,
@@ -424,7 +434,8 @@ pub struct Checked {
 impl From<Executor> for Checked {
     /// `exec` is on its initial marking: the crashed twin starts there.
     fn from(exec: Executor) -> Self {
-        let crashed = exec.fresh();
+        let mut crashed = exec.fresh();
+        crashed.crash_after_each_take();
         assert_same("load", &observable(&exec), &observable(&crashed));
         Self {
             exec,
@@ -540,10 +551,6 @@ impl Checked {
         let r = call(&mut self.exec);
         if let Some(crashed) = &mut self.crashed {
             crashed.crash();
-            assert!(
-                crashed.decides_all_again(),
-                "crash law broken before {op}: crash() kept a waiter or an auto transition that does not decide again"
-            );
             let c = call(crashed);
             assert_same(op, &r, &c);
             assert_same(op, &observable(&self.exec), &observable(crashed));
@@ -1412,4 +1419,61 @@ pub fn answer_call(d: &Driver, s: &str, id: &str, stale: bool, value: Option<&st
         answer: AnswerId(id.to_string()),
         value: value.map(text),
     }
+}
+
+/// One auto transition `T<i>` of a firing-order net: it consumes `In<i>`,
+/// reads `Go`, may be inhibited by a place, and puts a token into `out`.
+pub struct OrderT {
+    pub priority: i32,
+    pub inhibits: Option<String>,
+    pub out: String,
+    /// `In<i>` is written before `Go`.
+    pub enabled: bool,
+}
+
+/// The order in which the reference model alone fires an [`OrderT`] net:
+/// first every enabled `In<i>` is written (nothing may fire), then `Go`.
+pub fn model_fire_order(ts: &[OrderT]) -> Vec<String> {
+    let name = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut spec = Spec::default().place("Go", Class::Process);
+    let outs = ts.iter().flat_map(|t| t.inhibits.iter().chain([&t.out]));
+    for p in outs.cloned().collect::<BTreeSet<_>>() {
+        spec = spec.place(name(p), Class::Process);
+    }
+    for (i, t) in ts.iter().enumerate() {
+        spec = spec.place(name(format!("In{i}")), Class::Process);
+        let (log, t_name, out) = (order.clone(), format!("T{i}"), t.out.clone());
+        let body = Body::pure(move |s: &Subject, _: &Content| {
+            log.lock().unwrap().push(t_name.clone());
+            let by = Content::from([("by".to_string(), Value::String(t_name.clone()))]);
+            Ok(vec![Output::new(&out, s, by)])
+        });
+        let mut tr = Transition::new(
+            &format!("T{i}"),
+            Trigger::Auto,
+            bind!(|_r, _s| Some(Content::new())),
+            body,
+        )
+        .priority(t.priority)
+        .consumes(&format!("In{i}"))
+        .reads("Go");
+        if let Some(p) = &t.inhibits {
+            tr = tr.inhibits(p);
+        }
+        spec = spec.transition(tr);
+    }
+    let mut model = model::Model::new(spec);
+    for (i, t) in ts.iter().enumerate() {
+        if t.enabled {
+            let _q = model
+                .write(&format!("In{i}"), "s", Content::new(), Duration::ZERO)
+                .expect("the model accepts an input write");
+        }
+    }
+    assert!(order.lock().unwrap().is_empty(), "nothing fires before Go");
+    let _q = model
+        .write("Go", "s", Content::new(), Duration::ZERO)
+        .expect("the model accepts the Go write");
+    order.lock().unwrap().clone()
 }

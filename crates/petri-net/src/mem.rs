@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::Agenda;
 use crate::Applied;
 use crate::At;
 use crate::Discipline;
@@ -34,6 +35,7 @@ pub struct MemStore<K: Kinds> {
     counts: Rows<K, u32>,
     seed: u64,
     issued: u64,
+    agenda: Agenda<K>,
 }
 
 impl<K: Kinds> MemStore<K> {
@@ -45,6 +47,7 @@ impl<K: Kinds> MemStore<K> {
             counts: BTreeMap::new(),
             seed,
             issued: 0,
+            agenda: Agenda::default(),
         }
     }
 
@@ -117,6 +120,7 @@ impl<K: Kinds> Clone for MemStore<K> {
             counts: self.counts.clone(),
             seed: self.seed,
             issued: self.issued,
+            agenda: Agenda::default(),
         }
     }
 }
@@ -180,6 +184,7 @@ impl<K: Kinds> Store<K> for MemStore<K> {
         let mut consumed: Vec<Option<(K::Token, MemStamp)>> =
             Vec::with_capacity(firing.consumes.len());
         for (place, key) in firing.consumes {
+            self.agenda.touch(&place, &key);
             if self.discipline(&place).is_counted() {
                 let rows = self.counts.get_mut(&place);
                 let rows = rows.expect("consume from an empty Counted row");
@@ -203,6 +208,7 @@ impl<K: Kinds> Store<K> for MemStore<K> {
         }
         let mut stamps = Vec::new();
         for (place, key, out) in firing.outputs {
+            self.agenda.touch(&place, &key);
             match out {
                 Out::Unit => {
                     let Discipline::Counted { size } = self.discipline(&place) else {
@@ -231,5 +237,9 @@ impl<K: Kinds> Store<K> for MemStore<K> {
             }
         }
         stamps
+    }
+
+    fn agenda(&mut self) -> &mut Agenda<K> {
+        &mut self.agenda
     }
 }

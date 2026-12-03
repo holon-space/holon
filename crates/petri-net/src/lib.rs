@@ -14,6 +14,7 @@
 
 use std::fmt::Debug;
 
+mod agenda;
 mod bound;
 mod mem;
 mod net;
@@ -21,6 +22,7 @@ mod plan;
 mod store;
 mod view;
 
+pub use agenda::Agenda;
 pub use bound::Bound;
 pub use bound::Evaluation;
 pub use bound::Fired;
@@ -37,6 +39,7 @@ pub use net::ArcSpec;
 pub use net::Bind;
 pub use net::BuildError;
 pub use net::Fire;
+pub use net::KeyOrder;
 pub use net::KeySel;
 pub use net::Net;
 pub use net::NetBuilder;
@@ -62,6 +65,10 @@ pub trait Kinds: 'static {
     type Token: Clone + Debug;
     /// What a caller supplies to an external firing.
     type Binding: Debug;
+
+    /// The rank `KeyOrder::ByHead` sorts by: lower arrived earlier. Total and
+    /// deterministic, unlike store stamps.
+    fn arrival(token: &Self::Token) -> u64;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

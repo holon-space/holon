@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::Discipline;
 use crate::Kinds;
@@ -39,8 +41,27 @@ impl<K: Kinds> ArcSpec<K> {
     }
 }
 
+/// The order in which an auto transition tries its candidate keys.
+#[derive(Debug)]
+pub enum KeyOrder<K: Kinds> {
+    Ascending,
+    /// By [`Kinds::arrival`] of the head token of this place, oldest first;
+    /// ties ascending. The place is an own-key consume of a token place.
+    ByHead(K::Place),
+}
+
+impl<K: Kinds> Clone for KeyOrder<K> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ascending => Self::Ascending,
+            Self::ByHead(place) => Self::ByHead(place.clone()),
+        }
+    }
+}
+
 /// Guard, binding and fire in one: `None` means not enabled. The binding is
-/// `Some` exactly for external transitions.
+/// `Some` for external transitions and for an auto pair fired by
+/// `Bound::fire_chosen`; it never changes whether an auto pair is enabled.
 pub type Bind<K> = Arc<
     dyn Fn(&mut View<'_, K>, &<K as Kinds>::Key, Option<&<K as Kinds>::Binding>) -> Option<Fire<K>>
         + Send
@@ -62,6 +83,7 @@ pub struct Transition<K: Kinds> {
     /// The row must be empty (Counted: count 0).
     pub inhibits: Vec<ArcSpec<K>>,
     pub produces: Vec<K::Place>,
+    pub key_order: KeyOrder<K>,
     pub bind: Bind<K>,
 }
 
@@ -93,6 +115,12 @@ pub enum BuildError<P> {
     /// its keys from.
     AutoWithoutKeyArc {
         transition: String,
+    },
+    /// `KeyOrder::ByHead` names a place that is not an own-key consume of a
+    /// token place.
+    ByHeadNotOwnTokenConsume {
+        transition: String,
+        place: P,
     },
 }
 
@@ -148,6 +176,18 @@ impl<K: Kinds> NetBuilder<K> {
                     transition: t.name.clone(),
                 });
             }
+            if let KeyOrder::ByHead(p) = &t.key_order {
+                let own = t
+                    .consumes
+                    .iter()
+                    .any(|a| a.place == *p && matches!(a.key, KeySel::Own));
+                if !own || places[p].is_counted() {
+                    return Err(BuildError::ByHeadNotOwnTokenConsume {
+                        transition: t.name.clone(),
+                        place: p.clone(),
+                    });
+                }
+            }
             let arcs = t
                 .consumes
                 .iter()
@@ -164,22 +204,51 @@ impl<K: Kinds> NetBuilder<K> {
             .map(TransitionId)
             .collect();
         auto_order.sort_by_key(|id| std::cmp::Reverse(self.transitions[id.0].priority));
+        let key_places: Vec<Vec<K::Place>> = auto_order
+            .iter()
+            .map(|id| {
+                let t = &self.transitions[id.0];
+                let own = t.consumes.iter().filter(|a| matches!(a.key, KeySel::Own));
+                let places: BTreeSet<K::Place> = own
+                    .map(|a| a.place.clone())
+                    .chain(t.same_key_reads.iter().cloned())
+                    .collect();
+                places.into_iter().collect()
+            })
+            .collect();
+        let mut keyed_by: BTreeMap<K::Place, Vec<usize>> = BTreeMap::new();
+        for (rank, places) in key_places.iter().enumerate() {
+            for p in places {
+                keyed_by.entry(p.clone()).or_default().push(rank);
+            }
+        }
+        static NETS: AtomicU64 = AtomicU64::new(0);
         Ok(Net {
+            id: NETS.fetch_add(1, Ordering::Relaxed),
             places,
             transitions: self.transitions,
             readable,
             auto_order,
+            key_places,
+            keyed_by,
         })
     }
 }
 
 /// A checked net. Bind it to a store with `Net::bind`.
 pub struct Net<K: Kinds> {
+    /// Unique per built net: an agenda holds the decisions of one net.
+    pub(crate) id: u64,
     pub(crate) places: BTreeMap<K::Place, Discipline>,
     pub(crate) transitions: Vec<Transition<K>>,
     pub(crate) readable: Vec<BTreeSet<K::Place>>,
     /// Priority descending, then declaration order (the sort is stable).
     pub(crate) auto_order: Vec<TransitionId>,
+    /// Per rank of `auto_order`: the places whose keys are its candidate
+    /// keys (own-key consumes and same-key reads).
+    pub(crate) key_places: Vec<Vec<K::Place>>,
+    /// Per place, the ranks it is a key place of.
+    pub(crate) keyed_by: BTreeMap<K::Place, Vec<usize>>,
 }
 
 impl<K: Kinds> Net<K> {
