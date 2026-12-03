@@ -91,7 +91,7 @@ the owner side.
   contingent on the loro fork/upstream investment (§6). Identity continuity for
   the owner via an **owner-private alias ledger** (recipients see fresh ids —
   metadata-tight preserved; owner's history stitches).
-- **H5/C1' — enrollment ceremony precedes the phone fast path.** With sync-path
+- **H5/C1' — the enrollment ceremony precedes the signed device list.** Amended by SEC1670 = a (Martin 2026-12-03, ADR 0033 §8): own-device sync starts earlier on an unsigned list of the same shape, and each device pairs once more when the ceremony (#1671) lands. With sync-path
   overshare made unrepresentable, device enrollment auth is the attack surface;
   current bearer-ticket + `DefaultHasher` peer-id code is insufficient.
   Security-executor work, tightened with PBTs (Martin 2026-07-20).

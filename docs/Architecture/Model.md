@@ -165,8 +165,8 @@ worst case is not "LWW per field": create the container with its node
     **Own-device pairing is the other sanctioned P2P shape, and it is not a
     share:** it replicates the WHOLE store, keeps the UI layout in a second
     device-local Loro document outside `ContainerRegistry`, and refuses to run
-    while any per-subtree mount exists —
-    [ADR 0033](../adr/0033-own-device-pairing-whole-store-replication.md).
+    while any per-subtree mount exists. Proposed, not built: the pair offer also refuses while the offering device holds a share in either role, `share_subtree` and `accept_shared_subtree` refuse on a paired device, and after the pair both devices keep syncing, each writing the whole vault into its own org folder from its own store —
+    [ADR 0033](../adr/0033-own-device-pairing-whole-store-replication.md) §5 and §8.
 
     The mount node is a **placement record**, never a block (Overlay
     proposal, [docs/Proposals/Overlay-2026-09-23.md](../Proposals/Overlay-2026-09-23.md)
