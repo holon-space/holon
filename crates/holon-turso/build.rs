@@ -10,7 +10,9 @@ fn main() {
     // frontend that moves its pin alone needs its own lock read here.
     let lock = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
         .join("../../Cargo.lock");
-    println!("cargo::rerun-if-changed={}", lock.display());
+    // Relative to the package dir: an absolute path reruns this script, and
+    // every crate above it rebuilds, whenever the tree moves to a new path.
+    println!("cargo::rerun-if-changed=../../Cargo.lock");
     let text =
         std::fs::read_to_string(&lock).unwrap_or_else(|e| panic!("read {}: {e}", lock.display()));
     let revs: BTreeSet<&str> = text
