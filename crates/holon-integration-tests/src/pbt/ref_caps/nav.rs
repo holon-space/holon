@@ -19,6 +19,9 @@ use holon_pbt_core::capabilities::RefPinsMut;
 use super::super::reference_state::ReferenceState;
 use super::super::ui_types::OpenPinEntry;
 
+/// The layout block whose `:home:` names the Home page in the default layout.
+pub(crate) const MAIN_PANEL_ID: &str = "default-main-panel";
+
 impl ReferenceState {
     /// The page Go Home shows: the `:home:` property of the one root-layout
     /// child that carries it, naming a block that exists. `Err` says why there
@@ -55,13 +58,17 @@ impl ReferenceState {
         let home = match self.home_target() {
             Ok(home) => home,
             Err(_) => {
-                self.conditions
-                    .raise(holon_conditions::condition_bus::HOME_SUBJECT, ConditionKind::HOME_NOT_SET);
+                self.conditions.raise(
+                    holon_conditions::condition_bus::HOME_SUBJECT,
+                    ConditionKind::HOME_NOT_SET,
+                );
                 return;
             }
         };
-        self.conditions
-            .clear(holon_conditions::condition_bus::HOME_SUBJECT, ConditionKind::HOME_NOT_SET);
+        self.conditions.clear(
+            holon_conditions::condition_bus::HOME_SUBJECT,
+            ConditionKind::HOME_NOT_SET,
+        );
         if self.current_focus(region).as_ref() == Some(&home) {
             return;
         }
@@ -256,6 +263,27 @@ impl RefNavHistoryMut for ReferenceState {
         self.ui.tab.focused_entity_id.remove(&region);
         self.ui.tab.focused_cursor.remove(&region);
         self.blur_active_editor();
+    }
+
+    fn nav_set_home(&mut self, home: Option<&str>) {
+        let panel = EntityUri::block(MAIN_PANEL_ID);
+        let block = self
+            .domain
+            .block_state
+            .blocks
+            .get_mut(&panel)
+            .unwrap_or_else(|| panic!("SetHome needs {panel} in the model"));
+        match home {
+            Some(raw) => {
+                block.properties.insert(
+                    "home".to_string(),
+                    holon_api::Value::String(raw.to_string()),
+                );
+            }
+            None => {
+                block.properties.remove("home");
+            }
+        }
     }
 
     fn nav_go_home(&mut self, region: Region) {

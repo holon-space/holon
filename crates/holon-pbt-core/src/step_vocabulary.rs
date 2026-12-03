@@ -470,6 +470,26 @@ impl StepField for String {
     }
 }
 
+/// An absent text is the empty quoted string, so only `Some("")` cannot be
+/// written as a step.
+impl StepField for Option<String> {
+    const QUOTED: bool = true;
+    fn render_step_field(&self) -> String {
+        let text = self.clone().unwrap_or_default();
+        assert!(
+            self.is_none() || !text.is_empty(),
+            "Some(\"\") has no step form"
+        );
+        text
+    }
+    fn parse_step_field(raw: &str) -> Result<Self, String> {
+        Ok((!raw.is_empty()).then(|| raw.to_string()))
+    }
+    fn step_field_examples() -> Vec<Self> {
+        vec![None, Some("journals".to_string())]
+    }
+}
+
 impl StepField for holon_api::EntityUri {
     const QUOTED: bool = true;
     fn render_step_field(&self) -> String {

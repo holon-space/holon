@@ -3,6 +3,7 @@
 mod arc_affects_consistency;
 mod authority_place_reservation;
 mod backlinks_section_seed;
+mod base_vault_boot_shows_home;
 mod boundary_behavior_correspondence;
 mod catalog_totality;
 mod cell_leg_delta_delivery;

@@ -176,29 +176,8 @@ pub async fn seed_default_layout(
     }
 
     if fresh {
-        // Land first-launch users on the Journals overview block. Going
-        // through `navigation::focus` keeps navigation_history + cursor
-        // atomically in sync so the focus matviews resolve on first render.
-        let mut nav_params = holon_api::StorageEntity::new();
-        nav_params.insert(
-            "region".into(),
-            holon_api::Value::from(holon_api::Region::Main),
-        );
-        nav_params.insert(
-            "block_id".into(),
-            holon_api::Value::String(EntityUri::block("journals").as_str().to_string()),
-        );
-        engine
-            .execute_operation(
-                &EntityName::from("navigation"),
-                "focus",
-                nav_params,
-                holon_api::OpOrigin::Ingest,
-            )
-            .await?;
         tracing::info!(
-            "[holon-app] Seeded default layout via intents ({} entries); main panel focused on \
-             block:journals",
+            "[holon-app] Seeded default layout via intents ({} entries)",
             entries.len()
         );
     }

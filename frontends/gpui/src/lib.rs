@@ -3905,17 +3905,18 @@ fn cached_shell(
         .and_then(|any| any.clone().downcast::<views::ReactiveShell>().ok()) // ALLOW(ok): a non-shell entry is a cache miss
 }
 
-/// Cache keys of the `live_query` shells nested in `node` outside any
-/// collection — the lists the window streams separately from `node`'s shell.
+/// Cache keys of the engine-watched `live_query` shells nested in `node`
+/// outside any collection — the lists the window streams separately from
+/// `node`'s shell.
 fn collect_live_query_shell_keys(
     node: &ReactiveViewModel,
     out: &mut Vec<entity_view_registry::CacheKey>,
 ) {
     if node.widget_name().as_deref() == Some("live_query") {
-        assert!(
-            node.prop_str("source").is_none(),
-            "a named-source live_query has no engine watcher to derive its rows from"
-        );
+        // A named source's rows come from a holder, not an engine watcher.
+        if node.prop_str("source").is_some() {
+            return;
+        }
         let query = node
             .prop_str("query")
             .expect("a live_query node carries its query");
