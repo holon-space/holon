@@ -69,7 +69,7 @@ re-include the layout by forgetting a condition.
 ### 3. Production replicates through `ContainerRegistry::replicate_all` over iroh
 
 The production pairing path is `ContainerRegistry::replicate_all`
-(`crates/holon-loro/src/container_registry.rs:235`) driven over the iroh
+(module `container_registry` of `holon-loro`) driven over the iroh
 advertiser. The in-memory relay stays in the property harness as the *model*
 leg, and the two-instance composed property is parameterised over BOTH legs
 (`crates/holon-integration-tests/src/pbt/composed/two_instance_transport.rs`) so
@@ -78,7 +78,7 @@ ran on the relay would let the wire drift away from what ships.
 
 ### 4. Read/write capability is enforced at ONE acceptor boundary
 
-`Capability::Write` (`crates/holon-sharing/src/policy.rs:59`) is checked at the
+`Capability::Write` (module `policy` of `holon-sharing`) is checked at the
 acceptor (`crates/holon-sharing/src/acceptor.rs`) and nowhere else. A paired
 phone is a FULL WRITER: it holds the same store and writes into it.
 
@@ -90,23 +90,28 @@ plus git are the rollback path.
 
 ### 5. Pairing and per-subtree shares exclude each other
 
-If the receiving device has any per-subtree mount, pairing refuses loudly and
-names each mount. Whole-store replication and a mounted subtree disagree about
-which document owns a node, and the refusal keeps that disagreement from
-reaching the merge.
-
 A subtree share keeps its content in its own `LoroDoc`, which pairing does not
 carry: a paired phone would get the mount node and none of the shared content.
-So the exclusion holds in both directions and on both devices
-(SHARES1670 = a, §8):
+Whole-store replication and a mounted subtree also disagree about which
+document owns a node. So a share and a pair never coexist on a device
+(SHARES1670 = a, §8). A share here is a share in either role: one the device
+made (`share_subtree`, mount role `owner`) or one it accepted
+(`accept_shared_subtree`, mount role `recipient`). Each of the four operations
+refuses loudly and names what blocks it:
 
-- The owner's pair offer refuses while the owner holds any share, and names
-  each shared page or block.
-- Sharing a subtree refuses on a device that has a paired device, and names
-  that device.
+- The pair offer refuses while the offering device holds any share, in either
+  role, and names each share by its handle.
+- The pair accept refuses while the receiving device holds any share, in
+  either role, and names each mount.
+- `share_subtree` refuses on a device that has a paired device, and names that
+  device.
+- `accept_shared_subtree` refuses on a device that has a paired device, and
+  names that device.
 
-The user unshares every shared page first, then pairs. Both refusals are
-proposed (impl card "Refuse pairing and sharing together until shares
+So the exclusion holds in both directions (share then pair, pair then share)
+and on both devices. The user unshares every share first, in either role, then
+pairs. The pair-accept refusal is the existing D73.a refusal; the other three
+are proposed (impl card "Refuse pairing and sharing together until shares
 replicate", §8). They stay until a later card carries shares across a pair
 (the Overlay proposal's Q5 direction).
 
@@ -126,9 +131,9 @@ on the receiver before it joins replication:
    After this step every fixed id names exactly the owner's node.
 3. **Re-import.** The archived store is walked and the phone's USER content is
    replayed as ordinary new operations through the typed-rows ingest seam — the
-   same path org files and external peers use (`TypedRowSet` in
-   `crates/holon-core/src/file_format.rs:52`, `DispatchingTypedRowSink` in
-   `crates/holon/src/core/typed_row_sink.rs:34`). Fixed-id nodes in the archive
+   same path org files and external peers use (`TypedRowSet` in the
+   `file_format` module of `holon-core`, `DispatchingTypedRowSink` in the
+   `core::typed_row_sink` module of `holon`). Fixed-id nodes in the archive
    are not re-created; a fixed-id re-parent table says where their children go.
    A day block whose date already exists on the owner's side has its children
    appended under the owner's day block. User blocks keep their uuids — only
@@ -157,7 +162,7 @@ nothing at all.
 
 ### 7. Unkeyed `BlobSig` is deferred; own-device pairing is direct iroh only
 
-`BlobSig` (`crates/holon-sharing/src/acceptor.rs:126`) carries a blake3 digest
+`BlobSig` (module `acceptor` of `holon-sharing`) carries a blake3 digest
 with no sender authentication. Own-device pairing ships over direct iroh/QUIC
 only, where the QUIC peer identity is the authentication. `BlobSig` becomes keyed
 — Ed25519 over the canonical bytes, signer = the chain's terminal grantee —
@@ -292,11 +297,11 @@ removes it.
 
 #### De-risk results
 
-- **S1 (store size, read only).** The owner's store file was measured above the
-  10 MiB frame limit that the first copy uses (frames are refused, not
-  chunked). So the first copy of a real vault depends on #1182 (chunked
-  snapshots), unless the exported snapshot is smaller; that is unmeasured. The
-  numbers stay in the private card.
+- **S1 (store size, read only).** The owner's store can exceed the 10 MiB
+  frame limit (measured privately; numbers in the private issue). The first
+  copy sends one frame, and frames are refused, not chunked. So the first copy
+  of a real vault can depend on #1182 (chunked snapshots), unless the exported
+  snapshot is smaller; that is unmeasured.
 - **S2 (pair on the phone).** Not run in #1690: it runs as a separate spike after #1690 (S2PAIR1665 = a), and its result goes to the contract of the first impl card. Whether the Android build
   writes its org folder today, and that an edit after the pair does not arrive,
   is unmeasured.
@@ -308,7 +313,7 @@ The design card (#1690) is the first sub-issue of #1670; the impl cards follow.
 | Card | Size | Red-first PBT (layer) |
 | --- | --- | --- |
 | Keep paired devices syncing after the pair | M | `paired_devices_converge_without_a_driver` (proposed, holon-loro layer): two stores pair through the `device.*` operations over real iroh, then a generated script of creates, text edits, moves and deletes on both sides, with offline gaps, and NO harness sync call. Oracle: both trees equal after quiescence, one node per fixed id. Red on the base, because no round runs after the pair. Cross-layer: a production-driven mode of the two-instance composed PBT (pairing through `device.*`, settle instead of a harness round), with the org files on BOTH devices equal to their store's render. A small TLA+ spec (proposed `PairedSync`) of pair swap, record write, worker start and local commit runs first. |
-| Refuse pairing and sharing together until shares replicate | S | In the two-instance composed PBT: the generator draws share-then-pair and pair-then-share, in both orders and on both devices. Oracle: each attempt is refused with an error that names what it found, and both stores stay unchanged. |
+| Refuse pairing and sharing together until shares replicate | S | In the two-instance composed PBT: the generator draws share-then-pair, accept-then-pair, pair-then-share and pair-then-accept, with the share in either role (owner, recipient), on the offering and on the receiving device. Oracle: each attempt is refused with an error that names what it found, and both stores stay unchanged. |
 | Device check: phone and desktop stay in sync | S (may fold into the first card) | No PBT: a device log, phone and desktop on one network, create, edit, move and delete in both directions, each seen on the other device. |
 
 Out of scope here: the trust ceremony, the signature and removal (#1671); other
