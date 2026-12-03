@@ -46,7 +46,7 @@ concepts separate even where the config isn't:
 | Storage backend | Loro store on / off |
 | File adapter | org (`OrgFormatAdapter`) plus the bundled wasm format plugins (`PluginFormatAdapter::bundled`; today the cooklang plugin for `.cook`) — the entries of the vault `FormatRegistry` built in `crates/holon-app/src/wiring.rs`. `crates/holon-markdown` is a workspace member carrying two read-only adapters, LogSeq (`LogseqMarkdownAdapter`) and Obsidian (`ObsidianMarkdownAdapter`); neither is in the registry because both claim `md` and the registry refuses that at construction until a vault-flavor discriminator picks between them (ruling D56.a, comment at the registry construction in `wiring.rs`) |
 | Merge fidelity (per field) | op-CRDT ≻ base-3-way ≻ LWW |
-| Transport | Iroh P2P on / off |
+| Transport | Iroh P2P on / off; relay off / n0 / own URL, default off ([DeviceSyncReach.md](DeviceSyncReach.md)) |
 
 Every platform ships with the CRDT layer ON (`crdt.enabled` defaults to `true`,
 ruling D69.a 2026-09-02): sharing and offline merge live behind it, and a
