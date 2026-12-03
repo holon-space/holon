@@ -150,6 +150,8 @@ pub fn check_write_cost<S: Store<TestKinds>>(
     let (p, k) = case.write;
     log_binds();
     let _ = bound.fire_external(TransitionId(p as usize), k, token + 1);
+    // The executor binds its store again before every settle.
+    let mut bound = net.bind(&mut store).unwrap();
     let (Ok(fired) | Err(Unsettled { fired })) = bound.settle(SETTLE_BOUND);
     let log = take_bind_log();
     prop_assert!(

@@ -21,6 +21,7 @@ mod exec_support;
 mod exec_timers;
 mod exec_undo;
 mod exec_unknown;
+mod exec_write_cost;
 mod guard_classifier_pbt;
 mod hop_predicate_agreement;
 mod nested_ask_probe;

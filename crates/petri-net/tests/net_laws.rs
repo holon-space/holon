@@ -2,10 +2,12 @@ use petri_net::MemStore;
 use petri_net::testkit::RestoreOp;
 use petri_net::testkit::TestKinds;
 use petri_net::testkit::WaiterOp;
+use petri_net::testkit::arb_by_head_case;
 use petri_net::testkit::arb_net_case;
 use petri_net::testkit::arb_restore_ops;
 use petri_net::testkit::arb_waiter_ops;
 use petri_net::testkit::check_atomicity;
+use petri_net::testkit::check_by_head_refusal;
 use petri_net::testkit::check_footprint;
 use petri_net::testkit::check_restore_order;
 use petri_net::testkit::check_settle_laws;
@@ -22,6 +24,11 @@ fn mem(places: &[(u8, petri_net::Discipline)]) -> MemStore<TestKinds> {
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_net_orders_by_head_only_of_an_own_key_token_consume(case in arb_by_head_case()) {
+        check_by_head_refusal(&case)?;
+    }
 
     #[test]
     fn a_firing_applies_all_outputs_or_none(case in arb_net_case()) {
