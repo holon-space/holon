@@ -7391,6 +7391,286 @@ mod tests {
         }
     }
 
+    use proptest::prelude::{prop_oneof, Just, Strategy};
+
+    /// Where a share's placed row hangs, drawn as the topology above it.
+    #[derive(Clone, Copy, Debug)]
+    enum ParentShape {
+        /// The parent is a page.
+        Page,
+        /// The parent is the deepest of `depth` plain blocks under a page.
+        UnderPage { depth: usize },
+        /// The parent is the deepest of `depth` plain blocks with no page
+        /// above them; `depth == 0` means no parent at all.
+        PlainRoot { depth: usize },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SharedKind {
+        Page,
+        Block,
+    }
+
+    /// One placement case: what A shares from where, and where B accepts it.
+    #[derive(Clone, Copy, Debug)]
+    struct PlacementCase {
+        kind: SharedKind,
+        owner_parent: ParentShape,
+        accept_parent: ParentShape,
+    }
+
+    /// No share-placement generator exists in holon-loro, and the share-kind
+    /// generator `any_share_target` lives in holon-integration-tests, which
+    /// this crate cannot import; so this one lives here.
+    fn arb_accept_parent() -> impl Strategy<Value = PlacementCase> {
+        let accept_parent = prop_oneof![
+            Just(ParentShape::Page),
+            (1usize..=3).prop_map(|depth| ParentShape::UnderPage { depth }),
+            (1usize..=3).prop_map(|depth| ParentShape::PlainRoot { depth }),
+        ];
+        // Pages nest only under pages, so a shared page sits under a page or
+        // at the root.
+        let page_share = (
+            prop_oneof![Just(ParentShape::Page), Just(ParentShape::PlainRoot { depth: 0 })],
+            accept_parent.clone(),
+        )
+            .prop_map(|(owner_parent, accept_parent)| PlacementCase {
+                kind: SharedKind::Page,
+                owner_parent,
+                accept_parent,
+            });
+        let block_share = (
+            prop_oneof![
+                Just(ParentShape::Page),
+                (1usize..=3).prop_map(|depth| ParentShape::UnderPage { depth }),
+                (0usize..=3).prop_map(|depth| ParentShape::PlainRoot { depth }),
+            ],
+            accept_parent,
+        )
+            .prop_map(|(owner_parent, accept_parent)| PlacementCase {
+                kind: SharedKind::Block,
+                owner_parent,
+                accept_parent,
+            });
+        prop_oneof![1 => page_share, 3 => block_share]
+    }
+
+    /// Seeds the topology of `shape` with ids prefixed by `prefix`. Returns
+    /// the parent's stable id (None: no parent) and the page the model says
+    /// a mount under that parent bubbles to (None: no page above it).
+    async fn seed_parent_shape(
+        backend: &LoroShareBackend,
+        prefix: &str,
+        shape: ParentShape,
+    ) -> (Option<String>, Option<String>) {
+        let page = format!("{prefix}-page");
+        let (mut parent, expected_page, depth) = match shape {
+            ParentShape::Page => {
+                seed_page(backend, &page, None, "A page").await;
+                return (Some(page.clone()), Some(page));
+            }
+            ParentShape::UnderPage { depth } => {
+                seed_page(backend, &page, None, "A page").await;
+                (Some(page.clone()), Some(page), depth)
+            }
+            ParentShape::PlainRoot { depth } => (None, None, depth),
+        };
+        for level in 0..depth {
+            let id = format!("{prefix}-plain-{level}");
+            seed_block(backend, &id, parent.as_deref(), "A plain block").await;
+            parent = Some(id);
+        }
+        (parent, expected_page)
+    }
+
+    fn response_json(result: OperationResult) -> serde_json::Value {
+        match result.response.expect("the op returns a response") {
+            Value::String(s) => serde_json::from_str(&s).expect("the response is JSON"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    fn sql_parent(sql: &RecordingSqlOps, id: &str) -> std::result::Result<String, String> {
+        sql.get(id)
+            .and_then(|row| {
+                row.get("parent_id")
+                    .and_then(|v| v.as_string().map(str::to_string))
+            })
+            .ok_or_else(|| format!("no SQL row with a parent_id for {id}"))
+    }
+
+    /// `placed_under` of one side equals the model's parent, and the SQL and
+    /// Loro parents of the row the share placed on that side.
+    async fn check_placed_under(
+        side: &str,
+        response: &serde_json::Value,
+        expected: Option<String>,
+        backend: &Arc<LoroShareBackend>,
+        sql: &RecordingSqlOps,
+        placed_row: &str,
+    ) -> std::result::Result<(), String> {
+        use holon_api::repository::CoreOperations;
+        let placed_under = response
+            .get("placed_under")
+            .ok_or_else(|| {
+                let keys: Vec<_> = response.as_object().into_iter().flat_map(|o| o.keys()).collect();
+                format!("{side} response has no `placed_under`; its keys: {keys:?}")
+            })?;
+        let expected_json = expected
+            .clone()
+            .map_or(serde_json::Value::Null, serde_json::Value::String);
+        if *placed_under != expected_json {
+            return Err(format!(
+                "{side} placed_under {placed_under} != model {expected_json}"
+            ));
+        }
+        let stored = expected.unwrap_or_else(|| EntityUri::no_parent().as_str().to_string());
+        let sql_parent = sql_parent(sql, placed_row)?;
+        if sql_parent != stored {
+            return Err(format!(
+                "{side} SQL parent of {placed_row} is {sql_parent}, placed_under says {stored}"
+            ));
+        }
+        let loro_parent = authority_of(backend)
+            .await
+            .get_block(placed_row)
+            .await
+            .map_err(|e| format!("{side} Loro read of {placed_row}: {e:#}"))?
+            .parent_id
+            .to_string();
+        if loro_parent != stored {
+            return Err(format!(
+                "{side} Loro parent of {placed_row} is {loro_parent}, placed_under says {stored}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run_placement_case(case: PlacementCase) -> std::result::Result<(), String> {
+        let (a, sql_a, _dir_a) = make_backend_with_sql();
+        let (b, sql_b, _dir_b) = make_backend_with_sql();
+        let (owner_parent, owner_page) = seed_parent_shape(&a, "a", case.owner_parent).await;
+        match case.kind {
+            SharedKind::Page => seed_page(&a, "shared", owner_parent.as_deref(), "Shared").await,
+            SharedKind::Block => seed_block(&a, "shared", owner_parent.as_deref(), "Shared").await,
+        }
+        seed_block(&a, "shared-child", Some("shared"), "Child").await;
+        let (accept_parent, accept_page) = seed_parent_shape(&b, "b", case.accept_parent).await;
+        let accept_parent = accept_parent.expect("an accept target exists");
+
+        let shared = response_json(
+            a.share_subtree("block:shared", crate::loro_share_backend::Retention::None)
+                .await
+                .map_err(|e| format!("share: {e:#}"))?,
+        );
+        let accepted = response_json(
+            b.accept_shared_subtree(
+                &format!("block:{accept_parent}"),
+                shared["ticket"].as_str().expect("ticket").to_string(),
+            )
+            .await
+            .map_err(|e| format!("accept: {e:#}"))?,
+        );
+        let placed_row = |response: &serde_json::Value| match case.kind {
+            SharedKind::Page => "block:shared".to_string(),
+            SharedKind::Block => response["mount_block_id"]
+                .as_str()
+                .expect("mount_block_id")
+                .to_string(),
+        };
+        let result = async {
+            check_placed_under(
+                "share_subtree",
+                &shared,
+                owner_page.map(|p| format!("block:{p}")),
+                &a,
+                &sql_a,
+                &placed_row(&shared),
+            )
+            .await?;
+            check_placed_under(
+                "accept_shared_subtree",
+                &accepted,
+                Some(format!(
+                    "block:{}",
+                    accept_page.as_deref().unwrap_or(SHARED_WITH_ME_ROOT_ID)
+                )),
+                &b,
+                &sql_b,
+                &placed_row(&accepted),
+            )
+            .await
+        }
+        .await;
+        a.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await;
+        result
+    }
+
+    /// A caller learns from the response where a share was placed: the
+    /// nearest page of the given parent, else "Shared with me" (accept), or
+    /// the nearest page of the shared block's parent, else null (share).
+    #[test]
+    #[serial_test::serial]
+    fn accept_reports_where_it_placed_the_share() {
+        use proptest::test_runner::{Config, TestCaseError, TestRunner};
+        let static_examples = [
+            // The #1664 spike: a plain block under the page `index`.
+            PlacementCase {
+                kind: SharedKind::Block,
+                owner_parent: ParentShape::Page,
+                accept_parent: ParentShape::UnderPage { depth: 1 },
+            },
+            // A page as the accept target keeps the mount under it.
+            PlacementCase {
+                kind: SharedKind::Page,
+                owner_parent: ParentShape::Page,
+                accept_parent: ParentShape::Page,
+            },
+        ];
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for (i, case) in static_examples.iter().enumerate() {
+            if let Err(e) = rt.block_on(run_placement_case(*case)) {
+                panic!("static example {i} {case:?}: {e}");
+            }
+        }
+        let shapes = std::cell::RefCell::new(std::collections::BTreeMap::<String, usize>::new());
+        // Each case starts two iroh endpoints and syncs once, so a fixed
+        // small count keeps the test in seconds; the shapes are few.
+        let mut runner = TestRunner::new(Config {
+            cases: 12,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let result = runner.run(&arb_accept_parent(), |case| {
+            *shapes
+                .borrow_mut()
+                .entry(format!("{:?}/{:?}", case.kind, case.accept_parent))
+                .or_default() += 1;
+            rt.block_on(run_placement_case(case))
+                .map_err(TestCaseError::fail)
+        });
+        eprintln!("PLACEMENT_SHAPES {:?}", shapes.borrow());
+        if let Err(e) = result {
+            panic!("{e}");
+        }
+        let (a, _dir) = rt.block_on(async { make_backend() });
+        let accept_op = a
+            .operations()
+            .into_iter()
+            .find(|op| op.name == "accept_shared_subtree")
+            .expect("accept_shared_subtree is served");
+        assert!(
+            accept_op.description.contains("placed_under"),
+            "the served description names `placed_under`: {}",
+            accept_op.description
+        );
+    }
+
     /// R5: the one-placement check holds under a race. Exactly one of two
     /// concurrent accepts places the share, and the other leaves nothing
     /// behind: no doc of its own bound to the advertiser.
