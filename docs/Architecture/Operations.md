@@ -572,8 +572,7 @@ parsed hint.
 
 The context fills a parameter by its role, never by name: the subject from
 the focused entity's id, a placement from a drop position. A selection only
-prefills a picker ask (`MatchedOperation::prefill`). A drop position offers
-only the drop operations: the pointer-gesture operations that take a placement.
+prefills a picker ask (`MatchedOperation::prefill`).
 
 | Rust Type | TypeHint |
 |-----------|-------------------|

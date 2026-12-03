@@ -60,18 +60,24 @@ impl MatchedOperation {
 
 /// Find operations satisfiable with the given available params.
 ///
-/// Intent filtering: a drop position in the context keeps only the drop
-/// operations, so e.g. `delete` does not match during a drag just because it
-/// only needs `id`.
+/// Intent filtering: when `operations` holds a drop operation, a drop position
+/// in the context keeps only the drop operations, so e.g. `delete` does not
+/// match during a drag just because it only needs `id`. When it holds none,
+/// the drop position is ignored.
 pub fn find_satisfiable(
     operations: &[OperationWiring],
     available_params: &HashMap<String, Value>,
 ) -> Vec<MatchedOperation> {
+    let drop_listed = operations.iter().any(|ow| is_drop_op(&ow.descriptor));
+    let mut ctx = available_params.clone();
+    if !drop_listed {
+        ctx.remove(TREE_POSITION);
+    }
     let mut results: Vec<MatchedOperation> = operations
         .iter()
         .map(|ow| &ow.descriptor)
-        .filter(|op| !available_params.contains_key(TREE_POSITION) || is_drop_op(op))
-        .map(|op| try_match_from_context(op, available_params))
+        .filter(|op| !ctx.contains_key(TREE_POSITION) || is_drop_op(op))
+        .map(|op| try_match_from_context(op, &ctx))
         // Only keep an op that resolved at least something useful.
         .filter(|m| !m.resolved_params.is_empty() || m.descriptor.required_params.is_empty())
         .collect();
@@ -323,8 +329,10 @@ mod tests {
     }
 
     /// The expected offers, written down apart from the matcher: a present
-    /// key keeps only its ops. The selection and the column keys filter
-    /// nothing: they only prefill an ask or match a param by name.
+    /// key keeps only its ops, and only when the list holds one of them, as
+    /// the base took its intent sources from the listed ops. The selection and
+    /// the column keys filter nothing: they only prefill an ask or match a
+    /// param by name.
     const INTENT: &[(&str, &[&str])] = &[
         (TREE_POSITION, &["move_block"]),
         (SELECTED_ID, &["move_block", "embed_entity"]),
@@ -334,13 +342,174 @@ mod tests {
     ];
     const UNFILTERED: &[&str] = &[SELECTED_ID, "title", "task_state", "priority"];
 
-    fn intended(op: &str, ctx: &HashMap<String, Value>) -> bool {
-        let present: Vec<&[&str]> = INTENT
-            .iter()
-            .filter(|(key, _)| ctx.contains_key(*key) && !UNFILTERED.contains(key))
-            .map(|(_, ops)| *ops)
+    fn intent_rows<'a>(
+        listed: &'a [&str],
+        ctx: &'a HashMap<String, Value>,
+    ) -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> + 'a {
+        INTENT.iter().filter(move |(key, ops)| {
+            ctx.contains_key(*key)
+                && !UNFILTERED.contains(key)
+                && ops.iter().any(|op| listed.contains(op))
+        })
+    }
+
+    fn intended(op: &str, listed: &[&str], ctx: &HashMap<String, Value>) -> bool {
+        let mut rows = intent_rows(listed, ctx).peekable();
+        rows.peek().is_none() || rows.any(|(_, ops)| ops.contains(&op))
+    }
+
+    /// An operation list as an entity serves it: the whole catalog, or any
+    /// sub-list of it.
+    fn op_list() -> impl Strategy<Value = Vec<OperationWiring>> {
+        let all = catalog();
+        let n = all.len();
+        prop_oneof![Just(all.clone()), prop::sample::subsequence(all, 0..=n)]
+    }
+
+    fn listed_ops(names: &[&str]) -> Vec<OperationWiring> {
+        let ops: Vec<OperationWiring> = catalog()
+            .into_iter()
+            .filter(|w| names.contains(&w.descriptor.name.as_str()))
             .collect();
-        present.is_empty() || present.iter().any(|ops| ops.contains(&op))
+        assert_eq!(
+            ops.len(),
+            names.len(),
+            "every name is in the catalog: {names:?}"
+        );
+        ops
+    }
+
+    fn check_offers(
+        list: &[OperationWiring],
+        ctx: &HashMap<String, Value>,
+    ) -> Result<(), TestCaseError> {
+        let listed: Vec<&str> = list.iter().map(|w| w.descriptor.name.as_str()).collect();
+        let mut seen = ctx.clone();
+        if !intent_rows(&listed, ctx).any(|(key, _)| *key == TREE_POSITION) {
+            seen.remove(TREE_POSITION);
+        }
+        let matches = find_satisfiable(list, ctx);
+        let names: Vec<&str> = matches.iter().map(|m| m.operation_name()).collect();
+
+        for wiring in list {
+            let op = &wiring.descriptor;
+            let m = try_match_from_context(op, ctx);
+            for p in &op.required_params {
+                prop_assert_eq!(
+                    m.resolved_params.get(&p.name).cloned(),
+                    expected_fill(&op.name, &p.name, ctx),
+                    "{}.{}",
+                    op.name,
+                    p.name
+                );
+                let picker = matches!(
+                    p.entry,
+                    ParamEntryKind::BlockPicker | ParamEntryKind::PlacementPicker
+                );
+                let missing = !m.resolved_params.contains_key(&p.name);
+                prop_assert_eq!(
+                    m.prefill.get(&p.name).cloned(),
+                    (missing && picker)
+                        .then(|| ctx.get(SELECTED_ID).cloned())
+                        .flatten(),
+                    "{}.{}: the selection prefills a missing picker and never binds",
+                    op.name,
+                    p.name
+                );
+            }
+            for p in &op.optional_params {
+                let fill = FILLS.iter().any(|(o, n, _)| *o == op.name && *n == p.name);
+                prop_assert_eq!(
+                    m.resolved_params.get(&p.name).cloned(),
+                    fill.then(|| expected_fill(&op.name, &p.name, ctx))
+                        .flatten(),
+                    "{}.{}",
+                    op.name,
+                    p.name
+                );
+            }
+
+            let m = try_match_from_context(op, &seen);
+            let useful = !m.resolved_params.is_empty() || op.required_params.is_empty();
+            prop_assert_eq!(
+                names.contains(&op.name.as_str()),
+                useful && intended(&op.name, &listed, &seen),
+                "{} offered from {:?}",
+                op.name,
+                listed
+            );
+        }
+
+        if seen.contains_key(TREE_POSITION) {
+            let mv = matches
+                .iter()
+                .find(|m| m.operation_name() == "move_block")
+                .expect("a drop offers move_block");
+            prop_assert_eq!(
+                mv.resolved_params.get("parent_id"),
+                Some(&text("block:drop-parent"))
+            );
+        }
+        if seen.contains_key("id") && !seen.contains_key(TREE_POSITION) {
+            for expected in [
+                "indent",
+                "outdent",
+                "move_up",
+                "move_down",
+                "convert_block_to_page",
+            ] {
+                prop_assert!(
+                    !listed.contains(&expected) || names.contains(&expected),
+                    "{expected} offered on a focused block: {names:?}"
+                );
+            }
+            if let Some(convert) = matches
+                .iter()
+                .find(|m| m.operation_name() == "convert_block_to_page")
+            {
+                prop_assert_eq!(
+                    convert.resolved_params.get("target"),
+                    Some(&text("block:focused"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn with_drop(mut ctx: HashMap<String, Value>) -> HashMap<String, Value> {
+        ctx.insert(
+            TREE_POSITION.to_string(),
+            Value::Object(HashMap::from([(
+                "parent".to_string(),
+                text("block:drop-parent"),
+            )])),
+        );
+        ctx
+    }
+
+    #[test]
+    fn offers_on_fixed_lists() {
+        let cases: Vec<(Vec<OperationWiring>, HashMap<String, Value>)> = vec![
+            (
+                listed_ops(&["set_state"]),
+                with_drop(HashMap::from([(
+                    "task_state".to_string(),
+                    text("task_state-value"),
+                )])),
+            ),
+            (
+                listed_ops(&["delete"]),
+                with_drop(HashMap::from([("id".to_string(), text("block:focused"))])),
+            ),
+            (listed_ops(&["select_row"]), with_drop(HashMap::new())),
+            (
+                catalog(),
+                with_drop(HashMap::from([("id".to_string(), text("block:focused"))])),
+            ),
+        ];
+        for (list, ctx) in &cases {
+            check_offers(list, ctx).unwrap();
+        }
     }
 
     proptest! {
@@ -350,44 +519,8 @@ mod tests {
         })]
 
         #[test]
-        fn context_fills_params_by_role_and_prefills_asks(ctx in context()) {
-            let ops = catalog();
-            let matches = find_satisfiable(&ops, &ctx);
-            let names: Vec<&str> = matches.iter().map(|m| m.operation_name()).collect();
-
-            for wiring in &ops {
-                let op = &wiring.descriptor;
-                let m = try_match_from_context(op, &ctx);
-                for p in &op.required_params {
-                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), expected_fill(&op.name, &p.name, &ctx), "{}.{}", op.name, p.name);
-                    let picker = matches!(p.entry, ParamEntryKind::BlockPicker | ParamEntryKind::PlacementPicker);
-                    let missing = !m.resolved_params.contains_key(&p.name);
-                    prop_assert_eq!(
-                        m.prefill.get(&p.name).cloned(),
-                        (missing && picker).then(|| ctx.get(SELECTED_ID).cloned()).flatten(),
-                        "{}.{}: the selection prefills a missing picker and never binds", op.name, p.name
-                    );
-                }
-                for p in &op.optional_params {
-                    let fill = FILLS.iter().any(|(o, n, _)| *o == op.name && *n == p.name);
-                    prop_assert_eq!(m.resolved_params.get(&p.name).cloned(), fill.then(|| expected_fill(&op.name, &p.name, &ctx)).flatten(), "{}.{}", op.name, p.name);
-                }
-
-                let useful = !m.resolved_params.is_empty() || op.required_params.is_empty();
-                prop_assert_eq!(names.contains(&op.name.as_str()), useful && intended(&op.name, &ctx), "{} offered", op.name);
-            }
-
-            if ctx.contains_key(TREE_POSITION) {
-                let mv = matches.iter().find(|m| m.operation_name() == "move_block").expect("a drop offers move_block");
-                prop_assert_eq!(mv.resolved_params.get("parent_id"), Some(&text("block:drop-parent")));
-            }
-            if ctx.contains_key("id") && !ctx.contains_key(TREE_POSITION) {
-                for expected in ["indent", "outdent", "move_up", "move_down", "convert_block_to_page"] {
-                    prop_assert!(names.contains(&expected), "{expected} offered on a focused block: {names:?}");
-                }
-                let convert = matches.iter().find(|m| m.operation_name() == "convert_block_to_page").unwrap();
-                prop_assert_eq!(convert.resolved_params.get("target"), Some(&text("block:focused")));
-            }
+        fn context_fills_params_by_role_and_prefills_asks(list in op_list(), ctx in context()) {
+            check_offers(&list, &ctx)?;
         }
     }
 
@@ -491,6 +624,45 @@ mod tests {
                     base_offers
                 );
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        /// The base narrowed a drop only when an op of the list mapped the
+        /// drop: over a list with no drop op, a drop offers what the same
+        /// context offers without it.
+        #[test]
+        fn a_drop_over_a_list_without_a_drop_op_offers_what_no_drop_offers(
+            ctx in context(),
+            keep in prop::collection::vec(any::<bool>(), 1..64),
+        ) {
+            let list: Vec<OperationWiring> = catalog()
+                .into_iter()
+                .enumerate()
+                .filter(|(i, ow)| ow.descriptor.name != "move_block" && keep[i % keep.len()])
+                .map(|(_, ow)| ow)
+                .collect();
+            let mut without = ctx;
+            without.remove(TREE_POSITION);
+            let mut with = without.clone();
+            with.insert(
+                TREE_POSITION.to_string(),
+                Value::Object(HashMap::from([("parent".to_string(), text("block:drop-parent"))])),
+            );
+            let names = |c: &HashMap<String, Value>| {
+                let mut n: Vec<String> = find_satisfiable(&list, c)
+                    .iter()
+                    .map(|m| m.operation_name().to_string())
+                    .collect();
+                n.sort();
+                n
+            };
+            prop_assert_eq!(names(&with), names(&without), "a drop over a list without move_block");
         }
     }
 }
