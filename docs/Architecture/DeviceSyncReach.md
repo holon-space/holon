@@ -29,8 +29,11 @@ store-and-forward relay is a different mechanism and stays parked in
   relay forwards end-to-end encrypted QUIC packets and cannot read them, so it
   fits. A server that stores or merges does not, unless it is the blind relay
   of EncryptedRelaySync.md.
-- Admission stays as it is: a device is let in by the roster or a capability.
-  With the relay on, an endpoint can be reached from the whole internet, so
+- Admission stays as it is. An own device is admitted, and dialled, only when
+  its QUIC-authenticated device key has an `Enrolled` record and no `Removed`
+  record in the device list
+  ([ADR 0033 §9](../adr/0033-own-device-pairing-whole-store-replication.md)).
+  A capability admits only a third-party share. With the relay on, an endpoint can be reached from the whole internet, so
   admission is the only barrier. This is why the relay defaults to off until
   enrollment (#1671) lands.
 - Android stops or freezes a process that has no visible activity and no

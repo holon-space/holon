@@ -91,6 +91,8 @@ EXPECTED = {
 # fixed, and its reason names the report finding.
 SLOT_LEAK = ("known defect: a dropped parked attempt and a stale success keep their "
              "pool token (WorkRuntimeSpike.md, Findings, slot leaks)")
+PUSH_FORGOTTEN = ("known defect: a failed push is a warning and nothing retries until the next "
+                  "local edit (DeviceSyncReach.md, Model checking)")
 WORK_RUNTIME = {
     "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
@@ -184,6 +186,23 @@ WORK_RUNTIME = {
     "ShareBootWriteback_block_sibling_holds": {
         "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
         "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
+    },
+    "PeerHeal_today": {
+        "Converges": ("PROPERTY", True, PUSH_FORGOTTEN),
+        "BehindTracksLag": ("INVARIANT", True, PUSH_FORGOTTEN),
+        "LagDisclosed": ("PROPERTY", True, PUSH_FORGOTTEN),
+    },
+    "PeerHeal_heal": {
+        "Converges": ("PROPERTY", False, "property"),
+        "BehindTracksLag": ("INVARIANT", False, "property"),
+        "LagDisclosed": ("PROPERTY", False, "property"),
+        "NeverLagging": ("INVARIANT", True, "witness of Converges and BehindTracksLag"),
+        "NeverBehind": ("INVARIANT", True, "witness of BehindTracksLag"),
+        "NeverDisclosed": ("INVARIANT", True, "witness of LagDisclosed"),
+    },
+    "PeerHeal_clearearly": {
+        "BehindTracksLag": ("INVARIANT", True, "planted bug: a failed retry clears behind"),
+        "Converges": ("PROPERTY", True, "planted bug: a failed retry clears behind"),
     },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
