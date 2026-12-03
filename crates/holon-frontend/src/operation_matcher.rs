@@ -329,10 +329,9 @@ mod tests {
     }
 
     /// The expected offers, written down apart from the matcher: a present
-    /// key keeps only its ops, and only when the list holds one of them, as
-    /// the base took its intent sources from the listed ops. The selection and
-    /// the column keys filter nothing: they only prefill an ask or match a
-    /// param by name.
+    /// key keeps only its ops, and only when the list holds one of them. The
+    /// selection and the column keys filter nothing: they only prefill an ask
+    /// or match a param by name.
     const INTENT: &[(&str, &[&str])] = &[
         (TREE_POSITION, &["move_block"]),
         (SELECTED_ID, &["move_block", "embed_entity"]),

@@ -501,8 +501,8 @@ pub struct ToolConfig {
     pub entity: Option<String>,
     pub display_name: Option<String>,
     pub affected_fields: Option<Vec<String>>,
-    /// No longer accepted: the context fills a parameter by its role, never
-    /// by name. Read only so the load refuses it.
+    /// Refused at load: the context fills a parameter by its role, never by
+    /// name.
     #[serde(default, skip_serializing)]
     triggered_by: Option<serde_yaml::Value>,
     pub precondition: Option<RhaiPrecondition>,
