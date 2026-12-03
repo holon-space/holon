@@ -38,6 +38,12 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
     )
     .expect("a valid wiring manifest");
     let mut examples = vec![
+        // Go Home from a focused page lands on the page `:home:` names.
+        example(
+            "go-home-from-a-page-shows-the-home-page",
+            &sql_only,
+            &[RECIPE_PAGE, r#"{"NavigateHome": {"region": "main"}}"#],
+        ),
         // The write tier refuses a split of a read-only recipe step, so the
         // deleted file's document must hold only what the file declared.
         example(

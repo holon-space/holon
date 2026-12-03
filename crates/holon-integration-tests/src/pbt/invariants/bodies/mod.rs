@@ -30,6 +30,7 @@ pub mod live_children_match_ref;
 pub mod live_tree_matches_fresh;
 pub mod loro_ui_rows_match_ref;
 pub mod main_panel_rows_match_focus;
+pub mod main_panel_shows_home;
 pub mod mark_bounds_within_content;
 pub mod matview_recompute_matches;
 pub mod operation_surfaces_agree;

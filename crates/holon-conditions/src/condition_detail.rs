@@ -847,6 +847,12 @@ impl ConditionKind {
                  pair or enroll it again. The unreadable entry is kept as:",
                 vec![format!("{service} / {aside}")],
             ),
+
+            Self::HomeNotSet { cause } => ConditionDetail::with_body(
+                "Go Home has no page to show. Set the :home: property of the Main Panel block \
+                 in index.org to the id of the page Home should show.",
+                vec![cause.clone()],
+            ),
         }
     }
 }
