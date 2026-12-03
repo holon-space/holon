@@ -331,13 +331,10 @@ arc rules from the #1422 ruling of 2026-11-24). Not built: the sub-cards of #165
 implement it. Design and scenarios:
 [OPERATION_SURFACES.md](../Proposals/OPERATION_SURFACES.md).
 
-An operation without a hand-set `menu_exposure` mark is hidden: "Fail-closed:
-invisible until deliberately Listed." (crates/holon-api/src/render_types.rs:286-290 on
-7fc32bbd). So a phone surface shows a
-hand-picked list (crates/holon-frontend/src/value_fns/ops_of.rs:58-71), and share
-operations are hidden (crates/holon-loro/src/loro_share_backend.rs:205-239). The
-parameter types cannot replace the mark because the macro erases them to strings
-(crates/holon-macros/src/operations_trait.rs:2064-2083).
+An operation without a hand-set `menu_exposure` mark is hidden: it stays
+invisible until someone deliberately lists it. So a phone surface shows a
+hand-picked list, and share operations are hidden. The parameter types cannot
+replace the mark because the macro erases them to strings.
 
 - **UT1 — membership is derived.** An operation is on a general surface (slash menu,
   action bar, radial menu, command palette, MCP) when it is a user action and every
