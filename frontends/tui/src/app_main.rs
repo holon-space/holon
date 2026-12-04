@@ -1305,10 +1305,12 @@ mod tests {
             kind: SelectableKind::Block,
             region: 0,
             editable,
-            start_row: 0,
-            start_col: 0,
-            rows: 1,
-            cols: 1,
+            bounds: crate::geometry::CellRect {
+                start_row: 0,
+                start_col: 0,
+                rows: 1,
+                cols: 1,
+            },
             widget_type: "live_block".to_string(),
             displayed_text: None,
         }
@@ -1321,10 +1323,12 @@ mod tests {
             kind: SelectableKind::Selectable,
             region: 0,
             editable: None,
-            start_row: 0,
-            start_col: 0,
-            rows: 1,
-            cols: 1,
+            bounds: crate::geometry::CellRect {
+                start_row: 0,
+                start_col: 0,
+                rows: 1,
+                cols: 1,
+            },
             widget_type: "selectable".to_string(),
             displayed_text: None,
         }

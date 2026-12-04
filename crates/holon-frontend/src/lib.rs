@@ -120,6 +120,7 @@ pub mod headless_editor_mirror;
 pub mod input;
 pub mod input_trigger;
 pub mod integration_vars;
+pub mod keyboard_nav;
 pub(crate) mod link_provider;
 pub mod link_segments;
 pub mod live_block_ancestors;
