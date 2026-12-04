@@ -248,6 +248,9 @@ crates/holon-rows/tests/mapper_bounds.rs	timing	holon_api::duration_budget::Dura
 crates/holon-turso/tests/stuck_actor_watch.rs	liveness	Instant::now() < deadline,
 crates/holon-turso/tests/stuck_actor_watch.rs	liveness	Instant::now() < deadline,
 crates/holon-turso/tests/stuck_actor_watch.rs	lower-bound	waited >= Duration::from_millis(500),
+frontends/blit/tests/blit_process/terminal.rs	liveness	Instant::now() < deadline,
+frontends/blit/tests/blit_process/terminal.rs	liveness	if Instant::now() >= deadline {
+frontends/blit/tests/blit_process/terminal.rs	liveness	Instant::now() < deadline,
 frontends/gpui/tests/quick_open_returns_focus_windowed.rs	liveness	std::time::Instant::now() < deadline,
 frontends/holon-worker/src/lib.rs	virtual-clock	ready_ms <= limit_ms,
 frontends/mcp/src/standalone.rs	liveness	Instant::now() < deadline,
