@@ -23,8 +23,10 @@
 (* shared root and its children into a container document of their own.   *)
 (* RootAlone says the shared root is the only child of its page.           *)
 (* FoldChildren selects whose tree the write-back holder's children read   *)
-(* answers: "loro" (the mount stands in for the shared root) or "sql" (the *)
-(* rows' tree, the one the fold gate's authority reads).                   *)
+(* answers: "sql" (the rows' tree, the one the fold gate's authority      *)
+(* reads; the ordering seam answers it) or "loro" (a replay of a children  *)
+(* read through the mount, which lists the shared root in the mount's     *)
+(* place; only structural ops read through the mount).                     *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -68,8 +70,9 @@ pageVars == <<bootOverMount, mounted, scanned, inNet, store, disk, held, cStore,
 \* (the authority is `doc_block_topology`).
 Authority == {"root", "children"}
 
-\* Models: crates/holon-loro/src/loro_backend.rs:list_children (Loro answers the
-\* mount with the shared root's children; the container row exists only in SQL).
+\* Models: crates/holon-loro/src/loro_backend.rs:route_through_mount (the read
+\* through the mount answers the mount with the shared root's children; the
+\* container row exists only in SQL). FoldChildren = "loro" replays it.
 LoroChildrenOfMount == {"children"}
 
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:holder_fold_is_complete
@@ -118,9 +121,10 @@ Rehydrate ==
     /\ UNCHANGED pageVars
 
 \* Models: crates/holon-loro/src/block_cell_registry.rs:live_children ->
-\* crates/holon-loro/src/loro_backend.rs:route_through_mount (refuses while
-\* `get_shared_doc` gives None). The seeding `home_by` fold reads the mount's
-\* children; a refusal kills the incarnation.
+\* crates/holon-loro/src/loro_backend.rs:route_through_mount (the rows' tree
+\* read refuses while `get_shared_doc` gives None and names the mount). The
+\* seeding `home_by` fold reads the mount's children; a refusal kills the
+\* incarnation.
 Seed ==
     /\ wb = "seeding"
     /\ IF rehyd = "loaded" \/ (Design = "ordered" /\ rehyd = "failed")
@@ -155,10 +159,11 @@ BootScan ==
 \* root when the root's document-relative predecessor changes, which happens
 \* only when a sibling precedes it under the page.
 \* With FoldChildren = "sql" `children_of` answers the rows' tree, so the fold
-\* emits the root too.
+\* emits the root too: the ordering seam answers that tree itself.
 \* Models: crates/holon-api/src/live_data/home_by.rs:process_diff,
-\* crates/holon-api/src/live_data/home_by.rs:reassign_group and
-\* crates/holon-orgmode/src/home_authority.rs:row_tree_children.
+\* crates/holon-api/src/live_data/home_by.rs:reassign_group,
+\* crates/holon-orgmode/src/home_authority.rs:children_uris and
+\* crates/holon-loro/src/block_cell_registry.rs:live_children.
 Share ==
     /\ scanned /\ ~mounted
     /\ mounted' = TRUE
