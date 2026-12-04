@@ -15,6 +15,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `SettleWake.tla` | A windowed settle that waits on `UiWatermark::changed` |
 | `HomeBySettle.tla` | The `home_by` fold, its write-back consumer and the delivery cursor; the action alphabet of the PBT in `crates/holon-api/src/live_data/home_by/tests/supervision/settle_spec.rs` |
 | `HomeBySettle_trace.cfg` | The design that PBT replays its recorded runs against, in process (tla-checker) |
+| `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |
 | `Writeback.qnt` | The pre-fix settle of `Writeback.tla` in Quint |
 | `*.cfg` | One design of a spec each: constants only |
 | `Writeback_through_oracle.cfg` | The oracle of a red test, checked on the design that closes its race |

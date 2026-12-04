@@ -2,6 +2,7 @@
 
 Status: design discussion captured 2026-07-20 (Martin + orchestrator session).
 Not scheduled. Resurface when ADR 0028's crossing log + lease machinery land.
+Still parked (OFFLINE1672 = a, Martin 2026-12-03): devices that are online at the same time reach each other through the iroh relay setting (RELAY1672, RELAYGATE1672) of [DeviceSyncReach.md](DeviceSyncReach.md), which stores nothing.
 Vault pointer: `holon-pkm/Projects/Holon/Encrypted Sync Relay.org`
 (slug `encrypted-relay-resurface`).
 
