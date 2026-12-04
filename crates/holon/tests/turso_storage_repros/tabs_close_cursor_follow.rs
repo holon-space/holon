@@ -161,7 +161,10 @@ async fn close_active_tab_follows_cursor_to_neighbor() {
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     // Three open tabs — ids 1,2,3; open_tab leaves the cursor on the last one.
     open_tab(&provider, "doc_a").await;
@@ -219,7 +222,10 @@ async fn close_inactive_tab_leaves_cursor() {
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     open_tab(&provider, "doc_a").await; // 1
     open_tab(&provider, "doc_b").await; // 2 (cursor)
@@ -243,7 +249,10 @@ async fn open_set_and_cursor_persist_across_reopen() {
         let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
         let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
         setup(&handle).await;
-        let provider = NavigationProvider::new(handle.clone());
+        let provider = NavigationProvider::new(
+            handle.clone(),
+            Arc::new(holon_conditions::ConditionBus::new()),
+        );
         open_tab(&provider, "doc_a").await; // 1
         open_tab(&provider, "doc_b").await; // 2
         activate(&provider, 1).await; // active tab = doc_a

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use holon_api::EntityName;
@@ -14,6 +15,11 @@ use holon_api::OperationParam;
 use holon_api::Region;
 use holon_api::TypeHint;
 use holon_api::Value;
+use holon_conditions::Condition;
+use holon_conditions::ConditionBus;
+use holon_conditions::ConditionKind;
+use holon_conditions::condition_bus::ConditionKey;
+use holon_conditions::condition_bus::HOME_SUBJECT;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
 use holon_core::Result;
@@ -363,11 +369,88 @@ fn focus_target_is_a_block(raw: &str) -> std::result::Result<(), String> {
 /// Navigation provider for managing region focus state
 pub struct NavigationProvider {
     db_handle: DbHandle,
+    conditions: Arc<ConditionBus>,
 }
 
 impl NavigationProvider {
-    pub fn new(db_handle: DbHandle) -> Self {
-        Self { db_handle }
+    pub fn new(db_handle: DbHandle, conditions: Arc<ConditionBus>) -> Self {
+        Self {
+            db_handle,
+            conditions,
+        }
+    }
+
+    /// The page Go Home shows: the `:home:` property of the one root-layout
+    /// child that sets it, naming a block that exists. The inner `Err` says
+    /// why there is none.
+    pub async fn home_page(&self) -> Result<std::result::Result<String, String>> {
+        let mut params = HashMap::new();
+        params.insert(
+            "root_id".to_string(),
+            Value::String(holon_api::root_layout_block_uri().to_string()),
+        );
+        let rows = self
+            .db_handle
+            .query(
+                include_str!("../../sql/navigation/get_home_setting.sql"),
+                params,
+            )
+            .await
+            .map_err(|e| format!("Failed to read the :home: setting: {e}"))?;
+        let raw = match rows.as_slice() {
+            [] => return Ok(Err("no layout block sets :home:".into())),
+            [row] => {
+                let value = row.get("home").expect("get_home_setting selects home");
+                match value.as_string() {
+                    Some(text) => text.to_string(),
+                    None => return Ok(Err(format!(":home: is not text: {value:?}"))),
+                }
+            }
+            many => {
+                return Ok(Err(format!(
+                    ":home: is set on {} layout blocks",
+                    many.len()
+                )));
+            }
+        };
+        let home = holon_api::EntityUri::block(&raw).to_string();
+        let mut params = HashMap::new();
+        params.insert("block_id".to_string(), Value::String(home.clone()));
+        let found = self
+            .db_handle
+            .query(
+                include_str!("../../sql/navigation/get_block_exists.sql"),
+                params,
+            )
+            .await
+            .map_err(|e| format!("Failed to look up the Home page {home}: {e}"))?;
+        if found.is_empty() {
+            return Ok(Err(format!(":home: names {home}, which does not exist")));
+        }
+        Ok(Ok(home))
+    }
+
+    /// Resolve Home and keep the `home-not-set` condition in step with it:
+    /// cleared when Home resolves, raised with the cause when it does not.
+    async fn resolve_home(&self) -> Result<Option<String>> {
+        let key = ConditionKey {
+            subject: HOME_SUBJECT.to_string(),
+            kind: ConditionKind::HOME_NOT_SET,
+        };
+        match self.home_page().await? {
+            Ok(home) => {
+                self.conditions.clear(&key);
+                Ok(Some(home))
+            }
+            Err(cause) => {
+                tracing::warn!("[NavigationProvider] Go Home has no page: {cause}");
+                self.conditions.emit(Condition {
+                    subject: HOME_SUBJECT.to_string(),
+                    reason: ConditionKind::HomeNotSet { cause },
+                });
+                Ok(None)
+            }
+        }
     }
 
     /// Focus on a specific block in a region (Replace semantics).
@@ -820,19 +903,20 @@ impl NavigationProvider {
         Ok(OperationResult::irreversible(vec![]))
     }
 
-    /// Open one more BLANK tab in a region and move the cursor to it.
-    ///
-    /// Inserts an open row with a NULL `block_id` — the shape `go_home`
-    /// records, so the cursor-joined main panel falls through to its default
-    /// render — WITHOUT closing the region's other open rows. Names no target,
-    /// so unlike `open_tab` it has nothing to dedup against: pressed twice, it
-    /// opens two tabs.
+    /// Open one more tab on the Home page in a region and move the cursor to
+    /// it, WITHOUT closing the region's other open rows. Without a Home page
+    /// the row is NULL and the `home-not-set` condition says why. Unlike
+    /// `open_tab` it does not dedup: pressed twice, it opens two tabs.
     async fn new_tab(&self, region: Region) -> Result<OperationResult> {
         tracing::debug!("[NavigationProvider] new_tab: region={}", region);
 
+        let home = self.resolve_home().await?;
         let mut params = HashMap::new();
         params.insert("region".to_string(), Value::from(region));
-        params.insert("block_id".to_string(), Value::Null);
+        params.insert(
+            "block_id".to_string(),
+            home.map_or(Value::Null, Value::String),
+        );
 
         self.db_handle
             .query(
@@ -970,9 +1054,36 @@ impl NavigationProvider {
         Ok(OperationResult::irreversible(vec![]))
     }
 
-    /// Navigate to home (root view, no specific block focused)
-    async fn go_home(&self, region: Region) -> Result<OperationResult> {
-        self.focus(region, None).await
+    /// Focus the Home page in `region`. Without one, the `home-not-set`
+    /// condition says why and the history stays as it is.
+    pub async fn go_home(&self, region: Region) -> Result<OperationResult> {
+        match self.resolve_home().await? {
+            Some(home) => self.focus(region, Some(&home)).await,
+            None => Ok(OperationResult::irreversible(vec![])),
+        }
+    }
+
+    /// Go Home in `region` when its cursor targets no block: the boot of a
+    /// fresh vault, or of one whose cursor row is NULL.
+    pub async fn go_home_if_blank(&self, region: Region) -> Result<()> {
+        let mut params = HashMap::new();
+        params.insert("region".to_string(), Value::from(region));
+        self.get_current_history_id(&mut params).await?;
+        let focused = self
+            .db_handle
+            .query(
+                include_str!("../../sql/navigation/get_history_block.sql"),
+                params,
+            )
+            .await
+            .map_err(|e| format!("Failed to read the focus of {region}: {e}"))?
+            .first()
+            .and_then(|row| row.get("block_id"))
+            .is_some_and(|v| !matches!(v, Value::Null));
+        if !focused {
+            self.go_home(region).await?;
+        }
+        Ok(())
     }
 
     /// The region's current cursor position: a history row id, or

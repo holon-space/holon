@@ -810,6 +810,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process.
     DeviceKeyReplaced { service: String, aside: String },
+    /// Go Home has no page to show: the `:home:` property on the Main Panel
+    /// layout block is missing, set twice, or names a block that does not
+    /// exist. `cause` says which. Subject: [`HOME_SUBJECT`].
+    ///
+    /// All-clear: the next Go Home that finds the Home page.
+    HomeNotSet { cause: String },
 }
 
 /// Subject of the device-wide conditions on this bus, which have no share to
@@ -826,6 +832,9 @@ pub const CLOCK_SUBJECT: &str = "clock";
 
 /// Subject of [`ConditionKind::ConfigFileUnusable`].
 pub const CONFIG_SUBJECT: &str = "config";
+
+/// Subject of [`ConditionKind::HomeNotSet`].
+pub const HOME_SUBJECT: &str = "home";
 
 /// Subject of [`ConditionKind::ViewEngineStopped`].
 pub const VIEW_ENGINE_SUBJECT: &str = "view-engine";
@@ -936,6 +945,7 @@ impl ConditionKind {
     pub const DEVICE_KEY_CORRUPT: &'static str = "device-key-corrupt";
     pub const DEVICE_KEY_UNAVAILABLE: &'static str = "device-key-unavailable";
     pub const DEVICE_KEY_REPLACED: &'static str = "device-key-replaced";
+    pub const HOME_NOT_SET: &'static str = "home-not-set";
 
     /// The condition's stable identity, paired with the subject to form a
     /// [`ConditionKey`]. Total: every degradation is a sticky
@@ -1040,6 +1050,7 @@ impl ConditionKind {
             Self::DeviceKeyCorrupt { .. } => Self::DEVICE_KEY_CORRUPT,
             Self::DeviceKeyUnavailable { .. } => Self::DEVICE_KEY_UNAVAILABLE,
             Self::DeviceKeyReplaced { .. } => Self::DEVICE_KEY_REPLACED,
+            Self::HomeNotSet { .. } => Self::HOME_NOT_SET,
         }
     }
 }

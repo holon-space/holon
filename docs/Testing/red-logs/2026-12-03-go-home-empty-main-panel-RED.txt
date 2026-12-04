@@ -1,0 +1,14 @@
+BASE: bcb55be1e2d2a5adb35864e356cd2d4d45ceddf2
+TREE: 98c8602f7605f6d8b24373b51fc8a25cafb1da3a
+SEED: 7961803844963661187 (PROPTEST_RNG_SEED); the red is the static example go-home-from-a-page-shows-the-home-page, which runs before any random draw
+CMD: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice -n 10 just pbt general 16   (lane cargo shape: source scripts/cargo-shape-env.sh lane)
+
+Why red: the reference model goes Home to the page the :home: property names (block:journals); production go_home writes a NULL history row, so the Main panel is empty.
+
+[static example] running go-home-from-a-page-shows-the-home-page
+thread 'general_e2e_composed_pbt::general_e2e_composed_pbt' (2060772279) panicked at crates/holon-integration-tests/src/pbt/composed/harness.rs:2420:5:
+reconciled composed sequence diverged from the oracle: [("inv-navigation-focus", "[inv-navigation-focus] region 'main': expected focus \"block:journals\", matview has None"), ("inv-focus-roots", "[inv-focus-roots] region 'main' focus_roots mismatch — the matview faithfully reflects the BASE navigation_history table, which itself disagrees with the reference. This is a holon close-path / reference-model bug, NOT a Turso IVM drift.\n  expected:        {\"block:journals\"}\n  mirror:          {}\n  matview:         {}\n  base(nav_history): {}"), ("inv-main-panel-shows-home", "[inv-main-panel-shows-home] after NavigateHome the Main panel root is None, but :home: names block:journals"), ("inv-embedded-page-collapsed-lazy", "[inv-embedded-page-collapsed-lazy] at a fixed point: a real leak or missing affordance.\n[inv-embedded-page-collapsed-lazy] embedded page block:368857d2-b6f5-4a8d-5c03-a6daedd2100f (strict descendant of main focus root block:journals) has NO expand_toggle in the main-panel widget tree. Affordance prong FAILS — the embedded_page profile variant must wrap the page in an expand_toggle.")]
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 674 filtered out; finished in 7.70s
+
+[known-reds] FAIL: 1 novel panic(s), 0 known-red panic(s), 0 collateral (ignored).

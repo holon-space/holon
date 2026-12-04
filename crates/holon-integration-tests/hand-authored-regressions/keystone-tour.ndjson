@@ -19,7 +19,9 @@
 {"engages":["inv-editor-caret/mirror","inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"Indent":{"block_id":"block:archive-38"}}}
 {"engages":["inv-editor-caret/mirror","inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"Outdent":{"block_id":"block:archive-38"}}}
 {"engages":["inv-editor-caret/mirror","inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"FinishCutPaste":{"block_id":"block:kd-1","source_doc":"block:decision-page","target_doc":"block:archive","finish":"CopyDeletedFromTarget"}}}
-{"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"NavigateHome":{"region":"main"}}}
+{"engages":["inv-main-panel-shows-home","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"NavigateHome":{"region":"main"}}}
+{"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"SetHome":{"home":"archive"}}}
+{"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"SetHome":{"home":"journals"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"AttemptReadOnlyEdit":{"block_id":"block:Gr%C3%BCne%20Keystone-So%C3%9Fe.cook::b::1","content":"refr"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"AttemptIngestCompoundOnReadOnly":{"block_id":"block:Gr%C3%BCne%20Keystone-So%C3%9Fe.cook::b::1"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"BlockToPage":{"origin_id":"block:kd-1"}}}

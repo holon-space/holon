@@ -1,11 +1,13 @@
-//! `navigation.new_tab(region)` opens one more tab on the region's home and
-//! moves the cursor to it — the browser's new-tab button.
+//! `navigation.new_tab(region)` opens one more tab on the Home page and moves
+//! the cursor to it — the browser's new-tab button.
 //!
-//! A new tab is BLANK: it inserts an open `navigation_history` row with a NULL
-//! `block_id` (the same shape `go_home` records), so the cursor-joined main
-//! panel falls through to its default render rather than showing the page the
-//! user was on. Unlike `go_home` it closes nothing, and unlike `open_tab` it
-//! names no target, so pressing it twice opens two tabs.
+//! Home is the page a root-layout child's `:home:` property names. Unlike
+//! `go_home` a new tab closes nothing, and unlike `open_tab` it does not
+//! dedup, so pressing it twice opens two tabs. Without a Home page the row is
+//! NULL and the `home-not-set` condition says why.
+//!
+//! Example tests, not a PBT: the keystone PBT draws Go Home generatively; these
+//! pin the `new_tab` SQL shape, which the keystone has no transition for.
 //!
 //! Drives the REAL `NavigationProvider` through `execute_operation`, the same
 //! dispatch production uses.
@@ -47,10 +49,13 @@ async fn setup(handle: &DbHandle) {
         .await
         .unwrap();
     handle
-        .execute_ddl("CREATE TABLE block (id TEXT PRIMARY KEY, content TEXT DEFAULT '')")
+        .execute_ddl(
+            "CREATE TABLE block (id TEXT PRIMARY KEY, parent_id TEXT, content TEXT DEFAULT '', \
+             properties TEXT DEFAULT '{}')",
+        )
         .await
         .unwrap();
-    for id in ["doc_a", "doc_b"] {
+    for id in ["doc_a", "doc_b", HOME] {
         handle
             .execute(
                 &format!("INSERT INTO block (id, content) VALUES ('{id}', '{id}')"),
@@ -59,6 +64,19 @@ async fn setup(handle: &DbHandle) {
             .await
             .unwrap();
     }
+}
+
+const HOME: &str = "block:doc_home";
+
+async fn set_home(handle: &DbHandle) {
+    handle
+        .execute(
+            "INSERT INTO block (id, parent_id, content, properties) VALUES \
+             ('block:main-panel', 'block:root-layout', 'Main Panel', '{\"home\":\"doc_home\"}')",
+            vec![],
+        )
+        .await
+        .unwrap();
 }
 
 async fn open_tab(provider: &NavigationProvider, region: Region, block_id: &str) {
@@ -128,14 +146,18 @@ async fn cursor_history_id(handle: &DbHandle, region: &str) -> Option<i64> {
 }
 
 #[tokio::test]
-async fn new_tab_appends_a_blank_tab_and_moves_the_cursor_to_it() {
+async fn new_tab_appends_a_home_tab_and_moves_the_cursor_to_it() {
     let temp = TempDir::new().unwrap();
     let db_path = temp.path().join("tabs_new.db");
     let db = TursoBackend::open_database(&db_path).expect("open db");
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    set_home(&handle).await;
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     open_tab(&provider, Region::Main, "doc_a").await;
     open_tab(&provider, Region::Main, "doc_b").await;
@@ -158,10 +180,9 @@ async fn new_tab_appends_a_blank_tab_and_moves_the_cursor_to_it() {
     );
     let (new_id, new_block) = after.last().cloned().expect("the appended row");
     assert_eq!(
-        new_block, None,
-        "a new tab is blank — it records a NULL block_id like go_home, so the main panel falls \
-         through to its default render instead of repeating the page the user was on; it holds \
-         {new_block:?}"
+        new_block.as_deref(),
+        Some(HOME),
+        "a new tab shows the Home page that :home: names; it holds {new_block:?}"
     );
     assert_eq!(
         cursor_history_id(&handle, "main").await,
@@ -190,23 +211,23 @@ async fn new_tab_appends_a_blank_tab_and_moves_the_cursor_to_it() {
         after.len() + 1,
         "pressing new tab twice must open two tabs: {twice:?}"
     );
-    let blanks: Vec<i64> = twice
+    let homes: Vec<i64> = twice
         .iter()
-        .filter(|(_, block)| block.is_none())
+        .filter(|(_, block)| block.as_deref() == Some(HOME))
         .map(|(id, _)| *id)
         .collect();
     assert_eq!(
-        blanks.len(),
+        homes.len(),
         2,
-        "two presses must leave TWO blank tabs standing, not one row reused: open rows are \
+        "two presses must leave TWO Home tabs standing, not one row reused: open rows are \
          {twice:?}"
     );
-    let latest = blanks.last().copied().expect("the second blank tab");
+    let latest = homes.last().copied().expect("the second Home tab");
     assert_eq!(
         cursor_history_id(&handle, "main").await,
         Some(latest),
         "the cursor must sit on the tab the SECOND press created ({latest}); silently activating \
-         the blank tab that already existed would make the button look broken"
+         the Home tab that already existed would make the button look broken"
     );
 }
 
@@ -220,7 +241,10 @@ async fn new_tab_leaves_other_regions_alone() {
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     open_tab(&provider, Region::Main, "doc_a").await;
     open_tab(&provider, Region::RightSidebar, "doc_b").await;
@@ -244,5 +268,34 @@ async fn new_tab_leaves_other_regions_alone() {
         cursor_history_id(&handle, "right_sidebar").await,
         sidebar_cursor_before,
         "a new MAIN tab must leave the sidebar's cursor untouched"
+    );
+}
+
+/// Without a `:home:` setting a new tab still opens, on a NULL row, and the
+/// `home-not-set` condition names the cause; no other page stands in.
+#[tokio::test]
+async fn new_tab_without_home_raises_home_not_set() {
+    let temp = TempDir::new().unwrap();
+    let db = TursoBackend::open_database(temp.path().join("tabs_new_unset.db")).expect("open db");
+    let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
+    let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
+    setup(&handle).await;
+    let conditions = Arc::new(holon_conditions::ConditionBus::new());
+    let provider = NavigationProvider::new(handle.clone(), Arc::clone(&conditions));
+
+    new_tab(&provider, Region::Main).await.expect("new_tab");
+
+    let rows = open_rows(&handle, "main").await;
+    assert_eq!(rows.len(), 1, "the tab opens: {rows:?}");
+    assert_eq!(rows[0].1, None, "no page stands in for Home: {rows:?}");
+    let raised: Vec<_> = conditions
+        .current()
+        .into_iter()
+        .filter(|c| c.reason.condition_kind() == holon_conditions::ConditionKind::HOME_NOT_SET)
+        .collect();
+    assert_eq!(raised.len(), 1, "home-not-set must be raised: {raised:?}");
+    assert_eq!(
+        raised[0].subject,
+        holon_conditions::condition_bus::HOME_SUBJECT
     );
 }

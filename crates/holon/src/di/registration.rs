@@ -708,8 +708,13 @@ pub fn register_core_services_with_backend(
     );
 
     injector.provide::<NavigationProvider>(
-        Provider::root(move |_| Shared::new(NavigationProvider::new(db_handle_for_nav.clone())))
-            .with_dependency::<DbReady<NavigationTables>>(),
+        Provider::root(move |inj| {
+            Shared::new(NavigationProvider::new(
+                db_handle_for_nav.clone(),
+                (*inj.resolve::<Arc<holon_conditions::ConditionBus>>()).clone(),
+            ))
+        })
+        .with_dependency::<DbReady<NavigationTables>>(),
     );
 
     injector.provide::<IdentityProvider>(

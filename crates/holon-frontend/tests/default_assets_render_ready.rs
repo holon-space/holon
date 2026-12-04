@@ -127,6 +127,13 @@ impl BuilderServices for AssetServices {
     fn runtime_handle(&self) -> tokio::runtime::Handle {
         self.rt_handle.clone()
     }
+
+    /// The sources a prod session declares, over a bus that holds no condition.
+    fn row_sources(&self) -> Arc<holon_api::row_source::RowSourceRegistry> {
+        holon_conditions::condition_source::session_row_sources(
+            &holon_conditions::ConditionBus::new(),
+        )
+    }
 }
 
 fn render_json(expr: &RenderExpr, ctx: &RenderContext) -> serde_json::Value {

@@ -2343,7 +2343,12 @@ impl HeadlessFrontendComponent {
     }
 
     fn services(&self) -> Arc<dyn BuilderServices> {
-        Arc::new(HeadlessBuilderServices::new(self.engine()))
+        use holon_frontend::reactive::BuilderServices as _;
+        let declared = self
+            .injector()
+            .resolve::<holon_frontend::reactive::ReactiveEngine>()
+            .row_sources();
+        Arc::new(HeadlessBuilderServices::new(self.engine()).with_row_sources(declared))
     }
 
     /// The memo-free recompute behind `widget_tree_snapshot` /
@@ -4078,6 +4083,26 @@ impl SutNavHistoryWrite for HeadlessFrontendComponent {
                 )
             });
         self.settle_focus_matviews().await;
+    }
+
+    async fn apply_set_home(&self, home: Option<&str>) {
+        use holon_api::EntityName;
+        use holon_api::Value;
+        let panel = holon_api::EntityUri::block(crate::pbt::ref_caps::nav::MAIN_PANEL_ID);
+        let mut params = std::collections::HashMap::new();
+        params.insert("id".to_string(), Value::String(panel.to_string()));
+        params.insert("field".to_string(), Value::String("home".to_string()));
+        params.insert(
+            "value".to_string(),
+            home.map_or(Value::REMOVED, |raw| Value::String(raw.to_string())),
+        );
+        self.session()
+            .execute_operation(&EntityName::new("block"), "set_field", params)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("[SutNavHistoryWrite::apply_set_home] block.set_field({panel}, home={home:?}) failed: {e:#}")
+            });
+        self.settle_projections("apply_set_home").await;
     }
 }
 
@@ -8659,16 +8684,9 @@ mod tests {
         );
     }
 
-    /// PROBE — is headless `go_home` IDEMPOTENT when already home? The
-    /// `NavigateHome → NavigateBack` divergence hinges on this: the ref's
-    /// `navigate_home::apply_to_ref` pushes a `None` entry on EVERY call (no
-    /// already-home guard), so `NavigateHome`×N → N home entries. If the
-    /// headless SUT (production `navigation.focus(None)`) instead writes NO
-    /// new row when already home (like `navigate_focus`'s same-target
-    /// idempotency), then the ref over-counts and `NavigateBack` walks it
-    /// through phantom home entries the SUT lacks — a ref-model bug. Drive
-    /// `go_home`×3 from the boot (journals) state and count the NULL (home)
-    /// rows in `navigation_history`.
+    /// PROBE — is headless `go_home` IDEMPOTENT when already home? The boot
+    /// focuses Home, so `go_home`×3 must add no `navigation_history` row and
+    /// leave none NULL: `focus` keeps one row per same target.
     #[tokio::test(flavor = "multi_thread")]
     async fn headless_go_home_idempotency_probe() {
         let comp = HeadlessFrontendComponent::new(
@@ -8676,44 +8694,32 @@ mod tests {
             Duration::from_millis(300),
         )
         .await;
+        let main_rows = || async {
+            comp.engine()
+                .db_handle()
+                .query(
+                    "SELECT id, block_id FROM navigation_history WHERE region = 'main'",
+                    std::collections::HashMap::new(),
+                )
+                .await
+                .expect("[gohome-probe] navigation_history query")
+        };
 
+        let before = main_rows().await;
         for _ in 0..3 {
             SutNavHistoryWrite::apply_navigate_home(&comp, CapRegion::Main).await;
         }
+        let after = main_rows().await;
 
-        let rows = comp
-            .engine()
-            .db_handle()
-            .query(
-                "SELECT id, region, block_id FROM navigation_history WHERE region = 'main'",
-                std::collections::HashMap::new(),
-            )
-            .await
-            .expect("[gohome-probe] navigation_history query");
-        let home_rows = rows
-            .iter()
-            .filter(|r| {
-                r.get("block_id")
-                    .map(|v| v.as_string().is_none())
-                    .unwrap_or(true)
-            })
-            .count();
-        for r in &rows {
-            let id = r.get("id").map(|v| format!("{v:?}")).unwrap_or_default();
-            let block = r
-                .get("block_id")
-                .and_then(|v| v.as_string())
-                .unwrap_or("<NULL/home>");
-            eprintln!("[gohome-probe]   id={id} block_id={block}");
-        }
-        eprintln!(
-            "[gohome-probe] go_home×3 → {home_rows} home(NULL) row(s) in navigation_history(main)"
-        );
         assert_eq!(
-            home_rows, 1,
-            "[gohome-probe] headless go_home must be IDEMPOTENT when already home (1 NULL row \
-             after 3 calls). If this is 3, the SUT also accumulates and the ref is NOT the bug — \
-             revisit. Got {home_rows}."
+            after, before,
+            "[gohome-probe] go_home when already home must add no history row"
+        );
+        assert!(
+            after
+                .iter()
+                .all(|r| r.get("block_id").and_then(|v| v.as_string()).is_some()),
+            "[gohome-probe] every Main history row must name a block: {after:?}"
         );
     }
 

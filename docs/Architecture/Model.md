@@ -473,7 +473,9 @@ root's `block:__virtual:<id>` creation affordance, which the first keystroke
 births. It is never seated on the root itself, which renders through the
 editor-less `page_title` variant and would leave the keyboard dead. Seating
 applies to EVERY such navigation, not only the quick-open path; `go_home` /
-`new_tab` clear the caret (blank view), the cursor-only ops
+`new_tab` land on the Home page (the `:home:` property of a root-layout child;
+without one the `home-not-set` condition says why, with no fallback page) and
+clear the caret, the cursor-only ops
 (`back`/`forward`/`activate`/`close`/`focus_pin`) seat nothing, and a non-`main`
 region seats nothing — a right-sidebar pin must not steal the caret out of the
 page the user is typing in.
