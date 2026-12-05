@@ -192,6 +192,7 @@ impl TuiState {
     pub fn build<C: Gfx>(&mut self, ui: Ui<'_, C>, screen: &mut Screen<C>) {
         ensure_watch_task_started(self);
         for key in keys_of(ui.input()) {
+            key_debug(&key);
             if self.handle_key(key) {
                 screen.quit = true;
                 return;
@@ -253,17 +254,6 @@ impl TuiState {
                 &format!("  {help_text}"),
                 Style::new(STATUS_FG).on(STATUS_BG),
             );
-        }
-    }
-
-    /// Applies keys typed before the first frame, as a frame applies its
-    /// input.
-    pub fn type_ahead<C: Gfx>(&mut self, inputs: &[Input<i32>], screen: &mut Screen<C>) {
-        for key in inputs.iter().flat_map(keys_of) {
-            if self.handle_key(key) {
-                screen.quit = true;
-                return;
-            }
         }
     }
 
@@ -620,6 +610,19 @@ fn dispatch_navigation_op(state: &mut TuiState, op_name: &str, label: &str) {
     );
     state.engine.dispatch_intent(intent);
     state.status_message = label.to_string();
+}
+
+/// Under `HOLON_DEBUG_KEYS`, writes `[key] <key>` to stderr for each key a
+/// frame handles, as one `write(2)`.
+fn key_debug(key: &AppKey) {
+    use std::io::Write;
+    if std::env::var("HOLON_DEBUG_KEYS").is_err() {
+        return;
+    }
+    let line = format!("[key] {key:?}\n");
+    if let Err(e) = std::io::stderr().lock().write_all(line.as_bytes()) {
+        tracing::error!("key debug write failed: {e}; line: {line:?}");
+    }
 }
 
 /// Under `HOLON_DEBUG_CHORD`, writes `[chord] <op_name>: <detail>` to stderr as

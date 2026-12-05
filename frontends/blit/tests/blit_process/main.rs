@@ -2,9 +2,10 @@
 //! first frame, the stop signals, a dead terminal, stderr and the embedded
 //! MCP server. Each run boots its own instance on a temp vault.
 //!
-//! Example tests, not properties: each case is one boot of the binary on a
-//! pseudo-terminal, and the input space is the fixed set of signals and
-//! terminal replies listed here.
+//! Example tests, except one property: each case is one boot of the binary
+//! on a pseudo-terminal, and the input space is the fixed set of signals and
+//! terminal replies listed here. The typed keys are the one input space that
+//! is drawn.
 
 mod terminal;
 
@@ -12,17 +13,21 @@ use std::time::Duration;
 use std::time::Instant;
 
 use holon_blit::kitty_keys::NOTE;
+use proptest::prelude::*;
 use terminal::ALT_I;
 use terminal::BOOTED;
 use terminal::BOOTING;
 use terminal::Blit;
+use terminal::CANCEL;
 use terminal::CONFIRMS;
 use terminal::CTRL_Q;
+use terminal::CTRL_T;
 use terminal::DOES_NOT_CONFIRM;
 use terminal::Launcher;
 use terminal::PROTOCOL_QUERY;
 use terminal::SHUT_DOWN;
 use terminal::TERMINAL_RESTORED;
+use terminal::typed_bytes;
 
 fn assert_shut_down(blit: &Blit, status: std::process::ExitStatus, cause: &str) {
     let log = blit.log_text();
@@ -148,10 +153,10 @@ fn mcp_serves_and_a_stderr_write_while_drawing_lands_in_the_log() {
 }
 
 /// A space typed while holon-blit boots is queued on the terminal before the
-/// keyboard protocol query; it must reach the first frame as the leader key.
+/// keyboard protocol query; it must reach the app as its first key.
 #[test]
 fn a_key_typed_during_boot_reaches_the_first_frame() {
-    let mut blit = Blit::spawn(Launcher::Exec, &[]);
+    let mut blit = Blit::spawn(Launcher::Exec, &[("HOLON_DEBUG_KEYS", "1")]);
     blit.type_keys(b" ");
     blit.wait_for_terminal(PROTOCOL_QUERY);
     blit.type_keys(CONFIRMS);
@@ -159,9 +164,92 @@ fn a_key_typed_during_boot_reaches_the_first_frame() {
     blit.type_keys(CTRL_Q);
     let status = blit.wait_for_exit("Ctrl+Q after a key typed during boot");
     assert_shut_down(&blit, status, "Ctrl+Q");
+    let keys = blit.handled_keys();
     assert!(
-        blit.terminal_text().contains("Leader"),
-        "the space typed during boot never reached a frame (no leader status); terminal:\n{}",
-        blit.terminal_text()
+        keys.first().is_some_and(|key| key.contains("Char(' ')")),
+        "the space typed during boot never reached the app; handled keys: {keys:?}"
     );
+}
+
+/// When the test types the keys.
+#[derive(Debug, Clone, Copy)]
+enum Typed {
+    /// Before the keyboard protocol query, while the terminal is still in
+    /// cooked mode: its line discipline, not holon-blit, owns C0 bytes then.
+    BeforeTheQuery,
+    /// While the keyboard protocol probe waits for its reply.
+    WhileTheProbeWaits,
+    AfterTheFirstFrame,
+}
+
+/// Types `keys` at `when`, then quits; the keys the app handled, in order.
+fn handled_keys(keys: &[u8], when: Typed) -> Vec<String> {
+    let mut blit = Blit::spawn(Launcher::Exec, &[("HOLON_DEBUG_KEYS", "1")]);
+    let reply = match when {
+        Typed::BeforeTheQuery => {
+            blit.type_keys(keys);
+            CONFIRMS.to_vec()
+        }
+        Typed::WhileTheProbeWaits => [keys, CONFIRMS].concat(),
+        Typed::AfterTheFirstFrame => CONFIRMS.to_vec(),
+    };
+    blit.wait_for_terminal(PROTOCOL_QUERY);
+    blit.type_keys(&reply);
+    blit.wait_for_terminal("^q Exit");
+    match when {
+        Typed::AfterTheFirstFrame => blit.type_keys(&[keys, CANCEL, CTRL_Q].concat()),
+        _ => blit.type_keys(&[CANCEL, CTRL_Q].concat()),
+    }
+    let status = blit.wait_for_exit(&format!("Ctrl+Q after keys typed {when:?}"));
+    assert_shut_down(&blit, status, "Ctrl+Q after the typed keys");
+    blit.handled_keys()
+}
+
+/// The session's parser is the one decoder: keys typed while holon-blit
+/// boots are handled as the same keys typed after the first frame.
+fn boot_keys_are_the_session_keys(keys: &[u8], during_boot: Typed) {
+    let after_first_frame = handled_keys(keys, Typed::AfterTheFirstFrame);
+    let during = handled_keys(keys, during_boot);
+    assert_eq!(
+        during, after_first_frame,
+        "{keys:?} typed {during_boot:?} were handled differently than after the first frame"
+    );
+}
+
+#[test]
+fn keys_typed_during_boot_are_handled_as_after_the_first_frame() {
+    for keys in [b" \x1b[Z".as_slice(), b" \x1b[1;5B", b" \x1b[1;2A"] {
+        boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
+        boot_keys_are_the_session_keys(keys, Typed::WhileTheProbeWaits);
+    }
+    boot_keys_are_the_session_keys(b"\x11\x1bi", Typed::WhileTheProbeWaits);
+    proptest!(
+        ProptestConfig {
+            cases: 12,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        },
+        |(keys in typed_bytes())| boot_keys_are_the_session_keys(&keys, Typed::WhileTheProbeWaits)
+    );
+}
+
+/// Without the keyboard protocol, the session's parser drops C0 bytes, so a
+/// legacy Ctrl+Q typed while the probe waits does not quit, as after the
+/// first frame.
+#[test]
+fn a_legacy_ctrl_q_typed_while_the_probe_waits_does_not_quit() {
+    let mut blit = Blit::spawn(Launcher::Exec, &[("HOLON_DEBUG_KEYS", "1")]);
+    blit.wait_for_terminal(PROTOCOL_QUERY);
+    blit.type_keys(&[b"\x11".as_slice(), DOES_NOT_CONFIRM].concat());
+    blit.wait_for_terminal(NOTE);
+    blit.type_keys(CTRL_T);
+    blit.wait_for_log("[key] Bound(KeyMatch { key: Char('t'), modifiers: Modifiers { ctrl: true");
+    let keys = blit.handled_keys();
+    assert!(
+        keys.iter().all(|key| !key.contains("Char('q')")),
+        "a legacy Ctrl+Q typed during boot reached the app: {keys:?}"
+    );
+    blit.signal("TERM");
+    let status = blit.wait_for_exit("SIGTERM");
+    assert_shut_down(&blit, status, "SIGTERM");
 }
