@@ -174,8 +174,9 @@ fn a_key_typed_during_boot_reaches_the_first_frame() {
 /// When the test types the keys.
 #[derive(Debug, Clone, Copy)]
 enum Typed {
-    /// Before the keyboard protocol query, while the terminal is still in
-    /// cooked mode: its line discipline, not holon-blit, owns C0 bytes then.
+    /// While holon-blit boots, before the keyboard protocol query. Keys typed
+    /// before holon-blit starts belong to the shell, so the test types them
+    /// once the boot has logged its start.
     BeforeTheQuery,
     /// While the keyboard protocol probe waits for its reply.
     WhileTheProbeWaits,
@@ -187,6 +188,7 @@ fn handled_keys(keys: &[u8], when: Typed) -> Vec<String> {
     let mut blit = Blit::spawn(Launcher::Exec, &[("HOLON_DEBUG_KEYS", "1")]);
     let reply = match when {
         Typed::BeforeTheQuery => {
+            blit.wait_for_log(BOOTING);
             blit.type_keys(keys);
             CONFIRMS.to_vec()
         }
@@ -216,21 +218,153 @@ fn boot_keys_are_the_session_keys(keys: &[u8], during_boot: Typed) {
     );
 }
 
+/// The bytes the terminal turns into signals during the boot (Ctrl+C, Ctrl+\\,
+/// Ctrl+Z); after the first frame they are keys. The aborted-boot property
+/// types Ctrl+C during the boot.
+const SIGNAL_BYTES: &[u8] = &[0x03, 0x1c, 0x1a];
+
+fn boot_window() -> impl Strategy<Value = Typed> {
+    prop_oneof![Just(Typed::BeforeTheQuery), Just(Typed::WhileTheProbeWaits)]
+}
+
 #[test]
 fn keys_typed_during_boot_are_handled_as_after_the_first_frame() {
+    for keys in [b"ab\x7f".as_slice(), b"a\r"] {
+        boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
+    }
     for keys in [b" \x1b[Z".as_slice(), b" \x1b[1;5B", b" \x1b[1;2A"] {
         boot_keys_are_the_session_keys(keys, Typed::BeforeTheQuery);
         boot_keys_are_the_session_keys(keys, Typed::WhileTheProbeWaits);
     }
     boot_keys_are_the_session_keys(b"\x11\x1bi", Typed::WhileTheProbeWaits);
+    // Ctrl+S: as flow control it would stop the terminal's output.
+    boot_keys_are_the_session_keys(b"\x13", Typed::BeforeTheQuery);
     proptest!(
         ProptestConfig {
             cases: 12,
             failure_persistence: None,
             ..ProptestConfig::default()
         },
-        |(keys in typed_bytes())| boot_keys_are_the_session_keys(&keys, Typed::WhileTheProbeWaits)
+        |(keys in typed_bytes(), window in boot_window())| {
+            let keys: Vec<u8> = match window {
+                Typed::BeforeTheQuery => {
+                    keys.into_iter().filter(|b| !SIGNAL_BYTES.contains(b)).collect()
+                }
+                _ => keys,
+            };
+            boot_keys_are_the_session_keys(&keys, window)
+        }
     );
+}
+
+/// How a run of holon-blit ends.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// Ctrl+Q after the first frame.
+    Quit,
+    /// An unknown flag fails the boot.
+    BootError,
+    Panic,
+    Signal(&'static str),
+    /// Ctrl+C typed during the boot.
+    TypedCtrlC,
+}
+
+const ENDINGS: [Ending; 7] = [
+    Ending::Quit,
+    Ending::BootError,
+    Ending::Panic,
+    Ending::Signal("INT"),
+    Ending::Signal("TERM"),
+    Ending::Signal("HUP"),
+    Ending::TypedCtrlC,
+];
+
+/// Boots holon-blit, types `keys` during the boot, ends it by `ending`; the
+/// terminal mode afterwards must be the mode before the start.
+fn the_terminal_gets_its_mode_back(ending: Ending, keys: &[u8]) {
+    let (envs, args): (&[(&str, &str)], &[&str]) = match ending {
+        Ending::BootError => (&[], &["--no-such-flag"]),
+        Ending::Panic => (&[("HOLON_BLIT_PANIC_DURING_BOOT", "1")], &[]),
+        _ => (&[], &[]),
+    };
+    let mut blit = Blit::spawn_with_args(Launcher::ModeRecordingShell, envs, args);
+    match ending {
+        Ending::Quit => {
+            blit.wait_for_log(BOOTING);
+            blit.type_keys(keys);
+            blit.wait_for_terminal(PROTOCOL_QUERY);
+            blit.type_keys(CONFIRMS);
+            blit.wait_for_terminal("^q Exit");
+            blit.type_keys(&[CANCEL, CTRL_Q].concat());
+        }
+        Ending::BootError | Ending::Panic => {}
+        Ending::Signal(name) => {
+            blit.wait_for_log(BOOTING);
+            blit.type_keys(keys);
+            blit.signal(name);
+        }
+        Ending::TypedCtrlC => {
+            blit.wait_for_log(BOOTING);
+            blit.type_keys(&[keys, b"\x03"].concat());
+        }
+    }
+    blit.wait_for_exit(&format!("{ending:?}"));
+    let (before, after) = blit.terminal_modes();
+    assert_eq!(
+        after,
+        before,
+        "holon-blit ended by {ending:?} left the terminal in another mode; log:\n{}",
+        blit.log_text()
+    );
+}
+
+#[test]
+fn every_ending_gives_the_terminal_its_mode_back() {
+    for ending in ENDINGS {
+        the_terminal_gets_its_mode_back(ending, b"");
+    }
+    proptest!(
+        ProptestConfig {
+            cases: 4,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        },
+        |(ending in prop::sample::select(ENDINGS.to_vec()), keys in typed_bytes())| {
+            let keys: Vec<u8> = keys.into_iter().filter(|b| !SIGNAL_BYTES.contains(b)).collect();
+            the_terminal_gets_its_mode_back(ending, &keys)
+        }
+    );
+}
+
+/// A test whose holon-blit does not exit ends at the hang guard; it leaves no
+/// holon-blit behind. A stopped holon-blit stands for a hung one: it does not
+/// end on its own when its terminal goes.
+#[test]
+fn a_hung_run_leaves_no_holon_blit_behind() {
+    for launcher in [Launcher::Exec, Launcher::ModeRecordingShell] {
+        let mut blit = Blit::spawn(launcher, &[]);
+        blit.wait_for_log(BOOTING);
+        let pid = blit.blit_pid();
+        blit.signal("STOP");
+        let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            blit.wait_for_exit_within("nothing that ends it", Duration::ZERO);
+        }));
+        // A killed process is gone once its parent reaped it.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while terminal::is_alive(&pid) {
+            if Instant::now() >= deadline {
+                std::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg(&pid)
+                    .status()
+                    .expect("kill the orphaned holon-blit");
+                panic!("holon-blit {pid} still ran 30 s after its test ended");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(guarded.is_err(), "the hang guard must fail the test");
+    }
 }
 
 /// Without the keyboard protocol, the session's parser drops C0 bytes, so a

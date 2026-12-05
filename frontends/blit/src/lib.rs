@@ -9,6 +9,7 @@
 #![recursion_limit = "256"]
 
 pub mod app_main;
+pub mod boot_tty;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod gfx;

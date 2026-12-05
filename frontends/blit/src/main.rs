@@ -12,6 +12,7 @@ use holon_app::session::first_then;
 use holon_app::stop_signal::StopSignals;
 use holon_blit::app_main::Screen;
 use holon_blit::app_main::TuiState;
+use holon_blit::boot_tty::BootTty;
 use holon_blit::kitty_keys;
 use holon_blit::shell;
 use holon_tui::di::TuiModule;
@@ -19,12 +20,22 @@ use holon_tui::stderr_to_log::StderrToLog;
 
 #[tokio::main]
 async fn main() -> miette::Result<()> {
+    // A stop during boot waits for the boot to finish and then takes the one
+    // shutdown path, so the vault is left as a clean quit leaves it. Installed
+    // first, so no stop signal ends the process in the terminal's boot mode.
+    let stop = StopSignals::install().map_err(|e| miette::miette!("{e:#}"))?;
+    let tty = BootTty::enter().map_err(|e| miette::miette!("{e:#}"))?;
+    let ran = logged(stop).await;
+    first_then(ran, tty.restore()).map_err(|e| miette::miette!("{e:#}"))
+}
+
+async fn logged(stop: StopSignals) -> anyhow::Result<()> {
     // ALLOW(login_keychain_grant_callers): a shipped entry point. This process
     // is a user's installed app, so it may hold the user's credentials, and
     // nothing below reaches the login keychain without the grant.
     holon_secrets::grant_login_keychain();
 
-    let log = shell::log_path("blit.log").map_err(|e| miette::miette!("{e:#}"))?;
+    let log = shell::log_path("blit.log")?;
     // TUI defaults to file logging (stderr/stdout would corrupt the terminal).
     // Override with HOLON_LOG env var if set.
     let _log_guard = if std::env::var("HOLON_LOG").is_ok() {
@@ -34,24 +45,28 @@ async fn main() -> miette::Result<()> {
     };
 
     let stderr = StderrToLog::redirect(&log)
-        .map_err(|e| miette::miette!("pointing stderr at {}: {e}", log.display()))?;
-    let ran = run().await;
+        .map_err(|e| anyhow::anyhow!("pointing stderr at {}: {e}", log.display()))?;
+    let ran = run(stop).await;
     let restored = stderr
         .restore()
         .map_err(|e| anyhow::anyhow!("pointing stderr back at the terminal: {e}"));
-    let result = first_then(ran, restored).map_err(|e| miette::miette!("{e:#}"));
+    let result = first_then(ran, restored);
     // Once the terminal is gone, the log is the only place an error reaches.
     if let Err(e) = &result {
-        tracing::error!("holon-blit exits with an error: {e}");
+        tracing::error!("holon-blit exits with an error: {e:#}");
     }
     result
 }
 
-async fn run() -> anyhow::Result<()> {
+/// Set, the boot panics: the seam of the process test that a panic during the
+/// boot gives the terminal its mode back.
+const PANIC_DURING_BOOT_ENV: &str = "HOLON_BLIT_PANIC_DURING_BOOT";
+
+async fn run(stop: StopSignals) -> anyhow::Result<()> {
+    if std::env::var_os(PANIC_DURING_BOOT_ENV).is_some() {
+        panic!("{PANIC_DURING_BOOT_ENV} is set");
+    }
     let module = shell::module()?;
-    // A stop during boot waits for the boot to finish and then takes the one
-    // shutdown path, so the vault is left as a clean quit leaves it.
-    let stop = StopSignals::install()?;
     run_session(module, stop).await
 }
 

@@ -46,6 +46,10 @@ pub enum Launcher {
     /// The shell ignores SIGHUP and waits for holon-blit, as `nohup` does:
     /// when the terminal dies, holon-blit gets no signal.
     HupIgnoringShell,
+    /// The shell waits for holon-blit and records the terminal mode
+    /// (`stty -g`) before holon-blit starts and after it exits; see
+    /// [`Blit::terminal_modes`].
+    ModeRecordingShell,
 }
 
 pub struct Blit {
@@ -60,6 +64,11 @@ pub struct Blit {
 
 impl Blit {
     pub fn spawn(launcher: Launcher, envs: &[(&str, &str)]) -> Self {
+        Self::spawn_with_args(launcher, envs, &[])
+    }
+
+    /// `args` go after the flags that point holon-blit at its own state.
+    pub fn spawn_with_args(launcher: Launcher, envs: &[(&str, &str)], args: &[&str]) -> Self {
         let vault = tempfile::tempdir().expect("vault dir");
         std::fs::write(vault.path().join("page.org"), PAGE_ORG).expect("write the page");
         let state = tempfile::tempdir().expect("state dir");
@@ -69,6 +78,12 @@ impl Blit {
         let shell = match launcher {
             Launcher::Exec => "stty rows 40 cols 120 && exec \"$0\" \"$@\"",
             Launcher::HupIgnoringShell => "trap '' HUP; stty rows 40 cols 120; \"$0\" \"$@\"",
+            // A Ctrl+C typed on the terminal also reaches the shell; the trap
+            // keeps it waiting for holon-blit, and holon-blit gets the default.
+            Launcher::ModeRecordingShell => {
+                "trap : INT; stty rows 40 cols 120; stty -g > \"$MODE_BEFORE\"; \"$0\" \"$@\"; \
+                 stty -g > \"$MODE_AFTER\""
+            }
         };
         let mcp_port = free_port();
         let mut command = Command::new("script");
@@ -101,6 +116,9 @@ impl Blit {
             .env("HOME", state.path())
             .env("MCP_SERVER_PORT", mcp_port.to_string())
             .env("TERM", "xterm-256color")
+            .env("MODE_BEFORE", state.path().join("mode.before"))
+            .env("MODE_AFTER", state.path().join("mode.after"))
+            .args(args)
             .spawn()
             .expect("spawn holon-blit");
         Self {
@@ -166,9 +184,32 @@ impl Blit {
         }
     }
 
+    /// The terminal mode before holon-blit started and after it exited, as
+    /// `stty -g` prints them; call after [`Blit::wait_for_exit`].
+    pub fn terminal_modes(&self) -> (String, String) {
+        assert!(
+            matches!(self.launcher, Launcher::ModeRecordingShell),
+            "only the mode-recording shell records the terminal mode"
+        );
+        let read = |name: &str| {
+            let path = self._state.path().join(name);
+            std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "the shell recorded no terminal mode at {}: {e}; log:\n{}",
+                    path.display(),
+                    self.log_text()
+                )
+            })
+        };
+        (
+            without_pending_input(&read("mode.before")),
+            without_pending_input(&read("mode.after")),
+        )
+    }
+
     pub fn blit_pid(&self) -> String {
         let mut pids = children_of(&self.process.id().to_string());
-        if let Launcher::HupIgnoringShell = self.launcher {
+        if !matches!(self.launcher, Launcher::Exec) {
             assert_eq!(
                 pids.len(),
                 1,
@@ -205,15 +246,24 @@ impl Blit {
 
     /// `script` exits with its child's status.
     pub fn wait_for_exit(&mut self, cause: &str) -> std::process::ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(180);
+        self.wait_for_exit_within(cause, Duration::from_secs(180))
+    }
+
+    /// A loud hang guard ends the wait after `limit`; the drop of `self` then
+    /// kills holon-blit.
+    pub fn wait_for_exit_within(
+        &mut self,
+        cause: &str,
+        limit: Duration,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + limit;
         loop {
             if let Some(status) = self.process.try_wait().expect("poll script") {
                 return status;
             }
             if Instant::now() >= deadline {
-                self.process.kill().expect("kill the hung script");
                 panic!(
-                    "holon-blit did not exit within 180 s of {cause}; log:\n{}",
+                    "holon-blit did not exit within {limit:?} of {cause}; log:\n{}",
                     self.log_text()
                 );
             }
@@ -285,6 +335,23 @@ impl Drop for Blit {
         self.process.kill().expect("kill script");
         self.process.wait().expect("reap script");
     }
+}
+
+/// The kernel sets PENDIN in the local flags whenever the terminal goes back
+/// to canonical mode, and clears it at the next read; no program sets it.
+fn without_pending_input(mode: &str) -> String {
+    mode.trim_end()
+        .split(':')
+        .map(|field| match field.strip_prefix("lflag=") {
+            Some(hex) => {
+                let flags = libc::tcflag_t::from_str_radix(hex, 16)
+                    .unwrap_or_else(|e| panic!("`stty -g` printed lflag={hex}: {e}"));
+                format!("lflag={:x}", flags & !libc::PENDIN)
+            }
+            None => field.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 pub fn is_alive(pid: &str) -> bool {
@@ -360,7 +427,8 @@ pub const CANCEL: &[u8] = b"\x18";
 
 /// Keys in the encodings a terminal sends without the keyboard protocol,
 /// drawn from the domain of blit's input parser: legacy CSI and SS3 key
-/// sequences with modifiers, C0 bytes, `ESC <char>` and printable text.
+/// sequences with modifiers, C0 bytes, DEL and CR (the bytes a cooked
+/// terminal edits), `ESC <char>` and printable text.
 /// Never bracketed paste (`CSI 200~`): it swallows every later key.
 pub fn typed_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
     use proptest::prelude::*;
@@ -387,6 +455,7 @@ pub fn typed_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
         prop::sample::select(b"ABCDHFPQRS".to_vec()).prop_map(|end| vec![0x1b, b'O', end]);
     let back_tab = Just(b"\x1b[Z".to_vec());
     let c0 = (0u8..0x20).prop_map(|byte| vec![byte]);
+    let line_editing = prop::sample::select(vec![0x7f, b'\r']).prop_map(|byte| vec![byte]);
     let escape_char = (0x20u8..0x7f).prop_map(|byte| vec![0x1b, byte]);
     let text = "[a-zA-Z0-9 é€🙂]{1,4}".prop_map(String::into_bytes);
     prop::collection::vec(
@@ -396,6 +465,7 @@ pub fn typed_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
             ss3_key,
             back_tab,
             c0,
+            line_editing,
             escape_char,
             text
         ],
