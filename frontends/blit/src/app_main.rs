@@ -256,6 +256,17 @@ impl TuiState {
         }
     }
 
+    /// Applies keys typed before the first frame, as a frame applies its
+    /// input.
+    pub fn type_ahead<C: Gfx>(&mut self, inputs: &[Input<i32>], screen: &mut Screen<C>) {
+        for key in inputs.iter().flat_map(keys_of) {
+            if self.handle_key(key) {
+                screen.quit = true;
+                return;
+            }
+        }
+    }
+
     /// Installs the painted frame's regions as the keyboard navigation
     /// registry.
     pub fn after_paint<C: Gfx>(&self, screen: &mut Screen<C>) {

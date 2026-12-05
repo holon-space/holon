@@ -78,7 +78,7 @@ fn a_signal_quits_through_the_session_shutdown(name: &str, after: &str) {
 }
 
 #[test]
-fn ctrl_c_ends_holon_blit_through_the_session_shutdown() {
+fn sigint_ends_holon_blit_through_the_session_shutdown() {
     a_signal_quits_through_the_session_shutdown("INT", BOOTED);
 }
 
@@ -145,4 +145,23 @@ fn mcp_serves_and_a_stderr_write_while_drawing_lands_in_the_log() {
         "a stderr write while holon-blit draws must not reach the terminal"
     );
     assert_shut_down(&blit, status, "SIGTERM");
+}
+
+/// A space typed while holon-blit boots is queued on the terminal before the
+/// keyboard protocol query; it must reach the first frame as the leader key.
+#[test]
+fn a_key_typed_during_boot_reaches_the_first_frame() {
+    let mut blit = Blit::spawn(Launcher::Exec, &[]);
+    blit.type_keys(b" ");
+    blit.wait_for_terminal(PROTOCOL_QUERY);
+    blit.type_keys(CONFIRMS);
+    blit.wait_for_terminal("^q Exit");
+    blit.type_keys(CTRL_Q);
+    let status = blit.wait_for_exit("Ctrl+Q after a key typed during boot");
+    assert_shut_down(&blit, status, "Ctrl+Q");
+    assert!(
+        blit.terminal_text().contains("Leader"),
+        "the space typed during boot never reached a frame (no leader status); terminal:\n{}",
+        blit.terminal_text()
+    );
 }

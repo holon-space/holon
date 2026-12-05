@@ -20,9 +20,11 @@ terminal frontend logs to `~/.config/holon/blit.log`.
 
 blit reads Ctrl and Alt chords only through the kitty keyboard protocol. At
 start, holon-blit asks the terminal whether it speaks the protocol. When the
-terminal does not confirm it, the status bar shows a note: Ctrl/Alt keys
-(Ctrl+Q quits) do not arrive. Use a terminal with the protocol (kitty,
-WezTerm, Ghostty, foot, iTerm2 with the option on), or quit with Ctrl+C.
+terminal does not confirm it, the status bar shows a note: Ctrl/Alt keys do
+not arrive, so Ctrl+Q does not quit. On such a terminal no typed key quits,
+not even Ctrl+C (raw mode makes it a plain byte): close the terminal or send
+SIGINT (`kill -INT <pid>`). Use a terminal with the protocol (kitty, WezTerm,
+Ghostty, foot, iTerm2 with the option on).
 
 ## Desktop window gaps
 
