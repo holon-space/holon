@@ -9,8 +9,10 @@ use std::os::fd::AsRawFd;
 
 use anyhow::Context;
 
-/// The input side of raw mode. ISIG stays, so Ctrl+C and Ctrl+Z still stop a
-/// hung boot; IXON goes too, since it eats Ctrl+S and Ctrl+Q.
+/// The input side of raw mode. ISIG stays: Ctrl+C typed during the boot asks
+/// for a stop after the boot ends, Ctrl+\ ends a hung boot and Ctrl+Z suspends
+/// it (full raw mode would make both data). IXON goes, since it eats Ctrl+S and
+/// Ctrl+Q.
 pub fn input_raw(mut mode: libc::termios) -> libc::termios {
     mode.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
     mode.c_iflag &= !(libc::ICRNL | libc::IXON);

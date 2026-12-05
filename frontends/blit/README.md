@@ -35,10 +35,12 @@ echo), and the keyboard protocol question hands the keys it reads to blit's
 parser. A quit, a start error, a panic and a stop signal (SIGINT, SIGTERM,
 SIGHUP) give the terminal its mode back. Known limits:
 
-- Ctrl+C, Ctrl+\ and Ctrl+Z typed during start are signals (a hung start
-  can still be stopped); after the first frame they are keys. Ctrl+\ ends
-  holon-blit and Ctrl+Z stops it with the terminal in the start mode (no
-  echo); `stty sane` gives the shell its mode back.
+- Ctrl+C, Ctrl+\ and Ctrl+Z typed during start are signals; after the first
+  frame they are keys. Ctrl+C asks for a stop that happens after the start
+  ends, through the normal shutdown; it does not end a hung start. Ctrl+\
+  ends holon-blit, also a hung start, and Ctrl+Z stops it, both with the
+  terminal in the start mode (no echo); `stty sane` gives the shell its mode
+  back.
 - Keys typed before holon-blit starts belong to the shell that starts it.
 - The first frame handles the keys typed during start before anything is on
   screen, so keys that act on a row (arrows, Tab, Enter, the leader chords)
