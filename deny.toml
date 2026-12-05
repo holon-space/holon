@@ -92,6 +92,7 @@ exceptions = [
     { crate = "holon-api", allow = ["FSL-1.1-ALv2"] },
     { crate = "holon-app", allow = ["FSL-1.1-ALv2"] },
     { crate = "holon-architecture-tests", allow = ["FSL-1.1-ALv2"] },
+    { crate = "holon-blit", allow = ["FSL-1.1-ALv2"] },
     { crate = "holon-block-roundtrip-testing", allow = ["FSL-1.1-ALv2"] },
     { crate = "holon-capability", allow = ["FSL-1.1-ALv2"] },
     { crate = "holon-conditions", allow = ["FSL-1.1-ALv2"] },

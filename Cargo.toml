@@ -54,6 +54,7 @@ members = [
   "crates/holon-architecture-tests",
   "crates/petri-net",
   "frontends/tui",
+  "frontends/blit",
   "frontends/mcp",
   "frontends/gpui",
   "tools",
@@ -280,6 +281,15 @@ fluxdi = { git = "https://github.com/holon-space/fluxdi", branch = "dev", featur
   "eager-resolution",
 ] }
 r3bl_tui = { git = "https://github.com/nightscape/r3bl-open-core.git", branch = "main" }
+blit = { package = "blit-ui", git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-widget = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-tui = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-desktop = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31", default-features = false }
+blit-gui = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-gui-widget = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-text-parley = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-cpu = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-profile = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
 
 # === Internal crates ===
 holon = { path = "crates/holon" }
