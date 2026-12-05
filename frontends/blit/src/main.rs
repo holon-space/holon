@@ -115,8 +115,9 @@ fn draw_until_quit(
 ) -> anyhow::Result<()> {
     // The probe must run before the session enables the protocol and reads the
     // tty.
-    let confirmed = kitty_keys::probe(Duration::from_millis(500))?;
-    state.status_message = kitty_keys::startup_status(confirmed).to_string();
+    let answer = kitty_keys::probe(Duration::from_millis(500))?;
+    state.status_message =
+        kitty_keys::startup_status(answer.reply == kitty_keys::Reply::Confirmed).to_string();
     let mut session = Session::<TuiContext>::new().context("opening the terminal")?;
     let wake_handle = session.wake_handle();
     waker
@@ -125,7 +126,8 @@ fn draw_until_quit(
     state.wake = Arc::new(move || wake_handle.wake());
     let mut context = TuiContext::default();
     let mut screen = Screen::<TuiContext>::default();
-    while !stopping.load(Ordering::SeqCst) {
+    state.type_ahead(&kitty_keys::legacy_inputs(&answer.typed), &mut screen);
+    while !stopping.load(Ordering::SeqCst) && !screen.quit() {
         let open = session
             .pump(&mut context, |ui| state.build(ui, &mut screen))
             .context("drawing a frame")?;

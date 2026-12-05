@@ -30,9 +30,12 @@ use holon_blit::app_main::NO_FOCUS;
 use holon_blit::app_main::TuiState;
 use holon_blit::input_pump::setup_interaction_pump;
 use holon_blit::render::RenderRegistry;
+use holon_blit::render::SelectableKind;
 use holon_frontend::FrontendSession;
 use holon_frontend::ReactiveViewModel;
+use holon_frontend::editor_view_model::EditorViewModel;
 use holon_frontend::geometry::GeometryProvider;
+use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::user_driver::UserDriver;
 use holon_integration_tests::pbt::E2ETransition;
@@ -112,6 +115,7 @@ pub fn run(label: &'static str) {
     let leader_pending: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let render_seq: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let render_notify: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
+    let last_input: Arc<Mutex<Input<i32>>> = Arc::new(Mutex::new(Input::None));
     let (input_tx, input_rx) = tokio::sync::mpsc::channel::<Input<i32>>(64);
     let (wake_tx, wake_rx) = std::sync::mpsc::channel::<Wake>();
     let probe_tx = wake_tx.clone();
@@ -158,6 +162,7 @@ pub fn run(label: &'static str) {
         let screenshot = screenshot.clone();
         let render_seq = render_seq.clone();
         let render_notify = render_notify.clone();
+        let last_input = last_input.clone();
         std::thread::Builder::new()
             .name("blit-headless-frames".into())
             .spawn(move || {
@@ -173,6 +178,7 @@ pub fn run(label: &'static str) {
                     input_rx,
                     render_seq,
                     render_notify,
+                    last_input,
                 )
             })
             .expect("spawning the headless frame thread");
@@ -211,6 +217,7 @@ pub fn run(label: &'static str) {
         render_notify.clone(),
         interaction_tx,
     ));
+    let run_engine = reactive.clone();
     let geometry_box: Box<dyn GeometryProvider> = Box::new(geometry.clone());
     // Settle handle (engine + frontend) captured before `bundle.caps` is moved,
     // so the per-apply settle converges CDC + Loro + org like the headless
@@ -335,6 +342,18 @@ pub fn run(label: &'static str) {
         assert_no_supported_placeholder(&screen);
         check_cached_frame(&probe_tx);
     }
+    type_one_text_run(
+        &run_engine,
+        &TextRunPlumbing {
+            input_tx: &input_tx,
+            last_registry: &last_registry,
+            edit_state: &edit_state,
+            last_input: &last_input,
+            render_notify: &render_notify,
+        },
+        &mut sampler,
+        label,
+    );
     eprintln!(
         "[{label}] PASS — {} windowed step(s) GREEN over the blit composed SUT (full catalog every \
          tick)",
@@ -356,6 +375,152 @@ const FIXED_PREFIX: &[&str] = &[
     r#"{"NavigateFocus": {"region": "main", "block_id": "block:archive"}}"#,
     r#"{"ExternalLineEdit": {"doc": "block:archive", "edit": {"DeleteLine": {"block": "block:archive-0", "disk_text": "archived 0"}}}}"#,
 ];
+
+/// What the text-run step needs from the frame loop.
+struct TextRunPlumbing<'a> {
+    input_tx: &'a tokio::sync::mpsc::Sender<Input<i32>>,
+    last_registry: &'a Arc<Mutex<RenderRegistry>>,
+    edit_state: &'a Arc<Mutex<Option<EditState>>>,
+    last_input: &'a Arc<Mutex<Input<i32>>>,
+    render_notify: &'a Arc<tokio::sync::Notify>,
+}
+
+/// Opens edit mode on a shown block, moves the cursor to a drawn place and
+/// types a drawn text as ONE `Input::Text` run, longer than blit's key buffer
+/// and of mixed widths, through the frame loop's `TuiState::build`. The edit
+/// buffer must hold the run at the cursor. Runs after the sequence: the edit
+/// is not in the reference model.
+///
+/// Edit mode opens as Enter opens it, without the key: the rows shown at the
+/// end may register no `editable_text` (the archive rows do not), and Enter
+/// opens nothing on such a row.
+fn type_one_text_run(
+    engine: &Arc<ReactiveEngine>,
+    plumbing: &TextRunPlumbing<'_>,
+    sampler: &mut TestRunner,
+    label: &str,
+) {
+    let blocks: Vec<String> = plumbing
+        .last_registry
+        .lock()
+        .unwrap()
+        .selectables
+        .iter()
+        .filter(|s| s.kind == SelectableKind::Block)
+        .map(|s| s.entity_id.clone())
+        .collect();
+    let field = "content".to_string();
+    let mut refused = Vec::new();
+    let (target, cell) = blocks
+        .iter()
+        .find_map(|id| {
+            // ALLOW(entity_uri_from_raw): a registry row id is a raw string.
+            let uri = holon_api::EntityUri::from_raw(id);
+            match engine.editable_text(&uri, &field) {
+                Ok(cell) => Some((id.clone(), cell)),
+                Err(e) => {
+                    refused.push(format!("{id}: {e:#}"));
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!("[{label}] text run: no shown block has an editable text: {refused:?}")
+        });
+    let mut vm = EditorViewModel::new(
+        Vec::new(),
+        Vec::new(),
+        std::collections::HashMap::new(),
+        field.clone(),
+        cell.current(),
+    );
+    vm.attach_cell(cell);
+    let before = vm.current_text().expect("the edit buffer has a text");
+    *plumbing.edit_state.lock().unwrap() = Some(EditState {
+        block_id: target.clone(),
+        field,
+        cursor: before.len(),
+        vm,
+    });
+    let run = "[a-zA-Z0-9é€🙂 .,]{33,80}"
+        .new_tree(sampler)
+        .expect("draw a text run")
+        .current();
+    let cursor_chars = (0..=before.chars().count())
+        .new_tree(sampler)
+        .expect("draw a cursor")
+        .current();
+    let mut inputs = vec![Input::Key(blit::input::KeyInput::new(
+        blit::input::Key::Home,
+    ))];
+    inputs.extend(
+        std::iter::repeat_n(blit::input::Key::ArrowRight, cursor_chars)
+            .map(|key| Input::Key(blit::input::KeyInput::new(key))),
+    );
+    let typed = Input::Text(run.clone());
+    inputs.push(typed.clone());
+    for input in inputs {
+        plumbing
+            .input_tx
+            .blocking_send(input)
+            .expect("the frame loop takes inputs");
+    }
+    // Inputs are drawn in order, so the run's frame comes after the moves.
+    wait_for_render(plumbing.render_notify, || {
+        *plumbing.last_input.lock().unwrap() == typed
+    });
+    let split = before
+        .char_indices()
+        .nth(cursor_chars)
+        .map_or(before.len(), |(i, _)| i);
+    let want = format!("{}{run}{}", &before[..split], &before[split..]);
+    assert_eq!(
+        edit_buffer(plumbing.edit_state),
+        want,
+        "[{label}] a text run typed at char {cursor_chars} of {before:?} did not land whole at the \
+         cursor"
+    );
+    eprintln!(
+        "[{label}] text run of {} bytes landed whole at char {cursor_chars} of {target}",
+        run.len()
+    );
+}
+
+fn edit_buffer(edit_state: &Mutex<Option<EditState>>) -> String {
+    edit_state
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("edit mode stays open while the run is typed")
+        .vm
+        .current_text()
+        .expect("the edit buffer has a text")
+}
+
+/// Waits for frames until `done` holds; the deadline is only a hang guard.
+fn wait_for_render(notify: &tokio::sync::Notify, done: impl Fn() -> bool) {
+    // ALLOW(physical_time): a loud hang guard of a test wait
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime for the render wait");
+    rt.block_on(async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if done() {
+                return;
+            }
+            // ALLOW(physical_time): a loud hang guard of a test wait
+            let left = deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(left, notified)
+                .await
+                .expect("no frame reached the awaited state within the hang guard");
+        }
+    });
+}
 
 /// One wake of the headless frame loop.
 enum Wake {
@@ -413,6 +578,7 @@ fn run_headless_frames(
     mut input_rx: tokio::sync::mpsc::Receiver<Input<i32>>,
     render_seq: Arc<AtomicU64>,
     render_notify: Arc<tokio::sync::Notify>,
+    last_input: Arc<Mutex<Input<i32>>>,
 ) {
     let model_tx = wake_tx.clone();
     launch_ctx.runtime_handle.spawn(async move {
@@ -444,6 +610,7 @@ fn run_headless_frames(
     // as the holon-tui runner's unclipped rows were.
     let mut screen = HeadlessScreen::new(80, 200);
     let mut input = Input::None;
+    let mut from_input = false;
     let mut woken: Option<Instant> = None;
     let mut held: Option<Wake> = None;
     let mut probe: Option<std::sync::mpsc::Sender<(String, String)>> = None;
@@ -451,6 +618,7 @@ fn run_headless_frames(
         let started = Instant::now();
         let cpu_started = thread_cpu_ms();
         let interprets_before = screen.live_block_interprets();
+        let applied = from_input.then(|| input.clone());
         screen.frame(&mut state, input);
         let frame_ms = started.elapsed().as_secs_f64() * 1000.0;
         let cpu_ms = thread_cpu_ms() - cpu_started;
@@ -477,6 +645,9 @@ fn run_headless_frames(
         }
         *screenshot.lock().unwrap() = screen.plain_text();
         render_seq.fetch_add(1, Ordering::Release);
+        if let Some(applied) = applied {
+            *last_input.lock().unwrap() = applied;
+        }
         render_notify.notify_waiters();
         let next = match held.take() {
             Some(wake) => wake,
@@ -485,6 +656,7 @@ fn run_headless_frames(
                 Err(_) => return,
             },
         };
+        from_input = matches!(next, Wake::Input(_));
         input = match next {
             Wake::Model(at) => {
                 // Model wakes queued behind a slow frame ask for one frame of
