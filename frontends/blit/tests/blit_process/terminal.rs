@@ -26,6 +26,7 @@ pub const DOES_NOT_CONFIRM: &[u8] = b"\x1b[?62c";
 /// Kitty-encoded chords.
 pub const CTRL_Q: &[u8] = b"\x1b[113;5u";
 pub const ALT_I: &[u8] = b"\x1b[105;3u";
+pub const CTRL_T: &[u8] = b"\x1b[116;5u";
 /// The last sequence blit writes when it gives the terminal back: leave the
 /// alternate screen.
 pub const TERMINAL_RESTORED: &str = "\x1b[?1049l";
@@ -351,4 +352,64 @@ fn post(port: u16, session: Option<&str>, body: &str) -> String {
         .read_to_string(&mut response)
         .expect("read the MCP response");
     response
+}
+
+/// Cancel: brings blit's input parser back to its ground state from every
+/// state [`typed_bytes`] can leave it in, so a following key parses whole.
+pub const CANCEL: &[u8] = b"\x18";
+
+/// Keys in the encodings a terminal sends without the keyboard protocol,
+/// drawn from the domain of blit's input parser: legacy CSI and SS3 key
+/// sequences with modifiers, C0 bytes, `ESC <char>` and printable text.
+/// Never bracketed paste (`CSI 200~`): it swallows every later key.
+pub fn typed_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+    use proptest::prelude::*;
+    let modifier = prop::option::of(2u8..=8);
+    let letter_key = (
+        prop::sample::select(b"ABCDHFPQRS".to_vec()),
+        modifier.clone(),
+    )
+        .prop_map(|(end, modifier)| match modifier {
+            Some(m) => format!("\x1b[1;{m}{}", end as char).into_bytes(),
+            None => format!("\x1b[{}", end as char).into_bytes(),
+        });
+    let tilde_key = (
+        prop::sample::select(vec![
+            1u8, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24,
+        ]),
+        modifier,
+    )
+        .prop_map(|(code, modifier)| match modifier {
+            Some(m) => format!("\x1b[{code};{m}~").into_bytes(),
+            None => format!("\x1b[{code}~").into_bytes(),
+        });
+    let ss3_key =
+        prop::sample::select(b"ABCDHFPQRS".to_vec()).prop_map(|end| vec![0x1b, b'O', end]);
+    let back_tab = Just(b"\x1b[Z".to_vec());
+    let c0 = (0u8..0x20).prop_map(|byte| vec![byte]);
+    let escape_char = (0x20u8..0x7f).prop_map(|byte| vec![0x1b, byte]);
+    let text = "[a-zA-Z0-9 é€🙂]{1,4}".prop_map(String::into_bytes);
+    prop::collection::vec(
+        prop_oneof![
+            letter_key,
+            tilde_key,
+            ss3_key,
+            back_tab,
+            c0,
+            escape_char,
+            text
+        ],
+        1..8,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+impl Blit {
+    /// The keys the app handled, in order, from its `HOLON_DEBUG_KEYS` trace.
+    pub fn handled_keys(&self) -> Vec<String> {
+        self.log_text()
+            .lines()
+            .filter_map(|line| line.find("[key] ").map(|at| line[at..].to_string()))
+            .collect()
+    }
 }

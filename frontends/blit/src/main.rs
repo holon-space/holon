@@ -118,7 +118,10 @@ fn draw_until_quit(
     let answer = kitty_keys::probe(Duration::from_millis(500))?;
     state.status_message =
         kitty_keys::startup_status(answer.reply == kitty_keys::Reply::Confirmed).to_string();
-    let mut session = Session::<TuiContext>::new().context("opening the terminal")?;
+    // Keys typed while the probe waited go to the session's parser first, so
+    // they mean what they mean in the session.
+    let mut session =
+        Session::<TuiContext>::with_input(&answer.typed).context("opening the terminal")?;
     let wake_handle = session.wake_handle();
     waker
         .set(wake_handle.clone())
@@ -126,8 +129,7 @@ fn draw_until_quit(
     state.wake = Arc::new(move || wake_handle.wake());
     let mut context = TuiContext::default();
     let mut screen = Screen::<TuiContext>::default();
-    state.type_ahead(&kitty_keys::legacy_inputs(&answer.typed), &mut screen);
-    while !stopping.load(Ordering::SeqCst) && !screen.quit() {
+    while !stopping.load(Ordering::SeqCst) {
         let open = session
             .pump(&mut context, |ui| state.build(ui, &mut screen))
             .context("drawing a frame")?;

@@ -1319,7 +1319,7 @@ dependencies = [
 [[package]]
 name = "blit-cpu"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-gui",
  "blit-ui",
@@ -1332,7 +1332,7 @@ dependencies = [
 [[package]]
 name = "blit-desktop"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-cpu",
  "blit-executor",
@@ -1350,7 +1350,7 @@ dependencies = [
 [[package]]
 name = "blit-executor"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-util",
 ]
@@ -1358,7 +1358,7 @@ dependencies = [
 [[package]]
 name = "blit-gui"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-ui",
  "hashbrown 0.17.1",
@@ -1368,7 +1368,7 @@ dependencies = [
 [[package]]
 name = "blit-gui-widget"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-gui",
  "blit-ui",
@@ -1378,12 +1378,12 @@ dependencies = [
 [[package]]
 name = "blit-profile"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 
 [[package]]
 name = "blit-text-parley"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-gui",
  "blit-ui",
@@ -1395,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "blit-tui"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-profile",
  "blit-ui",
@@ -1410,12 +1410,12 @@ dependencies = [
 [[package]]
 name = "blit-ui"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 
 [[package]]
 name = "blit-util"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -1423,7 +1423,7 @@ dependencies = [
 [[package]]
 name = "blit-widget"
 version = "0.1.0"
-source = "git+https://github.com/nicoburniske/blit?rev=c81f84e89c3511b162d117be069a70fb324b9870#c81f84e89c3511b162d117be069a70fb324b9870"
+source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
 dependencies = [
  "blit-ui",
  "libm",

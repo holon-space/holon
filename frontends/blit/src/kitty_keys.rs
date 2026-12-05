@@ -9,10 +9,6 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use anyhow::Context;
-use blit::input::Input;
-use blit::input::Key;
-use blit::input::KeyInput;
-use blit::input::Modifiers;
 
 /// Shown in the status bar at start when the terminal did not confirm the
 /// protocol.
@@ -85,81 +81,6 @@ pub fn classify(bytes: &[u8]) -> Classified {
     Classified {
         reply: Reply::Incomplete,
         typed,
-    }
-}
-
-/// Turns keys typed before the session opened, in the legacy encoding the
-/// terminal sends without the protocol, into inputs. A sequence this does not
-/// know is logged and dropped.
-pub fn legacy_inputs(bytes: &[u8]) -> Vec<Input<i32>> {
-    let key = |key| Input::Key(KeyInput::new(key));
-    let mut inputs = Vec::new();
-    let mut text = String::new();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let (input, used) = match rest {
-            [b'\x1b', b'[' | b'O', b'A', ..] => (key(Key::ArrowUp), 3),
-            [b'\x1b', b'[' | b'O', b'B', ..] => (key(Key::ArrowDown), 3),
-            [b'\x1b', b'[' | b'O', b'C', ..] => (key(Key::ArrowRight), 3),
-            [b'\x1b', b'[' | b'O', b'D', ..] => (key(Key::ArrowLeft), 3),
-            [b'\x1b', b'[' | b'O', b'H', ..] => (key(Key::Home), 3),
-            [b'\x1b', b'[' | b'O', b'F', ..] => (key(Key::End), 3),
-            [b'\x1b', b'[', b'3', b'~', ..] => (key(Key::Delete), 4),
-            [b'\x1b', b'[' | b'O', ..] => {
-                let end = rest[2..]
-                    .iter()
-                    .position(|b| (0x40..=0x7e).contains(b))
-                    .map_or(rest.len(), |i| i + 3);
-                tracing::warn!(
-                    "dropping an unknown key sequence typed before the session: {:?}",
-                    String::from_utf8_lossy(&rest[..end])
-                );
-                (Input::None, end)
-            }
-            [b'\x1b', ..] => (key(Key::Escape), 1),
-            [b'\r', ..] => (key(Key::Enter), 1),
-            [b'\t', ..] => (key(Key::Tab), 1),
-            [0x7f, ..] => (key(Key::Backspace), 1),
-            [c @ 0x01..=0x1a, ..] => (
-                Input::Key(KeyInput {
-                    modifiers: Modifiers::CONTROL,
-                    ..KeyInput::new(Key::Character(char::from(c + b'a' - 1)))
-                }),
-                1,
-            ),
-            _ => {
-                let len = utf8_len(rest[0]).min(rest.len());
-                match std::str::from_utf8(&rest[..len]) {
-                    Ok(s) => text.push_str(s),
-                    Err(e) => tracing::warn!(
-                        "dropping a byte typed before the session that is no UTF-8: {:?} ({e})",
-                        &rest[..len]
-                    ),
-                }
-                rest = &rest[len.max(1)..];
-                continue;
-            }
-        };
-        if !text.is_empty() {
-            inputs.push(Input::Text(std::mem::take(&mut text)));
-        }
-        if !matches!(input, Input::None) {
-            inputs.push(input);
-        }
-        rest = &rest[used..];
-    }
-    if !text.is_empty() {
-        inputs.push(Input::Text(text));
-    }
-    inputs
-}
-
-fn utf8_len(first: u8) -> usize {
-    match first.leading_ones() {
-        2 => 2,
-        3 => 3,
-        4 => 4,
-        _ => 1,
     }
 }
 
@@ -274,63 +195,27 @@ impl RawMode {
 
 #[cfg(test)]
 mod tests {
-    use blit::input::Input;
-    use blit::input::Key;
-    use blit::input::KeyInput;
-    use blit::input::Modifiers;
     use proptest::prelude::*;
 
     use super::Reply;
     use super::classify;
-    use super::legacy_inputs;
 
-    /// One key typed before the session opened: its legacy bytes and the
-    /// input it stands for (`Err` for a character of a text run).
-    fn typed_key() -> impl Strategy<Value = (Vec<u8>, Result<Input<i32>, char>)> {
-        let key = |bytes: &[u8], key| (bytes.to_vec(), Ok(Input::Key(KeyInput::new(key))));
-        let ctrl_q = Input::Key(KeyInput {
-            modifiers: Modifiers::CONTROL,
-            ..KeyInput::new(Key::Character('q'))
-        });
-        let special = vec![
-            key(b"\x1b[A", Key::ArrowUp),
-            key(b"\x1bOB", Key::ArrowDown),
-            key(b"\x1b[C", Key::ArrowRight),
-            key(b"\x1bOD", Key::ArrowLeft),
-            key(b"\x1b[H", Key::Home),
-            key(b"\x1bOF", Key::End),
-            key(b"\x1b[3~", Key::Delete),
-            key(b"\x1b", Key::Escape),
-            key(b"\r", Key::Enter),
-            key(b"\t", Key::Tab),
-            key(b"\x7f", Key::Backspace),
-            (b"\x11".to_vec(), Ok(ctrl_q)),
-        ];
-        prop_oneof![
-            1 => "[a-zé€🙂 ]".prop_map(|c: String| {
-                let char = c.chars().next().unwrap();
-                (c.into_bytes(), Err(char))
-            }),
-            1 => prop::sample::select(special),
-        ]
-    }
-
-    /// Keys typed early, in legacy encoding: their bytes and their inputs,
-    /// with neighbouring characters merged into one text run as blit does.
-    fn noise() -> impl Strategy<Value = (Vec<u8>, Vec<Input<i32>>)> {
-        prop::collection::vec(typed_key(), 0..6).prop_map(|keys| {
-            let mut bytes = Vec::new();
-            let mut inputs: Vec<Input<i32>> = Vec::new();
-            for (b, input) in keys {
-                bytes.extend(b);
-                match (input, inputs.last_mut()) {
-                    (Err(c), Some(Input::Text(run))) => run.push(c),
-                    (Err(c), _) => inputs.push(Input::Text(c.to_string())),
-                    (Ok(input), _) => inputs.push(input),
-                }
-            }
-            (bytes, inputs)
-        })
+    /// Bytes typed early: printable text, legacy key sequences and C0 bytes.
+    fn noise() -> impl Strategy<Value = Vec<u8>> {
+        let key = prop::sample::select(vec![
+            b"\x1b[A".to_vec(),
+            b"\x1bOB".to_vec(),
+            b"\x1b[Z".to_vec(),
+            b"\x1b[1;5B".to_vec(),
+            b"\x1b[3~".to_vec(),
+            b"\x1bi".to_vec(),
+            b"\x1b".to_vec(),
+            b"\r".to_vec(),
+            b"\x11".to_vec(),
+            b"\x7f".to_vec(),
+        ]);
+        let text = "[a-zé€🙂 ]".prop_map(String::into_bytes);
+        prop::collection::vec(prop_oneof![key, text], 0..6).prop_map(|parts| parts.concat())
     }
 
     fn device_attributes() -> impl Strategy<Value = Vec<u8>> {
@@ -350,18 +235,16 @@ mod tests {
             device_attributes(),
             noise(),
         )
-            .prop_map(
-                |((before, _), flags, (between, _), attributes, (after, _))| {
-                    let mut bytes = before.clone();
-                    if let Some(flags) = flags {
-                        bytes.extend(format!("\x1b[?{flags}u").into_bytes());
-                    }
-                    bytes.extend(&between);
-                    bytes.extend(attributes);
-                    bytes.extend(&after);
-                    (bytes, flags.is_some(), [before, between, after].concat())
-                },
-            )
+            .prop_map(|(before, flags, between, attributes, after)| {
+                let mut bytes = before.clone();
+                if let Some(flags) = flags {
+                    bytes.extend(format!("\x1b[?{flags}u").into_bytes());
+                }
+                bytes.extend(&between);
+                bytes.extend(attributes);
+                bytes.extend(&after);
+                (bytes, flags.is_some(), [before, between, after].concat())
+            })
     }
 
     fn check(bytes: &[u8], confirms: bool, typed: &[u8]) {
@@ -406,11 +289,6 @@ mod tests {
             (bytes, confirms, typed) in reply()
         ) {
             check(&bytes, confirms, &typed);
-        }
-
-        #[test]
-        fn typed_keys_decode_to_their_inputs((bytes, inputs) in noise()) {
-            prop_assert_eq!(legacy_inputs(&bytes), inputs);
         }
     }
 }

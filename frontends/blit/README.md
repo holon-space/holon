@@ -3,7 +3,9 @@
 A Holon frontend on [blit](https://github.com/nicoburniske/blit), beside the
 holon-tui terminal frontend in `frontends/tui`. One renderer (`src/render`) builds
 the view model through the `Gfx` adapter (`src/gfx.rs`), so the terminal and
-the desktop window draw the same widgets.
+the desktop window draw the same widgets. blit comes from the fork
+[holon-space/blit](https://github.com/holon-space/blit), which adds
+`Session::with_input` (keys typed before the session opened).
 
 ## Binaries
 
@@ -25,6 +27,13 @@ not arrive, so Ctrl+Q does not quit. On such a terminal no typed key quits,
 not even Ctrl+C (raw mode makes it a plain byte): close the terminal or send
 SIGINT (`kill -INT <pid>`). Use a terminal with the protocol (kitty, WezTerm,
 Ghostty, foot, iTerm2 with the option on).
+
+This holds for keys typed during start too. The protocol question reads keys
+typed while it waits off the terminal; holon-blit hands them to blit's
+session, whose parser reads them before anything else from the terminal, so
+they mean what they mean later. One limit: the first frame handles them
+before anything is on screen, so keys that act on a row (arrows, Tab, Enter,
+the leader chords) do nothing then.
 
 ## Desktop window gaps
 
