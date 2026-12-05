@@ -443,6 +443,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `snapshot-boot-template-of-another-key-refusal`
 - `span-probe-budget-count-off-by-one-load`
 - `span-trace-block-mirror-apply-unparented-under-load`
+- `split-block-children-order-reversed`
 - `split-doc-root-setup-org-sync-under-load`
 - `split-overtakes-held-set-field`
 - `splitblock-caret-past-dense-projection-content`
