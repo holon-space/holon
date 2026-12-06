@@ -129,6 +129,7 @@ pub enum ClearingEvent {
     DerivedFieldEval,
     AcceptRemoval,
     RewriteFromStore,
+    GoHome,
 }
 
 /// The named moment that clears a condition.
@@ -1100,6 +1101,15 @@ const DEVICE_KEY_REPLACED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const HOME_NOT_SET: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Home is not set",
+    icons::WARN,
+    ConditionPlacement::Banner,
+    AllClear::NextSuccessOf(ClearingEvent::GoHome),
+    &[],
+);
+
 impl ConditionKind {
     /// This kind's profile. Total, like
     /// [`condition_kind`](ConditionKind::condition_kind): a new variant cannot
@@ -1198,6 +1208,7 @@ impl ConditionKind {
             Self::DeviceKeyCorrupt { .. } => DEVICE_KEY_CORRUPT,
             Self::DeviceKeyUnavailable { .. } => DEVICE_KEY_UNAVAILABLE,
             Self::DeviceKeyReplaced { .. } => DEVICE_KEY_REPLACED,
+            Self::HomeNotSet { .. } => HOME_NOT_SET,
         }
     }
 }

@@ -93,9 +93,6 @@ tools:
     entity: todoist_tasks
     effect: idempotent            # completing an already-set task is a no-op
     affected_fields: [completed]
-    triggered_by:
-      - from: completed
-        provides: [ids]
     # DEPRECATED and IGNORED: syntax-checked at load, then unused. Guards are
     # relational (ADR 0031 P6=A); this is parameter-shaped. Add no new ones.
     precondition: "completed == false"

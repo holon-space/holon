@@ -68,28 +68,27 @@ impl OperationProvider for SqlOperationProvider {
                 display_name: "Set Field".to_string(),
                 description: format!("Set a field on {}", self.entity_short_name),
                 required_params: vec![
-                    holon_api::OperationParam {
-                        name: "id".to_string(),
-                        type_hint: holon_api::TypeHint::EntityId {
+                    holon_api::OperationParam::from_hint(
+                        "id".to_string(),
+                        holon_api::TypeHint::EntityId {
                             entity_name: self.entity_name.clone(),
                         },
-                        description: "Entity ID".to_string(),
-                    },
-                    holon_api::OperationParam {
-                        name: "field".to_string(),
-                        type_hint: holon_api::TypeHint::String,
-                        description: "Field name".to_string(),
-                    },
-                    holon_api::OperationParam {
-                        name: "value".to_string(),
-                        type_hint: holon_api::TypeHint::String,
-                        description: "Field value".to_string(),
-                    },
+                        "Entity ID".to_string(),
+                    ),
+                    holon_api::OperationParam::from_hint(
+                        "field".to_string(),
+                        holon_api::TypeHint::String,
+                        "Field name".to_string(),
+                    ),
+                    holon_api::OperationParam::from_hint(
+                        "value".to_string(),
+                        holon_api::TypeHint::String,
+                        "Field value".to_string(),
+                    ),
                 ],
                 optional_params: vec![],
                 id_column: "id".to_string(),
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::NotListed {
@@ -111,7 +110,6 @@ impl OperationProvider for SqlOperationProvider {
                 required_params: vec![],
                 optional_params: vec![],
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::NotListed {
@@ -129,17 +127,16 @@ impl OperationProvider for SqlOperationProvider {
                 name: "delete".to_string(),
                 display_name: "Delete".to_string(),
                 description: format!("Delete {}", self.entity_short_name),
-                required_params: vec![holon_api::OperationParam {
-                    name: "id".to_string(),
-                    type_hint: holon_api::TypeHint::EntityId {
+                required_params: vec![holon_api::OperationParam::from_hint(
+                    "id".to_string(),
+                    holon_api::TypeHint::EntityId {
                         entity_name: self.entity_name.clone(),
                     },
-                    description: "Entity ID".to_string(),
-                }],
+                    "Entity ID".to_string(),
+                )],
                 optional_params: vec![],
                 id_column: "id".to_string(),
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::Listed {

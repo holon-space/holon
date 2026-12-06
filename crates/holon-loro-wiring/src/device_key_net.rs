@@ -450,7 +450,6 @@ fn descriptor(op: OpId, display_name: &str, description: &str) -> OperationDescr
         required_params: vec![],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         // Reached from the condition's remedy slot, never from a block menu.
         menu_exposure: holon_api::MenuExposure::NotListed {

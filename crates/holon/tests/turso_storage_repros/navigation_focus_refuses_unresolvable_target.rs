@@ -103,7 +103,10 @@ async fn focus_refuses_a_target_that_names_no_block() {
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     // Control: a real block focuses fine.
     focus(&provider, "block:real-page")
@@ -154,7 +157,10 @@ async fn focus_with_no_block_id_is_still_accepted() {
     let (cdc_tx, _cdc_rx) = tokio::sync::broadcast::channel(1024);
     let (_backend, handle) = TursoBackend::new(db, cdc_tx).expect("create backend");
     setup(&handle).await;
-    let provider = NavigationProvider::new(handle.clone());
+    let provider = NavigationProvider::new(
+        handle.clone(),
+        Arc::new(holon_conditions::ConditionBus::new()),
+    );
 
     provider
         .execute_operation(

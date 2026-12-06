@@ -122,8 +122,6 @@ tools:
   complete-tasks:
     entity: todoist_tasks
     affected_fields: [completed]
-    triggered_by:
-      - { from: completed, provides: [ids] }
     precondition: "completed == false"
     undo: { reversible: false }
   update-tasks:

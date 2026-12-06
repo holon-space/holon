@@ -20,15 +20,12 @@
 //! only through SutTwoInstance, and Reboot is off by default and replaces the
 //! whole CapMap, so it cannot draw a boot over a store with a mount
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use holon_api::EntityUri;
 use holon_conditions::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
-use holon_filesystem::FileSystem as _;
 use holon_integration_tests::NextBoot;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
@@ -58,6 +55,7 @@ use super::share_boot_fixtures::nested_page_file;
 use super::share_boot_fixtures::page_id;
 use super::share_boot_fixtures::share_id;
 use super::share_boot_fixtures::text_on_disk;
+use super::share_boot_fixtures::vault_on_disk;
 
 const PAGES: usize = 3;
 const BOOT_MILLIS: i64 = 1_790_000_000_000;
@@ -467,105 +465,14 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
     Ok(())
 }
 
-/// Every authored block of the vault is a headline of exactly one org file,
-/// every page file equals the store's render, and a block share's container
-/// file `Dk<n>/Shared tree (<stid>).org` equals the store's render of the
-/// container.
+/// [`vault_on_disk`] for the case's vault: its block share, if any, is the
+/// shared page's block.
 async fn share_on_disk(env: &TestEnvironment, case: &Case) -> Result<(), String> {
-    let mut problems = Vec::new();
-    let root = env.org_file_path("");
-    let scanned = env
-        .org_fs
-        .scan_directory(&root)
-        .await
-        .map_err(|e| format!("scan {}: {e}", root.display()))?;
-
-    if case.target == ShareTarget::Block {
-        let shared = block_id(case.shared);
-        let rows = env
-            .query_sql(&format!(
-                "SELECT c.id, c.content FROM block_raw b JOIN block_raw c ON c.id = b.parent_id \
-                 WHERE b.id = '{shared}'"
-            ))
-            .await
-            .map_err(|e| format!("read the container of {shared}: {e:#}"))?;
-        let [row] = rows.as_slice() else {
-            return Err(format!("{shared} has no single parent row: {rows:?}"));
-        };
-        let field = |key: &str| {
-            row.get(key)
-                .and_then(|v| v.as_string())
-                .map(str::to_string)
-                .ok_or_else(|| format!("the container row of {shared} has no {key}: {row:?}"))
-        };
-        let container = EntityUri::parse(&field("id")?)
-            .map_err(|e| format!("container id of {shared}: {e:#}"))?;
-        let title = field("content")?;
-        let path = env.org_file_path(&format!("Dk{}/{title}.org", case.shared));
-        match env.org_fs.read_to_string(&path).await {
-            Err(e) => problems.push(format!(
-                "the container file {} is MISSING ({e}); vault files: {:?}",
-                path.display(),
-                scanned.files
-            )),
-            Ok(disk) => {
-                let rendered = injector(env)
-                    .resolve::<holon_filesystem::WritebackRenderer>()
-                    .render_document(&container, &path)
-                    .await
-                    .map_err(|e| format!("render {container}: {e:#}"))?;
-                if rendered.text != disk {
-                    problems.push(format!(
-                        "the container file {} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
-                        path.display(),
-                        rendered.text
-                    ));
-                }
-            }
-        }
-    }
-
-    let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for file in &scanned.files {
-        let raw = env
-            .org_fs
-            .read_to_string(file)
-            .await
-            .map_err(|e| format!("read {}: {e}", file.display()))?;
-        let parsed = holon_orgmode::parse_org_file(file, &raw, &EntityUri::no_parent(), &root)
-            .map_err(|e| format!("parse {}: {e:#}", file.display()))?;
-        for block in parsed.blocks {
-            homes
-                .entry(block.id.to_string())
-                .or_default()
-                .push(file.display().to_string());
-        }
-    }
-    for n in 0..PAGES {
-        let ids = if n == case.shared {
-            case.shape.block_ids(n)
-        } else {
-            PageShape::nested().block_ids(n)
-        };
-        for id in ids {
-            match homes.get(&id).map(Vec::as_slice) {
-                Some([_]) => {}
-                files => problems.push(format!(
-                    "{id} is in {} org files, not one: {files:?}",
-                    files.map_or(0, <[String]>::len)
-                )),
-            }
-        }
-    }
-
-    if let Err(e) = files_match_store(env, 0..PAGES, |n| n == case.shared).await {
-        problems.push(e);
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("\n"))
-    }
+    let block_shares = match case.target {
+        ShareTarget::Block => vec![block_id(case.shared)],
+        ShareTarget::Page => Vec::new(),
+    };
+    vault_on_disk(env, 0..PAGES, case.shared, &case.shape, &block_shares).await
 }
 
 /// The block an edit addresses: the one it rewrites, or the parent it adds to.

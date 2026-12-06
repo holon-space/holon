@@ -96,28 +96,27 @@ impl OperationProvider for PantryOperations {
             display_name: "Consume".to_string(),
             description: "Use up some of a pantry item".to_string(),
             required_params: vec![
-                OperationParam {
-                    name: "id".to_string(),
-                    type_hint: TypeHint::EntityId {
+                OperationParam::from_hint(
+                    "id".to_string(),
+                    TypeHint::EntityId {
                         entity_name: EntityName::new(ENTITY),
                     },
-                    description: "Pantry item ID".to_string(),
-                },
-                OperationParam {
-                    name: "quantity".to_string(),
-                    type_hint: TypeHint::Number,
-                    description: "How much to use up".to_string(),
-                },
-                OperationParam {
-                    name: "unit".to_string(),
-                    type_hint: TypeHint::String,
-                    description: "Unit the amount is expressed in".to_string(),
-                },
+                    "Pantry item ID".to_string(),
+                ),
+                OperationParam::from_hint(
+                    "quantity".to_string(),
+                    TypeHint::Number,
+                    "How much to use up".to_string(),
+                ),
+                OperationParam::from_hint(
+                    "unit".to_string(),
+                    TypeHint::String,
+                    "Unit the amount is expressed in".to_string(),
+                ),
             ],
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec!["quantity".to_string()],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: holon_api::MenuExposure::NotListed {

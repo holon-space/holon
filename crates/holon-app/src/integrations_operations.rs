@@ -75,16 +75,15 @@ fn open_default_view_descriptor() -> OperationDescriptor {
         name: OPEN_DEFAULT_VIEW.to_string(),
         display_name: "Open".to_string(),
         description: "Show this integration's view page in the main panel".to_string(),
-        required_params: vec![OperationParam {
-            name: "id".to_string(),
-            type_hint: TypeHint::EntityId {
+        required_params: vec![OperationParam::from_hint(
+            "id".to_string(),
+            TypeHint::EntityId {
                 entity_name: EntityName::new(ENTITY_NAME),
             },
-            description: "Integration row id, 'integration:<provider>'".to_string(),
-        }],
+            "Integration row id, 'integration:<provider>'".to_string(),
+        )],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
         menu_exposure: holon_api::MenuExposure::NotListed {
@@ -123,30 +122,29 @@ fn set_field_descriptor() -> OperationDescriptor {
                       next launch)"
             .to_string(),
         required_params: vec![
-            OperationParam {
-                name: "id".to_string(),
-                type_hint: TypeHint::EntityId {
+            OperationParam::from_hint(
+                "id".to_string(),
+                TypeHint::EntityId {
                     entity_name: EntityName::new(ENTITY_NAME),
                 },
-                description: "Integration row id, 'integration:<provider>'".to_string(),
-            },
-            OperationParam {
-                name: "field".to_string(),
-                type_hint: TypeHint::Enum {
+                "Integration row id, 'integration:<provider>'".to_string(),
+            ),
+            OperationParam::from_hint(
+                "field".to_string(),
+                TypeHint::Enum {
                     type_name: "IntegrationField".to_string(),
                     variants: vec![ENABLED_FIELD.to_string()],
                 },
-                description: "The field to write; only 'enabled' is writable here".to_string(),
-            },
-            OperationParam {
-                name: "value".to_string(),
-                type_hint: TypeHint::Bool,
-                description: "The decision to store".to_string(),
-            },
+                "The field to write; only 'enabled' is writable here".to_string(),
+            ),
+            OperationParam::from_hint(
+                "value".to_string(),
+                TypeHint::Bool,
+                "The decision to store".to_string(),
+            ),
         ],
         optional_params: vec![],
         affected_fields: vec![ENABLED_FIELD.to_string()],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
         menu_exposure: holon_api::MenuExposure::NotListed {
@@ -196,16 +194,15 @@ fn begin_oauth_descriptor() -> OperationDescriptor {
         description: "Run the one-time consent flow: open the provider's authorization page and \
                       wait for the redirect"
             .to_string(),
-        required_params: vec![OperationParam {
-            name: "id".to_string(),
-            type_hint: TypeHint::EntityId {
+        required_params: vec![OperationParam::from_hint(
+            "id".to_string(),
+            TypeHint::EntityId {
                 entity_name: EntityName::new(ENTITY_NAME),
             },
-            description: "Integration row id, 'integration:<provider>'".to_string(),
-        }],
+            "Integration row id, 'integration:<provider>'".to_string(),
+        )],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
         menu_exposure: holon_api::MenuExposure::NotListed {

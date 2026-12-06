@@ -269,9 +269,10 @@ fn literal_string(expr: Option<&RenderExpr>, what: &str) -> String {
     }
 }
 
-/// The seeded main-panel render composes, IN ORDER: the page outline, a
-/// divider, then the "Linked references" accordion wrapping a `live_query`
-/// over the `backlinks` matview scoped by `focus_roots`.
+/// The seeded main-panel render composes, IN ORDER: the missing-Home notice
+/// over the `conditions` row source, the page outline, a divider, then the
+/// "Linked references" accordion wrapping a `live_query` over the `backlinks`
+/// matview scoped by `focus_roots`.
 ///
 /// Asserted against the PARSED tree rather than byte offsets in the source.
 /// The offset form searched for a literal `collection_view(` anywhere in the
@@ -303,22 +304,28 @@ fn fresh_seed_places_backlinks_section_below_outline() {
         let children = positional(column);
         assert_eq!(
             children.len(),
-            3,
-            "main panel is outline, divider, accordion — got {} children in: {content}",
+            4,
+            "main panel is home notice, outline, divider, accordion — got {} children in: {content}",
             children.len()
         );
-        let outline = match children[0] {
+        let notice = expect_call(children[0], "live_query", "first main-panel child");
+        assert_eq!(
+            literal_string(named(notice, "source"), "notice source"),
+            "conditions",
+            "the first child must read the conditions row source: {content}"
+        );
+        let outline = match children[1] {
             RenderExpr::FunctionCall { name, .. } => name.as_str(),
             other => panic!("outline slot must hold a widget, got {other:?} in: {content}"),
         };
         assert!(
             OUTLINE_WIDGETS.contains(&outline),
-            "the FIRST slot must be the page outline (one of {OUTLINE_WIDGETS:?}), \
+            "the SECOND slot must be the page outline (one of {OUTLINE_WIDGETS:?}), \
              got {outline}(...) in: {content}"
         );
-        expect_call(children[1], "divider", "second main-panel child");
+        expect_call(children[2], "divider", "third main-panel child");
 
-        let accordion = expect_call(children[2], "accordion", "third main-panel child");
+        let accordion = expect_call(children[3], "accordion", "fourth main-panel child");
         assert_eq!(
             literal_string(named(accordion, "title"), "accordion title"),
             "Linked references",

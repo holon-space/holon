@@ -14,6 +14,7 @@ use holon_api::Value;
 use holon_api::live_data_source::ID_COLUMN;
 use holon_api::live_data_source::LiveDataSource;
 use holon_api::row_source::NamedSourceDef;
+use holon_api::row_source::RowSourceRegistry;
 use holon_api::widget_spec::DataRow;
 
 use crate::condition_bus::Condition;
@@ -45,6 +46,15 @@ pub fn conditions_source(bus: &ConditionBus) -> Arc<LiveDataSource<Condition>> {
         bus.conditions(),
         Arc::new(|_: &str, condition: &Condition| condition_row(condition)),
     )
+}
+
+/// The named row sources a session declares over its bus.
+pub fn session_row_sources(bus: &ConditionBus) -> Arc<RowSourceRegistry> {
+    let mut registry = RowSourceRegistry::new();
+    registry
+        .register(conditions_source(bus))
+        .expect("the first registration on a fresh registry cannot collide");
+    Arc::new(registry)
 }
 
 /// The bus's mirror key is deliberately not the row's id: it joins subject and

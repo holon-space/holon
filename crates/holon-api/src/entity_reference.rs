@@ -251,11 +251,11 @@ pub fn row_field_references(type_def: &TypeDefinition) -> Result<Vec<OperationPa
                     })?,
                 }
             };
-            Ok(OperationParam {
-                name: field.name.clone(),
+            Ok(OperationParam::from_hint(
+                field.name.clone(),
                 type_hint,
-                description: format!("Reference to a {target}"),
-            })
+                format!("Reference to a {target}"),
+            ))
         })
         .collect()
 }
@@ -263,13 +263,13 @@ pub fn row_field_references(type_def: &TypeDefinition) -> Result<Vec<OperationPa
 /// The entity references a `create` of `type_def` may carry: the new row's
 /// own key, when the caller picks it, and its reference fields.
 pub fn create_references(type_def: &TypeDefinition) -> Result<Vec<OperationParam>, String> {
-    let own = OperationParam {
-        name: type_def.primary_key.to_string(),
-        type_hint: TypeHint::EntityId {
+    let own = OperationParam::from_hint(
+        type_def.primary_key.to_string(),
+        TypeHint::EntityId {
             entity_name: EntityName::new(type_def.name.clone()),
         },
-        description: "Entity ID".to_string(),
-    };
+        "Entity ID".to_string(),
+    );
     Ok(std::iter::once(own)
         .chain(row_field_references(type_def)?)
         .collect())

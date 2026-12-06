@@ -647,7 +647,6 @@ mod tests {
                 id_column: "id".to_string(),
                 description: String::new(),
                 affected_fields: vec![],
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::Listed {
@@ -666,11 +665,7 @@ mod tests {
     }
 
     fn param(name: &str, hint: TypeHint) -> OperationParam {
-        OperationParam {
-            name: name.into(),
-            type_hint: hint,
-            description: String::new(),
-        }
+        OperationParam::from_hint(name, hint, String::new())
     }
 
     fn test_ops() -> Vec<OperationWiring> {
@@ -841,7 +836,7 @@ mod tests {
     #[test]
     fn convert_block_to_page_surfaces_as_turn_into_page() {
         // Mirrors the engine-synthetic `convert_block_to_page` descriptor:
-        // required `target`, mapped from the focused block's `id`. Once the
+        // required `target`, the subject. Once the
         // descriptor is in a block's resolved profile operations (DI wiring in
         // `create_profile_resolver`), the slash menu must surface it as the
         // "Turn into page" command — resolving `target` from the context `id`.
@@ -852,13 +847,11 @@ mod tests {
                 entity_short_name: "block".into(),
                 name: "convert_block_to_page".into(),
                 display_name: "Turn into page".into(),
-                required_params: vec![param("target", TypeHint::String)],
-                optional_params: vec![],
-                param_mappings: vec![holon_api::render_types::ParamMapping {
-                    from: "id".into(),
-                    provides: vec!["target".into()],
-                    defaults: Default::default(),
+                required_params: vec![OperationParam {
+                    role: holon_api::ParamRole::Subject,
+                    ..param("target", TypeHint::String)
                 }],
+                optional_params: vec![],
                 id_column: "id".to_string(),
                 description: String::new(),
                 affected_fields: vec![],

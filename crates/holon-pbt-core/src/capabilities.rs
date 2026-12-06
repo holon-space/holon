@@ -1119,6 +1119,9 @@ pub trait SutFocusWrite {
 #[holon_macros::capmap_adapter]
 pub trait SutNavHistoryWrite {
     async fn apply_navigate_home(&self, region: CapRegion);
+    /// Set the Main Panel layout block's `:home:` to the bare page id, or
+    /// remove it with `None`, through the production block write.
+    async fn apply_set_home(&self, home: Option<&str>);
 }
 
 /// Watch registration — the `setup_watch` write path decomposed off `SutHandle`
@@ -3112,6 +3115,11 @@ pub trait RefNavHistory {
     /// True iff the drawer panel `panel_id` is open — sidebar clicks only reach
     /// their targets while the panel is expanded. Defaults open when untracked.
     fn drawer_is_open(&self, panel_id: &str) -> bool;
+    /// The page Go Home shows, read from the `:home:` property of the Main
+    /// Panel layout block; `Err` says why there is none.
+    fn home_target(&self) -> Result<EntityUri, String>;
+    /// The kind of the transition applied last; `None` before the first.
+    fn last_transition(&self) -> Option<&'static str>;
 }
 
 /// Reference-side navigation-history + focus mutation surface for the
@@ -3130,6 +3138,9 @@ pub trait RefNavHistoryMut: RefNavHistory {
     /// and reset the region's open pins to that single home row (idempotent
     /// when already home), clear region + global focus, blur.
     fn nav_go_home(&mut self, region: holon_api::Region);
+    /// `SetHome`: the Main Panel layout block's `:home:` becomes `home` (a
+    /// bare page id), or is removed with `None`.
+    fn nav_set_home(&mut self, home: Option<&str>);
     /// `NavigateFocus`: `focus(region, block_id)` — push a focus history row
     /// and reset the region's open pins to that single focus row
     /// (idempotent when already focused there), record the first-visit
@@ -3264,7 +3275,8 @@ pub trait RefBootMut: RefBoot {
     fn mark_jj_initialized(&mut self);
     /// `StartApp`: the whole boot reference effect — flip `app_started`, seed
     /// the bundled default layout / seed profile / sidebar watch, and
-    /// (fresh boot only) open the default drawers + focus `block:journals`.
+    /// (fresh boot only) open the default drawers, then Go Home on a blank
+    /// Main.
     fn boot_app(&mut self);
 }
 

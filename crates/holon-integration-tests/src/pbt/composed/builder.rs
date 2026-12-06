@@ -1764,6 +1764,7 @@ mod tests {
             NavigateFocus,
             FocusEditableText,
             NavigateHome,
+            SetHome,
             NavigateBack,
             NavigateForward,
             PinBlock,

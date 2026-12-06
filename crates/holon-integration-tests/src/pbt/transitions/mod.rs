@@ -205,6 +205,7 @@ mod search;
 mod second_writer_refused;
 mod select_bias;
 pub mod set_edge_field;
+mod set_home;
 pub mod set_typed_entity_field;
 mod setup_watch;
 pub mod share_container;
@@ -343,6 +344,7 @@ pub use save_refused_recipe::SaveRefusedRecipe;
 pub use search::Search;
 pub use second_writer_refused::SecondWriterRefused;
 pub use set_edge_field::SetEdgeField;
+pub use set_home::SetHome;
 pub use set_typed_entity_field::SetTypedEntityField;
 pub use setup_watch::SetupWatch;
 pub use share_container::ShareContainer;
@@ -448,6 +450,7 @@ crate::declare_e2e_transitions! {
         NavigateFocus(NavigateFocus),
         NavigateForward(NavigateForward),
         NavigateHome(NavigateHome),
+        SetHome(SetHome),
         Outdent(Outdent),
         OpenTabViaModifierClick(OpenTabViaModifierClick),
         PinBlock(PinBlock),
@@ -759,6 +762,7 @@ mod required_caps_guard {
         one!(FocusEditableText, c::SutFocusWrite);
         // NavHistoryWrite
         one!(NavigateHome, c::SutNavHistoryWrite);
+        one!(SetHome, c::SutNavHistoryWrite);
         // NavHistoryDrive
         one!(NavigateBack, c::SutNavHistoryDrive);
         one!(NavigateForward, c::SutNavHistoryDrive);

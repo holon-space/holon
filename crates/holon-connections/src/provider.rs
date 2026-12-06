@@ -95,7 +95,6 @@ impl OperationProvider for RemoteListOperations {
             optional_params: vec![],
             id_column: "id".to_string(),
             affected_fields: vec![],
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
             menu_exposure: holon_api::MenuExposure::NotListed {

@@ -149,44 +149,15 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
             let description = extract_doc_comments(&method.attrs);
 
             // Extract parameters (skip &self), each with whether the caller
-            // must supply it.
+            // must supply it. A `Placement` is two flat wire parameters.
             let all_params: Vec<_> = method
                 .sig
                 .inputs
                 .iter()
                 .skip(1) // Skip &self
-                .filter_map(|arg| match arg {
-                    FnArg::Typed(pat_type) => {
-                        let param_name = param_wire_name(&extract_param_name(&pat_type.pat));
-                        let (_, required) = infer_type(&pat_type.ty);
-
-                        let param_name_lit = param_name.clone();
-
-                        // Parse type hint with entity ID detection. A
-                        // contradiction among the attributes is a compile
-                        // error.
-                        let type_hint_field =
-                            match parse_param_type_hint(&param_name, &pat_type.attrs, &pat_type.ty)
-                            {
-                                Ok(expr) => quote! { type_hint: #expr, },
-                                Err(err) => {
-                                    let err = err.to_compile_error();
-                                    quote! { type_hint: { #err }, }
-                                }
-                            };
-
-                        Some((
-                            required,
-                            quote! {
-                                holon_api::OperationParam {
-                                    name: #param_name_lit.to_string(),
-                                    #type_hint_field
-                                    description: String::new(), // TODO: Extract from doc comments
-                                }
-                            },
-                        ))
-                    }
-                    _ => None,
+                .flat_map(|arg| match arg {
+                    FnArg::Typed(pat_type) => descriptor_params(pat_type),
+                    _ => Vec::new(),
                 })
                 .collect();
             let (params, optional_params): (Vec<_>, Vec<_>) =
@@ -261,32 +232,6 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
                 quote! { vec![#(#fields),*] }
             };
 
-            // Extract param_mappings from #[triggered_by(...)] attributes
-            let param_mappings = extract_param_mappings(&method.attrs);
-            let param_mappings_expr = if param_mappings.is_empty() {
-                quote! { vec![] }
-            } else {
-                let mapping_exprs: Vec<_> = param_mappings
-                    .iter()
-                    .map(|m| {
-                        let from = &m.availability_of;
-                        let provides: Vec<_> = m
-                            .providing
-                            .iter()
-                            .map(|s| quote! { #s.to_string() })
-                            .collect();
-                        quote! {
-                            holon_api::ParamMapping {
-                                from: #from.to_string(),
-                                provides: vec![#(#provides),*],
-                                defaults: std::collections::HashMap::new(),
-                            }
-                        }
-                    })
-                    .collect();
-                quote! { vec![#(#mapping_exprs),*] }
-            };
-
             // Extract UI menu exposure from #[menu_exposure(...)]. Absent ⇒
             // fail-closed `NotListed { ProviderDefault }` — a macro-generated
             // provider op stays invisible to the slash menu until it opts in.
@@ -343,7 +288,6 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
                             #(#optional_params),*
                         ],
                         affected_fields: #affected_fields_expr,
-                        param_mappings: #param_mappings_expr,
                         menu_exposure: #menu_exposure_expr,
                         boundary_behavior: #boundary_behavior_expr,
                         target_scope: holon_api::TargetScope::Block,
@@ -391,6 +335,15 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
 
                     // Generate conversion to Value for StorageEntity
                     let param_name_lit = param_name.clone();
+                    if let Some((parent_key, after_key)) = placement_keys(&pat_type.attrs) {
+                        param_conversions.push(quote! {
+                            #param_name_ident.to_params(#parent_key, #after_key)[0].clone()
+                        });
+                        param_conversions.push(quote! {
+                            #param_name_ident.to_params(#parent_key, #after_key)[1].clone()
+                        });
+                        continue;
+                    }
                     let conversion = if type_str_cleaned == "String" || type_str_cleaned == "&str" {
                         if is_required {
                             quote! {
@@ -697,12 +650,20 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
                                 )?;
                             }
                         }
-                    } else {
-                        // For other types, try to clone Value and let the trait method handle conversion
+                    } else if let Some((parent_key, after_key)) = placement_keys(&pat_type.attrs) {
                         quote! {
-                            let #param_name_ident: holon_api::Value = params.get(#param_name_str)
-                                .cloned()
-                                .ok_or_else(|| format!("Missing parameter '{}' (expected Value)", #param_name_str))?;
+                            let #param_name_ident = holon_api::render_types::Placement::from_params(
+                                params, #parent_key, #after_key,
+                            )?;
+                        }
+                    } else {
+                        let ty = param_type(&pat_type.ty);
+                        quote! {
+                            let #param_name_ident = <#ty as holon_api::FromParam>::from_param(
+                                #param_name_str,
+                                params.get(#param_name_str)
+                                    .ok_or_else(|| format!("Missing parameter '{}'", #param_name_str))?,
+                            )?;
                         }
                     };
 
@@ -921,6 +882,7 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
                                 .map(|info| info.state)
                                 .collect(),
                         };
+                        param.entry = holon_api::ParamEntryKind::of_hint(&param.type_hint);
                     }
                 }
             }
@@ -1000,6 +962,7 @@ pub fn operations_trait_impl(attr: &str, trait_def: ItemTrait) -> TokenStream {
                         !a.path().is_ident("entity_ref")
                             && !a.path().is_ident("not_entity")
                             && !a.path().is_ident("may_be_root")
+                            && !a.path().is_ident("placement")
                     });
                 }
             }
@@ -1153,12 +1116,7 @@ pub fn extract_doc_comments(attrs: &[syn::Attribute]) -> String {
 }
 
 use crate::attr_parser::ParsedEnumFrom;
-use crate::attr_parser::ParsedParamMapping;
 use crate::attr_parser::{self};
-
-fn extract_param_mappings(attrs: &[syn::Attribute]) -> Vec<ParsedParamMapping> {
-    attr_parser::extract_param_mappings(attrs)
-}
 
 fn extract_enum_from(attrs: &[syn::Attribute]) -> Option<ParsedEnumFrom> {
     attr_parser::extract_enum_from(attrs)
@@ -1908,7 +1866,94 @@ fn is_entity_reference_name(param_name: &str) -> bool {
             .is_some_and(|role| !role.is_empty())
 }
 
-/// Parse parameter type hint with entity ID detection.
+/// A parameter's type with `&` and `Option` stripped: the type whose
+/// `ParamEntry` impl describes it.
+fn param_type(ty: &Type) -> &Type {
+    if let Type::Reference(r) = ty {
+        return param_type(&r.elem);
+    }
+    if let Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+        && segment.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return param_type(inner);
+    }
+    ty
+}
+
+/// The flat wire keys of a `#[placement(parent = "..", after = "..")]`
+/// parameter.
+fn placement_keys(attrs: &[syn::Attribute]) -> Option<(String, String)> {
+    let attr = attrs.iter().find(|a| a.path().is_ident("placement"))?;
+    let mut parent = None;
+    let mut after = None;
+    attr.parse_nested_meta(|meta| {
+        let value: syn::LitStr = meta.value()?.parse()?;
+        if meta.path.is_ident("parent") {
+            parent = Some(value.value());
+        } else if meta.path.is_ident("after") {
+            after = Some(value.value());
+        } else {
+            return Err(meta.error("expected `parent = \"..\"` or `after = \"..\"`"));
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("#[placement]: {e}"));
+    Some((
+        parent.expect("#[placement] names its `parent` key"),
+        after.expect("#[placement] names its `after` key"),
+    ))
+}
+
+/// The descriptor parameters of one method argument, each with whether the
+/// caller must supply it.
+fn descriptor_params(pat_type: &syn::PatType) -> Vec<(bool, proc_macro2::TokenStream)> {
+    let ty = param_type(&pat_type.ty);
+    if let Some((parent_key, after_key)) = placement_keys(&pat_type.attrs) {
+        let parent_hint = if pat_type
+            .attrs
+            .iter()
+            .any(|a| a.path().is_ident("may_be_root"))
+        {
+            quote! { holon_api::TypeHint::EntityIdOrRoot { entity_name: holon_api::EntityName::new(entity_name) } }
+        } else {
+            quote! { holon_api::TypeHint::EntityId { entity_name: holon_api::EntityName::new(entity_name) } }
+        };
+        return vec![
+            (
+                true,
+                quote! { holon_api::OperationParam::of_type::<#ty>(#parent_key, entity_name, Some(#parent_hint)) },
+            ),
+            (
+                false,
+                quote! {
+                    holon_api::OperationParam::of_type::<#ty>(
+                        #after_key,
+                        entity_name,
+                        Some(holon_api::TypeHint::EntityId { entity_name: holon_api::EntityName::new(entity_name) }),
+                    )
+                },
+            ),
+        ];
+    }
+    let param_name = param_wire_name(&extract_param_name(&pat_type.pat));
+    let (_, required) = infer_type(&pat_type.ty);
+    // A contradiction among the attributes is a compile error.
+    let declared = match parse_param_type_hint(&param_name, &pat_type.attrs, &pat_type.ty) {
+        Ok(Some(hint)) => quote! { Some(#hint) },
+        Ok(None) => quote! { None },
+        Err(err) => err.to_compile_error(),
+    };
+    vec![(
+        required,
+        quote! { holon_api::OperationParam::of_type::<#ty>(#param_name, entity_name, #declared) },
+    )]
+}
+
+/// The reference hint a parameter's attributes or the reference name rule
+/// declare; `None` leaves the hint to the parameter type's `ParamEntry` impl.
 ///
 /// The refusals here are a CONTRADICTION — between two attributes, or between
 /// an attribute and the type — and a type holding references no hint declares.
@@ -1917,7 +1962,7 @@ fn parse_param_type_hint(
     param_name: &str,
     attrs: &[syn::Attribute],
     ty: &Type,
-) -> syn::Result<proc_macro2::TokenStream> {
+) -> syn::Result<Option<proc_macro2::TokenStream>> {
     let (rust_type_str, _) = infer_type(ty);
     // The type is the declaration: an `EntityUri` parameter addresses an
     // entity whatever it is named. A collection of them has no hint that
@@ -1997,17 +2042,17 @@ fn parse_param_type_hint(
         // parameter may carry both — reading only the first would drop the
         // admission the second asked for.
         if may_be_root.is_some() {
-            quote! {
+            Some(quote! {
                 holon_api::TypeHint::EntityIdOrRoot {
                     entity_name: holon_api::EntityName::new(#entity_name),
                 }
-            }
+            })
         } else {
-            quote! {
+            Some(quote! {
                 holon_api::TypeHint::EntityId {
                     entity_name: holon_api::EntityName::new(#entity_name),
                 }
-            }
+            })
         }
     } else if let Some(not_entity) = not_entity {
         if is_entity_uri {
@@ -2023,20 +2068,20 @@ fn parse_param_type_hint(
         // instead: registration refuses a `TypeHint::String` under one of these
         // names, because the boundary would then pass it through unparsed.
         if is_entity_reference_name(param_name) {
-            quote! { holon_api::TypeHint::RowKey }
+            Some(quote! { holon_api::TypeHint::RowKey })
         } else {
-            infer_type_hint_from_rust_type(&rust_type_str)
+            None
         }
     } else if may_be_root.is_some() {
         // The ROOT is a legal value in this position. Stated on the parameter
         // because whether the root is meaningful is a property of the position,
         // not of the name: `parent_id` says where the value goes, and only the
         // operation knows whether the top of the tree is an answer there.
-        quote! {
+        Some(quote! {
             holon_api::TypeHint::EntityIdOrRoot {
                 entity_name: holon_api::EntityName::new(entity_name),
             }
-        }
+        })
     } else if is_entity_uri || is_entity_reference_name(param_name) {
         // The entity the descriptor is generated FOR. `entity_name` is the
         // generator function's own parameter, in scope wherever this token
@@ -2050,36 +2095,15 @@ fn parse_param_type_hint(
         // operation boundary then repeated in user-facing refusal text. A
         // reference to a DIFFERENT entity is stated, not guessed — that is
         // what `#[entity_ref("project")]` is for.
-        quote! {
+        Some(quote! {
             holon_api::TypeHint::EntityId {
                 entity_name: holon_api::EntityName::new(entity_name),
             }
-        }
+        })
     } else {
-        infer_type_hint_from_rust_type(&rust_type_str)
+        None
     };
     Ok(hint)
-}
-
-/// Infer TypeHint from Rust type string
-fn infer_type_hint_from_rust_type(rust_type_str: &str) -> proc_macro2::TokenStream {
-    match rust_type_str {
-        "String" | "&str" | "str" => {
-            quote! { holon_api::TypeHint::String }
-        }
-        "bool" => {
-            quote! { holon_api::TypeHint::Bool }
-        }
-        "i64" | "i32" | "u64" | "u32" | "usize" | "integer" => {
-            quote! { holon_api::TypeHint::Number }
-        }
-        s if s.contains("DateTime") => {
-            quote! { holon_api::TypeHint::String }
-        }
-        _ => {
-            quote! { holon_api::TypeHint::String }
-        }
-    }
 }
 
 fn extract_affected_fields(attrs: &[syn::Attribute]) -> Vec<String> {
@@ -2241,7 +2265,8 @@ mod param_hint_attribute_tests {
 
     fn hint(param_name: &str, attrs: Vec<syn::Attribute>, rust_type: &str) -> syn::Result<String> {
         let ty: Type = syn::parse_str(rust_type).expect("a Rust type");
-        parse_param_type_hint(param_name, &attrs, &ty).map(|tokens| tokens.to_string())
+        parse_param_type_hint(param_name, &attrs, &ty)
+            .map(|tokens| tokens.map_or_else(String::new, |tokens| tokens.to_string()))
     }
 
     /// An `EntityUri` parameter is a reference by its type, whatever its name.

@@ -217,11 +217,7 @@ struct Step {
 }
 
 fn set_field_wiring() -> OperationWiring {
-    let param = |name: &str| OperationParam {
-        name: name.into(),
-        type_hint: TypeHint::String,
-        description: String::new(),
-    };
+    let param = |name: &str| OperationParam::from_hint(name, TypeHint::String, String::new());
     OperationWiring {
         modified_param: String::new(),
         descriptor: OperationDescriptor {
@@ -234,7 +230,6 @@ fn set_field_wiring() -> OperationWiring {
             affected_fields: vec!["content".into()],
             id_column: "id".to_string(),
             description: String::new(),
-            param_mappings: vec![],
             target_scope: holon_api::TargetScope::Block,
             boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
             menu_exposure: holon_api::MenuExposure::NotListed {

@@ -19,6 +19,78 @@ use holon_pbt_core::capabilities::RefPinsMut;
 use super::super::reference_state::ReferenceState;
 use super::super::ui_types::OpenPinEntry;
 
+/// The layout block whose `:home:` names the Home page in the default layout.
+pub(crate) const MAIN_PANEL_ID: &str = "default-main-panel";
+
+impl ReferenceState {
+    /// The page Go Home shows: the `:home:` property of the one root-layout
+    /// child that carries it, naming a block that exists. `Err` says why there
+    /// is none.
+    pub(crate) fn home_target(&self) -> Result<EntityUri, String> {
+        let root = holon_api::root_layout_block_uri();
+        let named: Vec<&holon_api::Value> = self
+            .domain
+            .block_state
+            .blocks
+            .values()
+            .filter(|b| b.parent_id == root)
+            .filter_map(|b| b.properties.get("home"))
+            .collect();
+        let home = match named.as_slice() {
+            [] => return Err("no layout block sets :home:".into()),
+            [one] => EntityUri::block(
+                one.as_string()
+                    .ok_or_else(|| format!(":home: is not text: {one:?}"))?,
+            ),
+            many => return Err(format!(":home: is set on {} layout blocks", many.len())),
+        };
+        if !self.domain.block_state.blocks.contains_key(&home) {
+            return Err(format!(":home: names {home}, which does not exist"));
+        }
+        Ok(home)
+    }
+
+    /// Go Home's store effect: focus the Home page like `nav_focus` (no row
+    /// when it is already current), or disclose the missing Home and leave the
+    /// history alone.
+    pub(crate) fn go_home_in_ref(&mut self, region: Region) {
+        use holon_conditions::ConditionKind;
+        let home = match self.home_target() {
+            Ok(home) => home,
+            Err(_) => {
+                self.conditions.raise(
+                    holon_conditions::condition_bus::HOME_SUBJECT,
+                    ConditionKind::HOME_NOT_SET,
+                );
+                return;
+            }
+        };
+        self.conditions.clear(
+            holon_conditions::condition_bus::HOME_SUBJECT,
+            ConditionKind::HOME_NOT_SET,
+        );
+        if self.current_focus(region).as_ref() == Some(&home) {
+            return;
+        }
+        let history = self.ui.tab.navigation_history.entry(region).or_default();
+        history.entries.truncate(history.cursor + 1);
+        history.entries.push(Some(home.clone()));
+        history.cursor = history.entries.len() - 1;
+
+        let history_id = self.ui.tab.next_history_id;
+        self.ui.tab.next_history_id += 1;
+        let added_ts_logical = self.ui.user.next_pin_ts;
+        self.ui.user.next_pin_ts += 1;
+        let pins = self.ui.user.open_pins.entry(region).or_default();
+        pins.clear();
+        pins.push(OpenPinEntry {
+            history_id,
+            block_id: Some(home),
+            added_ts_logical,
+        });
+    }
+}
+
 impl RefPins for ReferenceState {
     fn open_pin_history_ids(&self) -> Vec<i64> {
         self.ui
@@ -95,6 +167,12 @@ impl RefNavHistory for ReferenceState {
     }
     fn drawer_is_open(&self, panel_id: &str) -> bool {
         holon_layout_testing::LayoutRefState::drawer_is_open(self, panel_id)
+    }
+    fn home_target(&self) -> Result<EntityUri, String> {
+        ReferenceState::home_target(self)
+    }
+    fn last_transition(&self) -> Option<&'static str> {
+        self.action.last_transition_kind
     }
 }
 
@@ -187,37 +265,30 @@ impl RefNavHistoryMut for ReferenceState {
         self.blur_active_editor();
     }
 
+    fn nav_set_home(&mut self, home: Option<&str>) {
+        let panel = EntityUri::block(MAIN_PANEL_ID);
+        let block = self
+            .domain
+            .block_state
+            .blocks
+            .get_mut(&panel)
+            .unwrap_or_else(|| panic!("SetHome needs {panel} in the model"));
+        match home {
+            Some(raw) => {
+                block.properties.insert(
+                    "home".to_string(),
+                    holon_api::Value::String(raw.to_string()),
+                );
+            }
+            None => {
+                block.properties.remove("home");
+            }
+        }
+    }
+
     fn nav_go_home(&mut self, region: Region) {
         self.ui.tab.note_warm_focus_watchers();
-        // Idempotent like same-target focus: when already home (current focus
-        // is `None`), prod's `focus(region, None)` writes NO new
-        // `navigation_history` / `open_pins` row. Pushing a duplicate would let
-        // `NavigateBack` walk back through phantom home entries the SUT never
-        // created.
-        let already_home = self.current_focus(region).is_none();
-        if !already_home {
-            let history = self.ui.tab.navigation_history.entry(region).or_default();
-            history.entries.truncate(history.cursor + 1);
-            history.entries.push(None);
-            history.cursor = history.entries.len() - 1;
-
-            // `go_home` = `focus(region, None)`: close all open rows in region,
-            // then insert a NULL-block_id home row. Kept in `open_pins` so
-            // `next_history_id` aligns with SQLite's AUTOINCREMENT; filtered
-            // out of `expected_focus_root_ids` (None block_id).
-            let history_id = self.ui.tab.next_history_id;
-            self.ui.tab.next_history_id += 1;
-            let added_ts_logical = self.ui.user.next_pin_ts;
-            self.ui.user.next_pin_ts += 1;
-            let pins = self.ui.user.open_pins.entry(region).or_default();
-            pins.clear();
-            pins.push(OpenPinEntry {
-                history_id,
-                block_id: None,
-                added_ts_logical,
-            });
-        }
-
+        self.go_home_in_ref(region);
         self.ui.tab.focused_entity_id.remove(&region);
         self.ui.tab.focused_cursor.remove(&region);
         // Mirror prod: `maybe_mirror_navigation_focus` clears the global

@@ -1,0 +1,31 @@
+BASE: bcb55be1e2d2a5adb35864e356cd2d4d45ceddf2
+TREE: fd7be19c957a667d7b51c404ccdaa60e0936103f
+SEED: none (example test, one fixed database state)
+CMD: CARGO_BUILD_JOBS=2 nice -n 10 cargo nextest run --no-fail-fast -j 2 -p holon-app --test main -E 'test(base_vault_boot_shows_home)'   (lane cargo shape: source scripts/cargo-shape-env.sh lane)
+
+Ruled route: PANEL1649 = A. Why red: the prod session declares no named row sources, so the Main Panel's live_query on source "conditions" cannot read the home-not-set row.
+
+        FAIL [   1.021s] (1/2) holon-app::main base_vault_boot_shows_home::go_home_without_a_home_setting_shows_a_conditions_row
+  stdout ───
+
+    running 1 test
+    test base_vault_boot_shows_home::go_home_without_a_home_setting_shows_a_conditions_row ... FAILED
+
+    failures:
+
+    failures:
+        base_vault_boot_shows_home::go_home_without_a_home_setting_shows_a_conditions_row
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 306 filtered out; finished in 0.98s
+
+  stderr ───
+
+    thread 'base_vault_boot_shows_home::go_home_without_a_home_setting_shows_a_conditions_row' (2073849088) panicked at crates/holon-app/tests/base_vault_boot_shows_home.rs:182:29:
+    the prod session must declare the conditions source: [unknown row source 'conditions' — registered sources: ]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   1.589s] (2/2) holon-app::main base_vault_boot_shows_home::a_base_database_with_the_cursor_on_a_blank_row_boots_onto_home
+────────────
+     Summary [   1.596s] 2 tests run: 1 passed, 1 failed, 305 skipped
+        FAIL [   1.021s] (1/2) holon-app::main base_vault_boot_shows_home::go_home_without_a_home_setting_shows_a_conditions_row
+error: test run failed

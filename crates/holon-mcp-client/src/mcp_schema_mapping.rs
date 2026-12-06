@@ -72,11 +72,7 @@ pub fn json_schema_to_type_hint(
                                 format!("{description} (optional)")
                             };
                             let type_hint = json_schema_to_type_hint(&prop, None);
-                            OperationParam {
-                                name: name.clone(),
-                                type_hint,
-                                description,
-                            }
+                            OperationParam::from_hint(name.clone(), type_hint, description)
                         })
                         .collect();
                     TypeHint::Object { fields }
@@ -133,11 +129,7 @@ pub fn input_schema_to_params(
                 json_schema_to_type_hint(&prop, override_for_param),
             );
 
-            OperationParam {
-                name: name.clone(),
-                type_hint,
-                description,
-            }
+            OperationParam::from_hint(name.clone(), type_hint, description)
         })
         .collect()
 }

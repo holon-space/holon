@@ -1,6 +1,7 @@
 //! Pages, shares and generators shared by the boot tests that restart over a
 //! store holding share mounts.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use holon_api::EntityUri;
@@ -139,21 +140,24 @@ impl PageShape {
 /// Weighted to the shared block being its parent's only child: siblings hide
 /// a lost container write.
 pub(crate) fn any_page_shape() -> impl Strategy<Value = PageShape> {
+    any_page_shape_of_depth(1..=2)
+}
+
+/// [`any_page_shape`] with the subtree depth drawn from `depth`; depth 0
+/// shares a leaf, which has no [`child_id`].
+pub(crate) fn any_page_shape_of_depth(
+    depth: std::ops::RangeInclusive<usize>,
+) -> impl Strategy<Value = PageShape> {
     let siblings = || prop_oneof![2 => Just(0usize), 1 => 1..=2usize];
-    (
-        siblings(),
-        siblings(),
-        any::<bool>(),
-        1..=2usize,
-        1..=2usize,
-    )
-        .prop_map(|(before, after, under_block, depth, fan)| PageShape {
+    (siblings(), siblings(), any::<bool>(), depth, 1..=2usize).prop_map(
+        |(before, after, under_block, depth, fan)| PageShape {
             before,
             after,
             under_block,
             depth,
             fan,
-        })
+        },
+    )
 }
 
 /// Fails unless `text` is a headline or body line of some org file of the
@@ -282,4 +286,113 @@ pub(crate) async fn files_match_store(
         }
     }
     Ok(())
+}
+
+/// Every authored block of `pages` is a headline of exactly one org file,
+/// every page file equals the store's render, and the container file
+/// `Dk<shared_page>/Shared tree (<stid>).org` of each of `block_shares` equals
+/// the store's render of its container. `shape` is the shared page's shape;
+/// the other pages are [`PageShape::nested`].
+pub(crate) async fn vault_on_disk(
+    ctx: &TestEnvironment,
+    pages: std::ops::Range<usize>,
+    shared_page: usize,
+    shape: &PageShape,
+    block_shares: &[String],
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let root = ctx.org_file_path("");
+    let scanned = ctx
+        .org_fs
+        .scan_directory(&root)
+        .await
+        .map_err(|e| format!("scan {}: {e}", root.display()))?;
+
+    for shared in block_shares {
+        let rows = ctx
+            .query_sql(&format!(
+                "SELECT c.id, c.content FROM block_raw b JOIN block_raw c ON c.id = b.parent_id \
+                 WHERE b.id = '{shared}'"
+            ))
+            .await
+            .map_err(|e| format!("read the container of {shared}: {e:#}"))?;
+        let [row] = rows.as_slice() else {
+            return Err(format!("{shared} has no single parent row: {rows:?}"));
+        };
+        let field = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+                .ok_or_else(|| format!("the container row of {shared} has no {key}: {row:?}"))
+        };
+        let container = EntityUri::parse(&field("id")?)
+            .map_err(|e| format!("container id of {shared}: {e:#}"))?;
+        let title = field("content")?;
+        let path = ctx.org_file_path(&format!("Dk{shared_page}/{title}.org"));
+        match ctx.org_fs.read_to_string(&path).await {
+            Err(e) => problems.push(format!(
+                "the container file {} is MISSING ({e}); vault files: {:?}",
+                path.display(),
+                scanned.files
+            )),
+            Ok(disk) => {
+                let rendered = ctx
+                    .injector()
+                    .expect("a started session has an injector")
+                    .resolve::<holon_filesystem::WritebackRenderer>()
+                    .render_document(&container, &path)
+                    .await
+                    .map_err(|e| format!("render {container}: {e:#}"))?;
+                if rendered.text != disk {
+                    problems.push(format!(
+                        "the container file {} differs from the store's render.\n--- disk\n{disk}\n--- store\n{}",
+                        path.display(),
+                        rendered.text
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file in &scanned.files {
+        let raw = ctx
+            .org_fs
+            .read_to_string(file)
+            .await
+            .map_err(|e| format!("read {}: {e}", file.display()))?;
+        let parsed = holon_orgmode::parse_org_file(file, &raw, &EntityUri::no_parent(), &root)
+            .map_err(|e| format!("parse {}: {e:#}", file.display()))?;
+        for block in parsed.blocks {
+            homes
+                .entry(block.id.to_string())
+                .or_default()
+                .push(file.display().to_string());
+        }
+    }
+    for n in pages.clone() {
+        let ids = if n == shared_page {
+            shape.block_ids(n)
+        } else {
+            PageShape::nested().block_ids(n)
+        };
+        for id in ids {
+            match homes.get(&id).map(Vec::as_slice) {
+                Some([_]) => {}
+                files => problems.push(format!(
+                    "{id} is in {} org files, not one: {files:?}",
+                    files.map_or(0, <[String]>::len)
+                )),
+            }
+        }
+    }
+
+    if let Err(e) = files_match_store(ctx, pages, |n| n == shared_page).await {
+        problems.push(e);
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
 }

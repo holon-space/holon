@@ -715,13 +715,10 @@ mod teeth {
         }
     }
 
-    /// Positive (also the increment-2 H4 settle probe): `go_home` on BOTH the
-    /// SUT and the oracle in lockstep, from the `block:journals`-focused
-    /// seed, keeps the focus invariants green. This proves the production
-    /// `navigation.go_home` focus-*clear* settles to a stable empty
-    /// `current_focus`/`focus_roots` headlessly — the settle path INC 1's
-    /// focus-*set* never exercised — matching the ref's cleared state.
-    /// Non-vacuous (both focus invariants must have run).
+    /// Positive: `go_home` on BOTH the SUT and the oracle in lockstep, from
+    /// the `block:journals`-focused seed, keeps the focus invariants green:
+    /// the production `navigation.go_home` settles on the Home page the
+    /// oracle expects. Non-vacuous (both focus invariants must have run).
     #[test]
     fn navigate_home_lockstep_stays_green() {
         let rt = rt();
@@ -749,20 +746,19 @@ mod teeth {
         }
     }
 
-    /// Teeth: `go_home` on the SUT but NOT the oracle. The `navigation_ref()`
-    /// seed boots focused on `block:journals` WITH journals as an open-pin
-    /// focus root, so the SUT's `go_home` clears its `current_focus` (→
-    /// None) AND its `focus_roots` (→ empty) while the frozen oracle still
-    /// holds journals — so BOTH focus invariants MUST `Fail` (not
-    /// `Skipped`). This also deterministically dispatches `NavigateHome`
-    /// through the real `apply_to_sut` path (the H5 coverage guarantee,
-    /// robust to nextest's per-test process isolation where a cross-test
-    /// counter can't observe the randomized run).
+    /// Teeth: both move to a doc in lockstep, then `go_home` runs on the SUT
+    /// but NOT the oracle. The SUT focuses the Home page while the frozen
+    /// oracle still holds the doc, so BOTH focus invariants MUST `Fail` (not
+    /// `Skipped`). This also dispatches `NavigateHome` through the real
+    /// `apply_to_sut` path in every run.
     #[test]
     fn sut_only_navigate_home_is_caught_by_focus_invariants() {
         let rt = rt();
         let (mut caps, _component) = build_nav_sut(&rt);
-        let ref_state = navigation_ref(); // oracle frozen at the journals-focused seed
+        let mut ref_state = navigation_ref();
+        let away = navigate(EntityUri::parse(DOC1_ID).unwrap());
+        away.apply_to_ref(&mut ref_state);
+        rt.block_on(away.apply_to_sut(&ref_state, &mut caps));
         let t = navigate_home();
         rt.block_on(t.apply_to_sut(&ref_state, &mut caps));
 

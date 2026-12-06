@@ -16,6 +16,70 @@ use holon_core::Result;
 use holon_core::UndoAction;
 use holon_macros::require;
 
+/// An operation parameter's type must say how it is entered: without a
+/// `ParamEntry` impl the trait does not compile, and nothing supplies one by
+/// default.
+///
+/// ```compile_fail,E0277
+/// struct NoEntry;
+/// impl holon_api::FromParam for NoEntry {
+///     fn from_param(_: &str, _: &holon_api::Value) -> Result<Self, String> {
+///         Ok(NoEntry)
+///     }
+/// }
+/// impl From<NoEntry> for holon_api::Value {
+///     fn from(_: NoEntry) -> Self {
+///         holon_api::Value::Null
+///     }
+/// }
+/// #[holon_macros::operations_trait]
+/// #[async_trait::async_trait]
+/// pub trait NoEntryOps<T>: Send + Sync
+/// where
+///     T: Send + Sync + 'static,
+/// {
+///     async fn take(&self, id: &str, value: NoEntry) -> holon_core::Result<holon_core::UndoAction>;
+/// }
+/// # fn main() {}
+/// ```
+///
+/// The same trait with the impl compiles:
+///
+/// ```
+/// struct WithEntry;
+/// impl holon_api::ParamEntry for WithEntry {
+///     fn entry() -> holon_api::ParamEntryKind {
+///         holon_api::ParamEntryKind::Text
+///     }
+///     fn role() -> holon_api::ParamRole {
+///         holon_api::ParamRole::Ask
+///     }
+///     fn type_hint(_: &str) -> holon_api::TypeHint {
+///         holon_api::TypeHint::String
+///     }
+/// }
+/// impl holon_api::FromParam for WithEntry {
+///     fn from_param(_: &str, _: &holon_api::Value) -> Result<Self, String> {
+///         Ok(WithEntry)
+///     }
+/// }
+/// impl From<WithEntry> for holon_api::Value {
+///     fn from(_: WithEntry) -> Self {
+///         holon_api::Value::Null
+///     }
+/// }
+/// #[holon_macros::operations_trait]
+/// #[async_trait::async_trait]
+/// pub trait WithEntryOps<T>: Send + Sync
+/// where
+///     T: Send + Sync + 'static,
+/// {
+///     async fn take(&self, id: &str, value: WithEntry) -> holon_core::Result<holon_core::UndoAction>;
+/// }
+/// # fn main() {}
+/// ```
+pub mod param_entry_is_required {}
+
 /// `#[require]` fixtures for the ADR 0031 guard retarget.
 ///
 /// Every guard is RELATIONAL (P6=A): a predicate over the state the op touches,
