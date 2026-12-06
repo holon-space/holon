@@ -1595,7 +1595,8 @@ cargo-free-checks:
         exit 1
     fi
 
-# The fast checks a lane runs before verify: the cargo-free checks, machete and
+# The fast checks a lane runs before verify: the cargo-free checks, machete,
+# arch-validate and
 # deny always; archlint and deny's advisories only when the diff from the fork
 # point of `base` reaches them (scripts/lane-check-map.py), so a new advisory on an unchanged
 # lock file stays the gate's. Each mapped check it skips prints why.
@@ -1616,6 +1617,7 @@ lane-checks base:
     }
     run cargo-free-checks env MODEL_CHECK_BASE={{base}} just cargo-free-checks
     run machete just machete
+    run arch-validate just arch-validate
     advisories=$(./scripts/lane-check-map.py deny-advisories <<<"$changed")
     if [ "$advisories" = run ]; then
         run deny just deny
