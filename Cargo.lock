@@ -5456,7 +5456,6 @@ dependencies = [
  "fluxdi",
  "futures",
  "futures-signals",
- "holon",
  "holon-api",
  "holon-app",
  "holon-frontend",

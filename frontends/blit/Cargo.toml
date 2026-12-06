@@ -46,7 +46,6 @@ blit-gui-widget = { workspace = true, optional = true }
 blit-text-parley = { workspace = true, optional = true }
 
 holon-tui = { path = "../tui" }
-holon.workspace = true
 holon-frontend = { workspace = true, features = ["otel"] }
 holon-app.workspace = true
 holon-api.workspace = true
