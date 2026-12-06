@@ -422,6 +422,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `pairing-conflict-badge-long-copy-load-timeout`
 - `pairing-conflict-badge-page-copy-unbadged`
 - `paste-block-copy-sql-read-repeat-budget`
+- `phone-width-wrap-timeout-under-load`
 - `pinblock-lazy-day-page-shell`
 - `proptest-sm-shrink-seen-transitions`
 - `quick-open-vault-scale-timeout`
