@@ -2923,7 +2923,7 @@ enum Drawn {
     BlindFact(String),
     /// A transition of the net takes and puts the same pool.
     PoolRoundTrip(String),
-    /// A transition of the net reads its subject from pools only.
+    /// An auto transition of the net reads its subject from pools only.
     PoolSubject(String),
     /// Under L0, an auto transition is declared before a higher-priority one.
     L0OutOfOrder(String),
@@ -3085,7 +3085,8 @@ fn pool_subject(net: &drawn_net::Net) -> Option<String> {
         .iter()
         .find(|t| {
             let inputs: Vec<&usize> = t.consumes.iter().chain(&t.reads).collect();
-            !inputs.is_empty()
+            t.auto
+                && !inputs.is_empty()
                 && inputs
                     .iter()
                     .all(|i| matches!(net.places[**i].1, drawn_net::Cap::Pool(_)))
