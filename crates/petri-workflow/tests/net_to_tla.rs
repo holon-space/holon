@@ -783,23 +783,45 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 static SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
 static NOT_SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
 
+/// A scratch dir outside `target/`, removed also when a case panics: the
+/// target-leftovers check of the gate may run beside this test.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            let msg = format!("remove {}: {e}", self.0.display());
+            // A second panic during unwinding aborts and hides the first one.
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
+            }
+        }
+    }
+}
+
 /// SANY's verdict on the modules: `Ok` when it processed every module with no
 /// error, else its output.
 fn sany(jar: &Path, env: &str, modules: &generate::Modules) -> Result<(), String> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let scratch = Scratch(std::env::temp_dir().join(format!(
         "net_to_tla-{}-{}",
         std::process::id(),
         CASE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    )));
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("DrawnShape.tla"), &modules.shape).unwrap();
     std::fs::write(dir.join("DrawnEnv.tla"), env).unwrap();
     std::fs::write(dir.join("DrawnNet.tla"), &modules.behaviour).unwrap();
+    // SANY extracts its standard modules to java.io.tmpdir and deletes them at
+    // exit; a shared dir breaks a SANY that runs in parallel.
     let out = Command::new("java")
+        .arg(format!("-Djava.io.tmpdir={}/", dir.display()))
         .arg("-cp")
         .arg(jar)
         .args(["tla2sany.SANY", "DrawnNet.tla"])
-        .current_dir(&dir)
+        .current_dir(dir)
         .output()
         .expect("java runs");
     let text = format!(
@@ -807,7 +829,6 @@ fn sany(jar: &Path, env: &str, modules: &generate::Modules) -> Result<(), String
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    std::fs::remove_dir_all(&dir).unwrap();
     let processed = ["DrawnShape", "DrawnEnv", "DrawnNet"]
         .iter()
         .all(|m| text.contains(&format!("Semantic processing of module {m}\n")));
