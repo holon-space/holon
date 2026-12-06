@@ -353,6 +353,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `adoption-missing-owner-disclosure-load`
 - `advice-dismiss-prod-session-row-missing`
 - `advice-gate-weave-row-missing`
+- `answer-w1-not-enabled-inflight`
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
 - `bulk-add-sibling-order`
