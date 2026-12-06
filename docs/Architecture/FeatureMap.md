@@ -354,6 +354,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `advice-dismiss-prod-session-row-missing`
 - `advice-gate-weave-row-missing`
 - `answer-w1-not-enabled-inflight`
+- `answer-w1-not-enabled-inflight-timeout`
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
 - `bulk-add-sibling-order`
