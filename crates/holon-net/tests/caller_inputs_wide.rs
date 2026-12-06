@@ -1739,6 +1739,9 @@ struct Machine {
     clock: Duration,
     requests: Vec<EffectRequest>,
     occurrences: Vec<OccurrenceId>,
+    /// The members of `occurrences`: a net that never quiesces mints
+    /// thousands, and a scan of the `Vec` per call would make a case quadratic.
+    known: BTreeSet<OccurrenceId>,
     fresh: u64,
     /// Every place name a result put into.
     outputs: BTreeSet<String>,
@@ -1752,6 +1755,7 @@ impl Machine {
             clock: Duration::ZERO,
             requests: vec![],
             occurrences: vec![],
+            known: BTreeSet::new(),
             fresh: 0,
             outputs: BTreeSet::new(),
         }
@@ -1790,10 +1794,9 @@ impl Machine {
     }
 
     fn refresh(&mut self) {
-        let occ: Vec<_> = self.exec.occurrences().map(|(o, _)| o.clone()).collect();
-        for o in occ {
-            if !self.occurrences.contains(&o) {
-                self.occurrences.push(o);
+        for (o, _) in self.exec.occurrences() {
+            if self.known.insert(o.clone()) {
+                self.occurrences.push(o.clone());
             }
         }
     }

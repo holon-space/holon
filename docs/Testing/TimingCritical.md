@@ -256,6 +256,7 @@ one. It needs the test binaries built, so it runs inside
 | --- | --- | --- | --- |
 | `frontend_suite::split_block_stale_display_regression::split_block_stale_viewmodel_display_regression` | 121 s | 484 s | 6 completed runs, load 4.8-8.6, 2026-10-19 |
 | `projector_lag_lock::convert_block_to_page_survives_a_lagging_projection` | 108 s | 432 s | 6 completed runs, load 5.5-9.9, 2026-10-19 |
+| `caller_inputs::no_sequence_of_caller_calls_panics` | 25.29 s | 202 s | 5 completed runs, load 15.2-15.8, 2026-12-06; cap at the clamp top because under 56 busy loops (load 75-146) runs took up to 154 s |
 
 ## Load-sensitive binaries
 
