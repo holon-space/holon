@@ -498,7 +498,7 @@ fn registry_entities_in_slot(registry: &RenderRegistry, slot: usize) -> Vec<holo
     registry
         .selectables
         .iter()
-        .filter(|r| r.region == slot && r.rows > 0 && r.cols > 0)
+        .filter(|r| r.region == slot && r.bounds.rows > 0 && r.bounds.cols > 0)
         // ALLOW(filter_map_ok): the registry holds whatever id the builder
         // tagged (raw row ids without a scheme); the trait contract is
         // `Vec<EntityUri>` and non-URI ids aren't addressable anyway.
@@ -878,10 +878,12 @@ mod tests {
             kind: SelectableKind::Block,
             region: slot,
             editable: None,
-            start_row: 0,
-            start_col: 0,
-            rows: 1,
-            cols: 10,
+            bounds: crate::geometry::CellRect {
+                start_row: 0,
+                start_col: 0,
+                rows: 1,
+                cols: 10,
+            },
             widget_type: "render_entity".to_string(),
             displayed_text: None,
         }
@@ -897,7 +899,7 @@ mod tests {
     #[test]
     fn entities_in_slot_filters_by_region_and_visible_extent() {
         let mut zero_extent = region_entry("block:hidden", 1, None);
-        zero_extent.rows = 0;
+        zero_extent.bounds.rows = 0;
         let registry = RenderRegistry {
             selectables: vec![
                 region_entry("block:sidebar-item", 0, None),

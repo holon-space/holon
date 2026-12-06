@@ -1,4 +1,4 @@
-//! Transition: navigate home (return to root) in a region.
+//! Transition: navigate home (focus the Home page) in a region.
 //!
 //! @pbt rung dispatch
 //!   UNFAITHFUL SHORTCUT (audit TR-NAV): `apply_navigate_home` dispatches
@@ -36,8 +36,7 @@ use crate::pbt::transition_budgets::REACTIVE_BASE;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::docs_tolerance;
 
-/// Return to root (home) in a region's navigation history.
-/// Clears all navigation state for the region and sets focus to None globally.
+/// Focus the region on the Home page that the `:home:` layout property names.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, holon_macros::StepVocabulary)]
 #[step_template("I navigate home in region {region}")]
 pub struct NavigateHome {
@@ -80,10 +79,8 @@ impl<R: RefLifecycle + RefNavHistoryMut> TransitionRef<R> for NavigateHome {
     }
 
     fn apply_to_ref(&self, state: &mut R) {
-        // The whole `focus(region, None)` reference effect — idempotency guard,
-        // home-row push, open-pin reset, region + global focus clear, editor
-        // blur — lives in `RefNavHistoryMut::nav_go_home` (mirrors
-        // `provider.rs::focus`).
+        // The reference effect of `provider.rs::go_home` lives in
+        // `RefNavHistoryMut::nav_go_home`.
         state.nav_go_home(self.region);
     }
 }

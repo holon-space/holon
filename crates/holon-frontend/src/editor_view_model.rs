@@ -1518,7 +1518,6 @@ mod tests {
                 affected_fields: fields.iter().map(|s| s.to_string()).collect(),
                 id_column: "id".to_string(),
                 description: String::new(),
-                param_mappings: vec![],
                 target_scope: holon_api::TargetScope::Block,
                 boundary_behavior: holon_api::BoundaryBehavior::Unclassified,
                 menu_exposure: holon_api::MenuExposure::NotListed {
@@ -1534,11 +1533,7 @@ mod tests {
     }
 
     fn param(name: &str) -> OperationParam {
-        OperationParam {
-            name: name.into(),
-            type_hint: TypeHint::String,
-            description: String::new(),
-        }
+        OperationParam::from_hint(name, TypeHint::String, String::new())
     }
 
     fn test_controller() -> EditorViewModel {

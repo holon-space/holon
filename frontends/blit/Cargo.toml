@@ -1,0 +1,78 @@
+[package]
+name = "holon-blit"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+autotests = false
+
+# `workspace-hack` is the cargo-hakari feature-unification crate: every
+# member depends on it and no member references it in source, by design.
+[package.metadata.cargo-machete]
+ignored = ["workspace-hack"]
+
+[lib]
+name = "holon_blit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "holon-blit"
+path = "src/main.rs"
+
+[features]
+desktop = ["dep:blit-desktop", "dep:blit-gui", "dep:blit-gui-widget", "dep:blit-text-parley"]
+
+[[bin]]
+name = "holon-blit-desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
+
+[[test]]
+name = "blit_ui_pbt"
+path = "tests/blit_ui_pbt.rs"
+harness = false
+
+[[test]]
+name = "blit_process"
+path = "tests/blit_process/main.rs"
+
+[dependencies]
+blit.workspace = true
+blit-widget.workspace = true
+blit-tui.workspace = true
+blit-desktop = { workspace = true, features = ["cpu"], optional = true }
+blit-gui = { workspace = true, optional = true }
+blit-gui-widget = { workspace = true, optional = true }
+blit-text-parley = { workspace = true, optional = true }
+
+holon-tui = { path = "../tui" }
+holon-frontend = { workspace = true, features = ["otel"] }
+holon-app.workspace = true
+holon-api.workspace = true
+holon-secrets.workspace = true
+holon-mcp = { path = "../mcp" }
+
+fluxdi.workspace = true
+
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures.workspace = true
+futures-signals.workspace = true
+async-trait.workspace = true
+libc = "0.2"
+
+anyhow.workspace = true
+miette.workspace = true
+
+tracing.workspace = true
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+holon-integration-tests = { path = "../../crates/holon-integration-tests" }
+holon-pbt-core = { path = "../../crates/holon-pbt-core" }
+proptest.workspace = true
+proptest-state-machine.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+blit-cpu.workspace = true
+blit-profile.workspace = true
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }

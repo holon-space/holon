@@ -842,7 +842,7 @@ impl EntityCellRegistry for BlockCellRegistry {
             return Ok(None);
         }
         let kids = backend
-            .list_children(parent_id)
+            .list_row_children(parent_id)
             .await
             .map_err(|e| anyhow!("live_children({parent_id}): {e:#}"))?;
         Ok(Some(kids))

@@ -5475,7 +5475,8 @@ fn navigation_caret_target(
 /// through the editor-less `page_title` variant.
 ///
 /// Returns `None` for every intent that seats no caret: non-navigation ops,
-/// other regions, and `go_home`/`new_tab` (which land on a blank view).
+/// other regions, and `go_home`/`new_tab` (their Home target is a
+/// `navigation_history` read away).
 fn seat_caret_for_navigation(
     ui_state: &UiState,
     intent: &crate::operations::OperationIntent,
@@ -5524,11 +5525,11 @@ fn seat_caret_for_navigation(
             ui_state.bump_main_nav();
             block_id
         }
-        // Both land the region on its blank home view, so neither carries a
-        // target to mirror, and the panel shows new content — scroll resets.
-        // `new_tab` differs from `go_home` only in the SQL layer (it closes no
-        // other open row). Region-gated like the arm above: both ops take a
-        // region, and only main's focus and scroll live in this mirror.
+        // Both land the region on the Home page, which the intent does not
+        // name, so neither carries a target to mirror, and the panel shows new
+        // content — scroll resets. `new_tab` differs from `go_home` only in
+        // the SQL layer (it closes no other open row). Region-gated like the
+        // arm above: only main's focus and scroll live in this mirror.
         Ok(NavigationOp::GoHome | NavigationOp::NewTab) => {
             let region = intent
                 .params
@@ -5536,8 +5537,8 @@ fn seat_caret_for_navigation(
                 .and_then(|v| v.as_string())
                 .unwrap_or("main");
             if region == "main" {
-                // ALLOW(direct_focus_mutation): the blank home view has no row
-                // to hold a caret.
+                // ALLOW(direct_focus_mutation): the intent does not name the
+                // Home page, so no row to hold a caret is known here.
                 ui_state.set_focus(None);
                 ui_state.bump_main_nav();
             }

@@ -6,6 +6,139 @@
     "path": ".",
     "dirs": [
       {
+        "name": "blit",
+        "path": "blit",
+        "c4_level": "container",
+        "description": "blit terminal and desktop frontend — the MVVM **View** layer; its render functions build blit widgets from holon-frontend's `ReactiveViewModel`. It runs beside the holon-tui terminal frontend and reuses that crate's renderer-free modules (DI, geometry, keybindings, hang-up, stderr).",
+        "pattern": "MVVM View",
+        "pattern_status": "planned",
+        "content": "@c4 container\n@c4 layer UI\nPattern: MVVM View\n\nblit terminal and desktop frontend — the MVVM **View** layer; its render\nfunctions build blit widgets from holon-frontend's `ReactiveViewModel`.\nIt runs beside the holon-tui terminal frontend and reuses that crate's\nrenderer-free modules (DI, geometry, keybindings, hang-up, stderr).",
+        "source_file": "blit/src/lib.rs",
+        "layer": "UI",
+        "dirs": [
+          {
+            "name": "src",
+            "path": "blit/src",
+            "dirs": [
+              {
+                "name": "bin",
+                "path": "blit/src/bin",
+                "files": [
+                  {
+                    "name": "desktop.rs"
+                  }
+                ]
+              },
+              {
+                "name": "render",
+                "path": "blit/src/render",
+                "c4_level": "unknown",
+                "description": "Builds a `ReactiveViewModel` tree into blit widgets through the [`Gfx`] adapter, so the terminal and the desktop window share one renderer.",
+                "pattern_status": "planned",
+                "content": "Builds a `ReactiveViewModel` tree into blit widgets through the [`Gfx`]\nadapter, so the terminal and the desktop window share one renderer.\n\nCounterpart of `frontends/gpui/src/render/builders/mod.rs`. The shadow\ninterpreter (in `holon-frontend`) has already turned the `RenderExpr` into\na `ReactiveViewModel`; this module walks that tree, reading the reactive\n`expr`, `props`, `data` mutables and the `collection` `MutableVec` snapshot.",
+                "source_file": "blit/src/render/mod.rs",
+                "parent": "blit",
+                "files": [
+                  {
+                    "name": "frame_memo.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "app_main.rs"
+              },
+              {
+                "name": "boot_tty.rs"
+              },
+              {
+                "name": "desktop.rs"
+              },
+              {
+                "name": "gfx.rs"
+              },
+              {
+                "name": "input_pump.rs"
+              },
+              {
+                "name": "kitty_keys.rs"
+              },
+              {
+                "name": "lib.rs"
+              },
+              {
+                "name": "main.rs"
+              },
+              {
+                "name": "shell.rs"
+              },
+              {
+                "name": "user_driver.rs"
+              }
+            ]
+          },
+          {
+            "name": "tests",
+            "path": "blit/tests",
+            "dirs": [
+              {
+                "name": "blit_process",
+                "path": "blit/tests/blit_process",
+                "files": [
+                  {
+                    "name": "main.rs"
+                  },
+                  {
+                    "name": "terminal.rs"
+                  }
+                ]
+              },
+              {
+                "name": "common",
+                "path": "blit/tests/common",
+                "c4_level": "unknown",
+                "description": "Shared scaffolding for the blit integration tests.",
+                "pattern_status": "planned",
+                "content": "Shared scaffolding for the blit integration tests.",
+                "source_file": "blit/tests/common/mod.rs",
+                "parent": "blit",
+                "files": [
+                  {
+                    "name": "desktop_smoke.rs"
+                  },
+                  {
+                    "name": "mod.rs"
+                  },
+                  {
+                    "name": "pbt_main.rs"
+                  },
+                  {
+                    "name": "screen_invariants.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "blit_ui_pbt.rs"
+              }
+            ]
+          }
+        ],
+        "files": [
+          {
+            "name": "Cargo.toml"
+          },
+          {
+            "name": "README.md"
+          }
+        ]
+      },
+      {
         "name": "dioxus-web",
         "path": "dioxus-web",
         "dirs": [
@@ -664,6 +797,12 @@
                     "name": "sim_windowed_replay.rs"
                   },
                   {
+                    "name": "text_fit.rs"
+                  },
+                  {
+                    "name": "touch.rs"
+                  },
+                  {
                     "name": "windowed_wide.rs"
                   }
                 ]
@@ -921,6 +1060,9 @@
                 "name": "panic_records_seen_after_a_drawn_frame_windowed.rs"
               },
               {
+                "name": "phone_width_outline_windowed.rs"
+              },
+              {
                 "name": "plain_path_scroll.rs"
               },
               {
@@ -996,7 +1138,16 @@
                 "name": "settings_stored_secret_windowed.rs"
               },
               {
+                "name": "settings_unreadable_secret_store_windowed.rs"
+              },
+              {
+                "name": "settle_waits_for_condition_bridge_windowed.rs"
+              },
+              {
                 "name": "settle_waits_for_late_row_bridge.rs"
+              },
+              {
+                "name": "settle_waits_for_one_shot_dispatches_windowed.rs"
               },
               {
                 "name": "settle_window_fixed_point.rs"
@@ -1051,6 +1202,9 @@
               },
               {
                 "name": "toast_stack_order_windowed.rs"
+              },
+              {
+                "name": "touch_scroll_windowed.rs"
               },
               {
                 "name": "tracked_layout_neutrality.rs"
@@ -1156,6 +1310,9 @@
             "name": "src",
             "path": "holon-worker/src",
             "files": [
+              {
+                "name": "app_layout.rs"
+              },
               {
                 "name": "lib.rs"
               },

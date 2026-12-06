@@ -12,7 +12,6 @@ fn descriptor(entity: &str, op: &str, params: Vec<OperationParam>) -> OperationD
         required_params: params,
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: crate::TargetScope::Block,
         boundary_behavior: crate::BoundaryBehavior::Unclassified,
         menu_exposure: crate::MenuExposure::NotListed {
@@ -27,11 +26,7 @@ fn descriptor(entity: &str, op: &str, params: Vec<OperationParam>) -> OperationD
 }
 
 fn param(name: &str, hint: TypeHint) -> OperationParam {
-    OperationParam {
-        name: name.to_string(),
-        type_hint: hint,
-        description: name.to_string(),
-    }
+    OperationParam::from_hint(name.to_string(), hint, name.to_string())
 }
 
 fn entity_id(entity: &str) -> TypeHint {
@@ -215,11 +210,11 @@ fn a_string_described_as_an_id_is_refused_even_under_a_value_name() {
     let error = validate_entity_references(&[descriptor(
         "block",
         "merge_blocks_plan",
-        vec![OperationParam {
-            name: "canonical".to_string(),
-            type_hint: TypeHint::String,
-            description: "The surviving block id".to_string(),
-        }],
+        vec![OperationParam::from_hint(
+            "canonical".to_string(),
+            TypeHint::String,
+            "The surviving block id".to_string(),
+        )],
     )])
     .expect_err("a String described as an id is a declaration hole");
     assert!(error.contains("'canonical'"), "{error}");

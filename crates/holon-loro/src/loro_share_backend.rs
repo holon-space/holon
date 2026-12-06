@@ -75,8 +75,6 @@ use crate::shared_tree::ExitRoot;
 use crate::shared_tree::HistoryRetention;
 use crate::shared_tree::MountRole;
 use crate::shared_tree::NestedShareRefusal;
-use crate::shared_tree::SHARE_ROLE_MOUNT;
-use crate::shared_tree::SHARE_ROLE_PROPERTY;
 use crate::shared_tree::SHARED_TREE_ID_PROPERTY;
 use crate::shared_tree::ShareKind;
 use crate::shared_tree::SharedTreeId;
@@ -199,13 +197,11 @@ where
 {
     /// Share the subtree rooted at `id`. Returns a base64-encoded ticket
     /// via `OperationResult::response`.
-    ///
-    /// `retention` must be `"full"` or `"none"`.
     #[holon_macros::affects("parent_id")]
     async fn share_subtree(
         &self,
         #[entity_ref("block")] id: &str,
-        retention: String,
+        retention: Retention,
     ) -> Result<OperationResult>;
 
     /// Accept a shared subtree under `parent_id`, using a ticket generated
@@ -493,8 +489,13 @@ enum RootPlacement {
     /// it lends the row its parent and position and nothing else.
     Page { parent: EntityUri, sort_key: String },
     /// Block share: the shared block sits under the synthetic container page
-    /// the mount projects as.
-    Container { mount: EntityUri },
+    /// the mount projects as, and the mount's own row sits at `parent` /
+    /// `sort_key`, where the mount node is.
+    Container {
+        mount: EntityUri,
+        parent: EntityUri,
+        sort_key: String,
+    },
 }
 
 impl RootPlacement {
@@ -506,10 +507,7 @@ impl RootPlacement {
         shared_tree_id: &str,
     ) {
         for snap in blocks.values_mut() {
-            snap.block
-                .properties
-                .entry(SHARED_TREE_ID_PROPERTY.to_string())
-                .or_insert_with(|| Value::String(shared_tree_id.to_string()));
+            crate::shared_tree::stamp_shared_row(&mut snap.block, shared_tree_id);
             if !(snap.block.parent_id.is_no_parent() || snap.block.parent_id.is_sentinel()) {
                 continue;
             }
@@ -518,7 +516,7 @@ impl RootPlacement {
                     snap.block.parent_id = parent.clone();
                     snap.sort_key = sort_key.clone();
                 }
-                RootPlacement::Container { mount } => snap.block.parent_id = mount.clone(),
+                RootPlacement::Container { mount, .. } => snap.block.parent_id = mount.clone(),
             }
         }
     }
@@ -557,24 +555,49 @@ impl ShareRoot {
     /// The placement the mount currently gives the root.
     fn placement(&self, global: &LoroDoc) -> anyhow::Result<RootPlacement> {
         let tree = global.get_tree(crate::loro_backend::TREE_NAME);
+        let parent = crate::loro_backend::node_parent_uri(&tree, self.mount)?;
+        let sort_key = crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
+            anyhow::anyhow!(
+                "mount node {:?} has no fractional index, so the row it places has no position",
+                self.mount
+            )
+        })?;
         if !self.root_is_page {
             let mount = read_stable_id(&tree, self.mount).ok_or_else(|| {
                 anyhow::anyhow!("mount node {:?} has no readable STABLE_ID", self.mount)
             })?;
             return Ok(RootPlacement::Container {
                 mount: EntityUri::parse(&block_uri_from_bare(&mount))?,
+                parent,
+                sort_key,
             });
         }
-        Ok(RootPlacement::Page {
-            parent: crate::loro_backend::node_parent_uri(&tree, self.mount)?,
-            sort_key: crate::loro_backend::node_sort_key(&tree, self.mount).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "mount node {:?} has no fractional index, so the page it places has no \
-                     position",
-                    self.mount
-                )
-            })?,
-        })
+        Ok(RootPlacement::Page { parent, sort_key })
+    }
+
+    /// The write that moves a block share's mount row to where `placement`
+    /// puts the mount node: its `parent_id` and `sort_key`, nothing else.
+    /// `None` for a page share, or when the mount has not moved since `prior`.
+    fn mount_row_move(
+        prior: &RootPlacement,
+        placement: &RootPlacement,
+    ) -> Option<(String, StorageEntity)> {
+        let RootPlacement::Container {
+            mount,
+            parent,
+            sort_key,
+        } = placement
+        else {
+            return None;
+        };
+        if prior == placement {
+            return None;
+        }
+        let mut params = StorageEntity::new();
+        params.insert("id".into(), Value::String(mount.to_string()));
+        params.insert("parent_id".into(), Value::String(parent.to_string()));
+        params.insert("sort_key".into(), Value::String(sort_key.clone()));
+        Some(("update".to_string(), params))
     }
 }
 
@@ -638,13 +661,14 @@ impl ShareProjection {
         let mut unreadable = Vec::new();
         let (ops, after_settled) =
             share_diff_ops(&self.doc, &before, &placement, stid, &mut unreadable);
+        let mount_move = ShareRoot::mount_row_move(&mark.placement, &placement);
         crate::loro_sync_controller::disclose_unreadable_fields(
             &self.bus,
             &mut mark.unreadable,
             |_| true,
             unreadable,
         );
-        if !ops.is_empty() {
+        if !ops.is_empty() || mount_move.is_some() {
             // Integrity guard (see `first_local_collision`): a synced-in
             // remote edit must never project a block whose id shadows a
             // LIVE local block. Refuse loudly (banner + `Err` freezes the
@@ -673,8 +697,11 @@ impl ShareProjection {
             // `position: None` — the Loro tree owns order, this sink
             // never mints re-keys, so a peer block's `_order_rekeys`
             // property is structurally unable to reach the re-key channel.
+            // The mount row is a local row by design, so it joins the batch
+            // after the collision guard.
             let batch: Vec<holon_core::BatchOp> = ops
                 .into_iter()
+                .chain(mount_move)
                 .map(|(op_name, params)| holon_core::BatchOp::data(op_name, params))
                 .collect();
             if let Err(e) = self
@@ -1060,32 +1087,41 @@ impl LoroShareBackend {
         let Some(sql_ops) = self.sql_ops.as_ref() else {
             return Ok(());
         };
+        let mount = EntityUri::parse(mount_block_uri)?;
+        let sort_key = self
+            .global_doc()
+            .await?
+            .with_read(|doc| {
+                let node = find_tree_id_by_stable_id(doc, &mount)
+                    .ok_or_else(|| anyhow::anyhow!("no mount node in the global doc"))?;
+                crate::loro_backend::node_sort_key(
+                    &doc.get_tree(crate::loro_backend::TREE_NAME),
+                    node,
+                )
+                .ok_or_else(|| anyhow::anyhow!("the mount node has no fractional index"))
+            })
+            .map_err(|e| err(format!("read the position of mount {mount}: {e:#}")))?;
+        let mut row = holon_api::Block::new_text(mount, EntityUri::parse(parent_block_uri)?, "");
+        crate::shared_tree::fill_block_share_mount_row(&mut row, shared_tree_id);
         let mut params = StorageEntity::new();
         params.insert("id".into(), Value::String(mount_block_uri.to_string()));
         params.insert(
             "parent_id".into(),
             Value::String(parent_block_uri.to_string()),
         );
-        params.insert(
-            "content".into(),
-            Value::String(format!("Shared tree ({shared_tree_id})")),
-        );
-        params.insert("content_type".into(), Value::String("text".to_string()));
+        params.insert("sort_key".into(), Value::String(sort_key));
+        params.insert("content".into(), Value::String(row.content));
+        params.insert("content_type".into(), row.content_type.into());
         params.insert(
             "tags".into(),
-            Value::Array(vec![Value::String(holon_api::block::PAGE_TAG.to_string())]),
+            Value::Array(row.tags.to_vec().into_iter().map(Value::String).collect()),
         );
         // Custom properties — `SqlOperationProvider::prepare_create` packs
         // any key not in the schema-derived block columns into the `properties`
         // JSON.
-        params.insert(
-            SHARE_ROLE_PROPERTY.into(),
-            Value::String(SHARE_ROLE_MOUNT.to_string()),
-        );
-        params.insert(
-            SHARED_TREE_ID_PROPERTY.into(),
-            Value::String(shared_tree_id.to_string()),
-        );
+        for (key, value) in row.properties {
+            params.insert(key.into(), value);
+        }
 
         // A share accepted UNDER a block of a read-only-homed document puts the
         // container itself inside that document.
@@ -1742,21 +1778,78 @@ fn structural_share_rejection(id: &EntityUri) -> Option<String> {
     None
 }
 
-fn parse_retention(s: &str) -> Result<HistoryRetention> {
-    match s {
-        "none" => Ok(HistoryRetention::None),
-        // `HistoryRetention::Full` exports the full forked oplog, which retains
-        // the content/history of the pruned NON-subtree nodes (the rest of the
-        // vault). Sharing that is a whole-vault history leak, so it is disabled
-        // at the boundary. The variant is kept for internal/test use only.
-        // See docs/Reference/SUBTREE_SHARING.md B1.
-        "full" => Err(err("retention 'full' is disabled: it would leak the \
-                           content and history of your other (non-shared) notes \
-                           to the recipient. Use 'none' (state-only sharing).")),
-        "since" => Err(err("retention 'since' is not yet supported; use 'none'")),
-        other => Err(err(format!(
-            "unknown retention '{other}' (expected 'none')"
-        ))),
+/// How much history a share carries: exactly the values a share may be made
+/// with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    /// The subtree's current state, no history.
+    None,
+}
+
+impl Retention {
+    const VARIANTS: [(&'static str, Retention); 1] = [("none", Retention::None)];
+
+    fn history(self) -> HistoryRetention {
+        match self {
+            Retention::None => HistoryRetention::None,
+        }
+    }
+}
+
+impl holon_api::ParamEntry for Retention {
+    fn entry() -> holon_api::ParamEntryKind {
+        holon_api::ParamEntryKind::of_hint(&Self::type_hint(""))
+    }
+    fn role() -> holon_api::ParamRole {
+        holon_api::ParamRole::Ask
+    }
+    fn type_hint(_: &str) -> holon_api::TypeHint {
+        holon_api::TypeHint::Enum {
+            type_name: "Retention".to_string(),
+            variants: Self::VARIANTS
+                .iter()
+                .map(|(label, _)| label.to_string())
+                .collect(),
+        }
+    }
+}
+
+impl holon_api::FromParam for Retention {
+    fn from_param(name: &str, value: &Value) -> std::result::Result<Self, String> {
+        let Value::String(raw) = value else {
+            return Err(format!(
+                "parameter '{name}': value {value:?} is not a retention"
+            ));
+        };
+        if let Some((_, retention)) = Self::VARIANTS.iter().find(|(label, _)| label == raw) {
+            return Ok(*retention);
+        }
+        Err(match raw.as_str() {
+            // `HistoryRetention::Full` exports the full forked oplog, which
+            // retains the content and history of the pruned NON-subtree nodes
+            // (docs/Reference/SUBTREE_SHARING.md B1).
+            "full" => format!(
+                "parameter '{name}': value \"full\" is disabled: it would leak the content and \
+                 history of your other (non-shared) notes to the recipient. Use \"none\" \
+                 (state-only sharing)."
+            ),
+            "since" => {
+                format!("parameter '{name}': value \"since\" is not yet supported; use \"none\"")
+            }
+            other => format!(
+                "parameter '{name}': value {other:?} is not a retention (expected \"none\")"
+            ),
+        })
+    }
+}
+
+impl From<Retention> for Value {
+    fn from(retention: Retention) -> Self {
+        let (label, _) = Retention::VARIANTS
+            .iter()
+            .find(|(_, r)| *r == retention)
+            .expect("every retention has a label");
+        Value::String(label.to_string())
     }
 }
 
@@ -2047,7 +2140,7 @@ fn is_already_advertising(e: &anyhow::Error) -> bool {
 
 #[async_trait]
 impl SubtreeShareOperations<()> for LoroShareBackend {
-    async fn share_subtree(&self, id: &str, retention: String) -> Result<OperationResult> {
+    async fn share_subtree(&self, id: &str, retention: Retention) -> Result<OperationResult> {
         let identity = self.identity()?;
         let id_uri =
             EntityUri::parse(id).map_err(|e| err(format!("invalid block URI {id:?}: {e:#}")))?;
@@ -2061,7 +2154,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         if let Some(reason) = structural_share_rejection(&id_uri) {
             return Err(err(reason));
         }
-        let retention = parse_retention(&retention)?;
+        let retention = retention.history();
         let collab = self.global_doc().await?;
         let shared_tree_id = SharedTreeId::new_random();
         let mount_stable_id = format!("block:{}", Uuid::new_v4());
@@ -3460,6 +3553,8 @@ mod tests {
     use super::*;
     use crate::loro_backend::STABLE_ID;
     use crate::loro_document_store::LoroDocumentStore;
+    use crate::shared_tree::SHARE_ROLE_MOUNT;
+    use crate::shared_tree::SHARE_ROLE_PROPERTY;
 
     /// A device's keychain, as a value a restart can be handed again. The
     /// production keychain outlives the process; an in-memory double only
@@ -3665,6 +3760,8 @@ mod tests {
             &before,
             &RootPlacement::Container {
                 mount: EntityUri::block("mount"),
+                parent: EntityUri::block("page"),
+                sort_key: "a0".to_string(),
             },
             "test-tree",
             &mut Vec::new(),
@@ -3708,6 +3805,8 @@ mod tests {
             &before,
             &RootPlacement::Container {
                 mount: EntityUri::block("mount"),
+                parent: EntityUri::block("page"),
+                sort_key: "a0".to_string(),
             },
             "test-tree",
             &mut Vec::new(),
@@ -3796,34 +3895,43 @@ mod tests {
         assert_eq!(snapshot_blocks_from_doc(&fork_latest).len(), 2);
     }
 
-    #[test]
-    fn parse_retention_none_is_accepted() {
-        assert!(matches!(
-            parse_retention("none").ok().unwrap(),
-            HistoryRetention::None
-        ));
+    fn assert_retention_boundary(raw: &str) {
+        use holon_api::FromParam;
+        match Retention::from_param("retention", &Value::String(raw.to_string())) {
+            Ok(retention) => {
+                assert_eq!(raw, "none");
+                assert!(matches!(retention.history(), HistoryRetention::None));
+            }
+            Err(msg) => {
+                assert_ne!(raw, "none");
+                assert!(msg.contains(&format!("{raw:?}")), "{msg:?} names {raw:?}");
+                assert!(msg.contains("'retention'"), "{msg:?} names the parameter");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        /// The boundary accepts exactly the retention values a share may be
+        /// made with and refuses every other string, naming it.
+        #[test]
+        fn retention_boundary_accepts_only_its_variants(raw in "\\PC{0,12}") {
+            for fixed in ["none", "full", "since", "garbage", "None", "", " none"] {
+                assert_retention_boundary(fixed);
+            }
+            assert_retention_boundary(&raw);
+        }
     }
 
     #[test]
-    fn parse_retention_full_is_rejected_as_leaky() {
-        // "full" is disabled at the boundary because it leaks the whole vault's
-        // history to the recipient (docs/Reference/SUBTREE_SHARING.md B1).
-        let err = parse_retention("full").err().unwrap();
-        let msg = format!("{err}");
-        assert!(msg.contains("disabled"), "unexpected error: {msg}");
-        assert!(msg.contains("leak"), "unexpected error: {msg}");
-    }
-
-    #[test]
-    fn parse_retention_since_is_rejected() {
-        let err = parse_retention("since").err().unwrap();
-        assert!(format!("{err}").contains("not yet supported"));
-    }
-
-    #[test]
-    fn parse_retention_unknown_is_rejected() {
-        let err = parse_retention("garbage").err().unwrap();
-        assert!(format!("{err}").contains("unknown retention"));
+    fn retention_full_is_refused_as_leaky() {
+        use holon_api::FromParam;
+        let msg = Retention::from_param("retention", &Value::String("full".into())).unwrap_err();
+        assert!(msg.contains("disabled") && msg.contains("leak"), "{msg}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3857,7 +3965,10 @@ mod tests {
         // No block with this stable_id exists in the empty store, so the
         // downstream Loro lookup should fail.
         let err = backend
-            .share_subtree("block:00000000-0000-0000-0000-000000000000", "none".into())
+            .share_subtree(
+                "block:00000000-0000-0000-0000-000000000000",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap_err();
         let msg = format!("{err}");
@@ -3873,7 +3984,7 @@ mod tests {
         // URI.
         let (backend, _dir) = make_backend();
         let err = backend
-            .share_subtree("file:foo", "none".into())
+            .share_subtree("file:foo", crate::loro_share_backend::Retention::None)
             .await
             .unwrap_err();
         assert!(
@@ -3889,7 +4000,10 @@ mod tests {
     async fn share_rejects_root_layout_block() {
         let (backend, _dir) = make_backend();
         let err = backend
-            .share_subtree(holon_api::ROOT_LAYOUT_BLOCK_ID, "none".into())
+            .share_subtree(
+                holon_api::ROOT_LAYOUT_BLOCK_ID,
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -3904,7 +4018,10 @@ mod tests {
     async fn share_rejects_default_doc_root() {
         let (backend, _dir) = make_backend();
         let err = backend
-            .share_subtree(holon_api::DEFAULT_DOC_BLOCK_ID, "none".into())
+            .share_subtree(
+                holon_api::DEFAULT_DOC_BLOCK_ID,
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -4023,7 +4140,10 @@ mod tests {
         let (seen_b, _sub_b) = watch(&collab_b);
 
         let share_response = backend_a
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket_json: serde_json::Value = match share_response.response.unwrap() {
@@ -4081,7 +4201,10 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let share_response = backend_a
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket_json: serde_json::Value = match share_response.response.unwrap() {
@@ -4152,7 +4275,10 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let share_response = backend_a
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket_json: serde_json::Value = match share_response.response.unwrap() {
@@ -4260,7 +4386,10 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let share_response = backend_a
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket_json: serde_json::Value = match share_response.response.unwrap() {
@@ -4367,7 +4496,10 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let share_response = backend_a
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket_json: serde_json::Value = match share_response.response.unwrap() {
@@ -5000,7 +5132,7 @@ mod tests {
     /// Share A's subtree and return `(ticket, shared_tree_id)`.
     async fn share_and_ticket(backend: &LoroShareBackend, block: &str) -> (String, SharedTreeId) {
         let resp = backend
-            .share_subtree(block, "none".into())
+            .share_subtree(block, crate::loro_share_backend::Retention::None)
             .await
             .expect("share_subtree");
         let j: serde_json::Value = match resp.response.unwrap() {
@@ -5620,7 +5752,7 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let resp = backend_a
-            .share_subtree("block:shared", "none".into())
+            .share_subtree("block:shared", crate::loro_share_backend::Retention::None)
             .await
             .unwrap();
         let j: serde_json::Value = match resp.response.unwrap() {
@@ -5684,7 +5816,7 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let resp = backend_a
-            .share_subtree("block:shared", "none".into())
+            .share_subtree("block:shared", crate::loro_share_backend::Retention::None)
             .await
             .unwrap();
         let j: serde_json::Value = match resp.response.unwrap() {
@@ -5827,7 +5959,7 @@ mod tests {
         seed_block(&backend_b, "root-b", None, "root-b").await;
 
         let resp = backend_a
-            .share_subtree("block:shared", "none".into())
+            .share_subtree("block:shared", crate::loro_share_backend::Retention::None)
             .await
             .unwrap();
         let j: serde_json::Value = match resp.response.unwrap() {
@@ -6584,7 +6716,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mount_projected_under_a_read_only_homed_parent_is_adopted() {
         let (backend, sql, documents, step, _dir) = make_backend_with_tier();
-        let mount = "block:mount-in-recipe";
+        plant_mount(backend.test_global_doc().await.as_ref(), "stid-mount", None);
+        let mount = "block:mount";
 
         backend
             .project_container_to_sql(mount, step.as_str(), "stid-mount")
@@ -6693,7 +6826,10 @@ mod tests {
         .await;
 
         let resp = backend
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let json: serde_json::Value = match resp.response.unwrap() {
@@ -6770,7 +6906,10 @@ mod tests {
         .await;
 
         let e = backend
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .expect_err("an incomplete flush must abort the share");
         let msg = format!("{e:#}");
@@ -6803,7 +6942,10 @@ mod tests {
         }));
 
         backend
-            .share_subtree("block:shared-page", "none".into())
+            .share_subtree(
+                "block:shared-page",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
 
@@ -6828,7 +6970,10 @@ mod tests {
         seed_block(&backend, "p-child", Some("shared-page"), "Child under P").await;
 
         let resp = backend
-            .share_subtree("block:shared-page", "none".into())
+            .share_subtree(
+                "block:shared-page",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let json: serde_json::Value = match resp.response.unwrap() {
@@ -6882,7 +7027,10 @@ mod tests {
         }
 
         let resp = backend_a
-            .share_subtree("block:shared-page", "none".into())
+            .share_subtree(
+                "block:shared-page",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let ticket = match resp.response.unwrap() {
@@ -6975,7 +7123,10 @@ mod tests {
         }
 
         let resp = backend_a
-            .share_subtree("block:shared-page", "none".into())
+            .share_subtree(
+                "block:shared-page",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let tj: serde_json::Value = match resp.response.unwrap() {
@@ -7115,7 +7266,10 @@ mod tests {
             seed_page(&b, "shelf-b", None, "Shelf B").await;
             seed_block(&b, "note-b", Some("shelf-b"), "A note of B's").await;
             let resp = a
-                .share_subtree("block:shared-page", "none".into())
+                .share_subtree(
+                    "block:shared-page",
+                    crate::loro_share_backend::Retention::None,
+                )
                 .await
                 .unwrap();
             let json: serde_json::Value = match resp.response.unwrap() {
@@ -8310,7 +8464,7 @@ mod tests {
         let fixture = PageShareFixture::accepted().await;
         let refused = fixture
             .b
-            .share_subtree("block:root-b", "none".into())
+            .share_subtree("block:root-b", crate::loro_share_backend::Retention::None)
             .await
             .expect_err("root-b holds the mount of a received page");
         assert!(
@@ -8350,7 +8504,10 @@ mod tests {
 
         let ticket = {
             let resp = backend_a
-                .share_subtree("block:shared-block", "none".into())
+                .share_subtree(
+                    "block:shared-block",
+                    crate::loro_share_backend::Retention::None,
+                )
                 .await
                 .unwrap();
             let tj: serde_json::Value = match resp.response.unwrap() {
@@ -8433,7 +8590,10 @@ mod tests {
 
         let ticket = {
             let resp = backend_a
-                .share_subtree("block:shared-block", "none".into())
+                .share_subtree(
+                    "block:shared-block",
+                    crate::loro_share_backend::Retention::None,
+                )
                 .await
                 .unwrap();
             let tj: serde_json::Value = match resp.response.unwrap() {
@@ -8518,7 +8678,10 @@ mod tests {
             let backend = backend.clone();
             let id = id.to_string();
             async move {
-                let resp = backend.share_subtree(&id, "none".into()).await.unwrap();
+                let resp = backend
+                    .share_subtree(&id, crate::loro_share_backend::Retention::None)
+                    .await
+                    .unwrap();
                 let tj: serde_json::Value = match resp.response.unwrap() {
                     Value::String(s) => serde_json::from_str(&s).unwrap(),
                     o => panic!("unexpected: {o:?}"),
@@ -8620,7 +8783,10 @@ mod tests {
         .await;
 
         let resp = backend
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let json: serde_json::Value = match resp.response.unwrap() {
@@ -8718,7 +8884,10 @@ mod tests {
         .await;
 
         backend
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
 
@@ -8750,7 +8919,10 @@ mod tests {
         seed_block(&backend, "shared-parent", Some("root-a"), "Shared heading").await;
 
         let resp = backend
-            .share_subtree("block:shared-parent", "none".into())
+            .share_subtree(
+                "block:shared-parent",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .unwrap();
         let json: serde_json::Value = match resp.response.unwrap() {
@@ -8794,7 +8966,7 @@ mod tests {
     /// `(mount_block_id, shared_tree_id)` of a fresh share of `id`.
     async fn share_ok(b: &LoroShareBackend, id: &str) -> (String, SharedTreeId) {
         let r = b
-            .share_subtree(id, "none".into())
+            .share_subtree(id, crate::loro_share_backend::Retention::None)
             .await
             .unwrap_or_else(|e| panic!("share {id}: {e}"));
         let j: serde_json::Value = match r.response {
@@ -8837,7 +9009,7 @@ mod tests {
         let (m1, st1) = share_ok(&b, "block:gamma").await;
 
         let outer = b
-            .share_subtree("block:host", "none".into())
+            .share_subtree("block:host", crate::loro_share_backend::Retention::None)
             .await
             .expect_err("sharing a page that holds a mount must be refused");
         assert_eq!(
@@ -8849,7 +9021,10 @@ mod tests {
             "{outer}"
         );
         let inner = b
-            .share_subtree("block:gamma-one", "none".into())
+            .share_subtree(
+                "block:gamma-one",
+                crate::loro_share_backend::Retention::None,
+            )
             .await
             .expect_err("sharing a block inside a share must be refused");
         assert_eq!(
@@ -8938,7 +9113,10 @@ mod tests {
         seed_block(&b, "bx", Some("root-b"), "bx").await;
         seed_block(&b, "bx1", Some("bx"), "bx1").await;
         let (_, st_b) = share_ok(&b, "block:bx").await;
-        let r = a.share_subtree("block:gamma", "none".into()).await.unwrap();
+        let r = a
+            .share_subtree("block:gamma", crate::loro_share_backend::Retention::None)
+            .await
+            .unwrap();
         let j: serde_json::Value = match r.response {
             Some(Value::String(s)) => serde_json::from_str(&s).unwrap(),
             other => panic!("share response: {other:?}"),

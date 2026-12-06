@@ -251,7 +251,6 @@ fn excluding_descriptor(
         required_params: vec![],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         menu_exposure: holon_api::MenuExposure::NotListed {
             surface: holon_api::NonMenuSurface::Internal,
         },

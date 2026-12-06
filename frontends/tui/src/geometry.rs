@@ -32,6 +32,17 @@ pub const CELL_W: f32 = 8.0;
 /// `ElementInfo` coordinates.
 pub const CELL_H: f32 = 16.0;
 
+/// Where a registry region was painted, in terminal cells. Reserved slots
+/// have `rows = 0` until the inner render returns and the caller back-fills
+/// it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellRect {
+    pub start_row: usize,
+    pub start_col: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
 /// Cell-based [`GeometryProvider`] that views the TUI's per-frame
 /// [`RenderRegistry`] as `(entity_id, ElementInfo)` pairs.
 ///
@@ -84,11 +95,12 @@ impl TuiGeometry {
 }
 
 fn to_element_info(region: &SelectableRegion) -> ElementInfo {
-    let cols = region.cols.max(1);
-    let rows = region.rows.max(1);
+    let cells = region.bounds;
+    let cols = cells.cols.max(1);
+    let rows = cells.rows.max(1);
     let rect = Rect {
-        x: region.start_col as f32 * CELL_W,
-        y: region.start_row as f32 * CELL_H,
+        x: cells.start_col as f32 * CELL_W,
+        y: cells.start_row as f32 * CELL_H,
         width: cols as f32 * CELL_W,
         height: rows as f32 * CELL_H,
     };
@@ -106,7 +118,7 @@ fn to_element_info(region: &SelectableRegion) -> ElementInfo {
         // entity-bearing widgets) so it fires once the TUI has painted any
         // tracked row. Inline-text staleness invariants read
         // `displayed_text` directly, separate from this flag.
-        has_content: region.rows > 0 && region.cols > 0,
+        has_content: cells.rows > 0 && cells.cols > 0,
         parent_id: None,
         displayed_text: region.displayed_text.as_deref().map(std::sync::Arc::from),
         focused: None,
@@ -173,10 +185,12 @@ mod tests {
             kind: SelectableKind::Block,
             region: 0,
             editable: None,
-            start_row,
-            start_col,
-            rows,
-            cols,
+            bounds: CellRect {
+                start_row,
+                start_col,
+                rows,
+                cols,
+            },
             widget_type: widget_type.to_string(),
             displayed_text: displayed_text.map(|s| s.to_string()),
         }

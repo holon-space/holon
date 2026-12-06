@@ -22,6 +22,12 @@ slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
 filter = "binary_id(holon-gpui::main) & test(/^gpui_composed_windowed_loop::/)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# The blit twin of that loop: one composed SUT per case behind a blit window,
+# 45 s in a loaded sweep and ~30 s per step at load ~58.
+[[profile.default.overrides]]
+filter = "binary_id(holon-blit::blit_ui_pbt)"
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
+
 # The dense_patch exactness table and property seed one page per case into one
 # full_headless session and wait for each patch to read back: ~1-2s per case,
 # 40 table rows and 64 generated cases, minutes in all.
@@ -155,7 +161,7 @@ filter = "(binary_id(holon-integration-tests::integration) & test(/^latency_slo_
 test-group = "timing-critical"
 
 [[profile.default.overrides]]
-filter = "(package(holon-gpui))"
+filter = "(package(holon-gpui)) + (binary_id(holon-blit::blit_ui_pbt))"
 test-group = "windowed"
 
 [[profile.default.overrides]]

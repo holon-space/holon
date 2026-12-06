@@ -1213,5 +1213,11 @@ async fn seed_and_project_default_layout(
             Ok(_) => {}
         }
     }
+    resolver
+        .resolve_async::<holon::navigation::NavigationProvider>()
+        .await
+        .go_home_if_blank(holon_api::Region::Main)
+        .await
+        .map_err(|e| anyhow::anyhow!("boot Go Home: {e}"))?;
     Ok(())
 }

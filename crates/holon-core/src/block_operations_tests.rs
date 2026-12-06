@@ -491,7 +491,10 @@ mod tests {
 
         // Move C to beginning
         store
-            .move_block(&EntityUri::block("C"), &EntityUri::block("P"), None)
+            .move_block(
+                &EntityUri::block("C"),
+                holon_api::render_types::Placement::new(EntityUri::block("P"), None),
+            )
             .await
             .unwrap();
 
@@ -515,8 +518,10 @@ mod tests {
         store
             .move_block(
                 &EntityUri::block("A"),
-                &EntityUri::block("P"),
-                Some(&EntityUri::block("B")),
+                holon_api::render_types::Placement::new(
+                    EntityUri::block("P"),
+                    Some(EntityUri::block("B")),
+                ),
             )
             .await
             .unwrap();
@@ -1090,7 +1095,10 @@ mod tests {
         insert_block(&store, "C", Some("P"), Some(&key_b));
 
         let result = store
-            .move_block(&EntityUri::block("C"), &EntityUri::block("P"), None)
+            .move_block(
+                &EntityUri::block("C"),
+                holon_api::render_types::Placement::new(EntityUri::block("P"), None),
+            )
             .await
             .unwrap();
         assert!(result.undo.is_reversible());
@@ -1308,7 +1316,10 @@ mod tests {
         insert_block(&store, "text", Some("folder"), None);
 
         let err = store
-            .move_block(&EntityUri::block("date"), &EntityUri::block("text"), None)
+            .move_block(
+                &EntityUri::block("date"),
+                holon_api::render_types::Placement::new(EntityUri::block("text"), None),
+            )
             .await
             .expect_err("reparenting a page under a non-page block must fail loud");
         let msg = format!("{err:#}");
@@ -1341,8 +1352,7 @@ mod tests {
         store
             .move_block(
                 &EntityUri::block("date"),
-                &EntityUri::block("folderB"),
-                None,
+                holon_api::render_types::Placement::new(EntityUri::block("folderB"), None),
             )
             .await
             .expect("a page may nest under another page");
@@ -1353,7 +1363,10 @@ mod tests {
 
         // non-page under a non-page: allowed.
         store
-            .move_block(&EntityUri::block("text1"), &EntityUri::block("text2"), None)
+            .move_block(
+                &EntityUri::block("text1"),
+                holon_api::render_types::Placement::new(EntityUri::block("text2"), None),
+            )
             .await
             .expect("a non-page may nest under a non-page");
         assert_eq!(
@@ -1909,7 +1922,10 @@ mod tests {
             let declared = crud_delta(crate::__operations_block_operations::MOVE_BLOCK_OP);
             check("move_block", declared, &store, || async {
                 store
-                    .move_block(&EntityUri::block("B"), &EntityUri::block("P"), None)
+                    .move_block(
+                        &EntityUri::block("B"),
+                        holon_api::render_types::Placement::new(EntityUri::block("P"), None),
+                    )
                     .await
                     .unwrap();
             })

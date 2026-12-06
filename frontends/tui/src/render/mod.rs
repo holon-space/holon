@@ -9,7 +9,10 @@
 use std::sync::Arc;
 
 use holon_frontend::ReactiveViewModel;
-use holon_frontend::operations::OperationIntent;
+pub use holon_frontend::keyboard_nav::EditableTarget;
+pub use holon_frontend::keyboard_nav::SelectableKind;
+pub use holon_frontend::keyboard_nav::dedup_registry;
+use holon_frontend::keyboard_nav::find_editable_target;
 use holon_frontend::reactive::ReactiveEngine;
 use r3bl_tui::Pos;
 use r3bl_tui::RenderOpCommon;
@@ -23,150 +26,10 @@ use r3bl_tui::tui_styled_text;
 use r3bl_tui::tui_styled_texts;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A single keyboard-navigable region discovered while walking the reactive
-/// view model. Populated by [`render_selectable`] (for explicit
-/// `selectable(action: ...)` widgets) and [`render_live_block`] (for any
-/// block-resolving slot — main-panel blocks, sidebar items resolved through
-/// `live_block`). The keyboard handler in `app_main` reads it to move the
-/// focus marker (↑ / ↓) and to dispatch the bound action on Enter when
-/// `intent` is `Some`.
-///
-/// `kind` lets `reconcile_focus` distinguish "first sidebar entry" from
-/// "first main-panel block" so we can auto-jump focus to a new doc's first
-/// block after the user activates a sidebar selectable.
-///
-/// `region` identifies which top-level `columns(...)` slot the entry lives
-/// under (sidebar = 0, main panel = 1, drawer = 2 in the default layout) so
-/// the keyboard handler can scope ↑/↓ to the active region and let Tab hop
-/// between regions instead of cycling through every selectable on screen.
-#[derive(Debug, Clone)]
-pub struct SelectableRegion {
-    /// Entity ID this region targets. Used as a stable key to keep focus
-    /// pinned on the same row across re-renders, even when the registry's
-    /// index order shifts.
-    pub entity_id: String,
-    /// Click intent baked at shadow-build time — same value GPUI dispatches
-    /// on mouse-down. `None` for block regions that have no bound action
-    /// (Enter on those is a no-op for now).
-    pub intent: Option<OperationIntent>,
-    pub kind: SelectableKind,
-    /// Top-level columns slot index — set by the OUTERMOST `render_columns`
-    /// only. Defaults to 0 if the tree never goes through a columns layout.
-    pub region: usize,
-    /// Editable text target inside this region's subtree (the first
-    /// `editable_text` we find while walking the row). When the user presses
-    /// Enter on a `Block` region, the keyboard handler reads this to seed
-    /// an edit buffer. `None` means there's nothing to edit (e.g. a sidebar
-    /// `selectable` whose action is a navigation_focus, not a text field).
-    pub editable: Option<EditableTarget>,
-    /// Origin (cell coords) where this region was painted. Combined with
-    /// `rows`/`cols` and a fixed cell size, this gives the
-    /// [`crate::geometry::TuiGeometry`] adapter the rectangle it needs to
-    /// translate into pixel-space `ElementInfo`. Reserved slots have `rows = 0`
-    /// until the inner render returns and the caller back-fills it.
-    pub start_row: usize,
-    pub start_col: usize,
-    pub rows: usize,
-    pub cols: usize,
-    /// Widget kind at the registration site — `"selectable"` for explicit
-    /// `selectable(action: ...)` widgets, `"live_block"` for tree/outline rows
-    /// auto-registered by `render_collection_vertical`. Mirrors GPUI's
-    /// `ElementInfo::widget_type` so PBT histograms read the same way for both
-    /// frontends.
-    pub widget_type: String,
-    /// Live text the region puts on screen, when it has any. Pulled from the
-    /// in-edit `EditableTarget` when present, else from the node's `content`
-    /// prop. Drives the `inv-displayed-text` invariant + the
-    /// `wait_for_geometry_ready` content gate.
-    pub displayed_text: Option<String>,
-}
+use crate::geometry::CellRect;
 
-/// Captures the `editable_text` props needed to enter edit mode for a Block:
-/// which block to write back to, which field, and the current value to seed
-/// the buffer with. Resolved at register time so the input handler doesn't
-/// have to walk the tree on every Enter.
-#[derive(Debug, Clone)]
-pub struct EditableTarget {
-    pub block_id: String,
-    pub field: String,
-    pub current_content: String,
-}
-
-/// Walk a row's view-model subtree looking for the first `editable_text`
-/// widget. `row_block_id` is the block ID from the parent row — used as
-/// the source-of-id when the leaf `editable_text`'s own data doesn't
-/// carry an `id` (column-bound widgets only see the column value, not
-/// the full row).
-fn find_editable_target(
-    node: &ReactiveViewModel,
-    row_block_id: Option<&str>,
-) -> Option<EditableTarget> {
-    if node.widget_name().as_deref() == Some("editable_text") {
-        let from_row = node.row_id().map(|uri| uri.to_string());
-        let from_entity = node.entity_id();
-        let block_id = from_row
-            .clone()
-            .or_else(|| from_entity.as_ref().map(|u| u.to_string()))
-            .or_else(|| row_block_id.map(|s| s.to_string()))?;
-        tracing::trace!(
-            "[find_editable_target] row_id={from_row:?} entity_id={from_entity:?} \
-             row_id_arg={row_block_id:?} → {block_id}"
-        );
-        let field = node
-            .prop_str("field")
-            .unwrap_or_else(|| "content".to_string());
-        let current_content = node.prop_str("content").unwrap_or_default();
-        return Some(EditableTarget {
-            block_id,
-            field,
-            current_content,
-        });
-    }
-    if let Some(view) = node.collection.as_ref() {
-        for item in view.items.lock_ref().iter() {
-            if let Some(t) = find_editable_target(item.as_ref(), row_block_id) {
-                return Some(t);
-            }
-        }
-    }
-    for child in &node.children {
-        if let Some(t) = find_editable_target(child.as_ref(), row_block_id) {
-            return Some(t);
-        }
-    }
-    if let Some(slot) = node.slot.as_ref() {
-        let inner = slot.content.lock_ref().clone();
-        if let Some(t) = find_editable_target(inner.as_ref(), row_block_id) {
-            return Some(t);
-        }
-    }
-    tracing::trace!(
-        "[find_editable_target] not found under '{}' (children={} collection={} slot={})",
-        node.widget_name().unwrap_or_default(),
-        node.children.len(),
-        node.collection
-            .as_ref()
-            .map_or(0, |c| c.items.lock_ref().len()),
-        node.slot.is_some(),
-    );
-    None
-}
-
-/// Differentiates explicit user-clickable selectables from block-row
-/// regions auto-registered by `render_live_block`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectableKind {
-    /// `selectable(action: ...)` widget — has a click intent.
-    Selectable,
-    /// `live_block` slot — a navigable doc-block row; no click intent today.
-    Block,
-}
-
-/// Registry of selectable regions discovered during a render pass.
-#[derive(Debug, Default, Clone)]
-pub struct RenderRegistry {
-    pub selectables: Vec<SelectableRegion>,
-}
+pub type SelectableRegion = holon_frontend::keyboard_nav::SelectableRegion<CellRect>;
+pub type RenderRegistry = holon_frontend::keyboard_nav::RenderRegistry<CellRect>;
 
 /// Per-render context bundling the engine handle, the registry the walk
 /// populates, and the keyboard focus index. Threaded through every render
@@ -463,10 +326,12 @@ fn render_selectable(
         kind: SelectableKind::Selectable,
         region,
         editable: None,
-        start_row,
-        start_col,
-        rows: 0,
-        cols: max_width,
+        bounds: CellRect {
+            start_row,
+            start_col,
+            rows: 0,
+            cols: max_width,
+        },
         widget_type: "selectable".into(),
         displayed_text,
     });
@@ -487,14 +352,14 @@ fn render_selectable(
         let child_col = start_col + prefix_width;
         let child_width = max_width.saturating_sub(prefix_width);
         if child_width == 0 {
-            ctx.registry.selectables[idx].rows = 1;
+            ctx.registry.selectables[idx].bounds.rows = 1;
             return 1;
         }
         render_passthrough(node, ctx, ops, start_row, child_col, child_width)
     } else {
         render_passthrough(node, ctx, ops, start_row, start_col, max_width)
     };
-    ctx.registry.selectables[idx].rows = rows_consumed;
+    ctx.registry.selectables[idx].bounds.rows = rows_consumed;
     rows_consumed
 }
 
@@ -1207,10 +1072,12 @@ fn render_collection_vertical(
                     kind: SelectableKind::Block,
                     region,
                     editable,
-                    start_row: start_row + consumed,
-                    start_col: item_col,
-                    rows: 0,
-                    cols: inner_width,
+                    bounds: CellRect {
+                        start_row: start_row + consumed,
+                        start_col: item_col,
+                        rows: 0,
+                        cols: inner_width,
+                    },
                     widget_type: "render_entity".into(),
                     displayed_text,
                 });
@@ -1255,7 +1122,7 @@ fn render_collection_vertical(
             child_width,
         );
         if let Some(idx) = registered_idx {
-            ctx.registry.selectables[idx].rows = rows.max(1);
+            ctx.registry.selectables[idx].bounds.rows = rows.max(1);
         }
         consumed += rows.max(1);
     }
@@ -1408,40 +1275,6 @@ fn descendant_entity_id(node: &ReactiveViewModel) -> Option<holon_api::EntityUri
     None
 }
 
-/// Collapse duplicate registry entries that point at the same entity within
-/// the same region. The default left sidebar is a `tree` whose `item_template`
-/// is a `selectable(...)`: `render_collection_vertical` registers each row as a
-/// `Block` (its `register_as_blocks` path) AND `render_selectable` registers it
-/// again as a `Selectable`. That double entry (a) makes cursor navigation take
-/// two key presses to move one row, and (b) — because the sidebar shows the
-/// same docs that appear as main-panel blocks — leaves a sidebar `Block` with
-/// the same id as a main-panel `Block`, so `switch_region`'s pin matches the
-/// sidebar copy first and focus snaps back. We keep the actionable
-/// `Selectable` (it carries the click intent) and drop the redundant `Block`,
-/// then collapse any remaining exact `(entity_id, region)` repeats.
-pub fn dedup_registry(registry: &mut RenderRegistry) {
-    use std::collections::HashSet;
-
-    let has_selectable: HashSet<(String, usize)> = registry
-        .selectables
-        .iter()
-        .filter(|s| s.kind == SelectableKind::Selectable)
-        .map(|s| (s.entity_id.clone(), s.region))
-        .collect();
-
-    let mut kept: HashSet<(String, usize)> = HashSet::new();
-    registry.selectables.retain(|s| {
-        let key = (s.entity_id.clone(), s.region);
-        // A `Block` superseded by a `Selectable` for the same id+region is the
-        // redundant collection registration — drop it.
-        if s.kind == SelectableKind::Block && has_selectable.contains(&key) {
-            return false;
-        }
-        // Keep the first entry for each id+region; drop later exact repeats.
-        kept.insert(key)
-    });
-}
-
 fn display_width(s: &str) -> usize {
     s.graphemes(true).count()
 }
@@ -1523,10 +1356,12 @@ mod builder_tests {
             kind,
             region,
             editable: None,
-            start_row: 0,
-            start_col: 0,
-            rows: 1,
-            cols: 10,
+            bounds: CellRect {
+                start_row: 0,
+                start_col: 0,
+                rows: 1,
+                cols: 10,
+            },
             widget_type: "x".to_string(),
             displayed_text: None,
         }

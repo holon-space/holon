@@ -106,6 +106,11 @@ pub enum Reason {
     PeerBlockMissing,
     PeerEditSourceBlockViolation,
 
+    // ---------- navigation ----------
+    /// The layout has no Main Panel block to hold the `:home:` setting (a
+    /// user `index.org` layout replaced the default one).
+    NoHomeSettingBlock,
+
     // ---------- undo / redo ----------
     NoUndoHistory,
     NoRedoHistory,
@@ -257,6 +262,7 @@ impl Reason {
             | Reason::PeerIndexOutOfBounds
             | Reason::PeerBlockMissing
             | Reason::PeerEditSourceBlockViolation
+            | Reason::NoHomeSettingBlock
             | Reason::NoUndoHistory
             | Reason::NoRedoHistory
             | Reason::NoActiveWatches

@@ -161,6 +161,25 @@ fn main_view_root(env: &TestEnvironment, runtime: &tokio::runtime::Runtime) -> O
         .map(|raw| EntityUri::parse(raw).expect("focus_roots.root_id is a block URI"))
 }
 
+/// The page the layout's `:home:` names: Go Home and a new tab open it.
+fn home_page(env: &TestEnvironment, runtime: &tokio::runtime::Runtime) -> EntityUri {
+    let rows = runtime
+        .block_on(env.query_sql(&format!(
+            "SELECT json_extract(properties, '$.home') AS home FROM block \
+             WHERE parent_id = '{}' AND json_extract(properties, '$.home') IS NOT NULL",
+            holon_api::root_layout_block_uri()
+        )))
+        .expect("read the :home: setting");
+    let [row] = rows.as_slice() else {
+        panic!("exactly one layout block must set :home:, else Home is undefined: {rows:?}");
+    };
+    EntityUri::block(
+        row.get("home")
+            .and_then(|v| v.as_string())
+            .expect(":home: is text"),
+    )
+}
+
 fn active_main_root(env: &TestEnvironment, runtime: &tokio::runtime::Runtime) -> EntityUri {
     let rows = runtime
         .block_on(env.query_sql(ACTIVE_MAIN_ROOT_SQL))
@@ -713,6 +732,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
     let after = open_main_tabs(&w.env, &w.runtime);
     let cursor_after = cursor_history_id(&w.env, &w.runtime);
     let view_root_after = main_view_root(&w.env, &w.runtime);
+    let home = home_page(&w.env, &w.runtime);
     let count_after_new = count_settles_to(&mut w, "▤ 2");
     let newest = after.iter().map(|(hid, _)| *hid).max();
     let newest_block = after
@@ -750,14 +770,16 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
          just created ({newest:?}), it sits on {cursor_after:?}",
     );
     assert_eq!(
-        newest_block, None,
-        "a new tab is blank: it names no page, so the panel shows the region's default view \
-         instead of repeating the page the user was on; it names {newest_block:?}",
+        newest_block.as_ref(),
+        Some(&home),
+        "a new tab opens on the Home page, not on the page the user was on; it names \
+         {newest_block:?}",
     );
     assert_eq!(
-        view_root_after, None,
-        "with the cursor on a blank tab the Main region has no view root — a root here means the \
-         new tab is showing some other tab's page",
+        view_root_after.as_ref(),
+        Some(&home),
+        "with the cursor on the new tab the Main region shows Home — another root means the new \
+         tab is showing some other tab's page",
     );
 }
 

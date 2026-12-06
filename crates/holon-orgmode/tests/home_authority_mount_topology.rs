@@ -2,10 +2,10 @@
 //!
 //! `home_by` pairs `locate(x).parent` with `children_of(parent)`, so the two
 //! must agree: `x` is listed under `P` exactly when its row names `P`. The
-//! ordering seam answers a block-share mount in its own tree (the shared root
-//! sits in the mount's place, the mount lists the root's children), while the
-//! rows hang the root under the mount row. This PBT draws block shares of every
-//! page shape and checks the authority's answers against the rows.
+//! ordering seam answers the rows' tree, a block-share mount included (the
+//! Loro side of that contract is checked by the boot suite's
+//! share_mount_row_tree). This PBT draws block shares of every page shape and
+//! checks the authority's answers against the rows.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -75,13 +75,11 @@ fn static_cases() -> Vec<Case> {
     vec![spike, leaf]
 }
 
-/// The two trees a store holds after a block share: the rows (SQL) and the
-/// ordering seam's (Loro).
+/// The rows a store holds after a block share.
 struct Vault {
     rows: BTreeMap<EntityUri, Block>,
     /// Every parent's children as the rows name them, in document order.
     row_children: BTreeMap<EntityUri, Vec<EntityUri>>,
-    loro_children: BTreeMap<EntityUri, Vec<EntityUri>>,
     page: EntityUri,
     root: EntityUri,
 }
@@ -95,7 +93,6 @@ impl Vault {
         let mut v = Vault {
             rows: BTreeMap::new(),
             row_children: BTreeMap::new(),
-            loro_children: BTreeMap::new(),
             page: page.clone(),
             root: root.clone(),
         };
@@ -105,39 +102,32 @@ impl Vault {
         );
         let mut page_row = Block::new_text(page.clone(), sentinel.clone(), "page");
         page_row.set_page(true);
-        v.put(page_row, true);
+        v.put(page_row);
 
         let anchor = if case.under_block {
             let anchor = EntityUri::block("anchor");
-            v.put(
-                Block::new_text(anchor.clone(), page.clone(), "anchor"),
-                true,
-            );
+            v.put(Block::new_text(anchor.clone(), page.clone(), "anchor"));
             anchor
         } else {
             page.clone()
         };
         for i in 0..case.before {
             let id = EntityUri::block(&format!("before-{i}"));
-            v.put(Block::new_text(id, anchor.clone(), "before"), true);
+            v.put(Block::new_text(id, anchor.clone(), "before"));
         }
         if case.shared {
             let mut m = Block::new_text(mount.clone(), anchor.clone(), "Shared tree");
             m.set_page(true);
             m.set_property(SHARE_ROLE_PROPERTY, SHARE_ROLE_MOUNT);
             m.set_property(SHARED_TREE_ID_PROPERTY, STID);
-            v.put(m, false);
-            v.put(Block::new_text(root.clone(), mount.clone(), "root"), false);
-            v.loro_children
-                .entry(anchor.clone())
-                .or_default()
-                .push(root.clone());
+            v.put(m);
+            v.put(Block::new_text(root.clone(), mount.clone(), "root"));
         } else {
-            v.put(Block::new_text(root.clone(), anchor.clone(), "root"), true);
+            v.put(Block::new_text(root.clone(), anchor.clone(), "root"));
         }
         for i in 0..case.after {
             let id = EntityUri::block(&format!("after-{i}"));
-            v.put(Block::new_text(id, anchor.clone(), "after"), true);
+            v.put(Block::new_text(id, anchor.clone(), "after"));
         }
         let mut frontier = vec![root.clone()];
         for level in 0..case.depth {
@@ -145,33 +135,21 @@ impl Vault {
             for parent in frontier {
                 for f in 0..case.fan {
                     let id = EntityUri::block(&format!("{}-{level}-{f}", parent.id()));
-                    v.put(Block::new_text(id.clone(), parent.clone(), "kid"), true);
+                    v.put(Block::new_text(id.clone(), parent.clone(), "kid"));
                     next.push(id);
                 }
             }
             frontier = next;
         }
-        if case.shared {
-            let kids = v.loro_children.get(&root).cloned().unwrap_or_default();
-            v.loro_children.insert(mount, kids);
-        }
         v
     }
 
-    /// Store `block` as a row; `in_loro` also lists it under its parent in the
-    /// ordering seam's tree.
-    fn put(&mut self, block: Block, in_loro: bool) {
+    fn put(&mut self, block: Block) {
         let (id, parent) = (block.id.clone(), block.parent_id.clone());
         self.row_children
-            .entry(parent.clone())
+            .entry(parent)
             .or_default()
             .push(id.clone());
-        if in_loro {
-            self.loro_children
-                .entry(parent)
-                .or_default()
-                .push(id.clone());
-        }
         self.rows.insert(id, block);
     }
 }
@@ -200,8 +178,8 @@ impl BlockReader for Reader {
     }
 }
 
-/// The ordering seam over the Loro tree; `unloaded` answers the mount like a
-/// share whose document is not loaded.
+/// The ordering seam: it answers the rows' tree; `unloaded` refuses the
+/// mount like a share whose document is not loaded.
 struct Ordering {
     vault: Arc<Vault>,
     unloaded: bool,
@@ -236,11 +214,14 @@ impl BlockOrdering for Ordering {
 
     async fn children(&self, parent_id: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
         if self.unloaded && parent_id.id() == "mount" {
-            return Err(format!("shared tree {STID} is not loaded").into());
+            return Err(format!(
+                "block {parent_id} mounts shared tree {STID}, whose document is not loaded"
+            )
+            .into());
         }
         Ok(self
             .vault
-            .loro_children
+            .row_children
             .get(parent_id)
             .cloned()
             .unwrap_or_default())
@@ -353,7 +334,7 @@ fn home_authority_answers_the_rows_tree_at_mounts() {
 }
 
 /// Example-based: one error path with one input (a mount whose share is not
-/// loaded); the message must name the mount and its file.
+/// loaded); the message must name the mount and its container file.
 #[test]
 fn an_unloaded_share_names_the_mount_and_its_file() {
     let vault = Arc::new(Vault::build(&static_cases()[0]));

@@ -450,12 +450,12 @@ where
 
     /// Move block to different position
     #[holon_macros::affects("parent_id", "depth", "sort_key")]
-    #[holon_macros::triggered_by(availability_of = "tree_position", providing = ["parent_id", "after_block_id"])]
     async fn move_block(
         &self,
-        id: &str,
-        parent_id: &str,
-        after_block_id: Option<&str>,
+        id: &EntityUri,
+        #[may_be_root]
+        #[placement(parent = "parent_id", after = "after_block_id")]
+        to: Placement,
     ) -> Result<OperationResult>;
 }
 ```
@@ -538,24 +538,13 @@ op's writes, and so of who owns a private field, is `#[emits]`. Used for:
 async fn indent(&self, id: &str, parent_id: &str) -> Result<OperationResult>;
 ```
 
-**`#[triggered_by(availability_of = "...", providing = [...])]`**
+**`#[placement(parent = "...", after = "...")]`**
 
-Declares operation availability based on contextual parameters:
-
-```rust
-// Operation available when "tree_position" param exists
-// Provides parent_id and after_block_id from tree_position
-#[holon_macros::triggered_by(
-    availability_of = "tree_position",
-    providing = ["parent_id", "after_block_id"]
-)]
-async fn move_block(&self, id: &str, parent_id: &str, after_block_id: Option<&str>)
-    -> Result<OperationResult>;
-
-// Simple case: operation triggered when "completed" param available
-#[holon_macros::triggered_by(availability_of = "completed")]
-async fn set_completion(&self, id: &str, completed: bool) -> Result<OperationResult>;
-```
+Marks a `Placement` parameter (`holon_api::render_types::Placement { parent,
+after }`). On the wire it stays two flat parameters with the named keys: the
+parent required, the anchor optional. The dispatch parses them into one
+`Placement` at the boundary; a missing or malformed key is an error naming it.
+`#[may_be_root]` on the parameter admits the root as the parent.
 
 **`#[require(expr)]`**
 
@@ -567,15 +556,29 @@ Compile-time precondition that generates runtime validation:
 async fn set_priority(&self, id: &str, priority: i64) -> Result<OperationResult>;
 ```
 
-### Type Inference
+### Entry kind, role and type hint
 
-The macro automatically infers parameter types for `OperationDescriptor`:
+Every parameter type implements `holon_api::ParamEntry`, which names its entry
+kind (`ParamEntryKind`: block picker, choice, text, number, placement picker,
+system only), its role (`ParamRole`: subject, placement, ask) and its
+`TypeHint`. A parameter type without an impl does not compile; there is no
+blanket impl. A closed set (`bool`, the share `Retention`) is a choice of
+exactly its values. The `id` parameter has the role subject. A non-primitive
+parameter type parses at the dispatch boundary through `holon_api::FromParam`.
 
-| Rust Type | Inferred TypeHint |
+Descriptors built at runtime (connector tool schemas, hand-built descriptors)
+have no Rust type: `OperationParam::from_hint` derives the entry kind from the
+parsed hint.
+
+The context fills a parameter by its role, never by name: the subject from
+the focused entity's id, a placement from a drop position. A selection only
+prefills a picker ask (`MatchedOperation::prefill`).
+
+| Rust Type | TypeHint |
 |-----------|-------------------|
 | `&str`, `String` | `TypeHint::String` |
 | `bool` | `TypeHint::Bool` |
-| `i64`, `i32` | `TypeHint::Number` |
+| `i64` | `TypeHint::Number` |
 | `*_id` (naming convention) | `TypeHint::EntityId { entity_name }` |
 
 Parameters ending in `_id` are automatically detected as entity references (the entity name is the bare `_id`-stripped prefix — no semantic mapping):
@@ -595,13 +598,10 @@ OperationDescriptor {
     display_name: "Set Completion",
     description: "Toggle or set task completion status",
     required_params: vec![
-        OperationParam { name: "id", type_hint: TypeHint::EntityId { entity_name: "task" }, ... },
-        OperationParam { name: "completed", type_hint: TypeHint::Bool, ... },
+        OperationParam { name: "id", type_hint: TypeHint::EntityId { entity_name: "task" }, entry: ParamEntryKind::BlockPicker, role: ParamRole::Subject, ... },
+        OperationParam { name: "completed", type_hint: TypeHint::Bool, entry: ParamEntryKind::Choice { type_name: "bool", .. }, role: ParamRole::Ask, ... },
     ],
     affected_fields: vec!["completed"],
-    param_mappings: vec![
-        ParamMapping { from: "completed", provides: vec!["completed"], ... }
-    ],
     precondition: None,
 }
 ```

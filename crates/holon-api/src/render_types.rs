@@ -377,10 +377,6 @@ pub struct OperationDescriptor {
     pub optional_params: Vec<OperationParam>,
     /// Fields that this operation affects (for pie menu auto-attachment)
     pub affected_fields: Vec<String>, // ["is_collapsed"], ["parent_id", "depth", "sort_key"], etc.
-    /// How to derive required params from alternative sources (e.g.,
-    /// tree_position → parent_id)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_mappings: Vec<ParamMapping>,
 
     /// Where this op surfaces in the UI. Non-defaultable (no `Default` on the
     /// struct) so every construction site classifies explicitly — the
@@ -631,26 +627,6 @@ pub enum TypeHint {
     PlaceId { place: crate::types::PlaceName },
 }
 
-impl TypeHint {
-    /// Map the type name `holon-macros` infers from an operation parameter's
-    /// Rust type to a hint.
-    pub fn from_string(s: &str) -> Self {
-        match s {
-            "bool" | "boolean" => TypeHint::Bool,
-            "string" | "str" => TypeHint::String,
-            "number" | "integer" | "int" | "i64" | "i32" => TypeHint::Number,
-            s if s.starts_with("entity_id:") => {
-                let entity_name = EntityName::new(s.strip_prefix("entity_id:").unwrap());
-                TypeHint::EntityId { entity_name }
-            }
-            "expr" | "expression" | "template" => TypeHint::Expr,
-            "collection" | "items" => TypeHint::Collection,
-            _ => TypeHint::String, /* Default fallback // ALLOW(fallback): legacy string-format
-                                    * conversion default */
-        }
-    }
-}
-
 /// A Rust type a user answer is parsed into: it names ITSELF.
 ///
 /// A producer of [`TypeHint::Enum`] or [`TypeHint::Newtype`] reads the name
@@ -678,23 +654,233 @@ pub struct OperationParam {
     pub name: String, // "completed", "new_parent_id"
     pub type_hint: TypeHint,
     pub description: String, // "Whether task is completed"
+    pub entry: ParamEntryKind,
+    pub role: ParamRole,
 }
 
-/// Describes how to derive required parameters from alternative sources.
-///
-/// Enables auto-discovery: widgets provide generic params (like `tree_position`
-/// or `selected_id`), and operations declare how to map those to their specific
-/// `required_params`. flutter_rust_bridge:non_opaque
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct ParamMapping {
-    /// Source param name from widget (e.g., "tree_position", "selected_id")
-    pub from: String,
-    /// Which required params this source provides (e.g., ["parent_id",
-    /// "predecessor"])
-    pub provides: Vec<String>,
-    /// Default values for params not extractable from source
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub defaults: HashMap<String, Value>,
+impl OperationParam {
+    /// A parameter of a descriptor built at runtime (a connector tool schema, a
+    /// hand-built descriptor), which has no Rust type: the entry kind follows
+    /// the parsed hint.
+    pub fn from_hint(
+        name: impl Into<String>,
+        type_hint: TypeHint,
+        description: impl Into<String>,
+    ) -> Self {
+        let name = name.into();
+        Self {
+            entry: ParamEntryKind::of_hint(&type_hint),
+            role: ParamRole::by_name(&name, ParamRole::Ask),
+            name,
+            type_hint,
+            description: description.into(),
+        }
+    }
+
+    /// A parameter of a macro-derived descriptor, of Rust type `T`.
+    /// `declared` is the reference hint an attribute or the reference name
+    /// rule states; a text-typed parameter whose declared hint is a reference
+    /// or a row key is entered as that hint says.
+    pub fn of_type<T: ParamEntry + ?Sized>(
+        name: &str,
+        entity_name: &str,
+        declared: Option<TypeHint>,
+    ) -> Self {
+        let entry = match (T::entry(), &declared) {
+            (ParamEntryKind::Text, Some(hint)) => ParamEntryKind::of_hint(hint),
+            (entry, _) => entry,
+        };
+        Self {
+            name: name.to_string(),
+            type_hint: declared.unwrap_or_else(|| T::type_hint(entity_name)),
+            description: String::new(),
+            entry,
+            role: ParamRole::by_name(name, T::role()),
+        }
+    }
+}
+
+/// How a person enters a parameter's value (OPERATION_SURFACES.md section 3).
+/// flutter_rust_bridge:non_opaque
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParamEntryKind {
+    BlockPicker,
+    Choice {
+        type_name: String,
+        variants: Vec<String>,
+    },
+    Text,
+    Number,
+    PlacementPicker,
+    /// Only the system gives the value; no surface asks for it.
+    SystemOnly,
+}
+
+impl ParamEntryKind {
+    pub fn of_hint(hint: &TypeHint) -> Self {
+        match hint {
+            TypeHint::Bool => Self::bool_choice(),
+            TypeHint::String | TypeHint::Newtype { .. } | TypeHint::FieldValue { .. } => Self::Text,
+            TypeHint::Number => Self::Number,
+            // A place token is picked from the entities of its place.
+            TypeHint::EntityId { .. }
+            | TypeHint::EntityIdOrRoot { .. }
+            | TypeHint::PlaceId { .. } => Self::BlockPicker,
+            TypeHint::Enum {
+                type_name,
+                variants,
+            } => Self::Choice {
+                type_name: type_name.clone(),
+                variants: variants.clone(),
+            },
+            TypeHint::RowKey | TypeHint::Object { .. } | TypeHint::Expr | TypeHint::Collection => {
+                Self::SystemOnly
+            }
+        }
+    }
+
+    fn bool_choice() -> Self {
+        Self::Choice {
+            type_name: "bool".to_string(),
+            variants: vec!["true".to_string(), "false".to_string()],
+        }
+    }
+}
+
+/// Where a parameter's value comes from (OPERATION_SURFACES.md section 4).
+/// flutter_rust_bridge:non_opaque
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamRole {
+    /// The operation's entity: the focused block, the selected row.
+    Subject,
+    /// A [`Placement`]'s parent (the required parameter) or anchor (the
+    /// optional one), filled from a drop.
+    Placement,
+    /// Asked for; the context may prefill the ask but never binds it.
+    Ask,
+}
+
+impl ParamRole {
+    /// The subject is the `id` parameter; every other parameter has its
+    /// type's role.
+    fn by_name(name: &str, of_type: ParamRole) -> Self {
+        if name == "id" { Self::Subject } else { of_type }
+    }
+}
+
+/// Every type an operation parameter may have says how it is entered and where
+/// its value comes from. A parameter type without an impl does not compile.
+pub trait ParamEntry {
+    fn entry() -> ParamEntryKind;
+    fn role() -> ParamRole;
+    /// The hint of a parameter of this type in a descriptor of `entity_name`.
+    fn type_hint(entity_name: &str) -> TypeHint;
+}
+
+/// A parameter type the operation boundary parses from its wire value.
+pub trait FromParam: Sized {
+    /// The error names the parameter and the refused value.
+    fn from_param(name: &str, value: &Value) -> Result<Self, String>;
+}
+
+macro_rules! param_entry {
+    ($entry:expr, $hint:expr; $($ty:ty),+) => {$(
+        impl ParamEntry for $ty {
+            fn entry() -> ParamEntryKind { $entry }
+            fn role() -> ParamRole { ParamRole::Ask }
+            fn type_hint(_: &str) -> TypeHint { $hint }
+        }
+    )+};
+}
+
+param_entry!(ParamEntryKind::Text, TypeHint::String; str, String, Value, chrono::DateTime<chrono::Utc>);
+param_entry!(ParamEntryKind::Number, TypeHint::Number; i64);
+param_entry!(ParamEntryKind::bool_choice(), TypeHint::Bool; bool);
+param_entry!(ParamEntryKind::SystemOnly, TypeHint::String; crate::StorageEntity);
+
+impl ParamEntry for crate::EntityUri {
+    fn entry() -> ParamEntryKind {
+        ParamEntryKind::BlockPicker
+    }
+    fn role() -> ParamRole {
+        ParamRole::Ask
+    }
+    fn type_hint(entity_name: &str) -> TypeHint {
+        TypeHint::EntityId {
+            entity_name: EntityName::new(entity_name),
+        }
+    }
+}
+
+/// Where a moved or created block goes: under `parent`, after `after` (first
+/// when `None`). On the wire it is two flat parameters whose names the
+/// operation chooses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub parent: crate::EntityUri,
+    pub after: Option<crate::EntityUri>,
+}
+
+impl Placement {
+    pub fn new(parent: crate::EntityUri, after: Option<crate::EntityUri>) -> Self {
+        Self { parent, after }
+    }
+
+    pub fn from_params(
+        params: &crate::StorageEntity,
+        parent_key: &str,
+        after_key: &str,
+    ) -> Result<Self, String> {
+        let parent = match params.get(parent_key) {
+            Some(Value::String(raw)) => crate::EntityUri::try_from_raw_param(parent_key, raw)?,
+            Some(other) => {
+                return Err(format!(
+                    "parameter '{parent_key}': value {other:?} is not an entity reference"
+                ));
+            }
+            None => return Err(format!("missing parameter '{parent_key}'")),
+        };
+        let after = match params.get(after_key) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(crate::EntityUri::try_from_raw_param(after_key, raw)?),
+            Some(other) => {
+                return Err(format!(
+                    "parameter '{after_key}': value {other:?} is not an entity reference"
+                ));
+            }
+        };
+        Ok(Self { parent, after })
+    }
+
+    pub fn to_params(&self, parent_key: &str, after_key: &str) -> [(String, Value); 2] {
+        [
+            (
+                parent_key.to_string(),
+                Value::String(self.parent.as_str().to_string()),
+            ),
+            (
+                after_key.to_string(),
+                self.after
+                    .as_ref()
+                    .map(|a| Value::String(a.as_str().to_string()))
+                    .unwrap_or(Value::Null),
+            ),
+        ]
+    }
+}
+
+impl ParamEntry for Placement {
+    fn entry() -> ParamEntryKind {
+        ParamEntryKind::PlacementPicker
+    }
+    fn role() -> ParamRole {
+        ParamRole::Placement
+    }
+    fn type_hint(entity_name: &str) -> TypeHint {
+        crate::EntityUri::type_hint(entity_name)
+    }
 }
 
 /// Connects lineage analysis results to operation metadata

@@ -38,6 +38,42 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
     )
     .expect("a valid wiring manifest");
     let mut examples = vec![
+        // Go Home from a focused page lands on the page `:home:` names.
+        example(
+            "go-home-from-a-page-shows-the-home-page",
+            &sql_only,
+            &[RECIPE_PAGE, r#"{"NavigateHome": {"region": "main"}}"#],
+        ),
+        // Go Home follows a changed setting to the new page.
+        example(
+            "go-home-after-changing-the-home-setting-shows-the-new-page",
+            &sql_only,
+            &[
+                r#"{"SetHome": {"home": "7abb2e4d-fbd6-ec0a-7f7c-00d2ff055d8b"}}"#,
+                r#"{"NavigateHome": {"region": "main"}}"#,
+            ],
+        ),
+        // A dangling or removed setting raises `home-not-set`; no fallback
+        // page.
+        example(
+            "go-home-with-a-dangling-home-setting-raises-home-not-set",
+            &sql_only,
+            &[
+                RECIPE_PAGE,
+                r#"{"SetHome": {"home": "no-such-home-page"}}"#,
+                r#"{"NavigateHome": {"region": "main"}}"#,
+            ],
+        ),
+        example(
+            "go-home-without-a-home-setting-raises-home-not-set",
+            &sql_only,
+            &[
+                r#"{"SetHome": {"home": null}}"#,
+                r#"{"NavigateHome": {"region": "main"}}"#,
+                r#"{"SetHome": {"home": "journals"}}"#,
+                r#"{"NavigateHome": {"region": "main"}}"#,
+            ],
+        ),
         // The write tier refuses a split of a read-only recipe step, so the
         // deleted file's document must hold only what the file declared.
         example(

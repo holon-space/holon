@@ -120,32 +120,10 @@ impl RefBootMut for ReferenceState {
 
         load_seed_profile_into_ref(self);
 
-        // FU-10 mirror: prod `seed_default_layout` calls
-        // `navigation::focus(Main, block:journals)` on fresh DBs ONLY,
-        // inserting a navigation_history row.
-        if fresh {
-            let journals_uri = EntityUri::block("journals");
-            let history = self
-                .ui
-                .tab
-                .navigation_history
-                .entry(Region::Main)
-                .or_default();
-            history.entries.truncate(history.cursor + 1);
-            history.entries.push(Some(journals_uri.clone()));
-            history.cursor = history.entries.len() - 1;
-
-            let history_id = self.ui.tab.next_history_id;
-            self.ui.tab.next_history_id += 1;
-            let added_ts_logical = self.ui.user.next_pin_ts;
-            self.ui.user.next_pin_ts += 1;
-            let pins = self.ui.user.open_pins.entry(Region::Main).or_default();
-            pins.clear();
-            pins.push(super::super::ui_types::OpenPinEntry {
-                history_id,
-                block_id: Some(journals_uri),
-                added_ts_logical,
-            });
+        // Prod boots with Go Home when the Main cursor is absent or on a NULL
+        // row (first launch, or a vault from before Home existed).
+        if self.current_focus(Region::Main).is_none() {
+            self.go_home_in_ref(Region::Main);
         }
     }
 }
@@ -177,6 +155,8 @@ impl holon_pbt_core::capabilities::RefReboot for ReferenceState {
     /// - the `edit-refused-read-only-format` and `edit-refused-by-shape`
     ///   disclosures — `AllClear::UntilRestart`, raised by a refused write
     ///   only, so the new boot shows them again only after the next refusal.
+    /// - `home-not-set` — the new boot raises it again only when it goes Home
+    ///   on a blank Main and finds no Home page.
     fn reboot_drops_in_memory_state(&mut self) {
         self.ui.tab.active_editor = None;
         self.ui.tab.focused_cursor.clear();
@@ -194,8 +174,14 @@ impl holon_pbt_core::capabilities::RefReboot for ReferenceState {
             .clear_kind(holon_conditions::ConditionKind::EDIT_REFUSED_READ_ONLY_FORMAT);
         self.conditions
             .clear_kind(holon_conditions::ConditionKind::EDIT_REFUSED_BY_SHAPE);
+        self.conditions
+            .clear_kind(holon_conditions::ConditionKind::HOME_NOT_SET);
         self.conditions.restart();
         self.restart_forgets_copy_state();
+        // The new boot goes Home when Main is blank, like `boot_app`.
+        if self.current_focus(Region::Main).is_none() {
+            self.go_home_in_ref(Region::Main);
+        }
     }
 }
 

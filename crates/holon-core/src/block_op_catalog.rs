@@ -82,24 +82,23 @@ pub fn dismiss_advice_descriptor(
         display_name: "Dismiss advice".to_string(),
         description: "Suppress this advice lesson under its anchor block".to_string(),
         required_params: vec![
-            OperationParam {
-                name: "anchor_id".to_string(),
-                type_hint: TypeHint::EntityId {
+            OperationParam::from_hint(
+                "anchor_id".to_string(),
+                TypeHint::EntityId {
                     entity_name: entity_name.clone(),
                 },
-                description: "The anchor block the advice is woven under".to_string(),
-            },
-            OperationParam {
-                name: "lesson_id".to_string(),
-                type_hint: TypeHint::EntityId {
+                "The anchor block the advice is woven under".to_string(),
+            ),
+            OperationParam::from_hint(
+                "lesson_id".to_string(),
+                TypeHint::EntityId {
                     entity_name: entity_name.clone(),
                 },
-                description: "The advice lesson block to dismiss".to_string(),
-            },
+                "The advice lesson block to dismiss".to_string(),
+            ),
         ],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         // Dismiss-advice is fired from the advice UI affordance, not the slash
         // command menu.
         target_scope: holon_api::TargetScope::Block,
@@ -198,17 +197,16 @@ pub fn update_descriptor(
         name: "update".to_string(),
         display_name: "Update".to_string(),
         description: format!("Update {entity_short_name}"),
-        required_params: vec![OperationParam {
-            name: "id".to_string(),
-            type_hint: TypeHint::EntityId {
+        required_params: vec![OperationParam::from_hint(
+            "id".to_string(),
+            TypeHint::EntityId {
                 entity_name: entity_name.clone(),
             },
-            description: "Entity ID".to_string(),
-        }],
+            "Entity ID".to_string(),
+        )],
         optional_params: references,
         id_column: "id".to_string(),
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope,
         boundary_behavior: holon_api::BoundaryBehavior::PrivateOnly,
         menu_exposure: holon_api::MenuExposure::NotListed {
@@ -223,13 +221,13 @@ pub fn update_descriptor(
 }
 
 fn block_anchor(name: &str) -> OperationParam {
-    OperationParam {
-        name: name.to_string(),
-        type_hint: TypeHint::EntityId {
+    OperationParam::from_hint(
+        name.to_string(),
+        TypeHint::EntityId {
             entity_name: EntityName::new(holon_api::schema::block::RELATION),
         },
-        description: "The sibling the block is placed after".to_string(),
-    }
+        "The sibling the block is placed after".to_string(),
+    )
 }
 
 /// The hint of a block `set_field`'s `value`
@@ -256,22 +254,21 @@ fn tag_descriptor(
         display_name: display_name.to_string(),
         description: description.to_string(),
         required_params: vec![
-            OperationParam {
-                name: "id".to_string(),
-                type_hint: TypeHint::EntityId {
+            OperationParam::from_hint(
+                "id".to_string(),
+                TypeHint::EntityId {
                     entity_name: entity_name.clone(),
                 },
-                description: "The block to tag".to_string(),
-            },
-            OperationParam {
-                name: "tag".to_string(),
-                type_hint: TypeHint::String,
-                description: "The tag to add or remove".to_string(),
-            },
+                "The block to tag".to_string(),
+            ),
+            OperationParam::from_hint(
+                "tag".to_string(),
+                TypeHint::String,
+                "The tag to add or remove".to_string(),
+            ),
         ],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         // Element-wise tag mutation is a programmatic/structural op, not a bare
         // slash command.
         target_scope: holon_api::TargetScope::Block,

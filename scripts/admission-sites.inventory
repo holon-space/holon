@@ -8,7 +8,7 @@
 1 crates/holon-app/src/mcp_integrations.rs below
 3 crates/holon-app/src/ordered_block_crud.rs below
 1 crates/holon-app/src/rehome_entity.rs below
-2 crates/holon-app/src/seed.rs entry
+1 crates/holon-app/src/seed.rs entry
 1 crates/holon-connections/src/registry.rs below
 1 crates/holon-core/src/operation_subset.rs below
 1 crates/holon-core/src/operation_wrapper.rs below
@@ -29,6 +29,8 @@
 7 crates/holon/src/api/operation_engine.rs below
 4 crates/holon/src/core/sql_block_operations.rs below
 2 crates/holon/src/core/sql_operation_provider.rs below
+6 frontends/blit/src/app_main.rs entry
+1 frontends/blit/src/user_driver.rs entry
 1 frontends/gpui/src/lib.rs entry
 1 frontends/gpui/src/render/builders/block_operations.rs entry
 2 frontends/gpui/src/render/builders/board.rs entry

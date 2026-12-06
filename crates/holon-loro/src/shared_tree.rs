@@ -885,6 +885,31 @@ pub struct UnparsableMountId {
     pub source: InvalidSharedTreeId,
 }
 
+/// Give `row` the fields of a block-share mount's row: a page named after
+/// `shared_tree_id`, marked as that tree's mount. The one home of the mount
+/// row's content, tags and share properties.
+pub fn fill_block_share_mount_row(row: &mut holon_api::Block, shared_tree_id: &str) {
+    row.content = format!("Shared tree ({shared_tree_id})");
+    row.content_type = holon_api::ContentType::Text;
+    row.tags = holon_api::Tags::from_tag_iter([holon_api::block::PAGE_TAG.to_string()]);
+    row.set_property(
+        SHARE_ROLE_PROPERTY,
+        holon_api::Value::String(SHARE_ROLE_MOUNT.to_string()),
+    );
+    row.set_property(
+        SHARED_TREE_ID_PROPERTY,
+        holon_api::Value::String(shared_tree_id.to_string()),
+    );
+}
+
+/// Mark `row`, a block inside shared tree `shared_tree_id`, with that tree's
+/// id, unless it already names one: the property every row of a share carries.
+pub fn stamp_shared_row(row: &mut holon_api::Block, shared_tree_id: &str) {
+    row.properties
+        .entry(SHARED_TREE_ID_PROPERTY.to_string())
+        .or_insert_with(|| holon_api::Value::String(shared_tree_id.to_string()));
+}
+
 /// Read mount info from a mount node. `Ok(None)` if the node is not a mount.
 pub fn read_mount_info(
     tree: &LoroTree,
@@ -1187,7 +1212,7 @@ mod tests {
         }
 
         // Contrast: `Full` retention DOES leak it — which is exactly why the
-        // op boundary (`parse_retention`) rejects "full". This keeps the
+        // op boundary (`Retention::from_param`) rejects "full". This keeps the
         // assertion above from being vacuous.
         let full = extract_subtree(&doc, shared_root, HistoryRetention::Full).unwrap();
         let full_bytes = full.shared_doc.export(ExportMode::Snapshot).unwrap();
@@ -1319,9 +1344,9 @@ mod tests {
     /// TRIPWIRE, not a guarantee. `commit_share_prune` purges only when the
     /// source's copy is dead, so a `Full`/`Since` share still leaves the
     /// orphaned roots behind and the leak the test above closes stays open on
-    /// that path. Prod cannot reach it — `parse_retention` rejects "full" and
-    /// "since" (see `loro_share_backend::tests::
-    /// parse_retention_full_is_rejected_as_leaky`) — so nothing today makes the
+    /// that path. Prod cannot reach it — `Retention::from_param` rejects "full"
+    /// and "since" (see `loro_share_backend::tests::
+    /// retention_full_is_refused_as_leaky`) — so nothing today makes the
     /// gap visible if someone re-enables them.
     ///
     /// If you make `Full` purge, this test flips and the deferred ruling on

@@ -261,14 +261,13 @@ pub fn declare_type_descriptor() -> OperationDescriptor {
                       one-way — a declared name stays declared, and every later boot declares \
                       it again."
             .to_string(),
-        required_params: vec![OperationParam {
-            name: "definition".to_string(),
-            type_hint: TypeHint::String,
-            description: "The TypeDefinition, as JSON".to_string(),
-        }],
+        required_params: vec![OperationParam::from_hint(
+            "definition".to_string(),
+            TypeHint::String,
+            "The TypeDefinition, as JSON".to_string(),
+        )],
         optional_params: vec![],
         affected_fields: vec![],
-        param_mappings: vec![],
         target_scope: holon_api::TargetScope::Global,
         // A schema op reached by an agent or a harness, never by a gesture on a
         // block — `External` is the variant that says so.

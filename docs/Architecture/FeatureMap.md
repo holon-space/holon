@@ -36,7 +36,7 @@ The one-page answer to *"which features could this change impact?"*. Rows are us
 | **Ruled by** | An ADR under [`docs/adr/`](../adr/), or an invariant number from [Model.md](Model.md). |
 | **Mode axes** | Which of [Model.md](Model.md)'s four orthogonal axes the feature's behaviour varies on: **Storage** (Loro store on/off), **File adapter** (org/none), **Merge fidelity** (op-CRDT / base-3-way / LWW), **Transport** (iroh P2P on/off). `—` means the feature behaves the same everywhere. *Headless vs windowed* is a test-slice axis, not a product mode; it is called out in prose where it matters. |
 
-The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 128 transitions; the repo declares 101 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
+The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 129 transitions; the repo declares 102 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
 
 ---
 
@@ -299,6 +299,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `SaveRefusedRecipe` — every refused file of one format is ONE `vault-ingest-failed` condition that counts them and names the first few (D71.b)
 - `Search` — the hit set equals the reference model's literal substring match over block content and the searchable fields of every type declaring search, folded by Unicode simple case folding, with pattern metacharacters matching themselves and an empty query returning nothing. Each hit shows its title's first line, and under it the other lines of the matched field that contain the query.
 - `SecondWriterRefused` — a second session on a held vault is refused by the writer lock, names the holder and writes nothing
+- `SetHome` — Go Home follows the setting: another page, a dangling id, or no setting (the `home-not-set` condition)
 - `SetTypedEntityField` — a `set_field` lands in the matview.
 - `StartApp` — application startup + seeded sidebar watch
 - `StructuralKeyBurst` — a structural op decides on the block and parent that earlier admitted keys produced, not on a projection that has not caught up with them
@@ -322,6 +323,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `inv-frontend-no-error-widgets` — no Error widget in the laid-out BoundsRegistry (authoritative) or, absent geometry, the ViewModel tree
 - `inv-loro-snapshot-covers-projection` — a Loro write that reached SQL but not the on-disk snapshot, so a crash or quit rolls Loro back behind SQL
 - `inv-loro-ui-rows-match-ref` — the Loro render path's row vs the reference: resolved `is_page_row` for every ref-known block, and the edge fields (tags/requires/advice_suppressed/contributes_to) for non-seed blocks
+- `inv-main-panel-shows-home` — after a first launch or a Go Home, and after a restart that keeps Main on Home, the Main panel root is the page the `:home:` setting names
 - `inv-net-totality` — an operation the system can fire that the derived net does not describe, so every net-based analysis (conflicts, cycles, the marking oracle) silently reports on a partial world
 - `inv-no-database-stuck` — a command that spins or blocks inside the engine, which freezes every later read and write of the session, and a failed watch that can no longer report one
 - `inv-no-machine-keychain-access` — a harness that resolves the OS store instead of the injected in-memory one

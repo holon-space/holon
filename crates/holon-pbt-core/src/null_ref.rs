@@ -359,6 +359,12 @@ impl RefNavHistory for NullRef {
     fn drawer_is_open(&self, panel_id: &str) -> bool {
         panic!("class-2: invariant read RefNavHistory::drawer_is_open")
     }
+    fn home_target(&self) -> Result<EntityUri, String> {
+        panic!("class-2: invariant read RefNavHistory::home_target")
+    }
+    fn last_transition(&self) -> Option<&'static str> {
+        panic!("class-2: invariant read RefNavHistory::last_transition")
+    }
 }
 
 #[allow(unused_variables)]
