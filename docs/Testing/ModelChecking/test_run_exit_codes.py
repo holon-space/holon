@@ -1007,6 +1007,42 @@ def test_a_deadlock_names_no_property_violated():
     assert not wrong, f"(rows, results), {len(wrong)} wrong: {wrong[:3]}"
 
 
+def test_every_java_start_of_the_mutant_and_teeth_checks_has_its_own_tmpdir():
+    """TLC deletes its unpacked standard modules from java.io.tmpdir when it ends: a folder shared with
+    another TLC or SANY breaks the one still running. Each start names a folder of its own under --out."""
+    os.chdir(ROOT)
+    run = load_run()
+    starts = []
+
+    def fake_run(cmd, stdout=None, stderr=None, cwd=None, **_):
+        if cmd[0] != "nice":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        starts.append(cmd)
+        kind, prop = (Path(cwd) / cmd[cmd.index("-config") + 1]).read_text().split()[-2:]
+        if kind == "INVARIANT":
+            stdout.write(f"Invariant {prop} is violated")
+            return subprocess.CompletedProcess(cmd, run.TLC_SAFETY)
+        stdout.write("Temporal properties were violated")
+        return subprocess.CompletedProcess(cmd, run.TLC_LIVENESS)
+
+    configs = {*run.NET_MUTANTS, *run.WORK_RUNTIME_TEETH}
+    real = subprocess.run
+    subprocess.run = fake_run
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            jar = out / "tla2tools.jar"
+            mismatches = run.check_net_mutants(jar, out / "binary", out, {}, configs)
+            mismatches += run.check_work_runtime_teeth(jar, out, {}, configs)
+            tmpdirs = [a.removeprefix("-Djava.io.tmpdir=") for c in starts for a in c if a.startswith("-Djava.io.tmpdir=")]
+            assert not mismatches, mismatches
+            assert len(starts) == len(configs) and len(tmpdirs) == len(starts), (starts, tmpdirs)
+            assert len(set(tmpdirs)) == len(tmpdirs), f"two starts share a tmpdir: {tmpdirs}"
+            assert all(Path(d).is_dir() and Path(d).is_relative_to(out.resolve()) for d in tmpdirs), tmpdirs
+    finally:
+        subprocess.run = real
+
+
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
 NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
 

@@ -801,41 +801,55 @@ impl Drop for Scratch {
     }
 }
 
-/// SANY's verdict on the modules: `Ok` when it processed every module with no
-/// error, else its output.
-fn sany(jar: &Path, env: &str, modules: &generate::Modules) -> Result<(), String> {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
+/// A fresh scratch dir under the system temp dir (never `target/`).
+fn scratch() -> Scratch {
+    let dir = std::env::temp_dir().join(format!(
         "net_to_tla-{}-{}",
         std::process::id(),
         CASE.fetch_add(1, Ordering::Relaxed)
-    )));
-    let dir = &scratch.0;
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("DrawnShape.tla"), &modules.shape).unwrap();
-    std::fs::write(dir.join("DrawnEnv.tla"), env).unwrap();
-    std::fs::write(dir.join("DrawnNet.tla"), &modules.behaviour).unwrap();
-    // SANY extracts its standard modules to java.io.tmpdir and deletes them at
-    // exit; a shared dir breaks a SANY that runs in parallel.
-    let out = Command::new("java")
-        .arg(format!("-Djava.io.tmpdir={}/", dir.display()))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    Scratch(dir)
+}
+
+/// SANY extracts its standard modules to java.io.tmpdir and deletes them at
+/// exit; a shared dir breaks a SANY that runs in parallel.
+fn sany_command(jar: &Path, dir: &Path) -> Command {
+    let mut java = Command::new("java");
+    java.arg(format!("-Djava.io.tmpdir={}/", dir.display()))
         .arg("-cp")
         .arg(jar)
         .args(["tla2sany.SANY", "DrawnNet.tla"])
-        .current_dir(dir)
-        .output()
-        .expect("java runs");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+        .current_dir(dir);
+    java
+}
+
+/// SANY's verdict on the modules: `Ok` when it processed every module with no
+/// error, else its output.
+fn sany(jar: &Path, env: &str, modules: &generate::Modules) -> Result<(), String> {
+    let scratch = scratch();
+    let dir = &scratch.0;
+    std::fs::write(dir.join("DrawnShape.tla"), &modules.shape).unwrap();
+    std::fs::write(dir.join("DrawnEnv.tla"), env).unwrap();
+    std::fs::write(dir.join("DrawnNet.tla"), &modules.behaviour).unwrap();
+    let out = sany_command(jar, dir).output().expect("java runs");
+    judge(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+/// SANY prints its own errors on stdout; stderr holds JVM noise (for example a
+/// shutdown `NoClassDefFoundError`) that says nothing about the modules.
+fn judge(success: bool, stdout: &str, stderr: &str) -> Result<(), String> {
     let processed = ["DrawnShape", "DrawnEnv", "DrawnNet"]
         .iter()
-        .all(|m| text.contains(&format!("Semantic processing of module {m}\n")));
-    if out.status.success() && processed && !text.contains("rror") {
+        .all(|m| stdout.contains(&format!("Semantic processing of module {m}\n")));
+    if success && processed && !stdout.contains("rror") {
         Ok(())
     } else {
-        Err(text)
+        Err(format!("{stdout}{stderr}"))
     }
 }
 
@@ -1019,4 +1033,63 @@ fn drawn_nets_hold_an_input_and_an_output_arc_on_one_place() {
         }
     }
     assert_eq!(drawn.len(), 7, "pairs drawn: {drawn:?}");
+}
+
+const CLEAN: &str = "Semantic processing of module DrawnShape\nSemantic processing of module DrawnEnv\nSemantic processing of module DrawnNet\n";
+const JVM_NOISE: &str = "Exception in thread \"Reference Handler\" java.lang.NoClassDefFoundError: jdk/internal/ref/Cleaner\n";
+
+#[test]
+fn jvm_shutdown_noise_on_stderr_is_no_sany_error() {
+    assert_eq!(judge(true, CLEAN, JVM_NOISE), Ok(()));
+}
+
+#[test]
+fn a_sany_error_on_stdout_is_a_refusal() {
+    let parse_error = format!("{CLEAN}***Parse Error***\nFatal errors while parsing TLA+ spec\n");
+    assert!(judge(true, &parse_error, "").is_err());
+    assert!(judge(false, CLEAN, "").is_err());
+}
+
+fn tmpdir_arg(java: &Command) -> String {
+    java.get_args()
+        .filter_map(|a| a.to_str()?.strip_prefix("-Djava.io.tmpdir="))
+        .collect()
+}
+
+#[test]
+fn concurrent_sany_starts_each_get_their_own_tmpdir_and_leave_no_scratch() {
+    let jar = Path::new("tla2tools.jar");
+    let seen: Vec<(PathBuf, String)> = std::thread::scope(|scope| {
+        let starts: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let scratch = scratch();
+                    assert!(scratch.0.starts_with(std::env::temp_dir()));
+                    let java = sany_command(jar, &scratch.0);
+                    assert_eq!(java.get_current_dir(), Some(scratch.0.as_path()));
+                    (scratch.0.clone(), tmpdir_arg(&java))
+                })
+            })
+            .collect();
+        starts.into_iter().map(|s| s.join().unwrap()).collect()
+    });
+    for (dir, arg) in &seen {
+        assert_eq!(arg, &format!("{}/", dir.display()));
+        assert!(!dir.exists(), "{} was left behind", dir.display());
+    }
+    let dirs: std::collections::HashSet<_> = seen.iter().map(|(d, _)| d).collect();
+    assert_eq!(dirs.len(), seen.len(), "two starts share a scratch dir");
+}
+
+#[test]
+fn a_panicking_case_leaves_no_scratch() {
+    let dir = std::sync::Mutex::new(None);
+    let caught = std::panic::catch_unwind(|| {
+        let scratch = scratch();
+        *dir.lock().unwrap() = Some(scratch.0.clone());
+        panic!("a case fails");
+    });
+    assert!(caught.is_err());
+    let dir = dir.into_inner().unwrap().unwrap();
+    assert!(!dir.exists(), "{} was left behind", dir.display());
 }

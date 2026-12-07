@@ -3,7 +3,7 @@ id: 2026-12-06-net-to-tla-scratch-modules-seen-by-target-leftovers-check
 date: 2026-12-06
 gap: ENVIRONMENT
 secondary: null
-model: none
+model: UNMODELLED
 status: FIXED
 summary: >-
   The net_to_tla generator PBT wrote its SANY scratch modules under target/tmp,
@@ -41,5 +41,10 @@ guard removes the dir on success and on panic. The java call sets
 Sequences) to `java.io.tmpdir` and deletes them at exit, so with the shared
 system temp dir a second SANY that runs in parallel failed with "source file
 'Sequences.tla' has apparently been deleted". The leftovers check and the
-gate scripts are unchanged. Proof: the race run of the test beside the check
+gate scripts are unchanged. Every TLC start of `docs/Testing/ModelChecking/run.py` gets its
+own `java.io.tmpdir` for the same reason (one helper builds the command). Proof: the race run of the test beside the check
 in a loop, 5 of 5 green after the change; the base binary made the check fail.
+Model: UNMODELLED. The order of step [9] and step [19] decides the bug, but a
+spec does not pay off: the interleaving is the gate runner's step scheduling
+over one shared directory, not a hand-over inside the product, and the fix
+removes the shared directory instead of ordering the writers.

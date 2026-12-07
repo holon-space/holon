@@ -702,6 +702,15 @@ def tlc_runs(selected: list[Row]) -> list[tuple[str, list[Row]]]:
     return list(runs.items())
 
 
+def tlc_command(jar, out, name, *args):
+    """The java command of one TLC run. TLC unpacks its standard modules into java.io.tmpdir and deletes
+    them when it ends, so every run gets its own folder under `out`."""
+    tmp = out / "tmp" / name
+    tmp.mkdir(parents=True, exist_ok=True)
+    return ["nice", "java", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={tmp.resolve()}", "-cp", str(jar.resolve()),
+            "tlc2.TLC", *args]
+
+
 def tlc(jar, out, config, add, name, extra=()):
     """One TLC run of `config` with `add` appended to its cfg. TLC 1.7.4 reads a config only from the
     spec's own folder, so the specs are copied next to the generated config."""
@@ -711,15 +720,12 @@ def tlc(jar, out, config, add, name, extra=()):
         (specs / tla.name).write_text(tla.read_text())
     (specs / f"{name}.cfg").write_text((HERE / f"{config}.cfg").read_text() + add)
     log = out / f"{name}.log"
-    # TLC unpacks its standard modules into the temp folder; another TLC that ends deletes a shared one
-    tmp = out / "tmp" / name
-    tmp.mkdir(parents=True, exist_ok=True)
     # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
-    cmd = [
-        "nice", "java", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={tmp.resolve()}", "-cp", str(jar.resolve()), "tlc2.TLC",
+    cmd = tlc_command(
+        jar, out, name,
         "-workers", "2", "-fp", "0", "-metadir", str((out / "states" / name).resolve()),
         *extra, "-config", f"{name}.cfg", f"{config.split('_')[0]}.tla",
-    ]
+    )
     started = time.monotonic()
     with open(log, "w") as f:
         f.write(f"CMD: {' '.join(cmd)}\n")
@@ -946,9 +952,8 @@ def check_net_mutants(jar, binary, out, numbers, configs):
         cfg = f"{spec}-{prop}.cfg"
         (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"INVARIANT {prop}\n")
         log = out / f"mutant-{spec}.{prop}.log"
-        cmd = ["nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
-               "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
-               "-config", cfg, "WorkRuntime.tla"]
+        cmd = tlc_command(jar, out, log.stem, "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
+                          "-config", cfg, "WorkRuntime.tla")
         with open(log, "w") as f:
             code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
         text = log.read_text()
@@ -996,9 +1001,8 @@ def check_work_runtime_teeth(jar, out, numbers, configs):
         cfg = f"{spec}-{prop}.cfg"
         (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"PROPERTY {prop}\n")
         log = out / f"teeth-{spec}.{prop}.log"
-        cmd = ["nice", "java", "-XX:+UseParallelGC", "-cp", str(jar.resolve()), "tlc2.TLC",
-               "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
-               "-lncheck", "final", "-config", cfg, "WorkRuntime.tla"]
+        cmd = tlc_command(jar, out, log.stem, "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
+                          "-lncheck", "final", "-config", cfg, "WorkRuntime.tla")
         with open(log, "w") as f:
             code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
         text = log.read_text()
