@@ -206,3 +206,21 @@ Recommendation: where possible, a crate interface is the same thing as a
 transition contract. Then one kind of artifact specifies both, and both
 compose by one rule (`docs/Architecture/Vision-PetriNetCoordination.md`,
 section 5, "Engines as substitution transitions").
+
+## Block carriers after sync
+
+`BlockCarriers.tla` states what "one carrier per block id after sync" means.
+Two devices create the same block id offline, so the id gets one Loro tree
+node (a carrier) per device. The spec has two configs:
+
+- `BlockCarriers_today.cfg`: the import is the notify path, and a delete
+  removes only the smallest carrier. TLC finds the deleted block live again
+  with the other device's content, and two carriers at quiescence.
+- `BlockCarriers_fixed.cfg`: `RemoteMerge(batch)` applies a batch, stamps the
+  frontier, and enables `CarrierMerge(id)` for each id of its delta.
+  `CarrierMerge` is a separate step that folds the extra carriers into the
+  smallest; a delete removes every carrier. All properties hold.
+
+The properties: `OneCarrierAtQuiescence`, `DeletedStaysDeleted`,
+`ReimportEmptyDelta`, `MergeFiringBound` and `MergeStepTerminates`. Each
+has a witness row in `run.py` that shows its subject is reached.

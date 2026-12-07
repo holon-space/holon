@@ -159,6 +159,28 @@ WORK_RUNTIME = {
         "FoldGateNeverSkips": ("INVARIANT", False, "the fix does not lean on the authority resync"),
         "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
     },
+    "BlockCarriers_today": {
+        "DeletedStaysDeleted": ("INVARIANT", True, "known defect: a delete removes only the smallest "
+                                "carrier of the block id, so the block comes back with the other "
+                                "device's content"),
+        "OneCarrierAtQuiescence": ("INVARIANT", True, "known defect: nothing folds the carriers two "
+                                   "devices created offline for one block id"),
+        "ReimportEmptyDelta": ("INVARIANT", False, "property"),
+    },
+    "BlockCarriers_fixed": {
+        "OneCarrierAtQuiescence": ("INVARIANT", False, "property"),
+        "DeletedStaysDeleted": ("INVARIANT", False, "property"),
+        "ReimportEmptyDelta": ("INVARIANT", False, "property"),
+        "MergeFiringBound": ("INVARIANT", False, "property"),
+        "MergeStepTerminates": ("PROPERTY", False, "property"),
+        "NeverTwoCarriers": ("INVARIANT", True, "witness of OneCarrierAtQuiescence"),
+        "NeverSyncedQuiescent": ("INVARIANT", True, "witness of OneCarrierAtQuiescence"),
+        "NeverDeleteOfTwoCarriers": ("INVARIANT", True, "witness of DeletedStaysDeleted"),
+        "NeverRevivedByUnseenCreate": ("INVARIANT", True, "witness of DeletedStaysDeleted: a delete "
+                                       "keeps a concurrent create it has not seen"),
+        "NeverReimport": ("INVARIANT", True, "witness of ReimportEmptyDelta"),
+        "NeverMergeFolds": ("INVARIANT", True, "witness of MergeStepTerminates and MergeFiringBound"),
+    },
     "ShareBootWriteback_block_sibling_holds": {
         "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
         "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),

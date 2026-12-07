@@ -15,6 +15,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `SettleWake.tla` | A windowed settle that waits on `UiWatermark::changed` |
 | `HomeBySettle.tla` | The `home_by` fold, its write-back consumer and the delivery cursor; the action alphabet of the PBT in `crates/holon-api/src/live_data/home_by/tests/supervision/settle_spec.rs` |
 | `HomeBySettle_trace.cfg` | The design that PBT replays its recorded runs against, in process (tla-checker) |
+| `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `Writeback.qnt` | The pre-fix settle of `Writeback.tla` in Quint |
 | `*.cfg` | One design of a spec each: constants only |
 | `Writeback_through_oracle.cfg` | The oracle of a red test, checked on the design that closes its race |
