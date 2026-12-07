@@ -920,23 +920,6 @@ pub fn make_writable(dir: &Path) {
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
 
-/// The pgid of a group whose leader belongs to another user: no process of
-/// this user can hold it, and the test cannot signal it.
-pub fn alien_leader() -> Option<Pgid> {
-    let me = std::env::var("USER").expect("the test knows its user");
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,pgid=,user="])
-        .output()
-        .expect("ps runs");
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        let mut f = l.split_whitespace();
-        let pid: Pgid = f.next()?.parse().ok()?;
-        let pgid: Pgid = f.next()?.parse().ok()?;
-        let user = f.next()?;
-        (pid == pgid && pid > 1 && user != me).then_some(pgid)
-    })
-}
-
 /// Passes a pid-file write that a FIFO at `temp` holds, `after` the call: it
 /// takes what the writer writes and, once the writer moved the FIFO onto
 /// `target`, puts a regular file with those bytes there. A FIFO no writer

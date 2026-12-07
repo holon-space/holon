@@ -109,9 +109,9 @@ enum Forge {
     /// The line of a dead host's group, after that group died and a foreign
     /// group took its pgid; `leaderless`: one whose leader exited.
     Reuse { index: Index, leaderless: bool },
-    /// A line naming the group of a process of another user, with an
+    /// A line naming a group the shell never started, with an arbitrary
     /// identity or without one.
-    Alien(Option<u64>),
+    Unknown(Option<u64>),
     /// A dead host's spawn record, renamed to a host pid a live process with
     /// another start holds.
     SpawnHostReused(Index),
@@ -201,7 +201,7 @@ fn forge() -> impl Strategy<Value = Forge> {
         2 => Just(Forge::Opener),
         4 => (any::<Index>(), any::<bool>())
             .prop_map(|(index, leaderless)| Forge::Reuse { index, leaderless }),
-        2 => proptest::option::of(any::<u64>()).prop_map(Forge::Alien),
+        2 => proptest::option::of(any::<u64>()).prop_map(Forge::Unknown),
         3 => any::<Index>().prop_map(Forge::SpawnHostReused),
         1 => Just(Forge::SpawnMalformed),
     ]
@@ -712,17 +712,16 @@ impl Case {
                 lines[at] = with_pgid(&lines[at], f.pgid);
                 self.foreign.push(f);
             }
-            Forge::Alien(started) => {
-                let Some(pgid) = restart_support::alien_leader() else {
-                    return Ok(());
-                };
+            Forge::Unknown(started) => {
+                let f = Foreign::start(&self.token);
                 match started {
-                    Some(s) => lines.push(json!([pgid, s, 1, "Run", "alien"]).to_string()),
+                    Some(s) => lines.push(json!([f.pgid, s, 1, "Run", "unknown"]).to_string()),
                     None => {
-                        lines.push(bare_line(pgid, 1, "Run", "alien"));
-                        self.bare.push(Bare::run(pgid, "alien"));
+                        lines.push(bare_line(f.pgid, 1, "Run", "unknown"));
+                        self.bare.push(Bare::run(f.pgid, "unknown"));
                     }
                 }
+                self.foreign.push(f);
             }
             Forge::SpawnHostReused(_) | Forge::SpawnMalformed => unreachable!("handled above"),
         }
@@ -1513,7 +1512,8 @@ impl Case {
         if unverified {
             // A group without identity cannot be told from a foreign one.
             let named = v["error"].as_str().is_some_and(|e| {
-                e.contains(&format!("process group {pgid} ")) && e.contains("is not signalled")
+                e.contains(&format!("process group {pgid} "))
+                    && e.contains("is not signalled: its identity cannot be proved")
             });
             if !named || !group_lives(pgid) {
                 return Err(format!(
@@ -1882,10 +1882,10 @@ fn fixed_scenarios() -> Vec<(&'static str, Scenario)> {
             )]),
         ),
         (
-            "a line without identity naming another user's group",
+            "a line without identity naming a group the shell never started",
             one(vec![restart(
                 KillPoint::Now,
-                vec![Forge::Alien(None)],
+                vec![Forge::Unknown(None)],
                 true,
             )]),
         ),
