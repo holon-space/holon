@@ -199,10 +199,11 @@ where
 {
     let row_ctx = base_ctx.with_row(Arc::clone(row), services);
     let ops: Vec<OperationWiring> = services
-        .resolve_profile(row_ctx.row())
+        .resolve_profile_shared(row_ctx.row())
         .map(|p| {
             p.operations
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|d| d.to_default_wiring())
                 .collect()
         })

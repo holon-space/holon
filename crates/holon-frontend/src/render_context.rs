@@ -132,9 +132,9 @@ static EMPTY_ROW: std::sync::LazyLock<Arc<DataRow>> =
 #[derive(Clone, Default)]
 pub struct RenderContext {
     /// Shared slice: `RenderContext` is cloned per `with_*` builder call —
-    /// twice per row in the collection pipeline — so this must be a
-    /// refcount bump, not an O(rows) Vec clone (O(N²) per interpretation
-    /// otherwise).
+    /// twice per row in the collection pipeline — so this and the operation
+    /// lists below must be a refcount bump, not a deep clone (O(N²) per
+    /// interpretation otherwise).
     pub data_rows: Arc<[Arc<DataRow>]>,
     /// The single row bound by a collection's per-item loop. Set by `with_row`.
     /// Takes precedence over `data_rows[0]` in `row()` / `row_arc()`.
@@ -154,14 +154,14 @@ pub struct RenderContext {
     pub current_row_mutable: Option<ReadOnlyMutable<Arc<DataRow>>>,
     /// The operations offered to the bound row: [`Self::offered_operations`]
     /// as the write tier judges that row. Every widget reads its offers here.
-    pub operations: Vec<OperationWiring>,
+    pub operations: Arc<[OperationWiring]>,
     /// The operations this context offers before the write tier judges a row.
     /// Each rebinding of the row judges them again, so an item is offered what
     /// ITS row is offered, not what the enclosing row was.
-    pub offered_operations: Vec<OperationWiring>,
+    pub offered_operations: Arc<[OperationWiring]>,
     /// Input triggers derived from operations. Propagated to ViewModel nodes
     /// so frontends can check them locally on each keystroke.
-    pub triggers: Vec<crate::input_trigger::InputTrigger>,
+    pub triggers: Arc<[crate::input_trigger::InputTrigger]>,
     /// Nesting depth (for indentation in block builders)
     pub depth: usize,
     /// Query nesting depth — tracks recursive query execution to prevent stack
@@ -268,7 +268,7 @@ impl RenderContext {
             }
         }
         Self {
-            offered_operations: operations,
+            offered_operations: operations.into(),
             ..self.clone()
         }
         .judged_for_row(services)
@@ -283,16 +283,16 @@ impl RenderContext {
         // The subject the dispatcher judges is the id a click sends, which is
         // this context's bound row. A row that names no entity has no subject,
         // so it is offered nothing the tier judges, like a refused one.
-        let mut operations = self.offered_operations.clone();
+        let mut operations = Arc::clone(&self.offered_operations);
         if operations.iter().any(judged) {
             let admitted = holon_api::row_id_of(self.row())
                 .entity()
                 .is_some_and(|s| services.write_tier_admits(&s));
             if !admitted {
-                operations.retain(|w| !judged(w));
+                operations = operations.iter().filter(|w| !judged(w)).cloned().collect();
             }
         }
-        self.triggers = crate::input_trigger::default_triggers_for_operations(&operations);
+        self.triggers = crate::input_trigger::default_triggers_for_operations(&operations).into();
         self.operations = operations;
         self
     }

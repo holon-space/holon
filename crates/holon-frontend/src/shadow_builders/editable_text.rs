@@ -18,8 +18,8 @@ holon_macros::widget_builder! {
         let data = ba.ctx.data_mutable();
         let mut vm = ViewModel {
             data: data.clone(),
-            operations: ba.ctx.operations.clone(),
-            triggers: ba.ctx.triggers.clone(),
+            operations: ba.ctx.operations.to_vec(),
+            triggers: ba.ctx.triggers.to_vec(),
             ..ViewModel::from_widget("editable_text", __props)
         };
         if let Some(runtime) = ba.services.try_runtime_handle() {

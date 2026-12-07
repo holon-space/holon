@@ -535,9 +535,9 @@ impl<T> FrontendSession<T> {
     pub fn resolve_row_profile(
         &self,
         row: &holon_api::widget_spec::DataRow,
-    ) -> Option<holon_api::RenderProfile> {
+    ) -> Option<Arc<holon_api::RenderProfile>> {
         let (profile, _computed) = self.profiles().resolve_with_variants(row);
-        Some(profile.as_ref().clone())
+        Some(profile)
     }
 
     /// Read current UI config.

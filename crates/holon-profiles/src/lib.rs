@@ -1226,6 +1226,18 @@ pub struct ProfileResolver {
     /// Rebuilt only when `live_entities` changes via `set_live_entities()`.
     rhai_engine: std::sync::RwLock<Arc<RhaiEngine>>,
     computed_disclosure: ComputedFieldDisclosure,
+    resolved: std::sync::Mutex<Option<ResolvedProfiles>>,
+}
+
+/// The render profiles `resolve_with_variants` built, shared by every row that
+/// matches the same variants: a profile carries every variant and operation,
+/// so building one per row dominates interpreting a large view. Valid for one
+/// profile cache and one operation catalog; either replaced drops them all.
+struct ResolvedProfiles {
+    cache: Arc<ProfileCache>,
+    operations: Arc<HashMap<EntityName, Vec<OperationDescriptor>>>,
+    /// Keyed by entity scheme and the indices of the matched variants.
+    profiles: HashMap<(String, Vec<usize>), Arc<RenderProfile>>,
 }
 
 /// Raises [`holon_conditions::ConditionKind::DerivedFieldNotComputed`] for a
@@ -1346,6 +1358,7 @@ impl ProfileResolver {
             rhai_engine: std::sync::RwLock::new(rhai_engine),
             live_entities: std::sync::RwLock::new(live_entities),
             computed_disclosure: ComputedFieldDisclosure::new(conditions),
+            resolved: std::sync::Mutex::new(None),
         }
     }
 
@@ -1661,19 +1674,7 @@ impl ProfileResolving for ProfileResolver {
         self.computed_disclosure
             .report(entity_uri.as_str(), &computed.outcomes);
 
-        let ops = self.lookup_operations(entity_name_str);
-
-        let render_variants: Vec<RenderVariant> = candidates
-            .iter()
-            .map(|(variant, stored)| RenderVariant {
-                name: stored.name.clone(),
-                render: stored.render.clone(),
-                operations: ops.clone(),
-                condition: variant.ui_condition.clone(),
-            })
-            .collect();
-
-        let (_, stored) = candidates.first().unwrap_or_else(|| {
+        if candidates.is_empty() {
             let variants: Vec<_> = entity_profile
                 .variants
                 .iter()
@@ -1688,15 +1689,64 @@ impl ProfileResolving for ProfileResolver {
                 "No variant matched for entity '{entity_name_str}' (row id='{entity_uri}'). \
                  Variants tried: {variants:?}"
             )
-        });
-        let first_profile = Arc::new(RenderProfile {
-            name: stored.name.clone(),
-            render: stored.render.clone(),
-            operations: ops.clone(),
-            variants: render_variants,
-        });
+        }
+        let matched: Vec<usize> = candidates
+            .iter()
+            .map(|(variant, _)| {
+                entity_profile
+                    .variants
+                    .iter()
+                    .position(|v| std::ptr::eq(v, *variant))
+                    .expect("a candidate is one of the profile's variants")
+            })
+            .collect();
+        let operations = Arc::clone(
+            &self
+                .entity_operations
+                .read()
+                .expect("entity operations poisoned"),
+        );
 
-        (first_profile, computed.values)
+        let mut resolved = self.resolved.lock().expect("resolved profiles poisoned");
+        let current = resolved.as_ref().is_some_and(|r| {
+            Arc::ptr_eq(&r.cache, &held.cache) && Arc::ptr_eq(&r.operations, &operations)
+        });
+        if !current {
+            *resolved = Some(ResolvedProfiles {
+                cache: Arc::clone(&held.cache),
+                operations: Arc::clone(&operations),
+                profiles: HashMap::new(),
+            });
+        }
+        let profile = resolved
+            .as_mut()
+            .expect("set above")
+            .profiles
+            .entry((entity_name_str.to_string(), matched))
+            .or_insert_with(|| {
+                let ops = operations
+                    .get(&EntityName::new(entity_name_str))
+                    .cloned()
+                    .unwrap_or_default();
+                let (_, first) = &candidates[0];
+                Arc::new(RenderProfile {
+                    name: first.name.clone(),
+                    render: first.render.clone(),
+                    operations: ops.clone(),
+                    variants: candidates
+                        .iter()
+                        .map(|(variant, stored)| RenderVariant {
+                            name: stored.name.clone(),
+                            render: stored.render.clone(),
+                            operations: ops.clone(),
+                            condition: variant.ui_condition.clone(),
+                        })
+                        .collect(),
+                })
+            })
+            .clone();
+
+        (profile, computed.values)
     }
 
     fn resolve_collection_variants(&self) -> Vec<RenderVariant> {
@@ -3319,5 +3369,113 @@ variants:
             1,
             "the sidecar's all-clear must leave the resolver's condition in place"
         );
+    }
+
+    /// A `thing` profile whose renders name `generation`; odd generations
+    /// drop the first variant, so the same row matches other variant indices.
+    fn generation_profile(generation: u8) -> EntityProfile {
+        let first = if generation % 2 == 0 {
+            format!(
+                "  - name: one\n    condition: \"= kind == 1\"\n    render: 'text(\"one-{generation}\")'\n"
+            )
+        } else {
+            String::new()
+        };
+        make_test_profile(&format!(
+            "entity_name: thing\ncomputed: {{}}\nvariants:\n{first}  - name: some\n    \
+             condition: \"= kind >= 1\"\n    render: 'text(\"some-{generation}\")'\n  - name: \
+             default\n    render: 'text(\"default-{generation}\")'\n"
+        ))
+    }
+
+    fn thing_operations(providers: &[u8]) -> HashMap<EntityName, Vec<OperationDescriptor>> {
+        HashMap::from([(
+            EntityName::new("thing"),
+            providers
+                .iter()
+                .map(|p| holon_core::generate_sync_operation(&format!("provider{p}")))
+                .collect(),
+        )])
+    }
+
+    fn thing_resolver(
+        generation: u8,
+        operations: HashMap<EntityName, Vec<OperationDescriptor>>,
+    ) -> ProfileResolver {
+        ProfileResolver::with_type_profiles(
+            holon_api::live_data::LiveData::new(
+                Vec::new(),
+                |_| Ok(String::new()),
+                |_| anyhow::bail!("no profile source"),
+            ),
+            holon_api::UiInfo::default(),
+            LiveEntities::new(),
+            operations,
+            vec![generation_profile(generation)],
+            TypeRegistry::new().vault_profile_claims(),
+            Arc::new(holon_conditions::ConditionBus::new()),
+        )
+    }
+
+    fn thing_row(kind: i64) -> HashMap<String, Value> {
+        HashMap::from([
+            ("id".to_string(), Value::String("thing:one".to_string())),
+            ("kind".to_string(), Value::Integer(kind)),
+        ])
+    }
+
+    #[derive(Debug, Clone)]
+    enum ResolverStep {
+        Resolve(i64),
+        ReloadProfiles,
+        ReloadOperations(Vec<u8>),
+    }
+
+    /// Resolved profiles are shared across rows; a profile reload or a new
+    /// operation catalog must reach the next resolve, as a resolver built on
+    /// the new inputs resolves it.
+    #[tokio::test]
+    async fn a_resolve_after_a_reload_returns_the_reloaded_profile() {
+        use proptest::prelude::*;
+        let shapes =
+            |r: &ProfileResolver, kind| r.resolve_with_variants(&thing_row(kind)).0.variants.len();
+        let fixed = thing_resolver(0, thing_operations(&[0]));
+        assert_eq!(
+            (shapes(&fixed, 0), shapes(&fixed, 1), shapes(&fixed, 2)),
+            (1, 3, 2),
+            "the drawn kinds match different variant sets"
+        );
+        let step = prop_oneof![
+            4 => (0i64..3).prop_map(ResolverStep::Resolve),
+            1 => Just(ResolverStep::ReloadProfiles),
+            1 => proptest::collection::vec(0u8..4, 0..3).prop_map(ResolverStep::ReloadOperations),
+        ];
+        proptest::proptest!(|(steps in proptest::collection::vec(step, 1..24))| {
+            let mut generation = 0u8;
+            let mut providers = vec![0u8];
+            let sut = thing_resolver(generation, thing_operations(&providers));
+            for step in steps {
+                match step {
+                    ResolverStep::Resolve(kind) => {
+                        let got = sut.resolve_with_variants(&thing_row(kind)).0;
+                        let want = thing_resolver(generation, thing_operations(&providers))
+                            .resolve_with_variants(&thing_row(kind))
+                            .0;
+                        prop_assert_eq!(format!("{got:?}"), format!("{want:?}"));
+                    }
+                    ResolverStep::ReloadProfiles => {
+                        generation += 1;
+                        sut.profile_signal().set(Arc::new(ProfileCache::new(HashMap::from([(
+                            EntityName::new("thing"),
+                            generation_profile(generation),
+                        )]))));
+                    }
+                    ResolverStep::ReloadOperations(next) => {
+                        providers = next;
+                        sut.set_entity_operations(thing_operations(&providers));
+                    }
+                }
+            }
+        });
     }
 }

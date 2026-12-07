@@ -76,7 +76,7 @@ pub fn tree_chevron_persist_intent(
     // `row_id` so a synthetic row still resolves by scheme.
     let mut probe = row.clone();
     probe.insert("id".into(), Value::String(row_id.to_string()));
-    let Some(profile) = services.resolve_profile(&probe) else {
+    let Some(profile) = services.resolve_profile_shared(&probe) else {
         tracing::warn!(
             "tree_item chevron: resolve_profile None for row_id={row_id}; collapse will not \
              persist"

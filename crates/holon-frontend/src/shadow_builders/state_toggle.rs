@@ -94,7 +94,7 @@ holon_macros::widget_builder! {
         // task-state-toggle bug.
         let data = ba.ctx.data_mutable();
         let mut vm = ViewModel {
-            operations: ba.ctx.operations.clone(),
+            operations: ba.ctx.operations.to_vec(),
             data: data.clone(),
             ..ViewModel::from_widget("state_toggle", __props)
         };

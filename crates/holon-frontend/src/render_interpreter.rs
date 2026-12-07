@@ -1064,7 +1064,7 @@ pub fn shared_render_entity_build<W>(ba: &BuilderArgs<'_, W>) -> RenderBlockResu
     // profiles). All rendering behavior (source blocks, text editing, query
     // blocks) is defined as variants in entity profile YAML — no hardcoded
     // content_type matching.
-    let profile = ba.services.resolve_profile(ba.ctx.row());
+    let profile = ba.services.resolve_profile_shared(ba.ctx.row());
     let ops: Vec<OperationWiring> = profile
         .as_ref()
         .map(|p| {

@@ -108,7 +108,7 @@ holon_macros::widget_builder! {
                 .then(|| futures_signals::signal::Mutable::new(false)),
             lazy_slot,
             children,
-            operations: ba.ctx.operations.clone(),
+            operations: ba.ctx.operations.to_vec(),
             data: data.clone(),
             render_ctx: Some(ba.ctx.clone()),
             ..ViewModel::from_widget("expand_toggle", __props)

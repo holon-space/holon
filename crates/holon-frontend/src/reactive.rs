@@ -141,6 +141,12 @@ pub trait BuilderServices: Send + Sync {
     /// type could be inferred.
     fn resolve_profile(&self, row: &DataRow) -> Option<holon_api::RenderProfile>;
 
+    /// [`Self::resolve_profile`] without the copy: interpretation resolves a
+    /// profile per row, and a profile carries every variant and operation.
+    fn resolve_profile_shared(&self, row: &DataRow) -> Option<Arc<holon_api::RenderProfile>> {
+        self.resolve_profile(row).map(Arc::new)
+    }
+
     /// Mutable holding the current profile registry snapshot.
     ///
     /// Each rebuild swaps in a fresh `Arc<ProfileCache>`, firing the signal.
@@ -4153,6 +4159,11 @@ impl BuilderServices for ReactiveEngine {
 
     #[tracing::instrument(level = "trace", skip_all)]
     fn resolve_profile(&self, row: &DataRow) -> Option<holon_api::RenderProfile> {
+        self.resolve_profile_shared(row).map(|p| p.as_ref().clone())
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    fn resolve_profile_shared(&self, row: &DataRow) -> Option<Arc<holon_api::RenderProfile>> {
         self.session.resolve_row_profile(row)
     }
 

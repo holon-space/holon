@@ -29,7 +29,7 @@ holon_macros::widget_builder! {
         // offered: a board drags a persisted card only with those.
         ViewModel {
             children: children.into_iter().map(Arc::new).collect(),
-            operations: ba.ctx.operations.clone(),
+            operations: ba.ctx.operations.to_vec(),
             ..ViewModel::from_widget("card", __props)
         }
     }

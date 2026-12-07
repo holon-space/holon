@@ -75,10 +75,11 @@ pub(crate) fn row_render_context(
         base = base.with_available_space(space);
     }
     let ops: Vec<holon_api::render_types::OperationWiring> = services
-        .resolve_profile(base.row())
+        .resolve_profile_shared(base.row())
         .map(|p| {
             p.operations
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|d| d.to_default_wiring())
                 .collect()
         })

@@ -203,10 +203,11 @@ holon_macros::widget_builder! {
                         };
                         let ops: Vec<holon_api::render_types::OperationWiring> = ba
                             .services
-                            .resolve_profile(row_ctx.row())
+                            .resolve_profile_shared(row_ctx.row())
                             .map(|p| {
                                 p.operations
-                                    .into_iter()
+                                    .iter()
+.cloned()
                                     .map(|d| d.to_default_wiring())
                                     .collect()
                             })

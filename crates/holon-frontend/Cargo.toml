@@ -123,5 +123,9 @@ name = "keystroke_conformance"
 path = "tests/keystroke_conformance.rs"
 
 [[test]]
+name = "interpretation_cost"
+path = "tests/interpretation_cost.rs"
+
+[[test]]
 name = "main"
 path = "tests/main.rs"
