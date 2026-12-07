@@ -2,10 +2,12 @@
 //! waits for every reader to drain, so a reader whose cost grows with the
 //! square of the store stalls every write behind it.
 //!
-//! The hold is the duration of the `read_hold` span the entity store opens
-//! around its read lock. Every number names its build profile: the test
-//! profile is about 11x slower than release, the ratio between sizes is
-//! profile-independent.
+//! The hold is the CPU work of the `read_hold` span the entity store opens
+//! around its read lock: the thread CPU time between the span's open and close.
+//! The span is synchronous, so that time is its work; preemption under machine
+//! load does not count, which skews wall time nonlinearly in the hold length.
+//! Every number names its build profile: the test profile is about 11x slower
+//! than release, the ratio between sizes is profile-independent.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -73,31 +75,64 @@ fn scope(owner: &str, rows: usize) -> StorageEntity {
         .params()
 }
 
-/// The closed spans named `read_hold`, with their durations.
-#[derive(Clone, Default)]
-struct Holds(Arc<Mutex<Vec<(String, Duration)>>>);
+/// The CPU time the calling thread has used so far.
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(
+        rc,
+        0,
+        "clock_gettime(CLOCK_THREAD_CPUTIME_ID) fails: {}",
+        std::io::Error::last_os_error()
+    );
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
 
-struct Opened(Instant);
+/// One closed span: its CPU work and its wall time.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    cpu: Duration,
+    wall: Duration,
+}
+
+/// The closed spans, by name.
+#[derive(Clone, Default)]
+struct Holds(Arc<Mutex<Vec<(String, Hold)>>>);
+
+struct Opened {
+    cpu: Duration,
+    wall: Instant,
+}
 
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Holds {
     fn on_new_span(&self, _: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         ctx.span(id)
             .expect("a new span is registered")
             .extensions_mut()
-            .insert(Opened(Instant::now()));
+            .insert(Opened {
+                cpu: thread_cpu(),
+                wall: Instant::now(),
+            });
     }
 
     fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
         let span = ctx.span(&id).expect("a closing span is registered");
-        let opened = span
-            .extensions()
-            .get::<Opened>()
-            .expect("every span records its start")
-            .0;
+        let hold = {
+            let ext = span.extensions();
+            let opened = ext.get::<Opened>().expect("every span records its start");
+            Hold {
+                cpu: thread_cpu() - opened.cpu,
+                wall: opened.wall.elapsed(),
+            }
+        };
         self.0
             .lock()
             .expect("the hold list is not poisoned")
-            .push((span.name().to_string(), opened.elapsed()));
+            .push((span.name().to_string(), hold));
     }
 }
 
@@ -116,10 +151,9 @@ impl Read {
     }
 }
 
-/// The median read-lock holds of `read` against a store of `SMALL` and one of
-/// `SMALL * GROWTH` entities. The reads alternate between the stores, so load
-/// on the machine falls on both sizes alike.
-fn median_holds(read: Read) -> [Duration; 2] {
+/// The read-lock holds of `read` against a store of `SMALL` and one of
+/// `SMALL * GROWTH` entities, `ROUNDS` per size, in alternating rounds.
+fn holds(read: Read) -> [Vec<Hold>; 2] {
     let holds = Holds::default();
     let subscriber = tracing_subscriber::registry().with(holds.clone());
     let mut per_size = [Vec::new(), Vec::new()];
@@ -140,7 +174,8 @@ fn median_holds(read: Read) -> [Duration; 2] {
                 .each_ref()
                 .map(|authority| authority.for_type(&def).unwrap());
             for (store, n) in ops.iter().zip(SIZES) {
-                store.execute_operation(&entity, ScopeReplacement::OP, scope("seed", n))
+                store
+                    .execute_operation(&entity, ScopeReplacement::OP, scope("seed", n))
                     .await
                     .unwrap();
             }
@@ -164,7 +199,7 @@ fn median_holds(read: Read) -> [Duration; 2] {
                         }
                     }
                     let spans = holds.0.lock().unwrap();
-                    let mine: Vec<Duration> = spans
+                    let mine: Vec<Hold> = spans
                         .iter()
                         .filter(|(name, _)| name == read.span())
                         .map(|(_, d)| *d)
@@ -179,22 +214,29 @@ fn median_holds(read: Read) -> [Duration; 2] {
             }
         })
     });
-    per_size.map(|mut samples| {
-        samples.sort();
-        samples[ROUNDS / 2]
-    })
+    per_size
+}
+
+fn median(mut samples: Vec<Duration>) -> Duration {
+    samples.sort();
+    samples[samples.len() / 2]
 }
 
 fn assert_linear(read: Read) {
-    let [small, large] = median_holds(read);
+    let per_size = holds(read);
+    let [small, large] = per_size
+        .clone()
+        .map(|h| median(h.iter().map(|h| h.cpu).collect()));
+    let [small_wall, large_wall] = per_size.map(|h| median(h.iter().map(|h| h.wall).collect()));
     let ratio = large.as_secs_f64() / small.as_secs_f64();
     println!(
-        "{read:?} read-lock hold [{PROFILE}], median of {ROUNDS}: N={SMALL} {small:?}, N={} {large:?}, ratio {ratio:.1}x",
-        SMALL * GROWTH
+        "{read:?} read-lock hold [{PROFILE}], median of {ROUNDS}: CPU N={SMALL} {small:?}, N={} {large:?}, ratio {ratio:.1}x; wall {small_wall:?} -> {large_wall:?}, ratio {:.1}x",
+        SMALL * GROWTH,
+        large_wall.as_secs_f64() / small_wall.as_secs_f64()
     );
     assert!(
         ratio < LINEAR_BOUND,
-        "{read:?}: quadrupling the store multiplied the read-lock hold by {ratio:.1}x \
+        "{read:?}: quadrupling the store multiplied the read-lock CPU work by {ratio:.1}x \
          ({small:?} -> {large:?}, {PROFILE}); a linear read stays under {LINEAR_BOUND}x"
     );
 }

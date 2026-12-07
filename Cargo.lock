@@ -5921,6 +5921,7 @@ dependencies = [
  "holon-secrets",
  "holon-views",
  "iroh",
+ "libc",
  "loro",
  "parking_lot 0.12.5",
  "proptest 1.11.0",
