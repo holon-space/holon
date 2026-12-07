@@ -242,3 +242,314 @@ async fn stale_move_undo_drops_loudly_e2e() {
     );
     assert!(!engine.can_undo().await, "stale entry is dropped, not kept");
 }
+
+// ---------------------------------------------------------------------------
+// Same-parent reorders are one undo step each (#1686).
+// ---------------------------------------------------------------------------
+
+use proptest::prelude::*;
+
+const PARENT: &str = "block:parent";
+
+#[derive(Clone, Debug)]
+enum Step {
+    MoveUp(usize),
+    MoveDown(usize),
+    /// `move_block` of the child at the first index, after the child at the
+    /// second (`None` = first child), under the same parent.
+    MoveBlock(usize, Option<usize>),
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Debug)]
+struct ReorderCase {
+    children: usize,
+    steps: Vec<Step>,
+}
+
+/// The reference: the child order, and the orders undo and redo restore.
+/// A move is journaled exactly when it changes the order.
+struct Model {
+    order: Vec<String>,
+    undo: Vec<Vec<String>>,
+    redo: Vec<Vec<String>>,
+}
+
+fn child(i: usize) -> String {
+    format!("block:c{i}")
+}
+
+fn reorder_case() -> impl Strategy<Value = ReorderCase> {
+    let step = prop_oneof![
+        3 => any::<usize>().prop_map(Step::MoveUp),
+        3 => any::<usize>().prop_map(Step::MoveDown),
+        4 => (any::<usize>(), proptest::option::of(any::<usize>()))
+            .prop_map(|(i, a)| Step::MoveBlock(i, a)),
+        3 => Just(Step::Undo),
+        2 => Just(Step::Redo),
+    ];
+    (2usize..=6, proptest::collection::vec(step, 1..12))
+        .prop_map(|(children, steps)| ReorderCase { children, steps })
+}
+
+fn cases(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+async fn children_of(engine: &BackendEngine, parent: &str) -> Vec<String> {
+    engine
+        .db_handle()
+        .query(
+            &format!(
+                "SELECT id FROM {BLOCK_WRITE_TABLE} WHERE parent_id = '{parent}' \
+                 ORDER BY sort_key, id"
+            ),
+            HashMap::new(),
+        )
+        .await
+        .expect("children query")
+        .iter()
+        .map(|r| r["id"].as_string().expect("id is a string").to_string())
+        .collect()
+}
+
+async fn user_op(engine: &BackendEngine, op: &str, params: StorageEntity) {
+    let shown = format!("{params:?}");
+    engine
+        .execute_operation(&EntityName::new("block"), op, params, OpOrigin::User)
+        .await
+        .unwrap_or_else(|e| panic!("{op} {shown}: {e:#}"));
+}
+
+fn move_block_params(id: &str, parent: &str, after: Option<&str>) -> StorageEntity {
+    let mut params: StorageEntity = HashMap::new();
+    params.insert("id".into(), Value::String(id.to_string()));
+    params.insert("parent_id".into(), Value::String(parent.to_string()));
+    if let Some(after) = after {
+        params.insert("after_block_id".into(), Value::String(after.to_string()));
+    }
+    params
+}
+
+fn id_params(id: &str) -> StorageEntity {
+    HashMap::from([("id".into(), Value::String(id.to_string()))])
+}
+
+/// P1 (undo restores the order before the move, `Applied`), P2 (redo
+/// restores the order after it, `Applied`) and P3 (a move into the current
+/// slot journals nothing, so undo reaches the entry underneath) over one
+/// drawn step list.
+fn reorders_are_one_undo_step(case: &ReorderCase) -> Result<(), TestCaseError> {
+    runtime().block_on(async {
+        let engine = block_engine().await;
+        create_block(&engine, PARENT, "sentinel:no_parent", "Parent").await;
+        for i in 0..case.children {
+            create_block(&engine, &child(i), PARENT, &format!("Child {i}")).await;
+        }
+        let mut m = Model {
+            order: children_of(&engine, PARENT).await,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        prop_assert_eq!(m.order.len(), case.children);
+        let n = case.children;
+        for (k, step) in case.steps.iter().enumerate() {
+            let before = m.order.clone();
+            match *step {
+                Step::Undo | Step::Redo => {
+                    let undo = matches!(step, Step::Undo);
+                    let (from, to) = if undo {
+                        (&mut m.undo, &mut m.redo)
+                    } else {
+                        (&mut m.redo, &mut m.undo)
+                    };
+                    let expected = match from.pop() {
+                        Some(order) => {
+                            to.push(std::mem::replace(&mut m.order, order));
+                            UndoOutcome::Applied
+                        }
+                        None => UndoOutcome::Empty,
+                    };
+                    let outcome = if undo {
+                        engine.undo().await
+                    } else {
+                        engine.redo().await
+                    }
+                    .expect("undo/redo call");
+                    prop_assert_eq!(
+                        outcome,
+                        expected,
+                        "step {} {:?} from order {:?}",
+                        k,
+                        step,
+                        before
+                    );
+                }
+                Step::MoveUp(i) | Step::MoveDown(i) => {
+                    let up = matches!(step, Step::MoveUp(_));
+                    let at = if up { i % (n - 1) + 1 } else { i % (n - 1) };
+                    let other = if up { at - 1 } else { at + 1 };
+                    let id = m.order[at].clone();
+                    user_op(&engine, if up { "move_up" } else { "move_down" }, id_params(&id))
+                        .await;
+                    m.order.swap(at, other);
+                }
+                Step::MoveBlock(i, anchor) => {
+                    let at = i % n;
+                    let id = m.order[at].clone();
+                    let after = anchor.map(|a| {
+                        let a = a % (n - 1);
+                        m.order[if a >= at { a + 1 } else { a }].clone()
+                    });
+                    user_op(
+                        &engine,
+                        "move_block",
+                        move_block_params(&id, PARENT, after.as_deref()),
+                    )
+                    .await;
+                    m.order.remove(at);
+                    let slot = after.map_or(0, |a| {
+                        m.order.iter().position(|x| *x == a).expect("anchor stays") + 1
+                    });
+                    m.order.insert(slot, id);
+                }
+            }
+            if !matches!(step, Step::Undo | Step::Redo) && m.order != before {
+                m.undo.push(before.clone());
+                m.redo.clear();
+            }
+            prop_assert_eq!(
+                children_of(&engine, PARENT).await,
+                m.order.clone(),
+                "order after step {} {:?} from {:?}",
+                k,
+                step,
+                before
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn same_parent_reorders_are_one_undo_step() {
+    let examples = [
+        // #1674 probe: move_up of the last of three, then undo.
+        ReorderCase {
+            children: 3,
+            steps: vec![Step::MoveUp(1), Step::Undo],
+        },
+        // #1674 probe: move_down of the first of three, then undo.
+        ReorderCase {
+            children: 3,
+            steps: vec![Step::MoveDown(0), Step::Undo],
+        },
+        // Drag of the second child to first, undo, redo.
+        ReorderCase {
+            children: 3,
+            steps: vec![Step::MoveBlock(1, None), Step::Undo, Step::Redo],
+        },
+        // A move into its own slot journals nothing: undo reaches the
+        // reorder underneath.
+        ReorderCase {
+            children: 3,
+            steps: vec![
+                Step::MoveDown(0),
+                Step::MoveBlock(2, Some(1)),
+                Step::Undo,
+                Step::Undo,
+            ],
+        },
+    ];
+    for case in &examples {
+        reorders_are_one_undo_step(case).unwrap_or_else(|e| panic!("{case:?}: {e}"));
+    }
+    proptest!(cases(24), |(case in reorder_case())| {
+        reorders_are_one_undo_step(&case)?;
+    });
+}
+
+/// P4: a move to another parent still journals with the `parent_id`
+/// fingerprint: undo restores both sibling lists, and a later non-user move
+/// of the block makes the undo drop loudly.
+fn cross_parent_move_keeps_parent_fingerprint(
+    in_a: usize,
+    in_b: usize,
+    pick: usize,
+    anchor: Option<usize>,
+    superseded: bool,
+) -> Result<(), TestCaseError> {
+    runtime().block_on(async {
+        let engine = block_engine().await;
+        for p in ["block:parent-a", "block:parent-b", "block:parent-c"] {
+            create_block(&engine, p, "sentinel:no_parent", p).await;
+        }
+        for i in 0..in_a {
+            create_block(&engine, &format!("block:a{i}"), "block:parent-a", "a").await;
+        }
+        for i in 0..in_b {
+            create_block(&engine, &format!("block:b{i}"), "block:parent-b", "b").await;
+        }
+        let a_before = children_of(&engine, "block:parent-a").await;
+        let b_before = children_of(&engine, "block:parent-b").await;
+        let id = a_before[pick % in_a].clone();
+        let after = anchor
+            .filter(|_| in_b > 0)
+            .map(|a| b_before[a % in_b].clone());
+        user_op(
+            &engine,
+            "move_block",
+            move_block_params(&id, "block:parent-b", after.as_deref()),
+        )
+        .await;
+        prop_assert_eq!(parent_of(&engine, &id).await, "block:parent-b");
+        if superseded {
+            engine
+                .execute_operation(
+                    &EntityName::new("block"),
+                    "move_block",
+                    move_block_params(&id, "block:parent-c", None),
+                    OpOrigin::Sync,
+                )
+                .await
+                .expect("sync move");
+            let outcome = engine.undo().await.expect("undo call");
+            prop_assert!(
+                matches!(outcome, UndoOutcome::StaleDropped { .. }),
+                "undo over a superseded move must drop loudly, got {:?}",
+                outcome
+            );
+            prop_assert_eq!(parent_of(&engine, &id).await, "block:parent-c");
+        } else {
+            prop_assert_eq!(engine.undo().await.expect("undo call"), UndoOutcome::Applied);
+            prop_assert_eq!(children_of(&engine, "block:parent-a").await, a_before);
+            prop_assert_eq!(children_of(&engine, "block:parent-b").await, b_before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn cross_parent_move_still_journals_with_parent_fingerprint() {
+    proptest!(cases(12), |(
+        in_a in 1usize..=4,
+        in_b in 0usize..=4,
+        pick in any::<usize>(),
+        anchor in proptest::option::of(any::<usize>()),
+        superseded in any::<bool>(),
+    )| {
+        cross_parent_move_keeps_parent_fingerprint(in_a, in_b, pick, anchor, superseded)?;
+    });
+}

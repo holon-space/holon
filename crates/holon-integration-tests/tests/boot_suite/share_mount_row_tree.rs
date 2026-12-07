@@ -18,9 +18,8 @@
 //! fan): parent and children of every node from the write authority and the
 //! ordering seam equal the rows; then move_up / move_down / indent / outdent
 //! of a block-share mount (its previous sibling a plain block or a mount)
-//! equal the same op on the rows' tree; an indent / outdent's undo restores
-//! the rows, a reorder's undo does what it does on a plain block; neither
-//! changes a shared document, and after each the vault on disk equals the
+//! equal the same op on the rows' tree; each op's undo is applied and restores
+//! the rows; neither changes a shared document, and after each the vault on disk equals the
 //! store; a delete of the mount's parent leaves no row of its subtree or is
 //! refused naming the mount, and unpaging that parent is refused
 
@@ -56,20 +55,6 @@ use super::share_boot_fixtures::share_id;
 use super::share_boot_fixtures::vault_on_disk;
 
 const PAGE: usize = 0;
-
-/// A page of plain blocks with no share: the control a reorder of the mount is
-/// compared with.
-const CONTROL: usize = 1;
-
-fn control_shape() -> PageShape {
-    PageShape {
-        before: 1,
-        after: 1,
-        under_block: false,
-        depth: 0,
-        fan: 1,
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MountOp {
@@ -567,10 +552,8 @@ fn reference(
 
 async fn run(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), String> {
     let (file, content) = case.shape.page_file(PAGE);
-    let (control_file, control_content) = control_shape().page_file(CONTROL);
     let env = TestEnvironmentBuilder::new()
         .with_org_file(file, content)
-        .with_org_file(control_file, control_content)
         .build(rt)
         .await
         .map_err(|e| format!("boot: {e:#}"))?;
@@ -741,25 +724,9 @@ async fn run_op(
         .await
         .map_err(|e| format!("after undo of {name}({mount}):\n{e}"));
     let restored = rows_equal(env, &before, &touched, &format!("undo of {name}({mount})")).await;
-    let restored = match op {
-        // The undo of a same-parent reorder is not journaled for any block,
-        // so the mount is held to the plain block's outcome.
-        MountOp::MoveUp | MountOp::MoveDown => {
-            let (control, control_restored) = control_reorder(env, op).await?;
-            if std::mem::discriminant(&undone) != std::mem::discriminant(&control)
-                || restored.is_ok() != control_restored
-            {
-                return Err(format!(
-                    "undo of {name}({mount}): {undone:?}, rows restored: {restored:?}; the same \
-                     on a plain block: {control:?}, rows restored: {control_restored}"
-                ));
-            }
-            Ok(())
-        }
-        _ if !matches!(undone, holon_api::UndoOutcome::Applied) => Err(format!(
-            "undo of {name}({mount}) was not applied: {undone:?}"
-        )),
-        _ => restored,
+    let restored = match undone {
+        holon_api::UndoOutcome::Applied => restored,
+        other => Err(format!("undo of {name}({mount}) was not applied: {other:?}")),
     };
     match (restored, reads) {
         (Ok(()), Ok(())) => {}
@@ -789,37 +756,6 @@ async fn user_op(env: &TestEnvironment, op: MountOp, target: &str) -> Result<(),
         .await
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
-}
-
-/// The reorder `op` on a plain block of the control page, then its undo: the
-/// undo outcome, and whether the control page's rows came back.
-async fn control_reorder(
-    env: &TestEnvironment,
-    op: MountOp,
-) -> Result<(holon_api::UndoOutcome, bool), String> {
-    let page = format!("block:{}", page_id(CONTROL));
-    let before = Rows::read(env).await?.kids(&page);
-    let target = match op {
-        MountOp::MoveUp => before.last(),
-        MountOp::MoveDown => before.first(),
-        other => return Err(format!("{other:?} is not a reorder")),
-    }
-    .ok_or_else(|| format!("the control page {page} has no rows"))?
-    .clone();
-    user_op(env, op, &target)
-        .await
-        .map_err(|e| format!("control {}({target}): {e}", op.name()))?;
-    env.settle().await;
-    if Rows::read(env).await?.kids(&page) == before {
-        return Err(format!("control {}({target}) moved nothing", op.name()));
-    }
-    let undone = env
-        .engine()
-        .undo()
-        .await
-        .map_err(|e| format!("undo of control {}({target}): {e:#}", op.name()))?;
-    env.settle().await;
-    Ok((undone, Rows::read(env).await?.kids(&page) == before))
 }
 
 /// A `delete_subtree` of `parent`, above `mount`: accepted, it leaves no row of
