@@ -11,6 +11,7 @@ mod divider;
 mod drawer_open_state;
 mod driver_settle_schedule;
 mod every_builder_survives_authored_args;
+mod focus_chord_origin;
 mod inert_integration_disclosure;
 mod integration_secret_lookup;
 mod list_wrap_keyword;
