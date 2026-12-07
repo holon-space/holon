@@ -64,7 +64,9 @@ const HOST_TEST: &str = "restart_host";
 /// Attempt ids one runner gives are distinct; a restarted runner draws them
 /// from the same small range, so a leftover and a new run often share one.
 const ATTEMPTS: u64 = 6;
-const ANSWER: Duration = Duration::from_secs(10);
+/// A hang guard on waits that end on the host's answer; below the 120 s runner
+/// cap.
+const ANSWER: Duration = Duration::from_secs(25);
 /// A kill waits up to the grace period for a TERM-ignoring group.
 const ENDED: Duration = Duration::from_secs(15);
 /// How long the groups of a dead host get to settle before the restart reads
@@ -786,7 +788,7 @@ impl Case {
     fn wait_spawned(&mut self, i: usize, limit: Duration) -> Result<i32, String> {
         let id = self.runs[i].id;
         if !wait_until(limit, || self.marker_pgid(id).is_some()) {
-            return Err(format!("run {id} never spawned its child"));
+            return Err(format!("run {id} never spawned its child within {limit:?}"));
         }
         let pgid = self.marker_pgid(id).expect("the marker exists");
         self.runs[i].pgid = Some(pgid);

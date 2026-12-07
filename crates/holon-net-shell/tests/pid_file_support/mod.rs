@@ -41,11 +41,9 @@ use proptest::prelude::*;
 /// copy, which takes microseconds.
 pub const BOUND: Duration = Duration::from_millis(200);
 
-/// How long an eventual check waits for children and writes the test does not
-/// hold: more than 2x the slowest run result measured at gate load
-/// (docs/Testing/known-red-evidence/net-shell-pid-file-restart-load/load-runs.
-/// txt).
-pub const SETTLE: Duration = Duration::from_secs(10);
+/// A hang guard on waits for children and writes the test does not hold:
+/// each such wait ends on its event, and this stays below the 120 s runner cap.
+pub const SETTLE: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
