@@ -4,6 +4,8 @@
 Run: `python3 scripts/test-target-gc.py`. Exits non-zero on the first violation.
 TARGET_GC=<path> runs the checks against another copy of the script. SEED=<n> replays the generated cases.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import random
@@ -466,8 +468,52 @@ def check_hash_pass_only_below_floor():
             shutil.rmtree(target)
 
 
+def replay_argv_of_script():
+    loader = importlib.machinery.SourceFileLoader("target_gc_under_test", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    check = mod._shape_check()
+    return lambda argv: mod.replay_argv(check, argv)
+
+
+MESSAGE_FORMAT_EXAMPLES = [
+    (["check", "--workspace", "--message-format=json"], ["check", "--workspace", "--message-format=json"]),
+    (["check", "--workspace", "--message-format", "short", "-p", "holon-web"],
+     ["check", "--workspace", "-p", "holon-web", "--message-format=json"]),
+]
+
+
+def check_replay_has_one_message_format():
+    """The replay holds exactly one `--message-format`, `json`, whatever message formats the recorded call held
+    (cargo refuses two kinds), and every other recorded arg stays, in order."""
+    replay = replay_argv_of_script()
+    for recorded, want in MESSAGE_FORMAT_EXAMPLES:
+        assert replay(recorded) == want, f"replay of {recorded}: {replay(recorded)}, want {want}"
+    seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
+    print(f"SEED={seed}")
+    rng = random.Random(seed)
+    units = [["--workspace"], ["-p", "holon-web"], ["--test", "t"], ["--features", "x"], ["--locked"], ["--all-targets"]]
+    for _ in range(200):
+        sub = rng.choice(["test", "check", "clippy", "build"])
+        others = [u for u in units if rng.random() < 0.5]
+        after = ["--", *LINTS] if sub == "clippy" else rng.choice([[], ["--", "--ignored"]])
+        marked = list(others)
+        for _ in range(rng.randint(0, 2)):
+            value = rng.choice(["json", "short", "human", "json-diagnostic-rendered-ansi"])
+            mf = rng.choice([[f"--message-format={value}"], ["--message-format", value]])
+            marked.insert(rng.randint(0, len(marked)), mf)
+        recorded = [sub, *sum(marked, []), *after]
+        flat = sum(others, [])
+        want = [sub, *flat, *(["--no-run"] if sub == "test" else []), "--message-format=json",
+                *(after if sub == "clippy" else [])]
+        got = replay(recorded)
+        assert got == want, f"replay of {recorded}: {got}, want {want}"
+
+
 def main():
-    checks = [check_every_recorded_call_replays_or_is_listed, check_in_use_never_collected, check_no_record_keeps_hash_dirs, check_hash_pass_only_below_floor,
+    checks = [check_replay_has_one_message_format,
+              check_every_recorded_call_replays_or_is_listed, check_in_use_never_collected, check_no_record_keeps_hash_dirs, check_hash_pass_only_below_floor,
               check_unknown_unit_fails_loud,
               check_marker_sweep, check_nothing_outside, check_refuses_while_open,
               check_dry_run, check_needs_marker, check_keep_newest_per_name,

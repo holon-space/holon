@@ -171,6 +171,7 @@ def replay_argv(check, argv):
     nothing. A clippy call keeps its lint args: another lint set reruns every workspace member's clippy unit."""
     sub, args = check.subcommand(argv)
     args, after = (args[:args.index("--")], args[args.index("--"):]) if "--" in args else (args, [])
+    args = without_message_format(args)
     if sub == "nextest":
         if not args or args[0] not in check.NEXTEST_COMPILING or check.NEXTEST_REUSE & {a.partition("=")[0] for a in args}:
             return None
@@ -179,6 +180,18 @@ def replay_argv(check, argv):
         return None
     return [sub, *args, *(["--no-run"] if sub == "test" and "--no-run" not in args else []), "--message-format=json",
             *(after if sub == "clippy" else [])]
+
+
+def without_message_format(args):
+    """`args` minus every `--message-format`, in both forms; cargo refuses two kinds, and the replay adds json."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == "--message-format":
+            i += 1
+        elif not args[i].startswith("--message-format="):
+            out.append(args[i])
+        i += 1
+    return out
 
 
 def cargo_options(check, args):
