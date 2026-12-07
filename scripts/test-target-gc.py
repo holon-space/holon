@@ -481,7 +481,7 @@ MESSAGE_FORMAT_EXAMPLES = [
     (["check", "--workspace", "--message-format=json"], ["check", "--workspace", "--message-format=json"]),
     (["check", "--workspace", "--message-format", "short", "-p", "holon-web"],
      ["check", "--workspace", "-p", "holon-web", "--message-format=json"]),
-    # gate1652b: the recorded build call ended in `--message-format=json`.
+    # A recorded build call that ends in its own `--message-format=json`.
     (["build", "--locked", "-j", "2", "--workspace", "--features", "holon-integration-tests/pbt,holon-integration-tests/web-arm,holon-gpui/pbt", "--example", "net_to_tla", "--test", "net_to_tla", "--message-format=json"],
      ["build", "--locked", "-j", "2", "--workspace", "--features", "holon-integration-tests/pbt,holon-integration-tests/web-arm,holon-gpui/pbt", "--example", "net_to_tla", "--test", "net_to_tla", "--message-format=json"]),
     (["build", "--locked", "-j", "2", "--workspace", "--features", "holon-integration-tests/pbt,holon-integration-tests/web-arm,holon-gpui/pbt", "--example", "net_to_tla", "--test", "net_to_tla", "--message-format", "json"],
