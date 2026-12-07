@@ -41,7 +41,7 @@ use crate::share_enrollment::CapabilitySecret;
 /// fleet owner seed can never collide on an account name.
 pub const SHARE_CAPABILITY_SERVICE: &str = "space.holon.share-capability";
 
-fn capability_account(shared_tree_id: &str) -> String {
+pub fn capability_account(shared_tree_id: &str) -> String {
     format!("share/{shared_tree_id}")
 }
 
@@ -86,6 +86,10 @@ impl ShareCredentials {
             store.clone(),
             OwnerCustody::with_keychain(store, format!("owner/{namespace}")),
         )
+    }
+
+    pub fn owner_account(&self) -> &str {
+        self.owner.account()
     }
 
     /// The owner key that signs this device's roster sidecars, minting one on
@@ -160,6 +164,20 @@ impl ShareCredentials {
             .delete(&capability_account(shared_tree_id))
             .with_context(|| format!("delete the capability secret for share {shared_tree_id}"))
     }
+}
+
+/// The share backend's only way to its credentials. Each call waits for the
+/// keychain's answer for as long as it takes, off the async worker, and the
+/// wait is disclosed while it lasts.
+#[async_trait::async_trait]
+pub trait ShareCredentialPort: Send + Sync {
+    /// [`ShareCredentials::owner_key`]; the port's owner holds the bus a mint
+    /// discloses on.
+    async fn owner_key(&self) -> Result<OwnerIdentityKey>;
+    async fn store_capability(&self, shared_tree_id: &str, secret: &CapabilitySecret)
+    -> Result<()>;
+    async fn load_capability(&self, shared_tree_id: &str) -> Result<CapabilitySecret>;
+    async fn forget_capability(&self, shared_tree_id: &str) -> Result<()>;
 }
 
 #[cfg(test)]

@@ -213,6 +213,10 @@ impl OwnerCustody {
         }
     }
 
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
     /// Load the owner key if one has already been provisioned. `Ok(None)` means
     /// this device has never founded/recovered a fleet — the caller should run
     /// [`Self::first_enroll`] or [`Self::recover`].
