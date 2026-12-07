@@ -53,12 +53,16 @@ impl<R: RefLifecycle + RefBlockTreeMut> TransitionFactory<R> for UndoLastMutatio
     fn weighted_generator(state: &R) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
         UndoLastMutation
             .preconditions(state)
-            // Weight 20 whenever there is something to undo, like the
-            // structural chords: at 2 a gate-budget run drew no undo at all
-            // (#1686). `HOLON_PBT_UNDO_REDO_DENSITY=high` still gives 80.
+            // Weight 100 right after a transition that pushed an undo
+            // snapshot, so [mutation, undo] is reached at gate budget; 2
+            // otherwise. `HOLON_PBT_UNDO_REDO_DENSITY=high` still gives 80.
             .map(|_| {
                 (
-                    crate::pbt::undo_redo_density::weight(2).max(20),
+                    if state.undo_pushed_by_last_transition() {
+                        100
+                    } else {
+                        crate::pbt::undo_redo_density::weight(2)
+                    },
                     Just(UndoLastMutation).boxed(),
                 )
             })

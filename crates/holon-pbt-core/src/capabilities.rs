@@ -1004,6 +1004,12 @@ pub trait RefLifecycle {
     fn has_redo_history(&self) -> bool {
         false
     }
+
+    /// Whether the last applied transition pushed an undo snapshot (the
+    /// `UndoLastMutation` weight bias). Defaults to `false`.
+    fn undo_pushed_by_last_transition(&self) -> bool {
+        false
+    }
 }
 
 // ─── SUT-side traits (mirror of reference-side write traits) ─────────

@@ -244,7 +244,7 @@ async fn stale_move_undo_drops_loudly_e2e() {
 }
 
 // ---------------------------------------------------------------------------
-// Same-parent reorders are one undo step each (#1686).
+// Same-parent reorders are one undo step each.
 // ---------------------------------------------------------------------------
 
 use proptest::prelude::*;
@@ -347,9 +347,9 @@ fn id_params(id: &str) -> StorageEntity {
     HashMap::from([("id".into(), Value::String(id.to_string()))])
 }
 
-/// P1 (undo restores the order before the move, `Applied`), P2 (redo
-/// restores the order after it, `Applied`) and P3 (a move into the current
-/// slot journals nothing, so undo reaches the entry underneath) over one
+/// Undo restores the order before the move (`Applied`), redo restores the
+/// order after it (`Applied`), and a move into the current slot journals
+/// nothing, so undo reaches the entry underneath; checked over one
 /// drawn step list.
 fn reorders_are_one_undo_step(case: &ReorderCase) -> Result<(), TestCaseError> {
     runtime().block_on(async {
@@ -402,8 +402,12 @@ fn reorders_are_one_undo_step(case: &ReorderCase) -> Result<(), TestCaseError> {
                     let at = if up { i % (n - 1) + 1 } else { i % (n - 1) };
                     let other = if up { at - 1 } else { at + 1 };
                     let id = m.order[at].clone();
-                    user_op(&engine, if up { "move_up" } else { "move_down" }, id_params(&id))
-                        .await;
+                    user_op(
+                        &engine,
+                        if up { "move_up" } else { "move_down" },
+                        id_params(&id),
+                    )
+                    .await;
                     m.order.swap(at, other);
                 }
                 Step::MoveBlock(i, anchor) => {
@@ -446,12 +450,12 @@ fn reorders_are_one_undo_step(case: &ReorderCase) -> Result<(), TestCaseError> {
 #[test]
 fn same_parent_reorders_are_one_undo_step() {
     let examples = [
-        // #1674 probe: move_up of the last of three, then undo.
+        // Regression: move_up of the last of three, then undo.
         ReorderCase {
             children: 3,
             steps: vec![Step::MoveUp(1), Step::Undo],
         },
-        // #1674 probe: move_down of the first of three, then undo.
+        // Regression: move_down of the first of three, then undo.
         ReorderCase {
             children: 3,
             steps: vec![Step::MoveDown(0), Step::Undo],
@@ -481,7 +485,7 @@ fn same_parent_reorders_are_one_undo_step() {
     });
 }
 
-/// P4: a move to another parent still journals with the `parent_id`
+/// A move to another parent still journals with the `parent_id`
 /// fingerprint: undo restores both sibling lists, and a later non-user move
 /// of the block makes the undo drop loudly.
 fn cross_parent_move_keeps_parent_fingerprint(
@@ -533,7 +537,10 @@ fn cross_parent_move_keeps_parent_fingerprint(
             );
             prop_assert_eq!(parent_of(&engine, &id).await, "block:parent-c");
         } else {
-            prop_assert_eq!(engine.undo().await.expect("undo call"), UndoOutcome::Applied);
+            prop_assert_eq!(
+                engine.undo().await.expect("undo call"),
+                UndoOutcome::Applied
+            );
             prop_assert_eq!(children_of(&engine, "block:parent-a").await, a_before);
             prop_assert_eq!(children_of(&engine, "block:parent-b").await, b_before);
         }

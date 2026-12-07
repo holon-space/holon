@@ -3156,6 +3156,18 @@ where
             Value::String(old_parent_uri.as_str().to_string()),
             Value::String(parent_id.as_str().to_string()),
         ));
+        // The order change, as the anchor that places the block. HistoryOnly:
+        // the stored order key is recomputed on every place, so it is never a
+        // staleness fingerprint (undo.rs `is_derived_positional_field`).
+        let anchor = |pred: Option<&EntityUri>| {
+            pred.map_or(Value::Null, |p| Value::String(p.as_str().to_string()))
+        };
+        changes.push(FieldDelta::history_only(
+            id_str,
+            "after_block_id",
+            anchor(old_predecessor.as_ref()),
+            anchor(after_block_id),
+        ));
         // Return inverse operation using macro-generated helper
         use crate::__operations_block_operations;
 

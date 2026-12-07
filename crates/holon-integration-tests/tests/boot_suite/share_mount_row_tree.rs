@@ -19,9 +19,9 @@
 //! ordering seam equal the rows; then move_up / move_down / indent / outdent
 //! of a block-share mount (its previous sibling a plain block or a mount)
 //! equal the same op on the rows' tree; each op's undo is applied and restores
-//! the rows; neither changes a shared document, and after each the vault on disk equals the
-//! store; a delete of the mount's parent leaves no row of its subtree or is
-//! refused naming the mount, and unpaging that parent is refused
+//! the rows; neither changes a shared document, and after each the vault on
+//! disk equals the store; a delete of the mount's parent leaves no row of its
+//! subtree or is refused naming the mount, and unpaging that parent is refused
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -726,7 +726,9 @@ async fn run_op(
     let restored = rows_equal(env, &before, &touched, &format!("undo of {name}({mount})")).await;
     let restored = match undone {
         holon_api::UndoOutcome::Applied => restored,
-        other => Err(format!("undo of {name}({mount}) was not applied: {other:?}")),
+        other => Err(format!(
+            "undo of {name}({mount}) was not applied: {other:?}"
+        )),
     };
     match (restored, reads) {
         (Ok(()), Ok(())) => {}

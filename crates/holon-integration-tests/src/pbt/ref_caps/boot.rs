@@ -50,6 +50,9 @@ impl RefLifecycle for ReferenceState {
     fn has_redo_history(&self) -> bool {
         !self.action.redo_stack.is_empty()
     }
+    fn undo_pushed_by_last_transition(&self) -> bool {
+        ReferenceState::undo_pushed_by_last_transition(self)
+    }
 }
 
 impl RefBoot for ReferenceState {

@@ -543,6 +543,11 @@ pub struct ReferenceState {
     /// adapter refuses: saved broken, or broken after they ingested.
     pub refused_recipes: BTreeSet<String>,
 
+    /// Whether the transition being applied pushed an undo snapshot, and
+    /// whether the last finished one did; the latter biases `UndoLastMutation`.
+    undo_pushed_this_transition: bool,
+    undo_pushed_by_last_transition: bool,
+
     /// C2 history-oracle expectation (NOT model state proper): populated by the
     /// harness `run_report` from the id-reconcile map. `history_ever_created`
     /// = every real id the oracle minted (anchor for the phantom-history subset
@@ -1504,6 +1509,8 @@ impl ReferenceState {
             shape: super::shape_state::ShapeRefState::default(),
             conditions: super::conditions_state::ConditionsRefState::default(),
             refused_recipes: BTreeSet::new(),
+            undo_pushed_this_transition: false,
+            undo_pushed_by_last_transition: false,
             history_ever_created: BTreeSet::new(),
             history_min_op_groups: 0,
             history_removed: BTreeSet::new(),
@@ -3643,6 +3650,18 @@ impl ReferenceState {
         let entry = self.history_entry();
         self.action.undo_stack.push(entry);
         self.action.redo_stack.clear();
+        self.undo_pushed_this_transition = true;
+    }
+
+    /// Close the transition `kind` the reference just applied. The only
+    /// writer of `last_transition_kind`.
+    pub fn end_transition(&mut self, kind: &'static str) {
+        self.action.last_transition_kind = Some(kind);
+        self.undo_pushed_by_last_transition = std::mem::take(&mut self.undo_pushed_this_transition);
+    }
+
+    pub fn undo_pushed_by_last_transition(&self) -> bool {
+        self.undo_pushed_by_last_transition
     }
 
     fn history_entry(&self) -> super::action_actor_state::HistoryEntry {

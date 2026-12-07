@@ -309,7 +309,7 @@ impl ReferenceStateMachine for ReferenceMachine {
     fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
         use holon_pbt_core::TransitionRef;
         transition.apply_to_ref(&mut state);
-        state.action.last_transition_kind = Some(transition.variant_name());
+        state.end_transition(transition.variant_name());
         state
     }
 }

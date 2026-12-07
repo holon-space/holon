@@ -2596,7 +2596,7 @@ impl ReferenceStateMachine for WideE2EMachine {
         if let E2ETransition::StaleExternalRewrite(t) = transition {
             state.record_held_id_less_ingest(&t.doc_uri);
         }
-        state.action.last_transition_kind = Some(transition.variant_name());
+        state.end_transition(transition.variant_name());
         crate::pbt::alphabet_coverage::note_drawn(transition.variant_name());
         state
     }
