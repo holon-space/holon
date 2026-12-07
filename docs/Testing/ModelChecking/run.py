@@ -3,7 +3,10 @@
 First regenerate every generated module from its net file and fail on any
 difference from the checked-in module.
 
-Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out DIR] [--if-touched FILE]
+Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out DIR] [--if-touched FILE | --scheduled]
+
+The full models of SCHEDULED never run on the gate: they run only with --scheduled, which
+checks them alone.
 
 With --if-touched FILE (changed paths, one per line) only the configs that a path
 reaches run (`select`): a config runs when a path is its .cfg, a module it EXTENDS
@@ -296,6 +299,12 @@ WORK_RUNTIME_TEETH = {
     "WorkRuntime_l0live": ("WaitingStarts", "StartJob never enabled", lambda net: never_enabled(net, "StartJob")),
     "WorkRuntime_l0person": ("BlockedResumes", "no mark clear on a manual firing", lambda net: without_manual_clear(net)),
 }
+# full model, which only --scheduled checks -> the config whose rows and teeth it has: TLC's run time grows
+# with the machine load, so the gate checks smaller models or none (WorkRuntimeSpike.md, "Gate and scheduled models").
+SCHEDULED = {"WorkRuntime_l0sched": "WorkRuntime_l0", "WorkRuntime_l0livesched": "WorkRuntime_l0live",
+             "WorkRuntime_l0person": "WorkRuntime_l0person"}
+WORK_RUNTIME |= {full: WORK_RUNTIME[rows] for full, rows in SCHEDULED.items()}
+WORK_RUNTIME_TEETH |= {full: WORK_RUNTIME_TEETH[rows] for full, rows in SCHEDULED.items() if rows in WORK_RUNTIME_TEETH}
 # specs whose violating returns windows.py counts by pipeline stage
 WINDOWS = ["Writeback_prefix", "Writeback_main"]
 QUINT_EXPECTED_VIOLATED = "settledReadsNewest"
@@ -1063,21 +1072,25 @@ def check_quint(quint, out, numbers):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(TOOLS / "logs"))
-    parser.add_argument("--if-touched", metavar="FILE", help="changed paths, one per line; run only when one is modelled")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--if-touched", metavar="FILE", help="changed paths, one per line; run only when one is modelled")
+    which.add_argument("--scheduled", action="store_true", help="check only the full models of SCHEDULED")
     parser.add_argument("--write-generator-inputs", action="store_true", help="rewrite GENERATOR_INPUTS from the build")
     args = parser.parse_args()
     if args.write_generator_inputs:
         GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in derive_generator_inputs()))
         return
     drift_only = False
-    configs = {cfg.stem for cfg in HERE.glob("*.cfg")}
+    full = set(SCHEDULED)
+    configs = full if args.scheduled else {cfg.stem for cfg in HERE.glob("*.cfg")} - full
     if args.if_touched:
         try:
             reason = touch_reason(Path(args.if_touched))
             print(reason)
             if reason.startswith("SKIP:"):
                 sys.exit(0)
-            picked = select(read_changed(Path(args.if_touched)), HERE, spec_folder())
+            picked = {c: p for c, p in select(read_changed(Path(args.if_touched)), HERE, spec_folder()).items()
+                      if c not in full}
         except ToolError as e:
             print(f"TOOL ERROR: {e}", file=sys.stderr)
             sys.exit(2)

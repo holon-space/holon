@@ -85,6 +85,16 @@ def test_a_change_in_the_spec_folder_runs_the_specs():
         assert done.returncode == 2 and done.stdout.startswith("RUN: "), (done.returncode, done.stdout, done.stderr)
 
 
+def test_the_gate_selects_no_scheduled_model():
+    """An example, no PBT: the input is the one constant SCHEDULED map, and a change of the
+    spec it models reaches every gate config and every full model."""
+    run = load_run()
+    with tempfile.TemporaryDirectory() as tmp:
+        done = gate(Path(tmp), "docs/Testing/ModelChecking/WorkRuntime.tla\n")
+    selected = {line.split()[1] for line in done.stdout.splitlines() if line.startswith("SELECTED: ")}
+    assert set(run.SCHEDULED.values()) - set(run.SCHEDULED) <= selected and not selected & set(run.SCHEDULED), done.stdout
+
+
 def test_a_net_file_or_a_generator_source_runs_the_specs():
     for path, why in (("crates/holon-net/nets/work-runtime.yaml", "is a net file"),
                       ("crates/holon-net/nets/new.yaml", "is a net file"),

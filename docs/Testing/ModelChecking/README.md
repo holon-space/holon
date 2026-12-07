@@ -33,6 +33,14 @@ From the repository root:
 python3 docs/Testing/ModelChecking/run.py --out target/model-checking/logs
 ```
 
+This run, and the `--if-touched` run of the gate, leave out the full models of
+`SCHEDULED` (WorkRuntimeSpike.md, "Gate and scheduled models"). The steward
+checks them in a scheduled flow job:
+
+```sh
+python3 docs/Testing/ModelChecking/run.py --scheduled --out target/model-checking/scheduled
+```
+
 The script exits 0 when every outcome is the expected one, 1 when an outcome
 differs, and 2 when it has no verdict: a tool fails, the command line is
 wrong, or the script crashes. It writes one log per run and

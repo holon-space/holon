@@ -6,7 +6,7 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
 
 - Go. A generator turns the net file into a TLA+ module with no hand-written
   action. The properties, the witnesses and the outside world are the only
-  hand-written parts (42 lines of TLA+ against 444 generated lines).
+  hand-written parts (67 lines of TLA+ against 461 generated lines, H4).
 - The executor conforms to the generated module: a conformance PBT replays
   executor calls as spec steps, and an executor mutant is red at its first
   wrong firing. The PBT found two generator mistakes, which are fixed (see
@@ -15,11 +15,10 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
   file turns a property red with a trace.
 - TLC found two slot leaks in the net, a dead transition and a subject that a
   definite failure blocks for good (see "Findings").
-- The 10-minute bound of H1 holds for every property at a load of 16 to 40 on
-  16 cores: the bound of 2 slots and 3 jobs has 402,460 distinct states, and
-  one TLC run of one property took at most about 4 minutes. At a load of 50
-  to 60, beside other TLC runs, one run took up to about 16 minutes. No run
-  was made on a quiet machine.
+- The 10-minute bound of H1 holds at a 1-minute load of 14.6 to 17.8: the
+  bound of 2 slots and 3 jobs has 476,528 distinct states, and one TLC run of
+  one property took at most 100.7 seconds. Under a higher load it took longer
+  (H1). No run was made on a quiet machine.
 
 ## What is where
 
@@ -29,23 +28,19 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
 | `WorkRuntimeEnv.tla` | The outside world: effect outcomes, written probe places, manual firings, timers, resolutions | Hand |
 | `WorkRuntime.tla` | Properties, their witnesses, the model bound, the fairness of the timers | Hand |
 | `WorkRuntime_*.cfg` | One model each: rule (`exec`, `l0`), world (`pool` or `full`), subjects, pool size | Hand |
+| `WorkRuntime_*sched.cfg`, `WorkRuntime_l0person.cfg` | The full models that only `run.py --scheduled` checks ("Gate and scheduled models") | Hand |
 
-- Regenerate: `target/lane-1518/cargo/debug/netgen crates/holon-net/nets/work-runtime.yaml WorkRuntimeNet WorkRuntimeEnv docs/Testing/ModelChecking/WorkRuntimeNet.tla`.
-  This command works only in the spike workspace: the generator is a scratch
-  crate, and the follow-up card
-  `target/lane-1518/followups/1-land-net-to-tla-generator.md` lands it.
-- The generator and the conformance PBT are not in the tree. They are a
-  scratch crate:
-  - Generator: `target/lane-1518/netgen/src/lib.rs`, binary `target/lane-1518/netgen/src/bin/netgen.rs`.
-  - Conformance PBT: `target/lane-1518/netgen/tests/conformance.rs`.
-- Logs: `target/lane-1518/r2/*.log` (not tracked). Each log starts with the
-  base, the tree and the start time. Logs directly under `target/lane-1518/`
-  and under `target/lane-1518/stale/` and `target/lane-1518/stale2/` come from
-  earlier generations of the module and are no evidence.
-- The generator needs a read-only accessor on `NetDef` (`places()`,
-  `transitions()` in `crates/petri-workflow/src/exec.rs`). It is not in the
-  tree: it lands with the generator. The patch:
-  `target/lane-1518/netdef-accessor.patch`. The PBT logs ran with it applied.
+- The spike ran in the lane-1518 workspace. Its scratch generator crate, its
+  conformance PBT, its patch of a read-only accessor on `NetDef` (`places()`,
+  `transitions()` in `crates/petri-workflow/src/exec.rs`), its follow-up card
+  drafts and its logs are not kept. A statement marked "(lane-1518 log not
+  kept; not checked)" rests on one of those logs, and lane 1734 did not check it.
+- Today `run.py` builds the generator example
+  `crates/petri-workflow/examples/net_to_tla/` and checks that the module in
+  the tree is its output for the net file (H1).
+- The logs of lane 1734 that this report cites are kept as excerpts in
+  `evidence/work-runtime-spike/`. A cite `<file>.log.zst:<n>` names line n of
+  the unpacked excerpt; line 1 names the source log and its lines.
 
 ## The generator
 
@@ -93,35 +88,40 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
   success had no spec step. The generator now carries the moved rows across
   the park: a write or retract of a read row while the attempt runs or is
   parked adds the row, a retry keeps the set, and verify records against it
-  and then clears it (diff `target/lane-1518/r2/generator-fix.diff`; red
-  before the fix: `target/lane-1518/r2/f3-fixed-cases-red-round1.log`).
+  and then clears it (lane-1518 log not kept; not checked).
 
 ## Hypotheses
 
 ### H1, generation: yes; the 10-minute bound only below a high load
 
-- No hand-written action: the module in the tree is byte-equal to the
-  generator output (`target/lane-1518/r2/h4-line-counts.log`).
-- Bound 2 slots, 3 jobs (`WorkRuntime_exec.cfg`, world `pool`, symmetry over
+- No hand-written action: the module in the tree is the generator output
+  for the net file (`docs/Testing/ModelChecking/evidence/work-runtime-spike/lane-1734.tlc.20261207T060826Z.log.zst`:6).
+- Bound 2 slots, 3 jobs (the model of `WorkRuntime_l0sched.cfg`, world `pool`, symmetry over
   subjects, at most 2 waiting tokens and 1 parked attempt per subject):
-  - 402,460 distinct states under both rules. The moved-row set that the
+  - 476,528 distinct states under the L0 rule (the cfg has the L0 rule only;
+    `docs/Testing/ModelChecking/evidence/work-runtime-spike/lane-1734.tlc.20261207T060826Z.log.zst`:7). The moved-row set that the
     spec now carries across the park makes the space larger than with a free
     choice at resolve.
-  - `FailureReturnsInput`, `AtMostPoolJobs` and `NoJobWhileStarting` hold
-    under both rules, and `JobEndReturnsSlot` holds under L0.
-  - One TLC run of one of these properties took 1 to 4.5 minutes, one run
-    after the other, at a load of 16 to 40
-    (`target/lane-1518/r2/d5-exec-AtMostPoolJobs.log`, 253 s, the longest;
-    the time of each run is its last line). With 2 to 3 other TLC runs beside
-    it at a load of 50 to 60, one run took 7 to 16 minutes on an earlier
-    module of this size: the time is no property of the state space alone.
+  - `AtMostPoolJobs`, `NoJobWhileStarting` and `JobEndReturnsSlot` hold
+    under the L0 rule (the scheduled run checks these three on this cfg).
+  - One TLC run of one of these properties took 67.2 to 100.7 seconds, one run
+    after the other, at a 1-minute load of 14.57 to 17.76
+    (`docs/Testing/ModelChecking/evidence/work-runtime-spike/c1734.tlc.20261207T014329Z.log.zst`:5-7, 100.7 s the longest).
+    The same model took 305.5 to 733.2 s at a 1-minute load of 23.90 to 51.36
+    (`docs/Testing/ModelChecking/evidence/work-runtime-spike/lane-1734.tlc.20261207T101406Z.log.zst`:5-7) and 2147.5 s at a
+    1-minute load of 238.79 (`docs/Testing/ModelChecking/evidence/work-runtime-spike/c1734.tlc.20261207T024414Z.log.zst`:6).
+    The scheduled run of the same model took 1656.5 s
+    (`docs/Testing/ModelChecking/evidence/work-runtime-spike/lane-1734.tlc.20261207T060826Z.log.zst`:7); that log gives the
+    1-minute load only at the start (83.02, line 5) and at the end (376.23,
+    line 8) of the whole scheduled run. The time is no property of the state
+    space alone.
 - The world `full` (every outcome, probe, timer and resolution) is checked
-  with one subject only. It has 211,236 distinct states under the
-  executor rule and 207,880 under L0, under 1 minute per property that holds.
+  with one subject only.
 
 ### H2, executor conformance: yes
 
-- PBT: `target/lane-1518/netgen/tests/conformance.rs`.
+- PBT: the conformance test of the lane-1518 scratch crate (not kept; the
+  counts below are not checked).
   - It drives the executor with random calls (write and retract of `Agent`,
     `Budget`, `Card`; manual firings; effect results done, failed, failed
     retryable, unknown; clock ticks across every backoff and timer; resolutions
@@ -139,7 +139,7 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
     at least once (each outcome, each resolution, both manual firings, write,
     retract and tick); the test fails when one kind is missing, and dropping
     the drop resolution from the fixed cases makes it red
-    (`target/lane-1518/r2/mutant-floor.log`).
+    (lane-1518 log not kept; not checked).
   - 27 of the fixed cases park an attempt with an unknown outcome and cover
     each resolution (verify, retry, drop) times each later outcome (done,
     failed, unknown) times each change of a read row while parked (written,
@@ -148,20 +148,20 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
     time; the log prints it), `CONFORMANCE_SHRINK` caps the shrink steps
     (default 16), `CONFORMANCE_CASES` sets the number of random cases.
 - Green, executor rule: 64 random cases, seed 20261128, after the fixed cases
-  (`target/lane-1518/r2/h2-conformance-exec.log`).
+  (lane-1518 log not kept; not checked).
 - Green, L0 rule: 64 random cases, seed 20261129
-  (`target/lane-1518/r2/h2-conformance-l0.log`).
+  (lane-1518 log not kept; not checked).
 - Each log states how many executor calls the random cases replayed.
 - Mutant: an inhibitor arc counts only for a transition that consumes nothing
   (`crates/petri-workflow/src/exec.rs`, the inhibitor check of `bind_input`).
-  Red at the fixed case "job beside waiting", call 6: StartJob starts beside
-  the Job made by the run that call 6 completes (`target/lane-1518/r2/mutant-inhibitor.log`).
+  Red at the fixed case "job beside waiting": StartJob starts beside the Job
+  made by a run that an earlier call completes (lane-1518 log not kept; not checked).
   - The mutant of the contract ("ignore every inhibitor") is no conformance
     kill: the `Stalled` transition inhibits its own output, so the executor
     never quiesces and panics with `NoQuiescence` before any spec check.
 - The mutants run in a copy of the tree and are reverted there; each mutant
   log ends with the check that `exec.rs` equals the base plus the accessor
-  patch.
+  patch (lane-1518 log not kept; not checked).
 - tla-checker matches a step greedily: it keeps the first path that reaches a
   recorded marking and does not backtrack. Each hidden effect that two paths
   can explain needs an observation or a call label; three such harness
@@ -174,35 +174,33 @@ Base: 725b48f490c9. Net: `crates/holon-net/nets/work-runtime.yaml`.
 
 ### H3, file fidelity: yes
 
-- Mutant net file: `target/lane-1518/h3-work-runtime-no-inhibitor.yaml`
-  (StartJob without `inhibits: Job`; diff `target/lane-1518/h3-net-mutant.diff`).
-- `NoJobWhileStarting` is violated within seconds with an 11-state trace: a run
+- Mutant net file: the net file with StartJob without `inhibits: Job`.
+- `NoJobWhileStarting` is violated with a trace: a run
   timer ends a run while a second waiting token is ready, the attempt
   succeeds, and StartJob starts again beside the Job
-  (`target/lane-1518/r2/h3-mutant-NoJobWhileStarting.log`).
-- The original holds under both rules (`target/lane-1518/r2/d5-exec-NoJobWhileStarting.log`,
-  `target/lane-1518/r2/d5-l0-NoJobWhileStarting.log`).
+  (lane-1518 log not kept; not checked).
+- The original holds under both rules (lane-1518 log not kept; not checked).
 - The diff of the generated modules is the inhibitor and what follows from it
-  (enabling, the moved-row set) only: `target/lane-1518/r2/h3-spec-diff.txt`.
+  (enabling, the moved-row set) only (lane-1518 log not kept; not checked).
 
 ### H4, only properties by hand: yes
 
-Non-blank, non-comment lines (`target/lane-1518/r2/h4-line-counts.log`):
+Lines that are not blank and do not start with `\*`, in the tree of the lane
+tip (`docs/Testing/ModelChecking/evidence/work-runtime-spike/h4-line-counts.log.zst`:5-9):
 
 | File | Lines |
 |---|---|
-| `WorkRuntimeNet.tla` (generated) | 444 |
-| `WorkRuntime.tla` (properties, witnesses, bound, timer fairness) | 31 |
-| `WorkRuntimeEnv.tla` (outside world) | 11 |
-| `WorkRuntime_*.cfg` (6 models) | 44 |
+| `WorkRuntimeNet.tla` (generated) | 461 |
+| `WorkRuntime.tla` (properties, witnesses, bound, timer fairness) | 53 |
+| `WorkRuntimeEnv.tla` (outside world) | 14 |
+| `WorkRuntime_*.cfg` (6 models) | 47 |
 
 ### H5, composition: yes
 
 - Change: StartJob may no longer report `ok`. The diff touches
-  `WorkRuntimeEnv.tla` only (`target/lane-1518/h5-env-diff.log`).
+  `WorkRuntimeEnv.tla` only (lane-1518 log not kept; not checked).
 - Effect: the witness `NoJobEnds` holds (no Job is ever made), where it is
-  violated with the file's outcomes (`target/lane-1518/r2/h5-no-ok-NoJobEnds.log`,
-  `target/lane-1518/r2/d5-exec-NoJobEnds.log`).
+  violated with the file's outcomes (lane-1518 log not kept; not checked).
 
 ## Priority rule (D5)
 
@@ -223,29 +221,31 @@ Non-blank, non-comment lines (`target/lane-1518/r2/h4-line-counts.log`):
   The executor rule of the spec does not model that scan, so it
   over-approximates.
 
-Results (one TLC log per row and rule: `target/lane-1518/r2/d5-<config>-<property>.log`;
-the verdict of each run: `target/lane-1518/r2/matrix-progress.txt`):
+Results, one TLC run per row and rule (lane-1518 log not kept; not checked):
 
 Bound `pool` (3 subjects, 2 slots) and `full` (1 subject, every outcome,
-probe, timer and resolution). "Holds" is a full search with no error; a trace
-length is the number of states TLC printed.
+probe, timer and resolution). "Holds" is a full search with no error. A number
+after "violated" is the trace length (the number of states TLC printed) in the
+scheduled run of the current models, `WorkRuntime_l0sched` for "L0, pool" and
+`WorkRuntime_l0livesched` for "L0, live" (`docs/Testing/ModelChecking/evidence/work-runtime-spike/scheduled-1-numbers.log.zst`:2-6).
+No kept log gives the other trace lengths.
 
 | Property | Kind | exec, pool | L0, pool | exec, full | L0, full |
 |---|---|---|---|---|---|
 | `AtMostPoolJobs` | safety | holds | holds | holds | holds |
-| `NotAllSlotsBusy` (witness) | witness | violated, 12 | violated, 12 | holds (one subject cannot fill 2 slots) | holds (same) |
+| `NotAllSlotsBusy` (witness) | witness | violated | violated, 12 | holds (one subject cannot fill 2 slots) | holds (same) |
 | `NoJobWhileStarting` | safety | holds | holds | holds | holds |
-| `NeverJobAndWaiting` (witness) | witness | violated, 10 | violated, 10 | violated, 10 | violated, 10 |
+| `NeverJobAndWaiting` (witness) | witness | violated | violated, 10 | violated | violated |
 | `FailureReturnsInput` | action | holds | holds | holds | holds |
-| `NoStartFails` (witness) | witness | violated, 8 | violated, 8 | violated, 8 | violated, 8 |
-| `SlotsConserved` | safety | violated, 9 | violated, 9 | violated, 9 | violated, 9 |
-| `JobEndReturnsSlot` | action | violated, 9 | holds | violated, 9 | holds |
-| `NoJobEnds` (witness) | witness | violated, 9 | violated, 9 | violated, 9 | violated, 9 |
+| `NoStartFails` (witness) | witness | violated | violated | violated | violated |
+| `SlotsConserved` | safety | violated | violated, 9 | violated | violated |
+| `JobEndReturnsSlot` | action | violated | holds | violated | holds |
+| `NoJobEnds` (witness) | witness | violated | violated, 9 | violated | violated |
 
 | Property | Kind | exec, live | L0, live |
 |---|---|---|---|
 | `WaitingStarts` (1 subject, `full`, weak fairness of auto firings and timers) | liveness | holds | holds |
-| `NeverReady` (witness) | witness | violated, 5 | violated, 5 |
+| `NeverReady` (witness) | witness | violated | violated, 5 |
 | `WaitingStarts` with StartJob never enabled (teeth) | liveness | violated | violated |
 
 - `WaitingStarts` says: a ready subject starts its job or stops being ready.
@@ -257,8 +257,8 @@ length is the number of states TLC printed.
   it.
 - A `Ready` that needs the agent and no stall token holds on that module
   too: with the agent present, the fair `Stalled` firing ends the readiness,
-  so the property has no teeth (`target/lane-1518/r2/f1-teeth-red-round1.log`,
-  the earlier `Ready`). `Ready` therefore names no condition that a fair
+  so the property has no teeth (the earlier `Ready`; lane-1518 log not kept;
+  not checked). `Ready` therefore names no condition that a fair
   firing other than StartJob can falsify.
 - `run.py` runs the teeth row of each liveness property
   (`WORK_RUNTIME_TEETH`) and fails when one holds.
@@ -271,35 +271,31 @@ length is the number of states TLC printed.
 ## Findings
 
 - Slot leak on drop: a parked StartJob attempt that the user drops keeps its
-  pool token; the slot is gone for good (`SlotsConserved`, both rules, 9-state
-  trace: start, unknown outcome, drop;
-  `target/lane-1518/r2/d5-l0-SlotsConserved.log`).
+  pool token; the slot is gone for good (`SlotsConserved`, both rules, the
+  trace: start, unknown outcome, drop; lane-1518 log not kept; not checked).
 - Slot leak on a stale success: a Budget write while StartJob runs makes the
   attempt stale; the Job is withheld and the pool token is consumed. With the
   drop resolution taken out of the world, `SlotsConserved` is still violated
-  by this path (9-state trace: start, Budget write, done;
-  `target/lane-1518/r2/stale-nodrop-l0-SlotsConserved.log`).
+  by this path (the trace: start, Budget write, done; lane-1518 log not
+  kept; not checked).
 - Dead transition: `AgentTurnEnded` has the same input arcs as `JobEnded` and
   comes later in the file, so it never fires in the executor and never under
   the L0 rule. Under the spec's executor rule it fires and leaks the slot
-  (`JobEndReturnsSlot` violated, `target/lane-1518/r2/d5-exec-JobEndReturnsSlot.log`).
+  (`JobEndReturnsSlot` violated; lane-1518 log not kept; not checked).
 - Waiting tokens stack: while the agent is present, `Stalled` fires again
-  after each `Continue`, so every manual `Continue` adds a waiting token
-  (the H3 trace shows two).
+  after each `Continue`, so every manual `Continue` adds a waiting token.
 - A definite StartJob failure blocks its subject for good. The failure mark
   keys on the input of the run, and the returned waiting token stays the head
   of the fifo row; new waiting tokens, a new Budget row and the abandon timer
   do not clear it.
   - TLC: once blocked, the subject stays blocked in every behaviour of the
-    one-subject full world (`target/lane-1518/r2/block-StaysBlocked.log`; the
-    witness that a subject gets blocked is violated,
-    `target/lane-1518/r2/block-NeverBlocked.log`; spec copy with the two
-    properties: `target/lane-1518/r2/spec-block/`).
+    one-subject full world, and the witness that a subject gets blocked is
+    violated (lane-1518 log not kept; not checked).
   - The executor: after the failure, three `Continue` firings, a Budget write
     and a 3 h tick start no run, and the spec replays every call
-    (`target/lane-1518/r2/mutant-none.log`). With the executor's
+    (lane-1518 log not kept; not checked). With the executor's
     failure-mark check removed, the replay is red at the failure
-    (`target/lane-1518/r2/mutant-blocked.log`).
+    (lane-1518 log not kept; not checked).
   - `WaitingStarts` leaves it out on purpose: `Ready` requires no failure
     mark, so a blocked subject is never ready. `StaysBlocked` is the property
     that states the block.
@@ -327,11 +323,10 @@ length is the number of states TLC printed.
 - `work-runtime-replay.yaml` needed one generic generator change: a net with no
   effects has no timer actions, and SANY refused the empty disjunction. The
   fix emits `FALSE` for an empty action group.
-- With the final generator SANY parses it and TLC checks one subject: 16
-  distinct states, no error (`target/lane-1518/replay-netgen.log`,
-  `target/lane-1518/replay-sany-after-fix.log`, `target/lane-1518/replay-tlc.log`).
+- With the final generator SANY parses it and TLC checks one subject with
+  no error (lane-1518 log not kept; not checked).
 - The generator fix of the moved-row set leaves this module byte-equal: the
-  net has no effects (`target/lane-1518/r2/regen.log`).
+  net has no effects (lane-1518 log not kept; not checked).
 
 ## Run
 
@@ -344,8 +339,40 @@ holds with its witness on the same model, the slot leak as a known defect,
 the row that depends on the priority rule with its reason, and the liveness
 property with its witness. Then it checks the teeth row of each liveness
 property. The rows alone ran through the two check functions with no
-mismatch (`target/lane-1518/r2/runpy-work-runtime.log`). The crash test of
-`run.py` passes (`target/lane-1518/r2/run-py-exit-codes.log`).
+mismatch (lane-1518 log not kept; not checked). The crash test of
+`run.py` passes (lane-1518 log not kept; not checked).
+
+## Gate and scheduled models
+
+TLC's run time grows with the machine load: one run of the 476,528-state model
+took 67.2 s at a 1-minute load of 14.57 and 2147.5 s at 238.79 (H1). The gate therefore checks smaller models or none, and
+`run.py --scheduled` checks the full models outside the gate. `SCHEDULED` in
+`run.py` maps each full model to the config whose rows and teeth it has.
+
+| Gate config | Gate model | Full model (scheduled) |
+|---|---|---|
+| `WorkRuntime_l0` | world `pool`, 2 subjects, 2 slots | `WorkRuntime_l0sched`: world `pool`, 3 subjects, 2 slots |
+| `WorkRuntime_l0live` | world `pool`, 2 subjects, 1 slot | `WorkRuntime_l0livesched`: world `full`, 1 subject, 2 slots |
+| `WorkRuntime_l0person` | none | `WorkRuntime_l0person`: world `full`, 1 subject, 2 slots |
+
+What the gate models still prove:
+- `WorkRuntime_l0`: `AtMostPoolJobs`, `NoJobWhileStarting` and
+  `JobEndReturnsSlot` hold for two subjects, each with a running and a parked
+  attempt, on two slots; the slot leak (`SlotsConserved`) and the net mutant
+  of `NoJobWhileStarting` stay violated. With one slot that mutant holds, so
+  the gate keeps two. It drops the third subject.
+- `WorkRuntime_l0live`: `WaitingStarts` holds for two subjects that share
+  one slot. The world `pool` drops the hand-off, the retracts, the abandon
+  timer and the verify and retry resolutions.
+- `WorkRuntime_l0person`: no gate model. In the world `pool` the teeth row of
+  `BlockedResumes` holds, so that model is vacuous; the smallest world `full`
+  (1 slot, 229,204 states) took 475.3 s in one run
+  (`docs/Testing/ModelChecking/evidence/work-runtime-spike/c1734.tlc.20261207T014906Z.log.zst`:5).
+  `BlockedResumes` is checked only by the scheduled run.
+
+Every witness, known-defect, mutant and teeth row keeps its verdict on the
+gate models. The full models are what the scheduled run checks: a red there
+becomes a card.
 
 ## Statements of ModelVerification.md this spike refines
 
@@ -364,17 +391,18 @@ ModelVerification.md now states each condition; the evidence:
 - Each recorded call is a search over a few unobserved steps. The evaluation
   of one action is fast, but a recorded executor call hides the auto firings
   and timers it triggered, so each step is a search of up to 5 hidden steps.
-  64 random cases with several hundred calls take a few minutes, and a step
-  that matches no path costs the whole search.
+  64 random cases are slow, and a step
+  that matches no path costs the whole search (lane-1518 log not kept; not
+  checked).
 - TLC needs many minutes for larger bounds under load. For the bound of 2
-  slots and 3 jobs one property took up to about 16 minutes on the shared
-  machine (H1).
+  slots and 3 jobs one run took 733.2 s at a 1-minute load of 51.36 and
+  2147.5 s at 238.79 (H1).
 
 ## Go / no-go
 
 Go, with four conditions for the follow-up that lands the generator:
 
-- Land the `NetDef` accessor with it (`target/lane-1518/netdef-accessor.patch`);
+- Land the `NetDef` accessor with it;
   the generator reads the net shape only through it.
 
 - Land the generator as a crate or a binary next to the loader, and run it in
@@ -383,11 +411,11 @@ Go, with four conditions for the follow-up that lands the generator:
 - Land the conformance PBT with it. It is the only check that the generated
   module and the executor agree; without it, a generator mistake makes TLC
   prove properties of a net that does not run.
-- Keep the model bound small or add a quiet runner for TLC: at a shared load
-  of 50 to 60 one property of the 3-subject bound took up to about 16 minutes.
+- Keep the model bound small or add a quiet runner for TLC: at a 1-minute
+  load of 51.36 one run of the 3-subject bound took 733.2 s (H1).
 
 What this does not give: proofs about token values, timer durations or the
 executor's scan order within a round (see "Constructs not expressed"), and
 anything about a net that has no conformance PBT.
 
-Follow-up card drafts: `target/lane-1518/followups/`.
+The follow-up card drafts of lane 1518 are not kept.
