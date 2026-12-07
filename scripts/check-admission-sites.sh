@@ -12,8 +12,9 @@
 # whose spawn's own event is the admission point carries
 # `// ALLOW(admit-in-spawn): <reason>` in the comment directly above its line;
 # one inside `defer` carries `// ALLOW(admit-in-defer): <reason>`. The planted
-# forms in scripts/admission-sites-fixtures/ run first: the scan must report
-# exactly their lines that end with `// REPORTED`.
+# forms in scripts/admission-sites-fixtures/ run first, with the helpers and
+# methods that the fixtures define (methods.inventory classifies the fixture
+# `entry`): the scan must report exactly their lines that end with `// REPORTED`.
 #
 # 2. Inventory of every production call into an entry other than `admit`, per
 # file, checked against scripts/admission-sites.inventory. Each inventory row
@@ -218,6 +219,9 @@ $not_in_test_mod
         done
 }
 
+in_spawn() { admits_inside "$1" "$2" 'spawn(_local|_blocking)?' 'ALLOW(admit-in-spawn)'; }
+in_defer() { admits_inside "$1" "$2" 'defer' 'ALLOW(admit-in-defer)'; }
+
 if [ "${1-}" = "--print" ]; then
     observed
     exit 0
@@ -226,7 +230,10 @@ fi
 fixtures=scripts/admission-sites-fixtures
 planted=$(grep -Hn '// REPORTED$' "$fixtures"/*.rs | cut -d: -f1,2 | sort) \
     || { echo "check-admission-sites: no planted form in $fixtures" >&2; exit 1; }
-reported=$(ADMISSION_SCAN_ROOTS=$fixtures admits_inside "" "" 'spawn(_local|_blocking)?|defer' 'ALLOW(admit-in-' | sort)
+planted_helpers=$(ADMISSION_SCAN_ROOTS=$fixtures admitting_fns "" "")
+planted_methods=$(ADMISSION_SCAN_ROOTS=$fixtures inventory=$fixtures/methods.inventory admitting_methods "" "")
+reported=$(export ADMISSION_SCAN_ROOTS=$fixtures
+    { in_spawn "$planted_helpers" "$planted_methods"; in_defer "$planted_helpers" "$planted_methods"; } | sort)
 if [ "$planted" != "$reported" ]; then
     echo "check-admission-sites: the scan misreads the planted forms in $fixtures (< planted, > reported); the scan is broken" >&2
     diff <(echo "$planted") <(echo "$reported") >&2 || true
@@ -244,13 +251,13 @@ while :; do
 done
 [ -n "$helpers" ] || { echo "check-admission-sites: found no admitting free function; the scan is broken" >&2; exit 1; }
 [ -n "$methods" ] || { echo "check-admission-sites: found no admitting method; the scan is broken" >&2; exit 1; }
-spawned=$(admits_inside "$helpers" "$methods" 'spawn(_local|_blocking)?' 'ALLOW(admit-in-spawn)')
+spawned=$(in_spawn "$helpers" "$methods")
 if [ -n "$spawned" ]; then
     echo "check-admission-sites: a spawned task admits an operation; admit before the spawn:" >&2
     echo "$spawned" >&2
     exit 1
 fi
-deferred=$(admits_inside "$helpers" "$methods" 'defer' 'ALLOW(admit-in-defer)')
+deferred=$(in_defer "$helpers" "$methods")
 if [ -n "$deferred" ]; then
     echo "check-admission-sites: a deferred closure admits an operation; mark it ALLOW(admit-in-defer) with the reason it may run after its gesture:" >&2
     echo "$deferred" >&2
