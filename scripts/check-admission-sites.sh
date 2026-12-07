@@ -11,7 +11,9 @@
 # admits when it calls an admitting function, transitively. An admitting call
 # whose spawn's own event is the admission point carries
 # `// ALLOW(admit-in-spawn): <reason>` in the comment directly above its line;
-# one inside `defer` carries `// ALLOW(admit-in-defer): <reason>`.
+# one inside `defer` carries `// ALLOW(admit-in-defer): <reason>`. The planted
+# forms in scripts/admission-sites-fixtures/ run first: the scan must report
+# exactly their lines that end with `// REPORTED`.
 #
 # 2. Inventory of every production call into an entry other than `admit`, per
 # file, checked against scripts/admission-sites.inventory. Each inventory row
@@ -166,19 +168,43 @@ $(admitting_body "$1" "$2")
 }
 
 # Calls `$3` matches that contain an admitting call, minus those whose line is
-# directly preceded by a comment carrying `$4`.
+# directly preceded by a comment carrying `$4`. Inside a macro body both calls
+# are token sequences `<name> ( … )`; there a helper and a method name match
+# alike, since the tokens do not tell a path from a receiver.
 admits_inside() {
     scan "
 id: admit-inside
 language: rust
 rule:
-$(admitting_call "$1" "$2" | indent '  ')
-  inside:
-    stopBy: end
-    kind: call_expression
-    has:
-      field: function
-      regex: \"(^|::|\\\\.)($3)\$\"
+  any:
+    - all:
+        - $(admitting_call "$1" "$2" | indent '          ' | sed '1s/^ *//')
+        - inside:
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: \"(^|::|\\\\.)($3)\$\"
+    - all:
+        - kind: token_tree
+          follows:
+            kind: identifier
+            regex: \"^($admits|${1:-NO_SUCH_FN}|${2:-NO_SUCH_METHOD})\$\"
+            not:
+              follows:
+                regex: \"^fn\$\"
+        - inside: {kind: token_tree, stopBy: end}
+        - inside:
+            stopBy: end
+            any:
+              - kind: call_expression
+                has:
+                  field: function
+                  regex: \"(^|::|\\\\.)($3)\$\"
+              - kind: token_tree
+                follows:
+                  kind: identifier
+                  regex: \"^($3)\$\"
   not:
 $not_in_test_mod
 " \
@@ -195,6 +221,16 @@ $not_in_test_mod
 if [ "${1-}" = "--print" ]; then
     observed
     exit 0
+fi
+
+fixtures=scripts/admission-sites-fixtures
+planted=$(grep -Hn '// REPORTED$' "$fixtures"/*.rs | cut -d: -f1,2 | sort) \
+    || { echo "check-admission-sites: no planted form in $fixtures" >&2; exit 1; }
+reported=$(ADMISSION_SCAN_ROOTS=$fixtures admits_inside "" "" 'spawn(_local|_blocking)?|defer' 'ALLOW(admit-in-' | sort)
+if [ "$planted" != "$reported" ]; then
+    echo "check-admission-sites: the scan misreads the planted forms in $fixtures (< planted, > reported); the scan is broken" >&2
+    diff <(echo "$planted") <(echo "$reported") >&2 || true
+    exit 1
 fi
 
 helpers=""

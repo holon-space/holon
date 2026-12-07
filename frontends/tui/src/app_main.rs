@@ -225,17 +225,14 @@ impl App for AppMain {
                     match global_data.state.session.operation_engine() {
                         Some(operation_engine) => {
                             tracing::info!("[TUI] Sync triggered (Ctrl+r)");
+                            let sync = operation_engine.execute_operation(
+                                &EntityName::new("*"),
+                                "sync",
+                                std::collections::HashMap::new(),
+                                holon_api::OpOrigin::User,
+                            );
                             tokio::spawn(async move {
-                                let params = std::collections::HashMap::new();
-                                match operation_engine
-                                    .execute_operation(
-                                        &EntityName::new("*"),
-                                        "sync",
-                                        params,
-                                        holon_api::OpOrigin::User,
-                                    )
-                                    .await
-                                {
+                                match sync.await {
                                     Ok(_) => tracing::info!("[TUI] Sync completed"),
                                     Err(e) => tracing::error!("[TUI] Sync failed: {}", e),
                                 }
