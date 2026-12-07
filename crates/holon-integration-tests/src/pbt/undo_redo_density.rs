@@ -3,7 +3,7 @@
 //! `inv-undo-redo-reference-heal` can only take a reading on a tick where a
 //! `Redo` re-minted a block. Under the default keystone weights that shape is
 //! effectively unreachable: `SplitBlock` alone carries weight 100 while
-//! `UndoLastMutation` and `Redo` carry 2 each, and *any* intervening mutation
+//! `UndoLastMutation` carries 20 and `Redo` 2, and *any* intervening mutation
 //! clears the redo stack. Measured on 2026-07-26: **zero** round trips across
 //! ~77 generated sequences (~1500 ticks) — the invariant was selected the whole
 //! time and measured nothing, which the engagement ledger cannot distinguish

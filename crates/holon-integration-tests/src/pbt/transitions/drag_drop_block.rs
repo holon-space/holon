@@ -1,10 +1,11 @@
-//! Transition: drag the focused block onto a target, making it a child of the
-//! target.
+//! Transition: drag the focused block onto a target, making it the first child
+//! of the target.
 //!
 //! @pbt rung input-pipeline
 //!   `drag_drop_block` drives a real pointer drag (geometry) through the
 //!   production UserDriver.
-//! @pbt covers drag-reorder — pointer drag -> reparent under target
+//! @pbt covers drag-reorder — pointer drag -> reparent under target, or reorder
+//! to first child of own parent
 //!
 //! Mirrors the legacy logic split across `state_machine.rs:1248-1319`
 //! (generator), `state_machine.rs:3374-3425` (precondition),
@@ -184,10 +185,12 @@ impl<
             Reason::FocusedNotDescendantOfFocusRoot,
         ));
 
-        // No-op: target is already source's parent. `parent_of` returns `None`
-        // for a root/sentinel parent (never equal to `target`).
+        // A drop onto the source's own parent reorders it to the first child,
+        // a no-op only when it is the first child already. `parent_of` returns
+        // `None` for a root/sentinel parent (never equal to `target`).
         checks.push(check(
-            state.parent_of(&self.source).as_ref() != Some(&self.target),
+            state.parent_of(&self.source).as_ref() != Some(&self.target)
+                || state.previous_sibling(&self.source).is_some(),
             Reason::NoOpParentMove,
         ));
 
