@@ -3641,6 +3641,14 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .map(|(id, a)| (*id, &*a.transition, &a.subject, &a.occurrence))
     }
 
+    /// The attempts running now, each with the net time it started: the age
+    /// of an effect a caller still waits on.
+    pub fn in_flight_since(&self) -> impl Iterator<Item = (AttemptId, &str, &Subject, Duration)> {
+        self.in_flight
+            .iter()
+            .map(|(id, a)| (*id, &*a.transition, &a.subject, a.started))
+    }
+
     /// Every occurrence the executor started, with its outcome (`None` while
     /// it runs), oldest id order.
     pub fn occurrences(&self) -> impl Iterator<Item = (&OccurrenceId, Option<&Settled>)> {
@@ -5353,5 +5361,7 @@ fn encode_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+#[cfg(test)]
+mod in_flight_since_check;
 #[cfg(test)]
 mod tokens_facade_pbt;

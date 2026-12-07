@@ -24,17 +24,17 @@
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub mod device_key_net;
-#[cfg(all(
-    feature = "iroh-sync",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-pub mod share_credential_net;
 pub mod event_infra_module;
 pub mod focus_roots_feed;
 pub mod loro_block_query_source;
 pub mod loro_module;
 pub mod loro_ui_watcher;
 pub mod memory_backend;
+#[cfg(all(
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub mod share_credential_net;
 pub mod share_rehydration_hold;
 pub mod typed_entity_sink;
 // Pulls in proptest, which is native-only. Gated behind `testing` (or

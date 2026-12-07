@@ -290,6 +290,24 @@ enroll it again.
 Known limit: the account follows the storage dir, so a moved vault looks up a
 new account, mints a new identity and orphans its old keychain entry.
 
+The share secrets (the capability per share, service
+`space.holon.share-capability`, and the owner key, service
+`space.holon.owner-identity`) go to the store the session's secrets setting
+chose. Every load, store and forget of them runs in the share-credential net
+(`holon-loro-wiring/src/share_credential_net.rs`); the share backend reaches
+them only through the `ShareCredentialPort` it implements:
+
+```text
+CredentialRequest --CredentialCall (auto, effectful, blocking thread)--> CredentialDone | CredentialFailed
+CredentialDone | CredentialFailed --(taken by the awaiting caller)
+```
+
+Each call is its own subject. A call in flight for longer than
+`KEYCHAIN_SLOW` (2 s) shows `share-waiting-on-keychain` for its subject until
+its outcome lands; the call is never cut short, so a keychain access prompt
+can take as long as the user needs. An Err reaches the op with the service and
+account named.
+
 ## Mount nodes
 
 A mount node is an ordinary tree node carrying three metadata keys:

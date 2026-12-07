@@ -716,8 +716,7 @@ mod tests {
             ),
         ];
         for (what, dir) in forms {
-            let selected =
-                select_backend(&dir, Some("memory"), None, None);
+            let selected = select_backend(&dir, Some("memory"), None, None);
             assert!(
                 selected.is_ok(),
                 "{what} names a throwaway directory ({}) and must be admitted; got {:?}",
@@ -826,13 +825,8 @@ mod tests {
         )
         .unwrap();
 
-        let selected = select_backend(
-            &dir,
-            Some("memory"),
-            None,
-            Some(&seed),
-        )
-        .expect("a throwaway session may be handed its fixture secrets");
+        let selected = select_backend(&dir, Some("memory"), None, Some(&seed))
+            .expect("a throwaway session may be handed its fixture secrets");
 
         assert_eq!(
             selected
@@ -913,14 +907,9 @@ mod tests {
         let seed = dir.join("bad.toml");
         std::fs::write(&seed, "TODOIST_API_KEY = 12345\n").unwrap();
 
-        let err = select_backend(
-            &dir,
-            Some("memory"),
-            None,
-            Some(&seed),
-        )
-        .map(|_| ())
-        .expect_err("a non-string secret must stop the session, not be dropped");
+        let err = select_backend(&dir, Some("memory"), None, Some(&seed))
+            .map(|_| ())
+            .expect_err("a non-string secret must stop the session, not be dropped");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("TODOIST_API_KEY"),
@@ -959,14 +948,9 @@ mod tests {
 
     #[test]
     fn an_unknown_backend_name_is_refused_rather_than_guessed() {
-        let err = select_backend(
-            std::path::Path::new("/tmp"),
-            Some("keyring"),
-            None,
-            None,
-        )
-        .map(|_| ())
-        .expect_err("an unrecognized backend must stop the boot");
+        let err = select_backend(std::path::Path::new("/tmp"), Some("keyring"), None, None)
+            .map(|_| ())
+            .expect_err("an unrecognized backend must stop the boot");
         assert!(format!("{err}").contains("keyring"));
     }
 }

@@ -751,10 +751,18 @@ fn register_subtree_share(injector: &Injector) {
         // sidecar — live in the store the session's secrets setting chose.
         // Required: the composition root binds them, so an unbound container
         // is a wiring fault, never a reason to pick a keychain here.
+        // Every credential call goes through the share-credential net, which
+        // runs it off the async worker and discloses a wait on the keychain.
         let credentials = holon_core::resolve_bound_async::<
             holon_loro::share_credentials::ShareCredentials,
         >(&resolver, "[LoroModule] share backend credentials")
         .await;
+        let credentials: Arc<dyn holon_loro::share_credentials::ShareCredentialPort> =
+            Arc::new(crate::share_credential_net::ShareCredentialNet::start(
+                credentials,
+                (*bus).clone(),
+                crate::share_credential_net::KEYCHAIN_SLOW,
+            ));
 
         // The write-tier authority for imported blocks. The share projection
         // legs write straight to `sql_ops`, bypassing the dispatcher's

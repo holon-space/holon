@@ -83,6 +83,7 @@ crates/holon-loro/src/loro_sync_controller.rs	lower-bound	started.elapsed() >= W
 crates/holon-loro/src/loro_sync_controller.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-loro-wiring/src/loro_ui_watcher.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-loro-wiring/src/loro_ui_watcher.rs	liveness	tokio::time::Instant::now() < deadline,
+crates/holon-loro-wiring/src/share_credential_net.rs	lower-bound	shown_at.duration_since(started) >= SLOW,
 crates/holon-mcp-client/src/mcp_call_surface.rs	virtual-clock	assert!(started.elapsed() <= REQUEST_TIMEOUT + std::time::Duration::from_secs(1));
 crates/holon-mcp-client/src/mcp_http_client.rs	lower-bound	first_error.is_none() && started.elapsed() >= GAP * GAPS,
 crates/holon-sharing/src/lease.rs	lower-bound	ttl_millis > 0,

@@ -171,13 +171,35 @@ impl ShareCredentials {
 /// wait is disclosed while it lasts.
 #[async_trait::async_trait]
 pub trait ShareCredentialPort: Send + Sync {
-    /// [`ShareCredentials::owner_key`]; the port's owner holds the bus a mint
-    /// discloses on.
-    async fn owner_key(&self) -> Result<OwnerIdentityKey>;
+    /// [`ShareCredentials::owner_key`]: a mint discloses on `degraded_bus`.
+    async fn owner_key(&self, degraded_bus: Arc<ConditionBus>) -> Result<OwnerIdentityKey>;
     async fn store_capability(&self, shared_tree_id: &str, secret: &CapabilitySecret)
     -> Result<()>;
     async fn load_capability(&self, shared_tree_id: &str) -> Result<CapabilitySecret>;
     async fn forget_capability(&self, shared_tree_id: &str) -> Result<()>;
+}
+
+/// The port answered inline, for harnesses that build a share backend over an
+/// in-memory store, which never waits.
+#[cfg(any(test, feature = "test-helpers"))]
+#[async_trait::async_trait]
+impl ShareCredentialPort for ShareCredentials {
+    async fn owner_key(&self, degraded_bus: Arc<ConditionBus>) -> Result<OwnerIdentityKey> {
+        ShareCredentials::owner_key(self, &degraded_bus)
+    }
+    async fn store_capability(
+        &self,
+        shared_tree_id: &str,
+        secret: &CapabilitySecret,
+    ) -> Result<()> {
+        ShareCredentials::store_capability(self, shared_tree_id, secret)
+    }
+    async fn load_capability(&self, shared_tree_id: &str) -> Result<CapabilitySecret> {
+        ShareCredentials::load_capability(self, shared_tree_id)
+    }
+    async fn forget_capability(&self, shared_tree_id: &str) -> Result<()> {
+        ShareCredentials::forget_capability(self, shared_tree_id)
+    }
 }
 
 #[cfg(test)]

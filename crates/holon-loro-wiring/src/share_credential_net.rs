@@ -1,11 +1,18 @@
 //! The share-credential net. Every keychain call of a share credential runs
-//! as one `CredentialCall` effect; the caller waits for its outcome token.
+//! as one `CredentialCall` effect on a blocking thread; the caller waits for
+//! its outcome token and takes it.
 //!
 //! ```text
-//! CredentialRequest --CredentialCall (auto, effectful)--> CredentialDone | CredentialFailed
+//! CredentialRequest --CredentialCall (auto, effectful, blocking thread)--> CredentialDone | CredentialFailed
 //! CredentialDone | CredentialFailed --(taken by the awaiting caller)
 //! ```
+//!
+//! A request whose call has run for `keychain_slow` shows
+//! `share-waiting-on-keychain` until its outcome lands: derived from the
+//! executor's in-flight attempts and the net clock, never from a timer in the
+//! call.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -14,7 +21,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
+use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
+use holon_conditions::condition_bus::ConditionKey;
+use holon_conditions::condition_bus::ConditionKind;
 use holon_loro::owner_identity::OWNER_KEYCHAIN_SERVICE;
 use holon_loro::owner_identity::OwnerIdentityKey;
 use holon_loro::share_credentials::SHARE_CAPABILITY_SERVICE;
@@ -42,7 +52,8 @@ pub const CREDENTIAL_FAILED: &str = "CredentialFailed";
 
 pub const CREDENTIAL_CALL: &str = "CredentialCall";
 
-/// How long a keychain call runs before its wait is disclosed.
+/// How long a keychain call runs before its wait is disclosed: the keychain
+/// otherwise answers at once.
 pub const KEYCHAIN_SLOW: Duration = Duration::from_secs(2);
 
 pub fn net() -> NetDef {
@@ -72,11 +83,10 @@ enum Answer {
     Owner(OwnerIdentityKey),
 }
 
-type Call = Box<dyn FnOnce(&ShareCredentials, &ConditionBus) -> anyhow::Result<Answer> + Send>;
+type Call = Box<dyn FnOnce(&ShareCredentials) -> anyhow::Result<Answer> + Send>;
 
 struct Effects {
     credentials: Arc<ShareCredentials>,
-    bus: Arc<ConditionBus>,
     /// The call of each requested subject, until `CredentialCall` takes it.
     calls: Mutex<HashMap<Subject, Call>>,
     /// The answer of each called subject, until its caller takes it.
@@ -84,8 +94,9 @@ struct Effects {
 }
 
 impl Effects {
-    // STUB (P2 red): runs the keychain call on the async worker and derives
-    // no condition. Replaced by the blocking-thread call and the observer.
+    /// `CredentialCall`: the keychain answers synchronously and can wait on
+    /// an access prompt for any length of time, so the call runs on a
+    /// blocking thread and is never cut short.
     async fn run(&self, request: &EffectRequest) -> EffectResult {
         assert_eq!(
             &*request.transition, CREDENTIAL_CALL,
@@ -98,7 +109,10 @@ impl Effects {
             .unwrap()
             .remove(subject)
             .expect("a request token comes with its call");
-        let answer = call(&self.credentials, &self.bus);
+        let credentials = self.credentials.clone();
+        let answer = tokio::task::spawn_blocking(move || call(&credentials))
+            .await
+            .expect("a share keychain call panicked");
         let place = if answer.is_ok() {
             CREDENTIAL_DONE
         } else {
@@ -109,40 +123,122 @@ impl Effects {
     }
 }
 
+/// The `share-waiting-on-keychain` conditions, derived from the net.
+struct Waits {
+    shell: Shell,
+    bus: Arc<ConditionBus>,
+    keychain_slow: Duration,
+    shown: Mutex<BTreeSet<Subject>>,
+}
+
+impl Waits {
+    /// Shows the condition for each `CredentialCall` in flight for at least
+    /// `keychain_slow` and clears every other one. Returns when the next
+    /// shown set changes with time alone.
+    fn derive(&self) -> Option<Duration> {
+        // Held across the read, so two derivations never apply out of order.
+        let mut shown = self.shown.lock().unwrap();
+        let (now, in_flight) = self.shell.read(|exec| {
+            let now = self.shell.now();
+            let in_flight: Vec<(Subject, Duration)> = exec
+                .in_flight_since()
+                .filter(|(_, t, ..)| *t == CREDENTIAL_CALL)
+                .map(|(_, _, s, started)| (s.clone(), started))
+                .collect();
+            (now, in_flight)
+        });
+        let slow: BTreeSet<Subject> = in_flight
+            .iter()
+            .filter(|(_, started)| *started + self.keychain_slow <= now)
+            .map(|(s, _)| s.clone())
+            .collect();
+        let next = in_flight
+            .iter()
+            .map(|(_, started)| *started + self.keychain_slow)
+            .filter(|due| *due > now)
+            .min();
+        for subject in slow.difference(&shown) {
+            self.bus.emit(Condition {
+                subject: subject.to_string(),
+                reason: ConditionKind::ShareWaitingOnKeychain,
+            });
+        }
+        for subject in shown.difference(&slow) {
+            self.bus.clear(&ConditionKey {
+                subject: subject.to_string(),
+                kind: ConditionKind::SHARE_WAITING_ON_KEYCHAIN,
+            });
+        }
+        *shown = slow;
+        next.map(|due| due - now)
+    }
+}
+
+/// Wakes on each change of the marking and when an in-flight call crosses
+/// `keychain_slow`.
+async fn observe(waits: Arc<Waits>) {
+    let mut progress = waits.shell.subscribe();
+    loop {
+        let changed = progress.changed();
+        match waits.derive() {
+            Some(due) => {
+                tokio::select! {
+                    changed = changed => changed.expect("the shell owns the progress sender"),
+                    // ALLOW(physical_time): the wake follows the net clock, `Shell::now`, which is physical time.
+                    () = tokio::time::sleep(due) => {}
+                }
+            }
+            None => changed.await.expect("the shell owns the progress sender"),
+        }
+    }
+}
+
 /// The running share-credential net of one session.
 pub struct ShareCredentialNet {
     shell: Shell,
     effects: Arc<Effects>,
+    waits: Arc<Waits>,
     issued: AtomicU64,
-    driver: tokio::task::JoinHandle<()>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl Drop for ShareCredentialNet {
     fn drop(&mut self) {
-        self.driver.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
 impl ShareCredentialNet {
+    /// Starts the net; production passes [`KEYCHAIN_SLOW`].
     pub fn start(
-        credentials: ShareCredentials,
+        credentials: Arc<ShareCredentials>,
         bus: Arc<ConditionBus>,
-        // ALLOW(unused_param): STUB (P2 red); the observer reads it.
-        _keychain_slow: Duration,
+        keychain_slow: Duration,
     ) -> Self {
         let shell = Shell::new(net()).expect("the share-credential net is well formed");
         let effects = Arc::new(Effects {
-            credentials: Arc::new(credentials),
-            bus,
+            credentials,
             calls: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
         });
-        let driver = tokio::spawn(drive(shell.clone(), effects.clone()));
+        let waits = Arc::new(Waits {
+            shell: shell.clone(),
+            bus,
+            keychain_slow,
+            shown: Mutex::new(BTreeSet::new()),
+        });
+        let tasks = [
+            tokio::spawn(drive(shell.clone(), effects.clone())),
+            tokio::spawn(observe(waits.clone())),
+        ];
         Self {
             shell,
             effects,
+            waits,
             issued: AtomicU64::new(0),
-            driver,
+            tasks,
         }
     }
 
@@ -195,6 +291,8 @@ impl ShareCredentialNet {
                     .map(|q| q.requests)
             })
             .unwrap_or_else(|e| panic!("the caller takes its outcome token: {e}"));
+        // The wait ends with the outcome, before the caller sees it.
+        self.waits.derive();
         let answer = self
             .effects
             .answers
@@ -226,9 +324,9 @@ async fn drive(shell: Shell, effects: Arc<Effects>) {
 
 #[async_trait::async_trait]
 impl ShareCredentialPort for ShareCredentialNet {
-    async fn owner_key(&self) -> anyhow::Result<OwnerIdentityKey> {
+    async fn owner_key(&self, degraded_bus: Arc<ConditionBus>) -> anyhow::Result<OwnerIdentityKey> {
         let account = self.effects.credentials.owner_account().to_string();
-        let call: Call = Box::new(|c, bus| c.owner_key(bus).map(Answer::Owner));
+        let call: Call = Box::new(move |c| c.owner_key(&degraded_bus).map(Answer::Owner));
         match self
             .request(OWNER_KEYCHAIN_SERVICE, &account, "owner-key", call)
             .await?
@@ -244,8 +342,7 @@ impl ShareCredentialPort for ShareCredentialNet {
         secret: &CapabilitySecret,
     ) -> anyhow::Result<()> {
         let (id, secret) = (shared_tree_id.to_string(), secret.clone());
-        let call: Call =
-            Box::new(move |c, _| c.store_capability(&id, &secret).map(|()| Answer::Unit));
+        let call: Call = Box::new(move |c| c.store_capability(&id, &secret).map(|()| Answer::Unit));
         self.request(
             SHARE_CAPABILITY_SERVICE,
             &capability_account(shared_tree_id),
@@ -258,7 +355,7 @@ impl ShareCredentialPort for ShareCredentialNet {
 
     async fn load_capability(&self, shared_tree_id: &str) -> anyhow::Result<CapabilitySecret> {
         let id = shared_tree_id.to_string();
-        let call: Call = Box::new(move |c, _| c.load_capability(&id).map(Answer::Capability));
+        let call: Call = Box::new(move |c| c.load_capability(&id).map(Answer::Capability));
         match self
             .request(
                 SHARE_CAPABILITY_SERVICE,
@@ -275,7 +372,7 @@ impl ShareCredentialPort for ShareCredentialNet {
 
     async fn forget_capability(&self, shared_tree_id: &str) -> anyhow::Result<()> {
         let id = shared_tree_id.to_string();
-        let call: Call = Box::new(move |c, _| c.forget_capability(&id).map(|()| Answer::Unit));
+        let call: Call = Box::new(move |c| c.forget_capability(&id).map(|()| Answer::Unit));
         self.request(
             SHARE_CAPABILITY_SERVICE,
             &capability_account(shared_tree_id),
@@ -426,7 +523,10 @@ mod tests {
                     .await
             }
             Kind::ForgetCapability => port.forget_capability(&id).await,
-            Kind::OwnerKey => port.owner_key().await.map(|_| ()),
+            Kind::OwnerKey => port
+                .owner_key(Arc::new(ConditionBus::new()))
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -447,13 +547,29 @@ mod tests {
             let at = left
                 .iter()
                 .position(|s| s.contains(e.as_str()))
-                .ok_or_else(|| format!("no condition for the waiting call on {e}; shown: {shown:?}"))?;
+                .ok_or_else(|| {
+                    format!("no condition for the waiting call on {e}; shown: {shown:?}")
+                })?;
             left.remove(at);
         }
         match left.is_empty() {
             true => Ok(()),
             false => Err(format!("conditions for no waiting call: {left:?}")),
         }
+    }
+
+    /// Every shown condition names a call that has not ended.
+    fn shown_within(bus: &ConditionBus, entries: &[String]) -> Result<(), String> {
+        let shown = waiting(bus);
+        let mut left = entries.to_vec();
+        for s in &shown {
+            let at = left
+                .iter()
+                .position(|e| s.contains(e.as_str()))
+                .ok_or_else(|| format!("a condition for an ended call: {s}; shown: {shown:?}"))?;
+            left.remove(at);
+        }
+        Ok(())
     }
 
     /// Every token of every place, the executor's own `Running` rows included.
@@ -487,10 +603,10 @@ mod tests {
                 }
             }
         };
-        match tokio::time::timeout(HANG_GUARD, wait).await {
-            Ok(at) => at,
-            Err(_elapsed) => None,
-        }
+        // An elapsed guard is `None`; the caller names the failure.
+        tokio::time::timeout(HANG_GUARD, wait)
+            .await
+            .unwrap_or_default()
     }
 
     fn kind() -> impl Strategy<Value = Kind> {
@@ -523,6 +639,17 @@ mod tests {
             failure_persistence: None,
             ..ProptestConfig::default()
         });
+        // An open gate: an unseeded owner key makes two keychain calls, so
+        // every call runs at once and they end in any order.
+        let fixed = [(
+            vec![Kind::OwnerKey, Kind::LoadCapability],
+            Answer::Allow,
+            false,
+        )];
+        for (kinds, answer, seeded) in fixed {
+            held_calls(&kinds, answer, seeded)
+                .unwrap_or_else(|e| panic!("fixed case {kinds:?} {answer:?} {seeded}: {e}"));
+        }
         runner
             .run(
                 &(
@@ -564,12 +691,13 @@ mod tests {
 
         let bus = Arc::new(ConditionBus::new());
         let store: Arc<dyn holon_secrets::KeychainStore> = held.clone();
-        let credentials = ShareCredentials::with_stores(
+        let credentials = Arc::new(ShareCredentials::with_stores(
             store.clone(),
             OwnerCustody::with_keychain(store, OWNER_ACCOUNT),
-        );
-        let net = session_rt
-            .block_on(async { Arc::new(ShareCredentialNet::start(credentials, bus.clone(), SLOW)) });
+        ));
+        let net = session_rt.block_on(async {
+            Arc::new(ShareCredentialNet::start(credentials, bus.clone(), SLOW))
+        });
         let port: Arc<dyn ShareCredentialPort> = net.clone();
 
         let started = Instant::now();
@@ -582,9 +710,13 @@ mod tests {
                 done_tx.send((i, outcome)).ok();
             });
         }
-        let mut waiting_entries: Vec<(usize, String)> =
-            kinds.iter().enumerate().map(|(i, &k)| (i, entry(k, i))).collect();
-        let entries_of = |w: &[(usize, String)]| w.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+        let mut waiting_entries: Vec<(usize, String)> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (i, entry(k, i)))
+            .collect();
+        let entries_of =
+            |w: &[(usize, String)]| w.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
 
         let all = entries_of(&waiting_entries);
         let shown_at = watch_rt.block_on(until(&bus, |b| waiting(b).len() >= all.len()));
@@ -592,10 +724,9 @@ mod tests {
         // A late pong finds the receiver gone; that stall is the failure below.
         session_rt.spawn(async move { pong_tx.send(()).unwrap_or(()) });
         let pong = watch_rt.block_on(async { tokio::time::timeout(HANG_GUARD, pong_rx).await });
-        let ping_failure = pong
-            .is_err()
-            .then(|| format!("ping did not answer while the keychain call was held ({HANG_GUARD:?})"));
-
+        let ping_failure = pong.is_err().then(|| {
+            format!("ping did not answer while the keychain call was held ({HANG_GUARD:?})")
+        });
 
         let shown_at = shown_at.ok_or_else(|| {
             TestCaseError::fail(format!(
@@ -616,7 +747,6 @@ mod tests {
         );
         shown_for(&bus, &all).map_err(TestCaseError::fail)?;
 
-
         // With one keychain call per request, the calls end one at a time.
         let one_call_each = seeded || answer == Answer::Deny || !kinds.contains(&Kind::OwnerKey);
         let mut outcomes: Vec<Option<anyhow::Result<()>>> = kinds.iter().map(|_| None).collect();
@@ -627,7 +757,8 @@ mod tests {
             if one_call_each {
                 held.let_one_through();
             }
-            let ended = watch_rt.block_on(async { tokio::time::timeout(HANG_GUARD, done_rx.recv()).await });
+            let ended =
+                watch_rt.block_on(async { tokio::time::timeout(HANG_GUARD, done_rx.recv()).await });
             let (i, outcome) = match ended {
                 Ok(Some(ended)) => ended,
                 Ok(None) | Err(_) => {
@@ -645,7 +776,14 @@ mod tests {
                 "the ended call's condition did not clear within {HANG_GUARD:?}; shown: {:?}",
                 waiting(&bus)
             );
-            shown_for(&bus, &still).map_err(|e| {
+            // With an open gate the other calls may have ended too; their
+            // conditions clear as they end.
+            let check = if one_call_each {
+                shown_for
+            } else {
+                shown_within
+            };
+            check(&bus, &still).map_err(|e| {
                 TestCaseError::fail(format!(
                     "the end of one call changed the condition of another waiting call: {e}"
                 ))
@@ -667,7 +805,9 @@ mod tests {
                 (Answer::Deny, _, Err(e)) => {
                     let msg = format!("{e:#}");
                     prop_assert!(
-                        msg.contains(PROMPT_DENIED) && msg.contains(service) && msg.contains(&account),
+                        msg.contains(PROMPT_DENIED)
+                            && msg.contains(service)
+                            && msg.contains(&account),
                         "{:?}: the keychain's own error must reach the caller naming {}/{}; got {}",
                         k,
                         service,

@@ -840,9 +840,9 @@ fn install_test_share_credentials(injector: &fluxdi::Injector, namespace: &std::
     let credentials = Arc::new(holon_loro::share_credentials::ShareCredentials::in_memory(
         &namespace.to_string_lossy(),
     ));
-    injector.override_provider::<holon_loro::share_credentials::ShareCredentials>(fluxdi::Provider::root(
-        move |_| credentials.clone(),
-    ));
+    injector.override_provider::<holon_loro::share_credentials::ShareCredentials>(
+        fluxdi::Provider::root(move |_| credentials.clone()),
+    );
     let device_store: Arc<dyn holon_secrets::KeychainStore> =
         holon_loro::device_key_custody::testing::shared_store(&namespace.to_string_lossy());
     injector.override_provider::<holon_secrets::DeviceKeychain>(fluxdi::Provider::root(
