@@ -49,7 +49,9 @@ async fn boot(dir: &std::path::Path) -> (Arc<BackendEngine>, Arc<FrontendSession
         move |injector| {
             holon::testing::database_stuck_guard::report_database_stuck_in(injector);
             injector
-                .provide::<ShareCredentials>(fluxdi::Provider::root(move |_| credentials.clone()));
+                .override_provider::<ShareCredentials>(fluxdi::Provider::root(move |_| {
+                    credentials.clone()
+                }));
             Ok(())
         },
         |_| (),

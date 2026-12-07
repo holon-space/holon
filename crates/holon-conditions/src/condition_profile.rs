@@ -706,6 +706,15 @@ const SYNC_PROTOCOL_MISMATCH: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const SHARE_WAITING_ON_KEYCHAIN: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Share waiting on the keychain",
+    icons::KEY,
+    ConditionPlacement::Toast,
+    AllClear::RaisingOperationEnds,
+    &[],
+);
+
 const OWNER_RECOVERY_CODE_NOT_SHOWN: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Sharing key has no recovery code",
@@ -1163,6 +1172,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,
             Self::OwnerRecoveryCodeNotShown => OWNER_RECOVERY_CODE_NOT_SHOWN,
+            Self::ShareWaitingOnKeychain => SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => NESTED_SHARE_LOADED,
             Self::DuplicateMount { .. } => DUPLICATE_MOUNT,
             Self::WatchViewsRebuilding => WATCH_VIEWS_REBUILDING,

@@ -4,7 +4,8 @@
 //!
 //! # Where the secrets live
 //!
-//! Both live in the OS keychain ([`KeychainStore`]) and nowhere else. The
+//! Both live in the [`KeychainStore`] the session's secrets setting chose (the
+//! OS keychain in a real install) and nowhere else. The
 //! capability is filed under its own service so a share secret can never be
 //! confused with the fleet owner seed, and is keyed by `shared_tree_id` —
 //! which is public, so the account name discloses nothing.
@@ -51,15 +52,8 @@ pub struct ShareCredentials {
 }
 
 impl ShareCredentials {
-    /// Production custody: the platform keychain for both secrets.
-    pub fn platform() -> Self {
-        Self {
-            capabilities: holon_secrets::platform_keychain(SHARE_CAPABILITY_SERVICE).into(),
-            owner: OwnerCustody::founding_device(),
-        }
-    }
-
-    /// Custody over explicit stores. The capability store is an `Arc` so a
+    /// Custody over explicit stores — in production, the ones the session's
+    /// secrets setting chose. The capability store is an `Arc` so a
     /// restart test can hand the same store to the backend it builds again.
     pub fn with_stores(capabilities: Arc<dyn KeychainStore>, owner: OwnerCustody) -> Self {
         Self {

@@ -155,29 +155,29 @@ impl FrontendInjectorExt for Injector {
                 .emit(note.clone());
         }
 
-        // The secret backend, chosen ONCE for the session so every reader —
-        // the settings write path and the integration `${VAR}` resolver — holds
-        // the same store. A fixture asking for the in-memory one gets a banner
-        // with it, because a credential field that saves nothing must say so.
-        // `None` on the platform keychain, which is what `FrontendSession`
-        // binds for itself and what every in-process test fixture overrides.
-        // Binding it here too would take that override away from the fixtures.
+        // The secrets setting, read ONCE for the session: every store below
+        // derives from it, so a fixture session over a temp vault never files a
+        // secret — integration, device key, or share — in the login keychain.
+        // A fixture asking for the in-memory stores gets a banner with them,
+        // because a credential field that saves nothing must say so. On the
+        // platform keychain `session_secret_store` stays `None`, which is what
+        // `FrontendSession` binds for itself and what every in-process test
+        // fixture overrides.
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut session_secret_store: Option<Arc<dyn holon_secrets::KeychainStore>> = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let selected = holon_secrets::backend_from_env(
-                holon_secrets::INTEGRATION_SECRET_SERVICE,
-                &config_dir,
-            )?;
-            let store: Arc<dyn holon_secrets::KeychainStore> = selected.store.into();
-            if let Some(disclosure) = selected.disclosure {
+            let secrets = holon_secrets::SecretsBackend::from_env(&config_dir)?;
+            let store: Arc<dyn holon_secrets::KeychainStore> = secrets
+                .store(holon_secrets::INTEGRATION_SECRET_SERVICE)
+                .into();
+            if let Some(disclosure) = secrets.disclosure() {
                 self.resolve::<Arc<holon_conditions::ConditionBus>>().emit(
                     holon_conditions::Condition {
                         subject: "secrets".to_string(),
                         reason: holon_conditions::ConditionKind::SecretsHeldInMemory {
-                            why: disclosure.headline,
-                            seed_path: disclosure.seed_path,
+                            why: disclosure.headline.clone(),
+                            seed_path: disclosure.seed_path.clone(),
                         },
                     },
                 );
@@ -186,16 +186,27 @@ impl FrontendInjectorExt for Injector {
             self.provide::<dyn holon_secrets::KeychainStore>(Provider::root(move |_| {
                 store.clone()
             }));
-            // Same rule as the integration store, so a fixture session over a
-            // temp vault never mints its device key into the login keychain.
-            // The in-memory choice is already disclosed by the banner above.
             let device_store: Arc<dyn holon_secrets::KeychainStore> =
-                holon_secrets::backend_from_env(holon_secrets::DEVICE_KEY_SERVICE, &config_dir)?
-                    .store
-                    .into();
+                secrets.store(holon_secrets::DEVICE_KEY_SERVICE).into();
             self.provide::<holon_secrets::DeviceKeychain>(Provider::root(move |_| {
                 Shared::new(holon_secrets::DeviceKeychain(device_store.clone()))
             }));
+            let share_credentials = Shared::new(
+                holon_loro::share_credentials::ShareCredentials::with_stores(
+                    secrets
+                        .store(holon_loro::share_credentials::SHARE_CAPABILITY_SERVICE)
+                        .into(),
+                    holon_loro::owner_identity::OwnerCustody::with_keychain(
+                        secrets
+                            .store(holon_loro::owner_identity::OWNER_KEYCHAIN_SERVICE)
+                            .into(),
+                        holon_loro::owner_identity::FOUNDING_DEVICE_ACCOUNT,
+                    ),
+                ),
+            );
+            self.provide::<holon_loro::share_credentials::ShareCredentials>(Provider::root(
+                move |_| share_credentials.clone(),
+            ));
         }
 
         // ThemeRegistry + PreferenceDefs

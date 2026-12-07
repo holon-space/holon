@@ -178,6 +178,10 @@ const DEFAULT_ENROLLMENT_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 /// quietly joining.
 const DEFAULT_SHARE_MAX_PEERS: usize = 8;
 
+/// A share credential call still running after this long is waiting on the
+/// keychain, which otherwise answers at once.
+const KEYCHAIN_SLOW: Duration = Duration::from_secs(2);
+
 /// Stable id (bare, no `block:` prefix) of the recipient-side **"Shared with
 /// me" root** — the dedicated home for accepted shares (ADR 0028 H7). A single
 /// well-known id makes the root idempotent to ensure: every accept resolves the
@@ -1431,12 +1435,13 @@ impl LoroShareBackend {
         capability: &CapabilitySecret,
         expires_at: ExpiryTime,
     ) -> Result<SharedRoster> {
-        self.credentials
-            .store_capability(shared_tree_id, capability)
-            .map_err(|e| err(format!("{e:#}")))?;
+        let (id, filed) = (shared_tree_id.to_string(), capability.clone());
         let owner = self
-            .credentials
-            .owner_key(&self.degraded_bus)
+            .with_credentials(shared_tree_id, move |credentials, bus| {
+                credentials.store_capability(&id, &filed)?;
+                credentials.owner_key(bus)
+            })
+            .await
             .map_err(|e| err(format!("{e:#}")))?;
         let roster = ShareRoster::new(
             shared_tree_id,
@@ -1458,13 +1463,12 @@ impl LoroShareBackend {
     /// Every failure is loud. A share whose capability or sidecar is gone must
     /// not be advertised at all — advertising it un-gated is the hole.
     async fn rehydrate_roster(&self, shared_tree_id: &SharedTreeId) -> Result<SharedRoster> {
-        let capability = self
-            .credentials
-            .load_capability(shared_tree_id)
-            .map_err(|e| err(format!("{e:#}")))?;
-        let owner = self
-            .credentials
-            .owner_key(&self.degraded_bus)
+        let id = shared_tree_id.to_string();
+        let (capability, owner) = self
+            .with_credentials(shared_tree_id, move |credentials, bus| {
+                Ok((credentials.load_capability(&id)?, credentials.owner_key(bus)?))
+            })
+            .await
             .map_err(|e| err(format!("{e:#}")))?;
         let body = RosterSidecar::load(
             self.snapshot_store.shares_dir(),
@@ -1501,8 +1505,8 @@ impl LoroShareBackend {
             )));
         };
         let owner = self
-            .credentials
-            .owner_key(&self.degraded_bus)
+            .with_credentials(shared_tree_id, |credentials, bus| credentials.owner_key(bus))
+            .await
             .map_err(|e| err(format!("{e:#}")))?;
         let guard = roster.lock().await;
         self.write_roster_sidecar(&guard, &owner).map_err(|e| {
@@ -1649,9 +1653,12 @@ impl LoroShareBackend {
         // outbound round proves our own membership. A share whose capability
         // is gone cannot dial at all — the alternative would be an un-enrolled
         // dial that only works against a peer that gates nobody.
+        let id = shared_tree_id.to_string();
         let capability = self
-            .credentials
-            .load_capability(shared_tree_id)
+            .with_credentials(shared_tree_id, move |credentials, _| {
+                credentials.load_capability(&id)
+            })
+            .await
             .map_err(|e| err(format!("cannot sync share {shared_tree_id}: {e:#}")))?;
         let alpn_bytes = make_alpn(ALPN_PREFIX, shared_tree_id);
         let advertiser_ep = identity.advertiser().endpoint_for(shared_tree_id).await;
@@ -1740,6 +1747,36 @@ impl LoroShareBackend {
             .expect("a test backend has a device identity")
             .advertiser()
             .clone()
+    }
+
+    /// One share credential call, run off the async worker: the keychain
+    /// answers synchronously and can wait on an access prompt for any length
+    /// of time. A call still running after [`KEYCHAIN_SLOW`] is disclosed on
+    /// `share` until it returns; it is never cut short into an answer.
+    async fn with_credentials<T: Send + 'static>(
+        &self,
+        share: &str,
+        call: impl FnOnce(&ShareCredentials, &ConditionBus) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let credentials = self.credentials.clone();
+        let bus = self.degraded_bus.clone();
+        let mut running = tokio::task::spawn_blocking(move || call(&credentials, &bus));
+        let joined = match timeout(KEYCHAIN_SLOW, &mut running).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                self.degraded_bus.emit(Condition {
+                    subject: share.to_string(),
+                    reason: ConditionKind::ShareWaitingOnKeychain,
+                });
+                let joined = running.await;
+                self.degraded_bus.clear(&ConditionKey {
+                    subject: share.to_string(),
+                    kind: ConditionKind::SHARE_WAITING_ON_KEYCHAIN,
+                });
+                joined
+            }
+        };
+        joined.expect("a share keychain call panicked")
     }
 
     /// This device's identity, or the one error a network leg returns
@@ -2987,9 +3024,12 @@ impl LoroShareBackend {
         // ticket ever issued for it is now inert — this device can no longer
         // build the roster a holder would prove itself against, and cannot
         // prove itself to anyone else either.
-        self.credentials
-            .forget_capability(&shared_tree_id)
-            .map_err(|e| err(format!("revoke the capability for {shared_tree_id}: {e:#}")))?;
+        let id = shared_tree_id.to_string();
+        self.with_credentials(&shared_tree_id, move |credentials, _| {
+            credentials.forget_capability(&id)
+        })
+        .await
+        .map_err(|e| err(format!("revoke the capability for {shared_tree_id}: {e:#}")))?;
 
         if let Some(reason) = disclosure {
             self.degraded_bus.emit(Condition {

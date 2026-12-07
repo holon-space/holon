@@ -471,6 +471,12 @@ pub enum ConditionKind {
     /// ends when a recovery-code surface exists and the user has seen a
     /// freshly rotated code.
     OwnerRecoveryCodeNotShown,
+    /// A share's secret read or write is blocked on the OS keychain, which is
+    /// usually waiting for the user to answer an access prompt; the share
+    /// operation waits with it. `subject` carries the shared tree id.
+    ///
+    /// All-clear: the keychain call returning.
+    ShareWaitingOnKeychain,
     /// A shared doc loaded from disk or a peer holds the mount of another
     /// share, which v1 forbids (ADR 0028 A7): it was saved before
     /// `share_subtree` refused nesting, or came from an older peer. Holon does
@@ -899,6 +905,7 @@ impl ConditionKind {
     pub const PEER_UPDATE_REFUSED: &'static str = "peer-update-refused";
     pub const SYNC_PROTOCOL_MISMATCH: &'static str = "sync-protocol-mismatch";
     pub const OWNER_RECOVERY_CODE_NOT_SHOWN: &'static str = "owner-recovery-code-not-shown";
+    pub const SHARE_WAITING_ON_KEYCHAIN: &'static str = "share-waiting-on-keychain";
     pub const NESTED_SHARE_LOADED: &'static str = "nested-share-loaded";
     pub const DUPLICATE_MOUNT: &'static str = "duplicate-mount";
     pub const WATCH_VIEWS_REBUILDING: &'static str = "watch-views-rebuilding";
@@ -1003,6 +1010,7 @@ impl ConditionKind {
             Self::PeerUpdateRefused { .. } => Self::PEER_UPDATE_REFUSED,
             Self::SyncProtocolMismatch { .. } => Self::SYNC_PROTOCOL_MISMATCH,
             Self::OwnerRecoveryCodeNotShown => Self::OWNER_RECOVERY_CODE_NOT_SHOWN,
+            Self::ShareWaitingOnKeychain => Self::SHARE_WAITING_ON_KEYCHAIN,
             Self::NestedShareLoaded { .. } => Self::NESTED_SHARE_LOADED,
             Self::DuplicateMount { .. } => Self::DUPLICATE_MOUNT,
             Self::WatchViewsRebuilding => Self::WATCH_VIEWS_REBUILDING,

@@ -271,12 +271,60 @@ pub const BACKEND_UNSAFE_ACK: &str = "i-know-secrets-will-not-persist";
 /// the "Stored in the keychain" row unverified.
 pub const BACKEND_SEED_ENV: &str = "HOLON_SECRETS_MEMORY_SEED";
 
-/// The backend a boot must use, and what it must say about it.
-pub struct SelectedBackend {
-    pub store: Box<dyn KeychainStore>,
+/// The session's secrets setting, read ONCE at the boot boundary.
+///
+/// Every store a session holds — integration secrets, the device key, the
+/// share capability, the owner key — derives from this one value, so no store
+/// can follow a different setting than the rest.
+#[derive(Debug)]
+pub enum SecretsBackend {
+    /// The machine's keychain (the default).
+    Platform,
+    /// Throwaway in-memory stores, one per service, disclosed to the user.
+    Memory {
+        disclosure: MemoryDisclosure,
+        /// Fixture secrets for the integration store, already parsed.
+        seed: Vec<(String, Vec<u8>)>,
+    },
+}
+
+impl SecretsBackend {
+    /// The setting this process was started with.
+    pub fn from_env(config_dir: &std::path::Path) -> Result<Self> {
+        let seed = std::env::var_os(BACKEND_SEED_ENV).map(std::path::PathBuf::from);
+        select_backend(
+            config_dir,
+            std::env::var(BACKEND_ENV).ok().as_deref(),
+            std::env::var(BACKEND_UNSAFE_ENV).ok().as_deref(),
+            seed.as_deref(),
+        )
+    }
+
+    /// The store for `service`. Under the in-memory setting each call makes a
+    /// fresh store, so a caller binds the one it gets for the whole session.
+    /// The seed lands only in the integration store: it names integration
+    /// accounts ([`secret_account`]).
+    pub fn store(&self, service: &str) -> Box<dyn KeychainStore> {
+        match self {
+            Self::Platform => platform_keychain(service),
+            Self::Memory { seed, .. } => {
+                let store = InMemoryKeychainStore::new();
+                if service == INTEGRATION_SECRET_SERVICE {
+                    store.entries.lock().unwrap().extend(seed.iter().cloned());
+                }
+                Box::new(store)
+            }
+        }
+    }
+
     /// What a degraded-mode banner shows. `None` for the platform keychain,
-    /// which is the undegraded case and needs no banner.
-    pub disclosure: Option<MemoryDisclosure>,
+    /// which is the undegraded case.
+    pub fn disclosure(&self) -> Option<&MemoryDisclosure> {
+        match self {
+            Self::Platform => None,
+            Self::Memory { disclosure, .. } => Some(disclosure),
+        }
+    }
 }
 
 /// What the in-memory backend owes the user, split by how it must be READ.
@@ -302,37 +350,6 @@ impl MemoryDisclosure {
         self.headline.contains(needle)
             || self.seed_path.as_ref().is_some_and(|p| p.contains(needle))
     }
-}
-
-/// The backend for this process: the platform keychain, or the in-memory one
-/// when [`BACKEND_ENV`] asks for it AND the request is admissible.
-///
-/// The in-memory backend exists so a session driving a RUNNING binary — a
-/// dogfood pass, an end-to-end fixture — can exercise the keychain half of the
-/// credential path. Before it existed there was no safe way to do that: the
-/// only injectable store was reachable in-process, so anything driving the
-/// built app either skipped those flows or wrote into the developer's real
-/// login keychain.
-///
-/// Two things keep it out of a real install. It is admitted only when
-/// `config_dir` is under the system temp directory or the caller sets
-/// [`BACKEND_UNSAFE_ENV`] to [`BACKEND_UNSAFE_ACK`]; and when it IS admitted
-/// the caller gets a `disclosure` it must show, because "your credentials are
-/// not being saved" is precisely the fact a user must not have to infer.
-///
-/// An inadmissible or misspelled request is an `Err`, never a quiet fall back
-/// to the platform keychain: a fixture that believed it was isolated and was
-/// silently writing to the login keychain is the outcome this whole seam
-/// exists to prevent.
-pub fn backend_from_env(service: &str, config_dir: &std::path::Path) -> Result<SelectedBackend> {
-    let seed = std::env::var_os(BACKEND_SEED_ENV).map(std::path::PathBuf::from);
-    select_backend(
-        service,
-        config_dir,
-        std::env::var(BACKEND_ENV).ok().as_deref(),
-        std::env::var(BACKEND_UNSAFE_ENV).ok().as_deref(),
-        seed.as_deref(),
-    )
 }
 
 /// The (account, secret) pairs a seed file names, in file order.
@@ -396,15 +413,6 @@ pub fn parse_seed_file(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>>
     Ok(pairs)
 }
 
-/// Pre-load `store` from a seed file, returning how many entries were planted.
-fn seed_store(store: &dyn KeychainStore, path: &std::path::Path) -> Result<usize> {
-    let pairs = parse_seed_file(path)?;
-    for (account, secret) in &pairs {
-        store.store(account, secret)?;
-    }
-    Ok(pairs.len())
-}
-
 /// The directories a throwaway session may keep its config in, resolved.
 ///
 /// Three roots rather than one, because a machine spells its temp directory
@@ -462,18 +470,37 @@ fn is_throwaway(config_dir: &std::path::Path) -> bool {
         .any(|root| resolved.starts_with(root))
 }
 
-/// The rule [`backend_from_env`] applies, with the environment passed in.
+/// The setting [`SecretsBackend::from_env`] reads: the platform keychain, or
+/// the in-memory stores when [`BACKEND_ENV`] asks for them AND the request is
+/// admissible.
+///
+/// The in-memory backend exists so a session driving a RUNNING binary — a
+/// dogfood pass, an end-to-end fixture — can exercise the keychain half of the
+/// credential path. Before it existed there was no safe way to do that: the
+/// only injectable store was reachable in-process, so anything driving the
+/// built app either skipped those flows or wrote into the developer's real
+/// login keychain.
+///
+/// Two things keep it out of a real install. It is admitted only when
+/// `config_dir` is under the system temp directory or the caller sets
+/// [`BACKEND_UNSAFE_ENV`] to [`BACKEND_UNSAFE_ACK`]; and when it IS admitted
+/// the caller gets a `disclosure` it must show, because "your credentials are
+/// not being saved" is precisely the fact a user must not have to infer.
+///
+/// An inadmissible or misspelled request is an `Err`, never a quiet fall back
+/// to the platform keychain: a fixture that believed it was isolated and was
+/// silently writing to the login keychain is the outcome this whole seam
+/// exists to prevent.
 ///
 /// Separate so the rule is testable without mutating process-global state —
 /// `set_var` is unsafe and would make these cases order-dependent on each
 /// other.
 pub fn select_backend(
-    service: &str,
     config_dir: &std::path::Path,
     requested: Option<&str>,
     acknowledgement: Option<&str>,
     seed: Option<&std::path::Path>,
-) -> Result<SelectedBackend> {
+) -> Result<SecretsBackend> {
     match requested.unwrap_or_default().trim() {
         "" | "platform" => {
             // The one path by which a fixture value could reach a real
@@ -485,10 +512,7 @@ pub fn select_backend(
                  fixture secrets there would leave them in the login keychain after it exits. Set \
                  {BACKEND_ENV}=memory to seed a throwaway store, or unset {BACKEND_SEED_ENV}."
             );
-            Ok(SelectedBackend {
-                store: platform_keychain(service),
-                disclosure: None,
-            })
+            Ok(SecretsBackend::Platform)
         }
         "memory" => {
             let acknowledged = acknowledgement == Some(BACKEND_UNSAFE_ACK);
@@ -506,7 +530,6 @@ pub fn select_backend(
                     .map(|r| r.display().to_string())
                     .collect::<Vec<_>>()
             );
-            let store: Box<dyn KeychainStore> = Box::new(InMemoryKeychainStore::new());
             let mut disclosure = format!(
                 "Secrets are held in memory for this session ({BACKEND_ENV}=memory). Nothing you \
                  type into a credential field is saved, and every stored secret is gone when \
@@ -518,8 +541,10 @@ pub fn select_backend(
             // PATH leaves the sentence and travels on its own, so a cap on the
             // prose cannot eat the file name.
             let mut seed_path = None;
+            let mut pairs = Vec::new();
             if let Some(path) = seed {
-                let planted = seed_store(store.as_ref(), path)?;
+                pairs = parse_seed_file(path)?;
+                let planted = pairs.len();
                 let plural = if planted == 1 { "" } else { "s" };
                 let verb = if planted == 1 { "was" } else { "were" };
                 disclosure.push_str(&format!(
@@ -529,12 +554,12 @@ pub fn select_backend(
                 ));
                 seed_path = Some(path.display().to_string());
             }
-            Ok(SelectedBackend {
-                store,
-                disclosure: Some(MemoryDisclosure {
+            Ok(SecretsBackend::Memory {
+                disclosure: MemoryDisclosure {
                     headline: disclosure,
                     seed_path,
-                }),
+                },
+                seed: pairs,
             })
         }
         other => anyhow::bail!(
@@ -646,17 +671,18 @@ mod tests {
     #[test]
     fn a_temp_config_dir_may_hold_secrets_in_memory_and_must_say_so() {
         let dir = std::env::temp_dir().join("holon-secrets-selection-case");
-        let selected = select_backend(INTEGRATION_SECRET_SERVICE, &dir, Some("memory"), None, None)
+        let selected = select_backend(&dir, Some("memory"), None, None)
             .expect("a throwaway config dir admits the in-memory backend");
 
-        selected.store.store("todoist_api_key", b"fixture").unwrap();
+        let store = selected.store(INTEGRATION_SECRET_SERVICE);
+        store.store("todoist_api_key", b"fixture").unwrap();
         assert_eq!(
-            selected.store.load("todoist_api_key").unwrap().unwrap(),
+            store.load("todoist_api_key").unwrap().unwrap(),
             b"fixture",
             "the backend must actually work, or it exercises nothing"
         );
         let disclosure = selected
-            .disclosure
+            .disclosure()
             .expect("a session that saves no secret must say so — that is the whole condition");
         assert!(
             disclosure.contains("memory") && disclosure.contains("gone when Holon exits"),
@@ -691,7 +717,7 @@ mod tests {
         ];
         for (what, dir) in forms {
             let selected =
-                select_backend(INTEGRATION_SECRET_SERVICE, &dir, Some("memory"), None, None);
+                select_backend(&dir, Some("memory"), None, None);
             assert!(
                 selected.is_ok(),
                 "{what} names a throwaway directory ({}) and must be admitted; got {:?}",
@@ -712,7 +738,7 @@ mod tests {
             "precondition: this rung is about a path with no directory behind it"
         );
         assert!(
-            select_backend(INTEGRATION_SECRET_SERVICE, &dir, Some("memory"), None, None).is_ok(),
+            select_backend(&dir, Some("memory"), None, None).is_ok(),
             "a config dir the boot is about to create must be judged by where it IS, not by \
              whether it exists yet"
         );
@@ -725,7 +751,6 @@ mod tests {
     fn a_sibling_of_a_throwaway_root_is_not_throwaway() {
         assert!(
             select_backend(
-                INTEGRATION_SECRET_SERVICE,
                 std::path::Path::new("/tmpfoo/holon"),
                 Some("memory"),
                 None,
@@ -743,7 +768,6 @@ mod tests {
     #[test]
     fn a_real_config_dir_refuses_the_in_memory_backend() {
         let err = select_backend(
-            INTEGRATION_SECRET_SERVICE,
             std::path::Path::new("/Users/someone/.config/holon"),
             Some("memory"),
             None,
@@ -762,14 +786,13 @@ mod tests {
     #[test]
     fn an_explicit_acknowledgement_admits_any_config_dir() {
         let selected = select_backend(
-            INTEGRATION_SECRET_SERVICE,
             std::path::Path::new("/Users/someone/.config/holon"),
             Some("memory"),
             Some(BACKEND_UNSAFE_ACK),
             None,
         )
         .expect("the acknowledgement is the documented escape");
-        assert!(selected.disclosure.is_some(), "and it still discloses");
+        assert!(selected.disclosure().is_some(), "and it still discloses");
     }
 
     /// A near-miss acknowledgement is a refusal.
@@ -779,7 +802,6 @@ mod tests {
     fn a_near_miss_acknowledgement_is_not_one() {
         assert!(
             select_backend(
-                INTEGRATION_SECRET_SERVICE,
                 std::path::Path::new("/Users/someone/.config/holon"),
                 Some("memory"),
                 Some("1"),
@@ -805,7 +827,6 @@ mod tests {
         .unwrap();
 
         let selected = select_backend(
-            INTEGRATION_SECRET_SERVICE,
             &dir,
             Some("memory"),
             None,
@@ -815,7 +836,7 @@ mod tests {
 
         assert_eq!(
             selected
-                .store
+                .store(INTEGRATION_SECRET_SERVICE)
                 .load(&secret_account("todoist.api_key"))
                 .unwrap()
                 .unwrap(),
@@ -824,13 +845,21 @@ mod tests {
         );
         assert_eq!(
             selected
-                .store
+                .store(INTEGRATION_SECRET_SERVICE)
                 .load(&secret_account("SHOPPING_LIST_URL"))
                 .unwrap()
                 .unwrap(),
             b"fixture-b"
         );
-        let disclosure = selected.disclosure.expect("still disclosed");
+        assert!(
+            selected
+                .store(DEVICE_KEY_SERVICE)
+                .load(&secret_account("todoist.api_key"))
+                .unwrap()
+                .is_none(),
+            "the seed names integration accounts, so no other service's store holds it"
+        );
+        let disclosure = selected.disclosure().expect("still disclosed");
         assert!(
             disclosure.contains("2 seeded fixture secrets"),
             "the banner says how many were planted; got {disclosure:?}"
@@ -885,7 +914,6 @@ mod tests {
         std::fs::write(&seed, "TODOIST_API_KEY = 12345\n").unwrap();
 
         let err = select_backend(
-            INTEGRATION_SECRET_SERVICE,
             &dir,
             Some("memory"),
             None,
@@ -912,7 +940,6 @@ mod tests {
 
         for requested in [None, Some("platform")] {
             let err = select_backend(
-                INTEGRATION_SECRET_SERVICE,
                 &dir,
                 requested,
                 None,
@@ -933,7 +960,6 @@ mod tests {
     #[test]
     fn an_unknown_backend_name_is_refused_rather_than_guessed() {
         let err = select_backend(
-            INTEGRATION_SECRET_SERVICE,
             std::path::Path::new("/tmp"),
             Some("keyring"),
             None,

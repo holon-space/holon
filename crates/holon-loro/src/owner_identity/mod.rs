@@ -201,14 +201,6 @@ pub struct OwnerCustody {
 }
 
 impl OwnerCustody {
-    /// Custody over the founding-device account with the platform keychain.
-    pub fn founding_device() -> Self {
-        Self {
-            keychain: holon_secrets::platform_keychain(OWNER_KEYCHAIN_SERVICE).into(),
-            account: FOUNDING_DEVICE_ACCOUNT.to_string(),
-        }
-    }
-
     /// Custody over an explicit keychain + account (tests / non-default
     /// fleets).
     pub fn with_keychain(

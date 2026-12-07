@@ -405,6 +405,11 @@ impl ConditionKind {
                  it is shared again",
             ),
 
+            Self::ShareWaitingOnKeychain => ConditionDetail::prose(format!(
+                "share {subject} is waiting to read its secrets from the keychain; answer the \
+                 keychain prompt to let it continue"
+            )),
+
             Self::NestedShareLoaded { mount } => ConditionDetail::prose(format!(
                 "shared tree {subject} contains another share (mount {mount}). Holon does not \
                  support a share inside a share, so pages in it may not resolve. To fix it, \

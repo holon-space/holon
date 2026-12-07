@@ -665,9 +665,6 @@ fn register_subtree_share(injector: &Injector) {
         Shared::new(Arc::new(SharedTreeSyncManager::new()))
     }));
     injector.provide::<Arc<IdentitySlot>>(Provider::root(|_| Shared::new(IdentitySlot::loading())));
-    // The platform default refuses in a process that never granted the
-    // keychain, so a harness that forgets to inject never reaches the login
-    // one.
     injector.provide::<Arc<DeviceKeyNet>>(Provider::root(|resolver| {
         let config = resolver.resolve::<LoroConfig>();
         let bus = resolver.resolve::<Arc<holon_conditions::condition_bus::ConditionBus>>();
@@ -676,10 +673,18 @@ fn register_subtree_share(injector: &Injector) {
             &config.storage_dir,
             holon_loro::device_key_custody::remove_legacy_key_files(&config.storage_dir),
         );
-        let keychain = match resolver.optional_resolve::<holon_secrets::DeviceKeychain>() {
-            Some(injected) => injected.0.clone(),
-            None => holon_secrets::platform_keychain(holon_secrets::DEVICE_KEY_SERVICE).into(),
-        };
+        // Required: the composition root binds it from the session's secrets
+        // setting, and a default here would be a second, unconfigured choice.
+        let keychain = resolver
+            .try_resolve::<holon_secrets::DeviceKeychain>()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "[LoroModule] the device-key net needs a `DeviceKeychain` bound from the \
+                     session's secrets setting: {e}"
+                )
+            })
+            .0
+            .clone();
         Shared::new(Arc::new(DeviceKeyNet::start(
             holon_loro::device_key_custody::DeviceKeyCustody::for_storage_dir(
                 keychain,
@@ -741,23 +746,15 @@ fn register_subtree_share(injector: &Injector) {
         // `LoroShareBackend::new_with_sql` returns `Arc<Self>` because its
         // internal `self_weak` is populated via `Arc::new_cyclic` — the
         // Arc has to exist to carry the Weak. Callers store the Arc as-is.
-        // Share secrets go to the OS keychain: the per-share capability that
-        // gates the advertiser's roster, and the owner key that signs the
-        // roster sidecar. Both are minted lazily on the first share.
-        //
-        // Injectable, because a harness driving the share transitions needs
-        // custody that OUTLIVES one session without being the developer's
-        // login keychain. The platform default refuses every operation in a
-        // process that never granted the keychain, so a harness that forgets
-        // to inject stops loudly instead of filing fixture secrets on the
-        // developer's machine.
-        let credentials = match resolver
-            .optional_resolve_async::<holon_loro::share_credentials::ShareCredentials>()
-            .await
-        {
-            Some(injected) => injected,
-            None => Arc::new(holon_loro::share_credentials::ShareCredentials::platform()),
-        };
+        // The share secrets — the per-share capability that gates the
+        // advertiser's roster, and the owner key that signs the roster
+        // sidecar — live in the store the session's secrets setting chose.
+        // Required: the composition root binds them, so an unbound container
+        // is a wiring fault, never a reason to pick a keychain here.
+        let credentials = holon_core::resolve_bound_async::<
+            holon_loro::share_credentials::ShareCredentials,
+        >(&resolver, "[LoroModule] share backend credentials")
+        .await;
 
         // The write-tier authority for imported blocks. The share projection
         // legs write straight to `sql_ops`, bypassing the dispatcher's

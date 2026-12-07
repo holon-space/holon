@@ -4,7 +4,7 @@ date: 2026-12-07
 gap: ENVIRONMENT
 secondary: null
 model: none
-status: OPEN
+status: FIXED
 summary: >-
   `tree.share_subtree` in a built binary with `HOLON_SECRETS_BACKEND=memory`
   hangs with no sign: the share credentials ignore the secrets setting, go to
@@ -44,10 +44,15 @@ continue (#1704). Card #1668.
   keystone; only its wiring differs.
 
 ## Remedy
-- Bind `ShareCredentials` in the holon-app wiring from the session's secrets
-  choice; the share backend resolves it as required (no platform fallback).
-- Run every share credential call off the async worker, and raise a condition
-  when it waits on the keychain longer than `KEYCHAIN_SLOW`.
+- The secrets setting is read once at boot into `holon_secrets::SecretsBackend`;
+  the holon-app wiring derives every store from it: integration secrets, the
+  device key, and `ShareCredentials` (capability store and owner key).
+- The Loro module resolves `ShareCredentials` and `DeviceKeychain` as required
+  bindings; `ShareCredentials::platform()` and
+  `OwnerCustody::founding_device()` are gone.
+- Every share credential call runs off the async worker, and a call that waits
+  on the keychain longer than `KEYCHAIN_SLOW` raises
+  `share-waiting-on-keychain` until it returns.
 - Pins: crates/holon-app/tests/in_memory_secret_backend_boot.rs (boot through
   the setting without an injected store; a blocking store for the wait).
 - The keystone keeps injecting its credentials: its restarts need custody that

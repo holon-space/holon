@@ -688,16 +688,35 @@ fn a_share_under_the_platform_setting_is_refused_by_name_in_a_test_process() {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// How the user answers the held keychain's access prompt.
+#[derive(Clone, Copy, Debug)]
+enum PromptAnswer {
+    Allow,
+    Deny,
+}
+
 /// A keychain whose `load` blocks until the test releases it: what an OS
-/// keychain does while its access prompt is unanswered.
-#[derive(Default)]
+/// keychain does while its access prompt is unanswered. Released, it answers
+/// as `answer` says.
 struct HeldKeychain {
+    answer: PromptAnswer,
     entries: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
     released: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
 }
 
+const PROMPT_DENIED: &str = "the user denied the keychain access prompt";
+
 impl HeldKeychain {
+    fn new(answer: PromptAnswer) -> Self {
+        Self {
+            answer,
+            entries: Default::default(),
+            released: Default::default(),
+            wake: Default::default(),
+        }
+    }
+
     fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.wake.notify_all();
@@ -730,7 +749,10 @@ impl holon_secrets::KeychainStore for HeldKeychain {
         while !*released {
             released = self.wake.wait(released).unwrap();
         }
-        Ok(self.entries.lock().unwrap().get(account).cloned())
+        match self.answer {
+            PromptAnswer::Allow => Ok(self.entries.lock().unwrap().get(account).cloned()),
+            PromptAnswer::Deny => anyhow::bail!("{PROMPT_DENIED} for account {account:?}"),
+        }
     }
     fn delete(&self, account: &str) -> anyhow::Result<()> {
         self.entries.lock().unwrap().remove(account);
@@ -741,7 +763,9 @@ impl holon_secrets::KeychainStore for HeldKeychain {
 const SHARE_WAITING_ON_KEYCHAIN: &str = "share-waiting-on-keychain";
 
 /// A share whose keychain read waits on an unanswered prompt says so, leaves
-/// the runtime free for other work, and returns once the prompt is answered.
+/// the runtime free for other work, and returns once the prompt is answered:
+/// Ok when the user allows it, the keychain's own named error when they deny
+/// it. Either way the wait's condition is cleared.
 ///
 /// This case injects its share credentials on purpose: the blocking it needs
 /// is the OS keychain's behaviour under an access prompt, which a test process
@@ -752,11 +776,21 @@ const SHARE_WAITING_ON_KEYCHAIN: &str = "share-waiting-on-keychain";
 /// observable as a stall when no second worker hides it.
 #[test]
 fn a_share_waiting_on_the_keychain_says_so_and_leaves_the_runtime_running() {
+    held_share(PromptAnswer::Allow);
+}
+
+/// The denied twin of the case above: the clear must not hide the error.
+#[test]
+fn a_denied_keychain_prompt_clears_the_wait_and_fails_the_share_by_name() {
+    held_share(PromptAnswer::Deny);
+}
+
+fn held_share(answer: PromptAnswer) {
     // SAFETY: one process per test, set before the session boots.
     unsafe { std::env::set_var(holon_secrets::BACKEND_ENV, "memory") };
     let dir = tempfile::tempdir().expect("tempdir");
     write_share_page(dir.path(), "p1668-held", "Held");
-    let held = Arc::new(HeldKeychain::default());
+    let held = Arc::new(HeldKeychain::new(answer));
 
     let session_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -781,7 +815,7 @@ fn a_share_waiting_on_the_keychain_says_so_and_leaves_the_runtime_running() {
                 holon_loro::owner_identity::OwnerCustody::with_keychain(store, "owner/p1668-held"),
             ),
         );
-        injector.provide::<holon_loro::share_credentials::ShareCredentials>(
+        injector.override_provider::<holon_loro::share_credentials::ShareCredentials>(
             fluxdi::Provider::root(move |_| credentials.clone()),
         );
     }));
@@ -813,7 +847,7 @@ fn a_share_waiting_on_the_keychain_says_so_and_leaves_the_runtime_running() {
     let (pong_tx, pong_rx) = tokio::sync::oneshot::channel();
     // A pong after the deadline finds the receiver gone; that late send is the
     // stall the assertion below reports, so its result is not checked here.
-    session_rt.spawn(async move { drop(pong_tx.send(())) });
+    session_rt.spawn(async move { pong_tx.send(()).unwrap_or(()) });
     let runtime_free = watch_rt
         .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), pong_rx).await })
         .is_ok();
@@ -832,7 +866,22 @@ fn a_share_waiting_on_the_keychain_says_so_and_leaves_the_runtime_running() {
     let outcome = returned.unwrap_or_else(|_| {
         panic!("the share must return once the keychain answers ({SHARE_CASE_HANG_GUARD:?})")
     });
-    outcome.unwrap_or_else(|e| panic!("the released share must succeed: {e:#}"));
+    match (answer, outcome) {
+        (PromptAnswer::Allow, outcome) => {
+            outcome.unwrap_or_else(|e| panic!("the allowed share must succeed: {e:#}"));
+        }
+        (PromptAnswer::Deny, Ok(_)) => {
+            panic!("a share whose keychain read was denied cannot have succeeded")
+        }
+        (PromptAnswer::Deny, Err(e)) => {
+            let msg = format!("{e:#}");
+            assert!(
+                msg.contains(PROMPT_DENIED) && msg.contains("owner/p1668-held"),
+                "the denied read must reach the op result as the keychain's own error, naming the \
+                 account; got {msg}"
+            );
+        }
+    }
     assert!(
         boot.bus
             .current()

@@ -7667,6 +7667,25 @@ pub(crate) mod engine_harness {
                     Arc::new(holon_core::NoReadOnlyDocuments)
                         as Arc<dyn holon_core::WriteTierAuthority>
                 }));
+                // The Loro module requires the secrets stores the app wiring
+                // binds from its setting; this engine has no app wiring.
+                let secrets: Arc<dyn holon_secrets::KeychainStore> =
+                    Arc::new(holon_secrets::InMemoryKeychainStore::new());
+                let credentials = Arc::new(
+                    holon_loro::share_credentials::ShareCredentials::with_stores(
+                        secrets.clone(),
+                        holon_loro::owner_identity::OwnerCustody::with_keychain(
+                            secrets.clone(),
+                            holon_loro::owner_identity::FOUNDING_DEVICE_ACCOUNT,
+                        ),
+                    ),
+                );
+                injector.provide::<holon_loro::share_credentials::ShareCredentials>(
+                    Provider::root(move |_| credentials.clone()),
+                );
+                injector.provide::<holon_secrets::DeviceKeychain>(Provider::root(move |_| {
+                    Arc::new(holon_secrets::DeviceKeychain(secrets.clone()))
+                }));
                 holon_loro_wiring::EventInfraModule
                     .configure(injector)
                     .map_err(|e| anyhow::anyhow!("configure EventInfraModule: {e}"))?;

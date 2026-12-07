@@ -833,13 +833,14 @@ pub(crate) fn install_headless_render_interpreter(
 /// Keyed rather than fresh, because a share flow's custody outlives one session
 /// — a reboot over the same directory must find the owner key its predecessor
 /// minted — and keyed by DIRECTORY rather than process-globally, because the
-/// two-instance harness's owner and receiver are two devices. Without it the
-/// module falls back to the platform store, which a test binary is refused.
+/// two-instance harness's owner and receiver are two devices. The secrets
+/// setting cannot give that: its in-memory stores are fresh per boot, so a
+/// reboot would read as a lost keychain.
 fn install_test_share_credentials(injector: &fluxdi::Injector, namespace: &std::path::Path) {
     let credentials = Arc::new(holon_loro::share_credentials::ShareCredentials::in_memory(
         &namespace.to_string_lossy(),
     ));
-    injector.provide::<holon_loro::share_credentials::ShareCredentials>(fluxdi::Provider::root(
+    injector.override_provider::<holon_loro::share_credentials::ShareCredentials>(fluxdi::Provider::root(
         move |_| credentials.clone(),
     ));
     let device_store: Arc<dyn holon_secrets::KeychainStore> =
