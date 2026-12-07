@@ -4,7 +4,7 @@ date: 2026-12-07
 gap: COVERAGE
 secondary: null
 model: none
-status: OPEN
+status: PARTIAL
 summary: >-
   Undo after move_up, move_down or a drop under the same parent does nothing
   and reports nothing: the move never enters the undo journal.
@@ -36,7 +36,13 @@ operations (#1743). DragDropBlock never drew a drop under the source's own
 parent.
 
 ## Remedy
-Open in #1686: the move also reports its order as an `after_block_id` delta
-classed `HistoryOnly`; the keystone draws same-parent drag reorders and
-reaches UndoLastMutation after a structural op; a hand-authored case locks
-[same-parent drag, UndoLastMutation]. The chord leg lands with #1743.
+- Fixed in #1686: the move also reports its order as an `after_block_id`
+  delta classed `HistoryOnly`, so a same-parent reorder is one undo step.
+  `UndoLastMutation` got weight 100 right after a structural op, and a
+  hand-authored case locks [same-parent drag, UndoLastMutation].
+- Fixed in #1743: Alt+Up and Alt+Down dispatch the row's op through the
+  `tree_item` chrome, so the chord leg reaches the undo.
+- Open in #1744: let a drag drop a tree or outline row between any two
+  siblings (the gate-budget count of same-parent drag reorders was 0).
+- Open in #805: make MoveUp, MoveDown and DragDropBlock reachable in the
+  `full_headless` keystone.

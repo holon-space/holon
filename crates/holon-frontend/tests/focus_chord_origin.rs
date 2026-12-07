@@ -543,11 +543,18 @@ fn arb_row() -> impl Strategy<Value = RowSpec> {
         any::<bool>(),
         any::<bool>(),
     )
-        .prop_map(|(ops, chrome, inner_toggle, inner_drag)| RowSpec {
-            ops,
-            chrome,
-            inner_toggle,
-            inner_drag,
+        .prop_map(|(ops, mut chrome, inner_toggle, inner_drag)| {
+            // A block cannot embed itself: one `live_block` of the row at most.
+            let mut seen_live_block = false;
+            chrome.retain(|c| {
+                *c != Chrome::LiveBlock || !std::mem::replace(&mut seen_live_block, true)
+            });
+            RowSpec {
+                ops,
+                chrome,
+                inner_toggle,
+                inner_drag,
+            }
         })
 }
 

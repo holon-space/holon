@@ -16,9 +16,12 @@
 //! `PinBlock` (the only reference site reachable in the keystone that SURVIVES
 //! an undo, because pins push no undo snapshot).
 //!
-//! **The default is untouched.** Unset (the keystone, every gate, every land
-//! sweep) means multiplier 1 and byte-identical weights to before this module
-//! existed; [`tests::default_is_exactly_one`] pins that.
+//! **Unset, this module changes nothing.** Unset (the keystone, every gate,
+//! every land sweep) means multiplier 1; [`tests::default_is_exactly_one`]
+//! pins that. The default distribution still differs from the base weights
+//! above: `UndoLastMutation` takes its own weight 100 right after a transition
+//! that pushed an undo snapshot (`undo_last_mutation.rs` `weighted_generator`),
+//! whatever this knob says.
 //!
 //! A rate measured under `high` is a CONDITIONAL rate — "given a round trip
 //! occurs, how often is a reference left dangling" — and must be reported as

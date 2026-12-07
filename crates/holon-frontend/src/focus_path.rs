@@ -30,6 +30,9 @@ use crate::reactive_view_model::ReactiveViewModel;
 /// entry is the focused node, the first is the root.
 pub struct FocusPath {
     path: Vec<FocusPathEntry>,
+    /// The found entity's own nodes below the path end, by depth
+    /// (`own_levels`): where its chord bindings live under chrome.
+    own_below: Vec<Vec<Arc<ReactiveViewModel>>>,
 }
 
 struct FocusPathEntry {
@@ -38,11 +41,37 @@ struct FocusPathEntry {
 }
 
 impl FocusPath {
-    /// Walk the path backwards (from focused node toward root), checking
-    /// each ancestor for a handler. Returns the first matching `InputAction`.
+    /// `nodes` runs from the root to the node of `entity_id`; `children` is
+    /// the child source of the walker that found it.
+    fn new(
+        nodes: Vec<Arc<ReactiveViewModel>>,
+        entity_id: &EntityUri,
+        children: Children<'_>,
+    ) -> FocusPath {
+        let found = nodes.last().expect("a focus path ends at the found node");
+        let own_below = own_levels(found, entity_id, children);
+        let path = nodes
+            .into_iter()
+            .map(|node| {
+                let widget_name = node.widget_name();
+                FocusPathEntry { node, widget_name }
+            })
+            .collect();
+        FocusPath { path, own_below }
+    }
+
+    /// Handle at the focused node (chords from its own subtree), then walk
+    /// the ancestors toward the root. Returns the first matching `InputAction`.
     #[tracing::instrument(level = "debug", skip_all, fields(entity_id))]
     pub fn bubble_input(&self, entity_id: &EntityUri, input: &WidgetInput) -> Option<InputAction> {
-        for entry in self.path.iter().rev() {
+        let (found, ancestors) = self
+            .path
+            .split_last()
+            .expect("a focus path ends at the found node");
+        if let Some(action) = try_handle_found(&found.node, &self.own_below, entity_id, input) {
+            return Some(action);
+        }
+        for entry in ancestors.iter().rev() {
             if let Some(action) = try_handle(entry, entity_id, input) {
                 return Some(action);
             }
@@ -71,19 +100,17 @@ impl FocusPath {
 /// DFS through the tree, following `live_block` slot content transparently.
 /// Returns `None` if `entity_id` is not found.
 pub fn build_focus_path(root: &Arc<ReactiveViewModel>, entity_id: &EntityUri) -> Option<FocusPath> {
+    build_focus_path_by(root, entity_id, &collect_children)
+}
+
+fn build_focus_path_by(
+    root: &Arc<ReactiveViewModel>,
+    entity_id: &EntityUri,
+    children: Children<'_>,
+) -> Option<FocusPath> {
     let mut stack: Vec<Arc<ReactiveViewModel>> = Vec::new();
-    if dfs_find(root, entity_id, &mut stack) {
-        let path = stack
-            .into_iter()
-            .map(|node| {
-                let widget_name = node.widget_name();
-                FocusPathEntry { node, widget_name }
-            })
-            .collect();
-        Some(FocusPath { path })
-    } else {
-        None
-    }
+    dfs_find(root, entity_id, children, &mut stack)
+        .then(|| FocusPath::new(stack, entity_id, children))
 }
 
 /// DFS search returning the first node whose entity id matches `entity_id`.
@@ -97,7 +124,7 @@ pub fn find_node_by_id(
     entity_id: &EntityUri,
 ) -> Option<Arc<ReactiveViewModel>> {
     let mut stack: Vec<Arc<ReactiveViewModel>> = Vec::new();
-    if dfs_find(root, entity_id, &mut stack) {
+    if dfs_find(root, entity_id, &collect_children, &mut stack) {
         stack.pop()
     } else {
         None
@@ -183,7 +210,12 @@ pub fn find_click_intent_oneshot(
         entity_id: &EntityUri,
     ) -> Option<crate::operations::OperationIntent> {
         if resolve_entity_id(node).as_ref() == Some(entity_id) {
-            return node.click_intent();
+            let primary = holon_api::ClickModifiers::none();
+            let below = own_levels(node, entity_id, &collect_children);
+            let op = own_binding(node, &below, entity_id, &primary, &|ow| {
+                ow.descriptor.click_modifiers() == Some(primary)
+            })?;
+            return crate::operations::click_intent_for(std::slice::from_ref(&op), primary);
         }
         for child in collect_children(node) {
             if let Some(intent) = walk(&child, entity_id) {
@@ -611,19 +643,9 @@ pub fn build_focus_path_cross_block(
     block_contents: &HashMap<EntityUri, Arc<ReactiveViewModel>>,
     entity_id: &EntityUri,
 ) -> Option<FocusPath> {
-    let mut stack: Vec<Arc<ReactiveViewModel>> = Vec::new();
-    if dfs_find_cross_block(root_content, block_contents, entity_id, &mut stack) {
-        let path = stack
-            .into_iter()
-            .map(|node| {
-                let widget_name = node.widget_name();
-                FocusPathEntry { node, widget_name }
-            })
-            .collect();
-        Some(FocusPath { path })
-    } else {
-        None
-    }
+    build_focus_path_by(root_content, entity_id, &|node: &ReactiveViewModel| {
+        live_block_children(node, &|id: &EntityUri| block_contents.get(id).cloned())
+    })
 }
 
 /// One-shot: find entity by DFS and bubble input through ancestors.
@@ -661,7 +683,8 @@ fn dfs_and_bubble(
     input: &WidgetInput,
 ) -> DfsResult {
     if resolve_entity_id(node).as_ref() == Some(entity_id) {
-        if let Some(action) = try_handle_node(node, entity_id, input) {
+        let below = own_levels(node, entity_id, &collect_children);
+        if let Some(action) = try_handle_found(node, &below, entity_id, input) {
             return DfsResult::Handled(Box::new(action));
         }
         return DfsResult::Found;
@@ -715,6 +738,128 @@ fn try_handle_node(
             })
         }
     }
+}
+
+/// Input at the focused node: a chord runs the op the entity binds in its own
+/// subtree (`own_binding`), so chrome around the row cannot swallow it.
+fn try_handle_found(
+    found: &ReactiveViewModel,
+    own_below: &[Vec<Arc<ReactiveViewModel>>],
+    origin_id: &EntityUri,
+    input: &WidgetInput,
+) -> Option<InputAction> {
+    match input {
+        WidgetInput::Navigate { .. } => try_handle_node(found, origin_id, input),
+        WidgetInput::KeyChord { keys } => {
+            let chord = KeyChord(keys.clone());
+            let op = own_binding(found, own_below, origin_id, &chord, &|ow| {
+                ow.descriptor.key_chord() == Some(&chord)
+            })?;
+            Some(InputAction::ExecuteOperation {
+                entity_name: op.descriptor.entity_name.to_string(),
+                operation: op.descriptor,
+                entity_id: origin_id.clone(),
+            })
+        }
+    }
+}
+
+/// The child source of one walker: plain slots, a block map, or a resolver.
+type Children<'a> = &'a dyn Fn(&ReactiveViewModel) -> Vec<Arc<ReactiveViewModel>>;
+
+/// A `live_block`'s content comes from `lookup`; every other node's children
+/// from `collect_children`.
+fn live_block_children(
+    node: &ReactiveViewModel,
+    lookup: &dyn Fn(&EntityUri) -> Option<Arc<ReactiveViewModel>>,
+) -> Vec<Arc<ReactiveViewModel>> {
+    if node.widget_name().as_deref() != Some("live_block") {
+        return collect_children(node);
+    }
+    let Some(block_id) = node.prop_str("block_id") else {
+        return Vec::new();
+    };
+    let block_id = EntityUri::parse(&block_id)
+        .expect("live_block props[\"block_id\"] must be a schemed EntityUri");
+    lookup(&block_id).into_iter().collect()
+}
+
+/// `entity_id`'s own nodes below `found`, by depth (index 0 = one level
+/// down). Entity-less nodes are passed through; another entity's node ends
+/// its branch, so a nested row's bindings never count as this row's.
+fn own_levels(
+    found: &ReactiveViewModel,
+    entity_id: &EntityUri,
+    children: Children<'_>,
+) -> Vec<Vec<Arc<ReactiveViewModel>>> {
+    let in_subtree =
+        |n: &Arc<ReactiveViewModel>| resolve_entity_id(n).is_none_or(|id| &id == entity_id);
+    let mut levels = Vec::new();
+    let mut frontier: Vec<Arc<ReactiveViewModel>> =
+        children(found).into_iter().filter(in_subtree).collect();
+    while !frontier.is_empty() {
+        let next = frontier
+            .iter()
+            .flat_map(|n| children(n))
+            .filter(in_subtree)
+            .collect();
+        levels.push(frontier);
+        frontier = next;
+    }
+    levels
+}
+
+/// The op `entity_id` binds to `trigger`: the shallowest of its own nodes
+/// (`found`, then `own_below`) whose ops match `binds` wins.
+///
+/// Panics when one depth binds the trigger to two different ops: a trigger
+/// must not have two meanings on one row.
+fn own_binding(
+    found: &ReactiveViewModel,
+    own_below: &[Vec<Arc<ReactiveViewModel>>],
+    entity_id: &EntityUri,
+    trigger: &dyn std::fmt::Debug,
+    binds: &dyn Fn(&OperationWiring) -> bool,
+) -> Option<OperationWiring> {
+    let levels = std::iter::once(vec![found]).chain(
+        own_below
+            .iter()
+            .map(|level| level.iter().map(|n| n.as_ref()).collect()),
+    );
+    for level in levels {
+        let hits: Vec<(String, &OperationWiring)> = level
+            .iter()
+            .filter(|n| resolve_entity_id(n).as_ref() == Some(entity_id))
+            .flat_map(|n| {
+                let widget = n.widget_name().unwrap_or_else(|| "<unnamed>".into());
+                n.operations
+                    .iter()
+                    .filter(|ow| binds(ow))
+                    .map(move |ow| (widget.clone(), ow))
+            })
+            .collect();
+        let Some((first_widget, first)) = hits.first() else {
+            continue;
+        };
+        let key = |ow: &OperationWiring| {
+            (
+                ow.descriptor.entity_name.clone(),
+                ow.descriptor.name.clone(),
+            )
+        };
+        if let Some((other_widget, other)) = hits.iter().find(|(_, ow)| key(ow) != key(first)) {
+            panic!(
+                "entity {entity_id} binds {trigger:?} to two different ops at one depth: \
+                 {first_widget} {}.{} and {other_widget} {}.{}",
+                first.descriptor.entity_name,
+                first.descriptor.name,
+                other.descriptor.entity_name,
+                other.descriptor.name,
+            );
+        }
+        return Some((*first).clone());
+    }
+    None
 }
 
 /// Collect all entity IDs reachable from `root` via DFS.
@@ -920,36 +1065,25 @@ impl InputRouter {
         let resolver_guard = self.block_resolver.read().unwrap();
         let resolver = resolver_guard.as_ref();
         let mut cache_guard = self.cached.write().unwrap();
+        let children = |node: &ReactiveViewModel| match resolver {
+            Some(r) => live_block_children(node, r.as_ref()),
+            None => collect_children(node),
+        };
 
         // Try to reuse the prefix up to the deepest collection node.
         if let Some(ref cached) = *cache_guard {
             if let Some(col_idx) = cached.focus_path.deepest_collection_index() {
                 let collection_node = &cached.focus_path.path[col_idx].node;
                 let mut sub_stack: Vec<Arc<ReactiveViewModel>> = Vec::new();
-                let found = match resolver {
-                    Some(r) => dfs_find_with_resolver(
-                        collection_node,
-                        new_entity_id,
-                        r.as_ref(),
-                        &mut sub_stack,
-                    ),
-                    None => dfs_find(collection_node, new_entity_id, &mut sub_stack),
-                };
-                if found {
-                    let mut new_path: Vec<FocusPathEntry> = cached.focus_path.path[..col_idx]
+                if dfs_find(collection_node, new_entity_id, &children, &mut sub_stack) {
+                    let nodes: Vec<Arc<ReactiveViewModel>> = cached.focus_path.path[..col_idx]
                         .iter()
-                        .map(|e| FocusPathEntry {
-                            node: e.node.clone(),
-                            widget_name: e.widget_name.clone(),
-                        })
+                        .map(|e| e.node.clone())
+                        .chain(sub_stack)
                         .collect();
-                    new_path.extend(sub_stack.into_iter().map(|node| {
-                        let widget_name = node.widget_name();
-                        FocusPathEntry { node, widget_name }
-                    }));
                     *cache_guard = Some(CachedFocusPath {
                         entity_id: new_entity_id.clone(),
-                        focus_path: FocusPath { path: new_path },
+                        focus_path: FocusPath::new(nodes, new_entity_id, &children),
                     });
                     return;
                 }
@@ -959,11 +1093,7 @@ impl InputRouter {
         // ALLOW(fallback): disclosed — when the cached common-prefix
         // optimization can't apply, rebuild the focus path with a full DFS from
         // root.
-        let fp = match resolver {
-            Some(r) => build_focus_path_with_resolver(root, new_entity_id, r.as_ref()),
-            None => build_focus_path(root, new_entity_id),
-        };
-        if let Some(fp) = fp {
+        if let Some(fp) = build_focus_path_by(root, new_entity_id, &children) {
             *cache_guard = Some(CachedFocusPath {
                 entity_id: new_entity_id.clone(),
                 focus_path: fp,
@@ -980,6 +1110,7 @@ impl InputRouter {
 fn dfs_find(
     node: &Arc<ReactiveViewModel>,
     entity_id: &EntityUri,
+    children: Children<'_>,
     stack: &mut Vec<Arc<ReactiveViewModel>>,
 ) -> bool {
     stack.push(node.clone());
@@ -988,48 +1119,8 @@ fn dfs_find(
         return true;
     }
 
-    for child in collect_children(node) {
-        if dfs_find(&child, entity_id, stack) {
-            return true;
-        }
-    }
-
-    stack.pop();
-    false
-}
-
-/// DFS that crosses block boundaries using the `block_contents` map.
-/// When hitting a `live_block` node, looks up the block's content in the
-/// map and continues DFS into it.
-fn dfs_find_cross_block(
-    node: &Arc<ReactiveViewModel>,
-    block_contents: &HashMap<EntityUri, Arc<ReactiveViewModel>>,
-    entity_id: &EntityUri,
-    stack: &mut Vec<Arc<ReactiveViewModel>>,
-) -> bool {
-    stack.push(node.clone());
-
-    if resolve_entity_id(node).as_ref() == Some(entity_id) {
-        return true;
-    }
-
-    // If this is a live_block, look up the block's content.
-    if node.widget_name().as_deref() == Some("live_block") {
-        if let Some(block_id) = node.prop_str("block_id") {
-            let block_id = EntityUri::parse(&block_id)
-                .expect("live_block props[\"block_id\"] must be a schemed EntityUri");
-            if let Some(content) = block_contents.get(&block_id) {
-                if dfs_find_cross_block(content, block_contents, entity_id, stack) {
-                    return true;
-                }
-            }
-        }
-        stack.pop();
-        return false;
-    }
-
-    for child in collect_children_arcs(node) {
-        if dfs_find_cross_block(&child, block_contents, entity_id, stack) {
+    for child in children(node) {
+        if dfs_find(&child, entity_id, children, stack) {
             return true;
         }
     }
@@ -1047,55 +1138,9 @@ pub fn build_focus_path_with_resolver(
     entity_id: &EntityUri,
     resolver: &(dyn Fn(&EntityUri) -> Option<Arc<ReactiveViewModel>> + Send + Sync),
 ) -> Option<FocusPath> {
-    let mut stack: Vec<Arc<ReactiveViewModel>> = Vec::new();
-    if dfs_find_with_resolver(root, entity_id, resolver, &mut stack) {
-        let path = stack
-            .into_iter()
-            .map(|node| {
-                let widget_name = node.widget_name();
-                FocusPathEntry { node, widget_name }
-            })
-            .collect();
-        Some(FocusPath { path })
-    } else {
-        None
-    }
-}
-
-fn dfs_find_with_resolver(
-    node: &Arc<ReactiveViewModel>,
-    entity_id: &EntityUri,
-    resolver: &(dyn Fn(&EntityUri) -> Option<Arc<ReactiveViewModel>> + Send + Sync),
-    stack: &mut Vec<Arc<ReactiveViewModel>>,
-) -> bool {
-    stack.push(node.clone());
-
-    if resolve_entity_id(node).as_ref() == Some(entity_id) {
-        return true;
-    }
-
-    if node.widget_name().as_deref() == Some("live_block") {
-        if let Some(block_id) = node.prop_str("block_id") {
-            let block_id = EntityUri::parse(&block_id)
-                .expect("live_block props[\"block_id\"] must be a schemed EntityUri");
-            if let Some(content) = resolver(&block_id) {
-                if dfs_find_with_resolver(&content, entity_id, resolver, stack) {
-                    return true;
-                }
-            }
-        }
-        stack.pop();
-        return false;
-    }
-
-    for child in collect_children_arcs(node) {
-        if dfs_find_with_resolver(&child, entity_id, resolver, stack) {
-            return true;
-        }
-    }
-
-    stack.pop();
-    false
+    build_focus_path_by(root, entity_id, &|node: &ReactiveViewModel| {
+        live_block_children(node, resolver)
+    })
 }
 
 // ── Input handling ─────────────────────────────────────────────────────
@@ -1209,11 +1254,6 @@ pub fn collect_children(node: &ReactiveViewModel) -> Vec<Arc<ReactiveViewModel>>
     }
 
     result
-}
-
-/// Same as `collect_children` but takes `&Arc<ReactiveViewModel>`.
-fn collect_children_arcs(node: &Arc<ReactiveViewModel>) -> Vec<Arc<ReactiveViewModel>> {
-    collect_children(node.as_ref())
 }
 
 /// Resolve the typed `EntityUri` for a node. The node's own binding is the
