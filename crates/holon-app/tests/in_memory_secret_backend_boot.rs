@@ -378,3 +378,468 @@ fn a_real_config_dir_refuses_to_boot_in_memory() {
         "and the refusal must name the one way to mean it anyway; got {msg}"
     );
 }
+
+/// What a share through the shipped wiring sees: the bus, the device identity
+/// it waits on, and the share credentials the wiring bound (an `Err` when it
+/// bound none).
+struct ShareBoot {
+    engine: Arc<holon::api::BackendEngine>,
+    bus: Arc<ConditionBus>,
+    identity: Arc<holon_loro::share_identity::IdentitySlot>,
+    credentials: Result<fluxdi::Shared<holon_loro::share_credentials::ShareCredentials>, String>,
+    _session: Arc<holon_frontend::FrontendSession>,
+}
+
+/// The vault page a share case shares, under a drawn id and title.
+fn write_share_page(dir: &std::path::Path, page_id: &str, title: &str) {
+    std::fs::write(
+        dir.join("share-probe.org"),
+        format!(
+            "#+ID: {page_id}-doc\n* {title} :Page:\n:PROPERTIES:\n:ID: {page_id}\n:END:\n** \
+             Child of {title}\n"
+        ),
+    )
+    .expect("write the share probe vault");
+}
+
+/// The shipped boot with NOTHING injected for secrets: no `ShareCredentials`,
+/// no `KeychainStore`, no `DeviceKeychain`. Whatever store a share uses is the
+/// one the session's secrets setting chose, which is the property under test.
+/// `extra_setup` exists only for the blocking-store case below, which says why
+/// it injects.
+async fn boot_through_the_setting(
+    dir: &std::path::Path,
+    extra_setup: impl FnOnce(&fluxdi::Injector) + Send + 'static,
+) -> ShareBoot {
+    let holon_config = HolonConfig {
+        db_path: Some(dir.join("share.db")),
+        vault: VaultConfig {
+            root: Some(dir.to_path_buf()),
+        },
+        ..Default::default()
+    };
+    let (session, engine, (bus, identity, credentials)) = holon_app::new_from_config_with_di(
+        holon_config,
+        SessionConfig::new(
+            holon_api::UiInfo::permissive(),
+            std::sync::Arc::new(holon_api::SystemClock),
+        ),
+        dir.to_path_buf(),
+        HashSet::new(),
+        std::sync::Arc::new(holon_conditions::ConditionBus::new()),
+        |injector| {
+            holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+            extra_setup(injector);
+            Ok(())
+        },
+        |injector| {
+            let bus = injector
+                .try_resolve::<Arc<ConditionBus>>()
+                .map(|b| (*b).clone())
+                .expect("the composition root registers a ConditionBus");
+            let identity = injector
+                .try_resolve::<Arc<holon_loro::share_identity::IdentitySlot>>()
+                .map(|s| (*s).clone())
+                .expect("the Loro module registers the identity slot");
+            let credentials = injector
+                .try_resolve::<holon_loro::share_credentials::ShareCredentials>()
+                .map_err(|e| format!("{e}"));
+            (bus, identity, credentials)
+        },
+    )
+    .await
+    .expect("the session must boot through the secrets setting");
+    ShareBoot {
+        engine,
+        bus,
+        identity,
+        credentials,
+        _session: session,
+    }
+}
+
+/// `tree.share_subtree` on `page_id`, as the user dispatches it.
+async fn share(
+    engine: &holon::api::BackendEngine,
+    page_id: &str,
+) -> anyhow::Result<holon_api::OpOutcome> {
+    let params: holon_api::StorageEntity = [
+        (
+            "id".into(),
+            holon_api::Value::String(format!("block:{page_id}")),
+        ),
+        ("retention".into(), holon_api::Value::String("none".into())),
+    ]
+    .into_iter()
+    .collect();
+    engine
+        .execute_operation(
+            &holon_api::EntityName::new("tree"),
+            "share_subtree",
+            params,
+            holon_api::OpOrigin::User,
+        )
+        .await
+}
+
+/// A loud deadline on a share case, far below the runner's two-minute cap: a
+/// share that waits on a keychain prompt must fail here with its name, not be
+/// killed by the runner with no word on what hung.
+const SHARE_CASE_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// One share case: the boot, what the share returned, and what the device key
+/// load said first. Fields drop in order, so the session goes before the
+/// runtime its tasks run on, and the vault last.
+struct ShareCaseRun {
+    boot: ShareBoot,
+    outcome: anyhow::Result<holon_api::OpOutcome>,
+    device_key: Result<(), String>,
+    _rt: tokio::runtime::Runtime,
+    _dir: tempfile::TempDir,
+}
+
+/// Boot over a fresh vault holding the drawn page, wait for the device key's
+/// outcome, and share the page.
+fn share_case(page_id: &str, title: &str) -> ShareCaseRun {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_share_page(dir.path(), page_id, title);
+    let rt = runtime();
+    let (boot, device_key, outcome) = rt
+        .block_on(async {
+            tokio::time::timeout(SHARE_CASE_HANG_GUARD, async {
+                let boot = boot_through_the_setting(dir.path(), |_| ()).await;
+                // The share refuses while the device key is still loading.
+                let device_key = boot
+                    .identity
+                    .loaded()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let outcome = share(&boot.engine, page_id).await;
+                (boot, device_key, outcome)
+            })
+            .await
+        })
+        .unwrap_or_else(|_| {
+            panic!(
+                "share_subtree on {page_id} did not return within {SHARE_CASE_HANG_GUARD:?}: a \
+                 share must return Ok or a named Err, never wait silently"
+            )
+        });
+    ShareCaseRun {
+        boot,
+        outcome,
+        device_key,
+        _rt: rt,
+        _dir: dir,
+    }
+}
+
+fn share_page_strategy() -> impl proptest::strategy::Strategy<Value = (String, String)> {
+    use proptest::prelude::*;
+    ("[a-z]{3,8}", "[A-Z][a-z]{2,8}").prop_map(|(id, title)| (format!("p1668-{id}"), title))
+}
+
+/// Under the in-memory setting a share files both of its secrets in the
+/// session's in-memory store: it returns Ok, the machine keychain is asked
+/// nothing, and the credentials the wiring bound hold the new share's
+/// capability.
+///
+/// One `#[test]` per setting value because the setting is process-global env
+/// and nextest runs each test in its own process; the page and the seed are
+/// drawn.
+#[test]
+fn a_share_under_the_memory_setting_never_asks_the_machine_keychain() {
+    use proptest::prelude::*;
+
+    let seed_dir = tempfile::tempdir().expect("tempdir");
+    let seed = seed_dir.path().join("fixture-secrets.toml");
+    std::fs::write(&seed, format!("TODOIST_API_KEY = \"{FIXTURE_SECRET}\"\n"))
+        .expect("write the seed file");
+
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 3,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(
+            &(share_page_strategy(), any::<bool>()),
+            |((page_id, title), seeded)| {
+                // SAFETY: one process per test (nextest), and the previous
+                // case's runtime is dropped, so no thread reads the
+                // environment while it changes.
+                unsafe {
+                    std::env::set_var(holon_secrets::BACKEND_ENV, "memory");
+                    if seeded {
+                        std::env::set_var(holon_secrets::BACKEND_SEED_ENV, &seed);
+                    } else {
+                        std::env::remove_var(holon_secrets::BACKEND_SEED_ENV);
+                    }
+                }
+                let run = share_case(&page_id, &title);
+                let outcome = run.outcome.as_ref().map_err(|e| {
+                    TestCaseError::fail(format!(
+                        "a share under the in-memory setting must succeed (seeded: {seeded}); got \
+                         {e:#}; device key: {:?}; machine keychain attempts: {}",
+                        run.device_key,
+                        holon_secrets::machine_keychain_attempts()
+                    ))
+                })?;
+                prop_assert_eq!(
+                    holon_secrets::machine_keychain_attempts(),
+                    0,
+                    "a session under the in-memory setting asked the machine keychain"
+                );
+                let response = match &outcome.response {
+                    Some(holon_api::Value::String(s)) => s,
+                    other => {
+                        return Err(TestCaseError::fail(format!(
+                            "share_subtree returns its ticket as a JSON string; got {other:?}"
+                        )));
+                    }
+                };
+                let response: serde_json::Value =
+                    serde_json::from_str(response).expect("the share response is JSON");
+                let shared_tree_id = response["shared_tree_id"]
+                    .as_str()
+                    .expect("the response names the shared tree");
+                let ticket = holon_loro::ticket::Ticket::decode(
+                    response["ticket"]
+                        .as_str()
+                        .expect("the response carries a ticket"),
+                )
+                .expect("the ticket decodes");
+                let credentials = run.boot.credentials.as_ref().map_err(|e| {
+                    TestCaseError::fail(format!(
+                        "the wiring must bind the share credentials from the setting: {e}"
+                    ))
+                })?;
+                let filed = credentials.load_capability(shared_tree_id).map_err(|e| {
+                    TestCaseError::fail(format!(
+                        "the bound credentials must hold the capability the share filed: {e:#}"
+                    ))
+                })?;
+                prop_assert_eq!(
+                    filed.as_bytes(),
+                    ticket.capability.as_bytes(),
+                    "the filed capability is the one the ticket hands out"
+                );
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Under the platform setting a test process (which never holds the
+/// login-keychain grant) gets a named refusal from a share, never an Ok and
+/// never a hang: the share's secrets go to the platform store, which refuses
+/// before it touches the keychain.
+#[test]
+fn a_share_under_the_platform_setting_is_refused_by_name_in_a_test_process() {
+    use proptest::prelude::*;
+
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 2,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(
+            &(
+                share_page_strategy(),
+                prop_oneof![Just(None), Just(Some("platform"))],
+            ),
+            |((page_id, title), setting)| {
+                // SAFETY: as above.
+                unsafe {
+                    std::env::remove_var(holon_secrets::BACKEND_SEED_ENV);
+                    match setting {
+                        Some(v) => std::env::set_var(holon_secrets::BACKEND_ENV, v),
+                        None => std::env::remove_var(holon_secrets::BACKEND_ENV),
+                    }
+                }
+                let attempts_before = holon_secrets::machine_keychain_attempts();
+                let run = share_case(&page_id, &title);
+                let err = match &run.outcome {
+                    Ok(_) => {
+                        return Err(TestCaseError::fail(
+                            "a test process holds no keychain grant, so a share under the \
+                             platform setting cannot have filed its secrets",
+                        ));
+                    }
+                    Err(e) => format!("{e:#}"),
+                };
+                prop_assert!(
+                    err.contains("grant_login_keychain"),
+                    "the refusal must name the grant it lacks; got {} (device key: {:?})",
+                    err,
+                    run.device_key
+                );
+                prop_assert!(
+                    holon_secrets::machine_keychain_attempts() > attempts_before,
+                    "the platform setting must reach the machine-keychain seam (and be refused \
+                     there); got {} attempts before and after",
+                    attempts_before
+                );
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A keychain whose `load` blocks until the test releases it: what an OS
+/// keychain does while its access prompt is unanswered.
+#[derive(Default)]
+struct HeldKeychain {
+    entries: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    released: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl HeldKeychain {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Releases the held keychain when the test unwinds, so a failed assertion
+/// ends the test instead of leaving a worker blocked until the runner kills it.
+struct ReleaseOnDrop(Arc<HeldKeychain>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl holon_secrets::KeychainStore for HeldKeychain {
+    fn reaches_machine_keychain(&self) -> bool {
+        false
+    }
+    fn store(&self, account: &str, secret: &[u8]) -> anyhow::Result<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(account.to_string(), secret.to_vec());
+        Ok(())
+    }
+    fn load(&self, account: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.wake.wait(released).unwrap();
+        }
+        Ok(self.entries.lock().unwrap().get(account).cloned())
+    }
+    fn delete(&self, account: &str) -> anyhow::Result<()> {
+        self.entries.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+const SHARE_WAITING_ON_KEYCHAIN: &str = "share-waiting-on-keychain";
+
+/// A share whose keychain read waits on an unanswered prompt says so, leaves
+/// the runtime free for other work, and returns once the prompt is answered.
+///
+/// This case injects its share credentials on purpose: the blocking it needs
+/// is the OS keychain's behaviour under an access prompt, which a test process
+/// cannot produce through the setting (no grant, and it must never reach the
+/// login keychain). The device key still comes from the in-memory setting.
+///
+/// One worker thread, because a keychain call left on the async worker is only
+/// observable as a stall when no second worker hides it.
+#[test]
+fn a_share_waiting_on_the_keychain_says_so_and_leaves_the_runtime_running() {
+    // SAFETY: one process per test, set before the session boots.
+    unsafe { std::env::set_var(holon_secrets::BACKEND_ENV, "memory") };
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_share_page(dir.path(), "p1668-held", "Held");
+    let held = Arc::new(HeldKeychain::default());
+
+    let session_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build the session runtime");
+    // The test's own waits run here, so a stalled session worker cannot stall
+    // the deadlines that report it.
+    let watch_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build the watch runtime");
+    // Declared after both runtimes so it drops, and releases, before them.
+    let _release_on_unwind = ReleaseOnDrop(held.clone());
+
+    let injected = held.clone();
+    let boot = session_rt.block_on(boot_through_the_setting(dir.path(), move |injector| {
+        let store: Arc<dyn holon_secrets::KeychainStore> = injected;
+        let credentials = Arc::new(
+            holon_loro::share_credentials::ShareCredentials::with_stores(
+                store.clone(),
+                holon_loro::owner_identity::OwnerCustody::with_keychain(store, "owner/p1668-held"),
+            ),
+        );
+        injector.provide::<holon_loro::share_credentials::ShareCredentials>(
+            fluxdi::Provider::root(move |_| credentials.clone()),
+        );
+    }));
+    session_rt
+        .block_on(boot.identity.loaded())
+        .expect("the in-memory setting gives the session a device key");
+
+    let mut changes = boot.bus.subscribe().changes;
+    let engine = boot.engine.clone();
+    let shared = session_rt.spawn(async move { share(&engine, "p1668-held").await });
+
+    let disclosed = watch_rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                match changes.recv().await {
+                    Ok(holon_conditions::ConditionChange::Raised(c))
+                        if c.reason.condition_kind() == SHARE_WAITING_ON_KEYCHAIN =>
+                    {
+                        return true;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    });
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel();
+    // A pong after the deadline finds the receiver gone; that late send is the
+    // stall the assertion below reports, so its result is not checked here.
+    session_rt.spawn(async move { drop(pong_tx.send(())) });
+    let runtime_free = watch_rt
+        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), pong_rx).await })
+        .is_ok();
+
+    held.release();
+    let returned = watch_rt
+        .block_on(async { tokio::time::timeout(SHARE_CASE_HANG_GUARD, shared).await })
+        .map(|joined| joined.expect("the share task does not panic"));
+
+    assert!(
+        disclosed && runtime_free,
+        "a share waiting on the keychain must raise `{SHARE_WAITING_ON_KEYCHAIN}` and leave the \
+         async runtime free; condition raised: {disclosed}, runtime answered a ping: \
+         {runtime_free}"
+    );
+    let outcome = returned.unwrap_or_else(|_| {
+        panic!("the share must return once the keychain answers ({SHARE_CASE_HANG_GUARD:?})")
+    });
+    outcome.unwrap_or_else(|e| panic!("the released share must succeed: {e:#}"));
+    assert!(
+        boot.bus
+            .current()
+            .iter()
+            .all(|c| c.reason.condition_kind() != SHARE_WAITING_ON_KEYCHAIN),
+        "the wait is over, so its condition must be cleared"
+    );
+    drop(boot);
+    drop(session_rt);
+}
