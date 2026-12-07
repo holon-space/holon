@@ -41,14 +41,14 @@ lowering=$(rows LowerTwin)
 [ -n "$lowering" ] || { echo "FAIL $names: no lowering twin name found"; exit 2; }
 known=$(rows '(Lower)?Twin')
 listed=$(printf '%s\n' "$TABLE" | sed -n 's/|.*//p' | grep . | sort -u)
-missing=$(comm -23 <(echo "$lowering") <(echo "$listed"))
+missing=$(comm -23 <(printf '%s\n' "$lowering") <(printf '%s\n' "$listed"))
 if [ -n "$missing" ]; then
-    echo "FAIL $names names lowering twins the table does not name: $(echo "$missing" | tr '\n' ' ')"
+    echo "FAIL $names names lowering twins the table does not name: $(printf '%s\n' "$missing" | tr '\n' ' ')"
     fail=1
 fi
-unknown=$(comm -13 <(echo "$known") <(echo "$listed"))
+unknown=$(comm -13 <(printf '%s\n' "$known") <(printf '%s\n' "$listed"))
 if [ -n "$unknown" ]; then
-    echo "FAIL the table names twins $names does not hold: $(echo "$unknown" | tr '\n' ' ')"
+    echo "FAIL the table names twins $names does not hold: $(printf '%s\n' "$unknown" | tr '\n' ' ')"
     fail=1
 fi
 

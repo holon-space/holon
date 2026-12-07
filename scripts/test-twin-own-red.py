@@ -41,6 +41,14 @@ EXAMPLES = {
     "a TABLE row naming no twin": ([("no-mark", False)], [("double-answer", False)], ["double-answer", "gone-twin"]),
     "a TABLE row with a digit naming no twin": ([("no-mark", False)], [("double-answer", False)],
                                                 ["double-answer", "double-answer2"]),
+    "draw 22 of seed 337922626: TABLE names -e, which no table holds":
+        ([("p", True), ("3f61rv", False), ("rsc5jeauz", False), ("dghd_o", False)],
+         [("vngoxw", True), ("7p2f9ntqd", False)],
+         ["rsc5jeauz", "-e", "3f61rv", "p", "dghd_o"]),
+    "the only lowering name is -e, not in TABLE": ([("no-mark", False)], [("-e", False)], []),
+    "-n and -E lowering names, not in TABLE": ([("no-mark", False)], [("-n", False), ("-E", False)], []),
+    "-n and -E TABLE names naming no twin": ([("no-mark", False)], [("double-answer", False)],
+                                             ["double-answer", "-n", "-E"]),
 }
 
 
