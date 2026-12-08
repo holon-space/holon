@@ -149,17 +149,17 @@ impl PairingUiState {
         self.section_focus.clone()
     }
 
-    fn run(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
         match control {
             Control::Offer => {
                 self.status = None;
                 let params =
                     HashMap::from([("capability".to_string(), Value::String("write".into()))]);
-                self.dispatch("pair_offer", params, cx, |this, result, cx| {
-                    match result.and_then(invite_of) {
-                        Ok(invite) => this.invite = Some(invite),
-                        Err(e) => this.fail(e, cx),
-                    }
+                self.dispatch_device_op("pair_offer", params, cx, |this, result, cx| match result
+                    .and_then(invite_of)
+                {
+                    Ok(invite) => this.invite = Some(invite),
+                    Err(e) => this.fail(e, cx),
                 });
             }
             Control::CopyInvite => {
@@ -176,18 +176,15 @@ impl PairingUiState {
             }
             Control::Cancel => {
                 self.status = None;
-                self.dispatch(
-                    "pair_cancel",
-                    HashMap::new(),
-                    cx,
-                    |this, result, cx| match result {
+                self.dispatch_device_op("pair_cancel", HashMap::new(), cx, |this, result, cx| {
+                    match result {
                         Ok(_) => {
                             this.invite = None;
                             this.status = Some(WITHDRAWN.into());
                         }
                         Err(e) => this.fail(e, cx),
-                    },
-                );
+                    }
+                });
             }
             Control::Field => {}
             Control::Paste => {
@@ -209,11 +206,8 @@ impl PairingUiState {
                     .expect("Confirm adopt is painted only after an ask");
                 self.status = None;
                 let params = HashMap::from([("invite".to_string(), Value::String(invite))]);
-                self.dispatch(
-                    "pair_with_owner",
-                    params,
-                    cx,
-                    |this, result, cx| match result {
+                self.dispatch_device_op("pair_with_owner", params, cx, |this, result, cx| {
+                    match result {
                         Ok(_) => {
                             this.status = Some(PAIRED.into());
                             toast(
@@ -223,8 +217,8 @@ impl PairingUiState {
                             );
                         }
                         Err(e) => this.fail(e, cx),
-                    },
-                );
+                    }
+                });
             }
             Control::Dismiss => {
                 self.asked = None;
@@ -261,7 +255,7 @@ impl PairingUiState {
 
     /// Run the `device` op `op` with `params` as the user's gesture and hand
     /// its response, or its error with the cause chain, to `done`.
-    fn dispatch(
+    fn dispatch_device_op(
         &self,
         op: &'static str,
         params: HashMap<String, Value>,
@@ -373,7 +367,7 @@ pub fn render_devices_section(
                     // gpui would focus the pressed control afterwards; a
                     // control that vanishes when it runs must not keep focus.
                     window.prevent_default();
-                    state.update(cx, |s, cx| s.run(control, window, cx));
+                    state.update(cx, |s, cx| s.activate(control, window, cx));
                 })
                 .into_any_element(),
         )
@@ -480,7 +474,7 @@ pub fn render_devices_section(
                     .filter(|c| *c != Control::Field)
                     .find(|c| state.read(cx).handle(*c, cx).is_focused(window));
                 if let Some(control) = focused {
-                    state.update(cx, |s, cx| s.run(control, window, cx));
+                    state.update(cx, |s, cx| s.activate(control, window, cx));
                     cx.stop_propagation();
                 }
             }

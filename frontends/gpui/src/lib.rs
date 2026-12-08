@@ -1383,16 +1383,16 @@ impl Render for HolonApp {
             let mut sections = vec![
                 (None, content.into_any_element()),
                 (
-                    Some(holon_conditions::SettingsSection::Devices),
-                    devices_block,
-                ),
-                (
                     Some(holon_conditions::SettingsSection::Integrations),
                     integrations_block.into_any_element(),
                 ),
                 (
                     Some(holon_conditions::SettingsSection::CrashHistory),
                     crash_history_block.into_any_element(),
+                ),
+                (
+                    Some(holon_conditions::SettingsSection::Devices),
+                    devices_block,
                 ),
             ];
             if let Some(at) = sections

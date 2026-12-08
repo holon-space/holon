@@ -126,7 +126,7 @@ fn input() -> impl Strategy<Value = Input> {
     prop_oneof![Just(Input::Tap), Just(Input::Click), Just(Input::Key)]
 }
 
-/// The gear has no keyboard path (top-bar layout is #1593).
+/// The settings gear has no keyboard path.
 fn pointer() -> impl Strategy<Value = Input> {
     prop_oneof![Just(Input::Tap), Just(Input::Click)]
 }
@@ -156,7 +156,7 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// Contract #1618 section 4 static examples, run before the drawn cases.
+/// The fixed sequences, run before the drawn cases.
 fn static_examples() -> Vec<Vec<Step>> {
     use Input::*;
     vec![

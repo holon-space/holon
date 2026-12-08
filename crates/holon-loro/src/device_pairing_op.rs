@@ -253,6 +253,14 @@ pub enum PairingRefused {
          pairing adopts a store, it cannot mint containers"
     )]
     InviteContainerUnknown { container: String },
+
+    /// The invite was minted by this device. Adopting it would archive this
+    /// device's store and re-import it into itself.
+    #[error(
+        "this invite was made by this device, which cannot pair with itself; paste the invite \
+         the other device shows"
+    )]
+    OwnInvite,
 }
 
 /// The first few ids plus a count, so a refusal message stays readable on a
@@ -485,7 +493,8 @@ where
     async fn pair_cancel(&self) -> Result<OperationResult>;
 
     /// Adopt the store the invite advertises. Refuses — before any wire I/O —
-    /// a device that holds mounts or is already paired. A non-empty store is
+    /// a device that holds mounts or is already paired, and an invite this
+    /// device minted itself. A non-empty store is
     /// not refused: its global documents are archived and their content is
     /// re-imported into the adopted store.
     #[holon_macros::affects("parent_id")]
@@ -1036,6 +1045,10 @@ impl DevicePairing {
                 }
                 .into());
             }
+        }
+        let own = self.identity()?.public();
+        if invite.containers.iter().any(|t| t.addr.id == own) {
+            return Err(PairingRefused::OwnInvite.into());
         }
         Ok(())
     }
