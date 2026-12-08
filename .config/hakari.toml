@@ -46,3 +46,8 @@ third-party = [
     { name = "collections", git = "https://github.com/holon-space/zed.git", branch = "holon" },
     { name = "http_client", git = "https://github.com/holon-space/zed.git", branch = "holon" },
 ]
+
+# blit-linuxfb builds for armv7 Linux framebuffer devices without the Holon
+# stack, so it must not pull workspace-hack's unified feature set.
+[final-excludes]
+workspace-members = ["blit-linuxfb"]

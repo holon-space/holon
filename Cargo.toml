@@ -55,6 +55,7 @@ members = [
   "crates/petri-net",
   "frontends/tui",
   "frontends/blit",
+  "frontends/blit/linuxfb",
   "frontends/mcp",
   "frontends/gpui",
   "tools",
@@ -290,6 +291,8 @@ blit-gui-widget = { git = "https://github.com/holon-space/blit", rev = "248d8964
 blit-text-parley = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
 blit-cpu = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
 blit-profile = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+blit-util = { git = "https://github.com/holon-space/blit", rev = "248d8964689f2eeb431c15c4b8c8e55a83095a31" }
+fontdue = "0.9"
 
 # === Internal crates ===
 holon = { path = "crates/holon" }

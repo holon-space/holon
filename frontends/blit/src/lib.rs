@@ -19,6 +19,11 @@ pub mod render;
 pub mod shell;
 pub mod user_driver;
 
+#[cfg(test)]
+mod keyboard_pbt;
+#[cfg(test)]
+mod kindle_theme_rules;
+
 /// Return the set of widget names this frontend supports.
 pub fn render_supported_widgets() -> std::collections::HashSet<String> {
     render::supported_widget_names()

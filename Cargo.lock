@@ -1376,6 +1376,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "blit-linuxfb"
+version = "0.1.0"
+dependencies = [
+ "blit-cpu",
+ "blit-gui",
+ "blit-ui",
+ "blit-util",
+ "blit-widget",
+ "fontdue",
+ "libc",
+ "proptest 1.11.0",
+ "tempfile",
+]
+
+[[package]]
 name = "blit-profile"
 version = "0.1.0"
 source = "git+https://github.com/holon-space/blit?rev=248d8964689f2eeb431c15c4b8c8e55a83095a31#248d8964689f2eeb431c15c4b8c8e55a83095a31"
@@ -4068,6 +4083,16 @@ dependencies = [
  "memmap2 0.9.11",
  "slotmap",
  "tinyvec",
+ "ttf-parser",
+]
+
+[[package]]
+name = "fontdue"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
+dependencies = [
+ "hashbrown 0.15.5",
  "ttf-parser",
 ]
 

@@ -1,0 +1,20 @@
+[package]
+name = "blit-linuxfb"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "blit on a Linux framebuffer: 8/32 bpp pixels, evdev touch, fontdue text, e-ink refresh"
+
+[dependencies]
+blit.workspace = true
+blit-widget.workspace = true
+blit-gui.workspace = true
+blit-cpu = { workspace = true, features = ["std"] }
+blit-util.workspace = true
+fontdue.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
