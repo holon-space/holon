@@ -6,6 +6,9 @@
 mod pid_file_support;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use holon_net_shell::effect::Group;
@@ -31,6 +34,7 @@ use pid_file_support::held_plan;
 use pid_file_support::read_back;
 use pid_file_support::record;
 use pid_file_support::records;
+use pid_file_support::shutdown_within;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::Config;
@@ -74,8 +78,67 @@ enum Op {
     Restart,
 }
 
+#[test]
+#[should_panic(expected = "still run after")]
+fn a_runtime_task_that_outlives_the_shutdown_wait_is_named() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a tokio runtime");
+    let (started, running) = std::sync::mpsc::channel();
+    runtime.spawn_blocking(move || {
+        started.send(()).expect("the test listens");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    running.recv().expect("the blocking task starts");
+    shutdown_within(runtime, Duration::from_millis(100));
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 16, ..Config::default() })]
+
+    /// Once a lab is dropped, its runtime has ended every task, or the drop
+    /// failed naming the shutdown wait.
+    #[test]
+    fn a_dropped_lab_has_ended_its_runtime_tasks(
+        flavor in flavor(),
+        hold in (20u64..300).prop_map(Duration::from_millis),
+    ) {
+        let lab = Lab::new(flavor);
+        let (started, running) = std::sync::mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&ended);
+        let _pending = lab.call(Caller::RuntimeTask, move |_| {
+            started.send(()).expect("the test listens");
+            std::thread::sleep(hold);
+            done.store(true, Ordering::SeqCst);
+        });
+        running.recv().expect("the runtime task starts");
+        drop(lab);
+        prop_assert!(
+            ended.load(Ordering::SeqCst),
+            "a runtime task of {hold:?} still ran after its lab was dropped"
+        );
+    }
+}
+
 fn start_attempt() -> impl Strategy<Value = u64> {
     prop_oneof![2 => 0..CROWDED, 1 => 0..ATTEMPTS]
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 8, ..Config::default() })]
+
+    /// A call whose closure panics ends the waiting test with a panic, whichever
+    /// way the call was made: the missing answer is no late answer.
+    #[test]
+    fn a_call_that_panics_ends_the_waiting_test(flavor in flavor(), how in caller()) {
+        let lab = Lab::new(flavor);
+        let pending = lab.call(how, |_| -> u8 { panic!("the call fails") });
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pending.timed_within(BOUND).is_ok()
+        }));
+        prop_assert!(waited.is_err(), "the wait returned {waited:?} for a call that panicked");
+    }
 }
 
 fn op() -> impl Strategy<Value = Op> {

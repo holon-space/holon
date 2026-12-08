@@ -396,7 +396,7 @@ impl Lab {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let driver = std::thread::spawn(move || {
             let _ = runtime.block_on(stopped);
-            runtime.shutdown_timeout(SETTLE);
+            shutdown_within(runtime, SETTLE);
         });
         Self {
             dir,
@@ -552,18 +552,6 @@ impl Lab {
         }
     }
 
-    /// Ends every group this lab saw that is still alive, and the runtime.
-    pub fn finish(mut self) -> Arc<Runner> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(driver) = self.driver.take() {
-            driver.join().expect("the runtime driver does not panic");
-        }
-        self.kill_seen();
-        Arc::clone(&self.runner)
-    }
-
     pub fn kill_seen(&self) {
         for pgid in self.seen.lock().unwrap().values() {
             if alive(*pgid) {
@@ -580,6 +568,12 @@ impl Drop for Lab {
             let _ = stop.send(());
         }
         self.kill_seen();
+        if let Some(driver) = self.driver.take() {
+            let ended = driver.join();
+            if !std::thread::panicking() {
+                ended.expect("the runtime driver does not panic");
+            }
+        }
     }
 }
 
@@ -635,6 +629,16 @@ fn leader_runs(pgid: Pgid) -> bool {
     let stat = String::from_utf8_lossy(&out.stdout);
     let stat = stat.trim();
     !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// Panics when the runtime's tasks still run after `limit`.
+pub fn shutdown_within(runtime: tokio::runtime::Runtime, limit: Duration) {
+    let began = Instant::now();
+    runtime.shutdown_timeout(limit);
+    assert!(
+        began.elapsed() < limit - limit / 10,
+        "the runtime's tasks still run after {limit:?}"
+    );
 }
 
 /// Polls `check` until it holds, for at most [`SETTLE`]; the last mismatch

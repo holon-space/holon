@@ -76,6 +76,103 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// grace; the members get this long to die.
 const DROPPED: Duration = Duration::from_secs(1);
 
+/// The token of the sleep that stands in for a leader that does not leave.
+const LONG_LIVED_LEADER: &str = "42";
+
+fn wait_leader_gone(pgid: i32, limit: Duration) -> Result<(), String> {
+    if wait_until(limit, || !living_members(pgid).contains(&pgid)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the released leader {pgid} still lives after {limit:?}"
+        ))
+    }
+}
+
+#[test]
+fn a_leader_that_outlives_its_wait_is_named_in_the_error() {
+    let leader = Foreign::start(LONG_LIVED_LEADER);
+    assert!(
+        wait_until(DROPPED, || living_members(leader.pgid)
+            .contains(&leader.pgid)),
+        "the leader lives"
+    );
+    let told = wait_leader_gone(leader.pgid, Duration::from_millis(100))
+        .expect_err("a running leader is not gone");
+    assert!(told.contains(&leader.pgid.to_string()), "{told}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4, ..ProptestConfig::default() })]
+
+    /// A restart whose released leader stays alive names that leader.
+    #[test]
+    fn a_restart_names_a_released_leader_that_stays(index in any::<Index>(), ms in 0u64..30) {
+        let mut case = Case::new(90_001);
+        case.leader_wait = Duration::from_millis(200);
+        case.start_host(false, &[]).expect("the host opens");
+        let plan = ChildPlan {
+            trap_term: false,
+            member: restart_support::Member::None,
+            leader: Leader::Reads,
+            timeout_ms: None,
+            code: 0,
+            transition: "t".into(),
+            subject: "s".into(),
+        };
+        let run = case.start_run(0, &plan).expect("the run starts");
+        case.wait_spawned(run, ANSWER).expect("the run spawns");
+        let stayer = Foreign::start(LONG_LIVED_LEADER);
+        prop_assert!(wait_until(DROPPED, || living_members(stayer.pgid).contains(&stayer.pgid)));
+        case.runs[run].pgid = Some(stayer.pgid);
+        let told = case
+            .restart(&KillPoint::Released(index, ms), false, None, None, &[], &[])
+            .expect_err("a leader that stays is named");
+        prop_assert!(
+            told.contains(&format!("the released leader {} still lives", stayer.pgid)),
+            "{}",
+            told
+        );
+    }
+}
+
+proptest! {
+    /// An event line that is not JSON reaches the test as an error, and
+    /// the events before it arrive in order.
+    #[test]
+    fn a_host_event_that_is_not_json_is_an_error(
+        before in prop::collection::vec(0u32..1000, 0..5),
+        garbage in "[a-z ]{1,12}",
+    ) {
+        let mut text = String::new();
+        for n in &before {
+            text.push_str(&format!("{}{{\"n\":{n}}}\n", restart_support::EVENT));
+        }
+        text.push_str(&format!("{}{garbage}\n", restart_support::EVENT));
+        let (tx, rx) = std::sync::mpsc::channel();
+        restart_support::forward_events(text.as_bytes(), &tx);
+        drop(tx);
+        let got: Vec<Result<Value, String>> = rx.iter().collect();
+        prop_assert_eq!(got.len(), before.len() + 1);
+        for (g, n) in got.iter().zip(&before) {
+            prop_assert_eq!(g.as_ref().expect("an event"), &json!({"n": n}));
+        }
+        prop_assert!(got.last().expect("the error").is_err());
+    }
+}
+
+/// A command line that is not JSON ends the host with a failure.
+#[test]
+fn a_host_that_reads_a_command_that_is_not_json_fails() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut host = Host::start(HOST_TEST, dir.path(), false, 1);
+    host.send_raw("not json");
+    let status = host
+        .wait_exit(ANSWER)
+        .expect("the host ends after a line that is not a command");
+    assert!(!status.success(), "the host ended with {status:?}");
+}
+
 /// The host process; a no-op unless a test started it.
 #[test]
 fn restart_host() {
@@ -507,6 +604,8 @@ struct Case {
     bare: Vec<Bare>,
     /// An open refused a malformed spawn record; the case ends.
     refused: bool,
+    /// How long a restart waits for a released leader to leave.
+    leader_wait: Duration,
 }
 
 impl Drop for Case {
@@ -535,6 +634,7 @@ impl Case {
             foreign: Vec::new(),
             bare: Vec::new(),
             refused: false,
+            leader_wait: ANSWER,
         }
     }
 
@@ -1165,7 +1265,7 @@ impl Case {
         // A released leader exits; once no leader is a zombie, each leader
         // either runs or is gone for the whole open.
         if let Some(pgid) = exiting {
-            wait_until(ANSWER, || !living_members(pgid).contains(&pgid));
+            wait_leader_gone(pgid, self.leader_wait)?;
         }
         let groups: Vec<i32> = self.runs.iter().filter_map(|r| r.pgid).collect();
         if !wait_until(ANSWER, || groups.iter().all(|g| !leader_is_zombie(*g))) {

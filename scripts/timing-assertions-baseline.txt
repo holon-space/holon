@@ -240,6 +240,7 @@ crates/holon-net-shell/tests/probe_run.rs	liveness	std::time::Instant::now() < d
 crates/holon-net-shell/tests/shell_effect.rs	liveness	assert!(Instant::now() < deadline, "the child never {what}");
 crates/holon-net-shell/tests/shell_log_paths.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-net-shell/tests/shell_pid_file_held_write.rs	timing	holon_api::duration_budget::DurationBudget::small("pid-file caller answer", BOUND)
+crates/holon-net-shell/tests/pid_file_support/mod.rs	liveness	began.elapsed() < limit - limit / 10,
 crates/holon-netd/tests/netd_start_pid_file.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(

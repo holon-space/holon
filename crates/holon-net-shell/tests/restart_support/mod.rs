@@ -42,7 +42,7 @@ use serde_json::json;
 
 pub const HOST_DIR: &str = "HOLON_RESTART_HOST_DIR";
 pub const HOST_FLAVOR: &str = "HOLON_RESTART_HOST_FLAVOR";
-const EVENT: &str = "@@ ";
+pub const EVENT: &str = "@@ ";
 
 /// The sleep argument every child and member carries: a duration no case
 /// outlives, whose fraction is the token.
@@ -587,7 +587,7 @@ fn host_runtime(multi_thread: bool) -> tokio::runtime::Runtime {
 /// a new runtime and no runner in the same process.
 pub fn host_main(dir: PathBuf, multi_thread: bool) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    std::thread::spawn(move || {
+    let commands = std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let line = line.expect("the host reads its stdin");
             tx.send(serde_json::from_str(&line).expect("a command is JSON"))
@@ -611,6 +611,7 @@ pub fn host_main(dir: PathBuf, multi_thread: bool) {
             emit(json!({"ev": "rebooted"}));
         }
     }
+    commands.join().expect("the command reader does not panic");
 }
 
 /// Serves commands until stdin closes (`None`) or a `reboot` names the next
@@ -726,11 +727,29 @@ async fn serve(
     None
 }
 
+/// Passes each event line of `stdout` to `tx`; a line that is not JSON goes
+/// as an `Err` and ends the reading.
+pub fn forward_events(stdout: impl std::io::Read, tx: &mpsc::Sender<Result<Value, String>>) {
+    for line in std::io::BufReader::new(stdout).lines() {
+        let Ok(line) = line else { return };
+        // The harness prints the test's name on the line of the first event.
+        let Some((_, event)) = line.split_once(EVENT) else {
+            continue;
+        };
+        let parsed = serde_json::from_str(event)
+            .map_err(|e| format!("a host event is not JSON ({e}): {event}"));
+        let bad = parsed.is_err();
+        if tx.send(parsed).is_err() || bad {
+            return;
+        }
+    }
+}
+
 /// One host process, as the test sees it.
 pub struct Host {
     child: Child,
     stdin: Option<ChildStdin>,
-    events: mpsc::Receiver<Value>,
+    events: mpsc::Receiver<Result<Value, String>>,
     backlog: VecDeque<Value>,
     pub pid: i32,
     stderr: PathBuf,
@@ -756,20 +775,7 @@ impl Host {
         let pid = child.id() as i32;
         let stdout = child.stdout.take().expect("the host's stdout is piped");
         let (tx, events) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                // The harness prints the test's name on the line of the first
-                // event.
-                if let Some((_, event)) = line.split_once(EVENT)
-                    && tx
-                        .send(serde_json::from_str(event).expect("an event is JSON"))
-                        .is_err()
-                {
-                    return;
-                }
-            }
-        });
+        std::thread::spawn(move || forward_events(stdout, &tx));
         let stdin = child.stdin.take();
         Self {
             child,
@@ -799,6 +805,28 @@ impl Host {
         )
     }
 
+    /// Writes `line` to the host's stdin as it is.
+    pub fn send_raw(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("the host's stdin is open");
+        writeln!(stdin, "{line}")
+            .and_then(|()| stdin.flush())
+            .expect("the host takes a line");
+    }
+
+    /// How the host ended; `None` while it runs after `limit`.
+    pub fn wait_exit(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("the host can be waited for") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn send(&mut self, cmd: Value) -> Result<(), String> {
         let stdin = self.stdin.as_mut().expect("the host's stdin is open");
         match writeln!(stdin, "{cmd}").and_then(|()| stdin.flush()) {
@@ -821,8 +849,9 @@ impl Host {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left) {
-                Ok(event) if pick(&event) => return Ok(event),
-                Ok(event) => self.backlog.push_back(event),
+                Ok(Err(bad)) => return Err(bad),
+                Ok(Ok(event)) if pick(&event) => return Ok(event),
+                Ok(Ok(event)) => self.backlog.push_back(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(format!(
                         "no {what} from the host within {limit:?}; queued: {:?}",
@@ -847,7 +876,8 @@ impl Host {
     /// The events that arrived and nobody took yet.
     pub fn drain(&mut self) -> Vec<Value> {
         while let Ok(event) = self.events.try_recv() {
-            self.backlog.push_back(event);
+            self.backlog
+                .push_back(event.expect("the host's events are JSON"));
         }
         self.backlog.drain(..).collect()
     }
