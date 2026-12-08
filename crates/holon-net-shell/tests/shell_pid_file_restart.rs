@@ -121,6 +121,28 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(Config { cases: 2, ..Config::default() })]
+
+    /// A lab dropped while its test fails leaves that failure as the one the
+    /// test reports, also when its runtime outlives the shutdown wait.
+    #[test]
+    fn a_lab_dropped_by_a_failing_test_keeps_that_failure(workers in 1usize..=4) {
+        let failed = std::panic::catch_unwind(|| {
+            let lab = Lab::new(Flavor::MultiThread(workers));
+            let (started, running) = std::sync::mpsc::channel();
+            let _pending = lab.call(Caller::RuntimeTask, move |_| {
+                started.send(()).expect("the test listens");
+                std::thread::sleep(SETTLE + Duration::from_secs(1));
+            });
+            running.recv().expect("the runtime task starts");
+            panic!("the test fails");
+        });
+        let payload = failed.expect_err("the test body panics");
+        prop_assert_eq!(payload.downcast_ref::<&str>().copied(), Some("the test fails"));
+    }
+}
+
 fn start_attempt() -> impl Strategy<Value = u64> {
     prop_oneof![2 => 0..CROWDED, 1 => 0..ATTEMPTS]
 }

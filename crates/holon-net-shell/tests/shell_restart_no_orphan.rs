@@ -161,6 +161,29 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4, ..ProptestConfig::default() })]
+
+    /// A host event line that is not JSON is the error a call returns, also
+    /// behind queued events.
+    #[test]
+    fn a_call_returns_a_host_event_that_is_not_json(
+        pings in 0usize..3,
+        garbage in "[a-z ]{1,12}",
+    ) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut host = Host::start(HOST_TEST, dir.path(), false, 1);
+        for _ in 0..pings {
+            host.send(json!({"op": "ping"})).expect("the host takes a ping");
+        }
+        let text = format!("not json {garbage}");
+        let told = host
+            .call(json!({"op": "say", "text": text}), "never", ANSWER)
+            .expect_err("a line that is not JSON is an error");
+        prop_assert!(told.contains("a host event is not JSON") && told.contains(&text), "{}", told);
+    }
+}
+
 /// A command line that is not JSON ends the host with a failure.
 #[test]
 fn a_host_that_reads_a_command_that_is_not_json_fails() {

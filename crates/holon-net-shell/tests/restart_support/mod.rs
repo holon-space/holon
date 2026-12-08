@@ -513,6 +513,10 @@ pub fn group_json(g: &Group) -> Value {
 }
 
 fn emit(event: Value) {
+    emit_raw(&event.to_string());
+}
+
+fn emit_raw(event: &str) {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{EVENT}{event}").expect("the host writes its event");
     out.flush().expect("the host flushes its event");
@@ -720,6 +724,7 @@ async fn serve(
                 Err(e) => emit(json!({"ev": "second", "ok": false, "error": e.to_string()})),
             },
             "ping" => emit(json!({"ev": "pong"})),
+            "say" => emit_raw(cmd["text"].as_str().expect("a say names its text")),
             "reboot" => return Some(cmd["multi"].as_bool().expect("a reboot names the flavor")),
             other => panic!("unknown host command {other}"),
         }
