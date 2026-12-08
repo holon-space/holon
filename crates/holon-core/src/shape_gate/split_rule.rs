@@ -105,6 +105,13 @@ pub fn expected_after(before: &[Child], origin: &str, position: usize) -> Vec<Ch
     after
 }
 
+/// The children after `join_block` at the start of the origin and then the
+/// join's inverse `restore_split`: the children before the join, in the same
+/// order and with the same texts.
+pub fn expected_after_join_undone(before: &[Child]) -> Vec<Child> {
+    before.to_vec()
+}
+
 #[cfg(feature = "testing")]
 pub fn split_case() -> impl proptest::strategy::Strategy<Value = SplitCase> {
     use proptest::prelude::*;

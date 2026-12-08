@@ -3372,6 +3372,108 @@ mod tests {
         check(first_option_split_at_start());
         proptest!(ProptestConfig::with_cases(64), |(case in split_case())| check(case));
     }
+
+    /// `join_block` on the SqlOnly store and then its inverse `restore_split`
+    /// leave the children as they were, the oracle the shape-gate simulator
+    /// is checked with too.
+    #[test]
+    fn the_stored_join_undo_puts_the_block_back_at_its_slot() {
+        use holon_core::BlockQueryHelpers;
+        use holon_core::OperationProvider;
+        use holon_core::UndoAction;
+        use holon_core::shape_gate::split_rule::Child;
+        use holon_core::shape_gate::split_rule::SplitCase;
+        use holon_core::shape_gate::split_rule::expected_after_join_undone;
+        use holon_core::shape_gate::split_rule::first_option_split_at_start;
+        use holon_core::shape_gate::split_rule::split_case;
+        use proptest::prelude::*;
+
+        async fn children(ops: &SqlBlockOperations, known: &[String]) -> Vec<Child> {
+            ops.children_ordered(&EntityUri::block("p"))
+                .await
+                .expect("the parent's children read back")
+                .into_iter()
+                .map(|b| {
+                    let id = b.id.id().to_string();
+                    (known.contains(&id).then_some(id), b.content)
+                })
+                .collect()
+        }
+
+        async fn join_undo_and_compare(case: &SplitCase) -> (Vec<Child>, Vec<Child>) {
+            let (_backend, ops, handle) = setup_sql_block_ops().await;
+            insert_raw(&handle, "block:p", "sentinel:no_parent", "80").await;
+            let keys = case.sort_keys();
+            for (i, key) in keys.iter().enumerate() {
+                let id = SplitCase::child_id(i);
+                let properties = match case.child_option(i) {
+                    Some(option) => format!("'{{\"option\":\"{option}\"}}'"),
+                    None => "NULL".to_string(),
+                };
+                handle
+                    .execute(
+                        &format!(
+                            "INSERT INTO block_raw (id, parent_id, sort_key, content, \
+                             content_type, properties, created_at, updated_at) VALUES \
+                             ('block:{id}', 'block:p', '{key}', '{}', 'text', {properties}, 0, \
+                             0)",
+                            case.child_content(i)
+                        ),
+                        vec![],
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("insert {id}: {e}"));
+            }
+            let known: Vec<String> = (0..keys.len()).map(SplitCase::child_id).collect();
+            let before = children(&ops, &known).await;
+            let origin = EntityUri::block(&SplitCase::child_id(case.origin));
+            let joined = ops
+                .join_block(&origin, 0)
+                .await
+                .expect("the join of a leaf child at its start succeeds");
+            let UndoAction::Undo(inverse) = joined.undo else {
+                panic!(
+                    "the join of a leaf child is undoable, got {:?}",
+                    joined.undo
+                );
+            };
+            let params: StorageEntity = inverse
+                .params
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect();
+            ops.execute_operation(
+                &holon_api::EntityName::new(Block::entity_name()),
+                &inverse.op_name,
+                params,
+            )
+            .await
+            .expect("the join's inverse applies");
+            (
+                children(&ops, &known).await,
+                expected_after_join_undone(&before),
+            )
+        }
+
+        let check = |case: SplitCase| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            // ALLOW(block_on): a sync proptest case drives its own fresh
+            // runtime.
+            let (stored, expected) = runtime.block_on(join_undo_and_compare(&case));
+            assert_eq!(
+                stored,
+                expected,
+                "children (id, content) in sibling order after join_block and its inverse, for \
+                 {case:?} with keys {:?}",
+                case.sort_keys()
+            );
+        };
+        check(first_option_split_at_start());
+        proptest!(ProptestConfig::with_cases(64), |(case in split_case())| check(case));
+    }
 }
 
 #[cfg(test)]
