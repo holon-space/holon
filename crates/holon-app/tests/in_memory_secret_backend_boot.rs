@@ -909,74 +909,63 @@ enum ShareSecret {
 fn share_credentials_follow_the_platform_setting_for_every_secret() {
     use proptest::prelude::*;
 
-    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
-        cases: 4,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    });
-    runner
-        .run(
-            &(
-                prop_oneof![Just(None), Just(Some("platform"))],
-                prop_oneof![Just(ShareSecret::Capability), Just(ShareSecret::OwnerKey)],
-            ),
-            |(setting, secret)| {
-                // SAFETY: one process per test (nextest); the previous case's
-                // runtime is dropped before the environment changes.
-                unsafe {
-                    std::env::remove_var(holon_secrets::BACKEND_SEED_ENV);
-                    match setting {
-                        Some(v) => std::env::set_var(holon_secrets::BACKEND_ENV, v),
-                        None => std::env::remove_var(holon_secrets::BACKEND_ENV),
-                    }
-                }
-                let dir = tempfile::tempdir().expect("tempdir");
-                let rt = runtime();
-                let device: Arc<dyn holon_secrets::KeychainStore> =
-                    Arc::new(holon_secrets::InMemoryKeychainStore::new());
-                let boot = rt.block_on(boot_through_the_setting(dir.path(), move |injector| {
-                    injector.override_provider::<holon_secrets::DeviceKeychain>(
-                        fluxdi::Provider::root(move |_| {
-                            Arc::new(holon_secrets::DeviceKeychain(device.clone()))
-                        }),
-                    );
-                }));
-                let credentials = boot
-                    .credentials
-                    .as_ref()
-                    .map_err(|e| TestCaseError::fail(format!("no bound credentials: {e}")))?;
-                let before = holon_secrets::machine_keychain_attempts();
-                let result = match secret {
-                    ShareSecret::Capability => credentials.load_capability("p1668-v").map(|_| ()),
-                    ShareSecret::OwnerKey => {
-                        credentials.owner_key(&ConditionBus::new()).map(|_| ())
-                    }
-                };
-                let err = match result {
-                    Ok(()) => {
-                        return Err(TestCaseError::fail(format!(
-                            "{secret:?} under setting {setting:?} succeeded in a test process: \
+    // The domain is closed and small: every run covers all of it.
+    let case = |(setting, secret): (Option<&str>, ShareSecret)| -> Result<(), TestCaseError> {
+        // SAFETY: one process per test (nextest); the previous case's
+        // runtime is dropped before the environment changes.
+        unsafe {
+            std::env::remove_var(holon_secrets::BACKEND_SEED_ENV);
+            match setting {
+                Some(v) => std::env::set_var(holon_secrets::BACKEND_ENV, v),
+                None => std::env::remove_var(holon_secrets::BACKEND_ENV),
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = runtime();
+        let device: Arc<dyn holon_secrets::KeychainStore> =
+            Arc::new(holon_secrets::InMemoryKeychainStore::new());
+        let boot = rt.block_on(boot_through_the_setting(dir.path(), move |injector| {
+            injector.override_provider::<holon_secrets::DeviceKeychain>(fluxdi::Provider::root(
+                move |_| Arc::new(holon_secrets::DeviceKeychain(device.clone())),
+            ));
+        }));
+        let credentials = boot
+            .credentials
+            .as_ref()
+            .map_err(|e| TestCaseError::fail(format!("no bound credentials: {e}")))?;
+        let before = holon_secrets::machine_keychain_attempts();
+        let result = match secret {
+            ShareSecret::Capability => credentials.load_capability("p1668-v").map(|_| ()),
+            ShareSecret::OwnerKey => credentials.owner_key(&ConditionBus::new()).map(|_| ()),
+        };
+        let err = match result {
+            Ok(()) => {
+                return Err(TestCaseError::fail(format!(
+                    "{secret:?} under setting {setting:?} succeeded in a test process: \
                              the store is not the platform store"
-                        )));
-                    }
-                    Err(e) => format!("{e:#}"),
-                };
-                prop_assert!(
-                    err.contains("grant_login_keychain"),
-                    "{:?} under setting {:?}: the platform store refuses by the grant; got {}",
-                    secret,
-                    setting,
-                    err
-                );
-                prop_assert!(
-                    holon_secrets::machine_keychain_attempts() > before,
-                    "{:?}: the call must reach the machine-keychain seam",
-                    secret
-                );
-                drop(boot);
-                drop(rt);
-                Ok(())
-            },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+                )));
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        prop_assert!(
+            err.contains("grant_login_keychain"),
+            "{:?} under setting {:?}: the platform store refuses by the grant; got {}",
+            secret,
+            setting,
+            err
+        );
+        prop_assert!(
+            holon_secrets::machine_keychain_attempts() > before,
+            "{:?}: the call must reach the machine-keychain seam",
+            secret
+        );
+        drop(boot);
+        drop(rt);
+        Ok(())
+    };
+    for setting in [None, Some("platform")] {
+        for secret in [ShareSecret::Capability, ShareSecret::OwnerKey] {
+            case((setting, secret)).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
 }
