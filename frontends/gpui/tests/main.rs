@@ -69,6 +69,7 @@ mod nested_page_real_engine;
 mod overlay_sidebar_dismisses_windowed;
 mod pairing_conflict_badge_windowed;
 mod pairing_deferred_reimport_windowed;
+mod pairing_entry_windowed;
 mod pairing_toast_fits_the_window_windowed;
 mod panel_scroll_spike;
 mod panic_records_seen_after_a_drawn_frame_windowed;
