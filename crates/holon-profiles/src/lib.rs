@@ -3371,34 +3371,51 @@ variants:
         );
     }
 
-    /// A `thing` profile whose renders name `generation`; odd generations
-    /// drop the first variant, so the same row matches other variant indices.
-    fn generation_profile(generation: u8) -> EntityProfile {
+    /// Entity schemes whose profiles match the same variant indices for the
+    /// same row data but render differently.
+    const RESOLVER_ENTITIES: [&str; 2] = ["thing", "gadget"];
+
+    /// A profile whose renders name its entity and `generation`; odd
+    /// generations drop the first variant, so the same row matches other
+    /// variant indices.
+    fn generation_profile(entity: &str, generation: u8) -> EntityProfile {
         let first = if generation % 2 == 0 {
             format!(
-                "  - name: one\n    condition: \"= kind == 1\"\n    render: 'text(\"one-{generation}\")'\n"
+                "  - name: one\n    condition: \"= kind == 1\"\n    render: 'text(\"{entity}-one-{generation}\")'\n"
             )
         } else {
             String::new()
         };
         make_test_profile(&format!(
-            "entity_name: thing\ncomputed: {{}}\nvariants:\n{first}  - name: some\n    \
-             condition: \"= kind >= 1\"\n    render: 'text(\"some-{generation}\")'\n  - name: \
-             default\n    render: 'text(\"default-{generation}\")'\n"
+            "entity_name: {entity}\ncomputed: {{}}\nvariants:\n{first}  - name: some\n    \
+             condition: \"= kind >= 1\"\n    render: 'text(\"{entity}-some-{generation}\")'\n  - name: \
+             default\n    render: 'text(\"{entity}-default-{generation}\")'\n"
         ))
     }
 
-    fn thing_operations(providers: &[u8]) -> HashMap<EntityName, Vec<OperationDescriptor>> {
-        HashMap::from([(
-            EntityName::new("thing"),
-            providers
-                .iter()
-                .map(|p| holon_core::generate_sync_operation(&format!("provider{p}")))
-                .collect(),
-        )])
+    fn generation_profiles(generation: u8) -> Vec<EntityProfile> {
+        RESOLVER_ENTITIES
+            .iter()
+            .map(|entity| generation_profile(entity, generation))
+            .collect()
     }
 
-    fn thing_resolver(
+    fn resolver_operations(providers: &[u8]) -> HashMap<EntityName, Vec<OperationDescriptor>> {
+        RESOLVER_ENTITIES
+            .iter()
+            .map(|entity| {
+                (
+                    EntityName::new(*entity),
+                    providers
+                        .iter()
+                        .map(|p| holon_core::generate_sync_operation(&format!("provider{p}")))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn resolver_at(
         generation: u8,
         operations: HashMap<EntityName, Vec<OperationDescriptor>>,
     ) -> ProfileResolver {
@@ -3411,22 +3428,25 @@ variants:
             holon_api::UiInfo::default(),
             LiveEntities::new(),
             operations,
-            vec![generation_profile(generation)],
+            generation_profiles(generation),
             TypeRegistry::new().vault_profile_claims(),
             Arc::new(holon_conditions::ConditionBus::new()),
         )
     }
 
-    fn thing_row(kind: i64) -> HashMap<String, Value> {
+    fn resolver_row(entity: usize, kind: i64) -> HashMap<String, Value> {
         HashMap::from([
-            ("id".to_string(), Value::String("thing:one".to_string())),
+            (
+                "id".to_string(),
+                Value::String(format!("{}:one", RESOLVER_ENTITIES[entity])),
+            ),
             ("kind".to_string(), Value::Integer(kind)),
         ])
     }
 
     #[derive(Debug, Clone)]
     enum ResolverStep {
-        Resolve(i64),
+        Resolve { entity: usize, kind: i64 },
         ReloadProfiles,
         ReloadOperations(Vec<u8>),
     }
@@ -3437,42 +3457,62 @@ variants:
     #[tokio::test]
     async fn a_resolve_after_a_reload_returns_the_reloaded_profile() {
         use proptest::prelude::*;
-        let shapes =
-            |r: &ProfileResolver, kind| r.resolve_with_variants(&thing_row(kind)).0.variants.len();
-        let fixed = thing_resolver(0, thing_operations(&[0]));
-        assert_eq!(
-            (shapes(&fixed, 0), shapes(&fixed, 1), shapes(&fixed, 2)),
-            (1, 3, 2),
-            "the drawn kinds match different variant sets"
-        );
+        let resolve = |r: &ProfileResolver, entity, kind| {
+            r.resolve_with_variants(&resolver_row(entity, kind)).0
+        };
+        // A fresh resolver per resolve: these preconditions hold on the inputs,
+        // whatever the shared cache does.
+        let fresh =
+            |entity, kind| resolve(&resolver_at(0, resolver_operations(&[0])), entity, kind);
+        for entity in 0..RESOLVER_ENTITIES.len() {
+            assert_eq!(
+                (0..3)
+                    .map(|kind| fresh(entity, kind).variants.len())
+                    .collect::<Vec<_>>(),
+                vec![1, 3, 2],
+                "the drawn kinds match different variant sets"
+            );
+        }
+        for kind in 0..3 {
+            assert_ne!(
+                format!("{:?}", fresh(0, kind)),
+                format!("{:?}", fresh(1, kind)),
+                "the entities render differently for the same variant indices"
+            );
+        }
         let step = prop_oneof![
-            4 => (0i64..3).prop_map(ResolverStep::Resolve),
+            4 => (0..RESOLVER_ENTITIES.len(), 0i64..3)
+                .prop_map(|(entity, kind)| ResolverStep::Resolve { entity, kind }),
             1 => Just(ResolverStep::ReloadProfiles),
             1 => proptest::collection::vec(0u8..4, 0..3).prop_map(ResolverStep::ReloadOperations),
         ];
         proptest::proptest!(|(steps in proptest::collection::vec(step, 1..24))| {
             let mut generation = 0u8;
             let mut providers = vec![0u8];
-            let sut = thing_resolver(generation, thing_operations(&providers));
+            let sut = resolver_at(generation, resolver_operations(&providers));
             for step in steps {
                 match step {
-                    ResolverStep::Resolve(kind) => {
-                        let got = sut.resolve_with_variants(&thing_row(kind)).0;
-                        let want = thing_resolver(generation, thing_operations(&providers))
-                            .resolve_with_variants(&thing_row(kind))
-                            .0;
+                    ResolverStep::Resolve { entity, kind } => {
+                        let got = resolve(&sut, entity, kind);
+                        let want = resolve(
+                            &resolver_at(generation, resolver_operations(&providers)),
+                            entity,
+                            kind,
+                        );
                         prop_assert_eq!(format!("{got:?}"), format!("{want:?}"));
                     }
                     ResolverStep::ReloadProfiles => {
                         generation += 1;
-                        sut.profile_signal().set(Arc::new(ProfileCache::new(HashMap::from([(
-                            EntityName::new("thing"),
-                            generation_profile(generation),
-                        )]))));
+                        sut.profile_signal().set(Arc::new(ProfileCache::new(
+                            generation_profiles(generation)
+                                .into_iter()
+                                .map(|profile| (profile.entity_name.clone(), profile))
+                                .collect(),
+                        )));
                     }
                     ResolverStep::ReloadOperations(next) => {
                         providers = next;
-                        sut.set_entity_operations(thing_operations(&providers));
+                        sut.set_entity_operations(resolver_operations(&providers));
                     }
                 }
             }
