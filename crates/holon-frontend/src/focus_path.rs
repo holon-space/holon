@@ -797,15 +797,21 @@ fn live_block_id(node: &ReactiveViewModel) -> Option<EntityUri> {
 
 /// `chain` (the `live_block` ids embedding `node`) extended by `node`'s own
 /// block. The view model does not refuse a block that embeds itself (only the
-/// frontends stop mounting it), so a walk through resolved content must.
+/// frontends stop mounting it), so a walk through resolved content must. A
+/// `live_block` whose `content` is only the `empty` placeholder (unmounted)
+/// ends the walk, so it is no cycle.
 fn embed_chain(
     node: &ReactiveViewModel,
+    content: &[Arc<ReactiveViewModel>],
     chain: &[EntityUri],
     entity_id: &EntityUri,
 ) -> Vec<EntityUri> {
     let mut chain = chain.to_vec();
     if let Some(block_id) = live_block_id(node) {
-        if chain.contains(&block_id) {
+        let mounted = content
+            .iter()
+            .any(|c| c.widget_name().as_deref() != Some("empty"));
+        if mounted && chain.contains(&block_id) {
             panic!(
                 "live_block {block_id} embeds itself while resolving input for {entity_id}: \
                  embed path {chain:?} -> {block_id}"
@@ -825,9 +831,9 @@ fn own_levels(
     children: Children<'_>,
 ) -> Vec<Vec<Arc<ReactiveViewModel>>> {
     let below = |n: &ReactiveViewModel, chain: &[EntityUri]| {
-        let chain = embed_chain(n, chain, entity_id);
-        children(n)
-            .into_iter()
+        let kids = children(n);
+        let chain = embed_chain(n, &kids, chain, entity_id);
+        kids.into_iter()
             .filter(|c| resolve_entity_id(c).is_none_or(|id| &id == entity_id))
             .map(|c| (c, chain.clone()))
             .collect::<Vec<_>>()
@@ -1149,9 +1155,10 @@ fn dfs_find(
     children: Children<'_>,
     stack: &mut Vec<Arc<ReactiveViewModel>>,
 ) -> bool {
+    let kids = children(node);
     if live_block_id(node).is_some() {
         let chain: Vec<EntityUri> = stack.iter().filter_map(|a| live_block_id(a)).collect();
-        embed_chain(node, &chain, entity_id);
+        embed_chain(node, &kids, &chain, entity_id);
     }
     stack.push(node.clone());
 
@@ -1159,7 +1166,7 @@ fn dfs_find(
         return true;
     }
 
-    for child in children(node) {
+    for child in kids {
         if dfs_find(&child, entity_id, children, stack) {
             return true;
         }

@@ -6,8 +6,9 @@
 //! the streaming `MutableTree` wrapper, a `live_block` of the row) plus
 //! hand-built template wrappers, and checks every routing entry point:
 //! - P1 chrome invariance: the wrapped page resolves what the bare page does;
-//! - P2 dispatch: a chord the row binds dispatches that op on the row, and so
-//!   does a primary click (`find_click_intent_oneshot`);
+//! - P2 dispatch: a chord, and a primary click (`find_click_intent_oneshot`),
+//!   runs the op of the shallowest own node of the row that binds it; rows draw
+//!   a chain of own layers that bind per depth another op or nothing;
 //! - P3 agreement: all entry points resolve the same action;
 //! - P4 navigation: Up/Down focus targets do not change with the chrome.
 
@@ -107,13 +108,46 @@ enum Collection {
     TreeStreaming,
 }
 
+/// A same-entity node in the chain below the row root.
+#[derive(Clone, Debug)]
+struct Layer {
+    /// Each chord at most once, bound to the named op.
+    chords: Vec<(ChordOp, &'static str)>,
+    click: Option<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 struct RowSpec {
+    /// Bound by the root (and copied by the inner toggle) to their own names.
     ops: Vec<ChordOp>,
+    root_click: bool,
+    /// Outermost first; `layers[0]` is a child of the root.
+    layers: Vec<Layer>,
     /// Innermost first.
     chrome: Vec<Chrome>,
     inner_toggle: bool,
     inner_drag: bool,
+}
+
+/// The op `row` binds to input `label` at each own depth (root first, then
+/// each layer); `None` where that depth binds nothing.
+fn bindings(row: &RowSpec, label: &str) -> Vec<Option<&'static str>> {
+    if label == "click" {
+        return std::iter::once(row.root_click.then_some(CLICK_OP))
+            .chain(row.layers.iter().map(|l| l.click))
+            .collect();
+    }
+    let key = *ALL_OPS
+        .iter()
+        .find(|o| o.name() == label)
+        .expect("label names a chord");
+    std::iter::once(row.ops.contains(&key).then_some(key.name()))
+        .chain(
+            row.layers
+                .iter()
+                .map(|l| l.chords.iter().find(|(k, _)| *k == key).map(|(_, op)| *op)),
+        )
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -177,8 +211,18 @@ fn wiring(name: &str, chord: Option<&[Key]>) -> OperationWiring {
     )
 }
 
-/// The primary-click op every row root binds.
+/// The primary-click op a row root binds.
 const CLICK_OP: &str = "open_row";
+const CLICK_OPS: [&str; 3] = [CLICK_OP, "select_row", "expand_row"];
+
+fn click_wiring(name: &str) -> OperationWiring {
+    wiring_on(
+        name,
+        Some(Trigger::Click {
+            modifiers: holon_api::ClickModifiers::none(),
+        }),
+    )
+}
 
 fn wiring_on(name: &str, trigger: Option<Trigger>) -> OperationWiring {
     OperationWiring {
@@ -229,14 +273,23 @@ fn render_root(i: usize, row: &RowSpec) -> ReactiveViewModel {
         drag.operations = vec![wiring("move_block", None)];
         children.push(drag);
     }
+    let chain = row.layers.iter().rev().fold(None, |inner, layer| {
+        let mut node =
+            ReactiveViewModel::layout("row", Vec::from_iter(inner)).with_entity(row_data(i));
+        node.operations = layer
+            .chords
+            .iter()
+            .map(|(key, op)| wiring(op, Some(key.keys())))
+            .chain(layer.click.map(click_wiring))
+            .collect();
+        Some(node)
+    });
+    children.extend(chain);
     let mut root = ReactiveViewModel::layout("row", children).with_entity(row_data(i));
     root.operations = op_wirings(&row.ops);
-    root.operations.push(wiring_on(
-        CLICK_OP,
-        Some(Trigger::Click {
-            modifiers: holon_api::ClickModifiers::none(),
-        }),
-    ));
+    if row.root_click {
+        root.operations.push(click_wiring(CLICK_OP));
+    }
     root
 }
 
@@ -501,15 +554,10 @@ fn expected(spec: &PageSpec, i: usize, label: &str) -> Resolved {
             placement: String::new(),
         },
         "nav_up" | "nav_down" => Resolved::Nothing,
-        "click" => Resolved::Op {
-            entity_name: "block".into(),
-            op: CLICK_OP.into(),
-            entity_id: row_uri(i),
-        },
-        op => match spec.rows[i].ops.iter().find(|o| o.name() == op) {
-            Some(o) => Resolved::Op {
+        input => match bindings(&spec.rows[i], input).into_iter().flatten().next() {
+            Some(op) => Resolved::Op {
                 entity_name: "block".into(),
-                op: o.name().into(),
+                op: op.into(),
                 entity_id: row_uri(i),
             },
             None => Resolved::Nothing,
@@ -574,26 +622,49 @@ fn arb_chrome() -> impl Strategy<Value = Chrome> {
     ]
 }
 
+fn arb_layer() -> impl Strategy<Value = Layer> {
+    (
+        proptest::sample::subsequence(ALL_OPS.to_vec(), 0..=2),
+        proptest::collection::vec(proptest::sample::select(ALL_OPS.to_vec()), 2),
+        proptest::option::of(proptest::sample::select(CLICK_OPS.to_vec())),
+    )
+        .prop_map(|(keys, ops, click)| Layer {
+            chords: keys
+                .into_iter()
+                .zip(ops)
+                .map(|(k, o)| (k, o.name()))
+                .collect(),
+            click,
+        })
+}
+
 fn arb_row() -> impl Strategy<Value = RowSpec> {
     (
         proptest::sample::subsequence(ALL_OPS.to_vec(), 0..=ALL_OPS.len()),
+        any::<bool>(),
+        proptest::collection::vec(arb_layer(), 0..=3),
         proptest::collection::vec(arb_chrome(), 0..=3),
         any::<bool>(),
         any::<bool>(),
     )
-        .prop_map(|(ops, mut chrome, inner_toggle, inner_drag)| {
-            // A block cannot embed itself: one `live_block` of the row at most.
-            let mut seen_live_block = false;
-            chrome.retain(|c| {
-                *c != Chrome::LiveBlock || !std::mem::replace(&mut seen_live_block, true)
-            });
-            RowSpec {
-                ops,
-                chrome,
-                inner_toggle,
-                inner_drag,
-            }
-        })
+        .prop_map(
+            |(ops, root_click, layers, mut chrome, inner_toggle, inner_drag)| {
+                // A block cannot embed itself: one `live_block` of the row at
+                // most.
+                let mut seen_live_block = false;
+                chrome.retain(|c| {
+                    *c != Chrome::LiveBlock || !std::mem::replace(&mut seen_live_block, true)
+                });
+                RowSpec {
+                    ops,
+                    root_click,
+                    layers,
+                    chrome,
+                    inner_toggle,
+                    inner_drag,
+                }
+            },
+        )
 }
 
 fn arb_routed_page() -> impl Strategy<Value = PageSpec> {
@@ -630,6 +701,17 @@ fn count_arms(spec: &PageSpec, arms: &mut BTreeMap<String, usize>) {
         if r.inner_drag {
             bump("inner draggable".into());
         }
+        for input in ALL_OPS.iter().map(|o| o.name()).chain(["click"]) {
+            let kind = if input == "click" { "click" } else { "chord" };
+            let depths = bindings(r, input);
+            let bound: Vec<&str> = depths.iter().flatten().copied().collect();
+            if depths[0].is_none() && !bound.is_empty() {
+                bump(format!("{kind} bound only below the root"));
+            }
+            if bound.iter().any(|op| *op != bound[0]) {
+                bump(format!("{kind} bound deeper to another op"));
+            }
+        }
     }
 }
 
@@ -638,9 +720,51 @@ fn count_arms(spec: &PageSpec, arms: &mut BTreeMap<String, usize>) {
 fn row(ops: &[ChordOp], chrome: &[Chrome]) -> RowSpec {
     RowSpec {
         ops: ops.to_vec(),
+        root_click: true,
+        layers: vec![],
         chrome: chrome.to_vec(),
         inner_toggle: true,
         inner_drag: true,
+    }
+}
+
+fn layer(chords: &[(ChordOp, ChordOp)], click: Option<&'static str>) -> Layer {
+    Layer {
+        chords: chords.iter().map(|(k, op)| (*k, op.name())).collect(),
+        click,
+    }
+}
+
+/// Row 0 binds Alt+Up (`chord`) or the primary click only below the root,
+/// shallower to another op than deeper; row 1 binds it at the root and deeper
+/// to another op.
+fn precedence_page(chord: bool) -> PageSpec {
+    let bind = |op: ChordOp, click: &'static str| {
+        if chord {
+            layer(&[(ChordOp::MoveUp, op)], None)
+        } else {
+            layer(&[], Some(click))
+        }
+    };
+    let root_ops: &[ChordOp] = if chord { &[ChordOp::MoveUp] } else { &[] };
+    PageSpec {
+        rows: vec![
+            RowSpec {
+                root_click: chord,
+                layers: vec![
+                    bind(ChordOp::MoveUp, "select_row"),
+                    bind(ChordOp::Indent, "expand_row"),
+                ],
+                ..row(&[], &[])
+            },
+            RowSpec {
+                layers: vec![bind(ChordOp::Outdent, "select_row")],
+                inner_toggle: false,
+                ..row(root_ops, &[])
+            },
+        ],
+        collection: Collection::TreeStatic,
+        behind_live_block: false,
     }
 }
 
@@ -681,11 +805,13 @@ fn static_examples() -> Vec<(&'static str, PageSpec)> {
             },
         ),
         (
-            "P4 shrink (lane-1743.test.20261208T032709Z): live_block rows in a streaming tree",
+            "P4 shrink: live_block rows in a streaming tree",
             PageSpec {
                 rows: (0..2)
                     .map(|_| RowSpec {
                         ops: vec![],
+                        root_click: true,
+                        layers: vec![],
                         chrome: vec![Chrome::LiveBlock],
                         inner_toggle: false,
                         inner_drag: false,
@@ -694,6 +820,14 @@ fn static_examples() -> Vec<(&'static str, PageSpec)> {
                 collection: Collection::TreeStreaming,
                 behind_live_block: false,
             },
+        ),
+        (
+            "shallowest own chord binding wins: bound only below the root, and over a deeper other op",
+            precedence_page(true),
+        ),
+        (
+            "shallowest own click binding wins: bound only below the root, and over a deeper other op",
+            precedence_page(false),
         ),
     ]
 }
@@ -749,6 +883,10 @@ fn chord_follows_the_row_through_chrome_arm_counts() {
         "chrome RowLayout",
         "inner state_toggle",
         "inner draggable",
+        "chord bound only below the root",
+        "chord bound deeper to another op",
+        "click bound only below the root",
+        "click bound deeper to another op",
     ] {
         assert!(
             arms.get(arm).copied().unwrap_or(0) > 0,
@@ -818,66 +956,115 @@ fn two_ops_on_one_chord_at_one_depth_panic_with_names() {
     }
 }
 
-/// A block whose content embeds a `live_block` of itself: the view model
-/// keeps it (only the frontends refuse to mount it), so every walker that
-/// resolves `live_block` content fails loud with the embed path instead of
-/// walking the cycle forever.
+/// A block that embeds itself, directly (A->A) or through another block
+/// (A->B->A). The view model keeps such a cycle (only the frontends refuse to
+/// mount its inner node), so a walker that reads the inner node's content
+/// fails loud with the embed path; a walker that sees the inner node
+/// unmounted (an empty slot) routes on.
 #[test]
 fn a_block_that_embeds_itself_panics_with_its_embed_path() {
-    let id = row_uri(0);
-    let mut content =
-        ReactiveViewModel::layout("row", vec![ReactiveViewModel::live_block(id.clone())])
-            .with_entity(row_data(0));
-    content.operations = op_wirings(&[ChordOp::MoveUp]);
-    let mut contents = Contents::new();
-    contents.insert(id.clone(), Arc::new(content));
-    let other = row_uri(1);
-    let tree = Arc::new(ReactiveViewModel::static_collection(
-        "tree",
-        vec![
-            ReactiveViewModel::live_block(id.clone()),
-            ReactiveViewModel::text("row 1").with_entity(row_data(1)),
-        ],
-        0.0,
-        ItemFlow::Stacked,
-        Default::default(),
-    ));
-    let contents = Arc::new(contents);
-    let routed = Routed {
-        root: tree.clone(),
-        contents: contents.clone(),
-        router: InputRouter::new(),
-        router_resolver: InputRouter::new(),
-    };
-    routed.router_resolver.set_root(tree);
-    routed
-        .router_resolver
-        .set_block_resolver(Arc::new(move |b: &EntityUri| contents.get(b).cloned()));
-    let input = WidgetInput::chord(ChordOp::MoveUp.keys());
-    // `id` is found at the cycle's entry (the chord walk below it loops);
-    // `other` sits past the cycle (the search for it loops).
-    for (entry, target) in [
-        "build_focus_path_cross_block",
-        "build_focus_path_with_resolver",
-        "InputRouter+resolver",
-    ]
-    .into_iter()
-    .flat_map(|e| [(e, &id), (e, &other)])
-    {
-        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            routed.resolve(entry, target, &input)
-        }))
-        .expect_err(&format!(
-            "{entry} to {target}: a self-embedding block must panic"
-        ));
-        let msg = err
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
-            .expect("panic message is a string");
-        assert!(
-            msg.contains(&format!("live_block {id} embeds itself")) && msg.contains("embed path"),
-            "{entry} to {target}: panic does not name the self-embedding block and its path: {msg}"
-        );
+    let later = row_uri(1);
+    for cycle in [&[7usize][..], &[7, 8]] {
+        let a = row_uri(cycle[0]);
+        let mut contents = Contents::new();
+        let outer =
+            cycle
+                .iter()
+                .rev()
+                .fold(ReactiveViewModel::live_block(a.clone()), |inner, &k| {
+                    let mut content =
+                        ReactiveViewModel::layout("row", vec![inner]).with_entity(row_data(k));
+                    content.operations = op_wirings(&[ChordOp::MoveUp]);
+                    live_block_of(row_uri(k), content, &mut contents)
+                });
+        let mut later_row = ReactiveViewModel::text("later").with_entity(row_data(1));
+        later_row.operations = op_wirings(&[ChordOp::MoveUp]);
+        let root = Arc::new(ReactiveViewModel::layout("column", vec![outer, later_row]));
+        let contents = Arc::new(contents);
+        let routed = Routed {
+            root: root.clone(),
+            contents: contents.clone(),
+            router: InputRouter::new(),
+            router_resolver: InputRouter::new(),
+        };
+        routed.router.set_root(root.clone());
+        routed.router_resolver.set_root(root);
+        routed
+            .router_resolver
+            .set_block_resolver(Arc::new(move |b: &EntityUri| contents.get(b).cloned()));
+        let input = WidgetInput::chord(ChordOp::MoveUp.keys());
+        for entry in ENTRY_POINTS {
+            // These walkers read `live_block` content from the block map, where
+            // the inner node is mounted.
+            let mounted = matches!(
+                entry,
+                "build_focus_path_cross_block"
+                    | "build_focus_path_with_resolver"
+                    | "InputRouter+resolver"
+            );
+            // `a` is found above the cycle; only a direct self-embed is in its
+            // own subtree.
+            for (target, walks_cycle) in [(&a, cycle.len() == 1), (&later, true)] {
+                let case = format!("cycle {cycle:?} via {entry} to {target}");
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    routed.resolve(entry, target, &input)
+                }));
+                if mounted && walks_cycle {
+                    let msg = panic_message(
+                        got.expect_err(&format!("{case}: a mounted embed cycle must panic")),
+                    );
+                    assert!(
+                        msg.contains(&format!("live_block {a} embeds itself"))
+                            && msg.contains("embed path"),
+                        "{case}: panic does not name the self-embedding block and its path: {msg}"
+                    );
+                } else {
+                    let got =
+                        got.unwrap_or_else(|e| panic!("{case}: panicked: {}", panic_message(e)));
+                    assert_eq!(
+                        got,
+                        Resolved::Op {
+                            entity_name: "block".into(),
+                            op: "move_up".into(),
+                            entity_id: target.clone(),
+                        },
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
+}
+
+fn panic_message(err: Box<dyn std::any::Any + Send>) -> String {
+    err.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+        .expect("panic message is a string")
+}
+
+fn mutual_embed_page() -> (Arc<ReactiveViewModel>, Arc<Contents>) {
+    let mut contents = Contents::new();
+    let inner_a = ReactiveViewModel::live_block(row_uri(7));
+    let b = live_block_of(
+        row_uri(8),
+        ReactiveViewModel::layout("column", vec![inner_a]),
+        &mut contents,
+    );
+    let a = live_block_of(
+        row_uri(7),
+        ReactiveViewModel::layout("column", vec![b]),
+        &mut contents,
+    );
+    let later = ReactiveViewModel::text("later").with_entity(row_data(1));
+    (
+        Arc::new(ReactiveViewModel::layout("column", vec![a, later])),
+        Arc::new(contents),
+    )
+}
+
+#[test]
+fn an_unmounted_mutual_embed_does_not_stop_routing_to_a_later_row() {
+    let (root, _contents) = mutual_embed_page();
+    assert!(build_focus_path(&root, &row_uri(1)).is_some());
 }
