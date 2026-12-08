@@ -32,6 +32,7 @@
 6 frontends/blit/src/app_main.rs entry
 1 frontends/blit/src/user_driver.rs entry
 1 frontends/gpui/src/lib.rs entry
+1 frontends/gpui/src/pairing_ui.rs entry
 1 frontends/gpui/src/render/builders/block_operations.rs entry
 2 frontends/gpui/src/render/builders/board.rs entry
 1 frontends/gpui/src/render/builders/drop_zone.rs entry

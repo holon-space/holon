@@ -1,0 +1,517 @@
+//! The Settings "Devices" section: pair a second own device (ADR 0033 section
+//! 9 "Surface").
+//!
+//! The owner side offers an invite, copies it, and cancels it. The joining
+//! side pastes or types the invite and confirms the adopt, which archives and
+//! re-imports this device's content and cannot be undone. The invite is a
+//! secret: it is painted only here after the user's own Offer, and it never
+//! enters a toast, a log line or a condition.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::FocusTrapElement;
+use gpui_component::input::Input;
+use gpui_component::input::InputEvent;
+use gpui_component::input::InputState;
+use holon_api::EntityName;
+use holon_api::Value;
+use holon_frontend::FrontendSession;
+use holon_frontend::render_epoch::UiWatermark;
+
+use crate::geometry::BoundsRegistry;
+use crate::geometry::TransparentTracker;
+use crate::share_ui::DegradedToast;
+use crate::share_ui::DegradedToastSink;
+use crate::share_ui::LocalToastKind;
+use crate::share_ui::ToastKind;
+
+pub const DEVICES_SECTION: &str = "devices-section";
+pub const PAIRING_OFFER: &str = "pairing-offer";
+pub const PAIRING_INVITE: &str = "pairing-invite";
+pub const PAIRING_COPY_INVITE: &str = "pairing-copy-invite";
+pub const PAIRING_CANCEL: &str = "pairing-cancel";
+pub const PAIRING_INVITE_FIELD: &str = "pairing-invite-field";
+pub const PAIRING_PASTE: &str = "pairing-paste";
+pub const PAIRING_JOIN: &str = "pairing-join";
+pub const PAIRING_CONFIRM_ADOPT: &str = "pairing-confirm-adopt";
+pub const PAIRING_DISMISS: &str = "pairing-dismiss";
+pub const PAIRING_STATUS: &str = "pairing-status";
+
+const NO_INVITE: &str =
+    "The field holds no invite: paste or type the invite the other device shows.";
+const CONFIRM_TEXT: &str = "Join this device to the other device's store? This device's own \
+                            content is archived and re-imported into that store. This cannot be \
+                            undone.";
+const PAIRED: &str = "Paired: this device now holds the other device's store; its own content \
+                      was archived and re-imported.";
+const WITHDRAWN: &str = "The offer is withdrawn; its invite no longer pairs anyone.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Offer,
+    CopyInvite,
+    Cancel,
+    Field,
+    Paste,
+    Join,
+    ConfirmAdopt,
+    Dismiss,
+}
+
+pub struct PairingUiState {
+    session: Arc<FrontendSession>,
+    rt_handle: tokio::runtime::Handle,
+    watermark: Arc<UiWatermark>,
+    /// The invite of this session's live offer.
+    invite: Option<String>,
+    field: Entity<InputState>,
+    /// The trimmed invite a Confirm adopt dispatches; set by Paste or Join.
+    asked: Option<String>,
+    status: Option<String>,
+    focus: HashMap<&'static str, FocusHandle>,
+    /// The section's focus trap: Tab cycles through its controls once Settings
+    /// focused it on open.
+    section_focus: FocusHandle,
+    _field_changes: Subscription,
+}
+
+impl PairingUiState {
+    pub fn new(
+        session: Arc<FrontendSession>,
+        rt_handle: tokio::runtime::Handle,
+        watermark: Arc<UiWatermark>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Invite from the other device"));
+        // An edit after Paste or Join withdraws the ask: Confirm adopt must
+        // dispatch exactly what the field holds.
+        let field_changes = cx.subscribe(&field, |this, field, event, cx| {
+            if let InputEvent::Change = event {
+                let now = field.read(cx).value().trim().to_string();
+                if this.asked.as_deref() != Some(now.as_str()) {
+                    this.asked = None;
+                    cx.notify();
+                }
+            }
+        });
+        let focus = [
+            PAIRING_OFFER,
+            PAIRING_COPY_INVITE,
+            PAIRING_CANCEL,
+            PAIRING_PASTE,
+            PAIRING_JOIN,
+            PAIRING_CONFIRM_ADOPT,
+            PAIRING_DISMISS,
+        ]
+        .into_iter()
+        .map(|id| (id, cx.focus_handle().tab_stop(true)))
+        .collect();
+        Self {
+            session,
+            rt_handle,
+            watermark,
+            invite: None,
+            field,
+            asked: None,
+            status: None,
+            focus,
+            section_focus: cx.focus_handle(),
+            _field_changes: field_changes,
+        }
+    }
+
+    /// The controls painted now, in Tab order.
+    fn visible(&self) -> Vec<Control> {
+        let mut out = vec![Control::Offer];
+        if self.invite.is_some() {
+            out.extend([Control::CopyInvite, Control::Cancel]);
+        }
+        out.extend([Control::Field, Control::Paste, Control::Join]);
+        if self.asked.is_some() {
+            out.extend([Control::ConfirmAdopt, Control::Dismiss]);
+        }
+        out
+    }
+
+    fn handle(&self, control: Control, cx: &App) -> FocusHandle {
+        match control {
+            Control::Field => self.field.read(cx).focus_handle(cx),
+            other => self.focus[id_of(other)].clone(),
+        }
+    }
+
+    pub fn section_focus(&self) -> FocusHandle {
+        self.section_focus.clone()
+    }
+
+    fn run(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
+        match control {
+            Control::Offer => {
+                self.status = None;
+                let params =
+                    HashMap::from([("capability".to_string(), Value::String("write".into()))]);
+                self.dispatch("pair_offer", params, cx, |this, result, cx| {
+                    match result.and_then(invite_of) {
+                        Ok(invite) => this.invite = Some(invite),
+                        Err(e) => this.fail(e, cx),
+                    }
+                });
+            }
+            Control::CopyInvite => {
+                let invite = self
+                    .invite
+                    .clone()
+                    .expect("Copy invite is painted only while an invite is shown");
+                cx.write_to_clipboard(ClipboardItem::new_string(invite));
+                toast(
+                    LocalToastKind::Info,
+                    "Invite copied to the clipboard".into(),
+                    cx,
+                );
+            }
+            Control::Cancel => {
+                self.status = None;
+                self.dispatch(
+                    "pair_cancel",
+                    HashMap::new(),
+                    cx,
+                    |this, result, cx| match result {
+                        Ok(_) => {
+                            this.invite = None;
+                            this.status = Some(WITHDRAWN.into());
+                        }
+                        Err(e) => this.fail(e, cx),
+                    },
+                );
+            }
+            Control::Field => {}
+            Control::Paste => {
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap_or_default();
+                // The field is one line; gpui refuses to shape a line break.
+                let text = text.trim().lines().collect::<Vec<_>>().join(" ");
+                self.field
+                    .update(cx, |field, cx| field.set_value(text, window, cx));
+                self.ask(cx);
+            }
+            Control::Join => self.ask(cx),
+            Control::ConfirmAdopt => {
+                let invite = self
+                    .asked
+                    .take()
+                    .expect("Confirm adopt is painted only after an ask");
+                self.status = None;
+                let params = HashMap::from([("invite".to_string(), Value::String(invite))]);
+                self.dispatch(
+                    "pair_with_owner",
+                    params,
+                    cx,
+                    |this, result, cx| match result {
+                        Ok(_) => {
+                            this.status = Some(PAIRED.into());
+                            toast(
+                                LocalToastKind::Info,
+                                "Paired with the other device".into(),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.fail(e, cx),
+                    },
+                );
+            }
+            Control::Dismiss => {
+                self.asked = None;
+                self.status = None;
+            }
+        }
+        // These controls vanish once they ran. Focus left on an unpainted
+        // handle reaches no key binding, so Tab would stop working.
+        if matches!(
+            control,
+            Control::Cancel | Control::ConfirmAdopt | Control::Dismiss
+        ) {
+            window.focus(&self.section_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The join's Pre: a non-blank invite, then a confirm step.
+    fn ask(&mut self, cx: &mut Context<Self>) {
+        let invite = self.field.read(cx).value().trim().to_string();
+        if invite.is_empty() {
+            self.asked = None;
+            self.status = Some(NO_INVITE.into());
+        } else {
+            self.asked = Some(invite);
+            self.status = None;
+        }
+    }
+
+    fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        self.status = Some(error.clone());
+        toast(LocalToastKind::CommandFailed, error, cx);
+    }
+
+    /// Run the `device` op `op` with `params` as the user's gesture and hand
+    /// its response, or its error with the cause chain, to `done`.
+    fn dispatch(
+        &self,
+        op: &'static str,
+        params: HashMap<String, Value>,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<Option<Value>, String>, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Result<Option<Value>, String>>();
+        let run = self
+            .session
+            .execute_operation(&EntityName::new("device"), op, params);
+        let owed = self
+            .watermark
+            .register_check(format!("device.{op} result"), || true);
+        self.rt_handle.spawn(async move {
+            // The receiver is gone only when the window closed; nobody is
+            // left to show the result to.
+            let _ = tx.send(
+                run.await
+                    .map(|outcome| outcome.response)
+                    .map_err(|e| format!("{e:#}")),
+            );
+        });
+        cx.spawn(async move |this, cx| {
+            let _owed = owed;
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err(format!("device.{op} task dropped before responding")));
+            let applied = this.update(cx, |this, cx| {
+                done(this, result, cx);
+                cx.notify();
+            });
+            if let Err(e) = applied {
+                tracing::warn!("device.{op} finished after the Devices section was dropped: {e}");
+            }
+        })
+        .detach();
+    }
+}
+
+fn id_of(control: Control) -> &'static str {
+    match control {
+        Control::Offer => PAIRING_OFFER,
+        Control::CopyInvite => PAIRING_COPY_INVITE,
+        Control::Cancel => PAIRING_CANCEL,
+        Control::Field => PAIRING_INVITE_FIELD,
+        Control::Paste => PAIRING_PASTE,
+        Control::Join => PAIRING_JOIN,
+        Control::ConfirmAdopt => PAIRING_CONFIRM_ADOPT,
+        Control::Dismiss => PAIRING_DISMISS,
+    }
+}
+
+fn invite_of(response: Option<Value>) -> Result<String, String> {
+    let raw = response
+        .as_ref()
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| format!("device.pair_offer returned no response: {response:?}"))?;
+    let json: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("device.pair_offer response is not JSON: {e}"))?;
+    json["invite"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "device.pair_offer response holds no `invite`".to_string())
+}
+
+fn toast(kind: LocalToastKind, detail: String, cx: &mut App) {
+    DegradedToastSink::push(
+        DegradedToast {
+            kind: ToastKind::Local(kind),
+            subject: "device".into(),
+            detail: detail.into(),
+            condition: None,
+            refusals: None,
+        },
+        cx,
+    );
+}
+
+/// The section, for the Settings modal.
+pub fn render_devices_section(
+    state: &Entity<PairingUiState>,
+    bounds: &BoundsRegistry,
+    border: Hsla,
+    danger: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let s = state.read(cx);
+    let button = |control: Control, label: &'static str, window: &Window, cx: &App| {
+        let handle = s.handle(control, cx);
+        let focused = handle.is_focused(window);
+        let state = state.clone();
+        TransparentTracker::new(
+            id_of(control).to_string(),
+            "pairing_button",
+            bounds.clone(),
+            div()
+                .id(id_of(control))
+                .track_focus(&handle)
+                .px_3()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border)
+                .when(focused, |d| d.border_2())
+                .cursor_pointer()
+                .child(label)
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    // gpui would focus the pressed control afterwards; a
+                    // control that vanishes when it runs must not keep focus.
+                    window.prevent_default();
+                    state.update(cx, |s, cx| s.run(control, window, cx));
+                })
+                .into_any_element(),
+        )
+        .with_displayed_text(label)
+        .with_focused(focused)
+        .into_any_element()
+    };
+
+    let mut offer_side = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Pair a new device"),
+        )
+        .child(button(Control::Offer, "Pair a new device", window, cx));
+    if let Some(invite) = &s.invite {
+        offer_side = offer_side
+            .child(
+                TransparentTracker::new(
+                    PAIRING_INVITE.to_string(),
+                    "pairing_invite",
+                    bounds.clone(),
+                    div()
+                        .text_size(px(11.0))
+                        .whitespace_normal()
+                        .child(invite.clone())
+                        .into_any_element(),
+                )
+                .with_displayed_text(invite.clone())
+                .into_any_element(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(button(Control::CopyInvite, "Copy invite", window, cx))
+                    .child(button(Control::Cancel, "Cancel", window, cx)),
+            );
+    }
+
+    let field_value = s.field.read(cx).value().to_string();
+    let field_focused = s.handle(Control::Field, cx).contains_focused(window, cx);
+    let mut join_side = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Join another device's store"),
+        )
+        .child(
+            TransparentTracker::new(
+                PAIRING_INVITE_FIELD.to_string(),
+                "pairing_invite_field",
+                bounds.clone(),
+                div().child(Input::new(&s.field)).into_any_element(),
+            )
+            .with_displayed_text(field_value)
+            .with_focused(field_focused)
+            .into_any_element(),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(button(Control::Paste, "Paste", window, cx))
+                .child(button(Control::Join, "Join", window, cx)),
+        );
+    if s.asked.is_some() {
+        join_side = join_side.child(div().child(CONFIRM_TEXT)).child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(button(Control::ConfirmAdopt, "Confirm adopt", window, cx))
+                .child(button(Control::Dismiss, "Dismiss", window, cx)),
+        );
+    }
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .pt(px(12.0))
+        .mt(px(12.0))
+        .border_t_1()
+        .border_color(border)
+        .on_key_down({
+            let state = state.clone();
+            move |event: &KeyDownEvent, window, cx| {
+                if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    return;
+                }
+                let focused = state
+                    .read(cx)
+                    .visible()
+                    .into_iter()
+                    .filter(|c| *c != Control::Field)
+                    .find(|c| state.read(cx).handle(*c, cx).is_focused(window));
+                if let Some(control) = focused {
+                    state.update(cx, |s, cx| s.run(control, window, cx));
+                    cx.stop_propagation();
+                }
+            }
+        })
+        .child(offer_side)
+        .child(join_side);
+    if let Some(status) = &s.status {
+        section = section.child(
+            TransparentTracker::new(
+                PAIRING_STATUS.to_string(),
+                "pairing_status",
+                bounds.clone(),
+                div()
+                    .text_size(px(12.0))
+                    .text_color(danger)
+                    .whitespace_normal()
+                    .child(status.clone())
+                    .into_any_element(),
+            )
+            .with_displayed_text(status.clone())
+            .into_any_element(),
+        );
+    }
+    TransparentTracker::new(
+        DEVICES_SECTION.to_string(),
+        "devices_section",
+        bounds.clone(),
+        section
+            .focus_trap("devices-section-trap", &s.section_focus)
+            .into_any_element(),
+    )
+    .with_focused(s.section_focus.is_focused(window))
+    .into_any_element()
+}

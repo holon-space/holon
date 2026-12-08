@@ -54,6 +54,8 @@ use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::touch::touch_tap;
 
 const WINDOW: &str = "1512x900";
+const WINDOW_W: f32 = 1512.0;
+const WINDOW_H: f32 = 900.0;
 
 /// Bounds ids of the Devices section (`holon_gpui::pairing_ui`). Spelled out
 /// here so the test compiles, and goes red, on a build without the section.
@@ -75,9 +77,6 @@ const MAX_TABS: usize = 16;
 
 /// What the section says when the field holds no invite (the join's Pre).
 const NO_INVITE: &str = "no invite";
-/// What the section says after an adopt succeeded.
-const PAIRED: &str = "Paired";
-
 /// A join dials for up to 30 s (`DIAL_BUDGET`) before it refuses; the settle
 /// harness caps a deadline at 60 s.
 const OP_SETTLE: Duration = Duration::from_secs(60);
@@ -197,8 +196,8 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::Paste(Drawn::UnknownContainer, Key),
             Step::Dismiss(Key),
         ],
-        // Join with this device's own live invite: the outcome is recorded
-        // from the backend (pairing record), and it must be painted.
+        // Join with this device's own live invite: refused by name, never a
+        // self-pair (ruling SELF1618).
         vec![
             Step::Offer(Tap),
             Step::Paste(Drawn::OwnLive, Tap),
@@ -238,12 +237,7 @@ impl Booted {
             self.key("enter", None);
             return Ok(());
         }
-        let info = self.bounds.element_info(id).ok_or_else(|| {
-            format!(
-                "the window paints no {id}; painted: {:?}",
-                self.painted_ids()
-            )
-        })?;
+        let info = self.reveal(id)?;
         let (x, y) = info.center();
         let at = gpui::point(gpui::px(x), gpui::px(y));
         let window = self.rebind.window();
@@ -286,7 +280,9 @@ impl Booted {
         Ok(())
     }
 
-    fn key(&self, key: &str, key_char: Option<String>) {
+    /// Dispatch one key; returns whether gpui handled it and the key contexts
+    /// it was dispatched through.
+    fn key(&self, key: &str, key_char: Option<String>) -> (bool, String) {
         let window = self.rebind.window();
         let keystroke = gpui::Keystroke {
             modifiers: Default::default(),
@@ -296,10 +292,11 @@ impl Booted {
         self.app.borrow_mut().update(|cx| {
             window
                 .update(cx, |_, win, cx| {
-                    win.dispatch_keystroke(keystroke, cx);
+                    let contexts = format!("{:?}", win.context_stack());
+                    (win.dispatch_keystroke(keystroke, cx), contexts)
                 })
                 .unwrap_or_else(|e| panic!("window alive for the {key} key: {e}"))
-        });
+        })
     }
 
     fn focused(&self, id: &str) -> bool {
@@ -316,11 +313,12 @@ impl Booted {
                 self.painted_ids()
             ));
         }
+        let mut presses = Vec::new();
         for _ in 0..MAX_TABS {
             if self.focused(id) {
                 return Ok(());
             }
-            self.key("tab", None);
+            presses.push(self.key("tab", None));
             self.settle(OP_SETTLE);
         }
         if self.focused(id) {
@@ -334,7 +332,8 @@ impl Booted {
             .map(|(id, _)| id)
             .collect();
         Err(format!(
-            "{MAX_TABS} Tab presses never focus {id}; focused: {focused:?}"
+            "{MAX_TABS} Tab presses never focus {id}; focused: {focused:?}; (handled, key \
+             contexts) per press: {presses:?}"
         ))
     }
 
@@ -363,6 +362,59 @@ impl Booted {
             ));
         }
         Ok(())
+    }
+
+    /// Scroll the Settings modal, as a user would, until `id` lies whole
+    /// inside the window.
+    fn reveal(&self, id: &str) -> Result<ElementInfo, String> {
+        for _ in 0..40 {
+            let info = self.bounds.element_info(id).ok_or_else(|| {
+                format!(
+                    "the window paints no {id}; painted: {:?}",
+                    self.painted_ids()
+                )
+            })?;
+            let r = info.clip.layout;
+            let lines = if r.y < 0.0 {
+                3.0
+            } else if r.y + r.height > WINDOW_H {
+                -3.0
+            } else {
+                return Ok(info);
+            };
+            let position = gpui::point(gpui::px(WINDOW_W / 2.0), gpui::px(WINDOW_H / 2.0));
+            let window = self.rebind.window();
+            self.app.borrow_mut().update(|cx| {
+                window
+                    .update(cx, |_, win, cx| {
+                        win.dispatch_event(
+                            gpui::MouseMoveEvent {
+                                position,
+                                pressed_button: None,
+                                modifiers: Default::default(),
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                        win.dispatch_event(
+                            gpui::ScrollWheelEvent {
+                                position,
+                                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
+                                modifiers: Default::default(),
+                                touch_phase: gpui::TouchPhase::Moved,
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    })
+                    .unwrap_or_else(|e| panic!("window alive for the scroll: {e}"))
+            });
+            self.settle(OP_SETTLE);
+        }
+        Err(format!(
+            "scrolling the Settings modal never brings {id} inside the {WINDOW} window: {:?}",
+            self.bounds.element_info(id).map(|i| i.clip.layout)
+        ))
     }
 
     fn painted_ids(&self) -> Vec<String> {
@@ -554,16 +606,14 @@ fn open_settings(booted: &Booted) -> Result<(), String> {
     Ok(())
 }
 
-/// The cause a refused join must name, or `None` when the backend decides
-/// (an own live invite may adopt).
-fn join_cause(booted: &Booted, fx: &Fixture, kind: Drawn) -> Option<&'static str> {
+/// The cause a refused join must name. Every invite the fixture holds was
+/// minted on this device, so a well-formed one for a known container is the
+/// device's own.
+fn join_cause(kind: Drawn) -> &'static str {
     match kind {
-        Drawn::Garbage => Some("not valid base64"),
-        _ if booted.paired() => Some("already paired"),
-        Drawn::UnknownContainer => Some("has no document for"),
-        Drawn::ClosedOffer => Some("dial"),
-        Drawn::OwnLive if fx.last_shown.is_none() || !booted.offer_live() => Some("dial"),
-        Drawn::OwnLive => None,
+        Drawn::Garbage => "not valid base64",
+        Drawn::UnknownContainer => "has no document for",
+        Drawn::OwnLive | Drawn::ClosedOffer => "made by this device",
         Drawn::Empty | Drawn::Whitespace => unreachable!("an empty paste offers no confirm"),
     }
 }
@@ -651,32 +701,10 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
             let Some(kind) = fx.pasted.take() else {
                 return absent(booted, CONFIRM_ADOPT, "nothing is pasted");
             };
-            let cause = join_cause(booted, fx, kind);
+            let cause = join_cause(kind);
             booted.press(CONFIRM_ADOPT, input)?;
             booted.settle(OP_SETTLE);
-            match cause {
-                Some(cause) => expect_refusal(booted, cause, "a refused join")?,
-                None if booted.paired() => {
-                    let status = booted.text(STATUS).unwrap_or_default();
-                    if !status.contains(PAIRED) {
-                        return Err(format!(
-                            "an adopt that wrote a pairing record must say {PAIRED:?}; {STATUS} \
-                             reads {status:?}"
-                        ));
-                    }
-                }
-                None => {
-                    let status = booted.text(STATUS).unwrap_or_default();
-                    if status.is_empty() || !booted.toasts().contains(status.as_str()) {
-                        return Err(format!(
-                            "a join with the own live invite neither paired nor painted its \
-                             refusal in the section and a toast; {STATUS} reads {status:?}, \
-                             toasts {:?}",
-                            booted.toasts()
-                        ));
-                    }
-                }
-            }
+            expect_refusal(booted, cause, "a refused join")?;
         }
         Step::Dismiss(input) => {
             if booted.bounds.element_info(DISMISS).is_none() {

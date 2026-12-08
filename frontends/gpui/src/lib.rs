@@ -22,6 +22,7 @@ pub mod mobile;
 pub mod navigation_state;
 #[cfg(debug_assertions)]
 pub mod oracles_ui;
+mod pairing_ui;
 #[cfg(feature = "pbt")]
 pub mod prewarm_seam;
 pub mod reactive_vm_poc;
@@ -968,6 +969,9 @@ pub struct HolonApp {
     pub share_ui: Entity<share_ui::ShareUiState>,
     /// User-facing search modal (quick-open + full-text content), cmd-K.
     pub search_ui: Entity<search_ui::SearchUiState>,
+    /// The Settings modal's Devices section; kept while the modal is closed so
+    /// a live offer's invite survives a reopen.
+    pairing_ui: Entity<pairing_ui::PairingUiState>,
     /// Page-ancestor breadcrumb for the current view.
     pub breadcrumb: Entity<breadcrumb::BreadcrumbState>,
     /// Focus + main-VIEW generation the breadcrumb was resolved for; a change
@@ -1368,8 +1372,20 @@ impl Render for HolonApp {
                 .border_color(border_color)
                 .child(div().flex().flex_row().justify_end().child(copy))
                 .child(crash_history);
+            let devices_block = pairing_ui::render_devices_section(
+                &self.pairing_ui,
+                &self.bounds_registry,
+                border_color,
+                theme.danger,
+                window,
+                cx,
+            );
             let mut sections = vec![
                 (None, content.into_any_element()),
+                (
+                    Some(holon_conditions::SettingsSection::Devices),
+                    devices_block,
+                ),
                 (
                     Some(holon_conditions::SettingsSection::Integrations),
                     integrations_block.into_any_element(),
@@ -1432,6 +1448,7 @@ impl Render for HolonApp {
         let left_model = self.app_model.clone();
         let right_model = self.app_model.clone();
         let settings_model = self.app_model.clone();
+        let settings_pairing = self.pairing_ui.clone();
         let gallery_model = self.app_model.clone();
         let search_ui_for_btn = self.search_ui.clone();
 
@@ -1581,12 +1598,17 @@ impl Render for HolonApp {
                                 .rounded(px(4.0))
                                 .hover(|s| s.bg(gpui::rgba(0x00000010)))
                                 .child("⚙")
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    settings_model.update(cx, |m, cx| {
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let opened = settings_model.update(cx, |m, cx| {
                                         m.show_settings = !m.show_settings;
                                         m.settings_section = None;
                                         cx.notify();
+                                        m.show_settings
                                     });
+                                    if opened {
+                                        let focus = settings_pairing.read(cx).section_focus();
+                                        window.focus(&focus, cx);
+                                    }
                                 })
                                 .into_any_element(),
                         )
@@ -2947,6 +2969,15 @@ fn launch_holon_window_impl(
         let initial_root_view = root_reactive_view(&root_vm);
         let share_ui_entity = cx.new(|_cx| share_ui::ShareUiState::new());
         let search_ui_entity = cx.new(|cx| search_ui::SearchUiState::new(window, cx));
+        let pairing_ui_entity = cx.new(|cx| {
+            pairing_ui::PairingUiState::new(
+                session_clone.clone(),
+                handle_clone.clone(),
+                engine.ui_watermark().clone(),
+                window,
+                cx,
+            )
+        });
         search_entity_slot_for_window
             .set(search_ui_entity.clone())
             .ok();
@@ -3135,6 +3166,7 @@ fn launch_holon_window_impl(
                 keyboard_height: 0.0,
                 share_ui: share_ui_entity,
                 search_ui: search_ui_entity,
+                pairing_ui: pairing_ui_entity,
                 breadcrumb: breadcrumb_entity,
                 last_breadcrumb_key: None,
                 tab_strip: tab_strip_entity,

@@ -485,7 +485,9 @@ where
     async fn pair_cancel(&self) -> Result<OperationResult>;
 
     /// Adopt the store the invite advertises. Refuses — before any wire I/O —
-    /// a device that holds mounts or whose store is not empty.
+    /// a device that holds mounts or is already paired. A non-empty store is
+    /// not refused: its global documents are archived and their content is
+    /// re-imported into the adopted store.
     #[holon_macros::affects("parent_id")]
     async fn pair_with_owner(&self, invite: String) -> Result<OperationResult>;
 

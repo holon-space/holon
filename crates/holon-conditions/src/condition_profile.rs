@@ -28,6 +28,7 @@ pub enum ConditionSeverity {
 pub enum SettingsSection {
     Integrations,
     CrashHistory,
+    Devices,
 }
 
 impl SettingsSection {
@@ -36,6 +37,7 @@ impl SettingsSection {
         match self {
             Self::Integrations => "Open integrations",
             Self::CrashHistory => "Show crash history",
+            Self::Devices => "Open devices",
         }
     }
 }
