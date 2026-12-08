@@ -776,12 +776,44 @@ fn live_block_children(
     if node.widget_name().as_deref() != Some("live_block") {
         return collect_children(node);
     }
-    let Some(block_id) = node.prop_str("block_id") else {
-        return Vec::new();
-    };
-    let block_id = EntityUri::parse(&block_id)
-        .expect("live_block props[\"block_id\"] must be a schemed EntityUri");
-    lookup(&block_id).into_iter().collect()
+    match live_block_id(node) {
+        Some(block_id) => lookup(&block_id).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The block a `live_block` node embeds; `None` for any other node and for a
+/// `live_block` without a `block_id`.
+fn live_block_id(node: &ReactiveViewModel) -> Option<EntityUri> {
+    if node.widget_name().as_deref() != Some("live_block") {
+        return None;
+    }
+    let block_id = node.prop_str("block_id")?;
+    Some(
+        EntityUri::parse(&block_id)
+            .expect("live_block props[\"block_id\"] must be a schemed EntityUri"),
+    )
+}
+
+/// `chain` (the `live_block` ids embedding `node`) extended by `node`'s own
+/// block. The view model does not refuse a block that embeds itself (only the
+/// frontends stop mounting it), so a walk through resolved content must.
+fn embed_chain(
+    node: &ReactiveViewModel,
+    chain: &[EntityUri],
+    entity_id: &EntityUri,
+) -> Vec<EntityUri> {
+    let mut chain = chain.to_vec();
+    if let Some(block_id) = live_block_id(node) {
+        if chain.contains(&block_id) {
+            panic!(
+                "live_block {block_id} embeds itself while resolving input for {entity_id}: \
+                 embed path {chain:?} -> {block_id}"
+            );
+        }
+        chain.push(block_id);
+    }
+    chain
 }
 
 /// `entity_id`'s own nodes below `found`, by depth (index 0 = one level
@@ -792,18 +824,22 @@ fn own_levels(
     entity_id: &EntityUri,
     children: Children<'_>,
 ) -> Vec<Vec<Arc<ReactiveViewModel>>> {
-    let in_subtree =
-        |n: &Arc<ReactiveViewModel>| resolve_entity_id(n).is_none_or(|id| &id == entity_id);
+    let below = |n: &ReactiveViewModel, chain: &[EntityUri]| {
+        let chain = embed_chain(n, chain, entity_id);
+        children(n)
+            .into_iter()
+            .filter(|c| resolve_entity_id(c).is_none_or(|id| &id == entity_id))
+            .map(|c| (c, chain.clone()))
+            .collect::<Vec<_>>()
+    };
     let mut levels = Vec::new();
-    let mut frontier: Vec<Arc<ReactiveViewModel>> =
-        children(found).into_iter().filter(in_subtree).collect();
+    let mut frontier = below(found, &[]);
     while !frontier.is_empty() {
         let next = frontier
             .iter()
-            .flat_map(|n| children(n))
-            .filter(in_subtree)
+            .flat_map(|(n, chain)| below(n, chain))
             .collect();
-        levels.push(frontier);
+        levels.push(frontier.into_iter().map(|(n, _)| n).collect());
         frontier = next;
     }
     levels
@@ -1113,6 +1149,10 @@ fn dfs_find(
     children: Children<'_>,
     stack: &mut Vec<Arc<ReactiveViewModel>>,
 ) -> bool {
+    if live_block_id(node).is_some() {
+        let chain: Vec<EntityUri> = stack.iter().filter_map(|a| live_block_id(a)).collect();
+        embed_chain(node, &chain, entity_id);
+    }
     stack.push(node.clone());
 
     if resolve_entity_id(node).as_ref() == Some(entity_id) {
@@ -1270,14 +1310,6 @@ fn build_navigator(
     widget: &str,
     items: &[Arc<ReactiveViewModel>],
 ) -> Option<Box<dyn CollectionNavigator>> {
-    let ids: Vec<EntityUri> = items
-        .iter()
-        .filter_map(|item| resolve_entity_id(item))
-        .collect();
-    if ids.is_empty() {
-        return None;
-    }
-
     match widget {
         "tree" | "outline" => {
             let mut dfs_order = Vec::new();
@@ -1290,7 +1322,16 @@ fn build_navigator(
                 dfs_order, parent_map,
             )))
         }
-        _ => Some(Box::new(ListNavigator::new(ids))),
+        _ => {
+            let ids: Vec<EntityUri> = items
+                .iter()
+                .filter_map(|item| resolve_entity_id(item))
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            Some(Box::new(ListNavigator::new(ids)))
+        }
     }
 }
 

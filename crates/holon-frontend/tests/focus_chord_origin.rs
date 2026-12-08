@@ -1,12 +1,13 @@
 //! A chord on a focused row runs the op the ROW binds, whatever chrome the
-//! collection draws around it (#1743).
+//! collection draws around it.
 //!
 //! `arb_routed_page` draws pages of rows wrapped in 0..3 op-less same-entity
 //! nodes built by the production constructors (`tree_item` + `with_entity`,
 //! the streaming `MutableTree` wrapper, a `live_block` of the row) plus
 //! hand-built template wrappers, and checks every routing entry point:
 //! - P1 chrome invariance: the wrapped page resolves what the bare page does;
-//! - P2 dispatch: a chord the row binds dispatches that op on the row;
+//! - P2 dispatch: a chord the row binds dispatches that op on the row, and so
+//!   does a primary click (`find_click_intent_oneshot`);
 //! - P3 agreement: all entry points resolve the same action;
 //! - P4 navigation: Up/Down focus targets do not change with the chrome.
 
@@ -26,6 +27,7 @@ use holon_frontend::focus_path::bubble_input_oneshot;
 use holon_frontend::focus_path::build_focus_path;
 use holon_frontend::focus_path::build_focus_path_cross_block;
 use holon_frontend::focus_path::build_focus_path_with_resolver;
+use holon_frontend::focus_path::find_click_intent_oneshot;
 use holon_frontend::input::InputAction;
 use holon_frontend::input::Key;
 use holon_frontend::input::KeyChord;
@@ -167,6 +169,18 @@ fn row_data(i: usize) -> Arc<HashMap<String, Value>> {
 }
 
 fn wiring(name: &str, chord: Option<&[Key]>) -> OperationWiring {
+    wiring_on(
+        name,
+        chord.map(|keys| Trigger::KeyChord {
+            chord: KeyChord::new(keys),
+        }),
+    )
+}
+
+/// The primary-click op every row root binds.
+const CLICK_OP: &str = "open_row";
+
+fn wiring_on(name: &str, trigger: Option<Trigger>) -> OperationWiring {
     OperationWiring {
         modified_param: "id".into(),
         descriptor: OperationDescriptor {
@@ -184,9 +198,7 @@ fn wiring(name: &str, chord: Option<&[Key]>) -> OperationWiring {
             menu_exposure: holon_api::MenuExposure::NotListed {
                 surface: holon_api::NonMenuSurface::Test,
             },
-            trigger: chord.map(|keys| Trigger::KeyChord {
-                chord: KeyChord::new(keys),
-            }),
+            trigger,
             bound_params: Default::default(),
             marking_delta: holon_api::marking::MarkingDelta::Undeclared,
             guard: holon_api::pattern::OpGuard::None,
@@ -219,6 +231,12 @@ fn render_root(i: usize, row: &RowSpec) -> ReactiveViewModel {
     }
     let mut root = ReactiveViewModel::layout("row", children).with_entity(row_data(i));
     root.operations = op_wirings(&row.ops);
+    root.operations.push(wiring_on(
+        CLICK_OP,
+        Some(Trigger::Click {
+            modifiers: holon_api::ClickModifiers::none(),
+        }),
+    ));
     root
 }
 
@@ -372,6 +390,9 @@ const ENTRY_POINTS: [&str; 6] = [
     "bubble_input_oneshot",
 ];
 
+/// The click lookup has no input to bubble, so it is no `ENTRY_POINTS` member.
+const CLICK_ENTRY: &str = "find_click_intent_oneshot";
+
 /// One routed page: the tree, its `live_block` contents, and one long-lived
 /// router per router entry point (so the navigation cache is exercised).
 struct Routed {
@@ -455,6 +476,15 @@ fn resolve_all(spec: &PageSpec) -> BTreeMap<(usize, String, &'static str), Resol
                 out.insert((i, label.clone(), entry), routed.resolve(entry, &id, input));
             }
         }
+        let click =
+            find_click_intent_oneshot(&routed.root, &id).map_or(Resolved::Nothing, |intent| {
+                Resolved::Op {
+                    entity_name: intent.entity_name.to_string(),
+                    op: intent.op_name,
+                    entity_id: id.clone(),
+                }
+            });
+        out.insert((i, "click".into(), CLICK_ENTRY), click);
     }
     out
 }
@@ -471,6 +501,11 @@ fn expected(spec: &PageSpec, i: usize, label: &str) -> Resolved {
             placement: String::new(),
         },
         "nav_up" | "nav_down" => Resolved::Nothing,
+        "click" => Resolved::Op {
+            entity_name: "block".into(),
+            op: CLICK_OP.into(),
+            entity_id: row_uri(i),
+        },
         op => match spec.rows[i].ops.iter().find(|o| o.name() == op) {
             Some(o) => Resolved::Op {
                 entity_name: "block".into(),
@@ -510,6 +545,9 @@ fn check_page(spec: &PageSpec) -> Result<(), TestCaseError> {
                 entry
             );
             prop_assert_eq!(got, &want, "P2 row {} chord {} via {}", i, label, entry);
+        }
+        if *entry == CLICK_ENTRY {
+            continue;
         }
         let first = &wrapped[&(*i, label.clone(), ENTRY_POINTS[0])];
         prop_assert_eq!(
@@ -642,20 +680,40 @@ fn static_examples() -> Vec<(&'static str, PageSpec)> {
                 behind_live_block: false,
             },
         ),
+        (
+            "P4 shrink (lane-1743.test.20261208T032709Z): live_block rows in a streaming tree",
+            PageSpec {
+                rows: (0..2)
+                    .map(|_| RowSpec {
+                        ops: vec![],
+                        chrome: vec![Chrome::LiveBlock],
+                        inner_toggle: false,
+                        inner_drag: false,
+                    })
+                    .collect(),
+                collection: Collection::TreeStreaming,
+                behind_live_block: false,
+            },
+        ),
     ]
 }
 
 #[test]
 fn chord_follows_the_row_through_chrome_static_examples() {
-    for (name, spec) in static_examples() {
-        assert!(
-            !spec.is_bare(),
-            "{name}: a static example must carry chrome"
-        );
-        if let Err(e) = check_page(&spec) {
-            panic!("static example `{name}`: {e}");
-        }
-    }
+    // Every example runs, so one red names all failing examples.
+    let failures: Vec<String> = static_examples()
+        .into_iter()
+        .filter_map(|(name, spec)| {
+            assert!(
+                !spec.is_bare(),
+                "{name}: a static example must carry chrome"
+            );
+            check_page(&spec)
+                .err()
+                .map(|e| format!("static example `{name}`: {e}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 proptest! {
@@ -757,5 +815,69 @@ fn two_ops_on_one_chord_at_one_depth_panic_with_names() {
                 "{entry}: panic message lacks `{needle}`: {msg}"
             );
         }
+    }
+}
+
+/// A block whose content embeds a `live_block` of itself: the view model
+/// keeps it (only the frontends refuse to mount it), so every walker that
+/// resolves `live_block` content fails loud with the embed path instead of
+/// walking the cycle forever.
+#[test]
+fn a_block_that_embeds_itself_panics_with_its_embed_path() {
+    let id = row_uri(0);
+    let mut content =
+        ReactiveViewModel::layout("row", vec![ReactiveViewModel::live_block(id.clone())])
+            .with_entity(row_data(0));
+    content.operations = op_wirings(&[ChordOp::MoveUp]);
+    let mut contents = Contents::new();
+    contents.insert(id.clone(), Arc::new(content));
+    let other = row_uri(1);
+    let tree = Arc::new(ReactiveViewModel::static_collection(
+        "tree",
+        vec![
+            ReactiveViewModel::live_block(id.clone()),
+            ReactiveViewModel::text("row 1").with_entity(row_data(1)),
+        ],
+        0.0,
+        ItemFlow::Stacked,
+        Default::default(),
+    ));
+    let contents = Arc::new(contents);
+    let routed = Routed {
+        root: tree.clone(),
+        contents: contents.clone(),
+        router: InputRouter::new(),
+        router_resolver: InputRouter::new(),
+    };
+    routed.router_resolver.set_root(tree);
+    routed
+        .router_resolver
+        .set_block_resolver(Arc::new(move |b: &EntityUri| contents.get(b).cloned()));
+    let input = WidgetInput::chord(ChordOp::MoveUp.keys());
+    // `id` is found at the cycle's entry (the chord walk below it loops);
+    // `other` sits past the cycle (the search for it loops).
+    for (entry, target) in [
+        "build_focus_path_cross_block",
+        "build_focus_path_with_resolver",
+        "InputRouter+resolver",
+    ]
+    .into_iter()
+    .flat_map(|e| [(e, &id), (e, &other)])
+    {
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            routed.resolve(entry, target, &input)
+        }))
+        .expect_err(&format!(
+            "{entry} to {target}: a self-embedding block must panic"
+        ));
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .expect("panic message is a string");
+        assert!(
+            msg.contains(&format!("live_block {id} embeds itself")) && msg.contains("embed path"),
+            "{entry} to {target}: panic does not name the self-embedding block and its path: {msg}"
+        );
     }
 }
