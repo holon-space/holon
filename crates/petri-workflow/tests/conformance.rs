@@ -5073,6 +5073,41 @@ fn drawn_examples() -> Vec<(drawn_net::Net, bool, Vec<Op>)> {
                 Complete(2967779365581346543, FailedRetryable),
             ],
         ),
+        // A pure auto reader of a FIFO row stays held while the taker of that
+        // row runs, and while its attempt is parked after an Unknown outcome.
+        (
+            drawn_net::Net {
+                places: vec![
+                    ("P0".to_owned(), Cap::Fifo),
+                    ("P1".to_owned(), Cap::Register),
+                ],
+                transitions: vec![
+                    T {
+                        effect: Some(("e0".to_owned(), Recv::StateProbe)),
+                        ..t("T0")
+                    },
+                    T {
+                        consumes: vec![],
+                        reads: vec![0],
+                        inhibits: vec![1],
+                        produces: vec![1],
+                        ..t("T1")
+                    },
+                ],
+                probes: vec![],
+            },
+            true,
+            vec![
+                Write(0, 0),
+                Write(0, 0),
+                Settle("T0", 0, Unknown),
+                Settle("T0", 0, Unknown),
+                Settle("T0", 0, Unknown),
+                Settle("T0", 0, Unknown),
+                Write(0, 0),
+                Write(0, 0),
+            ],
+        ),
     ]
 }
 
