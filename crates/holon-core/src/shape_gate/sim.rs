@@ -587,6 +587,32 @@ impl BlockDataSourceHelpers<Block> for SimStore {
         self.block_authoritative(id).await?;
         self.get_next_sibling(id).await
     }
+
+    /// Places the block at the slot its minted key names (see
+    /// `new_child_anchor`), as a store places it by its `sort_key`.
+    async fn create_at(
+        &self,
+        mut fields: StorageEntity,
+        position: MintedPosition,
+    ) -> Result<(String, OperationResult)> {
+        let (anchor, rekeys) = position.into_parts();
+        assert!(rekeys.is_empty(), "the simulator's minter never re-keys");
+        let slot = if anchor.is_empty() {
+            Value::Null
+        } else {
+            Value::String(anchor)
+        };
+        match fields.get(POSITION_AFTER_BLOCK_ID_PARAM) {
+            None => {
+                fields.insert(POSITION_AFTER_BLOCK_ID_PARAM.into(), slot);
+            }
+            Some(named) => assert_eq!(
+                *named, slot,
+                "create_at: the named anchor and the minted position disagree"
+            ),
+        }
+        self.create(fields).await
+    }
 }
 
 impl BlockOperations<Block> for SimStore {
@@ -647,14 +673,16 @@ impl BlockOrdering for SimStore {
 
 #[async_trait]
 impl OrderKeyMinting for SimStore {
-    // ALLOW(order_minting): the simulator orders by list position; the key is
-    // never stored.
+    // ALLOW(order_minting): the simulator orders by list position, so its key
+    // is the anchor id, empty for the first slot; `create_at` places by it.
     async fn new_child_anchor(
         &self,
         _: &EntityUri,
-        _: Option<&EntityUri>,
+        after: Option<&EntityUri>,
     ) -> Result<MintedPosition> {
-        Ok(MintedPosition::alone(String::new()))
+        Ok(MintedPosition::alone(
+            after.map(|a| a.as_str().to_string()).unwrap_or_default(),
+        ))
     }
 }
 

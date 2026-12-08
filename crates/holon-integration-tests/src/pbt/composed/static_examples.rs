@@ -37,6 +37,10 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
         r#"{"storage_adapters": ["Loro", "Org", "Markdown", "Turso"], "sync_adapters": ["Todoist"], "actors": ["MCPServer", "ActionEngine"]}"#,
     )
     .expect("a valid wiring manifest");
+    let org_and_turso: Wiring = serde_json::from_str(
+        r#"{"storage_adapters": ["Org", "Turso"], "sync_adapters": [], "actors": ["MCPServer", "ActionEngine"]}"#,
+    )
+    .expect("a valid wiring manifest");
     let mut examples = vec![
         // Go Home from a focused page lands on the page `:home:` names.
         example(
@@ -112,6 +116,16 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
                 BREAK_RECIPE,
                 DELETE_RECIPE,
                 r#"{"SimulateRestart": null}"#,
+            ],
+        ),
+        // A split at position 0 of a first child puts the empty block above
+        // it, in the store and in the shape gate's simulation alike.
+        example(
+            "a-split-at-the-start-of-a-first-option-puts-the-empty-block-above",
+            &org_and_turso,
+            &[
+                r#"{"NavigateFocus": {"region": "main", "block_id": "block:decision-page"}}"#,
+                r#"{"SplitBlock": {"block_id": "block:kd-1-a", "position": 0}}"#,
             ],
         ),
     ];

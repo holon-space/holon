@@ -100,6 +100,7 @@ web-time = "1"
 
 [dev-dependencies]
 holon-api = { workspace = true, features = ["test-helpers"] }
+holon-core = { workspace = true, features = ["testing"] }
 holon-block-roundtrip-testing.workspace = true
 # TEST-ONLY, and it must stay that way: a production dep would make the
 # substrate read its own profile, and the profile would stop being an

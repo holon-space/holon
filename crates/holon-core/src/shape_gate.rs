@@ -9,6 +9,7 @@
 
 mod decision;
 pub mod sim;
+pub mod split_rule;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

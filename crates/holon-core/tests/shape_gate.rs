@@ -671,3 +671,4 @@ async fn gate_cost_per_write() {
 
 #[path = "shape_gate/claims.rs"]
 mod claims;
+mod split_order;

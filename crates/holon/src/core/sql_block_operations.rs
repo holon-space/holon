@@ -3291,6 +3291,87 @@ mod tests {
             );
         }
     }
+
+    /// `split_block` on the SqlOnly store places the new block by the rule the
+    /// shape-gate simulator checks too (`holon_core::shape_gate::split_rule`),
+    /// over siblings whose keys are minted, unminted or equal.
+    #[test]
+    fn the_stored_split_places_the_new_block_by_the_rule() {
+        use holon_core::BlockQueryHelpers;
+        use holon_core::shape_gate::split_rule::Child;
+        use holon_core::shape_gate::split_rule::SplitCase;
+        use holon_core::shape_gate::split_rule::expected_after;
+        use holon_core::shape_gate::split_rule::first_option_split_at_start;
+        use holon_core::shape_gate::split_rule::split_case;
+        use proptest::prelude::*;
+
+        async fn children(ops: &SqlBlockOperations, known: &[String]) -> Vec<Child> {
+            ops.children_ordered(&EntityUri::block("p"))
+                .await
+                .expect("the parent's children read back")
+                .into_iter()
+                .map(|b| {
+                    let id = b.id.id().to_string();
+                    (known.contains(&id).then_some(id), b.content)
+                })
+                .collect()
+        }
+
+        async fn split_and_compare(case: &SplitCase) -> (Vec<Child>, Vec<Child>) {
+            let (_backend, ops, handle) = setup_sql_block_ops().await;
+            insert_raw(&handle, "block:p", "sentinel:no_parent", "80").await;
+            let keys = case.sort_keys();
+            for (i, key) in keys.iter().enumerate() {
+                let id = SplitCase::child_id(i);
+                let properties = match case.child_option(i) {
+                    Some(option) => format!("'{{\"option\":\"{option}\"}}'"),
+                    None => "NULL".to_string(),
+                };
+                handle
+                    .execute(
+                        &format!(
+                            "INSERT INTO block_raw (id, parent_id, sort_key, content, \
+                             content_type, properties, created_at, updated_at) VALUES \
+                             ('block:{id}', 'block:p', '{key}', '{}', 'text', {properties}, 0, \
+                             0)",
+                            case.child_content(i)
+                        ),
+                        vec![],
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("insert {id}: {e}"));
+            }
+            let known: Vec<String> = (0..keys.len()).map(SplitCase::child_id).collect();
+            let before = children(&ops, &known).await;
+            let origin = SplitCase::child_id(case.origin);
+            ops.split_block(&EntityUri::block(&origin), case.position() as i64)
+                .await
+                .expect("the split of an existing child succeeds");
+            (
+                children(&ops, &known).await,
+                expected_after(&before, &origin, case.position()),
+            )
+        }
+
+        let check = |case: SplitCase| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            // ALLOW(block_on): a sync proptest case drives its own fresh
+            // runtime.
+            let (stored, expected) = runtime.block_on(split_and_compare(&case));
+            assert_eq!(
+                stored,
+                expected,
+                "children (id, content) in sibling order after the split, the new block as \
+                 None, for {case:?} with keys {:?}",
+                case.sort_keys()
+            );
+        };
+        check(first_option_split_at_start());
+        proptest!(ProptestConfig::with_cases(64), |(case in split_case())| check(case));
+    }
 }
 
 #[cfg(test)]
