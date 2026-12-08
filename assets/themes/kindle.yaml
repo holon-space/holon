@@ -1,0 +1,23 @@
+# E-ink theme for colour e-paper (Kindle Colorsoft): light only, every grey on
+# one of the panel's 16 levels (#00, #11 … #FF), no alpha, colour only for
+# small accents because the colour layer has a third of the grey resolution.
+themes:
+  kindleLight:
+    name: "Kindle"
+    isDark: false
+    colors:
+      primary: "#00666A"
+      primaryDark: "#004448"
+      primaryLight: "#2A8A8A"
+      primaryMuted: "#DDDDDD"
+      textPrimary: "#000000"
+      textSecondary: "#444444"
+      textTertiary: "#777777"
+      background: "#FFFFFF"
+      backgroundSecondary: "#FFFFFF"
+      sidebarBackground: "#EEEEEE"
+      border: "#999999"
+      borderFocus: "#000000"
+      success: "#2E6B2E"
+      error: "#B0281C"
+      warning: "#A85A00"

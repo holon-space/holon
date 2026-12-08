@@ -1,0 +1,5 @@
+#!/bin/sh
+# zig ar as the archiver for armv7-unknown-linux-musleabihf: the host's
+# macOS ar writes archives whose symbols rust-lld does not find.
+set -eu
+exec "${ZIG:-zig}" ar "$@"

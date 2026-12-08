@@ -17,6 +17,8 @@ use blit_gui::style::ConicGradient;
 use blit_gui::style::Fill;
 use blit_gui::style::GradientStop;
 use blit_gui::style::LinearGradient;
+use blit_gui::text::FrameText;
+use blit_gui::text::TextStyle;
 use blit_linuxfb::EinkCtx;
 use blit_linuxfb::FbGeometry;
 use blit_linuxfb::FontdueText;
@@ -151,6 +153,7 @@ fn scene() -> impl Strategy<Value = (Panel, Vec<Cell>)> {
 enum Refused {
     TranslucentFill(Color),
     TranslucentBorder(Color),
+    TranslucentText(Color),
     Opacity(f32),
     LinearGradient(Color, Color),
     ConicGradient(Color, Color),
@@ -170,6 +173,7 @@ fn refused() -> impl Strategy<Value = Refused> {
     prop_oneof![
         translucent().prop_map(Refused::TranslucentFill),
         translucent().prop_map(Refused::TranslucentBorder),
+        translucent().prop_map(Refused::TranslucentText),
         (0.0f32..1.0).prop_map(Refused::Opacity),
         (any_opaque(), any_opaque()).prop_map(|(a, b)| Refused::LinearGradient(a, b)),
         (any_opaque(), any_opaque()).prop_map(|(a, b)| Refused::ConicGradient(a, b)),
@@ -253,6 +257,11 @@ fn refusal_paint<B: blit_cpu::PixelBuffer + 'static>(
             .background(Fill::Solid(Color::WHITE))
             .border(Border::solid(1.0, c))
             .paint(area, cx),
+        Refused::TranslucentText(c) => {
+            let run = blit_gui::Context::text(cx).text_run("e-ink", TextStyle::new().color(c));
+            let colors = blit::HasFrameStore::store_mut(cx).slice_from(&[c]);
+            blit::Paint::paint(cx, area, &FrameText::new(run, colors))
+        }
         Refused::Opacity(opacity) => Rectangle::new()
             .background(Fill::Solid(Color::BLACK))
             .opacity(opacity)

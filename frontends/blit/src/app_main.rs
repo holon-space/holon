@@ -881,6 +881,68 @@ fn enter_pressed(state: &mut TuiState) -> EnterAction {
     EnterAction::EnteredEdit
 }
 
+/// What one key does to the edit buffer at byte offset `cursor` of
+/// `current`. Hardware keys and the on-screen keyboard both reach the buffer
+/// only through this decision.
+#[derive(Debug)]
+pub(crate) enum BufferEdit {
+    Text { op: TextOp, cursor: usize },
+    Cursor(usize),
+    Exit(EditExit),
+    Ignored,
+}
+
+/// How a key ends edit mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditExit {
+    /// Esc or Enter: leave edit mode.
+    Leave,
+    /// Ctrl+x: split the block at the cursor.
+    Split,
+    /// Backspace at column 0: join with the previous sibling.
+    Join,
+}
+
+pub(crate) fn edit_buffer(current: &str, cursor: usize, key: &AppKey) -> BufferEdit {
+    let key = match key {
+        AppKey::Delete if cursor < current.len() => {
+            return BufferEdit::Text {
+                op: delete_forward_op(current, cursor),
+                cursor,
+            };
+        }
+        AppKey::Delete => return BufferEdit::Ignored,
+        AppKey::Home => return BufferEdit::Cursor(0),
+        AppKey::End => return BufferEdit::Cursor(current.len()),
+        AppKey::Bound(key) => key,
+    };
+    let alt = key.modifiers.alt;
+    let ctrl_key = key.modifiers.ctrl;
+    match &key.key {
+        KeyKind::Special(SpecialKey::Esc | SpecialKey::Enter) => BufferEdit::Exit(EditExit::Leave),
+        KeyKind::Char('x') if ctrl_key => BufferEdit::Exit(EditExit::Split),
+        KeyKind::Special(SpecialKey::Backspace) if cursor == 0 => BufferEdit::Exit(EditExit::Join),
+        KeyKind::Special(SpecialKey::Backspace) => {
+            let (op, cursor) = backspace_op(current, cursor);
+            BufferEdit::Text { op, cursor }
+        }
+        KeyKind::Special(SpecialKey::Left) if cursor > 0 => {
+            BufferEdit::Cursor(prev_char_boundary(current, cursor))
+        }
+        KeyKind::Special(SpecialKey::Right) if cursor < current.len() => {
+            BufferEdit::Cursor(next_char_boundary(current, cursor))
+        }
+        // Control characters arrive beside their special key on some
+        // terminals; Alt/Ctrl chords other than Ctrl+x are never literal text.
+        KeyKind::Char(c) if !c.is_control() && !alt && !ctrl_key => {
+            let mut buf = [0u8; 4];
+            let (op, cursor) = insert_op(current, cursor, c.encode_utf8(&mut buf));
+            BufferEdit::Text { op, cursor }
+        }
+        _ => BufferEdit::Ignored,
+    }
+}
+
 /// Edit-mode key handler. Routes keystrokes into MutableText (CRDT-backed).
 /// Changes are committed to Loro immediately — no flush/save step needed.
 /// Enter / Alt+s / Backspace-at-0 trigger structural operations without a
@@ -891,39 +953,24 @@ fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
     let Some(edit_state) = edit.as_mut() else {
         return;
     };
-
     let current = edit_state.vm.current_text().unwrap_or_default();
 
-    let key = match key {
-        AppKey::Delete => {
-            if edit_state.cursor < current.len() {
-                let op = delete_forward_op(&current, edit_state.cursor);
-                if let Err(e) = edit_state.vm.apply_local(op) {
-                    tracing::error!("MutableText delete failed: {e}");
-                }
+    match edit_buffer(&current, edit_state.cursor, key) {
+        BufferEdit::Text { op, cursor } => {
+            let shown = format!("{op:?}");
+            if let Err(e) = edit_state.vm.apply_local(op) {
+                tracing::error!("MutableText {shown} failed: {e}");
             }
-            return;
+            edit_state.cursor = cursor;
         }
-        AppKey::Home => {
-            edit_state.cursor = 0;
-            return;
-        }
-        AppKey::End => {
-            edit_state.cursor = current.len();
-            return;
-        }
-        AppKey::Bound(key) => key,
-    };
-    let alt = key.modifiers.alt;
-    let ctrl_key = key.modifiers.ctrl;
-    match &key.key {
-        KeyKind::Special(SpecialKey::Esc) => {
+        BufferEdit::Cursor(cursor) => edit_state.cursor = cursor,
+        BufferEdit::Ignored => {}
+        BufferEdit::Exit(EditExit::Leave) => {
             *edit = None;
             drop(edit);
             state.status_message = "Edit exited".to_string();
         }
-        KeyKind::Char('x') if ctrl_key => {
-            // Ctrl+x: split at cursor (Vim-style).
+        BufferEdit::Exit(EditExit::Split) => {
             // With MutableText the content is already committed to CRDT,
             // so no pre-flush is needed — just dispatch.
             let block_id = edit_state.block_id.clone();
@@ -946,13 +993,7 @@ fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
             });
             state.status_message = "Split block".to_string();
         }
-        KeyKind::Special(SpecialKey::Enter) => {
-            *edit = None;
-            drop(edit);
-            state.status_message = "Edit exited".to_string();
-        }
-        KeyKind::Special(SpecialKey::Backspace) if edit_state.cursor == 0 => {
-            // Backspace at column 0: join with previous sibling.
+        BufferEdit::Exit(EditExit::Join) => {
             let block_id = edit_state.block_id.clone();
             *edit = None;
             drop(edit);
@@ -972,43 +1013,6 @@ fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
             });
             state.status_message = "Join block".to_string();
         }
-        KeyKind::Special(SpecialKey::Backspace) => {
-            if edit_state.cursor > 0 {
-                let (op, new_cursor) = backspace_op(&current, edit_state.cursor);
-                if let Err(e) = edit_state.vm.apply_local(op) {
-                    tracing::error!("MutableText delete failed: {e}");
-                }
-                edit_state.cursor = new_cursor;
-            }
-        }
-        KeyKind::Special(SpecialKey::Left) => {
-            if edit_state.cursor > 0 {
-                edit_state.cursor = prev_char_boundary(&current, edit_state.cursor);
-            }
-        }
-        KeyKind::Special(SpecialKey::Right) => {
-            if edit_state.cursor < current.len() {
-                edit_state.cursor = next_char_boundary(&current, edit_state.cursor);
-            }
-        }
-        KeyKind::Char(c)
-            // Filter out non-printable control characters (e.g. ESC arrives
-            // as both SpecialKey::Esc and possibly a raw control char on
-            // some terminals; let SpecialKey::Esc handle it). Also drop
-            // Alt- and Ctrl-modified characters — the only chords we use in
-            // edit mode (`Ctrl+x` split) are handled above; anything else
-            // with a modifier would be either a future shortcut or a typo,
-            // never intended literal text.
-            if !c.is_control() && !alt && !ctrl_key => {
-                let mut buf = [0u8; 4];
-                let s = (*c).encode_utf8(&mut buf);
-                let (op, new_cursor) = insert_op(&current, edit_state.cursor, s);
-                if let Err(e) = edit_state.vm.apply_local(op) {
-                    tracing::error!("MutableText insert failed: {e}");
-                }
-                edit_state.cursor = new_cursor;
-            }
-        _ => {}
     }
 }
 

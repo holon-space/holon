@@ -1,0 +1,14 @@
+#!/bin/sh
+# zig cc as the C compiler for armv7-unknown-linux-musleabihf. cc-rs adds
+# --target=arm-unknown-linux-musleabihf, which zig cc refuses beside its own
+# -target, so every --target= argument is dropped here. zig cc turns UBSan on
+# for unoptimised C, and rust-lld links no UBSan runtime, so it is off.
+set -eu
+for arg do
+    shift
+    case "$arg" in
+        --target=*) ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+exec "${ZIG:-zig}" cc -target arm-linux-musleabihf -fno-sanitize=undefined "$@"

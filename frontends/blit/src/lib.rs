@@ -14,6 +14,7 @@ pub mod boot_tty;
 pub mod desktop;
 pub mod gfx;
 pub mod input_pump;
+pub mod keyboard;
 pub mod kitty_keys;
 pub mod render;
 pub mod shell;

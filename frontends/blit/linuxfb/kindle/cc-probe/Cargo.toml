@@ -1,0 +1,12 @@
+# A crate with C code, to check that armv7-cc compiles C for the Kindle
+# through cc-rs: kindle/cargo-armv7.sh build --manifest-path kindle/cc-probe/Cargo.toml
+[package]
+name = "cc-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+cc = "1"
+
+[workspace]

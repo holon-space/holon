@@ -1,0 +1,5 @@
+{
+  "items": [
+    { "name": "blit grey levels", "priority": 1, "action": "./run.sh" }
+  ]
+}

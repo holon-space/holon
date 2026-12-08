@@ -137,7 +137,7 @@ pub struct ThemeDef {
     pub colors: ThemeColors,
 }
 
-const BUILTIN_THEME_FILES: [&str; 11] = [
+const BUILTIN_THEME_FILES: [&str; 12] = [
     include_str!("../../../assets/themes/holon.yaml"),
     include_str!("../../../assets/themes/catppuccin.yaml"),
     include_str!("../../../assets/themes/dracula.yaml"),
@@ -149,6 +149,7 @@ const BUILTIN_THEME_FILES: [&str; 11] = [
     include_str!("../../../assets/themes/solarized.yaml"),
     include_str!("../../../assets/themes/tomorrow.yaml"),
     include_str!("../../../assets/themes/default.yaml"),
+    include_str!("../../../assets/themes/kindle.yaml"),
 ];
 
 #[derive(Clone)]
@@ -443,9 +444,9 @@ mod tests {
         assert!(available.len() >= 10);
     }
 
-    /// Registry KEYS shipped in `assets/themes/*.yaml` — more than the 11
+    /// Registry KEYS shipped in `assets/themes/*.yaml` — more than the
     /// files, because a file may declare a light and a dark variant.
-    const BUILTIN_THEME_KEYS: usize = 18;
+    const BUILTIN_THEME_KEYS: usize = 19;
 
     #[test]
     fn selection_subtitle_clears_the_body_text_floor_in_every_theme() {
@@ -705,8 +706,8 @@ mod tests {
             "vacuity: every builtin theme is judged"
         );
         assert_eq!(
-            set_explicitly, 2,
-            "vacuity: holonLight and holonDark set primaryMuted; the others derive it"
+            set_explicitly, 3,
+            "vacuity: holonLight, holonDark and kindleLight set primaryMuted; the others derive it"
         );
 
         let muted = proptest::prop_oneof![
