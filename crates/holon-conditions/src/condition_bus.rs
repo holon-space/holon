@@ -473,7 +473,9 @@ pub enum ConditionKind {
     OwnerRecoveryCodeNotShown,
     /// A share's secret read or write is blocked on the OS keychain, which is
     /// usually waiting for the user to answer an access prompt; the share
-    /// operation waits with it. `subject` carries the shared tree id.
+    /// operation waits with it. `subject` is the credential request
+    /// `{service}/{account}#{kind}#{n}`: `kind` is load, store, forget or
+    /// owner-key, and `n` counts the requests of the session.
     ///
     /// All-clear: the keychain call returning.
     ShareWaitingOnKeychain,

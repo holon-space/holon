@@ -272,8 +272,8 @@ account `device/<first 16 hex of blake3(canonical storage dir)>`
 `device.key.tmp` left under the storage dir is removed unread at boot and the
 removal is disclosed: the device has a new identity and must be paired again.
 The session picks the keychain by the same rule as the integration secrets
-(`holon_secrets::backend_from_env`); a test boot injects an in-memory store and
-makes no machine-keychain attempt.
+(`holon_secrets::SecretsBackend::from_env`, parsed once at boot); a test boot
+injects an in-memory store and makes no machine-keychain attempt.
 
 The key loads off the boot path, in the device-key net
 (`holon-loro-wiring/src/device_key_net.rs`). Shares load and stay editable
