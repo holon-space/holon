@@ -197,7 +197,7 @@ fn static_examples() -> Vec<Vec<Step>> {
             Step::Dismiss(Key),
         ],
         // Join with this device's own live invite: refused by name, never a
-        // self-pair (ruling SELF1618).
+        // self-pair.
         vec![
             Step::Offer(Tap),
             Step::Paste(Drawn::OwnLive, Tap),
