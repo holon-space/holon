@@ -92,6 +92,8 @@ pub struct DebouncedCommitWorkerHandle {
     quiesce: Arc<Quiesce>,
     #[cfg(test)]
     done: tokio::sync::watch::Receiver<()>,
+    #[cfg(test)]
+    release_on_end: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl DebouncedCommitWorkerHandle {
@@ -147,6 +149,20 @@ impl DebouncedCommitWorkerHandle {
         async move { while done.changed().await.is_ok() {} }
     }
 
+    /// [`Self::stop`] and [`Self::cancel`] send on `release` before they
+    /// join, so a work call a test holds can complete; a drop does not.
+    #[cfg(test)]
+    pub(crate) fn release_on_end(&self, release: std::sync::mpsc::Sender<()>) {
+        *self.release_on_end.lock().unwrap() = Some(release);
+    }
+
+    #[cfg(test)]
+    fn release_held_work(&self) {
+        if let Some(release) = self.release_on_end.lock().unwrap().take() {
+            release.send(()).ok();
+        }
+    }
+
     /// Stop the worker: a commit still in its debounce window gets one last
     /// work call, a running work call completes, then the task ends. When
     /// this returns, no work call of this worker runs or starts.
@@ -160,6 +176,8 @@ impl DebouncedCommitWorkerHandle {
             .expect("a handle ends once")
             .send(())
             .ok();
+        #[cfg(test)]
+        self.release_held_work();
         self.join(task).await
     }
 
@@ -170,6 +188,8 @@ impl DebouncedCommitWorkerHandle {
         drop(self.subscription.take());
         let task = self.task.take().expect("a handle ends once");
         task.abort();
+        #[cfg(test)]
+        self.release_held_work();
         self.join(task).await
     }
 
@@ -285,6 +305,8 @@ where
         quiesce,
         #[cfg(test)]
         done,
+        #[cfg(test)]
+        release_on_end: std::sync::Mutex::new(None),
     }
 }
 

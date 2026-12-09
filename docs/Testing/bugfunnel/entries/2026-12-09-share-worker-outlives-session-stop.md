@@ -51,16 +51,30 @@ mechanism of those draws was traced.
 ## Remedy
 - `DebouncedCommitWorkerHandle::stop` flushes a pending commit and joins the
   task; `cancel` drops it and joins the task.
-- `LoroShareBackend::stop_workers` stops every share's save worker with a
-  flush; it cancels and joins the sync and projection workers and the
-  rehydrate sync kicks, as a sync dials peers that may never answer. It names
-  the share of a failed stop. `stop_session` calls it; a killed session
-  cancels every worker.
+- `LoroShareBackend::stop_workers` ends every writer of the session:
+  - It closes the peer advertiser, so no peer is admitted and the share's port
+    is free for the next boot.
+  - It joins the admission tasks that write the roster sidecar. An admission
+    that races the close is not persisted, with a warning.
+  - It aborts and joins the restart's kick-syncs, which save the snapshot
+    before each try.
+  - It cancels and joins the sync and projection workers, as a sync dials
+    peers that may never answer.
+  - It stops every save worker with a flush.
+  - It names the share of a failed stop.
+- `stop_session` calls it; a killed session cancels every worker and flushes
+  nothing.
+- Unshare cancels and joins the share's workers before it deletes the
+  snapshot, so a save in flight cannot restore it.
 - The boot property waits for the stopped session's workers before the next
   boot, so a late write always lands on the snapshot that boot loads; three
   static examples replay the widened draws.
-- `crates/holon-loro` properties stop a worker inside its debounce window and
-  inside its write, and a share backend inside each worker's debounce window,
-  also with a pending sync to an unreachable peer.
+- `crates/holon-loro` properties:
+  - stop a worker inside its debounce window and inside its write;
+  - stop or unshare a share inside each worker's debounce window and inside
+    the save worker's write, also with a pending sync to an unreachable peer;
+  - check that a restart's kick-sync and a stopped backend's advertiser write
+    nothing after the stop, and that the next boot binds the preferred port.
 - `docs/Testing/ModelChecking/ShareStopWorkers.tla`: TLC finds the restored
-  quarantine on the `today` design and holds on the `fixed` one.
+  quarantine, the kick-sync and sidecar writes and the taken port on the
+  `today` design; on the `fixed` one, no writer of a stopped session writes.

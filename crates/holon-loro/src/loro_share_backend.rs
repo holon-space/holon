@@ -255,6 +255,35 @@ where
 struct SaveWorker {
     handle: DebouncedCommitWorkerHandle,
     doc: Arc<LoroDoc>,
+    #[cfg(test)]
+    write_gate: Arc<std::sync::Mutex<Option<WriteGate>>>,
+}
+
+/// Holds the save worker's next work call right before its snapshot save:
+/// it signals `entered`, then blocks its thread until `release` fires or
+/// every sender is gone. Blocking, so an abort cannot end the held call.
+#[cfg(test)]
+struct WriteGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl SaveWorker {
+    /// Arm the gate for the next work call. The worker's stop or cancel
+    /// opens it; dropping the returned sender opens it too.
+    fn hold_next_write(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.write_gate.lock().unwrap() = Some(WriteGate { entered, release });
+        self.handle.release_on_end(release_tx.clone());
+        (entered_rx, release_tx)
+    }
 }
 
 /// How long to coalesce burst commits before writing to disk. Small
@@ -274,6 +303,10 @@ fn spawn_save_worker(
     let bus_for_work = bus.clone();
     let nested = Arc::new(std::sync::Mutex::new(NestedMountWatch::new()));
     let nested_for_work = nested.clone();
+    #[cfg(test)]
+    let write_gate: Arc<std::sync::Mutex<Option<WriteGate>>> = Arc::default();
+    #[cfg(test)]
+    let gate_for_work = write_gate.clone();
     let handle = debounced_commit_worker::spawn(
         doc.clone(),
         any_commit(),
@@ -285,7 +318,14 @@ fn spawn_save_worker(
             let store = store_for_work.clone();
             let bus = bus_for_work.clone();
             nested_for_work.lock().unwrap().check(&bus, &id, &doc);
+            #[cfg(test)]
+            let gate = gate_for_work.lock().unwrap().take();
             async move {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.entered.send(()).ok();
+                    gate.release.recv().ok();
+                }
                 if let Err(e) = store.save(&id, &doc) {
                     // Emit the degraded-mode signal for the UI. The
                     // `Err` return also surfaces in the worker's
@@ -312,7 +352,12 @@ fn spawn_save_worker(
     // After the subscription, so an import that lands before it is still seen.
     nested.lock().unwrap().check(&bus, &shared_tree_id, &doc);
 
-    SaveWorker { handle, doc }
+    SaveWorker {
+        handle,
+        doc,
+        #[cfg(test)]
+        write_gate,
+    }
 }
 
 /// Backing state for subtree share operations. Kept separate from
@@ -10022,12 +10067,22 @@ mod tests {
         b.advertiser_for_test().close_all().await;
     }
 
-    /// Where a stop lands: inside the save worker's debounce window, or
-    /// inside the sync worker's after the save worker went idle.
+    /// Where the end lands: inside the save worker's debounce window, inside
+    /// its snapshot save, or inside the sync worker's debounce window after
+    /// the save worker went idle.
     #[derive(Clone, Copy, Debug)]
     enum StopInside {
         SaveDebounce,
+        SaveWrite,
         SyncDebounce,
+    }
+
+    /// How the share's workers end: the session stops, or the share is
+    /// unshared.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Stop,
+        Unshare,
     }
 
     /// Only detects a hang of an event wait.
@@ -10037,6 +10092,7 @@ mod tests {
         commits: usize,
         at: StopInside,
         unreachable_peer: bool,
+        end: End,
     ) -> std::result::Result<(), String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -10045,8 +10101,19 @@ mod tests {
             .map_err(|e| format!("tokio runtime: {e}"))?;
         rt.block_on(async move {
             let (backend, _dir) = make_backend();
-            let id = sid("stopped");
-            backend.manager.register(id.to_string(), LoroDoc::new());
+            seed_block(&backend, "root", None, "root").await;
+            seed_block(&backend, "shared", Some("root"), "shared").await;
+            let resp = backend
+                .share_subtree("block:shared", crate::loro_share_backend::Retention::None)
+                .await
+                .map_err(|e| format!("share: {e:#}"))?;
+            let json: serde_json::Value = match resp.response.unwrap() {
+                Value::String(s) => serde_json::from_str(&s).unwrap(),
+                other => panic!("unexpected response: {other:?}"),
+            };
+            let mount = json["mount_block_id"].as_str().unwrap().to_string();
+            let id: SharedTreeId =
+                serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
             let doc = backend.manager.get_doc(&id).unwrap();
             if unreachable_peer {
                 // TEST-NET-1 (RFC 5737): a dial to it never connects.
@@ -10056,14 +10123,34 @@ mod tests {
                 );
                 backend.remember_peer(&id, peer).await;
             }
-            backend.attach_save_worker(id.clone(), doc.clone()).await;
-            backend.attach_sync_worker(id.clone(), doc.clone()).await;
+            tokio::time::timeout(
+                STOP_HANG,
+                backend.wait_for_workers_idle(SettleScope::LocalWrites),
+            )
+            .await
+            .map_err(|_| "the share's first save never ended: hung".to_string())?;
+            let held = match at {
+                StopInside::SaveWrite => {
+                    Some(backend.save_workers.read().await[&id].hold_next_write())
+                }
+                _ => None,
+            };
             let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
             for i in 0..commits {
                 let node = tree.create(None::<TreeID>).unwrap();
                 tree.get_meta(node).unwrap().insert("n", i as i64).unwrap();
                 doc.commit();
             }
+            let release = match held {
+                Some((entered, release)) => {
+                    tokio::time::timeout(STOP_HANG, entered)
+                        .await
+                        .map_err(|_| "the save never reached its write: hung".to_string())?
+                        .map_err(|_| "the held write call was dropped".to_string())?;
+                    Some(release)
+                }
+                None => None,
+            };
             if let StopInside::SyncDebounce = at {
                 tokio::time::timeout(
                     STOP_HANG,
@@ -10080,38 +10167,55 @@ mod tests {
                     .chain(sync.values().map(|w| w.handle.finished()))
                     .collect()
             };
-            backend
-                .stop_workers()
+            match end {
+                End::Stop => backend
+                    .stop_workers()
+                    .await
+                    .map_err(|e| format!("stop: {e:#}"))?,
+                End::Unshare => {
+                    backend
+                        .unshare(&mount)
+                        .await
+                        .map_err(|e| format!("unshare: {e:#}"))?;
+                }
+            }
+            let at_end = backend.snapshot_store().write_count();
+            drop(release);
+            let mut failures = Vec::new();
+            if tokio::time::timeout(STOP_HANG, futures::future::join_all(finished))
                 .await
-                .map_err(|e| format!("stop: {e:#}"))?;
-            let at_stop = backend.snapshot_store().write_count();
+                .is_err()
+            {
+                failures.push("a worker task outlived the end: hung".to_string());
+            }
             tokio::time::timeout(
                 STOP_HANG,
                 backend.wait_for_workers_idle(SettleScope::IncludingSync),
             )
             .await
-            .map_err(|_| "the workers never went idle after the stop: hung".to_string())?;
-            let mut failures = Vec::new();
-            match backend.snapshot_store().load(&id) {
-                Ok(on_disk) if on_disk.oplog_vv() == doc.oplog_vv() => {}
-                Ok(_) => failures.push("the snapshot misses an accepted edit".to_string()),
-                Err(e) => failures.push(format!("the snapshot does not load: {e:#}")),
-            }
-            let late = backend.snapshot_store().write_count() - at_stop;
+            .map_err(|_| "the workers never went idle after the end: hung".to_string())?;
+            let late = backend.snapshot_store().write_count() - at_end;
             if late != 0 {
-                failures.push(format!("{late} snapshot write(s) after stop returned"));
+                failures.push(format!("{late} snapshot write(s) after the end returned"));
             }
-            if tokio::time::timeout(STOP_HANG, futures::future::join_all(finished))
-                .await
-                .is_err()
-            {
-                failures.push("a worker task outlived the stop: hung".to_string());
+            match end {
+                End::Stop => match backend.snapshot_store().load(&id) {
+                    Ok(on_disk) if on_disk.oplog_vv() == doc.oplog_vv() => {}
+                    Ok(_) => failures.push("the snapshot misses an accepted edit".to_string()),
+                    Err(e) => failures.push(format!("the snapshot does not load: {e:#}")),
+                },
+                End::Unshare => {
+                    if backend.snapshot_store().exists(&id) {
+                        failures.push("the unshared share's snapshot is on disk".to_string());
+                    }
+                }
             }
             if failures.is_empty() {
                 Ok(())
             } else {
                 Err(format!(
-                    "{commits} commit(s), stop inside {at:?}, unreachable peer {unreachable_peer}: {}",
+                    "{commits} commit(s), {end:?} inside {at:?}, unreachable peer \
+                     {unreachable_peer}: {}",
                     failures.join("; ")
                 ))
             }
@@ -10121,12 +10225,15 @@ mod tests {
     #[test]
     fn no_share_worker_writes_after_stop_returns() {
         use proptest::prelude::*;
-        for (commits, at, unreachable_peer) in [
-            (1, StopInside::SaveDebounce, false),
-            (1, StopInside::SyncDebounce, false),
-            (1, StopInside::SyncDebounce, true),
+        for (commits, at, unreachable_peer, end) in [
+            (1, StopInside::SaveDebounce, false, End::Stop),
+            (1, StopInside::SyncDebounce, false, End::Stop),
+            (1, StopInside::SyncDebounce, true, End::Stop),
+            (1, StopInside::SaveWrite, false, End::Stop),
+            (1, StopInside::SaveDebounce, false, End::Unshare),
+            (1, StopInside::SaveWrite, false, End::Unshare),
         ] {
-            stop_inside_case(commits, at, unreachable_peer)
+            stop_inside_case(commits, at, unreachable_peer, end)
                 .unwrap_or_else(|e| panic!("static example: {e}"));
         }
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
@@ -10140,12 +10247,15 @@ mod tests {
                     1usize..4,
                     prop_oneof![
                         Just(StopInside::SaveDebounce),
+                        Just(StopInside::SaveWrite),
                         Just(StopInside::SyncDebounce)
                     ],
                     any::<bool>(),
+                    prop_oneof![Just(End::Stop), Just(End::Unshare)],
                 ),
-                |(commits, at, unreachable_peer)| {
-                    stop_inside_case(commits, at, unreachable_peer).map_err(TestCaseError::fail)
+                |(commits, at, unreachable_peer, end)| {
+                    stop_inside_case(commits, at, unreachable_peer, end)
+                        .map_err(TestCaseError::fail)
                 },
             )
             .unwrap_or_else(|e| panic!("{e}"));
