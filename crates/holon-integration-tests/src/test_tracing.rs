@@ -785,13 +785,11 @@ impl SpanCollector {
                 eprintln!(
                     "[test_tracing] Recording Chrome trace to {file_path} (filter={filter_spec})"
                 );
-                registry
-                    .with(chrome_layer.with_filter(chrome_filter))
-                    .init();
+                CloseCalls(registry.with(chrome_layer.with_filter(chrome_filter))).init();
             }
 
             #[cfg(not(feature = "chrome-trace"))]
-            registry.init();
+            CloseCalls(registry).init();
 
             collector
         })
@@ -2225,20 +2223,121 @@ mod background_write_tests {
     }
 }
 
+/// The stages that hold an interaction root while they run; no other span
+/// under the root may outlive its release. Limit: a stray clone of the root
+/// that its own dispatch task drops in the task's last close also passes.
+pub const ROOT_HOLDERS: [&str; 5] = [
+    // The pass writes the rows that release the root.
+    "loro.projection_pass",
+    // The dispatch task moves focus to the new block after its operation.
+    "interaction.focus_new_block",
+    // The editor holds the keystroke root until the next frame starts.
+    "editor.local_echo_frame",
+    // The operation's synchronous commit runs the pass that releases the root.
+    "interaction.dispatch",
+    // The same commit stack, one frame below the dispatch.
+    "backend.execute_operation",
+];
+
+thread_local! {
+    static CLOSE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CLOSE_CALL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static LAST_EXIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TASK_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Numbers each outermost `try_close` of a thread, so that [`EndOrder`] can
+/// tell a span that ended in the cascade of its child's close (same call) from
+/// one whose own last handle was dropped (a call of its own). It also marks an
+/// outermost close of the span the thread just exited: the end of the task
+/// that ran in that span, as an instrumented future's drop does.
+struct CloseCalls<S>(S);
+
+impl<S: tracing::Subscriber> tracing::Subscriber for CloseCalls<S> {
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        self.0.on_register_dispatch(subscriber)
+    }
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.0.register_callsite(metadata)
+    }
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        self.0.max_level_hint()
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.0.new_span(span)
+    }
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        self.0.record(span, values)
+    }
+    fn record_follows_from(&self, span: &tracing::span::Id, follows: &tracing::span::Id) {
+        self.0.record_follows_from(span, follows)
+    }
+    fn event_enabled(&self, event: &tracing::Event<'_>) -> bool {
+        self.0.event_enabled(event)
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.event(event)
+    }
+    fn enter(&self, span: &tracing::span::Id) {
+        LAST_EXIT.with(|e| e.set(None));
+        self.0.enter(span)
+    }
+    fn exit(&self, span: &tracing::span::Id) {
+        self.0.exit(span);
+        LAST_EXIT.with(|e| e.set(Some(span.into_u64())));
+    }
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        self.0.clone_span(id)
+    }
+    fn try_close(&self, id: tracing::span::Id) -> bool {
+        let depth = CLOSE_DEPTH.with(|d| d.replace(d.get() + 1));
+        if depth == 0 {
+            CLOSE_CALL.with(|c| c.set(c.get() + 1));
+            let exited = LAST_EXIT.with(|e| e.take());
+            TASK_END.with(|t| t.set(exited == Some(id.into_u64())));
+        }
+        let closed = self.0.try_close(id);
+        CLOSE_DEPTH.with(|d| d.set(depth));
+        closed
+    }
+    fn current_span(&self) -> tracing_core::span::Current {
+        self.0.current_span()
+    }
+    unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
+        if id == std::any::TypeId::of::<Self>() {
+            return Some(self as *const Self as *const ());
+        }
+        // SAFETY: forwards the inner subscriber's own contract.
+        unsafe { self.0.downcast_raw(id) }
+    }
+}
+
 /// When a span ended, stamped by [`ScopeRoutingProcessor::on_end`] on the
 /// thread that dropped its last handle: `seq` orders every span end of the
-/// process, `nth` orders the ends of one `thread`.
+/// process, `nth` orders the ends of one `thread`, and `call` numbers the
+/// outermost close (see [`CloseCalls`]) the span ended in on that thread;
+/// `task_end` says the span ended as the task that ran in it ended.
 #[derive(Clone, Copy, Debug)]
 struct EndOrder {
     seq: i64,
     thread: i64,
     nth: i64,
+    call: i64,
+    task_end: bool,
 }
 
 impl EndOrder {
     const SEQ: &'static str = "test_tracing.end_seq";
     const THREAD: &'static str = "test_tracing.end_thread";
     const NTH: &'static str = "test_tracing.end_nth";
+    const CALL: &'static str = "test_tracing.end_call";
+    const TASK_END: &'static str = "test_tracing.end_task";
 
     fn stamp(span: &mut SpanData) {
         use std::sync::atomic::AtomicI64;
@@ -2254,9 +2353,13 @@ impl EndOrder {
             (Self::SEQ, ENDS.fetch_add(1, Ordering::Relaxed)),
             (Self::THREAD, THREAD.with(|t| *t)),
             (Self::NTH, nth),
+            (Self::CALL, CLOSE_CALL.with(|c| c.get())),
         ];
+        let task_end = CLOSE_DEPTH.with(|d| d.get()) == 1 && TASK_END.with(|t| t.get());
         span.attributes
             .extend(order.map(|(k, v)| opentelemetry::KeyValue::new(k, v)));
+        span.attributes
+            .push(opentelemetry::KeyValue::new(Self::TASK_END, task_end));
     }
 
     fn of(span: &SpanData) -> EndOrder {
@@ -2273,6 +2376,18 @@ impl EndOrder {
             seq: get(Self::SEQ),
             thread: get(Self::THREAD),
             nth: get(Self::NTH),
+            call: get(Self::CALL),
+            task_end: match span
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == Self::TASK_END)
+            {
+                Some(opentelemetry::KeyValue {
+                    value: opentelemetry::Value::Bool(v),
+                    ..
+                }) => *v,
+                other => panic!("{} carries no {}: {other:?}", span.name, Self::TASK_END),
+            },
         }
     }
 }
@@ -2282,13 +2397,15 @@ impl EndOrder {
 /// registry let it go. `Err` names a superseded root whose superseding close
 /// has not finished yet: read the spans again.
 ///
-/// A span holds its parent until it ends, and the parent then ends on the
-/// same thread before that thread ends any other span. The registry lets a
-/// root go with its `interaction.visible` or `interaction.retired` close span,
-/// or, for a superseded root, before the `interaction.visible` close of a
-/// later root of the same name on its block. The check reads the order of span
-/// ends (see [`EndOrder`]), never when a read of the collector first saw a
-/// span.
+/// A released root ends in the close of its last child, right after that
+/// child: a [`ROOT_HOLDERS`] stage or its own `interaction.visible` /
+/// `interaction.retired` close span, which the registry builds before it drops
+/// its handle. A root that ends in a close call of its own was held by a stray
+/// handle, unless the root ended as the task that ran in it ended (a dispatch
+/// task's own span). A superseded root instead ends before the
+/// `interaction.visible` close of a later root of the same name on its block.
+/// The check reads the order of span ends (see [`EndOrder`]), never when a read
+/// of the collector first saw a span.
 pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(), String> {
     const VISIBLE: &str = "interaction.visible";
     const RETIRED: &str = "interaction.retired";
@@ -2305,10 +2422,33 @@ pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(
             .filter(|s| s.parent_span_id == root.span_context.span_id())
             .collect()
     };
+    let ends_under = |root: &SpanData| -> Vec<(String, String, i64)> {
+        let mut ids = vec![root.span_context.span_id()];
+        let mut out = vec![];
+        while let Some(id) = ids.pop() {
+            for s in spans.iter().filter(|s| s.parent_span_id == id) {
+                ids.push(s.span_context.span_id());
+                let parent = spans
+                    .iter()
+                    .find(|p| p.span_context.span_id() == id)
+                    .map_or(root.name.to_string(), |p| p.name.to_string());
+                out.push((parent, s.name.to_string(), EndOrder::of(s).seq));
+            }
+        }
+        out.push((String::new(), root.name.to_string(), EndOrder::of(root).seq));
+        out.sort_by_key(|e| e.2);
+        out
+    };
     for root in roots {
         let end = EndOrder::of(root);
         let before = by_end.get(&(end.thread, end.nth - 1)).copied();
-        if before.is_some_and(|s| s.parent_span_id == root.span_context.span_id()) {
+        if end.task_end
+            || before.is_some_and(|s| {
+                EndOrder::of(s).call == end.call
+                    && (ROOT_HOLDERS.contains(&s.name.as_ref())
+                        || [VISIBLE, RETIRED].contains(&s.name.as_ref()))
+            })
+        {
             continue;
         }
         if !children(root)
@@ -2328,9 +2468,10 @@ pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(
                 .min()
                 .ok_or_else(|| {
                     format!(
-                        "{} on {:?} has no close, no retire, and no finished later root that supersedes it",
+                        "{} on {:?} has no close, no retire, and no finished later root that supersedes it; ends under it: {:?}",
                         root.name,
-                        span_attr(root, "block")
+                        span_attr(root, "block"),
+                        ends_under(root)
                     )
                 })?;
             if end.seq < superseded_by {
@@ -2338,10 +2479,11 @@ pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(
             }
         }
         panic!(
-            "{} on {:?} ended after its release and the end of every span under it, on its thread after {:?}: a handle holds it past its close",
+            "{} on {:?} ended after its release and the end of every span under it, on its thread after {:?}: a handle holds it past its close; span ends under it (name, seq): {:?}",
             root.name,
             span_attr(root, "block"),
-            before.map(|s| s.name.to_string())
+            before.map(|s| s.name.to_string()),
+            ends_under(root)
         );
     }
     Ok(())

@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use opentelemetry_sdk::trace::SpanData;
 use proptest::prelude::*;
 
+use super::ROOT_HOLDERS;
 use super::SpanCollector;
 use super::begin_test_scope;
 use super::check_roots_released;
@@ -20,7 +21,7 @@ const ROOT: &str = "test.interaction";
 const BLOCK: &str = "block:held";
 const THREADS: usize = 3;
 const MAX_READS: usize = 32;
-const STAGES: usize = 3;
+const STAGES: usize = ROOT_HOLDERS.len();
 
 /// How the latency registry lets the root go.
 #[derive(Debug, Clone, Copy)]
@@ -49,7 +50,11 @@ struct Plan {
     release: Release,
     release_thread: usize,
     holders: Vec<Holder>,
-    /// Step 0 is the release, step `i > 0` is `holders[i - 1]` ending.
+    /// The thread of a task that runs in the root and holds it until the task
+    /// ends, as the dispatch task does with its `interaction.dispatch` root.
+    task: Option<usize>,
+    /// Step 0 is the release, step `i` in `1..=holders.len()` is
+    /// `holders[i - 1]` ending, the step after them is the task ending.
     order: Vec<usize>,
     /// Collector reads after each step.
     reads: Vec<usize>,
@@ -62,6 +67,10 @@ struct Plan {
 #[derive(Debug, Clone)]
 struct ExtraHandle {
     thread: usize,
+    /// The thread that ends the span of later work.
+    cause_thread: usize,
+    /// The handle is on a child span of the root that is no holder stage.
+    on_child: bool,
     reads_before_cause: usize,
     reads_after_cause: usize,
 }
@@ -81,9 +90,10 @@ fn plan() -> impl Strategy<Value = Plan> {
         ],
         0..THREADS,
         proptest::sample::subsequence((0..STAGES).collect::<Vec<_>>(), 0..=STAGES),
+        proptest::option::of(0..THREADS),
     )
-        .prop_flat_map(|(release, release_thread, names)| {
-            let steps = names.len() + 1;
+        .prop_flat_map(|(release, release_thread, names, task)| {
+            let steps = names.len() + 1 + usize::from(task.is_some());
             let holders: Vec<_> = names
                 .into_iter()
                 .map(|name| {
@@ -101,16 +111,18 @@ fn plan() -> impl Strategy<Value = Plan> {
                 Just(release),
                 Just(release_thread),
                 holders,
+                Just(task),
                 Just((0..steps).collect::<Vec<_>>()).prop_shuffle(),
                 proptest::collection::vec(reads(), steps),
                 proptest::collection::vec(proptest::option::of(0..THREADS), steps),
             )
         })
         .prop_map(
-            |(release, release_thread, holders, order, reads, noise)| Plan {
+            |(release, release_thread, holders, task, order, reads, noise)| Plan {
                 release,
                 release_thread,
                 holders,
+                task,
                 order,
                 reads,
                 noise,
@@ -119,34 +131,50 @@ fn plan() -> impl Strategy<Value = Plan> {
 }
 
 fn extra_handle() -> impl Strategy<Value = ExtraHandle> {
-    (0..THREADS, reads(), reads()).prop_map(|(thread, reads_before_cause, reads_after_cause)| {
-        ExtraHandle {
+    (0..THREADS, 0..THREADS, any::<bool>(), reads(), reads()).prop_map(
+        |(thread, cause_thread, on_child, reads_before_cause, reads_after_cause)| ExtraHandle {
             thread,
+            cause_thread,
+            on_child,
             reads_before_cause,
             reads_after_cause,
-        }
-    })
+        },
+    )
 }
 
 fn read(collector: &SpanCollector) -> Vec<SpanData> {
     collector.finished_spans()
 }
 
+/// A span named by `ROOT_HOLDERS[name]`.
 fn holder_span(name: usize, parent: &tracing::Span) -> tracing::Span {
-    tracing::info_span!(parent: parent, "test.stage", name)
+    match ROOT_HOLDERS[name] {
+        "loro.projection_pass" => tracing::info_span!(parent: parent, "loro.projection_pass"),
+        "interaction.focus_new_block" => {
+            tracing::info_span!(parent: parent, "interaction.focus_new_block")
+        }
+        "editor.local_echo_frame" => tracing::info_span!(parent: parent, "editor.local_echo_frame"),
+        "interaction.dispatch" => tracing::info_span!(parent: parent, "interaction.dispatch"),
+        "backend.execute_operation" => {
+            tracing::info_span!(parent: parent, "backend.execute_operation")
+        }
+        other => unreachable!("{other} is no root holder"),
+    }
 }
 
-/// The registry's close of `root`: the close span, then the drop of the
-/// registry's handle, then the e2e event on the batch span.
+/// The registry's close of `root`: the close span, the drop of the
+/// registry's handle, the end of the close span, then the e2e event on the
+/// batch span.
 fn become_visible(root: tracing::Span, ms: u64) {
-    drop(tracing::info_span!(
+    let visible = tracing::info_span!(
         parent: &root,
         "interaction.visible",
         action = "type",
         block = BLOCK,
         ms
-    ));
+    );
     drop(root);
+    drop(visible.entered());
     tracing::info_span!("test.delivery_batch").in_scope(|| {
         tracing::info!(stage = "e2e", action = "type", block = BLOCK, ms);
     });
@@ -156,8 +184,10 @@ fn release(how: Release, registry: tracing::Span, later: Option<tracing::Span>) 
     match how {
         Release::Visible => become_visible(registry, 1),
         Release::Retired => {
-            drop(tracing::info_span!(parent: &registry, "interaction.retired", block = BLOCK));
+            let retired =
+                tracing::info_span!(parent: &registry, "interaction.retired", block = BLOCK);
             drop(registry);
+            drop(retired.entered());
         }
         Release::Superseded => {
             drop(registry);
@@ -216,16 +246,33 @@ fn drive(plan: &Plan, extra: Option<&ExtraHandle>) -> Vec<SpanData> {
             .map(|h| {
                 let parent = h
                     .nested
-                    .then(|| tracing::info_span!(parent: &root, "test.dispatch"));
+                    .then(|| tracing::info_span!(parent: &root, "interaction.dispatch"));
                 let stage = holder_span(h.name, parent.as_ref().unwrap_or(&root));
                 Some((parent, stage))
             })
             .collect();
-        let extra_handle = extra.map(|_| root.clone());
+        let extra_handle = extra.map(|e| {
+            if e.on_child {
+                tracing::info_span!(parent: &root, "test.lingering")
+            } else {
+                root.clone()
+            }
+        });
+        let mut task = plan.task.map(|thread| (thread, root.clone()));
         drop(root);
 
         for (i, &step) in plan.order.iter().enumerate() {
-            if step == 0 {
+            if step == plan.holders.len() + 1 {
+                let (thread, span) = task.take().expect("one task end");
+                // As an instrumented future's drop: enter, exit, drop.
+                on(
+                    thread,
+                    Box::new(move || {
+                        drop(span.enter());
+                        drop(span);
+                    }),
+                );
+            } else if step == 0 {
                 let registry = registry.take().expect("one release");
                 let later = later.take();
                 let how = plan.release;
@@ -250,7 +297,7 @@ fn drive(plan: &Plan, extra: Option<&ExtraHandle>) -> Vec<SpanData> {
         if let (Some(extra), Some(handle)) = (extra, extra_handle) {
             reads(1 + extra.reads_before_cause);
             on(
-                extra.thread,
+                extra.cause_thread,
                 Box::new(|| drop(tracing::info_span!("test.later_cause"))),
             );
             reads(1 + extra.reads_after_cause);
@@ -322,6 +369,7 @@ fn fixed_plans() -> Vec<Plan> {
             release: Release::Visible,
             release_thread: 0,
             holders: vec![],
+            task: None,
             order: vec![0],
             reads: vec![0],
             noise: vec![None],
@@ -336,6 +384,7 @@ fn fixed_plans() -> Vec<Plan> {
                 thread: 0,
                 reads_before_parent_ends: 2,
             }],
+            task: None,
             order: vec![0, 1],
             reads: vec![0, 0],
             noise: vec![None, None],
@@ -350,6 +399,7 @@ fn fixed_plans() -> Vec<Plan> {
                 thread: 0,
                 reads_before_parent_ends: 9,
             }],
+            task: None,
             order: vec![0, 1],
             reads: vec![0, 0],
             noise: vec![None, None],
@@ -365,15 +415,60 @@ fn fixed_plans() -> Vec<Plan> {
                 thread: 1,
                 reads_before_parent_ends: 0,
             }],
+            task: None,
             order: vec![0, 1],
             reads: vec![0, 0],
             noise: vec![None, None],
+        },
+        // The registry retires the root alone: a handle dropped later on the
+        // release thread, with no span work there in between, must fail.
+        Plan {
+            release: Release::Retired,
+            release_thread: 0,
+            holders: vec![],
+            task: None,
+            order: vec![0],
+            reads: vec![0],
+            noise: vec![None],
+        },
+        // A stage ends before the release on the thread that later drops a
+        // handle, after a later span ends on another thread.
+        Plan {
+            release: Release::Visible,
+            release_thread: 0,
+            holders: vec![Holder {
+                name: 2,
+                nested: false,
+                thread: 2,
+                reads_before_parent_ends: 0,
+            }],
+            task: None,
+            order: vec![0, 1],
+            reads: vec![0, 0],
+            noise: vec![None, None],
+        },
+        // The dispatch task's root: released, then the task's focus move ends
+        // on the task's thread, then the task ends.
+        Plan {
+            release: Release::Visible,
+            release_thread: 0,
+            holders: vec![Holder {
+                name: 1,
+                nested: false,
+                thread: 1,
+                reads_before_parent_ends: 0,
+            }],
+            task: Some(1),
+            order: vec![0, 1, 2],
+            reads: vec![0, 0, 0],
+            noise: vec![None, None, None],
         },
         // A superseded root with no stage of its own.
         Plan {
             release: Release::Superseded,
             release_thread: 0,
             holders: vec![],
+            task: None,
             order: vec![0],
             reads: vec![0],
             noise: vec![None],
@@ -386,12 +481,18 @@ fn fixed_plans_hold_both_properties() {
     for plan in fixed_plans() {
         released_by_its_last_stage_passes(&plan).unwrap();
         for thread in 0..THREADS {
-            let extra = ExtraHandle {
-                thread,
-                reads_before_cause: 0,
-                reads_after_cause: 0,
-            };
-            held_past_its_release_fails(&plan, &extra).unwrap();
+            for cause_thread in 0..THREADS {
+                for on_child in [false, true] {
+                    let extra = ExtraHandle {
+                        thread,
+                        cause_thread,
+                        on_child,
+                        reads_before_cause: 0,
+                        reads_after_cause: 0,
+                    };
+                    held_past_its_release_fails(&plan, &extra).unwrap();
+                }
+            }
         }
     }
 }

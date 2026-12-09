@@ -5816,6 +5816,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "tracing-chrome",
+ "tracing-core",
  "tracing-opentelemetry",
  "tracing-subscriber",
  "unicode-properties",

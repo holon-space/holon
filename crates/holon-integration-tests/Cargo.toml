@@ -163,6 +163,7 @@ rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", tag = "rmcp-v
 # The fake MCP peer serves over loopback HTTP, the transport the integration module connects.
 axum = "0.8"
 tracing = { workspace = true }
+tracing-core = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ab_glyph = "0.2"
 xcap = { git = "https://github.com/nightscape/xcap", branch = "feat/macos-offscreen-windows" }

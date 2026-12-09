@@ -840,14 +840,15 @@ impl PassClaim {
             // As in `rows_delivered`: the event follows the drop of this
             // registry's handles on the root.
             if let Some(span) = r.span.take() {
-                let _retired = tracing::info_span!(
+                let retired = tracing::info_span!(
                     parent: &span,
                     "interaction.retired",
                     action = %r.clock.action,
                     block = %r.clock.target,
                     reason = r.reason.as_str(),
-                )
-                .entered();
+                );
+                drop(span);
+                drop(retired.entered());
             }
             tracing::info!(
                 target: "holon_latency",
@@ -1404,7 +1405,7 @@ pub fn rows_delivered<'a>(
         // The event follows the drop of this registry's handles on the root,
         // so a reader that saw it knows the registry no longer holds it.
         if let Some(interaction) = c.span.take() {
-            let _visible = tracing::info_span!(
+            let visible = tracing::info_span!(
                 parent: &interaction,
                 "interaction.visible",
                 action = %c.action,
@@ -1412,8 +1413,11 @@ pub fn rows_delivered<'a>(
                 block = %c.target,
                 ms = c.ms,
                 superseded = c.superseded.ages_ms().len(),
-            )
-            .entered();
+            );
+            // The close span then carries the registry's last handle, so the
+            // root ends in the close span's own end.
+            drop(interaction);
+            drop(visible.entered());
         }
         // End-to-end (interaction -> PROJECTION-VISIBLE): closes on the tokio
         // CDC actor the moment the batch is applied to the reactive mirror —
