@@ -380,6 +380,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `external-rewrite-drops-page-body`
 - `failed-slot-create-loro-dispatch-keystrokes-run-anyway`
 - `failed-slot-create-sqlonly-keystrokes-run-anyway`
+- `focus-mismatch-ref-vs-engine`
 - `folder-companion-subdir-fileless-page-not-homed-load`
 - `fs-watcher-move-out-lost-remove`
 - `fs-watcher-rename-no-pair-in-seen-list`
