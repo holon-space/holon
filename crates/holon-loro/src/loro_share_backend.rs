@@ -1037,6 +1037,12 @@ impl LoroShareBackend {
         }
     }
 
+    /// Stop every per-share worker. When this returns, no worker of this
+    /// backend writes again.
+    pub async fn stop_workers(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Resolve once the per-share workers in `scope` have no pending
     /// debounce window and no work call in flight. Iterates to a fixed
     /// point because a commit re-arms them all. Never times out; bound
@@ -9950,5 +9956,109 @@ mod tests {
             OwningPage::Absent
         );
         b.advertiser_for_test().close_all().await;
+    }
+
+    /// Where a stop lands: inside the save worker's debounce window, or
+    /// inside the sync worker's after the save worker went idle.
+    #[derive(Clone, Copy, Debug)]
+    enum StopInside {
+        SaveDebounce,
+        SyncDebounce,
+    }
+
+    /// Only detects a hang of an event wait.
+    const STOP_HANG: Duration = Duration::from_secs(60);
+
+    fn stop_inside_case(commits: usize, at: StopInside) -> std::result::Result<(), String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let (backend, _dir) = make_backend();
+            let id = sid("stopped");
+            backend.manager.register(id.to_string(), LoroDoc::new());
+            let doc = backend.manager.get_doc(&id).unwrap();
+            backend.attach_save_worker(id.clone(), doc.clone()).await;
+            backend.attach_sync_worker(id.clone(), doc.clone()).await;
+            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+            for i in 0..commits {
+                let node = tree.create(None::<TreeID>).unwrap();
+                tree.get_meta(node).unwrap().insert("n", i as i64).unwrap();
+                doc.commit();
+            }
+            if let StopInside::SyncDebounce = at {
+                tokio::time::timeout(
+                    STOP_HANG,
+                    backend.wait_for_workers_idle(SettleScope::LocalWrites),
+                )
+                .await
+                .map_err(|_| "the save worker never went idle: hung".to_string())?;
+            }
+            let finished: Vec<_> = {
+                let save = backend.save_workers.read().await;
+                let sync = backend.sync_workers.read().await;
+                save.values()
+                    .map(|w| w.handle.finished())
+                    .chain(sync.values().map(|w| w.handle.finished()))
+                    .collect()
+            };
+            backend
+                .stop_workers()
+                .await
+                .map_err(|e| format!("stop: {e:#}"))?;
+            let at_stop = backend.snapshot_store().write_count();
+            tokio::time::timeout(
+                STOP_HANG,
+                backend.wait_for_workers_idle(SettleScope::IncludingSync),
+            )
+            .await
+            .map_err(|_| "the workers never went idle after the stop: hung".to_string())?;
+            let mut failures = Vec::new();
+            let late = backend.snapshot_store().write_count() - at_stop;
+            if late != 0 {
+                failures.push(format!("{late} snapshot write(s) after stop returned"));
+            }
+            if tokio::time::timeout(STOP_HANG, futures::future::join_all(finished))
+                .await
+                .is_err()
+            {
+                failures.push("a worker task outlived the stop: hung".to_string());
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{commits} commit(s), stop inside {at:?}: {}",
+                    failures.join("; ")
+                ))
+            }
+        })
+    }
+
+    #[test]
+    fn no_share_worker_writes_after_stop_returns() {
+        use proptest::prelude::*;
+        for (commits, at) in [(1, StopInside::SaveDebounce), (1, StopInside::SyncDebounce)] {
+            stop_inside_case(commits, at).unwrap_or_else(|e| panic!("static example: {e}"));
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 8,
+            failure_persistence: None,
+            ..Default::default()
+        });
+        runner
+            .run(
+                &(
+                    1usize..4,
+                    prop_oneof![
+                        Just(StopInside::SaveDebounce),
+                        Just(StopInside::SyncDebounce)
+                    ],
+                ),
+                |(commits, at)| stop_inside_case(commits, at).map_err(TestCaseError::fail),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }

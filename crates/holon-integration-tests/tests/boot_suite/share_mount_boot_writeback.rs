@@ -36,6 +36,8 @@ use holon_integration_tests::pbt::known_reds::draw_sample;
 use holon_integration_tests::polling::Probe;
 use holon_integration_tests::polling::bus_wake;
 use holon_integration_tests::polling::wait_woken;
+use holon_loro::loro_share_backend::LoroShareBackend;
+use holon_loro::loro_share_backend::SettleScope;
 use holon_loro::share_identity::IdentitySlot;
 use holon_loro::shared_snapshot_store::SharedSnapshotStore;
 use holon_loro_wiring::ShareRehydrationHold;
@@ -227,6 +229,7 @@ fn static_cases() -> Vec<Case> {
                 fan: 1,
             },
             live_edit: Some(LiveEdit::Child),
+            edit_before_settle: false,
             boots: vec![
                 Boot {
                     edits: vec![PageEdit::Content { page: 1 }, PageEdit::Content { page: 2 }],
@@ -239,6 +242,83 @@ fn static_cases() -> Vec<Case> {
                 },
             ],
             ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
+        },
+        // No edit before the first stop; the load fails from the 2nd boot on,
+        // after a boot with edits under the mount.
+        Case {
+            shared: 1,
+            target: ShareTarget::Block,
+            shape: PageShape {
+                before: 0,
+                after: 2,
+                under_block: true,
+                depth: 1,
+                fan: 1,
+            },
+            live_edit: None,
+            edit_before_settle: false,
+            boots: vec![
+                Boot {
+                    release: ReleasePoint::AfterWritebackOutcome,
+                    fail_load: false,
+                    edits: vec![PageEdit::Content { page: 1 }, PageEdit::Content { page: 2 }],
+                },
+                Boot {
+                    release: ReleasePoint::AtOnce,
+                    fail_load: true,
+                    edits: vec![
+                        PageEdit::Child { page: 1 },
+                        PageEdit::Child { page: 0 },
+                        PageEdit::Content { page: 1 },
+                    ],
+                },
+            ],
+        },
+        // A page share with a live edit whose load fails from the 2nd boot on.
+        Case {
+            shared: 1,
+            target: ShareTarget::Page,
+            shape: PageShape {
+                before: 1,
+                after: 0,
+                under_block: false,
+                depth: 2,
+                fan: 1,
+            },
+            live_edit: Some(LiveEdit::Child),
+            edit_before_settle: false,
+            boots: vec![
+                Boot {
+                    release: ReleasePoint::AfterWritebackOutcome,
+                    fail_load: false,
+                    edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 2 }],
+                },
+                Boot {
+                    release: ReleasePoint::AfterWritebackOutcome,
+                    fail_load: true,
+                    edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 0 }],
+                },
+            ],
+        },
+        // The same share failing at the 1st boot, released after the
+        // write-back outcome.
+        Case {
+            shared: 1,
+            target: ShareTarget::Page,
+            shape: PageShape {
+                before: 1,
+                after: 0,
+                under_block: false,
+                depth: 2,
+                fan: 1,
+            },
+            live_edit: Some(LiveEdit::Child),
+            edit_before_settle: false,
+            boots: vec![Boot {
+                release: ReleasePoint::AfterWritebackOutcome,
+                fail_load: true,
+                edits: vec![PageEdit::Content { page: 1 }, PageEdit::Child { page: 0 }],
+            }],
         },
     ]
 }
@@ -401,6 +481,10 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
     let mut load_failed = false;
 
     for (b, boot) in case.boots.iter().enumerate() {
+        let stopped_shares = (*injector(&env)
+            .try_resolve::<Arc<LoroShareBackend>>()
+            .map_err(|e| format!("the share backend before the stop of boot {b}: {e}"))?)
+        .clone();
         env.stop_app()
             .await
             .map_err(|e| format!("stop before boot {b}: {e:#}"))?;
@@ -408,6 +492,15 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
             corrupt_share_snapshots(&snapshots)?;
             load_failed = true;
         }
+        // A worker of the stopped session that still writes lands here, on
+        // the snapshot the next boot loads.
+        tokio::time::timeout(
+            HANG,
+            stopped_shares.wait_for_workers_idle(SettleScope::IncludingSync),
+        )
+        .await
+        .map_err(|_| format!("the stopped session's share workers before boot {b}: hung"))?;
+        drop(stopped_shares);
         let bus = Arc::new(ConditionBus::new());
         let hold = ShareRehydrationHold::default();
         let boot_injector = Arc::new(OnceLock::new());

@@ -83,6 +83,8 @@ pub struct DebouncedCommitWorkerHandle {
     _subscription: loro::Subscription,
     abort: AbortHandle,
     quiesce: Arc<Quiesce>,
+    #[cfg(test)]
+    done: tokio::sync::watch::Receiver<()>,
 }
 
 impl DebouncedCommitWorkerHandle {
@@ -127,6 +129,21 @@ impl WorkerQuiesce {
             }
             notified.await;
         }
+    }
+}
+
+impl DebouncedCommitWorkerHandle {
+    /// Resolves once the worker's task has ended, whoever holds the handle.
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut done = self.done.clone();
+        async move { while done.changed().await.is_ok() {} }
+    }
+
+    /// Stop the worker. When this returns, no work call of it runs or starts.
+    pub async fn stop(self) -> Result<(), tokio::task::JoinError> {
+        drop(self);
+        Ok(())
     }
 }
 
@@ -176,9 +193,15 @@ where
     }));
 
     let quiesce_task = quiesce.clone();
+    #[cfg(test)]
+    let (done_tx, done) = tokio::sync::watch::channel(());
     let handle = tokio::spawn(async move {
+        #[cfg(test)]
+        let _ends_with_the_task = done_tx;
         loop {
             notify.notified().await;
+            // ALLOW(physical_time): tokio time, which the tests pause and
+            // advance.
             tokio::time::sleep(debounce).await;
             // Drain any notifications that fired during the sleep so
             // one work call covers the whole burst.
@@ -205,6 +228,8 @@ where
         _subscription: subscription,
         abort: handle.abort_handle(),
         quiesce,
+        #[cfg(test)]
+        done,
     }
 }
 
@@ -293,5 +318,157 @@ mod tests {
             count.load(Ordering::Relaxed) >= 1,
             "local-only filter should fire on Local commits"
         );
+    }
+
+    /// Where a stop lands: inside the debounce window of a pending commit,
+    /// or while a work call is in its synchronous write.
+    #[derive(Clone, Copy, Debug)]
+    enum StopAt {
+        DebounceWindow,
+        InWrite,
+    }
+
+    /// Only detects a hang of an event wait.
+    const HANG: Duration = Duration::from_secs(60);
+
+    struct Probe {
+        entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        seq: AtomicU64,
+        writes: std::sync::Mutex<Vec<u64>>,
+    }
+
+    /// Tells the test when the worker's work factory is dropped, which is
+    /// when its task is gone.
+    struct Gone(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let tx = self.0.take().expect("dropped once");
+            // The test may have failed and gone already; then nobody waits.
+            tx.send(()).ok();
+        }
+    }
+
+    fn stop_case(commits: usize, at: StopAt) -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let doc = Arc::new(LoroDoc::new());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            let probe = Arc::new(Probe {
+                entered: std::sync::Mutex::new(entered_tx),
+                gate: std::sync::Mutex::new(gate_rx),
+                seq: AtomicU64::new(0),
+                writes: std::sync::Mutex::new(Vec::new()),
+            });
+            let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
+            let gone = Gone(Some(gone_tx));
+            let debounce = match at {
+                StopAt::DebounceWindow => Duration::from_secs(3600),
+                StopAt::InWrite => Duration::ZERO,
+            };
+            let p = probe.clone();
+            let worker = spawn(doc.clone(), any_commit(), debounce, "test", move || {
+                let _owned_by_the_task = &gone;
+                let p = p.clone();
+                async move {
+                    p.entered
+                        .lock()
+                        .unwrap()
+                        .send(())
+                        .expect("the test holds the receiver");
+                    // A synchronous write, as a snapshot save is: no abort
+                    // can interrupt it.
+                    p.gate
+                        .lock()
+                        .unwrap()
+                        .recv()
+                        .expect("the test holds the sender");
+                    let n = p.seq.fetch_add(1, Ordering::SeqCst);
+                    p.writes.lock().unwrap().push(n);
+                    Ok(())
+                }
+            });
+            if let StopAt::DebounceWindow = at {
+                for _ in 0..=commits {
+                    gate_tx.send(()).expect("the probe holds the receiver");
+                }
+            }
+            let tree = doc.get_tree("t");
+            for i in 0..commits {
+                let node = tree.create(None::<TreeID>).unwrap();
+                tree.get_meta(node).unwrap().insert("n", i as i64).unwrap();
+                doc.commit();
+            }
+            if let StopAt::InWrite = at {
+                entered_rx
+                    .recv_timeout(HANG)
+                    .map_err(|e| format!("the work call never started: {e}"))?;
+            }
+
+            let mut stop = Box::pin(worker.stop());
+            let early = (&mut stop).now_or_never();
+            let early_seq = early
+                .as_ref()
+                .map(|_| probe.seq.fetch_add(1, Ordering::SeqCst));
+            for _ in 0..=commits {
+                gate_tx.send(()).expect("the probe holds the receiver");
+            }
+            let (stopped, stop_seq) = match (early, early_seq) {
+                (Some(stopped), Some(seq)) => (stopped, seq),
+                _ => {
+                    let stopped = stop.await;
+                    (stopped, probe.seq.fetch_add(1, Ordering::SeqCst))
+                }
+            };
+            stopped.map_err(|e| format!("stop: {e}"))?;
+            tokio::time::timeout(HANG, gone_rx)
+                .await
+                .map_err(|_| "the worker task outlived its stop: hung".to_string())?
+                .map_err(|e| format!("gone signal: {e}"))?;
+            let late: Vec<u64> = probe
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|&w| w > stop_seq)
+                .collect();
+            if late.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{commits} commit(s), stop {at:?}: {} work call(s) wrote after stop returned",
+                    late.len()
+                ))
+            }
+        })
+    }
+
+    #[test]
+    fn no_work_call_writes_after_stop_returns() {
+        for (commits, at) in [(1, StopAt::InWrite), (1, StopAt::DebounceWindow)] {
+            stop_case(commits, at).unwrap_or_else(|e| panic!("static example: {e}"));
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 16,
+            failure_persistence: None,
+            ..Default::default()
+        });
+        use proptest::prelude::*;
+        runner
+            .run(
+                &(
+                    1usize..4,
+                    prop_oneof![Just(StopAt::DebounceWindow), Just(StopAt::InWrite)],
+                ),
+                |(commits, at)| stop_case(commits, at).map_err(TestCaseError::fail),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }
