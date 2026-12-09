@@ -93,7 +93,7 @@ async fn until(
 ) -> Vec<SpanData> {
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let spans = collector.poll_finished_spans();
+        let spans = collector.finished_spans();
         if spans.iter().any(&what) {
             return spans;
         }

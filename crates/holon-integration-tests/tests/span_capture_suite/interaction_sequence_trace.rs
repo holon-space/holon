@@ -337,7 +337,7 @@ async fn settled(collector: &SpanCollector, issued: &[Issued]) -> Vec<SpanData> 
     }
     let deadline = Instant::now() + DEADLINE;
     loop {
-        let spans = collector.poll_finished_spans();
+        let spans = collector.finished_spans();
         let mut have: HashMap<Issued, usize> = HashMap::new();
         for root in spans.iter().filter_map(issued_of) {
             *have.entry(root).or_default() += 1;

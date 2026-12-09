@@ -133,7 +133,7 @@ fn a_keystroke_is_claimable_when_its_commit_wakes_the_projector_and_closes_once(
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let spans = loop {
-            let spans = collector.poll_finished_spans();
+            let spans = collector.finished_spans();
             let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == INTERACTION).collect();
             let mut released = Err("the root is open".to_string());
             if !roots.is_empty() {

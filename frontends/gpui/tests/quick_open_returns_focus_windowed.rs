@@ -822,7 +822,7 @@ fn a_window_keystroke_is_one_key_trace_with_its_local_echo_frame() {
                 .update(cx, |_, window, cx| window.simulate_next_frame(cx))
                 .expect("deliver the next frame")
         });
-        let finished = spans.poll_finished_spans();
+        let finished = spans.finished_spans();
         let keys: Vec<_> = finished
             .iter()
             .filter(|s| s.name == "interaction.key")

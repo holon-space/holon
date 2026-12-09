@@ -531,7 +531,8 @@ impl opentelemetry_sdk::trace::SpanProcessor for ScopeRoutingProcessor {
         }
     }
 
-    fn on_end(&self, span: SpanData) {
+    fn on_end(&self, mut span: SpanData) {
+        EndOrder::stamp(&mut span);
         if CASE_SPAN_NAMES.contains(&span.name.as_ref()) {
             CASE_SPANS
                 .lock()
@@ -917,18 +918,6 @@ impl SpanCollector {
             .lock()
             .expect("span window lock poisoned")
             .clone()
-    }
-
-    /// [`Self::finished_spans`], noting for [`check_roots_released`] the
-    /// poll that first saw each span.
-    pub fn poll_finished_spans(&self) -> Vec<SpanData> {
-        let spans = self.finished_spans();
-        let poll = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut seen = FIRST_SEEN.lock().expect("first-seen map poisoned");
-        for s in &spans {
-            seen.entry(s.span_context.span_id()).or_insert(poll);
-        }
-        spans
     }
 
     pub fn count_spans(&self, name: &str) -> usize {
@@ -2206,6 +2195,9 @@ mod capture_tests {
 }
 
 #[cfg(test)]
+mod root_release_order_pbt;
+
+#[cfg(test)]
 mod background_write_tests {
     use super::*;
 
@@ -2233,120 +2225,123 @@ mod background_write_tests {
     }
 }
 
-/// The stages that hold an interaction root while they run: the projection
-/// pass that claimed it, the focus move of an Enter, the frame that draws the
-/// local echo.
-pub const ROOT_HOLDERS: [&str; 3] = [
-    "loro.projection_pass",
-    "interaction.focus_new_block",
-    "editor.local_echo_frame",
-];
+/// When a span ended, stamped by [`ScopeRoutingProcessor::on_end`] on the
+/// thread that dropped its last handle: `seq` orders every span end of the
+/// process, `nth` orders the ends of one `thread`.
+#[derive(Clone, Copy, Debug)]
+struct EndOrder {
+    seq: i64,
+    thread: i64,
+    nth: i64,
+}
 
-static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+impl EndOrder {
+    const SEQ: &'static str = "test_tracing.end_seq";
+    const THREAD: &'static str = "test_tracing.end_thread";
+    const NTH: &'static str = "test_tracing.end_nth";
 
-/// The poll of [`SpanCollector::poll_finished_spans`] that first saw each span.
-/// A span finishes when its last handle drops, which its end time does not
-/// show (that is its last exit).
-static FIRST_SEEN: std::sync::LazyLock<Mutex<HashMap<opentelemetry::trace::SpanId, usize>>> =
-    std::sync::LazyLock::new(Mutex::default);
+    fn stamp(span: &mut SpanData) {
+        use std::sync::atomic::AtomicI64;
+        use std::sync::atomic::Ordering;
+        static ENDS: AtomicI64 = AtomicI64::new(0);
+        static THREADS: AtomicI64 = AtomicI64::new(0);
+        thread_local! {
+            static THREAD: i64 = THREADS.fetch_add(1, Ordering::Relaxed);
+            static NTH: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+        }
+        let nth = NTH.with(|n| n.replace(n.get() + 1));
+        let order = [
+            (Self::SEQ, ENDS.fetch_add(1, Ordering::Relaxed)),
+            (Self::THREAD, THREAD.with(|t| *t)),
+            (Self::NTH, nth),
+        ];
+        span.attributes
+            .extend(order.map(|(k, v)| opentelemetry::KeyValue::new(k, v)));
+    }
+
+    fn of(span: &SpanData) -> EndOrder {
+        let get = |key: &str| -> i64 {
+            match span.attributes.iter().find(|kv| kv.key.as_str() == key) {
+                Some(opentelemetry::KeyValue {
+                    value: opentelemetry::Value::I64(v),
+                    ..
+                }) => *v,
+                other => panic!("{} carries no end order {key}: {other:?}", span.name),
+            }
+        };
+        EndOrder {
+            seq: get(Self::SEQ),
+            thread: get(Self::THREAD),
+            nth: get(Self::NTH),
+        }
+    }
+}
 
 /// Asserts that no handle holds an interaction root past its release: each of
-/// `roots` (all finished) was first seen finished by the first poll that had
-/// seen both the latency registry let it go and every span under it end.
-/// `Err` names a release whose carrying span has not finished yet: poll again.
+/// `roots` (all finished) ended when the last span under it or the latency
+/// registry let it go. `Err` names a superseded root whose superseding close
+/// has not finished yet: read the spans again.
 ///
-/// The registry lets a root go with the `holon_latency` `e2e` event of its
-/// `interaction.visible` close (the event follows the drop, and the batch span
-/// that carries it ends later), or with its `interaction.retired` close, or,
-/// for a superseded root, with the `e2e` event of a later root of the same name
-/// on its block. The stages of [`ROOT_HOLDERS`] under the root hold it until
-/// they end; no other handle may. Every span must come from
-/// [`SpanCollector::poll_finished_spans`].
+/// A span holds its parent until it ends, and the parent then ends on the
+/// same thread before that thread ends any other span. The registry lets a
+/// root go with its `interaction.visible` or `interaction.retired` close span,
+/// or, for a superseded root, before the `interaction.visible` close of a
+/// later root of the same name on its block. The check reads the order of span
+/// ends (see [`EndOrder`]), never when a read of the collector first saw a
+/// span.
 pub fn check_roots_released(spans: &[SpanData], roots: &[&SpanData]) -> Result<(), String> {
-    let seen = FIRST_SEEN.lock().expect("first-seen map poisoned");
-    let at = |s: &SpanData| -> usize {
-        *seen
-            .get(&s.span_context.span_id())
-            .unwrap_or_else(|| panic!("{} was never polled", s.name))
-    };
-    let under = |root: &SpanData| -> Vec<&SpanData> {
-        let mut ids = vec![root.span_context.span_id()];
-        let mut found: Vec<&SpanData> = Vec::new();
-        loop {
-            let before = found.len();
-            for s in spans {
-                let id = s.span_context.span_id();
-                if ids.contains(&s.parent_span_id) && !ids.contains(&id) {
-                    ids.push(id);
-                    found.push(s);
-                }
-            }
-            if found.len() == before {
-                return found;
-            }
-        }
-    };
-    let close = |root: &SpanData, name: &str| -> Option<&SpanData> {
-        under(root).into_iter().find(|s| s.name == name)
-    };
-    let e2e_event_at = |visible: &SpanData| -> Result<usize, String> {
-        let key = ["action", "block", "ms"].map(|k| span_attr(visible, k));
+    const VISIBLE: &str = "interaction.visible";
+    const RETIRED: &str = "interaction.retired";
+    let by_end: HashMap<(i64, i64), &SpanData> = spans
+        .iter()
+        .map(|s| {
+            let end = EndOrder::of(s);
+            ((end.thread, end.nth), s)
+        })
+        .collect();
+    let children = |root: &SpanData| -> Vec<&SpanData> {
         spans
             .iter()
-            .filter(|carrier| {
-                carrier.events.events.iter().any(|e| {
-                    let has = |k: &str, v: Option<&str>| {
-                        e.attributes
-                            .iter()
-                            .any(|kv| kv.key.as_str() == k && Some(kv.value.as_str().as_ref()) == v)
-                    };
-                    has("stage", Some("e2e"))
-                        && has("action", key[0].as_deref())
-                        && has("block", key[1].as_deref())
-                        && has("ms", key[2].as_deref())
-                })
-            })
-            .map(&at)
-            .max()
-            .ok_or_else(|| format!("no finished span carries the e2e event of {key:?} yet"))
+            .filter(|s| s.parent_span_id == root.span_context.span_id())
+            .collect()
     };
     for root in roots {
-        let released = if let Some(visible) = close(root, "interaction.visible") {
-            e2e_event_at(visible)?
-        } else if let Some(retired) = close(root, "interaction.retired") {
-            at(retired)
-        } else {
-            let mut by_later = Vec::new();
-            for later in roots.iter().filter(|later| {
-                later.name == root.name
-                    && later.start_time > root.start_time
-                    && span_attr(later, "block") == span_attr(root, "block")
-            }) {
-                if let Some(visible) = close(later, "interaction.visible") {
-                    by_later.push(e2e_event_at(visible)?);
-                }
+        let end = EndOrder::of(root);
+        let before = by_end.get(&(end.thread, end.nth - 1)).copied();
+        if before.is_some_and(|s| s.parent_span_id == root.span_context.span_id()) {
+            continue;
+        }
+        if !children(root)
+            .iter()
+            .any(|s| [VISIBLE, RETIRED].contains(&s.name.as_ref()))
+        {
+            let superseded_by = roots
+                .iter()
+                .filter(|later| {
+                    later.name == root.name
+                        && later.start_time > root.start_time
+                        && span_attr(later, "block") == span_attr(root, "block")
+                })
+                .flat_map(|later| children(later))
+                .filter(|s| s.name == VISIBLE)
+                .map(|s| EndOrder::of(s).seq)
+                .min()
+                .ok_or_else(|| {
+                    format!(
+                        "{} on {:?} has no close, no retire, and no finished later root that supersedes it",
+                        root.name,
+                        span_attr(root, "block")
+                    )
+                })?;
+            if end.seq < superseded_by {
+                continue;
             }
-            *by_later.iter().min().ok_or_else(|| {
-                format!(
-                    "{} on {:?} has no close, no retire, and no finished later root that supersedes it",
-                    root.name,
-                    span_attr(root, "block")
-                )
-            })?
-        };
-        let due = under(root)
-            .into_iter()
-            .filter(|s| ROOT_HOLDERS.contains(&s.name.as_ref()))
-            .map(&at)
-            .fold(released, usize::max);
-        // One poll of grace: the root closes just after its last holder stage
-        // is exported.
-        assert!(
-            at(root) <= due + 1,
-            "{} on {:?} finished {} polls after its release and the end of every span under it: a handle holds it past its close",
+        }
+        panic!(
+            "{} on {:?} ended after its release and the end of every span under it, on its thread after {:?}: a handle holds it past its close",
             root.name,
             span_attr(root, "block"),
-            at(root) - due - 1
+            before.map(|s| s.name.to_string())
         );
     }
     Ok(())
