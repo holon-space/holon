@@ -829,12 +829,16 @@ fn spec() -> Spec {
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// The scratch space of this test process, under the system temp dir: the gate
+/// refuses files that a test leaves under `target/`.
+fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join(format!("conformance-{}", std::process::id()))
+}
+
 /// The spec of `net_file`: its modules from the generator, in the directory
 /// `dir` of the test's scratch space. `Err` is the generator's refusal.
 fn spec_in(net_file: PathBuf, env: &Env<'_>, dir: &str) -> Result<Spec, generate::GenError> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("conformance")
-        .join(dir);
+    let dir = scratch_root().join(dir);
     std::fs::create_dir_all(&dir).unwrap();
     let def =
         generate::read_net(&net_file).unwrap_or_else(|e| panic!("{}: {e}", net_file.display()));
@@ -3102,9 +3106,7 @@ fn drawn_case(net: &drawn_net::Net, ops: &[Op]) -> Result<Drawn, String> {
         std::process::id(),
         DRAWN_CASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("conformance")
-        .join(&dir);
+    let path = scratch_root().join(&dir);
     std::fs::create_dir_all(&path).unwrap();
     let file = path.join("drawn.yaml");
     std::fs::write(&file, net.yaml()).unwrap();
