@@ -174,6 +174,7 @@ pub enum GenError {
         transition: String,
         place: String,
     },
+    PoolOnlyAuto(String),
 }
 
 impl fmt::Display for GenError {
@@ -254,6 +255,10 @@ impl fmt::Display for GenError {
             Self::FactIntoReadPool { transition, place } => write!(
                 f,
                 "effectful transition {transition} reads pool {place} and puts a fact into it: a fact into a pool its transition reads is not modelled"
+            ),
+            Self::PoolOnlyAuto(t) => write!(
+                f,
+                "auto transition {t} has no consume or read arc on a non-pool place: a transition without a subject of its own is not modelled"
             ),
         }
     }
@@ -434,6 +439,9 @@ pub fn shape(net: &NetDef<String>) -> Result<Shape, GenError> {
                     place: p.to_string(),
                 });
             }
+        }
+        if net.finds_no_subject(t) {
+            return Err(GenError::PoolOnlyAuto(name));
         }
         let receiver = match &t.body {
             Body::Pure(_) => None,

@@ -3,6 +3,8 @@
 //! is refused when it is built: from a file with the file, the line and the
 //! fields, from the Rust builder with the transition and the fields. Every
 //! other net loads and runs; the same place in two transitions is legal.
+//! An auto transition finds its subjects by its consume and read arcs on
+//! places that are no pool; one without such an arc is refused as well.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use holon_net::exec::Body;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::Executor;
+use holon_net::exec::LoadError;
 use holon_net::exec::NetDef;
 use holon_net::exec::Output;
 use holon_net::exec::Reader;
@@ -27,6 +30,9 @@ use proptest::strategy::ValueTree;
 use crate::exec_support::Checked;
 
 const PLACES: [&str; 4] = ["A", "B", "C", "D"];
+/// The places of `PLACES` that are pools: every subject shares their units.
+const POOLS: [&str; 2] = ["C", "D"];
+const POOL_SIZE: u32 = 4;
 const FIELDS: [&str; 3] = ["consumes", "reads", "inhibits"];
 const PATH: &str = "nets/gen.yaml";
 
@@ -81,7 +87,8 @@ enum Refusal {
     /// The transition, the field of the first naming, the field of the
     /// second, the place.
     Twice(String, &'static str, &'static str, &'static str),
-    /// An auto transition with no consume or read arc to find its subject by.
+    /// An auto transition with no consume or read arc on a non-pool place to
+    /// find its subject by.
     NoSubject(String),
 }
 
@@ -103,8 +110,8 @@ fn twice(t: usize, lists: &Inputs) -> Option<Refusal> {
 }
 
 fn no_subject(t: usize, (trigger, [consumes, reads, _]): &Spec) -> Option<Refusal> {
-    (*trigger == Trigger::Auto && consumes.is_empty() && reads.is_empty())
-        .then(|| Refusal::NoSubject(name(t)))
+    let subject_arc = consumes.iter().chain(reads).any(|p| !POOLS.contains(p));
+    (*trigger == Trigger::Auto && !subject_arc).then(|| Refusal::NoSubject(name(t)))
 }
 
 /// `NetDef::check` takes the transitions one at a time, each checked for a
@@ -125,18 +132,17 @@ fn file_refusal(net: &[Spec]) -> Option<Refusal> {
         .or_else(|| specs.find_map(|(t, spec)| no_subject(t, spec)))
 }
 
-fn no_subject_refusal(transition: &str) -> String {
-    format!(
-        "Executor::new refused: auto transition '{transition}' has no consume or read arc to find its subjects by"
-    )
-}
-
 /// The file, and the 1-based line each transition is declared on.
 fn yaml(net: &[Spec]) -> (String, Vec<usize>) {
     let mut lines = vec!["name: gen".to_owned(), "places:".to_owned()];
     for p in PLACES {
         lines.push(format!("  {p}:"));
-        lines.push("    capacity: single".to_owned());
+        if POOLS.contains(&p) {
+            lines.push("    capacity: fifo".to_owned());
+            lines.push(format!("    pool: {POOL_SIZE}"));
+        } else {
+            lines.push("    capacity: single".to_owned());
+        }
     }
     for t in 0..net.len() {
         lines.push(format!("  {}:", fired(t)));
@@ -190,7 +196,11 @@ fn logic(transition: &str) -> Logic {
 fn built(net: &[Spec]) -> NetDef {
     let mut def = holon_net::exec::new_net();
     for p in PLACES {
-        def = def.place(p, Class::Process);
+        def = if POOLS.contains(&p) {
+            def.pool(p, Class::Process, POOL_SIZE)
+        } else {
+            def.place(p, Class::Process)
+        };
     }
     for t in 0..net.len() {
         def = def.place(&fired(t), Class::Process);
@@ -211,12 +221,13 @@ fn built(net: &[Spec]) -> NetDef {
     def
 }
 
-/// Puts a token into every place, which fires whatever it enables.
+/// Puts a token into every place that is no pool, which fires whatever it
+/// enables; a pool starts full.
 fn run(def: NetDef) -> Result<(), String> {
     let mut exec = Executor::new(def)
         .map(Checked::from)
         .map_err(|e| format!("Executor::new refused: {e}"))?;
-    for p in PLACES {
+    for p in PLACES.into_iter().filter(|p| !POOLS.contains(p)) {
         let quiesced = exec
             .write(p, "s", Content::new(), Duration::ZERO)
             .map_err(|e| format!("write into {p}: {e:?}"))?;
@@ -234,6 +245,18 @@ fn no_panic(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         .unwrap_or_else(|_| Err("panicked; the panic message is above".to_owned()))
 }
 
+fn no_subject_refused(def: NetDef, transition: &str, net: &str) -> Result<(), TestCaseError> {
+    match Executor::new(def) {
+        Err(LoadError::NoSubject(t)) if t == transition => Ok(()),
+        Err(e) => Err(TestCaseError::fail(format!(
+            "expected NoSubject({transition}), got {e:?}\n{net}"
+        ))),
+        Ok(_) => Err(TestCaseError::fail(format!(
+            "the net loaded, expected NoSubject({transition})\n{net}"
+        ))),
+    }
+}
+
 fn names_the_repeat(
     refusal: &str,
     (transition, first, second, place): &(String, &str, &str, &str),
@@ -247,48 +270,102 @@ fn names_the_repeat(
     Ok(())
 }
 
+fn file_property(net: &[Spec]) -> Result<(), TestCaseError> {
+    let (text, declared) = yaml(net);
+    let outcome = no_panic(|| {
+        let def = net_def(PATH, &text, logic).map_err(|e| format!("load refused: {e}"))?;
+        run(def)
+    });
+    match file_refusal(net) {
+        Some(Refusal::Twice(transition, first, second, place)) => {
+            let refusal = outcome.expect_err("the loader accepted a repeated place");
+            let t: usize = transition[1..].parse().expect("transition names are T<i>");
+            let at = format!("load refused: {PATH}:{}: ", declared[t]);
+            prop_assert!(
+                refusal.starts_with(&at),
+                "not refused at `{at}`: {refusal}\n{text}"
+            );
+            names_the_repeat(&refusal, &(transition, first, second, place))?;
+        }
+        Some(Refusal::NoSubject(transition)) => {
+            let def = net_def(PATH, &text, logic)
+                .map_err(|e| TestCaseError::fail(format!("load refused: {e}\n{text}")))?;
+            no_subject_refused(def, &transition, &text)?
+        }
+        None => prop_assert_eq!(
+            outcome,
+            Ok(()),
+            "a net of distinct inputs must load and run\n{}",
+            text
+        ),
+    }
+    Ok(())
+}
+
+fn built_property(net: &[Spec]) -> Result<(), TestCaseError> {
+    let outcome = no_panic(|| run(built(net)));
+    match built_refusal(net) {
+        Some(Refusal::Twice(transition, first, second, place)) => {
+            let refusal = outcome.expect_err("the builder net was accepted with a repeated place");
+            prop_assert!(
+                refusal.starts_with("Executor::new refused: "),
+                "not refused by the check: {refusal}\n{net:?}"
+            );
+            names_the_repeat(&refusal, &(transition, first, second, place))?;
+        }
+        Some(Refusal::NoSubject(transition)) => {
+            no_subject_refused(built(net), &transition, &format!("{net:?}"))?
+        }
+        None => prop_assert_eq!(
+            outcome,
+            Ok(()),
+            "a net of distinct inputs must load and run\n{:?}",
+            net
+        ),
+    }
+    Ok(())
+}
+
+/// Nets both properties run before the random ones: an auto transition
+/// whose inputs are pools only, by consume, by read and by both, and one
+/// beside a pool arc that also has a subject arc.
+fn fixed() -> Vec<Vec<Spec>> {
+    let auto = |inputs: Inputs| vec![(Trigger::Auto, inputs)];
+    vec![
+        auto([vec!["C"], vec![], vec![]]),
+        auto([vec![], vec!["D"], vec![]]),
+        auto([vec!["C"], vec!["D"], vec!["A"]]),
+        auto([vec!["C"], vec!["A"], vec![]]),
+    ]
+}
+
+#[test]
+fn the_fixed_nets_hold_both_properties() {
+    let failed: Vec<String> = fixed()
+        .iter()
+        .flat_map(|net| {
+            [
+                ("file", file_property(net)),
+                ("builder", built_property(net)),
+            ]
+            .into_iter()
+            .filter_map(move |(path, r)| r.err().map(|e| format!("{path}, {net:?}: {e}")))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
     fn a_net_file_that_names_a_place_twice_is_refused_at_its_line(net in net()) {
-        let (text, declared) = yaml(&net);
-        let outcome = no_panic(|| {
-            let def = net_def(PATH, &text, logic).map_err(|e| format!("load refused: {e}"))?;
-            run(def)
-        });
-        match file_refusal(&net) {
-            Some(Refusal::Twice(transition, first, second, place)) => {
-                let refusal = outcome.expect_err("the loader accepted a repeated place");
-                let t: usize = transition[1..].parse().expect("transition names are T<i>");
-                let at = format!("load refused: {PATH}:{}: ", declared[t]);
-                prop_assert!(refusal.starts_with(&at), "not refused at `{at}`: {refusal}\n{text}");
-                names_the_repeat(&refusal, &(transition, first, second, place))?;
-            }
-            Some(Refusal::NoSubject(transition)) => {
-                prop_assert_eq!(outcome, Err(no_subject_refusal(&transition)), "{}", text)
-            }
-            None => prop_assert_eq!(outcome, Ok(()), "a net of distinct inputs must load and run\n{}", text),
-        }
+        file_property(&net)?;
     }
 
     #[test]
     fn a_built_net_that_names_a_place_twice_is_refused_by_its_check(net in net()) {
-        let outcome = no_panic(|| run(built(&net)));
-        match built_refusal(&net) {
-            Some(Refusal::Twice(transition, first, second, place)) => {
-                let refusal = outcome.expect_err("the builder net was accepted with a repeated place");
-                prop_assert!(
-                    refusal.starts_with("Executor::new refused: "),
-                    "not refused by the check: {refusal}\n{net:?}"
-                );
-                names_the_repeat(&refusal, &(transition, first, second, place))?;
-            }
-            Some(Refusal::NoSubject(transition)) => {
-                prop_assert_eq!(outcome, Err(no_subject_refusal(&transition)), "{:?}", net)
-            }
-            None => prop_assert_eq!(outcome, Ok(()), "a net of distinct inputs must load and run\n{:?}", net),
-        }
+        built_property(&net)?;
     }
 }
 
@@ -328,19 +405,32 @@ fn a_manual_transition_that_inhibits_a_place_twice_is_refused() {
 }
 
 /// The drawn nets reach every outcome the properties tell apart, the manual
-/// transition with a repeat in its inhibits alone among them.
+/// transition with a repeat in its inhibits alone among them, and an auto
+/// transition whose only consume or read arcs are on pools: consumes only,
+/// reads only, and both.
 #[test]
 fn the_generator_draws_every_outcome() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let strategy = net();
     let mut counts = [0usize; 4];
+    let mut pool_only = [0usize; 3];
     for _ in 0..256 {
         let net = strategy.new_tree(&mut runner).unwrap().current();
+        let spec = |name: &str| &net[name[1..].parse::<usize>().unwrap()];
         let manual_inhibits_only = |name: &str| {
-            let (trigger, [c, r, _]) = &net[name[1..].parse::<usize>().unwrap()];
+            let (trigger, [c, r, _]) = spec(name);
             *trigger == Trigger::Manual && c.is_empty() && r.is_empty()
         };
-        counts[match built_refusal(&net) {
+        let refusal = built_refusal(&net);
+        if let Some(Refusal::NoSubject(t)) = &refusal {
+            match spec(t).1 {
+                [ref c, ref r, _] if r.is_empty() && !c.is_empty() => pool_only[0] += 1,
+                [ref c, ref r, _] if c.is_empty() && !r.is_empty() => pool_only[1] += 1,
+                [ref c, ref r, _] if !c.is_empty() && !r.is_empty() => pool_only[2] += 1,
+                _ => {}
+            }
+        }
+        counts[match refusal {
             None => 0,
             Some(Refusal::NoSubject(_)) => 1,
             Some(Refusal::Twice(t, ..)) if manual_inhibits_only(&t) => 2,
@@ -351,5 +441,10 @@ fn the_generator_draws_every_outcome() {
         "loads: {}, no subject: {}, manual inhibits twice: {}, other repeat: {}",
         counts[0], counts[1], counts[2], counts[3]
     );
+    println!(
+        "pool-only auto: consumes only: {}, reads only: {}, consumes and reads: {}",
+        pool_only[0], pool_only[1], pool_only[2]
+    );
     assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+    assert!(pool_only.iter().all(|&n| n > 0), "{pool_only:?}");
 }

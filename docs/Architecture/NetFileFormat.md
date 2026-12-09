@@ -128,6 +128,9 @@ decides (ADR 0032 §9.2). After two attempts the count bound stops it.
   it takes one for any subject, a put returns one, the subject with the oldest
   waiting input takes a returned token first, and a put beyond N fails. A guard
   reads the free count with `Reader::free`.
+  A pool gives no subject: an `auto` transition needs a `consumes` or `reads`
+  arc on a place that is no pool, else the executor refuses the net
+  (`LoadError::NoSubject`).
 
 ## Transitions
 

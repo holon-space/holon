@@ -2919,6 +2919,9 @@ enum Drawn {
     /// The generator refuses a fact into a pool its effect reads: the
     /// executor compares the pool row's version, the spec does not.
     FactIntoReadPool(String),
+    /// The generator refuses an auto transition whose consume and read arcs
+    /// are all on pools, which the executor refuses to load as well.
+    PoolOnlyAuto(String),
     /// A call fired more steps than the search reaches.
     Beyond(usize),
     /// The executor refuses to load the net the generator accepted.
@@ -2927,8 +2930,6 @@ enum Drawn {
     BlindFact(String),
     /// A transition of the net takes and puts the same pool.
     PoolRoundTrip(String),
-    /// An auto transition of the net reads its subject from pools only.
-    PoolSubject(String),
     /// Under L0, an auto transition is declared before a higher-priority one.
     L0OutOfOrder(String),
     /// Under L0, an auto reader waited on a parked take of an auto transition
@@ -2984,8 +2985,6 @@ fn pool_round_trip(net: &drawn_net::Net) -> Option<String> {
     })
 }
 
-/// A transition whose consumed and read places are all pools: the executor
-/// fires it for the pool's own subject, which the spec's `Subj` lacks.
 /// Under the L0 rule, an auto transition declared before a higher-priority
 /// one: the executor decides in declaration order, L0 in priority order.
 fn l0_out_of_order(net: &drawn_net::Net) -> Option<String> {
@@ -3084,20 +3083,6 @@ fn batched_in_call(net: &drawn_net::Net, names: &[String]) -> Option<String> {
     })
 }
 
-fn pool_subject(net: &drawn_net::Net) -> Option<String> {
-    net.transitions
-        .iter()
-        .find(|t| {
-            let inputs: Vec<&usize> = t.consumes.iter().chain(&t.reads).collect();
-            t.auto
-                && !inputs.is_empty()
-                && inputs
-                    .iter()
-                    .all(|i| matches!(net.places[**i].1, drawn_net::Cap::Pool(_)))
-        })
-        .map(|t| format!("{} takes its subject from pools only", t.name))
-}
-
 /// Generates the modules of `net`, runs `ops` on the executor and replays
 /// every call it took as a spec step of those modules.
 fn drawn_case(net: &drawn_net::Net, ops: &[Op]) -> Result<Drawn, String> {
@@ -3136,6 +3121,10 @@ fn drawn_case(net: &drawn_net::Net, ops: &[Op]) -> Result<Drawn, String> {
             std::fs::remove_dir_all(&path).unwrap();
             return Ok(Drawn::FactIntoReadPool(e.to_string()));
         }
+        Err(e @ generate::GenError::PoolOnlyAuto(_)) => {
+            std::fs::remove_dir_all(&path).unwrap();
+            return Ok(Drawn::PoolOnlyAuto(e.to_string()));
+        }
         Err(e) => {
             std::fs::remove_dir_all(&path).unwrap();
             return Ok(Drawn::Refused(e.to_string()));
@@ -3144,10 +3133,6 @@ fn drawn_case(net: &drawn_net::Net, ops: &[Op]) -> Result<Drawn, String> {
     if let Some(e) = blind_fact(net) {
         std::fs::remove_dir_all(&path).unwrap();
         return Ok(Drawn::BlindFact(e));
-    }
-    if let Some(e) = pool_subject(net) {
-        std::fs::remove_dir_all(&path).unwrap();
-        return Ok(Drawn::PoolSubject(e));
     }
     if let Some(e) = pool_round_trip(net) {
         std::fs::remove_dir_all(&path).unwrap();
@@ -5110,6 +5095,41 @@ fn drawn_examples() -> Vec<(drawn_net::Net, bool, Vec<Op>)> {
                 Write(0, 0),
             ],
         ),
+        // An auto transition whose only input is a pool has no subject.
+        (
+            drawn_net::Net {
+                places: vec![
+                    ("P0".to_owned(), Cap::Pool(1)),
+                    ("P1".to_owned(), Cap::Single),
+                ],
+                transitions: vec![T {
+                    inhibits: vec![1],
+                    produces: vec![1],
+                    ..t("T0")
+                }],
+                probes: vec![],
+            },
+            false,
+            vec![],
+        ),
+        // A manual transition whose only input is a pool fires for the subject
+        // its caller names, once per unit.
+        (
+            drawn_net::Net {
+                places: vec![
+                    ("P0".to_owned(), Cap::Pool(2)),
+                    ("P1".to_owned(), Cap::Single),
+                ],
+                transitions: vec![T {
+                    auto: false,
+                    produces: vec![1],
+                    ..t("T0")
+                }],
+                probes: vec![],
+            },
+            true,
+            vec![Fire("T0", 0), Fire("T0", 1), Fire("T0", 2)],
+        ),
     ]
 }
 
@@ -5194,6 +5214,19 @@ fn every_executor_call_on_a_drawn_net_is_a_spec_step() {
                 count("second starts beside a parked attempt", second_starts);
                 count("cases with a second start", usize::from(second_starts > 0));
                 count("calls with a parked attempt", parked);
+                let manual_on_pools_only = net.transitions.iter().any(|t| {
+                    let mut inputs = t.consumes.iter().chain(&t.reads).peekable();
+                    !t.auto
+                        && inputs.peek().is_some()
+                        && inputs.all(|p| matches!(net.places[*p].1, drawn_net::Cap::Pool(_)))
+                        && ops
+                            .iter()
+                            .any(|op| matches!(op, Op::Fire(f, _) if *f == t.name))
+                });
+                count(
+                    "replayed: a fired manual transition on pools only, 2+ calls",
+                    usize::from(manual_on_pools_only && calls >= 2),
+                );
             }
             Drawn::Refused(e) => refuse("refused by the generator", e),
             Drawn::HeldManual(e) => refuse("refused: a manual reader held by a take", e),
@@ -5209,11 +5242,11 @@ fn every_executor_call_on_a_drawn_net_is_a_spec_step() {
             Drawn::FactIntoReadPool(e) => {
                 refuse("refused: a fact into a pool its transition reads", e)
             }
+            Drawn::PoolOnlyAuto(e) => refuse("refused: an auto transition on pools only", e),
             Drawn::Beyond(need) => refuse("beyond the search depth", format!("{need} steps")),
             Drawn::Unloaded(e) => refuse("refused by the executor", e),
             Drawn::BlindFact(e) => refuse("blind fact into a single-token row", e),
             Drawn::PoolRoundTrip(e) => refuse("pool taken and put by one transition", e),
-            Drawn::PoolSubject(e) => refuse("subject from pools only", e),
             Drawn::L0OutOfOrder(e) => refuse("under L0, declared out of priority order", e),
             Drawn::L0HeldOnEarlier(e) => refuse(
                 "under L0, a reader held on a parked take earlier in L0 order",
@@ -5246,10 +5279,16 @@ fn every_executor_call_on_a_drawn_net_is_a_spec_step() {
     for (k, why) in reasons.into_inner() {
         eprintln!("  first {k}: {why}");
     }
-    assert!(
-        tally.get("conforming cases").copied().unwrap_or(0) > 0,
-        "no drawn case of the run conforms: {tally:?}"
-    );
+    for k in [
+        "conforming cases",
+        "refused: an auto transition on pools only",
+        "replayed: a fired manual transition on pools only, 2+ calls",
+    ] {
+        assert!(
+            tally.get(k).copied().unwrap_or(0) > 0,
+            "no drawn case of the run reaches `{k}`: {tally:?}"
+        );
+    }
 }
 
 /// A case whose call fires more steps than the search depth is an `Err`

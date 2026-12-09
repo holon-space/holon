@@ -14,10 +14,21 @@ mod generate;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use drawn_net::*;
+use petri_workflow::exec::Body;
+use petri_workflow::exec::Class;
+use petri_workflow::exec::Executor;
+use petri_workflow::exec::LoadError;
+use petri_workflow::exec::NetDef;
+use petri_workflow::exec::PureBody;
+use petri_workflow::exec::Read;
+use petri_workflow::exec::Record;
+use petri_workflow::exec::TransitionDef;
+use petri_workflow::exec::Trigger;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
@@ -173,6 +184,7 @@ static REFUSED: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
 static NOT_SUPERSEDING: AtomicUsize = AtomicUsize::new(0);
+static POOL_ONLY_AUTO: AtomicUsize = AtomicUsize::new(0);
 
 /// A scratch dir outside `target/`, removed also when a case panics: the
 /// target-leftovers check of the gate may run beside this test.
@@ -250,6 +262,23 @@ fn check(jar: &Path, net: &Net) -> Result<(), TestCaseError> {
         TestCaseError::fail(format!("the loader refuses the drawn net: {e}\n{yaml}"))
     })?;
     let first = generate::generate(&def, &NAMES);
+    let pools_only = |t: &drawn_net::T| {
+        t.consumes
+            .iter()
+            .chain(&t.reads)
+            .all(|p| matches!(net.places[*p].1, drawn_net::Cap::Pool(_)))
+    };
+    if let Some(t) = net.transitions.iter().find(|t| t.auto && pools_only(t)) {
+        prop_assert!(
+            matches!(&first, Err(generate::GenError::PoolOnlyAuto(n)) if *n == t.name),
+            "the generator does not refuse {} by PoolOnlyAuto: {:?}\n{yaml}",
+            t.name,
+            first.as_ref().err()
+        );
+        pool_only_auto_refused_at_load(def, &t.name)?;
+        POOL_ONLY_AUTO.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     let bad = net.bad_names();
     let holds = net.holds();
     let held_effect = holds.iter().any(|h| h.reader_effectful);
@@ -438,6 +467,47 @@ fn check(jar: &Path, net: &Net) -> Result<(), TestCaseError> {
     }
 }
 
+/// The executor refuses the net the generator refused by `PoolOnlyAuto`,
+/// for the same transition.
+fn pool_only_auto_refused_at_load(
+    def: NetDef<String>,
+    transition: &str,
+) -> Result<(), TestCaseError> {
+    match Executor::new(def) {
+        Err(LoadError::NoSubject(t)) if t == transition => Ok(()),
+        Err(e) => Err(TestCaseError::fail(format!(
+            "the executor refuses {transition} by {e:?}, not NoSubject"
+        ))),
+        Ok(_) => Err(TestCaseError::fail(format!(
+            "the executor loads {transition}, which the generator refuses by PoolOnlyAuto"
+        ))),
+    }
+}
+
+/// A net built in Rust, which no loader has checked, with an auto
+/// transition that consumes one pool and reads another.
+#[test]
+fn a_built_pool_only_auto_transition_is_refused_by_the_generator_and_the_executor() {
+    let bind: Read<String> = Arc::new(|_, _| Some(Record::new()));
+    let body: PureBody<String> = Arc::new(|_, _| Ok(vec![]));
+    let net = NetDef::new(generate::HOST)
+        .pool("Cpu", Class::Process, 2)
+        .pool("Disk", Class::Process, 1)
+        .place("Done", Class::Process)
+        .transition(
+            TransitionDef::new("Take", Trigger::Auto, bind, Body::Pure(body))
+                .consumes("Cpu")
+                .reads("Disk")
+                .inhibits("Done"),
+        );
+    let refused = generate::generate(&net, &NAMES).err();
+    assert_eq!(
+        refused,
+        Some(generate::GenError::PoolOnlyAuto("Take".to_owned()))
+    );
+    pool_only_auto_refused_at_load(net, "Take").unwrap();
+}
+
 #[test]
 #[ignore = "needs TLA2TOOLS_JAR and java; run.py runs it"]
 fn every_drawn_net_is_a_module_sany_parses_or_a_named_refusal() {
@@ -456,9 +526,10 @@ fn every_drawn_net_is_a_module_sany_parses_or_a_named_refusal() {
     });
     runner.run(&net(), |net| check(&jar, &net)).unwrap();
     println!(
-        "random cases: {cases}; SANY runs: {}; named refusals: {}; nets with a held reader: {}; takes of a single-token place: {}; takes of FIFO or pool places only: {}",
+        "random cases: {cases}; SANY runs: {}; named refusals: {}; pool-only auto refusals: {}; nets with a held reader: {}; takes of a single-token place: {}; takes of FIFO or pool places only: {}",
         CASE.load(Ordering::Relaxed),
         REFUSED.load(Ordering::Relaxed),
+        POOL_ONLY_AUTO.load(Ordering::Relaxed),
         HELD.load(Ordering::Relaxed),
         SUPERSEDING.load(Ordering::Relaxed),
         NOT_SUPERSEDING.load(Ordering::Relaxed)

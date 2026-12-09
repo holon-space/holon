@@ -609,6 +609,17 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> NetDef<V> {
         &self.transitions
     }
 
+    /// `t` is auto and has no consume or read arc on a place that is no
+    /// pool: the units of a pool are shared by every subject, so a pool arc
+    /// names no subject to fire for. Every arc of `t` names a declared place.
+    pub fn finds_no_subject(&self, t: &TransitionDef<V>) -> bool {
+        t.trigger == Trigger::Auto
+            && t.consumes
+                .iter()
+                .chain(&t.reads)
+                .all(|p| self.places[p].pool.is_some())
+    }
+
     /// The asks, keyed by their work transition.
     pub fn asks(&self) -> &BTreeMap<Arc<str>, Ask> {
         &self.asks
@@ -843,7 +854,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> NetDef<V> {
                     field,
                 });
             }
-            if t.trigger == Trigger::Auto && t.consumes.is_empty() && t.reads.is_empty() {
+            if self.finds_no_subject(t) {
                 return Err(LoadError::NoSubject(t.name.to_string()));
             }
             if matches!(t.body, Body::Effectful(Receiver::Keyed)) && t.retry.is_none() {
@@ -976,7 +987,9 @@ pub enum LoadError {
         second: &'static str,
         place: Place,
     },
-    #[error("auto transition '{0}' has no consume or read arc to find its subjects by")]
+    #[error(
+        "auto transition '{0}' has no consume or read arc on a non-pool place to find its subjects by"
+    )]
     NoSubject(String),
     #[error("'{0}' has a Keyed receiver but no retry count bound")]
     KeyedWithoutCountBound(String),
