@@ -17,9 +17,10 @@
 //!
 //! Errors from the work callback are surfaced through `tracing::error!`
 //! with the configured `worker_name` tag plus any per-error context the
-//! callback provides. The loop does NOT exit on error — the next commit
-//! re-triggers the worker — unless a stop came during the failed call: the
-//! stop then returns that error.
+//! callback provides. The loop does NOT exit on error and does not retry by
+//! itself: the next commit or the stop runs the next call. A failed call
+//! leaves its commits uncovered, so a stop runs one more call and returns its
+//! result.
 //!
 //! TODO: `crates/holon/src/sync/loro_sync_controller.rs:179-184` has a
 //! structurally similar `subscribe_root + Notify` pattern but without a
@@ -166,8 +167,8 @@ impl DebouncedCommitWorkerHandle {
 
     /// Stop the worker: a commit still in its debounce window gets one last
     /// work call, a running work call completes, then the task ends. When
-    /// this returns, no work call of this worker runs or starts. The error is
-    /// the failure of the last work call, when that call ran at the stop.
+    /// this returns, no work call of this worker runs or starts. When the last
+    /// work call failed, the stop runs one more and returns its error.
     pub async fn stop(mut self) -> Result<(), StopError> {
         drop(self.subscription.take());
         let task = self.task.take().expect("a handle ends once");
@@ -254,6 +255,8 @@ where
     let task = tokio::spawn(async move {
         #[cfg(test)]
         let _ends_with_the_task = done_tx;
+        // The last work call failed and no call succeeded since.
+        let mut failed = false;
         loop {
             let stopping = tokio::select! {
                 biased;
@@ -268,7 +271,7 @@ where
                     }
                 }
             };
-            if stopping && quiesce_task.is_idle() {
+            if stopping && quiesce_task.is_idle() && !failed {
                 return Ok(());
             }
             // Drain any notifications that fired during the sleep so
@@ -284,16 +287,13 @@ where
             if stopping {
                 return outcome;
             }
+            failed = outcome.is_err();
             if let Err(e) = outcome {
-                if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                    return Err(e);
-                }
                 tracing::error!(
                     worker = worker_name,
                     error = %format!("{e:#}"),
                     "[debounced_commit_worker] work callback failed"
                 );
-                // Do NOT return — the next commit re-triggers us.
             }
         }
     });
@@ -404,6 +404,7 @@ mod tests {
     enum StopAt {
         DebounceWindow,
         InWrite,
+        AfterCall,
     }
 
     /// How the worker is ended: with its last work call, or without it.
@@ -459,7 +460,7 @@ mod tests {
             let gone = Gone(Some(gone_tx));
             let debounce = match at {
                 StopAt::DebounceWindow => Duration::from_secs(3600),
-                StopAt::InWrite => Duration::ZERO,
+                StopAt::InWrite | StopAt::AfterCall => Duration::ZERO,
             };
             let p = probe.clone();
             let worker = spawn(doc.clone(), any_commit(), debounce, "test", move || {
@@ -486,7 +487,7 @@ mod tests {
                     Ok(())
                 }
             });
-            if let StopAt::DebounceWindow = at {
+            if let StopAt::DebounceWindow | StopAt::AfterCall = at {
                 for _ in 0..=commits {
                     gate_tx.send(()).expect("the probe holds the receiver");
                 }
@@ -501,6 +502,11 @@ mod tests {
                 entered_rx
                     .recv_timeout(HANG)
                     .map_err(|e| format!("the work call never started: {e}"))?;
+            }
+            if let StopAt::AfterCall = at {
+                tokio::time::timeout(HANG, worker.quiesce().wait_idle())
+                    .await
+                    .map_err(|_| "the worker never went idle: hung".to_string())?;
             }
 
             let mut stop = match end {
@@ -567,6 +573,8 @@ mod tests {
             (1, StopAt::InWrite, End::Stop, true),
             (1, StopAt::DebounceWindow, End::Stop, true),
             (1, StopAt::InWrite, End::Cancel, true),
+            (1, StopAt::AfterCall, End::Stop, false),
+            (1, StopAt::AfterCall, End::Stop, true),
         ]
         .into_iter()
         .filter_map(|(commits, at, end, fails)| stop_case(commits, at, end, fails).err())
@@ -577,23 +585,41 @@ mod tests {
             failed.join(" | ")
         );
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
-            cases: 16,
+            cases: 48,
             failure_persistence: None,
             ..Default::default()
         });
         use proptest::prelude::*;
+        let tally = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
         runner
             .run(
                 &(
                     1usize..4,
-                    prop_oneof![Just(StopAt::DebounceWindow), Just(StopAt::InWrite)],
+                    prop_oneof![
+                        Just(StopAt::DebounceWindow),
+                        Just(StopAt::InWrite),
+                        Just(StopAt::AfterCall)
+                    ],
                     prop_oneof![Just(End::Stop), Just(End::Cancel)],
                     any::<bool>(),
                 ),
                 |(commits, at, end, fails)| {
+                    let mut tally = tally.lock().unwrap();
+                    for value in [
+                        format!("{at:?}"),
+                        format!("{end:?}"),
+                        format!("fails={fails}"),
+                    ] {
+                        *tally.entry(value).or_default() += 1;
+                    }
+                    drop(tally);
                     stop_case(commits, at, end, fails).map_err(TestCaseError::fail)
                 },
             )
             .unwrap_or_else(|e| panic!("{e}"));
+        eprintln!(
+            "[reach] stop_case drawn per value: {:?}",
+            tally.lock().unwrap()
+        );
     }
 }

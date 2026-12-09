@@ -274,7 +274,10 @@ struct WriteGate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldWrite {
     Saves,
+    /// This call fails; later calls save.
     Fails,
+    /// This call and every later call of the worker fail.
+    FailsLasting,
     Panics,
 }
 
@@ -284,6 +287,7 @@ enum HeldWrite {
 struct AdmissionGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
+    done: tokio::sync::oneshot::Sender<()>,
 }
 
 #[cfg(test)]
@@ -330,6 +334,8 @@ fn spawn_save_worker(
     let write_gate: Arc<std::sync::Mutex<Option<WriteGate>>> = Arc::default();
     #[cfg(test)]
     let gate_for_work = write_gate.clone();
+    #[cfg(test)]
+    let failing_for_work = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = debounced_commit_worker::spawn(
         doc.clone(),
         any_commit(),
@@ -343,7 +349,13 @@ fn spawn_save_worker(
             nested_for_work.lock().unwrap().check(&bus, &id, &doc);
             #[cfg(test)]
             let gate = gate_for_work.lock().unwrap().take();
+            #[cfg(test)]
+            let failing = failing_for_work.clone();
             async move {
+                #[cfg(test)]
+                if failing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(format!("snapshot save for {id} failed: lasting").into());
+                }
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     gate.entered.send(()).ok();
@@ -352,6 +364,10 @@ fn spawn_save_worker(
                         HeldWrite::Saves => {}
                         HeldWrite::Fails => {
                             return Err(format!("snapshot save for {id} failed: held write").into());
+                        }
+                        HeldWrite::FailsLasting => {
+                            failing.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return Err(format!("snapshot save for {id} failed: lasting").into());
                         }
                         HeldWrite::Panics => panic!("held snapshot save of {id} panicked"),
                     }
@@ -457,13 +473,21 @@ pub struct LoroShareBackend {
     accepting: Arc<std::sync::Mutex<HashSet<String>>>,
     /// The rehydration's kick-syncs, which save the snapshot before each try.
     kicks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// The admission callbacks' roster-sidecar writes. `None` once the
-    /// workers stopped: a peer admitted later is not persisted.
-    admissions: std::sync::Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    /// `None` once the workers stopped: a peer admitted later is not
+    /// persisted.
+    admissions: std::sync::Mutex<Option<Admissions>>,
     #[cfg(test)]
     admission_gate: std::sync::Mutex<Option<AdmissionGate>>,
     #[cfg(test)]
     admission_release: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+/// The admission callbacks' roster-sidecar writes, and the shares a teardown
+/// ended, whose admissions are refused until the share is advertised again.
+#[derive(Default)]
+struct Admissions {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    ended: HashSet<String>,
 }
 
 /// An accept's claim on its share, released when the accept ends.
@@ -1022,7 +1046,7 @@ impl LoroShareBackend {
             self_weak: self_weak.clone(),
             accepting: Arc::new(std::sync::Mutex::new(HashSet::new())),
             kicks: std::sync::Mutex::new(Vec::new()),
-            admissions: std::sync::Mutex::new(Some(Vec::new())),
+            admissions: std::sync::Mutex::new(Some(Admissions::default())),
             #[cfg(test)]
             admission_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1145,12 +1169,22 @@ impl LoroShareBackend {
     /// Arm the hold for the next admission callback; returns its `entered`
     /// signal. The stop or teardown that joins admissions releases it.
     #[cfg(test)]
-    fn hold_next_admission(&self) -> tokio::sync::oneshot::Receiver<()> {
+    fn hold_next_admission(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = tokio::sync::oneshot::channel();
-        *self.admission_gate.lock().unwrap() = Some(AdmissionGate { entered, release });
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        *self.admission_gate.lock().unwrap() = Some(AdmissionGate {
+            entered,
+            release,
+            done,
+        });
         *self.admission_release.lock().unwrap() = Some(release_tx);
-        entered_rx
+        (entered_rx, done_rx)
     }
 
     #[cfg(test)]
@@ -1171,7 +1205,8 @@ impl LoroShareBackend {
             .lock()
             .unwrap()
             .take()
-            .expect("the share workers stop once");
+            .expect("the share workers stop once")
+            .tasks;
         let kicks = std::mem::take(&mut *self.kicks.lock().unwrap());
         let sync = std::mem::take(&mut *self.sync_workers.write().await);
         let projection = std::mem::take(&mut *self.projection_workers.write().await);
@@ -1584,15 +1619,30 @@ impl LoroShareBackend {
                 );
                 return;
             };
+            if admissions.ended.contains(access.container()) {
+                warn!(
+                    shared_tree_id = %access.container(),
+                    "[share] a peer was admitted after its share was torn down; it is not \
+                     remembered"
+                );
+                return;
+            }
             let strong = Arc::clone(&strong);
             #[cfg(test)]
             let gate = strong.admission_gate.lock().unwrap().take();
-            admissions.push(tokio::spawn(async move {
+            admissions.tasks.push(tokio::spawn(async move {
                 #[cfg(test)]
-                if let Some(gate) = gate {
-                    gate.entered.send(()).ok();
-                    gate.release.await.ok(); // ALLOW(ok): a release or the sender dropping both end the hold
-                }
+                let done = match gate {
+                    Some(gate) => {
+                        gate.entered.send(()).ok();
+                        gate.release.await.ok(); // ALLOW(ok): a release or the sender dropping both end the hold
+                        // A released admission still runs after the release:
+                        // only a join waits for it.
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        Some(gate.done)
+                    }
+                    None => None,
+                };
                 strong.remember_admitted_peer(&access, addr).await;
                 // The callback fires only AFTER the admission decision, so a
                 // peer newly pinned by `acceptor_enroll` is in the live roster
@@ -1609,6 +1659,10 @@ impl LoroShareBackend {
                         "[share] roster sidecar not updated after an admission; a peer admitted \
                          now may have to re-enroll after a restart"
                     );
+                }
+                #[cfg(test)]
+                if let Some(done) = done {
+                    done.send(()).ok();
                 }
             }));
         })
@@ -1779,6 +1833,9 @@ impl LoroShareBackend {
                 None
             }
         };
+        if let Some(admissions) = self.admissions.lock().unwrap().as_mut() {
+            admissions.ended.remove(shared_tree_id.as_str());
+        }
         let addr = identity
             .advertiser()
             .start_share_with_callback(
@@ -3140,16 +3197,17 @@ impl LoroShareBackend {
             failures.push(format!("drop_share: {e:#}"));
         }
         // An admission in flight writes the share's sidecars, so it ends before
-        // (5) deletes them. `None`: the workers stopped and admit no one.
+        // (5) deletes them, and a later one is refused. `None`: the workers
+        // stopped and admit no one.
         #[cfg(test)]
         self.release_held_admission();
-        let admissions = self
-            .admissions
-            .lock()
-            .unwrap()
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
+        let admissions = match self.admissions.lock().unwrap().as_mut() {
+            Some(admissions) => {
+                admissions.ended.insert(shared_tree_id.to_string());
+                std::mem::take(&mut admissions.tasks)
+            }
+            None => Vec::new(),
+        };
         for admission in admissions {
             if let Err(e) = admission.await {
                 failures.push(format!("an admission's roster write: {e}"));
@@ -10188,12 +10246,14 @@ mod tests {
     }
 
     /// Where the end lands: inside the save worker's debounce window, inside
-    /// its snapshot save (which then ends as drawn), or inside the sync
-    /// worker's debounce window after the save worker went idle.
+    /// its snapshot save (which then ends as drawn), after a snapshot save
+    /// that ended as drawn, or inside the sync worker's debounce window after
+    /// the save worker went idle.
     #[derive(Clone, Copy, Debug)]
     enum StopInside {
         SaveDebounce,
         SaveWrite(HeldWrite),
+        AfterSave(HeldWrite),
         SyncDebounce,
     }
 
@@ -10215,6 +10275,7 @@ mod tests {
         unreachable_peer: bool,
         end: End,
         admission: bool,
+        late_admission: bool,
     ) -> std::result::Result<(), String> {
         use futures::FutureExt;
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -10252,7 +10313,7 @@ mod tests {
             .await
             .map_err(|_| "the share's first save never ended: hung".to_string())?;
             let held = match at {
-                StopInside::SaveWrite(outcome) => {
+                StopInside::SaveWrite(outcome) | StopInside::AfterSave(outcome) => {
                     Some(backend.save_workers.read().await[&id].hold_next_write(outcome))
                 }
                 _ => None,
@@ -10273,7 +10334,16 @@ mod tests {
                 }
                 None => None,
             };
-            if let StopInside::SyncDebounce = at {
+            let release = match (at, release) {
+                (StopInside::AfterSave(_), Some(release)) => {
+                    release
+                        .send(())
+                        .map_err(|e| format!("release the held save: {e}"))?;
+                    None
+                }
+                (_, release) => release,
+            };
+            if let StopInside::SyncDebounce | StopInside::AfterSave(_) = at {
                 tokio::time::timeout(
                     STOP_HANG,
                     backend.wait_for_workers_idle(SettleScope::LocalWrites),
@@ -10281,8 +10351,10 @@ mod tests {
                 .await
                 .map_err(|_| "the save worker never went idle: hung".to_string())?;
             }
+            let mut admission_done = None;
             if admission {
-                let entered = backend.hold_next_admission();
+                let (entered, done) = backend.hold_next_admission();
+                admission_done = Some(done);
                 let (addr, fp) = synthetic_peer();
                 let access = crate::peer_import::authorize_peer_read(
                     &crate::peer_import::AdmittedPeer::ungated(
@@ -10325,6 +10397,20 @@ mod tests {
                 })
             };
             let sidecars_at_end = sidecars();
+            // An accept handler that passed enrollment before the end runs its
+            // callback after the end took the admissions.
+            if late_admission {
+                let (addr, fp) = synthetic_peer();
+                let access = crate::peer_import::authorize_peer_read(
+                    &crate::peer_import::AdmittedPeer::ungated(
+                        id.as_str(),
+                        fp,
+                        Capabilities::read_write(),
+                    ),
+                )
+                .map_err(|e| format!("authorize the late peer: {e:#}"))?;
+                (backend.peer_connected_callback())(&access, addr);
+            }
             finished.retain_mut(|task| task.as_mut().now_or_never().is_none());
             let mut failures = Vec::new();
             if !finished.is_empty() {
@@ -10333,13 +10419,20 @@ mod tests {
                     finished.len()
                 ));
             }
-            // A stop reports a failed last save; a cancel cuts the save it
-            // lands in, so only a panic fails an unshare or a delete.
+            if let Some(mut done) = admission_done
+                && done.try_recv().is_err()
+            {
+                failures.push(format!("the admission still ran when the {end:?} returned"));
+            }
+            // The stop's final save heals a held save that failed once, and a
+            // cancel cuts it; a lasting failure fails the stop, a panic every
+            // end.
             let fails = matches!(
                 (end, at),
                 (
                     End::Stop,
-                    StopInside::SaveWrite(HeldWrite::Fails | HeldWrite::Panics)
+                    StopInside::SaveWrite(HeldWrite::FailsLasting)
+                        | StopInside::AfterSave(HeldWrite::FailsLasting)
                 ) | (_, StopInside::SaveWrite(HeldWrite::Panics))
             );
             let expected = match (fails, end) {
@@ -10367,7 +10460,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .as_mut()
-                .map(std::mem::take)
+                .map(|admissions| std::mem::take(&mut admissions.tasks))
                 .unwrap_or_default();
             if tokio::time::timeout(
                 STOP_HANG,
@@ -10411,7 +10504,8 @@ mod tests {
             } else {
                 Err(format!(
                     "{commits} commit(s), {end:?} inside {at:?}, unreachable peer \
-                     {unreachable_peer}, admission {admission}: {}",
+                     {unreachable_peer}, admission {admission}, late admission \
+                     {late_admission}: {}",
                     failures.join("; ")
                 ))
             }
@@ -10430,15 +10524,55 @@ mod tests {
             (1, StopInside::SaveDebounce, false, End::Unshare, false),
             (1, StopInside::SaveWrite(Saves), false, End::Unshare, false),
             (1, StopInside::SaveWrite(Fails), false, End::Stop, false),
+            (
+                1,
+                StopInside::SaveWrite(FailsLasting),
+                false,
+                End::Stop,
+                false,
+            ),
+            (1, StopInside::AfterSave(Fails), false, End::Stop, false),
+            (
+                1,
+                StopInside::AfterSave(FailsLasting),
+                false,
+                End::Stop,
+                false,
+            ),
             (1, StopInside::SaveWrite(Panics), false, End::Unshare, false),
             (1, StopInside::SaveWrite(Panics), false, End::Delete, false),
             (1, StopInside::SaveDebounce, false, End::Unshare, true),
             (1, StopInside::SaveDebounce, false, End::Delete, true),
         ]
         .into_iter()
-        .filter_map(|(commits, at, unreachable_peer, end, admission)| {
-            stop_inside_case(commits, at, unreachable_peer, end, admission).err()
+        .map(|(commits, at, unreachable_peer, end, admission)| {
+            (commits, at, unreachable_peer, end, admission, false)
         })
+        .chain([
+            (1, StopInside::SaveDebounce, false, End::Stop, false, true),
+            (
+                1,
+                StopInside::SaveDebounce,
+                false,
+                End::Unshare,
+                false,
+                true,
+            ),
+            (1, StopInside::SaveDebounce, false, End::Delete, false, true),
+        ])
+        .filter_map(
+            |(commits, at, unreachable_peer, end, admission, late_admission)| {
+                stop_inside_case(
+                    commits,
+                    at,
+                    unreachable_peer,
+                    end,
+                    admission,
+                    late_admission,
+                )
+                .err()
+            },
+        )
         .collect::<Vec<_>>();
         assert!(
             failed.is_empty(),
@@ -10446,30 +10580,58 @@ mod tests {
             failed.join(" | ")
         );
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
-            cases: 8,
+            cases: 64,
             failure_persistence: None,
             ..Default::default()
         });
+        let tally = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
         runner
             .run(
                 &(
                     1usize..4,
                     prop_oneof![
                         Just(StopInside::SaveDebounce),
-                        prop_oneof![Just(Saves), Just(Fails), Just(Panics)]
-                            .prop_map(StopInside::SaveWrite),
+                        Just(StopInside::SaveWrite(Saves)),
+                        Just(StopInside::SaveWrite(Fails)),
+                        Just(StopInside::SaveWrite(FailsLasting)),
+                        Just(StopInside::AfterSave(Fails)),
+                        Just(StopInside::AfterSave(FailsLasting)),
+                        Just(StopInside::SaveWrite(Panics)),
                         Just(StopInside::SyncDebounce)
                     ],
                     any::<bool>(),
                     prop_oneof![Just(End::Stop), Just(End::Unshare), Just(End::Delete)],
                     any::<bool>(),
+                    any::<bool>(),
                 ),
-                |(commits, at, unreachable_peer, end, admission)| {
-                    stop_inside_case(commits, at, unreachable_peer, end, admission)
-                        .map_err(TestCaseError::fail)
+                |(commits, at, unreachable_peer, end, admission, late_admission)| {
+                    let mut tally = tally.lock().unwrap();
+                    for value in [
+                        format!("{at:?}"),
+                        format!("{end:?}"),
+                        format!("unreachable_peer={unreachable_peer}"),
+                        format!("admission={admission}"),
+                        format!("late_admission={late_admission}"),
+                    ] {
+                        *tally.entry(value).or_default() += 1;
+                    }
+                    drop(tally);
+                    stop_inside_case(
+                        commits,
+                        at,
+                        unreachable_peer,
+                        end,
+                        admission,
+                        late_admission,
+                    )
+                    .map_err(TestCaseError::fail)
                 },
             )
             .unwrap_or_else(|e| panic!("{e}"));
+        eprintln!(
+            "[reach] stop_inside_case drawn per value: {:?}",
+            tally.lock().unwrap()
+        );
     }
 
     /// A restart's kick-sync saves the snapshot before each try, so it is a
@@ -10544,7 +10706,7 @@ mod tests {
             .await
             .expect("the dial to the stopped backend never ended: hung")
             .expect("the open advertiser admits the peer");
-            let admissions = first.admissions.lock().unwrap().take();
+            let admissions = first.admissions.lock().unwrap().take().map(|a| a.tasks);
             tokio::time::timeout(
                 STOP_HANG,
                 futures::future::join_all(admissions.into_iter().flatten()),
