@@ -163,7 +163,6 @@ physical_time	crates/holon-frontend/src/user_driver.rs	tokio::time::sleep(Durati
 physical_time	crates/holon-frontend/src/user_driver.rs	tokio::time::sleep(Duration::from_millis(20)).await;
 physical_time	crates/holon-loro-wiring/src/loro_ui_watcher.rs	() = tokio::time::sleep(LORO_WATCH_POLL) => {}
 physical_time	crates/holon-loro-wiring/src/loro_ui_watcher.rs	tokio::time::sleep(LORO_WATCH_POLL).await;
-physical_time	crates/holon-loro/src/debounced_commit_worker.rs	tokio::time::sleep(debounce).await;
 physical_time	crates/holon-loro/src/device_pairing_op.rs	let expires_at = ExpiryTime(chrono::Utc::now().timestamp() + INVITE_TTL_SECS);
 physical_time	crates/holon-loro/src/device_pairing_op.rs	let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
 physical_time	crates/holon-loro/src/device_pairing_op.rs	tokio::time::timeout(

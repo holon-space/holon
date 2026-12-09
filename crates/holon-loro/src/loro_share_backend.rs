@@ -324,7 +324,7 @@ fn spawn_save_worker(
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     gate.entered.send(()).ok();
-                    gate.release.recv().ok();
+                    gate.release.recv().ok(); // ALLOW(ok): a release or the last sender dropping both end the hold
                 }
                 if let Err(e) = store.save(&id, &doc) {
                     // Emit the degraded-mode signal for the UI. The
@@ -1089,10 +1089,12 @@ impl LoroShareBackend {
         }
     }
 
-    /// Stop every per-share worker as a quit does: the save worker writes a
-    /// commit still in its debounce window, every other worker and kick-sync
-    /// is cancelled. When this returns, no worker of this backend writes
-    /// again. The error names each share whose worker failed.
+    /// Stop every writer of this backend as a quit does. The advertiser
+    /// closes and frees its ports, and an admission's roster write in flight
+    /// completes. The save worker writes a commit still in its debounce
+    /// window; every other worker and kick-sync is cancelled. When this
+    /// returns, nothing of this backend writes again. The error names each
+    /// share whose worker failed. Call it once.
     pub async fn stop_workers(&self) -> Result<()> {
         self.end_workers(true).await
     }
@@ -1103,10 +1105,32 @@ impl LoroShareBackend {
     }
 
     async fn end_workers(&self, flush: bool) -> Result<()> {
+        if let Some(identity) = self.identity.ready() {
+            identity.advertiser().close_all().await;
+        }
+        let admissions = self
+            .admissions
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the share workers stop once");
+        let kicks = std::mem::take(&mut *self.kicks.lock().unwrap());
         let sync = std::mem::take(&mut *self.sync_workers.write().await);
         let projection = std::mem::take(&mut *self.projection_workers.write().await);
         let save = std::mem::take(&mut *self.save_workers.write().await);
         let mut failures = Vec::new();
+        for admission in admissions {
+            if let Err(e) = admission.await {
+                failures.push(format!("an admission's roster write: {e}"));
+            }
+        }
+        for kick in kicks {
+            kick.abort();
+            match kick.await {
+                Err(e) if !e.is_cancelled() => failures.push(format!("a kick-sync: {e}")),
+                _ => {}
+            }
+        }
         // A sync work call dials peers, so a flush could wait on an unreachable
         // one; the save worker's last call already holds every accepted edit.
         for (id, worker) in sync {
@@ -3019,16 +3043,28 @@ impl LoroShareBackend {
         // for SQL row deletion below.
         let shared_doc = self.unregister_shared_doc(&info, &handle, root)?;
 
-        // (2) Drop the per-share workers. Dropping each handle aborts its
-        // task, so no save/sync/projection worker can resurrect the snapshot
-        // (or re-project SQL) after we tear the rest down — closes the
-        // gc_orphans-style resurrection race.
-        self.save_workers.write().await.remove(&shared_tree_id);
-        self.sync_workers.write().await.remove(&shared_tree_id);
-        self.projection_workers
+        // (2) End the per-share workers and wait for them, so no save, sync or
+        // projection work call in flight resurrects the snapshot (or
+        // re-projects SQL) after we tear the rest down.
+        let save = self.save_workers.write().await.remove(&shared_tree_id);
+        let sync = self.sync_workers.write().await.remove(&shared_tree_id);
+        let projection = self
+            .projection_workers
             .write()
             .await
             .remove(shared_tree_id.as_str());
+        let mut handles: Vec<DebouncedCommitWorkerHandle> = Vec::new();
+        handles.extend(save.map(|w| w.handle));
+        handles.extend(sync.map(|w| w.handle));
+        if let Some(projection) = projection {
+            handles.extend([projection.content, projection.placement]);
+        }
+        for handle in handles {
+            handle
+                .cancel()
+                .await
+                .map_err(|e| err(format!("unshare {shared_tree_id}: {e}")))?;
+        }
 
         // (3) Close the advertiser endpoint + stop advertising. A share whose
         // roster could not be rebuilt at rehydration is loaded unadvertised.
@@ -10112,8 +10148,7 @@ mod tests {
                 other => panic!("unexpected response: {other:?}"),
             };
             let mount = json["mount_block_id"].as_str().unwrap().to_string();
-            let id: SharedTreeId =
-                serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
+            let id: SharedTreeId = serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
             let doc = backend.manager.get_doc(&id).unwrap();
             if unreachable_peer {
                 // TEST-NET-1 (RFC 5737): a dial to it never connects.
@@ -10288,7 +10323,10 @@ mod tests {
             .await
             .expect("a kick-sync never ended: hung");
         let late = restarted.snapshot_store().write_count() - at_stop;
-        assert_eq!(late, 0, "a kick-sync wrote {late} snapshot(s) after stop returned");
+        assert_eq!(
+            late, 0,
+            "a kick-sync wrote {late} snapshot(s) after stop returned"
+        );
     }
 
     /// The advertiser is a writer of the session too: each admission persists
@@ -10313,22 +10351,31 @@ mod tests {
 
         first.stop_workers().await.unwrap();
         let at_stop = std::fs::read(&roster).unwrap();
-        // A stopped backend refuses the dial; the oracle is the sidecar.
-        let _dialled = tokio::time::timeout(
-            STOP_HANG,
-            peer.accept_shared_subtree("block:root-b", ticket),
-        )
-        .await
-        .expect("the dial to the stopped backend never ended: hung");
-        let admissions = first.admissions.lock().unwrap().take();
-        tokio::time::timeout(
-            STOP_HANG,
-            futures::future::join_all(admissions.into_iter().flatten()),
-        )
-        .await
-        .expect("an admission callback never ended: hung");
-
         let mut failures = Vec::new();
+        // A closed advertiser has no endpoint and so admits nobody; a dial to
+        // it would only end at the connect timeout.
+        if first
+            .advertiser_for_test()
+            .endpoint_for(&id)
+            .await
+            .is_some()
+        {
+            failures.push("the advertiser still serves the share after stop returned".to_string());
+            tokio::time::timeout(
+                STOP_HANG,
+                peer.accept_shared_subtree("block:root-b", ticket),
+            )
+            .await
+            .expect("the dial to the stopped backend never ended: hung")
+            .expect("the open advertiser admits the peer");
+            let admissions = first.admissions.lock().unwrap().take();
+            tokio::time::timeout(
+                STOP_HANG,
+                futures::future::join_all(admissions.into_iter().flatten()),
+            )
+            .await
+            .expect("an admission callback never ended: hung");
+        }
         if std::fs::read(&roster).unwrap() != at_stop {
             failures.push("the roster sidecar was written after stop returned".to_string());
         }

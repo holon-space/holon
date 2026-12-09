@@ -171,11 +171,7 @@ impl DebouncedCommitWorkerHandle {
         let task = self.task.take().expect("a handle ends once");
         // The task holds the receiver until it ends; if it already ended,
         // its join below reports why.
-        self.stop
-            .take()
-            .expect("a handle ends once")
-            .send(())
-            .ok();
+        self.stop.take().expect("a handle ends once").send(()).ok();
         #[cfg(test)]
         self.release_held_work();
         self.join(task).await

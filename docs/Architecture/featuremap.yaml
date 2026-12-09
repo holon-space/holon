@@ -723,7 +723,7 @@ areas:
         entry: "*(not implemented)*"
         unpinned: >
           design only, nothing built.
-    open_reds: [share-stop-resaves-quarantined-snapshot]
+    open_reds: []
     note: >
       Ratified design; increments 4–6 exist in code, the end-to-end feature does
       not ship yet.

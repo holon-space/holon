@@ -186,8 +186,6 @@ Known hazards, not bugs to re-discover: `_`-prefixed property **keys** are erase
 | Page-share placement | A shared page keeps its identity on every peer; where a peer hangs it is that peer's own placement record | `SharePage`, `MovePlacedRoot`; `inv-share-mount-carries-page-identity`, `inv-overlay-placement-local`; *two-instance slice only* | Model.md inv 11; [Overlay proposal](../Proposals/Overlay-2026-09-23.md) (D198.a, D201.a) | Transport | `crates/holon-loro/src/loro_share_backend.rs` |
 | Encrypted relay | Server-blind relay transport | *(design only)* | [EncryptedRelaySync.md](EncryptedRelaySync.md) — design discussion captured 2026-07-20 | Transport | *(not implemented)* |
 
-Open reds here: `share-stop-resaves-quarantined-snapshot`.
-
 Ratified design; increments 4–6 exist in code, the end-to-end feature does not ship yet.
 
 ## Latency & budgets
