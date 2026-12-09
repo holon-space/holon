@@ -266,6 +266,24 @@ struct SaveWorker {
 struct WriteGate {
     entered: tokio::sync::oneshot::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
+    outcome: HeldWrite,
+}
+
+/// How a held save call ends once released.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldWrite {
+    Saves,
+    Fails,
+    Panics,
+}
+
+/// Holds the next admission callback before its first write, until a stop
+/// or teardown releases it or the release sender is dropped.
+#[cfg(test)]
+struct AdmissionGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -274,13 +292,18 @@ impl SaveWorker {
     /// opens it; dropping the returned sender opens it too.
     fn hold_next_write(
         &self,
+        outcome: HeldWrite,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         std::sync::mpsc::Sender<()>,
     ) {
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
-        *self.write_gate.lock().unwrap() = Some(WriteGate { entered, release });
+        *self.write_gate.lock().unwrap() = Some(WriteGate {
+            entered,
+            release,
+            outcome,
+        });
         self.handle.release_on_end(release_tx.clone());
         (entered_rx, release_tx)
     }
@@ -325,6 +348,13 @@ fn spawn_save_worker(
                 if let Some(gate) = gate {
                     gate.entered.send(()).ok();
                     gate.release.recv().ok(); // ALLOW(ok): a release or the last sender dropping both end the hold
+                    match gate.outcome {
+                        HeldWrite::Saves => {}
+                        HeldWrite::Fails => {
+                            return Err(format!("snapshot save for {id} failed: held write").into());
+                        }
+                        HeldWrite::Panics => panic!("held snapshot save of {id} panicked"),
+                    }
                 }
                 if let Err(e) = store.save(&id, &doc) {
                     // Emit the degraded-mode signal for the UI. The
@@ -430,6 +460,10 @@ pub struct LoroShareBackend {
     /// The admission callbacks' roster-sidecar writes. `None` once the
     /// workers stopped: a peer admitted later is not persisted.
     admissions: std::sync::Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    #[cfg(test)]
+    admission_gate: std::sync::Mutex<Option<AdmissionGate>>,
+    #[cfg(test)]
+    admission_release: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// An accept's claim on its share, released when the accept ends.
@@ -989,6 +1023,10 @@ impl LoroShareBackend {
             accepting: Arc::new(std::sync::Mutex::new(HashSet::new())),
             kicks: std::sync::Mutex::new(Vec::new()),
             admissions: std::sync::Mutex::new(Some(Vec::new())),
+            #[cfg(test)]
+            admission_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            admission_release: std::sync::Mutex::new(None),
         });
         let exit: std::sync::Weak<dyn shared_tree::ShareExit> = Arc::downgrade(&backend) as _;
         backend.manager.set_exit(exit);
@@ -1104,10 +1142,30 @@ impl LoroShareBackend {
         self.end_workers(false).await
     }
 
+    /// Arm the hold for the next admission callback; returns its `entered`
+    /// signal. The stop or teardown that joins admissions releases it.
+    #[cfg(test)]
+    fn hold_next_admission(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.admission_gate.lock().unwrap() = Some(AdmissionGate { entered, release });
+        *self.admission_release.lock().unwrap() = Some(release_tx);
+        entered_rx
+    }
+
+    #[cfg(test)]
+    fn release_held_admission(&self) {
+        if let Some(release) = self.admission_release.lock().unwrap().take() {
+            release.send(()).ok();
+        }
+    }
+
     async fn end_workers(&self, flush: bool) -> Result<()> {
         if let Some(identity) = self.identity.ready() {
             identity.advertiser().close_all().await;
         }
+        #[cfg(test)]
+        self.release_held_admission();
         let admissions = self
             .admissions
             .lock()
@@ -1527,7 +1585,14 @@ impl LoroShareBackend {
                 return;
             };
             let strong = Arc::clone(&strong);
+            #[cfg(test)]
+            let gate = strong.admission_gate.lock().unwrap().take();
             admissions.push(tokio::spawn(async move {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.entered.send(()).ok();
+                    gate.release.await.ok(); // ALLOW(ok): a release or the sender dropping both end the hold
+                }
                 strong.remember_admitted_peer(&access, addr).await;
                 // The callback fires only AFTER the admission decision, so a
                 // peer newly pinned by `acceptor_enroll` is in the live roster
@@ -3059,23 +3124,42 @@ impl LoroShareBackend {
         if let Some(projection) = projection {
             handles.extend([projection.content, projection.placement]);
         }
+        let mut failures = Vec::new();
         for handle in handles {
-            handle
-                .cancel()
-                .await
-                .map_err(|e| err(format!("unshare {shared_tree_id}: {e}")))?;
+            if let Err(e) = handle.cancel().await {
+                failures.push(e.to_string());
+            }
         }
 
         // (3) Close the advertiser endpoint + stop advertising. A share whose
         // roster could not be rebuilt at rehydration is loaded unadvertised.
         if let Some(identity) = self.identity.ready()
             && identity.advertiser().is_active(&shared_tree_id).await
+            && let Err(e) = identity.advertiser().drop_share(&shared_tree_id).await
         {
-            identity
-                .advertiser()
-                .drop_share(&shared_tree_id)
-                .await
-                .map_err(|e| err(format!("drop_share({shared_tree_id}): {e:#}")))?;
+            failures.push(format!("drop_share: {e:#}"));
+        }
+        // An admission in flight writes the share's sidecars, so it ends before
+        // (5) deletes them. `None`: the workers stopped and admit no one.
+        #[cfg(test)]
+        self.release_held_admission();
+        let admissions = self
+            .admissions
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for admission in admissions {
+            if let Err(e) = admission.await {
+                failures.push(format!("an admission's roster write: {e}"));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(err(format!(
+                "{cause:?} of share {shared_tree_id}: {}",
+                failures.join("; ")
+            )));
         }
 
         // (4) Delete the mount node from the global tree, then flush to disk.
@@ -10104,21 +10188,22 @@ mod tests {
     }
 
     /// Where the end lands: inside the save worker's debounce window, inside
-    /// its snapshot save, or inside the sync worker's debounce window after
-    /// the save worker went idle.
+    /// its snapshot save (which then ends as drawn), or inside the sync
+    /// worker's debounce window after the save worker went idle.
     #[derive(Clone, Copy, Debug)]
     enum StopInside {
         SaveDebounce,
-        SaveWrite,
+        SaveWrite(HeldWrite),
         SyncDebounce,
     }
 
     /// How the share's workers end: the session stops, or the share is
-    /// unshared.
+    /// unshared or deleted.
     #[derive(Clone, Copy, Debug)]
     enum End {
         Stop,
         Unshare,
+        Delete,
     }
 
     /// Only detects a hang of an event wait.
@@ -10129,7 +10214,9 @@ mod tests {
         at: StopInside,
         unreachable_peer: bool,
         end: End,
+        admission: bool,
     ) -> std::result::Result<(), String> {
+        use futures::FutureExt;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -10165,8 +10252,8 @@ mod tests {
             .await
             .map_err(|_| "the share's first save never ended: hung".to_string())?;
             let held = match at {
-                StopInside::SaveWrite => {
-                    Some(backend.save_workers.read().await[&id].hold_next_write())
+                StopInside::SaveWrite(outcome) => {
+                    Some(backend.save_workers.read().await[&id].hold_next_write(outcome))
                 }
                 _ => None,
             };
@@ -10194,34 +10281,107 @@ mod tests {
                 .await
                 .map_err(|_| "the save worker never went idle: hung".to_string())?;
             }
-            let finished: Vec<_> = {
+            if admission {
+                let entered = backend.hold_next_admission();
+                let (addr, fp) = synthetic_peer();
+                let access = crate::peer_import::authorize_peer_read(
+                    &crate::peer_import::AdmittedPeer::ungated(
+                        id.as_str(),
+                        fp,
+                        Capabilities::read_write(),
+                    ),
+                )
+                .map_err(|e| format!("authorize the admitted peer: {e:#}"))?;
+                (backend.peer_connected_callback())(&access, addr);
+                tokio::time::timeout(STOP_HANG, entered)
+                    .await
+                    .map_err(|_| "the admission never started: hung".to_string())?
+                    .map_err(|_| "the held admission was dropped".to_string())?;
+            }
+            let mut finished: Vec<_> = {
                 let save = backend.save_workers.read().await;
                 let sync = backend.sync_workers.read().await;
                 save.values()
-                    .map(|w| w.handle.finished())
-                    .chain(sync.values().map(|w| w.handle.finished()))
+                    .map(|w| Box::pin(w.handle.finished()))
+                    .chain(sync.values().map(|w| Box::pin(w.handle.finished())))
                     .collect()
             };
-            match end {
-                End::Stop => backend
-                    .stop_workers()
-                    .await
-                    .map_err(|e| format!("stop: {e:#}"))?,
-                End::Unshare => {
-                    backend
-                        .unshare(&mount)
-                        .await
-                        .map_err(|e| format!("unshare: {e:#}"))?;
+            let ended = match end {
+                End::Stop => backend.stop_workers().await,
+                End::Unshare => backend.unshare(&mount).await.map(|_| ()),
+                End::Delete => backend.exit_share(id.as_str(), ExitRoot::WithSubtree).await,
+            };
+            let at_end = backend.snapshot_store().write_count();
+            let shares = backend.snapshot_store().shares_dir().to_path_buf();
+            let sidecars = || {
+                [
+                    shares.join(format!("{id}.peers.json")),
+                    RosterSidecar::path(&shares, &id),
+                ]
+                .map(|path| match std::fs::read(&path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("read {}: {e}", path.display()),
+                })
+            };
+            let sidecars_at_end = sidecars();
+            finished.retain_mut(|task| task.as_mut().now_or_never().is_none());
+            let mut failures = Vec::new();
+            if !finished.is_empty() {
+                failures.push(format!(
+                    "{} worker task(s) still ran when the end returned",
+                    finished.len()
+                ));
+            }
+            // A stop reports a failed last save; a cancel cuts the save it
+            // lands in, so only a panic fails an unshare or a delete.
+            let fails = matches!(
+                (end, at),
+                (
+                    End::Stop,
+                    StopInside::SaveWrite(HeldWrite::Fails | HeldWrite::Panics)
+                ) | (_, StopInside::SaveWrite(HeldWrite::Panics))
+            );
+            let expected = match (fails, end) {
+                (false, _) => "Ok".to_string(),
+                (true, End::Stop) => format!("an Err naming share {id}"),
+                (true, _) => format!("an Err naming share {id} and the {end:?}"),
+            };
+            match (&ended, fails) {
+                (Ok(()), false) => {}
+                (Ok(()), true) => failures.push(format!(
+                    "the failed worker's {end:?}: expected {expected}, got Ok"
+                )),
+                (Err(e), true)
+                    if format!("{e:#}").contains(id.as_str())
+                        && (matches!(end, End::Stop)
+                            || format!("{e:#}").contains(&format!("{end:?}"))) => {}
+                (Err(e), _) => {
+                    failures.push(format!("{end:?}: expected {expected}, got Err: {e:#}"))
                 }
             }
-            let at_end = backend.snapshot_store().write_count();
             drop(release);
-            let mut failures = Vec::new();
-            if tokio::time::timeout(STOP_HANG, futures::future::join_all(finished))
-                .await
-                .is_err()
+            backend.release_held_admission();
+            let admissions = backend
+                .admissions
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if tokio::time::timeout(
+                STOP_HANG,
+                futures::future::join_all(admissions).then(|_| futures::future::join_all(finished)),
+            )
+            .await
+            .is_err()
             {
-                failures.push("a worker task outlived the end: hung".to_string());
+                failures.push("a worker task or admission outlived the end: hung".to_string());
+            }
+            if sidecars() != sidecars_at_end {
+                failures.push(format!(
+                    "an admission wrote a sidecar after the {end:?} returned"
+                ));
             }
             tokio::time::timeout(
                 STOP_HANG,
@@ -10233,15 +10393,16 @@ mod tests {
             if late != 0 {
                 failures.push(format!("{late} snapshot write(s) after the end returned"));
             }
-            match end {
-                End::Stop => match backend.snapshot_store().load(&id) {
+            match (end, fails) {
+                (_, true) => {}
+                (End::Stop, false) => match backend.snapshot_store().load(&id) {
                     Ok(on_disk) if on_disk.oplog_vv() == doc.oplog_vv() => {}
                     Ok(_) => failures.push("the snapshot misses an accepted edit".to_string()),
                     Err(e) => failures.push(format!("the snapshot does not load: {e:#}")),
                 },
-                End::Unshare => {
+                (End::Unshare | End::Delete, false) => {
                     if backend.snapshot_store().exists(&id) {
-                        failures.push("the unshared share's snapshot is on disk".to_string());
+                        failures.push(format!("the {end:?}d share's snapshot is on disk"));
                     }
                 }
             }
@@ -10250,7 +10411,7 @@ mod tests {
             } else {
                 Err(format!(
                     "{commits} commit(s), {end:?} inside {at:?}, unreachable peer \
-                     {unreachable_peer}: {}",
+                     {unreachable_peer}, admission {admission}: {}",
                     failures.join("; ")
                 ))
             }
@@ -10259,18 +10420,31 @@ mod tests {
 
     #[test]
     fn no_share_worker_writes_after_stop_returns() {
+        use HeldWrite::*;
         use proptest::prelude::*;
-        for (commits, at, unreachable_peer, end) in [
-            (1, StopInside::SaveDebounce, false, End::Stop),
-            (1, StopInside::SyncDebounce, false, End::Stop),
-            (1, StopInside::SyncDebounce, true, End::Stop),
-            (1, StopInside::SaveWrite, false, End::Stop),
-            (1, StopInside::SaveDebounce, false, End::Unshare),
-            (1, StopInside::SaveWrite, false, End::Unshare),
-        ] {
-            stop_inside_case(commits, at, unreachable_peer, end)
-                .unwrap_or_else(|e| panic!("static example: {e}"));
-        }
+        let failed = [
+            (1, StopInside::SaveDebounce, false, End::Stop, false),
+            (1, StopInside::SyncDebounce, false, End::Stop, false),
+            (1, StopInside::SyncDebounce, true, End::Stop, false),
+            (1, StopInside::SaveWrite(Saves), false, End::Stop, false),
+            (1, StopInside::SaveDebounce, false, End::Unshare, false),
+            (1, StopInside::SaveWrite(Saves), false, End::Unshare, false),
+            (1, StopInside::SaveWrite(Fails), false, End::Stop, false),
+            (1, StopInside::SaveWrite(Panics), false, End::Unshare, false),
+            (1, StopInside::SaveWrite(Panics), false, End::Delete, false),
+            (1, StopInside::SaveDebounce, false, End::Unshare, true),
+            (1, StopInside::SaveDebounce, false, End::Delete, true),
+        ]
+        .into_iter()
+        .filter_map(|(commits, at, unreachable_peer, end, admission)| {
+            stop_inside_case(commits, at, unreachable_peer, end, admission).err()
+        })
+        .collect::<Vec<_>>();
+        assert!(
+            failed.is_empty(),
+            "static example(s): {}",
+            failed.join(" | ")
+        );
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
             cases: 8,
             failure_persistence: None,
@@ -10282,14 +10456,16 @@ mod tests {
                     1usize..4,
                     prop_oneof![
                         Just(StopInside::SaveDebounce),
-                        Just(StopInside::SaveWrite),
+                        prop_oneof![Just(Saves), Just(Fails), Just(Panics)]
+                            .prop_map(StopInside::SaveWrite),
                         Just(StopInside::SyncDebounce)
                     ],
                     any::<bool>(),
-                    prop_oneof![Just(End::Stop), Just(End::Unshare)],
+                    prop_oneof![Just(End::Stop), Just(End::Unshare), Just(End::Delete)],
+                    any::<bool>(),
                 ),
-                |(commits, at, unreachable_peer, end)| {
-                    stop_inside_case(commits, at, unreachable_peer, end)
+                |(commits, at, unreachable_peer, end, admission)| {
+                    stop_inside_case(commits, at, unreachable_peer, end, admission)
                         .map_err(TestCaseError::fail)
                 },
             )

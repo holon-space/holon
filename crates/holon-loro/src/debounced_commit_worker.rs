@@ -18,7 +18,8 @@
 //! Errors from the work callback are surfaced through `tracing::error!`
 //! with the configured `worker_name` tag plus any per-error context the
 //! callback provides. The loop does NOT exit on error — the next commit
-//! re-triggers the worker.
+//! re-triggers the worker — unless a stop came during the failed call: the
+//! stop then returns that error.
 //!
 //! TODO: `crates/holon/src/sync/loro_sync_controller.rs:179-184` has a
 //! structurally similar `subscribe_root + Notify` pattern but without a
@@ -165,7 +166,8 @@ impl DebouncedCommitWorkerHandle {
 
     /// Stop the worker: a commit still in its debounce window gets one last
     /// work call, a running work call completes, then the task ends. When
-    /// this returns, no work call of this worker runs or starts.
+    /// this returns, no work call of this worker runs or starts. The error is
+    /// the failure of the last work call, when that call ran at the stop.
     pub async fn stop(mut self) -> Result<(), StopError> {
         drop(self.subscription.take());
         let task = self.task.take().expect("a handle ends once");
@@ -283,6 +285,9 @@ where
                 return outcome;
             }
             if let Err(e) = outcome {
+                if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    return Err(e);
+                }
                 tracing::error!(
                     worker = worker_name,
                     error = %format!("{e:#}"),
@@ -411,7 +416,10 @@ mod tests {
     /// Only detects a hang of an event wait.
     const HANG: Duration = Duration::from_secs(60);
 
+    const WRITE_FAILED: &str = "the snapshot write failed";
+
     struct Probe {
+        fails: bool,
         entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
         gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         seq: AtomicU64,
@@ -430,7 +438,7 @@ mod tests {
         }
     }
 
-    fn stop_case(commits: usize, at: StopAt, end: End) -> Result<(), String> {
+    fn stop_case(commits: usize, at: StopAt, end: End, fails: bool) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -441,6 +449,7 @@ mod tests {
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (gate_tx, gate_rx) = std::sync::mpsc::channel();
             let probe = Arc::new(Probe {
+                fails,
                 entered: std::sync::Mutex::new(entered_tx),
                 gate: std::sync::Mutex::new(gate_rx),
                 seq: AtomicU64::new(0),
@@ -469,6 +478,9 @@ mod tests {
                         .unwrap()
                         .recv()
                         .expect("the test holds the sender");
+                    if p.fails {
+                        return Err(WRITE_FAILED.into());
+                    }
                     let n = p.seq.fetch_add(1, Ordering::SeqCst);
                     p.writes.lock().unwrap().push(n);
                     Ok(())
@@ -509,7 +521,20 @@ mod tests {
                     (stopped, probe.seq.fetch_add(1, Ordering::SeqCst))
                 }
             };
-            stopped.map_err(|e| format!("stop: {e}"))?;
+            // A cancel cuts the call it lands in, so it reports no work
+            // failure.
+            let reports_failure = fails && matches!(end, End::Stop);
+            match stopped {
+                Ok(()) if reports_failure => {
+                    return Err(format!(
+                        "{commits} commit(s), {end:?} {at:?}: the last work call failed, the \
+                         {end:?} returned Ok"
+                    ));
+                }
+                Err(e) if reports_failure && e.to_string().contains(WRITE_FAILED) => {}
+                Ok(()) => {}
+                Err(e) => return Err(format!("{end:?}: {e}")),
+            }
             tokio::time::timeout(HANG, gone_rx)
                 .await
                 .map_err(|_| "the worker task outlived its stop: hung".to_string())?
@@ -535,13 +560,22 @@ mod tests {
 
     #[test]
     fn no_work_call_writes_after_stop_returns() {
-        for (commits, at, end) in [
-            (1, StopAt::InWrite, End::Stop),
-            (1, StopAt::DebounceWindow, End::Stop),
-            (1, StopAt::InWrite, End::Cancel),
-        ] {
-            stop_case(commits, at, end).unwrap_or_else(|e| panic!("static example: {e}"));
-        }
+        let failed = [
+            (1, StopAt::InWrite, End::Stop, false),
+            (1, StopAt::DebounceWindow, End::Stop, false),
+            (1, StopAt::InWrite, End::Cancel, false),
+            (1, StopAt::InWrite, End::Stop, true),
+            (1, StopAt::DebounceWindow, End::Stop, true),
+            (1, StopAt::InWrite, End::Cancel, true),
+        ]
+        .into_iter()
+        .filter_map(|(commits, at, end, fails)| stop_case(commits, at, end, fails).err())
+        .collect::<Vec<_>>();
+        assert!(
+            failed.is_empty(),
+            "static example(s): {}",
+            failed.join(" | ")
+        );
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
             cases: 16,
             failure_persistence: None,
@@ -554,8 +588,11 @@ mod tests {
                     1usize..4,
                     prop_oneof![Just(StopAt::DebounceWindow), Just(StopAt::InWrite)],
                     prop_oneof![Just(End::Stop), Just(End::Cancel)],
+                    any::<bool>(),
                 ),
-                |(commits, at, end)| stop_case(commits, at, end).map_err(TestCaseError::fail),
+                |(commits, at, end, fails)| {
+                    stop_case(commits, at, end, fails).map_err(TestCaseError::fail)
+                },
             )
             .unwrap_or_else(|e| panic!("{e}"));
     }
