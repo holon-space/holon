@@ -400,6 +400,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `join-then-stale-second-join`
 - `journal-feed-main-panel-still-loading`
 - `journals-sibling-order-after-paste-copy`
+- `kill-session-acknowledged-edit-lost`
 - `lib-type-chars-home-profile-derived`
 - `logseq-parity-caret-fold-lost-loro`
 - `logseq-parity-corpus-replay-load-timeout`
