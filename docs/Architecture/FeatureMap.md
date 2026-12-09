@@ -458,6 +458,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `structural-fileless-page-writeback-not-materialized-load`
 - `task-state-clear-lost-across-cut-paste`
 - `text-undo-manager-load`
+- `todo-typed-after-search-jump-task-state`
 - `toggle-state-sql-read-repeat-budget`
 - `tui-dead-terminal-shutdown-over-60s-load`
 - `tui-inline-row-mount-unsettled-frame`
