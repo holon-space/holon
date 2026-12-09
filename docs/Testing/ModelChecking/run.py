@@ -93,6 +93,10 @@ SLOT_LEAK = ("known defect: a dropped parked attempt and a stale success keep th
              "pool token (WorkRuntimeSpike.md, Findings, slot leaks)")
 PUSH_FORGOTTEN = ("known defect: a failed push is a warning and nothing retries until the next "
                   "local edit (DeviceSyncReach.md, Model checking)")
+SHARE_STOP_ENTRY = "bugfunnel 2026-12-09-share-worker-outlives-session-stop"
+SHARE_WORKER_OUTLIVES_STOP = ("known defect: a stopped session's share worker writes the snapshot "
+                              "again, so a quarantined snapshot loads at the next boot (bugfunnel "
+                              "2026-12-09-share-worker-outlives-session-stop)")
 WORK_RUNTIME = {
     "WorkRuntime_l0": {
         "AtMostPoolJobs": ("INVARIANT", False, "property"),
@@ -203,6 +207,43 @@ WORK_RUNTIME = {
     "PeerHeal_clearearly": {
         "BehindTracksLag": ("INVARIANT", True, "planted bug: a failed retry clears behind"),
         "Converges": ("PROPERTY", True, "planted bug: a failed retry clears behind"),
+    },
+    "ShareStopWorkers_today": {
+        "QuarantineHolds": ("INVARIANT", True, SHARE_WORKER_OUTLIVES_STOP),
+        "CorruptNeverLoads": ("INVARIANT", True, SHARE_WORKER_OUTLIVES_STOP),
+        "NoWriteAfterStop": ("INVARIANT", True, SHARE_WORKER_OUTLIVES_STOP),
+        "NoWorkerWriteAfterStop": ("INVARIANT", True, SHARE_WORKER_OUTLIVES_STOP),
+        "NoKickWriteAfterStop": ("INVARIANT", True, "known defect: a stopped session's kick-sync "
+                                 "saves the snapshot (" + SHARE_STOP_ENTRY + ")"),
+        "NoSidecarWriteAfterStop": ("INVARIANT", True, "known defect: a stopped session's "
+                                    "advertiser admits a peer and writes the roster sidecar ("
+                                    + SHARE_STOP_ENTRY + ")"),
+        "PortFreeAtBoot": ("INVARIANT", True, "known defect: a stopped session's advertiser holds "
+                           "the share's port, so the next boot binds another (" + SHARE_STOP_ENTRY
+                           + ")"),
+        "NoAcceptedEditLostAtStop": ("INVARIANT", True, "known defect: a stop returns with an "
+                                     "accepted edit still in the worker's debounce"),
+    },
+    "ShareStopWorkers_abort": {
+        "NoWriteAfterStop": ("INVARIANT", True, "planted bug: an aborted worker's running write "
+                             "lands after the stop returned"),
+        "NoAcceptedEditLostAtStop": ("INVARIANT", True, "planted bug: the abort drops a pending "
+                                     "commit"),
+    },
+    "ShareStopWorkers_fixed": {
+        "NoWriteAfterStop": ("INVARIANT", False, "property"),
+        "QuarantineHolds": ("INVARIANT", False, "property"),
+        "CorruptNeverLoads": ("INVARIANT", False, "property"),
+        "NoAcceptedEditLostAtStop": ("INVARIANT", False, "property"),
+        "PortFreeAtBoot": ("INVARIANT", False, "property"),
+        "NeverQuarantined": ("INVARIANT", True, "witness of QuarantineHolds"),
+        "NeverCorruptBoot": ("INVARIANT", True, "witness of CorruptNeverLoads"),
+        "NeverStoppedAfterEdit": ("INVARIANT", True, "witness of NoWriteAfterStop and "
+                                  "NoAcceptedEditLostAtStop"),
+        "NeverWriteAfterEdit": ("INVARIANT", True, "witness of NoAcceptedEditLostAtStop"),
+        "NeverKickWrite": ("INVARIANT", True, "witness of NoWriteAfterStop for the kick-sync"),
+        "NeverAdmitted": ("INVARIANT", True, "witness of NoWriteAfterStop for the advertiser"),
+        "NeverRebooted": ("INVARIANT", True, "witness of PortFreeAtBoot"),
     },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,

@@ -37,7 +37,8 @@ use futures::FutureExt;
 use loro::LoroDoc;
 use loro::event::DiffEvent;
 use tokio::sync::Notify;
-use tokio::task::AbortHandle;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::Duration;
 
 /// A filter predicate for subscribe_root events. Return `true` to wake
@@ -76,12 +77,18 @@ impl Quiesce {
     }
 }
 
-/// Handle for a running debounced commit worker. Dropping the handle
-/// aborts the background task AND unregisters the Loro callback (via
-/// the held `Subscription`'s `Drop` impl).
+/// The error of a worker's stop: its last work call failed, or its task
+/// panicked.
+pub type StopError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Handle for a running debounced commit worker. [`Self::stop`] and
+/// [`Self::cancel`] end the task and wait for it; dropping the handle aborts
+/// the task without waiting. Either way the Loro callback is unregistered.
 pub struct DebouncedCommitWorkerHandle {
-    _subscription: loro::Subscription,
-    abort: AbortHandle,
+    subscription: Option<loro::Subscription>,
+    task: Option<JoinHandle<Result<(), StopError>>>,
+    stop: Option<oneshot::Sender<()>>,
+    worker_name: &'static str,
     quiesce: Arc<Quiesce>,
     #[cfg(test)]
     done: tokio::sync::watch::Receiver<()>,
@@ -140,16 +147,46 @@ impl DebouncedCommitWorkerHandle {
         async move { while done.changed().await.is_ok() {} }
     }
 
-    /// Stop the worker. When this returns, no work call of it runs or starts.
-    pub async fn stop(self) -> Result<(), tokio::task::JoinError> {
-        drop(self);
-        Ok(())
+    /// Stop the worker: a commit still in its debounce window gets one last
+    /// work call, a running work call completes, then the task ends. When
+    /// this returns, no work call of this worker runs or starts.
+    pub async fn stop(mut self) -> Result<(), StopError> {
+        drop(self.subscription.take());
+        let task = self.task.take().expect("a handle ends once");
+        // The task holds the receiver until it ends; if it already ended,
+        // its join below reports why.
+        self.stop
+            .take()
+            .expect("a handle ends once")
+            .send(())
+            .ok();
+        self.join(task).await
+    }
+
+    /// End the worker without the last work call: a commit in its debounce
+    /// window is dropped, a running work call ends at its next await. When
+    /// this returns, no work call of this worker runs or starts.
+    pub async fn cancel(mut self) -> Result<(), StopError> {
+        drop(self.subscription.take());
+        let task = self.task.take().expect("a handle ends once");
+        task.abort();
+        self.join(task).await
+    }
+
+    async fn join(&self, task: JoinHandle<Result<(), StopError>>) -> Result<(), StopError> {
+        match task.await {
+            Ok(last) => last.map_err(|e| format!("{} worker: {e:#}", self.worker_name).into()),
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(e) => Err(format!("{} worker: {e}", self.worker_name).into()),
+        }
     }
 }
 
 impl Drop for DebouncedCommitWorkerHandle {
     fn drop(&mut self) {
-        self.abort.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -195,14 +232,27 @@ where
     let quiesce_task = quiesce.clone();
     #[cfg(test)]
     let (done_tx, done) = tokio::sync::watch::channel(());
-    let handle = tokio::spawn(async move {
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
         #[cfg(test)]
         let _ends_with_the_task = done_tx;
         loop {
-            notify.notified().await;
-            // ALLOW(physical_time): tokio time, which the tests pause and
-            // advance.
-            tokio::time::sleep(debounce).await;
+            let stopping = tokio::select! {
+                biased;
+                _ = &mut stopped => true,
+                _ = notify.notified() => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stopped => true,
+                        // ALLOW(physical_time): tokio time, which the tests
+                        // pause and advance.
+                        _ = tokio::time::sleep(debounce) => false,
+                    }
+                }
+            };
+            if stopping && quiesce_task.is_idle() {
+                return Ok(());
+            }
             // Drain any notifications that fired during the sleep so
             // one work call covers the whole burst.
             while notify.notified().now_or_never().is_some() {}
@@ -213,6 +263,9 @@ where
             let outcome = work().await;
             quiesce_task.completed.fetch_max(covered, Ordering::SeqCst);
             quiesce_task.idle.notify_waiters();
+            if stopping {
+                return outcome;
+            }
             if let Err(e) = outcome {
                 tracing::error!(
                     worker = worker_name,
@@ -225,8 +278,10 @@ where
     });
 
     DebouncedCommitWorkerHandle {
-        _subscription: subscription,
-        abort: handle.abort_handle(),
+        subscription: Some(subscription),
+        task: Some(task),
+        stop: Some(stop),
+        worker_name,
         quiesce,
         #[cfg(test)]
         done,
@@ -328,6 +383,13 @@ mod tests {
         InWrite,
     }
 
+    /// How the worker is ended: with its last work call, or without it.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Stop,
+        Cancel,
+    }
+
     /// Only detects a hang of an event wait.
     const HANG: Duration = Duration::from_secs(60);
 
@@ -350,7 +412,7 @@ mod tests {
         }
     }
 
-    fn stop_case(commits: usize, at: StopAt) -> Result<(), String> {
+    fn stop_case(commits: usize, at: StopAt, end: End) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -411,7 +473,10 @@ mod tests {
                     .map_err(|e| format!("the work call never started: {e}"))?;
             }
 
-            let mut stop = Box::pin(worker.stop());
+            let mut stop = match end {
+                End::Stop => worker.stop().boxed(),
+                End::Cancel => worker.cancel().boxed(),
+            };
             let early = (&mut stop).now_or_never();
             let early_seq = early
                 .as_ref()
@@ -443,7 +508,7 @@ mod tests {
                 Ok(())
             } else {
                 Err(format!(
-                    "{commits} commit(s), stop {at:?}: {} work call(s) wrote after stop returned",
+                    "{commits} commit(s), {end:?} {at:?}: {} work call(s) wrote after it returned",
                     late.len()
                 ))
             }
@@ -452,8 +517,12 @@ mod tests {
 
     #[test]
     fn no_work_call_writes_after_stop_returns() {
-        for (commits, at) in [(1, StopAt::InWrite), (1, StopAt::DebounceWindow)] {
-            stop_case(commits, at).unwrap_or_else(|e| panic!("static example: {e}"));
+        for (commits, at, end) in [
+            (1, StopAt::InWrite, End::Stop),
+            (1, StopAt::DebounceWindow, End::Stop),
+            (1, StopAt::InWrite, End::Cancel),
+        ] {
+            stop_case(commits, at, end).unwrap_or_else(|e| panic!("static example: {e}"));
         }
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
             cases: 16,
@@ -466,8 +535,9 @@ mod tests {
                 &(
                     1usize..4,
                     prop_oneof![Just(StopAt::DebounceWindow), Just(StopAt::InWrite)],
+                    prop_oneof![Just(End::Stop), Just(End::Cancel)],
                 ),
-                |(commits, at)| stop_case(commits, at).map_err(TestCaseError::fail),
+                |(commits, at, end)| stop_case(commits, at, end).map_err(TestCaseError::fail),
             )
             .unwrap_or_else(|e| panic!("{e}"));
     }

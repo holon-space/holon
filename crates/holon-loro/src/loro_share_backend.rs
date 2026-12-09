@@ -380,6 +380,11 @@ pub struct LoroShareBackend {
     /// before its first side effect, so a concurrent second accept of the same
     /// ticket is refused before it binds, bumps or writes anything.
     accepting: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The rehydration's kick-syncs, which save the snapshot before each try.
+    kicks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The admission callbacks' roster-sidecar writes. `None` once the
+    /// workers stopped: a peer admitted later is not persisted.
+    admissions: std::sync::Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 /// An accept's claim on its share, released when the accept ends.
@@ -937,6 +942,8 @@ impl LoroShareBackend {
             projection_workers: Arc::new(RwLock::new(HashMap::new())),
             self_weak: self_weak.clone(),
             accepting: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            kicks: std::sync::Mutex::new(Vec::new()),
+            admissions: std::sync::Mutex::new(Some(Vec::new())),
         });
         let exit: std::sync::Weak<dyn shared_tree::ShareExit> = Arc::downgrade(&backend) as _;
         backend.manager.set_exit(exit);
@@ -1037,10 +1044,56 @@ impl LoroShareBackend {
         }
     }
 
-    /// Stop every per-share worker. When this returns, no worker of this
-    /// backend writes again.
+    /// Stop every per-share worker as a quit does: the save worker writes a
+    /// commit still in its debounce window, every other worker and kick-sync
+    /// is cancelled. When this returns, no worker of this backend writes
+    /// again. The error names each share whose worker failed.
     pub async fn stop_workers(&self) -> Result<()> {
-        Ok(())
+        self.end_workers(true).await
+    }
+
+    /// [`Self::stop_workers`] as a killed process ends: nothing is flushed.
+    pub async fn kill_workers(&self) -> Result<()> {
+        self.end_workers(false).await
+    }
+
+    async fn end_workers(&self, flush: bool) -> Result<()> {
+        let sync = std::mem::take(&mut *self.sync_workers.write().await);
+        let projection = std::mem::take(&mut *self.projection_workers.write().await);
+        let save = std::mem::take(&mut *self.save_workers.write().await);
+        let mut failures = Vec::new();
+        // A sync work call dials peers, so a flush could wait on an unreachable
+        // one; the save worker's last call already holds every accepted edit.
+        for (id, worker) in sync {
+            if let Err(e) = worker.handle.cancel().await {
+                failures.push(format!("share {id}: {e}"));
+            }
+        }
+        for (id, worker) in projection {
+            for handle in [worker.content, worker.placement] {
+                if let Err(e) = handle.cancel().await {
+                    failures.push(format!("share {id}: {e}"));
+                }
+            }
+        }
+        for (id, worker) in save {
+            let ended = if flush {
+                worker.handle.stop().await
+            } else {
+                worker.handle.cancel().await
+            };
+            if let Err(e) = ended {
+                failures.push(format!("share {id}: {e}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "stopping the share workers failed: {}",
+                failures.join("; ")
+            )))
+        }
     }
 
     /// Resolve once the per-share workers in `scope` have no pending
@@ -1395,7 +1448,17 @@ impl LoroShareBackend {
                 return;
             };
             let access = access.clone();
-            tokio::spawn(async move {
+            let mut admissions = strong.admissions.lock().unwrap();
+            let Some(admissions) = admissions.as_mut() else {
+                warn!(
+                    shared_tree_id = %access.container(),
+                    "[share] a peer was admitted after the share workers stopped; it is not \
+                     remembered and may have to re-enroll after a restart"
+                );
+                return;
+            };
+            let strong = Arc::clone(&strong);
+            admissions.push(tokio::spawn(async move {
                 strong.remember_admitted_peer(&access, addr).await;
                 // The callback fires only AFTER the admission decision, so a
                 // peer newly pinned by `acceptor_enroll` is in the live roster
@@ -1413,7 +1476,7 @@ impl LoroShareBackend {
                          now may have to re-enroll after a restart"
                     );
                 }
-            });
+            }));
         })
     }
 
@@ -3459,7 +3522,7 @@ impl LoroShareBackend {
                     .is_some_and(|p| !p.is_empty())
             };
             if had_peers {
-                tokio::spawn(async move {
+                let kick = tokio::spawn(async move {
                     let mut delay = Duration::from_secs(1);
                     for attempt in 1u32..=3 {
                         let Some(strong) = backend_for_kick.upgrade() else {
@@ -3495,6 +3558,7 @@ impl LoroShareBackend {
                          cross-peer sync resumes when a peer dials us or a local edit retries"
                     );
                 });
+                self.kicks.lock().unwrap().push(kick);
             }
         }
     }
@@ -9969,7 +10033,11 @@ mod tests {
     /// Only detects a hang of an event wait.
     const STOP_HANG: Duration = Duration::from_secs(60);
 
-    fn stop_inside_case(commits: usize, at: StopInside) -> std::result::Result<(), String> {
+    fn stop_inside_case(
+        commits: usize,
+        at: StopInside,
+        unreachable_peer: bool,
+    ) -> std::result::Result<(), String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -9980,6 +10048,14 @@ mod tests {
             let id = sid("stopped");
             backend.manager.register(id.to_string(), LoroDoc::new());
             let doc = backend.manager.get_doc(&id).unwrap();
+            if unreachable_peer {
+                // TEST-NET-1 (RFC 5737): a dial to it never connects.
+                let peer = EndpointAddr::from_parts(
+                    iroh::SecretKey::generate().public(),
+                    [iroh::TransportAddr::Ip("192.0.2.1:9".parse().unwrap())],
+                );
+                backend.remember_peer(&id, peer).await;
+            }
             backend.attach_save_worker(id.clone(), doc.clone()).await;
             backend.attach_sync_worker(id.clone(), doc.clone()).await;
             let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
@@ -10016,6 +10092,11 @@ mod tests {
             .await
             .map_err(|_| "the workers never went idle after the stop: hung".to_string())?;
             let mut failures = Vec::new();
+            match backend.snapshot_store().load(&id) {
+                Ok(on_disk) if on_disk.oplog_vv() == doc.oplog_vv() => {}
+                Ok(_) => failures.push("the snapshot misses an accepted edit".to_string()),
+                Err(e) => failures.push(format!("the snapshot does not load: {e:#}")),
+            }
             let late = backend.snapshot_store().write_count() - at_stop;
             if late != 0 {
                 failures.push(format!("{late} snapshot write(s) after stop returned"));
@@ -10030,7 +10111,7 @@ mod tests {
                 Ok(())
             } else {
                 Err(format!(
-                    "{commits} commit(s), stop inside {at:?}: {}",
+                    "{commits} commit(s), stop inside {at:?}, unreachable peer {unreachable_peer}: {}",
                     failures.join("; ")
                 ))
             }
@@ -10040,8 +10121,13 @@ mod tests {
     #[test]
     fn no_share_worker_writes_after_stop_returns() {
         use proptest::prelude::*;
-        for (commits, at) in [(1, StopInside::SaveDebounce), (1, StopInside::SyncDebounce)] {
-            stop_inside_case(commits, at).unwrap_or_else(|e| panic!("static example: {e}"));
+        for (commits, at, unreachable_peer) in [
+            (1, StopInside::SaveDebounce, false),
+            (1, StopInside::SyncDebounce, false),
+            (1, StopInside::SyncDebounce, true),
+        ] {
+            stop_inside_case(commits, at, unreachable_peer)
+                .unwrap_or_else(|e| panic!("static example: {e}"));
         }
         let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
             cases: 8,
@@ -10056,9 +10142,101 @@ mod tests {
                         Just(StopInside::SaveDebounce),
                         Just(StopInside::SyncDebounce)
                     ],
+                    any::<bool>(),
                 ),
-                |(commits, at)| stop_inside_case(commits, at).map_err(TestCaseError::fail),
+                |(commits, at, unreachable_peer)| {
+                    stop_inside_case(commits, at, unreachable_peer).map_err(TestCaseError::fail)
+                },
             )
             .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// A restart's kick-sync saves the snapshot before each try, so it is a
+    /// writer of the session. The lost keychain makes every try fail right
+    /// after its save. Example-based: the observable's input is this one
+    /// sequence; commit counts are drawn by the property above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn no_kick_sync_writes_after_stop_returns() {
+        let (first, _keychain, dir) = make_backend_with_keychain();
+        seed_block(&first, "root-a", None, "root-a").await;
+        seed_block(&first, "shared", Some("root-a"), "base").await;
+        let (_ticket, id) = share_and_ticket(&first, "block:shared").await;
+        first.remember_peer(&id, synthetic_peer().0).await;
+        first.stop_workers().await.unwrap();
+
+        let restarted = make_backend_at(dir.path(), test_credentials(test_keychain()));
+        assert_eq!(rehydrate_over(&restarted).await, 1);
+        assert!(
+            !restarted.kicks.lock().unwrap().is_empty(),
+            "the restart started no kick-sync, so the check below is vacuous"
+        );
+        restarted.stop_workers().await.unwrap();
+        let at_stop = restarted.snapshot_store().write_count();
+        let kicks = std::mem::take(&mut *restarted.kicks.lock().unwrap());
+        tokio::time::timeout(STOP_HANG, futures::future::join_all(kicks))
+            .await
+            .expect("a kick-sync never ended: hung");
+        let late = restarted.snapshot_store().write_count() - at_stop;
+        assert_eq!(late, 0, "a kick-sync wrote {late} snapshot(s) after stop returned");
+    }
+
+    /// The advertiser is a writer of the session too: each admission persists
+    /// the roster sidecar. After the stop no peer is admitted, and the port is
+    /// free for the next boot. The test holds the stopped backend, so only the
+    /// stop can close its endpoint. Example-based for the reason above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_stopped_backend_admits_no_peer_and_frees_its_port() {
+        let (first, keychain, dir) = make_backend_with_keychain();
+        let (peer, _peer_dir) = make_backend();
+        seed_block(&first, "root-a", None, "root-a").await;
+        seed_block(&first, "shared", Some("root-a"), "base").await;
+        seed_block(&peer, "root-b", None, "root-b").await;
+        let (ticket, id) = share_and_ticket(&first, "block:shared").await;
+        let preferred = first
+            .snapshot_store()
+            .load_port(&id)
+            .unwrap()
+            .expect("the share persisted its bound port");
+        let roster = RosterSidecar::path(first.snapshot_store().shares_dir(), &id);
+
+        first.stop_workers().await.unwrap();
+        let at_stop = std::fs::read(&roster).unwrap();
+        // A stopped backend refuses the dial; the oracle is the sidecar.
+        let _dialled = tokio::time::timeout(
+            STOP_HANG,
+            peer.accept_shared_subtree("block:root-b", ticket),
+        )
+        .await
+        .expect("the dial to the stopped backend never ended: hung");
+        let admissions = first.admissions.lock().unwrap().take();
+        tokio::time::timeout(
+            STOP_HANG,
+            futures::future::join_all(admissions.into_iter().flatten()),
+        )
+        .await
+        .expect("an admission callback never ended: hung");
+
+        let mut failures = Vec::new();
+        if std::fs::read(&roster).unwrap() != at_stop {
+            failures.push("the roster sidecar was written after stop returned".to_string());
+        }
+        let restarted = make_backend_at(dir.path(), test_credentials(keychain));
+        assert_eq!(rehydrate_over(&restarted).await, 1);
+        let bound = restarted
+            .advertiser_for_test()
+            .endpoint_for(&id)
+            .await
+            .expect("the restart advertises the share")
+            .bound_sockets();
+        if !bound.iter().any(|s| s.is_ipv4() && s.port() == preferred) {
+            failures.push(format!(
+                "the restart bound {bound:?}, not its preferred port {preferred}"
+            ));
+        }
+        restarted.stop_workers().await.unwrap();
+        peer.stop_workers().await.unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 }

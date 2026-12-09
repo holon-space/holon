@@ -184,6 +184,28 @@ fn session_vault(
         })
 }
 
+/// The share backend, when this session built one. It is provided only with
+/// the CRDT layer, and built on first use.
+fn built_share_backend(
+    injector: &fluxdi::Injector,
+) -> Result<Option<Arc<holon_loro::loro_share_backend::LoroShareBackend>>> {
+    match injector.try_resolve::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>() {
+        Ok(backend) => Ok(Some((*backend).clone())),
+        Err(e)
+            if matches!(
+                e.kind,
+                fluxdi::ErrorKind::ServiceNotProvided
+                    | fluxdi::ErrorKind::AsyncFactoryRequiresAsyncResolve
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "shutdown: the share backend failed to resolve: {e}"
+        )),
+    }
+}
+
 /// The tasks stop, then the store closes, then the vault is released.
 async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +215,17 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
         .resolve::<holon_api::lifecycle::SessionShutdown>()
         .shutdown(holon_api::lifecycle::DEFAULT_SHUTDOWN_TIMEOUT)
         .await?;
+
+    // Before the store closes: a share worker writes the share snapshot and
+    // projects into the store.
+    if let Some(shares) = built_share_backend(injector)? {
+        match teardown {
+            Teardown::Quit => shares.stop_workers().await,
+            #[cfg(all(feature = "crash-injection", not(target_arch = "wasm32")))]
+            Teardown::Kill => shares.kill_workers().await,
+        }
+        .map_err(|e| anyhow::anyhow!("shutdown: {e}"))?;
+    }
 
     // `LoroConfig` is registered exactly when the CRDT layer is on.
     if teardown == Teardown::Quit
