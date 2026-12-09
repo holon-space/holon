@@ -333,8 +333,10 @@ async fn fire_action(
     }
 
     info!(
-        "[action_watcher] executing {}.{} with params={params:?}",
-        parsed_action.entity, parsed_action.operation
+        "[action_watcher] executing {}.{} with param keys [{}]",
+        parsed_action.entity,
+        parsed_action.operation,
+        crate::api::param_keys_for_logs(&params)
     );
 
     // Duplicate-id create is a convergent upsert (Ok) in both providers, so a
@@ -444,6 +446,51 @@ mod tests {
     /// WP2 core: firing the same create rule for the same day twice yields the
     /// same deterministic id, so the second create upserts the same row — no
     /// duplicate. A different day is a different firing key, so a new block.
+    /// A rule action's log line names the param keys and never a value, also
+    /// for a marked op.
+    #[tokio::test]
+    async fn a_rule_action_on_a_marked_op_logs_no_param_value() {
+        use crate::core::operation_log::tests::secret_params::*;
+
+        let secret = "cred-c3ludGhldGljLXJ1bGU";
+        let drawn = [Drawn::Marked(secret.to_string())];
+        let provider = Arc::new(EchoProvider(vec![descriptor(MARKED_OP, &drawn)]));
+        let engine = create_test_engine_with_providers(":memory:".into(), |module| {
+            module.with_operation_provider(provider)
+        })
+        .await
+        .unwrap();
+        // The parser admits block ops only; the log line holds whatever op the
+        // watcher fires.
+        let mut parsed = parse_action_dsl(&format!("block.create(#{{p0: \"{secret}\"}})")).unwrap();
+        parsed.entity = ENTITY.to_string();
+        parsed.operation = MARKED_OP.to_string();
+
+        let (logs, guard) = capture_logs();
+        fire_action(
+            &engine,
+            engine.rule_status(),
+            &EntityName::new(&parsed.entity),
+            &parsed,
+            &RuleId::new("pairing::action::0"),
+            &StorageEntity::new(),
+        )
+        .await;
+        drop(guard);
+
+        let logs = logs.text();
+        assert!(
+            !holds(&logs, secret),
+            "the rule action's log line shows the value"
+        );
+        assert!(
+            logs.contains(&format!(
+                "executing {ENTITY}.{MARKED_OP} with param keys [p0]"
+            )),
+            "the rule action was not logged"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn fire_action_dedups_same_day_and_distinguishes_days() {
         let engine = block_engine().await;

@@ -356,19 +356,75 @@ impl OperationDispatcher {
         self.observers.push(observer);
     }
 
-    /// Notify all matching observers of an executed operation
+    /// Notify all matching observers of an executed operation. Observers see
+    /// it, and its inverse, with every secret param redacted by each
+    /// descriptor of its op. An op without a descriptor, or a reversible op
+    /// that a secret param touches, is an Err and reaches no observer.
     async fn notify_observers(
         &self,
         entity_name: &str,
         operation: &Operation,
         undo_action: &UndoAction,
-    ) {
+    ) -> Result<()> {
+        let catalog = self.catalog();
+        let not_written = |why: String| -> Box<dyn std::error::Error + Send + Sync> {
+            format!(
+                "{}.{} ran, but its operation log and undo entries were not written: {why}",
+                operation.entity_name, operation.op_name
+            )
+            .into()
+        };
+        let descriptors = |op: &Operation| -> Result<Vec<&OperationDescriptor>> {
+            let found: Vec<_> = catalog
+                .iter()
+                .filter(|d| d.entity_name == op.entity_name && d.name == op.op_name)
+                .collect();
+            if found.is_empty() {
+                return Err(not_written(format!(
+                    "{}.{} has no descriptor to redact its secret params by",
+                    op.entity_name, op.op_name
+                )));
+            }
+            Ok(found)
+        };
+        let redacted = |op: &Operation, by: &[&OperationDescriptor]| {
+            let mut op = op.clone();
+            for descriptor in by {
+                descriptor.redact_secrets(&mut op.params);
+            }
+            op
+        };
+        let forward = descriptors(operation)?;
+        let undo_action = match undo_action {
+            UndoAction::Undo(inverse) => {
+                let backward = descriptors(inverse)?;
+                // The undo journal stores the forward op and its inverse
+                // verbatim.
+                if forward
+                    .iter()
+                    .chain(&backward)
+                    .any(|d| d.has_secret_params())
+                {
+                    return Err(not_written(
+                        "an op with a secret param, or whose inverse has one, must declare \
+                         itself irreversible"
+                            .to_string(),
+                    ));
+                }
+                UndoAction::Undo(redacted(inverse, &backward))
+            }
+            other => other.clone(),
+        };
+        let operation = redacted(operation, &forward);
         for observer in &self.observers {
             let filter = observer.entity_filter();
             if filter == "*" || filter == entity_name {
-                observer.on_operation_executed(operation, undo_action).await;
+                observer
+                    .on_operation_executed(&operation, &undo_action)
+                    .await;
             }
         }
+        Ok(())
     }
 
     /// Check if a provider is registered for an entity type
@@ -2076,7 +2132,7 @@ impl OperationDispatcher {
                         &executed_operation,
                         &operation_result.undo,
                     )
-                    .await;
+                    .await?;
                 }
 
                 // Execute follow-up operations (e.g., editor_focus after
@@ -2712,6 +2768,16 @@ impl Module for OperationModule {
                 ddl_mutex,
             ));
             let mut dispatcher = OperationDispatcher::with_observers(providers, observers);
+            // A row logged before its op marked a param secret still holds it.
+            if let Some(store) = r
+                .optional_resolve_async::<crate::core::operation_log::OperationLogStore>()
+                .await
+            {
+                store
+                    .redact_stored_secrets(&dispatcher.catalog())
+                    .await
+                    .expect("Failed to redact secret params in the stored operation log");
+            }
             if let Some(store) = sync_token_store {
                 dispatcher.set_sync_token_store(store);
             }

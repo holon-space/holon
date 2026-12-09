@@ -224,7 +224,7 @@ where
     async fn accept_shared_subtree(
         &self,
         #[entity_ref("block")] parent_id: &str,
-        ticket: String,
+        ticket: holon_api::Secret<String>,
     ) -> Result<OperationResult>;
 
     /// Delete orphan snapshot files on disk — `shares/<id>.loro` (+ its
@@ -2693,7 +2693,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
     async fn accept_shared_subtree(
         &self,
         parent_id: &str,
-        ticket: String,
+        ticket: holon_api::Secret<String>,
     ) -> Result<OperationResult> {
         let parent_uri = EntityUri::parse(parent_id)
             .map_err(|e| err(format!("invalid parent URI {parent_id:?}: {e:#}")))?;
@@ -2710,7 +2710,9 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         // dial us back. Possession of the ticket is therefore still what grants
         // access — but it is now the only thing that does, and it is bounded by
         // the enrollment window, the peer cap, and revocation.
-        let t = Ticket::decode(&ticket).map_err(|e| err(format!("decode ticket: {e:#}")))?;
+        // The outer context only: the inner serde/base64 error can quote the
+        // ticket.
+        let t = Ticket::decode(ticket.expose()).map_err(|e| err(format!("decode ticket: {e}")))?;
         let identity = self.identity()?;
 
         // One placement per share on this device. A second accept names a
@@ -4253,10 +4255,59 @@ mod tests {
     async fn accept_rejects_malformed_ticket() {
         let (backend, _dir) = make_backend();
         let err = backend
-            .accept_shared_subtree("block:parent-uuid", "!!!not-a-ticket!!!".into())
+            .accept_shared_subtree(
+                "block:parent-uuid",
+                holon_api::Secret::new("!!!not-a-ticket!!!".into()),
+            )
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("decode ticket"));
+    }
+
+    async fn refused_ticket_text(wire: String) -> String {
+        let (backend, _dir) = make_backend();
+        let err = backend
+            .accept_shared_subtree("block:parent-uuid", holon_api::Secret::new(wire))
+            .await
+            .unwrap_err();
+        crate::device_pairing_op::error_chain(err.as_ref())
+    }
+
+    fn assert_ticket_unquoted(
+        wire: String,
+        cred: &str,
+    ) -> std::result::Result<(), proptest::test_runner::TestCaseError> {
+        let text = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(refused_ticket_text(wire.clone()));
+        proptest::prop_assert!(text.contains("decode ticket: "), "the param is not named");
+        proptest::prop_assert!(
+            !text.contains(cred) && !text.contains(&wire),
+            "the refusal quotes the ticket"
+        );
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        /// A refused ticket is named by its param and the kind of fault; no
+        /// error in the chain quotes it.
+        #[test]
+        fn a_malformed_ticket_is_refused_without_quoting_it(
+            (wire, cred) in crate::device_pairing_op::malformed_secret()
+        ) {
+            assert_ticket_unquoted(wire, &cred)?;
+        }
+    }
+
+    #[test]
+    fn a_malformed_ticket_is_refused_without_quoting_it_fixed_cases() {
+        let cred = "cred-fixedmistypedversion";
+        assert_ticket_unquoted(crate::device_pairing_op::malformed_wire(cred, 1), cred).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4265,7 +4316,7 @@ mod tests {
         // a well-formed `block:` URI for the parent. Hit the scheme gate.
         let (backend, _dir) = make_backend();
         let err = backend
-            .accept_shared_subtree("file:something", "ignored".into())
+            .accept_shared_subtree("file:something", holon_api::Secret::new("ignored".into()))
             .await
             .unwrap_err();
         assert!(
@@ -4467,7 +4518,7 @@ mod tests {
         };
         let ticket = ticket_json["ticket"].as_str().unwrap().to_string();
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -4529,7 +4580,7 @@ mod tests {
         let ticket = ticket_json["ticket"].as_str().unwrap().to_string();
 
         let accept_response = backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         assert!(accept_response.response.is_some());
@@ -4605,7 +4656,7 @@ mod tests {
             serde_json::from_value(ticket_json["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -4716,7 +4767,7 @@ mod tests {
             serde_json::from_value(ticket_json["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -4826,7 +4877,7 @@ mod tests {
             serde_json::from_value(ticket_json["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -5631,7 +5682,7 @@ mod tests {
 
         let (ticket, shared_tree_id) = share_and_ticket(&backend_a, "block:shared").await;
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5688,7 +5739,7 @@ mod tests {
 
         let (ticket, shared_tree_id) = share_and_ticket(&backend_a, "block:shared").await;
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5752,7 +5803,7 @@ mod tests {
 
         let (ticket, shared_tree_id) = share_and_ticket(&backend_a, "block:shared").await;
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5990,7 +6041,7 @@ mod tests {
 
         let (ticket, shared_tree_id) = share_and_ticket(&backend_a, "block:shared").await;
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -6079,7 +6130,7 @@ mod tests {
             serde_json::from_value(j["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -6143,7 +6194,7 @@ mod tests {
             serde_json::from_value(j["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -6286,7 +6337,7 @@ mod tests {
             serde_json::from_value(j["shared_tree_id"].clone()).unwrap();
 
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -7356,7 +7407,7 @@ mod tests {
             o => panic!("unexpected: {o:?}"),
         };
         backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
 
@@ -7453,7 +7504,7 @@ mod tests {
             serde_json::from_value(tj["shared_tree_id"].clone()).unwrap();
 
         let accept_resp = backend_b
-            .accept_shared_subtree("block:root-b", ticket.clone())
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket.clone()))
             .await
             .unwrap();
         let mount_id = match accept_resp.response.unwrap() {
@@ -7491,7 +7542,7 @@ mod tests {
         );
 
         let refusal = backend_b
-            .accept_shared_subtree("block:shelf-b", ticket)
+            .accept_shared_subtree("block:shelf-b", holon_api::Secret::new(ticket))
             .await
             .expect_err("a second accept of a mounted share must be refused");
         assert!(
@@ -7605,7 +7656,10 @@ mod tests {
             let fixture = Self::shared().await;
             fixture
                 .b
-                .accept_shared_subtree("block:root-b", fixture.ticket.clone())
+                .accept_shared_subtree(
+                    "block:root-b",
+                    holon_api::Secret::new(fixture.ticket.clone()),
+                )
                 .await
                 .unwrap();
             fixture
@@ -7888,7 +7942,7 @@ mod tests {
         let accepted = response_json(
             b.accept_shared_subtree(
                 &format!("block:{accept_parent}"),
-                shared["ticket"].as_str().expect("ticket").to_string(),
+                holon_api::Secret::new(shared["ticket"].as_str().expect("ticket").to_string()),
             )
             .await
             .map_err(|e| format!("accept: {e:#}"))?,
@@ -8012,7 +8066,7 @@ mod tests {
             let barrier = barrier.clone();
             tokio::spawn(async move {
                 barrier.wait().await;
-                b.accept_shared_subtree(parent, ticket)
+                b.accept_shared_subtree(parent, holon_api::Secret::new(ticket))
                     .await
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}"))
@@ -8076,7 +8130,10 @@ mod tests {
 
         let refused = fixture
             .b
-            .accept_shared_subtree("block:root-b", fixture.ticket.clone())
+            .accept_shared_subtree(
+                "block:root-b",
+                holon_api::Secret::new(fixture.ticket.clone()),
+            )
             .await
             .map(|_| ())
             .expect_err("a share with no kind record is not placed");
@@ -8677,7 +8734,7 @@ mod tests {
         seed_page(&b, "root-b", None, "Root B").await;
         seed_page(&b, "shelf-b", Some("root-b"), "Shelf under root B").await;
         let (ticket, stid) = share_and_ticket(&a, "block:shared-block").await;
-        b.accept_shared_subtree("block:shelf-b", ticket)
+        b.accept_shared_subtree("block:shelf-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         let container = mount_id_on(&b, &stid).await;
@@ -8945,7 +9002,10 @@ mod tests {
 
         let accepted = fixture
             .b
-            .accept_shared_subtree("block:root-b", fixture.ticket.clone())
+            .accept_shared_subtree(
+                "block:root-b",
+                holon_api::Secret::new(fixture.ticket.clone()),
+            )
             .await
             .unwrap();
         assert_eq!(rows(&accepted), row(&Value::Null, &stid));
@@ -9125,7 +9185,7 @@ mod tests {
         };
 
         let accept_resp = backend_b
-            .accept_shared_subtree("block:root-b", ticket)
+            .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         let mount_id = match accept_resp.response.unwrap() {
@@ -9211,7 +9271,7 @@ mod tests {
         };
 
         let accept_resp = backend_b
-            .accept_shared_subtree("block:host-b", ticket)
+            .accept_shared_subtree("block:host-b", holon_api::Secret::new(ticket))
             .await
             .unwrap();
         let mount_id = match accept_resp.response.unwrap() {
@@ -9303,7 +9363,7 @@ mod tests {
             let backend = backend.clone();
             async move {
                 let resp = backend
-                    .accept_shared_subtree("block:host-b", ticket)
+                    .accept_shared_subtree("block:host-b", holon_api::Secret::new(ticket))
                     .await
                     .unwrap();
                 match resp.response.unwrap() {
@@ -9731,7 +9791,7 @@ mod tests {
         let ticket = j["ticket"].as_str().unwrap().to_string();
 
         let refused = b
-            .accept_shared_subtree("block:bx1", ticket)
+            .accept_shared_subtree("block:bx1", holon_api::Secret::new(ticket))
             .await
             .expect_err("accepting under a block inside a share must be refused");
         assert_eq!(

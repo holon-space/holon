@@ -997,7 +997,7 @@ mod tests {
             let ticket = j["ticket"].as_str().unwrap().to_string();
             let shared_tree_id = j["shared_tree_id"].as_str().unwrap().to_string();
             let accept_resp = b
-                .accept_shared_subtree("block:root-b", ticket)
+                .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
                 .await
                 .unwrap();
             assert!(accept_resp.response.is_some());
@@ -1639,7 +1639,7 @@ mod tests {
                 };
                 let ticket = j["ticket"].as_str().unwrap().to_string();
                 let stid = j["shared_tree_id"].as_str().unwrap().to_string();
-                b.accept_shared_subtree("block:root-b", ticket)
+                b.accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
                     .await
                     .unwrap();
 

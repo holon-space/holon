@@ -18,6 +18,7 @@ use holon_api::OperationParam;
 use holon_api::ParamEntry;
 use holon_api::ParamEntryKind;
 use holon_api::ParamRole;
+use holon_api::Secret;
 use holon_api::StorageEntity;
 use holon_api::TypeHint;
 use holon_api::Value;
@@ -67,6 +68,7 @@ struct Declared {
     entry: ParamEntryKind,
     role: ParamRole,
     type_hint: TypeHint,
+    secret: bool,
 }
 
 fn of<T: ParamEntry + ?Sized>() -> Declared {
@@ -74,6 +76,7 @@ fn of<T: ParamEntry + ?Sized>() -> Declared {
         entry: T::entry(),
         role: T::role(),
         type_hint: T::type_hint(ENTITY),
+        secret: T::secret(),
     }
 }
 
@@ -127,9 +130,9 @@ fn declared_type(op: &str, param: &str) -> Option<Declared> {
         ("share_subtree" | "unshare", "id") => of::<str>(),
         ("share_subtree", "retention") => of::<Retention>(),
         ("accept_shared_subtree", "parent_id") => of::<str>(),
-        ("accept_shared_subtree", "ticket") => of::<String>(),
+        ("accept_shared_subtree", "ticket") => of::<Secret<String>>(),
         ("pair_offer", "capability") => of::<String>(),
-        ("pair_with_owner", "invite") => of::<String>(),
+        ("pair_with_owner", "invite") => of::<Secret<String>>(),
         _ => return None,
     })
 }
@@ -185,6 +188,23 @@ fn every_macro_parameter_takes_entry_and_role_from_its_declared_type() {
                 declared.role.clone()
             };
             assert_eq!(param.role, role, "{}.{}: role", op.name, param.name);
+            assert_eq!(
+                param.secret, declared.secret,
+                "{}.{}: secret",
+                op.name, param.name
+            );
+            // An unmarked param serializes as it did before the mark existed:
+            // every frontend digest of a descriptor stays the same.
+            let json = serde_json::to_value(param).expect("serialize OperationParam");
+            assert_eq!(
+                json.get("secret").is_some(),
+                param.secret,
+                "{}.{}: a `secret` key in {json}",
+                op.name,
+                param.name
+            );
+            let back: OperationParam = serde_json::from_value(json).expect("deserialize");
+            assert_eq!(&back, param, "{}.{}: serde round trip", op.name, param.name);
             if matches!(declared.entry, ParamEntryKind::Choice { .. }) {
                 assert_eq!(
                     param.type_hint, declared.type_hint,
@@ -204,6 +224,10 @@ fn every_macro_parameter_takes_entry_and_role_from_its_declared_type() {
     assert!(
         seen.iter().any(|(op, _)| op == "share_subtree"),
         "the share ops are part of the drawn catalog"
+    );
+    assert!(
+        catalog.iter().flat_map(params).any(|p| p.secret),
+        "the catalog holds a marked param"
     );
 }
 

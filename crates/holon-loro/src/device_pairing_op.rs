@@ -498,7 +498,7 @@ where
     /// not refused: its global documents are archived and their content is
     /// re-imported into the adopted store.
     #[holon_macros::affects("parent_id")]
-    async fn pair_with_owner(&self, invite: String) -> Result<OperationResult>;
+    async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult>;
 
     /// Re-attempt the re-import a boot deferred, and clear the marker when it
     /// completes. The action behind the deferred-re-import banner: it is worth
@@ -1357,9 +1357,12 @@ impl DevicePairingOperations<()> for DevicePairing {
         }
     }
 
-    async fn pair_with_owner(&self, invite: String) -> Result<OperationResult> {
+    async fn pair_with_owner(&self, invite: holon_api::Secret<String>) -> Result<OperationResult> {
         self.identity()?;
-        let invite = PairingInvite::decode(&invite)?;
+        // The outer context names the error kind; the inner serde/base64 error
+        // can quote the input.
+        let invite =
+            PairingInvite::decode(invite.expose()).map_err(|e| anyhow::anyhow!("invite: {e}"))?;
         self.refuse_unpairable(&invite).await?;
 
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
@@ -1468,6 +1471,35 @@ impl OperationProvider for DevicePairing {
         __operations_device_pairing_operations::dispatch_operation::<_, ()>(self, op_name, &params)
             .await
     }
+}
+
+/// A wire value the decoder refuses, and the credential inside it: as raw
+/// text, or as a JSON string that serde would quote in its error.
+#[cfg(test)]
+pub(crate) fn malformed_secret() -> impl proptest::strategy::Strategy<Value = (String, String)> {
+    use proptest::prelude::*;
+    ("cred-[A-Za-z0-9]{12,40}", 0..3usize)
+        .prop_map(|(cred, shape)| (malformed_wire(&cred, shape), cred))
+}
+
+#[cfg(test)]
+pub(crate) fn malformed_wire(cred: &str, shape: usize) -> String {
+    match shape {
+        0 => format!("!{cred}"),
+        1 => URL_SAFE_NO_PAD.encode(format!(r#"{{"v":"{cred}"}}"#)),
+        _ => URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"v":1,"capability":"{cred}","containers":[]}}"#
+        )),
+    }
+}
+
+/// An error and every source under it, as a `{:#}` report would print them.
+#[cfg(test)]
+pub(crate) fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(e), |e| e.source())
+        .map(|e| format!("{e} / {e:?}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 #[cfg(test)]
@@ -1874,5 +1906,62 @@ mod tests {
         };
         let msg = refusal.to_string();
         assert!(msg.contains("tree-a") && msg.contains("tree-b"), "{msg}");
+    }
+
+    fn current_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn refused_invite_text(wire: String) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = std::sync::Arc::new(ConditionBus::new());
+        let pairing = DevicePairing::new(
+            LoroDocumentStore::new(dir.path().to_path_buf()),
+            IdentitySlot::with_identity(ShareIdentity::new(
+                iroh::SecretKey::generate(),
+                bus.clone(),
+            )),
+            std::sync::Arc::new(|| -> futures::future::BoxFuture<'static, _> {
+                panic!("a refused invite reached the re-import")
+            }),
+            std::sync::Arc::new(|| -> futures::future::BoxFuture<'static, _> {
+                panic!("a refused invite reached the projection")
+            }),
+            std::sync::Arc::new(|| Box::pin(async { None })),
+            bus,
+        );
+        let err = pairing
+            .pair_with_owner(holon_api::Secret::new(wire))
+            .await
+            .expect_err("a malformed invite is refused");
+        error_chain(err.as_ref())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        /// A refused invite is named by its param and the kind of fault; no
+        /// error in the chain quotes it.
+        #[test]
+        fn a_malformed_invite_is_refused_without_quoting_it((wire, cred) in malformed_secret()) {
+            let text = current_thread().block_on(refused_invite_text(wire.clone()));
+            proptest::prop_assert!(text.contains("invite: "), "the param is not named: {}", text.len());
+            proptest::prop_assert!(!text.contains(&cred) && !text.contains(&wire), "the refusal quotes the invite");
+        }
+    }
+
+    #[test]
+    fn a_malformed_invite_is_refused_without_quoting_it_fixed_cases() {
+        let cred = "cred-fixedmistypedversion";
+        let wire = malformed_wire(cred, 1);
+        let text = current_thread().block_on(refused_invite_text(wire.clone()));
+        assert!(text.contains("invite: "));
+        assert!(
+            !text.contains(cred) && !text.contains(&wire),
+            "the refusal quotes the invite"
+        );
     }
 }

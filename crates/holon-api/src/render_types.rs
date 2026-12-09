@@ -456,6 +456,24 @@ pub struct OperationDescriptor {
 // vanishes from (or leaks into) the slash menu.
 
 impl OperationDescriptor {
+    /// Replace the value of every [`OperationParam::secret`] parameter present
+    /// in `params` with [`crate::REDACTED`].
+    pub fn redact_secrets(&self, params: &mut HashMap<String, Value>) {
+        let secret = self.required_params.iter().chain(&self.optional_params);
+        for param in secret.filter(|p| p.secret) {
+            if let Some(value) = params.get_mut(&param.name) {
+                *value = Value::String(crate::REDACTED.to_string());
+            }
+        }
+    }
+
+    pub fn has_secret_params(&self) -> bool {
+        self.required_params
+            .iter()
+            .chain(&self.optional_params)
+            .any(|p| p.secret)
+    }
+
     /// Convert to an OperationWiring with default widget type.
     pub fn to_default_wiring(self) -> OperationWiring {
         OperationWiring {
@@ -656,6 +674,10 @@ pub struct OperationParam {
     pub description: String, // "Whether task is completed"
     pub entry: ParamEntryKind,
     pub role: ParamRole,
+    /// Set from the parameter's Rust type ([`crate::Secret`]), never by hand:
+    /// the operation log stores [`crate::REDACTED`] in place of its value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
 }
 
 impl OperationParam {
@@ -674,6 +696,7 @@ impl OperationParam {
             name,
             type_hint,
             description: description.into(),
+            secret: false,
         }
     }
 
@@ -696,6 +719,7 @@ impl OperationParam {
             description: String::new(),
             entry,
             role: ParamRole::by_name(name, T::role()),
+            secret: T::secret(),
         }
     }
 }
@@ -777,6 +801,11 @@ pub trait ParamEntry {
     fn role() -> ParamRole;
     /// The hint of a parameter of this type in a descriptor of `entity_name`.
     fn type_hint(entity_name: &str) -> TypeHint;
+    /// Whether a value of this type is a credential the operation log must
+    /// not store.
+    fn secret() -> bool {
+        false
+    }
 }
 
 /// A parameter type the operation boundary parses from its wire value.

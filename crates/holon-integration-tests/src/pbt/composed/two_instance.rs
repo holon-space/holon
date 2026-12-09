@@ -191,6 +191,49 @@ impl TwoInstanceHandle {
         &self.clock
     }
 
+    /// Panics when a row of either side's `operation` log holds `secret`, raw
+    /// or JSON-escaped, in its `operation` or its `inverse` column. The message
+    /// names the rows, never the secret.
+    pub async fn assert_no_logged_operation_holds(&self, secret: &str, what: &str) {
+        assert!(!secret.is_empty(), "the {what} to look for is empty");
+        let quoted = serde_json::to_string(secret).expect("a string serializes to JSON");
+        let escaped = &quoted[1..quoted.len() - 1];
+        let mut leaks = Vec::new();
+        for (side, handle) in [("owner", &self.owner), ("receiver", &self.receiver)] {
+            let rows = handle
+                .engine()
+                .unwrap_or_else(|| panic!("the {side} instance has no backend engine"))
+                .db_handle()
+                .query(
+                    "SELECT id, op_name, operation, inverse FROM operation",
+                    std::collections::HashMap::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("reading the {side} operation log failed: {e}"));
+            for row in &rows {
+                let id = row.get("id").and_then(|v| v.as_i64());
+                let op = row.get("op_name").and_then(|v| v.as_string());
+                for column in ["operation", "inverse"] {
+                    let text = match row.get(column) {
+                        Some(holon_api::Value::String(text)) => text.as_str(),
+                        None | Some(holon_api::Value::Null) if column == "inverse" => continue,
+                        other => panic!(
+                            "{side} operation row {id:?} has a non-text {column} column: {other:?}"
+                        ),
+                    };
+                    if text.contains(secret) || text.contains(escaped) {
+                        leaks.push(format!("{side} row {id:?} ({op:?}).{column}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "the {what} ({} chars) is stored verbatim in the operation log: {leaks:?}",
+            secret.len()
+        );
+    }
+
     /// The directory one side's global Loro snapshot lives in.
     ///
     /// The pre-pair archive (D78.d) is a subdirectory of this, so an oracle
@@ -667,16 +710,18 @@ impl SutTwoInstance for TwoInstanceHandle {
             "parent_id".into(),
             holon_api::Value::String(receiver_parent.to_string()),
         );
-        accept.insert("ticket".into(), holon_api::Value::String(ticket));
-        dispatch_op(
+        accept.insert("ticket".into(), holon_api::Value::String(ticket.clone()));
+        let accepted = dispatch_op(
             &self.receiver,
             "receiver",
             "tree",
             "accept_shared_subtree",
             accept,
         )
-        .await
-        .unwrap_or_else(|e| {
+        .await;
+        self.assert_no_logged_operation_holds(&ticket, "share ticket")
+            .await;
+        accepted.unwrap_or_else(|e| {
             panic!(
                 "the receiver refused to accept the share of {page} under {receiver_parent}: {e:#}"
             )

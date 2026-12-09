@@ -77,6 +77,7 @@ pub mod render_requirements;
 pub mod render_types;
 pub mod repository;
 pub mod row_source;
+pub mod secret;
 pub mod share_props;
 pub mod sharing;
 pub mod spawner;
@@ -358,6 +359,8 @@ pub use render_types::{
     RenderableItem, RowProfile, RowTemplate, SurfaceSet, TargetScope, Trigger, TypeHint, ViewSpec,
     extract_widget_names, input_type_name_of,
 };
+pub use secret::REDACTED;
+pub use secret::Secret;
 // Re-export streaming types
 pub use streaming::{
     Batch, BatchMapChange, BatchMapChangeWithMetadata, BatchMetadata, BatchTraceContext,

@@ -1657,9 +1657,11 @@ async fn pairing_response(
         "invite".into(),
         holon_api::Value::String(invite.to_string()),
     );
-    let outcome = dispatch_pairing_op(handle.receiver(), "receiver", PAIR_ACCEPT_OP, params)
-        .await
-        .map_err(|e| format!("`{PAIR_ACCEPT_OP}` failed: {e:#}"))?;
+    let outcome = dispatch_pairing_op(handle.receiver(), "receiver", PAIR_ACCEPT_OP, params).await;
+    handle
+        .assert_no_logged_operation_holds(invite, "pairing invite")
+        .await;
+    let outcome = outcome.map_err(|e| format!("`{PAIR_ACCEPT_OP}` failed: {e:#}"))?;
     let text = outcome
         .response
         .as_ref()
@@ -2010,25 +2012,29 @@ async fn mount_the_owners_subtree_on_the_receiver(
         "parent_id".into(),
         holon_api::Value::String(receiver_day_block(handle).await.to_string()),
     );
-    accept.insert("ticket".into(), holon_api::Value::String(ticket));
-    dispatch_tree_op(
+    accept.insert("ticket".into(), holon_api::Value::String(ticket.clone()));
+    let accepted = dispatch_tree_op(
         handle.receiver(),
         "receiver",
         "accept_shared_subtree",
         accept,
     )
-    .await
-    .expect("accept_shared_subtree")
-    .response
-    .and_then(|v| v.as_string().map(str::to_string))
-    .map(|json| {
-        serde_json::from_str::<serde_json::Value>(&json)
-            .expect("accept_shared_subtree's response is JSON")["handle"]
-            .as_str()
-            .expect("accept_shared_subtree's response carries the share's handle")
-            .to_string()
-    })
-    .expect("accept_shared_subtree returns the share's handle")
+    .await;
+    handle
+        .assert_no_logged_operation_holds(&ticket, "share ticket")
+        .await;
+    accepted
+        .expect("accept_shared_subtree")
+        .response
+        .and_then(|v| v.as_string().map(str::to_string))
+        .map(|json| {
+            serde_json::from_str::<serde_json::Value>(&json)
+                .expect("accept_shared_subtree's response is JSON")["handle"]
+                .as_str()
+                .expect("accept_shared_subtree's response carries the share's handle")
+                .to_string()
+        })
+        .expect("accept_shared_subtree returns the share's handle")
 }
 
 async fn dispatch_tree_op(

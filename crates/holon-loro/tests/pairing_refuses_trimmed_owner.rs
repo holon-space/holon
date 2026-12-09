@@ -111,7 +111,7 @@ async fn pairing_with_a_trimmed_owner_fails_visibly_and_changes_nothing() -> Res
 
     let refused = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        joiner.pair_with_owner(invite),
+        joiner.pair_with_owner(holon_api::Secret::new(invite)),
     )
     .await?;
     let error = match refused {
@@ -189,7 +189,7 @@ async fn joining_with_this_devices_own_invite_is_refused_by_name() -> Result<()>
 
         let joined = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            device.pair_with_owner(invite),
+            device.pair_with_owner(holon_api::Secret::new(invite)),
         )
         .await?;
         let error = match joined {

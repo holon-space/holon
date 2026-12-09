@@ -298,7 +298,7 @@ async fn accepting_a_shared_page_puts_it_in_the_sidebar() {
     // "Shared with me" root — which `accept_shared_subtree` projects first.
     seed_page(&b, "root-b", "Root B", &[]).await;
     let accept = b
-        .accept_shared_subtree("block:root-b", ticket)
+        .accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket))
         .await
         .expect("accept_shared_subtree");
     let accept_json: JsonValue = match accept.response.expect("accept response") {

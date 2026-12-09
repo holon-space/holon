@@ -37,6 +37,12 @@ use tracing_subscriber::util::SubscriberInitExt;
 const HOLON_LOG_ENV: &str = "HOLON_LOG";
 const DEFAULT_FILTER: &str = "holon_gpui=info,holon=info,holon_tui=info";
 const LATENCY_TARGET: &str = "holon_latency";
+/// rmcp modules that print whole MCP messages, tool arguments and results
+/// included, below `warn`: an op's secret params would reach the log.
+const MESSAGE_PRINTING_TARGETS: [&str; 2] = [
+    "rmcp::service",
+    "rmcp::transport::streamable_http_server::tower",
+];
 
 /// Initialize tracing from `HOLON_LOG` env var.
 ///
@@ -71,7 +77,8 @@ fn env_filter() -> EnvFilter {
 }
 
 /// The single filter-building entry point: `RUST_LOG` when set, else
-/// `default_spec`, always with the `holon_latency` directive applied.
+/// `default_spec`, always with the `holon_latency` directive applied and the
+/// [`MESSAGE_PRINTING_TARGETS`] held at `warn`.
 ///
 /// Every subscriber in the workspace must go through this — a self-built
 /// `EnvFilter` inherits none of the above and floods its output with the INFO
@@ -89,13 +96,18 @@ pub fn env_filter_with_default(default_spec: &str) -> EnvFilter {
 }
 
 fn filter_spec(base: &str, latency_on: bool) -> String {
+    // Appended last: a later directive for the same target replaces an
+    // earlier one, so no `RUST_LOG` target directive lowers these.
+    let forced = MESSAGE_PRINTING_TARGETS
+        .map(|t| format!("{t}=warn"))
+        .join(",");
     if names_latency_target(base) {
-        return base.to_string();
+        return format!("{base},{forced}");
     }
     // `warn` rather than `off`: the target also carries fail-loud disclosures
     // (`stage=e2e_expired`), which must stay visible without the opt-in.
     let level = if latency_on { "info" } else { "warn" };
-    format!("{base},{LATENCY_TARGET}={level}")
+    format!("{base},{LATENCY_TARGET}={level},{forced}")
 }
 
 /// Whether `spec` already carries a directive FOR the target — a per-directive
@@ -450,8 +462,7 @@ mod tests {
     #[test]
     fn explicit_rust_log_directive_wins() {
         let base = "warn,holon_latency=info";
-        assert_eq!(filter_spec(base, false), base);
-        let passed = targets_passing(base, &["holon_latency"]);
+        let passed = targets_passing(&filter_spec(base, false), &["holon_latency"]);
         assert_eq!(passed, vec!["holon_latency".to_string()]);
     }
 
@@ -462,7 +473,101 @@ mod tests {
     fn a_mere_mention_of_the_target_is_not_a_directive() {
         for base in ["info[holon_latency]=debug", "holon_latency_probe=debug"] {
             let spec = filter_spec(base, false);
-            assert!(spec.ends_with("holon_latency=warn"), "spec: {spec}");
+            assert!(spec.contains(",holon_latency=warn,"), "spec: {spec}");
+        }
+    }
+
+    /// Every probe event that `spec` lets through, as `target@level`.
+    fn rmcp_events_passing(spec: &str) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Leveled(Arc<Mutex<Vec<String>>>);
+        impl<S: Subscriber> Layer<S> for Leveled {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                let meta = event.metadata();
+                self.0.lock().expect("seen lock").push(format!(
+                    "{}@{}",
+                    meta.target(),
+                    meta.level()
+                ));
+            }
+        }
+        let seen = Leveled::default();
+        let subscriber =
+            tracing_subscriber::registry().with(seen.clone().with_filter(EnvFilter::new(spec)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "rmcp::service", "x");
+            tracing::info!(target: "rmcp::service", "x");
+            tracing::warn!(target: "rmcp::service", "x");
+            tracing::debug!(target: "rmcp::transport::streamable_http_server::tower", "x");
+            tracing::info!(target: "rmcp::transport::streamable_http_server::tower", "x");
+            tracing::warn!(target: "rmcp::transport::streamable_http_server::tower", "x");
+            tracing::debug!(target: "rmcp::handler::server", "x");
+        });
+        let out = seen.0.lock().expect("seen lock").clone();
+        out
+    }
+
+    /// Under any `RUST_LOG`, the two message-printing rmcp modules print
+    /// `warn` and nothing below it; every other rmcp target follows
+    /// `RUST_LOG` alone.
+    fn rmcp_case(
+        rust_log: &str,
+        latency_on: bool,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let spec = filter_spec(rust_log, latency_on);
+        let passed = rmcp_events_passing(&spec);
+        for target in super::MESSAGE_PRINTING_TARGETS {
+            for level in ["DEBUG", "INFO"] {
+                let event = format!("{target}@{level}");
+                proptest::prop_assert!(!passed.contains(&event), "{event} passes {spec}");
+            }
+            let warn = format!("{target}@WARN");
+            proptest::prop_assert!(passed.contains(&warn), "{warn} is dropped by {spec}");
+        }
+        let other = "rmcp::handler::server@DEBUG".to_string();
+        proptest::prop_assert_eq!(
+            passed.contains(&other),
+            rmcp_events_passing(rust_log).contains(&other),
+            "spec: {}",
+            spec
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn message_printing_rmcp_targets_stay_at_warn_fixed_cases() {
+        for rust_log in ["debug", "rmcp=trace"] {
+            rmcp_case(rust_log, false).unwrap();
+        }
+    }
+
+    fn rust_log() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let level = prop::sample::select(vec!["trace", "debug", "info", "warn", "error", "off"]);
+        let target = prop::sample::select(vec![
+            "",
+            "rmcp",
+            "rmcp::service",
+            "rmcp::transport",
+            "rmcp::transport::streamable_http_server::tower",
+            "rmcp::handler",
+            "holon",
+            "holon_latency",
+        ]);
+        let directive = (target, level).prop_map(|(target, level)| match target {
+            "" => level.to_string(),
+            target => format!("{target}={level}"),
+        });
+        prop::collection::vec(directive, 1..5).prop_map(|d| d.join(","))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn message_printing_rmcp_targets_stay_at_warn(
+            rust_log in rust_log(),
+            latency_on in proptest::prelude::any::<bool>(),
+        ) {
+            rmcp_case(&rust_log, latency_on)?;
         }
     }
 }
