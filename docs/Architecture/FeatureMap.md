@@ -367,6 +367,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `crash-restore-window-not-disclosed`
 - `create-sql-read-repeat-budget`
 - `cut-paste-duplicate-block-id`
+- `decision-plain-text-properties-line-unencodable`
 - `deletebackward-sql-reads-budget`
 - `deleted-file-recreated-by-stale-page-mirror`
 - `deleted-page-rewritten-from-stale-page-mirror-pin`
