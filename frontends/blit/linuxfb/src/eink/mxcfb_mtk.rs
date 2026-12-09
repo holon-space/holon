@@ -112,7 +112,14 @@ impl Refresh {
     fn set_fast_mode(&self, on: bool) -> Result<(), Error> {
         let flags: u32 = UPDATE_FLAGS_FAST_MODE | if on { UPDATE_FLAGS_MODE_FAST_FLAG } else { 0 };
         // safety: the ioctl reads one u32
-        if unsafe { libc::ioctl(self.file.as_raw_fd(), MXCFB_SET_UPDATE_FLAGS_MTK as _, &flags) } < 0 {
+        if unsafe {
+            libc::ioctl(
+                self.file.as_raw_fd(),
+                MXCFB_SET_UPDATE_FLAGS_MTK as _,
+                &flags,
+            )
+        } < 0
+        {
             return Err(Error::os(&self.path, "set the MTK fast mode of"));
         }
         Ok(())
@@ -143,7 +150,11 @@ impl Refresh {
                 height,
             },
             waveform_mode: waveform.to_mtk(),
-            update_mode: if flashing { UPDATE_MODE_FULL } else { UPDATE_MODE_PARTIAL },
+            update_mode: if flashing {
+                UPDATE_MODE_FULL
+            } else {
+                UPDATE_MODE_PARTIAL
+            },
             update_marker: self.marker,
             temp: TEMP_USE_AMBIENT,
             ..MxcfbUpdateDataMtk::default()

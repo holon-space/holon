@@ -1,18 +1,38 @@
-use std::{
-    borrow::Cow,
-    fs,
-    hash::{Hash, Hasher},
-    ops::Range,
-    path::Path,
-};
+use std::borrow::Cow;
+use std::fs;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::ops::Range;
+use std::path::Path;
 
-use blit::{Fit, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, Scratch, ScratchBuffer};
-use blit_gui::text::{
-    GlyphFormat, GlyphImage, GlyphKey, GlyphMetrics, HorizontalAlign, LineHeight, PositionedGlyph, Span, TextOptions,
-    TextOverflow, TextRequest, TextRun, TextStyle, TextSystem, TextWrap, VerticalAlign,
-};
+use blit::Fit;
+use blit::LogicalPoint;
+use blit::LogicalRect;
+use blit::LogicalSize;
+use blit::PhysicalPoint;
+use blit::Scratch;
+use blit::ScratchBuffer;
+use blit_gui::text::GlyphFormat;
+use blit_gui::text::GlyphImage;
+use blit_gui::text::GlyphKey;
+use blit_gui::text::GlyphMetrics;
+use blit_gui::text::HorizontalAlign;
+use blit_gui::text::LineHeight;
+use blit_gui::text::PositionedGlyph;
+use blit_gui::text::Span;
+use blit_gui::text::TextOptions;
+use blit_gui::text::TextOverflow;
+use blit_gui::text::TextRequest;
+use blit_gui::text::TextRun;
+use blit_gui::text::TextStyle;
+use blit_gui::text::TextSystem;
+use blit_gui::text::TextWrap;
+use blit_gui::text::VerticalAlign;
+use blit_util::cache::DeferredCache;
+use blit_util::cache::Equivalent;
+use blit_util::cache::Scale;
+
 use crate::Error;
-use blit_util::cache::{DeferredCache, Equivalent, Scale};
 
 const RUN_CACHE_BYTES: usize = 256 * 1024;
 
@@ -40,7 +60,7 @@ fn load_face(path: &Path) -> Result<fontdue::Font, Error> {
 }
 
 impl TextSystem for FontdueText {
-    fn rich_text(&mut self, text: &str, _spans: &[Span<'_>], style: TextStyle) -> TextRun {
+    fn rich_text(&mut self, text: &str, _: &[Span<'_>], style: TextStyle) -> TextRun {
         let query = RunKey {
             text,
             size: style.size,
@@ -61,7 +81,12 @@ impl TextSystem for FontdueText {
         TextRun(self.runs.handle(index))
     }
 
-    fn measure(&mut self, text: TextRun, max_width: Option<f32>, options: TextOptions) -> Fit<LogicalSize> {
+    fn measure(
+        &mut self,
+        text: TextRun,
+        max_width: Option<f32>,
+        options: TextOptions,
+    ) -> Fit<LogicalSize> {
         let Some(index) = self.runs.index(text.0) else {
             return Fit::exact(LogicalSize::new(0.0, 0.0));
         };
@@ -250,7 +275,11 @@ impl FontdueText {
                             line_start += 1;
                         }
                         last_break = None;
-                        w = Self::measure_str(face, &raw[line_start..idx + ch.len_utf8()], run.size);
+                        w = Self::measure_str(
+                            face,
+                            &raw[line_start..idx + ch.len_utf8()],
+                            run.size,
+                        );
                     } else {
                         w += adv;
                     }
@@ -284,7 +313,11 @@ impl FontdueText {
                     width = w + ellipsis_w;
                     ellipsis = true;
                 }
-                out.push(Line { text, width, ellipsis });
+                out.push(Line {
+                    text,
+                    width,
+                    ellipsis,
+                });
             }
         }
 

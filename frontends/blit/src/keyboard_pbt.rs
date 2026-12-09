@@ -250,7 +250,8 @@ fn apply(text: &mut String, op: TextOp) {
     }
 }
 
-/// A tap: on the cap with this label, or on the drawn cap the index picks.
+/// A tap: on the cap drawn with this label (upper case while shift is on),
+/// or on the drawn cap the index picks.
 #[derive(Clone, Debug)]
 enum Tap {
     Label(&'static str),
@@ -294,7 +295,12 @@ fn run(
         for input in rig.tap(&cap) {
             editor.key(&input);
         }
-        prop_assert_eq!(editor.exit, oracle.ended, "how the tap on {:?} ended the edit", cap);
+        prop_assert_eq!(
+            editor.exit,
+            oracle.ended,
+            "how the tap on {:?} ended the edit",
+            cap
+        );
         prop_assert_eq!(
             &editor.text,
             &format!("{}{}", oracle.left, oracle.right),
@@ -318,11 +324,17 @@ fn run(
 /// and `abc` returns, erase removes the last typed character, enter submits
 /// the typed text, and an erase at the start joins the block.
 const FIXED: &[(&str, usize, &[&str], &str, Option<EditExit>)] = &[
-    ("", 0, &["shift", "h", "i"], "Hi", None),
+    ("", 0, &["shift", "H", "i"], "Hi", None),
     ("", 0, &["123", "1", "2", "abc", "a"], "12a", None),
     ("", 0, &["a", "b", "del", "c"], "ac", None),
     ("xy", 1, &["space", "z"], "x zy", None),
-    ("", 0, &["shift", "t", "a", "s", "k", "enter"], "Task", Some(EditExit::Leave)),
+    (
+        "",
+        0,
+        &["shift", "T", "a", "s", "k", "enter"],
+        "Task",
+        Some(EditExit::Leave),
+    ),
     ("", 0, &["enter", "a"], "", Some(EditExit::Leave)),
     ("", 0, &["del"], "", Some(EditExit::Join)),
 ];

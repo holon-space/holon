@@ -42,7 +42,11 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, action, source } => write!(f, "{action} {}: {source}", path.display()),
+            Self::Io {
+                path,
+                action,
+                source,
+            } => write!(f, "{action} {}: {source}", path.display()),
             Self::Device { path, problem } => write!(f, "{}: {problem}", path.display()),
         }
     }

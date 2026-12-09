@@ -28,8 +28,14 @@ pub fn blend_slice(pixels: &mut [u8], src_luma: u8, alpha: u8) -> usize {
     i
 }
 
-/// neon alpha coverage blend on 8 bit grayscale with zero/opaque skips and black text fast path
-pub fn blend_alpha_slice(pixels: &mut [u8], fg_luma: u8, color_alpha: u8, coverage: &[u8]) -> usize {
+/// neon alpha coverage blend on 8 bit grayscale with zero/opaque skips and
+/// black text fast path
+pub fn blend_alpha_slice(
+    pixels: &mut [u8],
+    fg_luma: u8,
+    color_alpha: u8,
+    coverage: &[u8],
+) -> usize {
     let len = pixels.len().min(coverage.len());
     let opaque = color_alpha == u8::MAX;
     let mut i = 0;
@@ -40,7 +46,8 @@ pub fn blend_alpha_slice(pixels: &mut [u8], fg_luma: u8, color_alpha: u8, covera
 
         if fg_luma == 0 {
             while i + 8 <= len {
-                let bits = u64::from_ne_bytes(core::ptr::read_unaligned(coverage.as_ptr().add(i).cast()));
+                let bits =
+                    u64::from_ne_bytes(core::ptr::read_unaligned(coverage.as_ptr().add(i).cast()));
                 if bits == 0 {
                     i += 8;
                     continue;
@@ -53,7 +60,11 @@ pub fn blend_alpha_slice(pixels: &mut [u8], fg_luma: u8, color_alpha: u8, covera
                 }
                 let dst = vld1_u8(ptr);
                 let cov = vld1_u8(coverage.as_ptr().add(i));
-                let alpha = if opaque { cov } else { vrshrn_n_u16::<8>(vmull_u8(cov, ca)) };
+                let alpha = if opaque {
+                    cov
+                } else {
+                    vrshrn_n_u16::<8>(vmull_u8(cov, ca))
+                };
                 let inv = vmvn_u8(alpha);
                 vst1_u8(ptr, vrshrn_n_u16::<8>(vmull_u8(dst, inv)));
                 i += 8;
@@ -62,7 +73,8 @@ pub fn blend_alpha_slice(pixels: &mut [u8], fg_luma: u8, color_alpha: u8, covera
         }
 
         while i + 8 <= len {
-            let bits = u64::from_ne_bytes(core::ptr::read_unaligned(coverage.as_ptr().add(i).cast()));
+            let bits =
+                u64::from_ne_bytes(core::ptr::read_unaligned(coverage.as_ptr().add(i).cast()));
             if bits == 0 {
                 i += 8;
                 continue;
@@ -75,7 +87,11 @@ pub fn blend_alpha_slice(pixels: &mut [u8], fg_luma: u8, color_alpha: u8, covera
             }
             let dst = vld1_u8(ptr);
             let cov = vld1_u8(coverage.as_ptr().add(i));
-            let alpha = if opaque { cov } else { vrshrn_n_u16::<8>(vmull_u8(cov, ca)) };
+            let alpha = if opaque {
+                cov
+            } else {
+                vrshrn_n_u16::<8>(vmull_u8(cov, ca))
+            };
             let inv = vmvn_u8(alpha);
             let out = vrshrn_n_u16::<8>(vqaddq_u16(vmull_u8(dst, inv), vmull_u8(fg, alpha)));
             vst1_u8(ptr, out);

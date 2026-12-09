@@ -116,7 +116,11 @@ impl Framebuffer {
         if vinfo.grayscale == GRAYSCALE_8BIT_INVERTED {
             return Err(Error::device(path, "inverted greyscale is not supported"));
         }
-        let id_len = finfo.id.iter().position(|&b| b == 0).unwrap_or(finfo.id.len());
+        let id_len = finfo
+            .id
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(finfo.id.len());
         let geometry = FbGeometry {
             width: vinfo.xres,
             height: vinfo.yres,
@@ -132,7 +136,10 @@ impl Framebuffer {
     /// `stride * height` bytes.
     pub fn map_file(path: &Path, geometry: FbGeometry) -> Result<Self, Error> {
         let file = open_rw(path)?;
-        let len = file.metadata().map_err(|e| Error::io(path, "stat", e))?.len() as usize;
+        let len = file
+            .metadata()
+            .map_err(|e| Error::io(path, "stat", e))?
+            .len() as usize;
         Self::map(path, file, geometry, len)
     }
 
@@ -185,7 +192,9 @@ impl Framebuffer {
     /// panel's depth and divide the line length.
     pub fn into_buffer<P: Pixel>(self) -> Result<FbBuffer<P>, Error> {
         let size = std::mem::size_of::<P>() as u32;
-        let FbGeometry { width, stride, bpp, .. } = self.geometry;
+        let FbGeometry {
+            width, stride, bpp, ..
+        } = self.geometry;
         if size * 8 != bpp {
             return Err(Error::device(
                 &self.path,
@@ -195,7 +204,9 @@ impl Framebuffer {
         if stride % size != 0 || stride < width * size {
             return Err(Error::device(
                 &self.path,
-                format!("line length {stride} is no whole number of {size}-byte pixels covering width {width}"),
+                format!(
+                    "line length {stride} is no whole number of {size}-byte pixels covering width {width}"
+                ),
             ));
         }
         Ok(FbBuffer {
@@ -248,9 +259,18 @@ impl<P: Pixel> PixelBuffer for FbBuffer<P> {
     }
 
     fn line_mut(&mut self, line: usize) -> &mut [P] {
-        assert!(line < self.height(), "line {line} of a {}-line panel", self.height());
+        assert!(
+            line < self.height(),
+            "line {line} of a {}-line panel",
+            self.height()
+        );
         // safety: `into_buffer` checked that P matches the depth and that
         // `map` covers stride * height pixels; the mapping lives with self
-        unsafe { std::slice::from_raw_parts_mut(self.fb.ptr.as_ptr().cast::<P>().add(line * self.stride), self.width()) }
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.fb.ptr.as_ptr().cast::<P>().add(line * self.stride),
+                self.width(),
+            )
+        }
     }
 }

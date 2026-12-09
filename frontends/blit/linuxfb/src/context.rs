@@ -73,7 +73,11 @@ impl<B: PixelBuffer + 'static> Paint<FrameRectangle> for EinkCtx<B> {
     fn paint(&mut self, area: LogicalRect, command: &FrameRectangle) {
         refuse_fill(command.background, "fill");
         refuse_fill(command.border_fill, "border");
-        assert!(command.opacity == 1.0, "e-ink: opacity {} would dither", command.opacity);
+        assert!(
+            command.opacity == 1.0,
+            "e-ink: opacity {} would dither",
+            command.opacity
+        );
         self.renderer.paint(area, command)
     }
 }

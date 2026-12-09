@@ -79,8 +79,9 @@ impl TouchInput {
             .read(true)
             .open(path)
             .map_err(|e| Error::io(path, "open", e))?;
-        let (abs_x, abs_y) = probe_abs_axes(file.as_raw_fd())
-            .ok_or_else(|| Error::device(path, "no absolute touch axes: not an evdev touch screen"))?;
+        let (abs_x, abs_y) = probe_abs_axes(file.as_raw_fd()).ok_or_else(|| {
+            Error::device(path, "no absolute touch axes: not an evdev touch screen")
+        })?;
         const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
         // safety: EVIOCGRAB reads one int
         if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1 as libc::c_int) } < 0 {
@@ -118,7 +119,10 @@ impl TouchInput {
                 Err(e) => refused.push(e.to_string()),
             }
         }
-        Err(Error::device(dir, format!("no touch screen among event0..15: {refused:?}")))
+        Err(Error::device(
+            dir,
+            format!("no touch screen among event0..15: {refused:?}"),
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -150,7 +154,10 @@ impl TouchInput {
         }
 
         let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
-        let n = self.file.read(&mut buf).map_err(|e| Error::io(&self.path, "read", e))?;
+        let n = self
+            .file
+            .read(&mut buf)
+            .map_err(|e| Error::io(&self.path, "read", e))?;
         let count = n / std::mem::size_of::<InputEvent>();
 
         for i in 0..count {

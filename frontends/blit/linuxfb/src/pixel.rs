@@ -57,7 +57,12 @@ impl Pixel for Gray8 {
                 {
                     let src_luma = Self::luma(color.red, color.green, color.blue);
                     // safety: Gray8 is transparent over u8
-                    let raw = unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len()) };
+                    let raw = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            pixels.as_mut_ptr().cast::<u8>(),
+                            pixels.len(),
+                        )
+                    };
                     let done = crate::simd_arm::blend_slice(raw, src_luma, alpha);
                     for pixel in &mut pixels[done..] {
                         pixel.blend_translucent(color);
@@ -83,7 +88,8 @@ impl Pixel for Gray8 {
         {
             let fg_luma = Self::luma(color.red, color.green, color.blue);
             // safety: Gray8 is transparent over u8
-            let raw = unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), len) };
+            let raw =
+                unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), len) };
             let done = crate::simd_arm::blend_alpha_slice(raw, fg_luma, color.alpha, &alpha[..len]);
             for (pixel, &cov) in pixels[done..len].iter_mut().zip(&alpha[done..len]) {
                 pixel.blend(PremultipliedRgbaColor::new(color, cov));

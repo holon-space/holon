@@ -57,9 +57,17 @@ impl Keyboard {
                 let mut row = ui.layout(flex::row().gap(C::cols(1)));
                 for &cap in caps {
                     let label = self.label(cap);
-                    let style = if cap == "shift" && self.shift { Style::new(ACCENT).bold() } else { Style::new(FG) };
+                    let style = if cap == "shift" && self.shift {
+                        Style::new(ACCENT).bold()
+                    } else {
+                        Style::new(FG)
+                    };
                     row.child()
-                        .item(flex::item().width(C::cols(label.chars().count() + 2)).height(C::rows(1)))
+                        .item(
+                            flex::item()
+                                .width(C::cols(label.chars().count() + 2))
+                                .height(C::rows(1)),
+                        )
                         .build(|mut ui: Ui<'_, C>| {
                             if ui.interact(interact::press()).clicked {
                                 tapped = Some(cap);
