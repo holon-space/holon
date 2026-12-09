@@ -9,8 +9,9 @@
 //! @pbt kind harness
 //! @pbt covers share-live-container-write — a live share of a page or of a
 //! block in a drawn page shape (siblings, nesting under a block, subtree depth
-//! and fan), then an optional edit of a subtree block: each block in exactly
-//! one org file, and the container file equal to the store's render
+//! and fan), then an optional edit of a subtree block, before or after the
+//! first settle: each block in exactly one org file, the edited text on disk,
+//! and the container file equal to the store's render
 //! @pbt covers share-mount-boot-writeback — restarts over a store with a share
 //! mount, the share rehydration released at a generated point of the boot,
 //! then edits under and outside the mount: every org file equals the store's
@@ -90,6 +91,10 @@ struct Case {
     shape: PageShape,
     live_edit: Option<LiveEdit>,
     boots: Vec<Boot>,
+    /// The live edit comes right after the share, before the first settle,
+    /// so it races the container's first write. After `boots`, so the
+    /// failure's `live_edit: .., boots: [` stays one span for known reds.
+    edit_before_settle: bool,
 }
 
 fn any_boot(shared: usize) -> impl Strategy<Value = Boot> {
@@ -136,13 +141,15 @@ fn any_case() -> impl Strategy<Value = Case> {
         any_share_target(),
         any_page_shape(),
         any_live_edit(),
+        any::<bool>(),
     )
-        .prop_flat_map(|(shared, target, shape, live_edit)| {
+        .prop_flat_map(|(shared, target, shape, live_edit, edit_before_settle)| {
             prop::collection::vec(any_boot(shared), 1..=2).prop_map(move |boots| Case {
                 shared,
                 target,
                 shape: shape.clone(),
                 live_edit,
+                edit_before_settle,
                 boots,
             })
         })
@@ -156,6 +163,7 @@ fn static_cases() -> Vec<Case> {
         target,
         shape: PageShape::nested(),
         live_edit: None,
+        edit_before_settle: false,
         boots: vec![Boot {
             release,
             fail_load,
@@ -167,7 +175,18 @@ fn static_cases() -> Vec<Case> {
         fail_load: false,
         edits: vec![PageEdit::Content { page: 0 }, PageEdit::Content { page: 1 }],
     };
+    // A live block share whose block is its page's only child, then one
+    // content edit of its child with no restart.
+    let block_alone_child_edit = Case {
+        live_edit: Some(LiveEdit::Child),
+        ..case(ShareTarget::Block, ReleasePoint::AtOnce, false)
+    };
     vec![
+        block_alone_child_edit.clone(),
+        Case {
+            edit_before_settle: true,
+            ..block_alone_child_edit
+        },
         // The device's live share: a page whose only block holds two children.
         Case {
             shape: PageShape {
@@ -354,11 +373,14 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
     share_id(&env, &mount)
         .await
         .map_err(|e| format!("share {mount}: {e:#}"))?;
-    // The first settle after the share: no later event may heal a lost write.
-    env.settle().await;
-    share_on_disk(&env, case)
-        .await
-        .map_err(|e| format!("after the live share of {mount}: {e}"))?;
+    if !(case.edit_before_settle && case.live_edit.is_some()) {
+        // The first settle after the share: no later event may heal a lost
+        // write.
+        env.settle().await;
+        share_on_disk(&env, case)
+            .await
+            .map_err(|e| format!("after the live share of {mount}: {e}"))?;
+    }
     if let Some(edit) = case.live_edit {
         let id = match edit {
             LiveEdit::Root => block_id(case.shared),
@@ -369,6 +391,9 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &Case) -> Result<(), S
             .map_err(|e| format!("live edit of {id}: {e:#}"))?;
         env.settle().await;
         share_on_disk(&env, case)
+            .await
+            .map_err(|e| format!("after the live edit of {id}: {e}"))?;
+        text_on_disk(&env, "live edit")
             .await
             .map_err(|e| format!("after the live edit of {id}: {e}"))?;
     }
@@ -489,6 +514,17 @@ fn edit_page(edit: &PageEdit) -> usize {
     }
 }
 
+/// The shape of a case, for the tally of drawn shapes.
+fn tally_label(case: &Case) -> String {
+    format!(
+        "target={:?} alone={} live_edit={:?} edit_before_settle={}",
+        case.target,
+        case.shape.before == 0 && case.shape.after == 0,
+        case.live_edit,
+        case.edit_before_settle
+    )
+}
+
 fn check_case(case: &Case) -> Result<(), String> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -520,7 +556,11 @@ fn share_mount_boot_keeps_writeback_running() {
     // Every static case runs, so one red names all the shapes it hits.
     let failed: Vec<String> = static_cases()
         .iter()
-        .filter_map(|case| check_case(case).err())
+        .filter_map(|case| {
+            let checked = check_case(case);
+            eprintln!("[static] {} ok={}", tally_label(case), checked.is_ok());
+            checked.err()
+        })
         .filter(|failure| match known_reds.classify(failure) {
             Some(key) => {
                 eprintln!("[known-red {key}] static case spent, run continued:\n{failure}");
@@ -543,6 +583,7 @@ fn share_mount_boot_keeps_writeback_running() {
         &any_case(),
         &known_reds,
         |case| {
+            eprintln!("[draw] {}", tally_label(&case));
             if let Err(failure) = check_case(&case) {
                 panic!("{failure}");
             }

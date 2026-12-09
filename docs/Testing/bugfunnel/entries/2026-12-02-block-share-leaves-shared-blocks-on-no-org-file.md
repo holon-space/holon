@@ -4,7 +4,7 @@ date: 2026-12-02
 gap: COVERAGE
 model: SPEC-COVERAGE
 spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
-status: OPEN
+status: FIXED
 summary: >-
   After share_subtree of a block on the desktop, the page's org file keeps
   only its title and the shared blocks reach no org file at all; the store
@@ -86,3 +86,20 @@ keep the dedicated container file `<Page>/Shared tree (<stid>).org` and fix
 the lost write only. Oracle: after a block share settles, every block of the
 vault is in exactly one org file, and the container file holds the full
 shared subtree.
+
+## Edits under the mount before the first restart (#1633)
+- Card #1633 reported the same skip for a content edit under the mount with
+  no restart (`held=1 authority=2`), on a tree before the #1667 fix.
+- Same cause class: the holder lacked the shared root's new parent. Fixed by
+  #1667 (6ba42224c14a, the fold reads a share mount's children from the rows).
+- The #1667 live-share property in
+  crates/holon-integration-tests/tests/boot_suite/share_mount_boot_writeback.rs
+  now holds the #1633 shape as a static example: the shared block is its
+  page's only child, its child gets one content edit, no restart. A second
+  static example makes the edit before the first settle, so it races the
+  container's first write; the generator draws both timings.
+- The live edit's text must also be a line of an org file, so an oracle that
+  compares disk with a render that both leave the edit out cannot pass.
+- At the share the gate still skips the container document's first render
+  once (`held=0`); the re-render writes it before `settle()` returns, with no
+  authority resync.
