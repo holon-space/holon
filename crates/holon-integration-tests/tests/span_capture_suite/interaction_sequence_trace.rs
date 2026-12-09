@@ -33,6 +33,7 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_integration_tests::test_tracing::check_dispatches_marked;
 use holon_integration_tests::test_tracing::check_roots_released;
 use opentelemetry::trace::SpanId;
 use opentelemetry_sdk::trace::SpanData;
@@ -66,6 +67,24 @@ enum Wiring {
     SetField,
     /// The cell registry on, as the TUI boots.
     Cell,
+}
+
+/// The `BuilderServices` door the Cell wiring dispatches an Enter through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    Detached,
+    Sync,
+    Awaitable,
+    AwaitingResult,
+}
+
+impl Door {
+    const ALL: [Door; 4] = [
+        Door::Detached,
+        Door::Sync,
+        Door::Awaitable,
+        Door::AwaitingResult,
+    ];
 }
 
 /// One issued interaction, as its root span names it.
@@ -114,8 +133,10 @@ static CASE: AtomicUsize = AtomicUsize::new(0);
 /// Roots delivered only under a pass that links them, and roots retired.
 static LINKED: AtomicUsize = AtomicUsize::new(0);
 static RETIRED_ROOTS: AtomicUsize = AtomicUsize::new(0);
+/// Focus moves whose dispatch task was checked to hold its mark.
+static FOCUS_MOVES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 
-fn run_case(wiring: Wiring, steps: Vec<EditorKeyStep>) {
+fn run_case(wiring: Wiring, steps: Vec<EditorKeyStep>, doors: &[Door]) {
     let collector = SpanCollector::global();
     let scope = begin_test_scope();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -152,7 +173,7 @@ fn run_case(wiring: Wiring, steps: Vec<EditorKeyStep>) {
             .clone();
         let blocks: Vec<String> = ids.iter().map(|id| format!("block:{id}")).collect();
         collector.reset();
-        let issued = drive(&env, &engine, wiring, &blocks, steps, collector).await;
+        let issued = drive(&env, &engine, wiring, &blocks, steps, doors, collector).await;
         check(collector, wiring, &issued).await;
     });
 }
@@ -160,13 +181,15 @@ fn run_case(wiring: Wiring, steps: Vec<EditorKeyStep>) {
 /// Run `steps` and return what they issued. Keystrokes do not wait for each
 /// other. An Enter moves the focus where production does, to the block its
 /// focus stage names, once that stage ran; its own clock may still be
-/// pending. A block an Enter split is waited for before its next event.
+/// pending. A block an Enter split is waited for before its next event. In
+/// the Cell wiring the n-th Enter goes through door `doors[n % doors.len()]`.
 async fn drive(
     env: &TestEnvironment,
     engine: &Arc<ReactiveEngine>,
     wiring: Wiring,
     blocks: &[String],
     steps: Vec<EditorKeyStep>,
+    doors: &[Door],
     collector: &SpanCollector,
 ) -> Vec<Issued> {
     let services: Arc<dyn BuilderServices> = engine.clone();
@@ -231,10 +254,28 @@ async fn drive(
                         focus = focus_after_split(collector, &services, splits).await;
                     }
                     Wiring::Cell => {
-                        engine
-                            .dispatch_intent_sync(split)
-                            .await
-                            .expect("the split applies");
+                        let splits = issued.iter().filter(|i| i.root == Root::Split).count();
+                        match doors[splits % doors.len()] {
+                            Door::Detached => services.dispatch_intent(split),
+                            Door::Sync => {
+                                engine
+                                    .dispatch_intent_sync(split)
+                                    .await
+                                    .expect("the split applies");
+                            }
+                            Door::Awaitable => {
+                                engine
+                                    .dispatch_intent_awaitable(split)
+                                    .await
+                                    .expect("the split applies");
+                            }
+                            Door::AwaitingResult => {
+                                engine
+                                    .dispatch_intent_awaiting_result(split)
+                                    .await
+                                    .expect("the split applies");
+                            }
+                        }
                         issued.push(Issued {
                             root: Root::Split,
                             block: focus.clone(),
@@ -338,6 +379,7 @@ async fn settled(collector: &SpanCollector, issued: &[Issued]) -> Vec<SpanData> 
     let deadline = Instant::now() + DEADLINE;
     loop {
         let spans = collector.finished_spans();
+        FOCUS_MOVES_CHECKED.fetch_add(check_dispatches_marked(&spans), Ordering::Relaxed);
         let mut have: HashMap<Issued, usize> = HashMap::new();
         for root in spans.iter().filter_map(issued_of) {
             *have.entry(root).or_default() += 1;
@@ -619,12 +661,27 @@ fn fixed_cases() -> Vec<Vec<EditorKeyStep>> {
     ]
 }
 
+/// One Enter through each door, each on its own block.
+fn every_door_case() -> Vec<EditorKeyStep> {
+    use EditorKeyStep::*;
+    (0..Door::ALL.len())
+        .flat_map(|block| [Focus { block }, Enter { at: CaretAt::End }])
+        .collect()
+}
+
 const GENERATED_CASES: u32 = 12;
 
 fn property(wiring: Wiring) {
     let fixed = fixed_cases();
     for steps in fixed.clone() {
-        run_case(wiring, steps);
+        run_case(wiring, steps, &[Door::Sync]);
+    }
+    run_case(wiring, every_door_case(), &Door::ALL);
+    if wiring == Wiring::Cell {
+        assert!(
+            FOCUS_MOVES_CHECKED.load(Ordering::Relaxed) > 0,
+            "no dispatch task moved focus"
+        );
     }
     let mut runner = TestRunner::new(ProptestConfig {
         cases: GENERATED_CASES,
@@ -632,15 +689,21 @@ fn property(wiring: Wiring) {
         ..ProptestConfig::default()
     });
     runner
-        .run(&editor_key_steps(10), |steps| {
-            run_case(wiring, steps);
-            Ok(())
-        })
+        .run(
+            &(
+                editor_key_steps(10),
+                proptest::collection::vec(proptest::sample::select(&Door::ALL[..]), 1..=4),
+            ),
+            |(steps, doors)| {
+                run_case(wiring, steps, &doors);
+                Ok(())
+            },
+        )
         .unwrap_or_else(|failure| panic!("{wiring:?}: {failure}"));
     println!(
         "{wiring:?}: {} fixed and {GENERATED_CASES} generated cases passed; {} roots retired, {} \
          delivered only under a linking pass",
-        fixed.len(),
+        fixed.len() + 1,
         RETIRED_ROOTS.load(Ordering::Relaxed),
         LINKED.load(Ordering::Relaxed)
     );

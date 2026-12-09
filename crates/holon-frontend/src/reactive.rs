@@ -41,10 +41,10 @@ use holon_api::render_types::RenderExpr;
 use holon_api::streaming::UiEvent;
 use holon_api::widget_spec::DataRow;
 use holon_api::widget_spec::EnrichedRow;
-use tracing::Instrument;
 
 use crate::FrontendSession;
 use crate::WidgetState;
+use crate::dispatch_task::MarkedTask;
 use crate::reactive_view_model::ReactiveViewModel;
 use crate::render_context::RenderContext;
 use crate::render_interpreter::RenderInterpreter;
@@ -4384,7 +4384,7 @@ impl BuilderServices for ReactiveEngine {
         let run = dispatch_span
             .in_scope(|| session.execute_intent_parts(keystroke, &entity_name, &op_name, params));
         self.runtime_handle.spawn(
-            async move {
+            MarkedTask::new(dispatch_span, async move {
                 let _owed = owed;
                 match run.await {
                     Ok(response) => {
@@ -4439,8 +4439,8 @@ impl BuilderServices for ReactiveEngine {
                         );
                     }
                 }
-            }
-            .instrument(dispatch_span),
+            })
+            .into_dispatch_future(),
         );
     }
 
@@ -4558,50 +4558,48 @@ impl BuilderServices for ReactiveEngine {
         let t_dispatch = std::time::Instant::now();
         let run = dispatch_span
             .in_scope(|| session.execute_intent_parts(keystroke, &entity_name, &op_name, params));
-        Box::pin(
-            async move {
-                let _owed = owed;
-                let outcome = run.await;
-                match &outcome {
-                    Ok(_) => entry.settle(Ok(())),
-                    Err(e) => {
-                        entry.settle(Err(format!("{e:#}")));
-                        // A refused/failed op writes nothing: retire its
-                        // latency entry so no later unrelated delivery for the
-                        // row closes it as a phantom sample.
-                        if let Some(target) = &latency_target {
-                            holon_api::latency_e2e::interaction_failed(
-                                &op_name,
-                                target,
-                                holon_api::latency_e2e::ClockOrigin::Ui,
-                            );
-                        }
+        MarkedTask::new(dispatch_span, async move {
+            let _owed = owed;
+            let outcome = run.await;
+            match &outcome {
+                Ok(_) => entry.settle(Ok(())),
+                Err(e) => {
+                    entry.settle(Err(format!("{e:#}")));
+                    // A refused/failed op writes nothing: retire its
+                    // latency entry so no later unrelated delivery for the
+                    // row closes it as a phantom sample.
+                    if let Some(target) = &latency_target {
+                        holon_api::latency_e2e::interaction_failed(
+                            &op_name,
+                            target,
+                            holon_api::latency_e2e::ClockOrigin::Ui,
+                        );
                     }
                 }
-                let response = outcome.with_context(|| {
-                    format!("dispatch_intent_sync: {}.{} failed", entity_name, op_name)
-                })?;
-                tracing::info!(
-                    target: "holon_latency",
-                    stage = "dispatch",
-                    action = %op_name,
-                    block = %block,
-                    ms = t_dispatch.elapsed().as_millis() as u64,
-                    "holon_latency",
-                );
-                // Same in-process structural-focus projection as
-                // `dispatch_intent`.
-                apply_structural_focus(&focused_block, &caret_seed, &op_name, &response.response);
-                if let Some(target) = &clear_focus_target {
-                    clear_focus_after_delete(&focused_block, target);
-                }
-                if let Some(view) = &main_view_bump {
-                    *view.lock_mut() += 1;
-                }
-                Ok(())
             }
-            .instrument(dispatch_span),
-        )
+            let response = outcome.with_context(|| {
+                format!("dispatch_intent_sync: {}.{} failed", entity_name, op_name)
+            })?;
+            tracing::info!(
+                target: "holon_latency",
+                stage = "dispatch",
+                action = %op_name,
+                block = %block,
+                ms = t_dispatch.elapsed().as_millis() as u64,
+                "holon_latency",
+            );
+            // Same in-process structural-focus projection as
+            // `dispatch_intent`.
+            apply_structural_focus(&focused_block, &caret_seed, &op_name, &response.response);
+            if let Some(target) = &clear_focus_target {
+                clear_focus_after_delete(&focused_block, target);
+            }
+            if let Some(view) = &main_view_bump {
+                *view.lock_mut() += 1;
+            }
+            Ok(())
+        })
+        .into_dispatch_future()
     }
 
     fn dispatch_intent_awaitable(
@@ -4650,52 +4648,50 @@ impl BuilderServices for ReactiveEngine {
         }
         let run = dispatch_span
             .in_scope(|| session.execute_intent_parts(keystroke, &entity_name, &op_name, params));
-        Box::pin(
-            async move {
-                let _owed = owed;
-                match run.await {
-                    Ok(response) => {
-                        apply_structural_focus(
-                            &focused_block,
-                            &caret_seed,
+        MarkedTask::new(dispatch_span, async move {
+            let _owed = owed;
+            match run.await {
+                Ok(response) => {
+                    apply_structural_focus(
+                        &focused_block,
+                        &caret_seed,
+                        &op_name,
+                        &response.response,
+                    );
+                    if let Some(target) = &clear_focus_target {
+                        clear_focus_after_delete(&focused_block, target);
+                    }
+                    if let Some(view) = &main_view_bump {
+                        *view.lock_mut() += 1;
+                    }
+                    journal.settle(journal_seq, Ok(()));
+                    Ok(response.delivery)
+                }
+                Err(e) => {
+                    journal.settle(journal_seq, Err(format!("{e:#}")));
+                    // A refused/failed op writes nothing: retire its
+                    // latency entry so no later unrelated delivery for the
+                    // row closes it as a phantom sample.
+                    if let Some(target) = &latency_target {
+                        holon_api::latency_e2e::interaction_failed(
                             &op_name,
-                            &response.response,
+                            target,
+                            holon_api::latency_e2e::ClockOrigin::Ui,
                         );
-                        if let Some(target) = &clear_focus_target {
-                            clear_focus_after_delete(&focused_block, target);
-                        }
-                        if let Some(view) = &main_view_bump {
-                            *view.lock_mut() += 1;
-                        }
-                        journal.settle(journal_seq, Ok(()));
-                        Ok(response.delivery)
                     }
-                    Err(e) => {
-                        journal.settle(journal_seq, Err(format!("{e:#}")));
-                        // A refused/failed op writes nothing: retire its
-                        // latency entry so no later unrelated delivery for the
-                        // row closes it as a phantom sample.
-                        if let Some(target) = &latency_target {
-                            holon_api::latency_e2e::interaction_failed(
-                                &op_name,
-                                target,
-                                holon_api::latency_e2e::ClockOrigin::Ui,
-                            );
-                        }
-                        // Disclose the failed write (same seam as
-                        // `dispatch_intent`); the caller ALSO surfaces it as a
-                        // visible toast.
-                        disclose_op_failure(
-                            session.error_tracker(),
-                            &format!("dispatch_intent_awaitable: {entity_name}.{op_name}"),
-                            &e,
-                        );
-                        Err(e)
-                    }
+                    // Disclose the failed write (same seam as
+                    // `dispatch_intent`); the caller ALSO surfaces it as a
+                    // visible toast.
+                    disclose_op_failure(
+                        session.error_tracker(),
+                        &format!("dispatch_intent_awaitable: {entity_name}.{op_name}"),
+                        &e,
+                    );
+                    Err(e)
                 }
             }
-            .instrument(dispatch_span),
-        )
+        })
+        .into_dispatch_future()
     }
 
     fn dispatch_intent_awaiting_result(
@@ -4741,43 +4737,41 @@ impl BuilderServices for ReactiveEngine {
         }
         let run = dispatch_span
             .in_scope(|| session.execute_intent_parts(keystroke, &entity_name, &op_name, params));
-        Box::pin(
-            async move {
-                let _owed = owed;
-                match run.await {
-                    Ok(outcome) => {
-                        apply_structural_focus(
-                            &focused_block,
-                            &caret_seed,
+        MarkedTask::new(dispatch_span, async move {
+            let _owed = owed;
+            match run.await {
+                Ok(outcome) => {
+                    apply_structural_focus(
+                        &focused_block,
+                        &caret_seed,
+                        &op_name,
+                        &outcome.response,
+                    );
+                    if let Some(view) = &main_view_bump {
+                        *view.lock_mut() += 1;
+                    }
+                    journal.settle(journal_seq, Ok(()));
+                    Ok(outcome.response)
+                }
+                Err(e) => {
+                    journal.settle(journal_seq, Err(format!("{e:#}")));
+                    if let Some(target) = &latency_target {
+                        holon_api::latency_e2e::interaction_failed(
                             &op_name,
-                            &outcome.response,
+                            target,
+                            holon_api::latency_e2e::ClockOrigin::Ui,
                         );
-                        if let Some(view) = &main_view_bump {
-                            *view.lock_mut() += 1;
-                        }
-                        journal.settle(journal_seq, Ok(()));
-                        Ok(outcome.response)
                     }
-                    Err(e) => {
-                        journal.settle(journal_seq, Err(format!("{e:#}")));
-                        if let Some(target) = &latency_target {
-                            holon_api::latency_e2e::interaction_failed(
-                                &op_name,
-                                target,
-                                holon_api::latency_e2e::ClockOrigin::Ui,
-                            );
-                        }
-                        disclose_op_failure(
-                            session.error_tracker(),
-                            &format!("dispatch_intent_awaiting_result: {entity_name}.{op_name}"),
-                            &e,
-                        );
-                        Err(e)
-                    }
+                    disclose_op_failure(
+                        session.error_tracker(),
+                        &format!("dispatch_intent_awaiting_result: {entity_name}.{op_name}"),
+                        &e,
+                    );
+                    Err(e)
                 }
             }
-            .instrument(dispatch_span),
-        )
+        })
+        .into_dispatch_future()
     }
 
     fn follow_dangling_link(&self, target: String, region: String) {
