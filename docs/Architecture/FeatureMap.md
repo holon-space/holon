@@ -387,6 +387,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `fs-watcher-stall`
 - `fts-query-block-watch-view-create-fails`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
+- `harness-poll-charged-to-window-under-load`
 - `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
 - `integration-toggle-load`
