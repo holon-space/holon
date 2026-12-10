@@ -697,6 +697,15 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn rewrite_from_store_failed(&self, _path: &Path, _cause: &str) {}
 
+    /// Signal that Holon did not write the share mount file `path`: the OS or
+    /// its file system refuses the atomic exchange, so the file keeps its
+    /// bytes. Sticky, keyed by `path`. Lifted by
+    /// [`file_condition_cleared`](Self::file_condition_cleared) at the next
+    /// write of `path` by an exchange.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn mount_swap_refused(&self, _path: &Path, _cause: &str) {}
+
     /// All-clear for the condition `kind` of `path`.
     // ALLOW(unused_param): trait default; the names document the override's
     // contract.

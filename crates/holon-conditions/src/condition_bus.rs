@@ -113,6 +113,14 @@ pub enum ConditionKind {
     ///
     /// All-clear: the next `RewriteFromStore` of that file that succeeds.
     RewriteFromStoreFailed { cause: String },
+    /// Holon did not write a share mount file: the OS or its file system
+    /// refuses the atomic exchange that keeps a user's save from being written
+    /// over, and a write without it could lose that save. Edits stay in the
+    /// store and reach peers; the file keeps its bytes. `cause` names the
+    /// refusal. `subject` is the file.
+    ///
+    /// All-clear: the next write of that file by an exchange.
+    MountSwapRefused { cause: String },
     /// A block inside a shared subtree was edited, but its content could NOT be
     /// materialized to a dedicated on-disk org file (the mount is not yet a
     /// page-file, so the write-back layer cannot resolve a path). The edit is
@@ -898,6 +906,7 @@ impl ConditionKind {
     pub const VAULT_FILE_EMPTIED: &'static str = "vault-file-emptied";
     pub const REMOVAL_NOT_ACCEPTED: &'static str = "removal-not-accepted";
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
+    pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
     pub const WRITEBACK_DEGRADED: &'static str = "writeback-degraded";
     pub const WRITEBACK_LOSSY: &'static str = "writeback-lossy";
     pub const EDIT_REFUSED_READ_ONLY_FORMAT: &'static str = "edit-refused-read-only-format";
@@ -998,6 +1007,7 @@ impl ConditionKind {
             Self::VaultFileEmptied { .. } => Self::VAULT_FILE_EMPTIED,
             Self::RemovalNotAccepted { .. } => Self::REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
+            Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
             Self::SharedSubtreeNotMaterialized { .. } => Self::SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::WritebackDegraded(_) => Self::WRITEBACK_DEGRADED,
             Self::WritebackLossy { .. } => Self::WRITEBACK_LOSSY,

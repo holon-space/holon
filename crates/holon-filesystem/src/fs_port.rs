@@ -576,26 +576,32 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
         }
         Ok(())
     };
-    let exchanged = stage().and_then(|()| exchange(&temp, path));
-    match exchanged {
-        Ok(()) => {}
-        Err(e) => {
-            // Before the exchange the temp file holds only our own render.
-            let _ = std::fs::remove_file(&temp);
-            return match e.kind() {
-                std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput => {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        format!(
-                            "the file system refuses an atomic exchange for {}: {e}",
-                            path.display()
-                        ),
-                    ))
-                }
-                _ => Err(at_path("atomically exchanging", path, e)),
-            };
-        }
+    let exchanged = stage()
+        .map_err(|e| at_path("staging the exchange for", path, e))
+        .and_then(|()| match exchange(&temp, path) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    || e.raw_os_error()
+                        .is_some_and(|n| EXCHANGE_REFUSED.contains(&n)) =>
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "the file system refuses an atomic exchange for {}: {e}",
+                        path.display()
+                    ),
+                ))
+            }
+            Err(e) => Err(at_path("atomically exchanging", path, e)),
+            Ok(()) => Ok(()),
+        });
+    if let Err(e) = exchanged {
+        // Before the exchange the temp file holds only our own render.
+        let _ = std::fs::remove_file(&temp);
+        return match e.kind() {
+            std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
+            _ => Err(e),
+        };
     }
     record_durability_event(DurabilityEvent::Replaced(path.to_path_buf()));
     let swapped_out = std::fs::read_to_string(&temp).map_err(|e| {
@@ -613,7 +619,17 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
     Ok(Some(swapped_out))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// The errnos by which the OS or the file system refuses an exchange: EPERM,
+/// EINVAL, ENOTSUP and ENOSYS.
+#[cfg(target_os = "macos")]
+const EXCHANGE_REFUSED: [i32; 4] = [1, 22, 45, 78];
+/// EPERM, EINVAL, ENOSYS and EOPNOTSUPP.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const EXCHANGE_REFUSED: [i32; 4] = [1, 22, 38, 95];
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+const EXCHANGE_REFUSED: [i32; 0] = [];
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
@@ -665,7 +681,42 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Bionic has a `renameat2` wrapper only from API level 30, so the raw
+/// syscall: one binary for every Android version.
+#[cfg(target_os = "android")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::ffi::c_long;
+    extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: c_long = 276;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: c_long = 316;
+    #[cfg(target_arch = "arm")]
+    const SYS_RENAMEAT2: c_long = 382;
+    #[cfg(target_arch = "x86")]
+    const SYS_RENAMEAT2: c_long = 353;
+    const AT_FDCWD: c_long = -100;
+    const RENAME_EXCHANGE: c_long = 1 << 1;
+    let (a, b) = (path_cstring(a)?, path_cstring(b)?);
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+    match unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            AT_FDCWD,
+            a.as_ptr(),
+            AT_FDCWD,
+            b.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 fn exchange(_: &Path, b: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

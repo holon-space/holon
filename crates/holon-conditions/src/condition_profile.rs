@@ -132,6 +132,7 @@ pub enum ClearingEvent {
     AcceptRemoval,
     RewriteFromStore,
     GoHome,
+    MountFileSwap,
 }
 
 /// The named moment that clears a condition.
@@ -390,6 +391,15 @@ const REWRITE_FROM_STORE_FAILED: ConditionProfile = ConditionProfile::new(
     icons::BLOCKED,
     ConditionPlacement::Toast,
     AllClear::NextSuccessOf(ClearingEvent::RewriteFromStore),
+    &[],
+);
+
+const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Error,
+    "Shared page file not written",
+    icons::BLOCKED,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::MountFileSwap),
     &[],
 );
 
@@ -1136,6 +1146,7 @@ impl ConditionKind {
             Self::VaultFileEmptied { .. } => VAULT_FILE_EMPTIED,
             Self::RemovalNotAccepted { .. } => REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
+            Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
             Self::SharedSubtreeNotMaterialized { .. } => SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::EditRefusedReadOnlyFormat { .. } => EDIT_REFUSED_READ_ONLY_FORMAT,
             Self::EditRefusedByShape { .. } => EDIT_REFUSED_BY_SHAPE,

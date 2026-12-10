@@ -761,6 +761,15 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn mount_swap_refused(&self, path: &Path, cause: &str) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(path),
+            reason: holon_conditions::ConditionKind::MountSwapRefused {
+                cause: cause.to_string(),
+            },
+        });
+    }
+
     fn file_condition_cleared(&self, path: &Path, kind: &'static str) {
         self.bus.clear(&holon_conditions::ConditionKey {
             subject: file_subject(path),

@@ -10905,6 +10905,12 @@ impl FileSyncController {
             Ok(WriteBack::Written) => {
                 #[cfg(feature = "crash-injection")]
                 crate::crash_injection::reached("after_write_back");
+                if let (true, Some(disclosure)) = (mount, &self.writeback_disclosure) {
+                    disclosure.file_condition_cleared(
+                        path,
+                        holon_conditions::ConditionKind::MOUNT_SWAP_REFUSED,
+                    );
+                }
                 self.unstamped.remove(&canonical);
                 let hash = self.projection_hash(rendered);
                 self.note_projection_hash(&canonical, &hash);
@@ -10931,6 +10937,18 @@ impl FileSyncController {
                         .await;
                 }
                 Ok(ProjectionWrite::Written)
+            }
+            Err(e)
+                if mount
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported) =>
+            {
+                let cause = format!("{e:#}");
+                tracing::error!(path = %path.display(), "[FileSyncController] {cause}");
+                if let Some(disclosure) = &self.writeback_disclosure {
+                    disclosure.mount_swap_refused(path, &cause);
+                }
+                Ok(ProjectionWrite::SwapRefused)
             }
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
@@ -11252,6 +11270,8 @@ enum ProjectionWrite {
     Changed,
     /// The path is read-only (a read-only format or filesystem).
     SkippedReadOnly,
+    /// A share mount file was not written: no atomic exchange here.
+    SwapRefused,
 }
 
 /// True when an IO error is a persistent read-only-filesystem condition

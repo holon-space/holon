@@ -333,6 +333,12 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("emptied {}", path.display()));
     }
+    fn mount_swap_refused(&self, path: &std::path::Path, cause: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("swap refused {}: {cause}", path.display()));
+    }
     fn file_condition_cleared(&self, path: &std::path::Path, kind: &'static str) {
         self.0
             .lock()
@@ -471,6 +477,11 @@ impl Vault {
     /// A new controller over the same files and store, as after a restart: the
     /// controller's memory and its write-back net start empty.
     pub fn restart(&self) -> holon_filesystem::FileSyncController {
+        self.restart_over(Arc::new(RealFileSystem))
+    }
+
+    /// [`restart`](Self::restart) with the controller's file system `fs`.
+    pub fn restart_over(&self, fs: Arc<dyn FileSystem>) -> holon_filesystem::FileSyncController {
         let ordering = ApplyingOrdering {
             store: self.store.clone(),
             children: self.children.clone(),
@@ -486,6 +497,7 @@ impl Vault {
             ordering,
             self.rows.clone(),
             self.disclosures.clone(),
+            fs,
         )
         .0
     }
@@ -556,8 +568,14 @@ fn parts_at(
     let children = ordering.children.clone();
     let rows = Rows::default();
     let disclosures = Arc::new(Disclosures::default());
-    let (controller, net) =
-        controller_over(root, docs, ordering, rows.clone(), disclosures.clone());
+    let (controller, net) = controller_over(
+        root,
+        docs,
+        ordering,
+        rows.clone(),
+        disclosures.clone(),
+        Arc::new(RealFileSystem),
+    );
     (controller, store, children, rows, disclosures, net)
 }
 
@@ -567,6 +585,7 @@ fn controller_over(
     ordering: ApplyingOrdering,
     rows: Rows,
     disclosures: Arc<Disclosures>,
+    fs: Arc<dyn FileSystem>,
 ) -> (holon_filesystem::FileSyncController, holon_net_shell::Shell) {
     let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
         .expect("the write-back net loads");
@@ -579,7 +598,7 @@ fn controller_over(
         Arc::new(docs.clone()),
         root,
         Arc::new(ordering),
-        Arc::new(RealFileSystem),
+        fs,
         std::sync::Arc::new(holon_api::SystemClock),
     )
     .with_writeback_disclosure(disclosures)

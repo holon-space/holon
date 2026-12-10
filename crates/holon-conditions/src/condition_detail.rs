@@ -104,6 +104,11 @@ impl ConditionKind {
                 ConditionDetail::prose(format!("{subject} not rewritten from Holon: {cause}"))
             }
 
+            Self::MountSwapRefused { cause } => ConditionDetail::prose(format!(
+                "Holon did not write the shared page file {subject}: {cause}. Your edits are \
+                 kept in Holon and reach your peers; the file keeps what it held"
+            )),
+
             // The file the shared content was inlined into — what the user
             // opens to see the stale projection.
             Self::SharedSubtreeNotMaterialized { file } => ConditionDetail::prose(file.clone()),

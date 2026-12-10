@@ -27,7 +27,10 @@
 //! @pbt gate nextest (holon-orgmode, test binary `main`)
 
 use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -39,6 +42,13 @@ use holon_filesystem::BlockDelta;
 use holon_filesystem::FileSyncController;
 use holon_filesystem::IngestOutcome;
 use holon_filesystem::MountRegistry;
+use holon_filesystem::RealFileSystem;
+use holon_filesystem::fs_port::FileMeta;
+use holon_filesystem::fs_port::FileStamp;
+use holon_filesystem::fs_port::FileSystem;
+use holon_filesystem::fs_port::ScannedEntries;
+use holon_filesystem::fs_port::StampedRead;
+use holon_filesystem::fs_port::WriteBack;
 use holon_orgmode::file_format::OrgFormatAdapter;
 use org_vault_double::DOC_ID;
 use org_vault_double::Vault;
@@ -59,6 +69,84 @@ struct PageMount {
 impl MountRegistry for PageMount {
     async fn is_registered_mount(&self, block_id: &EntityUri) -> anyhow::Result<bool> {
         Ok(self.registered.load(Ordering::SeqCst) && *block_id == EntityUri::block(DOC_ID))
+    }
+}
+
+type Save = Box<dyn FnOnce() + Send>;
+
+/// The real file system, with the two things a test cannot make it do on
+/// demand: refuse the atomic exchange, and take a user's save in the instant
+/// between Holon's read and its write of the file.
+#[derive(Default)]
+struct HarnessFs {
+    refuses_exchange: AtomicBool,
+    save_before_write: Mutex<Option<Save>>,
+}
+
+impl HarnessFs {
+    fn save_now(&self) {
+        if let Some(save) = self.save_before_write.lock().unwrap().take() {
+            save();
+        }
+    }
+}
+
+#[async_trait]
+impl FileSystem for HarnessFs {
+    async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        RealFileSystem.read_to_string(path).await
+    }
+    async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        RealFileSystem.read(path).await
+    }
+    async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+        RealFileSystem.read_stamped(path).await
+    }
+    async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        RealFileSystem.write(path, contents).await
+    }
+    async fn write_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &FileStamp,
+        contents: &[u8],
+    ) -> std::io::Result<WriteBack> {
+        self.save_now();
+        RealFileSystem
+            .write_if_unchanged(path, expected, contents)
+            .await
+    }
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        contents: &[u8],
+    ) -> std::io::Result<Option<String>> {
+        if self.refuses_exchange.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("no atomic exchange for {}", path.display()),
+            ));
+        }
+        self.save_now();
+        RealFileSystem.write_swapping(path, contents).await
+    }
+    async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.remove(path).await
+    }
+    async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir_all(path).await
+    }
+    async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
+        RealFileSystem.scan_directory(root).await
+    }
+    async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        RealFileSystem.metadata(path).await
+    }
+    fn exists(&self, path: &Path) -> bool {
+        RealFileSystem.exists(path)
+    }
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        RealFileSystem.canonicalize(path)
     }
 }
 
@@ -127,6 +215,14 @@ enum Step {
     Restart,
     /// Holon stops without recording the written hashes, then starts again.
     Crash,
+    /// A Holon edit whose write finds no atomic exchange.
+    HolonRefused(Edit),
+    /// A Holon edit; the user saves `save` between Holon's read of the file
+    /// and its write.
+    HolonRaced {
+        edit: Edit,
+        save: OutsideEdit,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -144,17 +240,19 @@ fn any_case() -> impl Strategy<Value = Case> {
         pick.clone().prop_map(|pick| OutsideEdit::Delete { pick }),
         pick.clone().prop_map(|pick| OutsideEdit::Move { pick }),
     ];
+    let holon = prop_oneof![
+        pick.clone().prop_map(|pick| Edit::Content { pick }),
+        Just(Edit::NewHeadline),
+    ];
     (
         prop_oneof![Just(Registered::BeforeBoot), Just(Registered::Live)],
         prop::collection::vec(
             prop_oneof![
-                2 => prop_oneof![
-                    pick.prop_map(|pick| Edit::Content { pick }),
-                    Just(Edit::NewHeadline),
-                ]
-                .prop_map(Step::Holon),
-                3 => (outside, seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
+                2 => holon.clone().prop_map(Step::Holon),
+                3 => (outside.clone(), seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
                 1 => prop_oneof![Just(Step::Restart), Just(Step::Crash)],
+                1 => holon.clone().prop_map(Step::HolonRefused),
+                1 => (holon, outside).prop_map(|(edit, save)| Step::HolonRaced { edit, save }),
             ],
             1..6,
         ),
@@ -212,6 +310,30 @@ fn static_cases() -> Vec<Case> {
                     outside(O::Delete { pick: 0 }, Seen::Late),
                     Step::Restart,
                     Step::Holon(Edit::Content { pick: 0 }),
+                ],
+                // The file system refuses the exchange: the file keeps its
+                // bytes, the refusal shows, and the next write lifts it.
+                vec![
+                    Step::HolonRefused(Edit::Content { pick: 0 }),
+                    Step::Holon(Edit::Content { pick: 1 }),
+                ],
+                vec![
+                    Step::HolonRefused(Edit::NewHeadline),
+                    outside(O::Content { pick: 1 }, Seen::Watch),
+                    Step::Restart,
+                ],
+                // The user saves while Holon's write is open (COMMIT1634 a:
+                // the save goes back on disk and is read in).
+                vec![Step::HolonRaced {
+                    edit: Edit::Content { pick: 0 },
+                    save: O::Content { pick: 1 },
+                }],
+                vec![
+                    Step::HolonRaced {
+                        edit: Edit::NewHeadline,
+                        save: O::Delete { pick: 0 },
+                    },
+                    Step::Holon(Edit::Content { pick: 1 }),
                 ],
             ]
             .into_iter()
@@ -364,8 +486,8 @@ impl Expect {
 
 /// A user's save of the file outside Holon, as an editor writes it. Gives
 /// what the store must hold once the controller has seen it.
-fn edit_outside(v: &Vault, i: usize, edit: &OutsideEdit) -> Result<Expect, String> {
-    let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
+fn edit_outside(path: &Path, i: usize, edit: &OutsideEdit) -> Result<Expect, String> {
+    let disk = std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
     let (head, mut chunks) = headline_chunks(&disk);
     let with_id: Vec<usize> = (0..chunks.len())
         .filter(|&c| chunk_id(&chunks[c]).is_some())
@@ -409,7 +531,7 @@ fn edit_outside(v: &Vault, i: usize, edit: &OutsideEdit) -> Result<Expect, Strin
             Expect::Exists { text }
         }
     };
-    std::fs::write(&v.path, format!("{head}{}", chunks.concat()))
+    std::fs::write(path, format!("{head}{}", chunks.concat()))
         .map_err(|e| format!("write the outside edit: {e}"))?;
     Ok(expect)
 }
@@ -480,10 +602,14 @@ fn file_matches_store(v: &Vault) -> Result<(), String> {
 struct Run {
     v: Vault,
     mount: Arc<PageMount>,
+    fs: Arc<HarnessFs>,
     controller: FileSyncController,
     is_mount: bool,
     /// Outside edits the controller has not seen yet.
     unseen: Vec<Expect>,
+    /// The number of disclosures before an exchange was refused, until a
+    /// later write lifts the refusal.
+    swap_refused_at: Option<usize>,
 }
 
 impl Run {
@@ -499,20 +625,27 @@ impl Run {
         let v = vault();
         std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
         let mount = Arc::new(PageMount::default());
+        let fs = Arc::new(HarnessFs::default());
         // The life before the share: the file is an ordinary file.
-        let mut controller = v.restart().with_mount_registry(mount.clone());
+        let mut controller = v
+            .restart_over(fs.clone())
+            .with_mount_registry(mount.clone());
         boot_scan(&mut controller, &v).await?;
         mount.registered.store(is_mount, Ordering::SeqCst);
         if let Registered::BeforeBoot = registered {
-            controller = v.restart().with_mount_registry(mount.clone());
+            controller = v
+                .restart_over(fs.clone())
+                .with_mount_registry(mount.clone());
             boot_scan(&mut controller, &v).await?;
         }
         Ok(Run {
             v,
             mount,
+            fs,
             controller,
             is_mount,
             unseen: Vec::new(),
+            swap_refused_at: None,
         })
     }
 
@@ -523,7 +656,10 @@ impl Run {
                 .await
                 .map_err(|e| format!("record the written hashes at the stop: {e:#}"))?;
         }
-        self.controller = self.v.restart().with_mount_registry(self.mount.clone());
+        self.controller = self
+            .v
+            .restart_over(self.fs.clone())
+            .with_mount_registry(self.mount.clone());
         boot_scan(&mut self.controller, &self.v).await
     }
 
@@ -542,35 +678,126 @@ impl Run {
             .try_for_each(|e| holds(&self.v, e))
     }
 
+    fn stalls(&self) -> Result<(), String> {
+        let stalls: Vec<String> = self
+            .v
+            .disclosures
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("stalled "))
+            .collect();
+        match stalls.is_empty() {
+            true => Ok(()),
+            false => Err(format!("the write-back stalled: {stalls:?}")),
+        }
+    }
+
+    async fn holon(&mut self, i: usize, edit: &Edit) -> Result<(), String> {
+        let (id, text) = apply(&mut self.controller, &self.v, i, edit).await?;
+        // Holon's edit of a block the user changed unseen is a race; the
+        // 3-way rule of org files decides it, which the comparison with the
+        // ordinary file judges. The harness wires no text merger, so the
+        // rule there is whole-value LWW: the file wins.
+        let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
+        self.unseen.retain(|e| e.block() != Some(&id));
+        self.stalls()?;
+        self.seen_all()?;
+        file_matches_store(&self.v)?;
+        if let Some(at) = self.swap_refused_at.take() {
+            let lifted = format!("cleared {} mount-swap-refused", self.v.path.display());
+            if !self.v.disclosures.calls()[at..].contains(&lifted) {
+                return Err(format!(
+                    "the write lifted no refused exchange: {:?}",
+                    self.v.disclosures.calls()
+                ));
+            }
+        }
+        match raced {
+            true => Ok(()),
+            false => text_is_a_headline_on_disk(&self.v, &text),
+        }
+    }
+
+    /// The mount file keeps its bytes, the refusal is disclosed, and the
+    /// store holds the edit.
+    async fn holon_refused(&mut self, i: usize, edit: &Edit) -> Result<(), String> {
+        let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
+        let calls = self.v.disclosures.calls().len();
+        self.fs.refuses_exchange.store(true, Ordering::SeqCst);
+        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        self.fs.refuses_exchange.store(false, Ordering::SeqCst);
+        let (id, text) = applied?;
+        let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
+        self.unseen.retain(|e| e.block() != Some(&id));
+        self.stalls()?;
+        self.seen_all()?;
+        let after = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
+        if after != before {
+            return Err(format!(
+                "Holon wrote the mount file without an exchange.\n--- before\n{before}\n--- after\n{after}"
+            ));
+        }
+        let refused = format!("swap refused {}", self.v.path.display());
+        if !self.v.disclosures.calls()[calls..]
+            .iter()
+            .any(|c| c.starts_with(&refused))
+        {
+            return Err(format!(
+                "the refused exchange is not disclosed: {:?}",
+                self.v.disclosures.calls()
+            ));
+        }
+        self.swap_refused_at = Some(calls);
+        match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
+            true => Ok(()),
+            false => Err(format!("the store lost the edit {text:?}")),
+        }
+    }
+
+    /// The user's save survives Holon's write and reaches the store; Holon's
+    /// edit stays unless the save raced it on the same block.
+    async fn holon_raced(
+        &mut self,
+        i: usize,
+        edit: &Edit,
+        save: &OutsideEdit,
+    ) -> Result<(), String> {
+        let saved = Arc::new(Mutex::new(None));
+        let (path, save, slot) = (self.v.path.clone(), save.clone(), saved.clone());
+        *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
+            *slot.lock().unwrap() = Some(edit_outside(&path, i, &save));
+        }));
+        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        self.fs.save_before_write.lock().unwrap().take();
+        let (id, text) = applied?;
+        let expect = saved
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("Holon wrote no file, so the user's save never landed")??;
+        let raced = self.unseen.iter().any(|e| e.block() == Some(&id)) || expect.mentions(&id);
+        self.unseen.retain(|e| e.block() != Some(&id));
+        if let Some(block) = expect.block() {
+            self.unseen.retain(|e| !e.mentions(block));
+        }
+        self.unseen.push(expect);
+        self.stalls()?;
+        self.watch().await?;
+        self.seen_all()?;
+        match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
+            true => Ok(()),
+            false => Err(format!("the user's save took Holon's edit {text:?} away")),
+        }
+    }
+
     async fn step(&mut self, i: usize, step: &Step) -> Result<(), String> {
         match step {
-            Step::Holon(edit) => {
-                let (id, text) = apply(&mut self.controller, &self.v, i, edit).await?;
-                // Holon's edit of a block the user changed unseen is a race;
-                // the 3-way rule of org files decides it, which the comparison
-                // with the ordinary file judges. The harness wires no text
-                // merger, so the rule there is whole-value LWW: the file wins.
-                let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
-                self.unseen.retain(|e| e.block() != Some(&id));
-                let stalls: Vec<String> = self
-                    .v
-                    .disclosures
-                    .calls()
-                    .into_iter()
-                    .filter(|c| c.starts_with("stalled "))
-                    .collect();
-                if !stalls.is_empty() {
-                    return Err(format!("the write-back stalled: {stalls:?}"));
-                }
-                self.seen_all()?;
-                file_matches_store(&self.v)?;
-                match raced {
-                    true => Ok(()),
-                    false => text_is_a_headline_on_disk(&self.v, &text),
-                }
-            }
+            Step::Holon(edit) => self.holon(i, edit).await,
+            Step::HolonRefused(edit) if self.is_mount => self.holon_refused(i, edit).await,
+            Step::HolonRefused(edit) => self.holon(i, edit).await,
+            Step::HolonRaced { edit, save } => self.holon_raced(i, edit, save).await,
             Step::Outside { edit, seen } => {
-                let expect = edit_outside(&self.v, i, edit)?;
+                let expect = edit_outside(&self.v.path, i, edit)?;
                 if let Some(id) = expect.block() {
                     self.unseen.retain(|e| !e.mentions(id));
                 }
@@ -702,7 +929,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 }
                 mount.registered.store(true, Ordering::SeqCst);
                 if edited {
-                    edit_outside(&v, 0, &OutsideEdit::Content { pick: 0 }).unwrap();
+                    edit_outside(&v.path, 0, &OutsideEdit::Content { pick: 0 }).unwrap();
                 }
                 let before = blocks(&v);
                 let disk = std::fs::read_to_string(&v.path).unwrap();
@@ -727,7 +954,8 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                         v.disclosures.calls()
                     );
                     // The adopted Base takes the next outside edit.
-                    let expect = edit_outside(&v, 1, &OutsideEdit::Content { pick: 1 }).unwrap();
+                    let expect =
+                        edit_outside(&v.path, 1, &OutsideEdit::Content { pick: 1 }).unwrap();
                     controller.on_file_changed(&v.path).await.unwrap();
                     holds(&v, &expect).unwrap();
                     continue;

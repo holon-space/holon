@@ -489,7 +489,7 @@ impl FileSyncController {
                 self.disclose_stall(doc, &path, &cause);
                 EffectResult::Failed(Cause::retryable(cause))
             }
-            Ok(ProjectionWrite::SkippedReadOnly) => {
+            Ok(ProjectionWrite::SkippedReadOnly | ProjectionWrite::SwapRefused) => {
                 self.owed.remove(doc);
                 unchanged()
             }
