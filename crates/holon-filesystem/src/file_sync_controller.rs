@@ -808,6 +808,10 @@ pub struct FileSyncController {
     /// removal of the store's own unwritten edit. Each entry is superseded by
     /// `last_projection` as soon as this session writes or reads that file.
     booted_base_hash: HashMap<CanonicalPath, String>,
+    /// Files whose open Intent the boot could not resolve: the file holds
+    /// neither Holon's write nor the base. A share mount trusts no base for
+    /// them.
+    unresolved_intent: HashSet<CanonicalPath>,
 
     /// The bytes Holon last wrote to each file, device-local beside the
     /// projection. Loaded lazily — a base is read only when a file's bytes no
@@ -1278,6 +1282,7 @@ impl FileSyncController {
             last_projection: HashMap::new(),
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
+            unresolved_intent: HashSet::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
             last_projection_doc: HashMap::new(),
@@ -1891,6 +1896,14 @@ impl FileSyncController {
                      ingest when disk_bytes hash matches)",
                     self.last_projection_hash.len()
                 );
+                let intents = self
+                    .base_sidecars
+                    .intents(&live_rows)
+                    .await
+                    .context("read the open Intents in .holon/bases")?;
+                for (row, intent) in intents {
+                    self.resolve_intent(&row, intent).await?;
+                }
                 // A base no row claims can never be read, so one pass here is
                 // the whole lifecycle. A failed sweep leaves the bases alone
                 // and must not stop the boot.
@@ -5420,7 +5433,11 @@ impl FileSyncController {
                 self.root_dir.display()
             )
         })?;
-        if let Some(expected) = self.booted_base_hash.get(canonical) {
+        if let Some(expected) = self
+            .booted_base_hash
+            .get(canonical)
+            .filter(|_| !self.unresolved_intent.contains(canonical))
+        {
             let row = EntityUri::file(&rel_path.to_string_lossy());
             let persisted = self
                 .base_sidecars
@@ -8287,6 +8304,126 @@ impl FileSyncController {
             })
     }
 
+    /// The commit of a write that landed: `written` becomes the base of
+    /// `canonical`, and the Intent goes. Base before row before Intent, so a
+    /// crash at any point leaves a state the boot resolves
+    /// ([`resolve_intent`](Self::resolve_intent)).
+    async fn commit_base(
+        &mut self,
+        canonical: &CanonicalPath,
+        rel_path: &Path,
+        doc_id: &EntityUri,
+        written: &str,
+    ) -> Result<()> {
+        let row = EntityUri::file(&rel_path.to_string_lossy());
+        let base = self
+            .base_sidecars
+            .put(&row, written)
+            .await
+            .context("store the written bytes as the merge base in .holon/bases")?;
+        self.write_file_row(canonical, rel_path, "", &base, doc_id, &[])
+            .await
+            .context("record the new merge base in the file row")?;
+        self.base_sidecars
+            .drop_intent(&row)
+            .await
+            .context("drop the committed Intent from .holon/bases")?;
+        Ok(())
+    }
+
+    /// The boot's reading of an Intent a crash left open on `row`. The file
+    /// holds the Intent: Holon's own write landed, so it is committed, never
+    /// read in. The file hashes to the base: the write never landed. Anything
+    /// else may sit on either (disclosed): a share mount holds, an ordinary
+    /// file is read in against the base. The Intent stays until the ingest
+    /// stores a new base or the next write replaces it.
+    async fn resolve_intent(&mut self, row: &EntityUri, intent: String) -> Result<()> {
+        let Some(canonical) = self.file_uri_to_canonical_path(row)? else {
+            return Ok(());
+        };
+        let intent_hash = crate::base_sidecar::BaseSidecars::hash(&intent);
+        let base_hash = self
+            .booted_base_hash
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_default();
+        let path = canonical.as_path_buf().clone();
+        if base_hash == intent_hash {
+            return Ok(self.base_sidecars.drop_intent(row).await?);
+        }
+        let disk = match self.fs.read_to_string(&path).await {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("read {} to resolve the Intent a crash left", path.display())
+                });
+            }
+        };
+        let tmp = crate::fs_port::swap_temp_path(&path)?;
+        if self.fs.exists(&tmp) {
+            let left = self
+                .fs
+                .read_to_string(&tmp)
+                .await
+                .with_context(|| format!("read the exchange temp file {}", tmp.display()))?;
+            let swapped = disk.as_deref() == Some(intent.as_str());
+            if left == intent
+                || (swapped && crate::base_sidecar::BaseSidecars::hash(&left) == base_hash)
+            {
+                self.fs
+                    .remove(&tmp)
+                    .await
+                    .with_context(|| format!("remove the exchange temp file {}", tmp.display()))?;
+            } else if swapped {
+                // A save came back from the exchange: it goes back on disk,
+                // and the boot ingest reads it against the base.
+                let out = self.fs.write_swapping(&path, left.as_bytes()).await?;
+                let kept = match out {
+                    Some(out) if out == intent => None,
+                    Some(out) => Some(out),
+                    None => Some(left),
+                };
+                if let Some(kept) = kept {
+                    self.fs.write(&tmp, kept.as_bytes()).await?;
+                    anyhow::bail!(
+                        "{} changed while the boot put a save back on it; the text it held is \
+                         at {}",
+                        path.display(),
+                        tmp.display()
+                    );
+                }
+                return Ok(self.base_sidecars.drop_intent(row).await?);
+            }
+        }
+        match disk {
+            Some(disk) if disk == intent => {
+                let base = self.base_sidecars.put(row, &intent).await?;
+                self.block_reader
+                    .record_file_hash(row, "", &base)
+                    .await
+                    .with_context(|| format!("commit the Intent of {}", path.display()))?;
+                self.booted_base_hash.insert(canonical, base);
+                Ok(self.base_sidecars.drop_intent(row).await?)
+            }
+            Some(disk) if crate::base_sidecar::BaseSidecars::hash(&disk) == base_hash => {
+                Ok(self.base_sidecars.drop_intent(row).await?)
+            }
+            _ => {
+                if let Some(disclosure) = &self.writeback_disclosure {
+                    disclosure.writeback_degraded(&format!(
+                        "{}: Holon stopped while it wrote this file, and the file now holds \
+                         neither what it wrote nor what it held before. It is read in against \
+                         what it held before; a share mount waits for the user instead",
+                        path.display()
+                    ));
+                }
+                self.unresolved_intent.insert(canonical);
+                Ok(())
+            }
+        }
+    }
+
     /// Write the `file` row of `canonical`. A row this session already wrote
     /// with the empty hash, the same document and base and no members is not
     /// written again.
@@ -10889,6 +11026,17 @@ impl FileSyncController {
             self.probe_share_file(path, rendered).await?,
             ShareProbe::RegisteredMount(_)
         );
+        let row = EntityUri::file(&rel_path.to_string_lossy());
+        self.base_sidecars
+            .put_intent(&row, rendered)
+            .await
+            .with_context(|| {
+                format!(
+                    "Holon did not write {}: it cannot store the Intent of the write in \
+                     .holon/bases",
+                    path.display()
+                )
+            })?;
         let outcome = match mount {
             true => self.swap_mount_file(path, basis, rendered).await,
             false => self
@@ -10897,6 +11045,23 @@ impl FileSyncController {
                 .await
                 .map_err(anyhow::Error::from),
         };
+        let landed = matches!(outcome, Ok(WriteBack::Written));
+        let unknown = matches!(&outcome, Err(e) if !e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            e.kind() == std::io::ErrorKind::Unsupported || is_read_only_fs(e)
+        }));
+        // An error of unknown effect keeps the Intent: the next boot compares
+        // the file with it.
+        if !landed && !unknown {
+            self.base_sidecars
+                .drop_intent(&row)
+                .await
+                .with_context(|| {
+                    format!(
+                        "drop the Intent of the write of {} that did not land",
+                        path.display()
+                    )
+                })?;
+        }
         match outcome {
             Ok(WriteBack::Changed) => {
                 self.schedule_reingest(&canonical, path, basis.content.as_deref());
@@ -10905,6 +11070,9 @@ impl FileSyncController {
             Ok(WriteBack::Written) => {
                 #[cfg(feature = "crash-injection")]
                 crate::crash_injection::reached("after_write_back");
+                self.commit_base(&canonical, rel_path, doc_id, rendered)
+                    .await
+                    .with_context(|| format!("Holon wrote {}", path.display()))?;
                 if let (true, Some(disclosure)) = (mount, &self.writeback_disclosure) {
                     disclosure.file_condition_cleared(
                         path,

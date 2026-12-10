@@ -70,13 +70,58 @@ impl BaseSidecars {
         Ok((Self::hash(&text) == expected_hash).then_some(text))
     }
 
-    /// Delete every base that no live `file` row claims. One pass at boot is
-    /// enough: an orphan is never read, because reading goes through a row.
+    fn intent_path_of(&self, row: &EntityUri) -> PathBuf {
+        self.path_of(row).with_extension("intent")
+    }
+
+    /// Store `text` as the Intent of `row`: the bytes Holon is about to
+    /// write. It stays until the write is committed as the base or known not
+    /// to have landed, so a boot after a crash in between can tell Holon's own
+    /// write from an outside edit.
+    pub async fn put_intent(&self, row: &EntityUri, text: &str) -> std::io::Result<()> {
+        self.fs.create_dir_all(&self.dir).await?;
+        self.fs
+            .write(&self.intent_path_of(row), text.as_bytes())
+            .await
+    }
+
+    pub async fn drop_intent(&self, row: &EntityUri) -> std::io::Result<()> {
+        self.fs.remove(&self.intent_path_of(row)).await
+    }
+
+    /// The open Intent of each of `live` that has one.
+    pub async fn intents(&self, live: &[EntityUri]) -> std::io::Result<Vec<(EntityUri, String)>> {
+        if !self.fs.exists(&self.dir) {
+            return Ok(Vec::new());
+        }
+        let present: HashSet<PathBuf> = self
+            .fs
+            .scan_directory(&self.dir)
+            .await?
+            .files
+            .into_iter()
+            .collect();
+        let mut open = Vec::new();
+        for row in live {
+            let path = self.intent_path_of(row);
+            if present.contains(&path) {
+                open.push((row.clone(), self.fs.read_to_string(&path).await?));
+            }
+        }
+        Ok(open)
+    }
+
+    /// Delete every base and Intent that no live `file` row claims. One pass
+    /// at boot is enough: an orphan is never read, because reading goes
+    /// through a row.
     pub async fn sweep(&self, live: &[EntityUri]) -> std::io::Result<usize> {
         if !self.fs.exists(&self.dir) {
             return Ok(0);
         }
-        let claimed: HashSet<PathBuf> = live.iter().map(|row| self.path_of(row)).collect();
+        let claimed: HashSet<PathBuf> = live
+            .iter()
+            .flat_map(|row| [self.path_of(row), self.intent_path_of(row)])
+            .collect();
         let mut swept = 0;
         for file in self.fs.scan_directory(&self.dir).await?.files {
             if !claimed.contains(&file) {

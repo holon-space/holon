@@ -81,6 +81,9 @@ type Save = Box<dyn FnOnce() + Send>;
 struct HarnessFs {
     refuses_exchange: AtomicBool,
     save_before_write: Mutex<Option<Save>>,
+    /// Where the next write of the vault file dies, as a crash would.
+    crash: Mutex<Option<CrashAt>>,
+    wrote_file: AtomicBool,
 }
 
 impl HarnessFs {
@@ -89,6 +92,45 @@ impl HarnessFs {
             save();
         }
     }
+
+    /// Whether the armed crash is `at` and `reached`; firing disarms it.
+    fn dies(&self, at: CrashAt, reached: bool) -> bool {
+        let mut crash = self.crash.lock().unwrap();
+        let fires = reached && *crash == Some(at);
+        if fires {
+            *crash = None;
+        }
+        fires
+    }
+
+    /// The write of the vault file, with the crash points around it.
+    async fn file_write<T>(
+        &self,
+        write: impl std::future::Future<Output = std::io::Result<T>>,
+    ) -> std::io::Result<T> {
+        if self.dies(CrashAt::BeforeWrite, true) {
+            return Err(died());
+        }
+        let written = write.await?;
+        self.wrote_file.store(true, Ordering::SeqCst);
+        let mut crash = self.crash.lock().unwrap();
+        // An ordinary file's write leaves no exchange temp file.
+        match *crash {
+            Some(CrashAt::AfterWrite | CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave) => {
+                *crash = None;
+                Err(died())
+            }
+            _ => Ok(written),
+        }
+    }
+}
+
+fn died() -> std::io::Error {
+    std::io::Error::other("[harness] Holon dies here")
+}
+
+fn is_intent(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "intent")
 }
 
 #[async_trait]
@@ -103,7 +145,13 @@ impl FileSystem for HarnessFs {
         RealFileSystem.read_stamped(path).await
     }
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
-        RealFileSystem.write(path, contents).await
+        RealFileSystem.write(path, contents).await?;
+        let wrote = self.wrote_file.load(Ordering::SeqCst);
+        let base = path.components().any(|c| c.as_os_str() == "bases") && !is_intent(path);
+        match self.dies(CrashAt::AfterBaseSaved, wrote && base) {
+            true => Err(died()),
+            false => Ok(()),
+        }
     }
     async fn write_if_unchanged(
         &self,
@@ -112,8 +160,7 @@ impl FileSystem for HarnessFs {
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
         self.save_now();
-        RealFileSystem
-            .write_if_unchanged(path, expected, contents)
+        self.file_write(RealFileSystem.write_if_unchanged(path, expected, contents))
             .await
     }
     async fn write_swapping(
@@ -128,9 +175,34 @@ impl FileSystem for HarnessFs {
             ));
         }
         self.save_now();
-        RealFileSystem.write_swapping(path, contents).await
+        if self.dies(CrashAt::BeforeWrite, true) {
+            return Err(died());
+        }
+        let out = RealFileSystem.write_swapping(path, contents).await?;
+        self.wrote_file.store(true, Ordering::SeqCst);
+        let at = *self.crash.lock().unwrap();
+        match at {
+            Some(CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave) => {
+                // Dies before the exchange's temp file, which now holds the
+                // swapped-out text, is removed.
+                if let Some(out) = &out {
+                    std::fs::write(holon_filesystem::fs_port::swap_temp_path(path)?, out)?;
+                }
+                *self.crash.lock().unwrap() = None;
+                Err(died())
+            }
+            Some(CrashAt::AfterWrite) => {
+                *self.crash.lock().unwrap() = None;
+                Err(died())
+            }
+            _ => Ok(out),
+        }
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        let wrote = self.wrote_file.load(Ordering::SeqCst);
+        if self.dies(CrashAt::BeforeIntentDropped, wrote && is_intent(path)) {
+            return Err(died());
+        }
         RealFileSystem.remove(path).await
     }
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
@@ -204,6 +276,25 @@ enum Seen {
     Late,
 }
 
+/// Where a Holon write dies, in the order the write takes these steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashAt {
+    /// The Intent is stored, the file not written.
+    BeforeWrite,
+    /// The file holds Holon's write; nothing records it yet.
+    AfterWrite,
+    /// A mount: the exchange happened, its temp file still holds the text
+    /// the file held. An ordinary file: `AfterWrite`.
+    AfterExchange,
+    /// As `AfterExchange`, and the user saved between Holon's read and its
+    /// write, so the temp file holds that save.
+    AfterExchangeOfASave,
+    /// The written bytes are the base file; the row still names the old base.
+    AfterBaseSaved,
+    /// Base and row are committed; the Intent is still there.
+    BeforeIntentDropped,
+}
+
 #[derive(Clone, Debug)]
 enum Step {
     Holon(Edit),
@@ -223,6 +314,12 @@ enum Step {
         edit: Edit,
         save: OutsideEdit,
     },
+    /// A Holon edit whose write dies at `at`; while Holon is closed a peer
+    /// changes the edited block; then Holon starts again.
+    HolonCrashed {
+        edit: Edit,
+        at: CrashAt,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +337,14 @@ fn any_case() -> impl Strategy<Value = Case> {
         pick.clone().prop_map(|pick| OutsideEdit::Delete { pick }),
         pick.clone().prop_map(|pick| OutsideEdit::Move { pick }),
     ];
+    let crash_at = prop_oneof![
+        Just(CrashAt::BeforeWrite),
+        Just(CrashAt::AfterWrite),
+        Just(CrashAt::AfterExchange),
+        Just(CrashAt::AfterExchangeOfASave),
+        Just(CrashAt::AfterBaseSaved),
+        Just(CrashAt::BeforeIntentDropped),
+    ];
     let holon = prop_oneof![
         pick.clone().prop_map(|pick| Edit::Content { pick }),
         Just(Edit::NewHeadline),
@@ -252,7 +357,8 @@ fn any_case() -> impl Strategy<Value = Case> {
                 3 => (outside.clone(), seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
                 1 => prop_oneof![Just(Step::Restart), Just(Step::Crash)],
                 1 => holon.clone().prop_map(Step::HolonRefused),
-                1 => (holon, outside).prop_map(|(edit, save)| Step::HolonRaced { edit, save }),
+                1 => (holon.clone(), outside).prop_map(|(edit, save)| Step::HolonRaced { edit, save }),
+                1 => (holon, crash_at).prop_map(|(edit, at)| Step::HolonCrashed { edit, at }),
             ],
             1..6,
         ),
@@ -335,8 +441,55 @@ fn static_cases() -> Vec<Case> {
                     },
                     Step::Holon(Edit::Content { pick: 1 }),
                 ],
+                // Found by the generator: a move after a refused exchange
+                // moves the headline in a file that lacks Holon's edit.
+                vec![
+                    Step::HolonRefused(Edit::NewHeadline),
+                    outside(O::Move { pick: 0 }, Seen::Watch),
+                ],
+                // Found by the generator: the file wins a raced edit, so
+                // there is no write to refuse.
+                vec![
+                    outside(O::Content { pick: 1 }, Seen::Late),
+                    Step::HolonRefused(Edit::Content { pick: 1 }),
+                ],
+                // Found by the generator: the user deletes Holon's new
+                // headline, then Holon crashes. The written bytes must be the
+                // base the boot diffs the file against (CRASHBASE1634 a).
+                vec![
+                    Step::Holon(Edit::NewHeadline),
+                    outside(O::Delete { pick: 2 }, Seen::Late),
+                    Step::Crash,
+                ],
             ]
             .into_iter()
+            .chain(
+                [
+                    CrashAt::BeforeWrite,
+                    CrashAt::AfterWrite,
+                    CrashAt::AfterExchange,
+                    CrashAt::AfterExchangeOfASave,
+                    CrashAt::AfterBaseSaved,
+                    CrashAt::BeforeIntentDropped,
+                ]
+                .into_iter()
+                .flat_map(|at| {
+                    [
+                        vec![Step::HolonCrashed {
+                            edit: Edit::Content { pick: 0 },
+                            at,
+                        }],
+                        vec![
+                            Step::HolonCrashed {
+                                edit: Edit::NewHeadline,
+                                at,
+                            },
+                            outside(O::Delete { pick: 2 }, Seen::Late),
+                            Step::Crash,
+                        ],
+                    ]
+                }),
+            )
             .map(move |steps| Case { registered, steps })
         })
         .collect()
@@ -610,6 +763,11 @@ struct Run {
     /// The number of disclosures before an exchange was refused, until a
     /// later write lifts the refusal.
     swap_refused_at: Option<usize>,
+    /// Disclosures before this index belong to a write that died on purpose.
+    stalls_from: usize,
+    /// A refused exchange left the mount file without a write the ordinary
+    /// file got, so later outside edits apply to different texts.
+    diverged: bool,
 }
 
 impl Run {
@@ -646,6 +804,8 @@ impl Run {
             is_mount,
             unseen: Vec::new(),
             swap_refused_at: None,
+            stalls_from: 0,
+            diverged: false,
         })
     }
 
@@ -684,6 +844,7 @@ impl Run {
             .disclosures
             .calls()
             .into_iter()
+            .skip(self.stalls_from)
             .filter(|c| c.starts_with("stalled "))
             .collect();
         match stalls.is_empty() {
@@ -737,6 +898,13 @@ impl Run {
                 "Holon wrote the mount file without an exchange.\n--- before\n{before}\n--- after\n{after}"
             ));
         }
+        // A raced edit the file wins (3-way rule) leaves no write to refuse.
+        if file_matches_store(&self.v).is_ok() {
+            return match raced {
+                true => Ok(()),
+                false => Err("the edit left the file equal to the store's render".to_string()),
+            };
+        }
         let refused = format!("swap refused {}", self.v.path.display());
         if !self.v.disclosures.calls()[calls..]
             .iter()
@@ -748,6 +916,7 @@ impl Run {
             ));
         }
         self.swap_refused_at = Some(calls);
+        self.diverged = true;
         match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
             true => Ok(()),
             false => Err(format!("the store lost the edit {text:?}")),
@@ -790,8 +959,73 @@ impl Run {
         }
     }
 
+    /// The crash loses nothing: the store keeps the peer's change of the
+    /// block Holon wrote (the boot never reads Holon's own write in as an
+    /// outside edit), and every outside edit made before.
+    async fn holon_crashed(&mut self, i: usize, edit: &Edit, at: CrashAt) -> Result<(), String> {
+        self.fs.wrote_file.store(false, Ordering::SeqCst);
+        *self.fs.crash.lock().unwrap() = Some(at);
+        let saved = Arc::new(Mutex::new(None));
+        if at == CrashAt::AfterExchangeOfASave {
+            let (path, slot) = (self.v.path.clone(), saved.clone());
+            *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
+                *slot.lock().unwrap() = Some(edit_outside(&path, i, &OutsideEdit::IdlessHeadline));
+            }));
+        }
+        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        self.fs.save_before_write.lock().unwrap().take();
+        if let Some(expect) = saved.lock().unwrap().take() {
+            self.unseen.push(expect?);
+        }
+        // An ordinary file's write finds the save and does not happen.
+        let saved_on_ordinary = !self.is_mount && at == CrashAt::AfterExchangeOfASave;
+        if let Some(at) = self.fs.crash.lock().unwrap().take() {
+            if !saved_on_ordinary {
+                return Err(format!("the write never reached {at:?}: {applied:?}"));
+            }
+        }
+        let id = match applied {
+            Ok((id, _)) if saved_on_ordinary => id,
+            Ok(_) => return Err("the write went on after Holon died".to_string()),
+            Err(e) if e.contains("[harness] Holon dies here") => match edit {
+                Edit::Content { .. } if !doc_children(&self.v).is_empty() => {
+                    doc_children(&self.v)
+                        .into_iter()
+                        .find(|b| b.content == format!("edit {i}"))
+                        .ok_or("the store lost Holon's edit")?
+                        .id
+                }
+                _ => holon_headline_id(i),
+            },
+            Err(e) => return Err(e),
+        };
+        self.stalls_from = self.v.disclosures.calls().len();
+        let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
+        self.unseen.retain(|e| e.block() != Some(&id));
+        let peer = format!("peer {i}");
+        {
+            let mut store = self.v.store.lock().unwrap();
+            let block = store.get_mut(&id).ok_or("the edited block is not stored")?;
+            block.content = peer.clone();
+        }
+        self.restart(false).await?;
+        self.seen_all()?;
+        match raced
+            || doc_children(&self.v)
+                .iter()
+                .any(|b| b.id == id && b.content == peer)
+        {
+            true => Ok(()),
+            false => Err(format!(
+                "the boot read Holon's own write in over the peer's {peer:?}: {:?}",
+                doc_children(&self.v)
+            )),
+        }
+    }
+
     async fn step(&mut self, i: usize, step: &Step) -> Result<(), String> {
         match step {
+            Step::HolonCrashed { edit, at } => self.holon_crashed(i, edit, *at).await,
             Step::Holon(edit) => self.holon(i, edit).await,
             Step::HolonRefused(edit) if self.is_mount => self.holon_refused(i, edit).await,
             Step::HolonRefused(edit) => self.holon(i, edit).await,
@@ -857,7 +1091,13 @@ async fn run(case: &Case) -> Result<(), String> {
         }
         let [mount, ordinary] = &runs;
         if mount.unseen.is_empty() && ordinary.unseen.is_empty() {
-            let (m, o) = (blocks(&mount.v), blocks(&ordinary.v));
+            let (mut m, mut o) = (blocks(&mount.v), blocks(&ordinary.v));
+            // A move "to the end" of two different files ends in different
+            // orders; the blocks must still agree.
+            if mount.diverged {
+                m.sort();
+                o.sort();
+            }
             if m != o {
                 return Err(format!(
                     "after step {i} {step:?}: the mount's store differs from the ordinary \

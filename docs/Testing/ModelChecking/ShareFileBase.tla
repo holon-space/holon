@@ -107,7 +107,7 @@ PeerOp ==
         /\ UNCHANGED history
 
 \* Holon stores the Intent (the next text) and writes it to the temp path.
-\* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_write
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:write_back_or_skip_readonly
 StartRender ==
     /\ mode = "run" /\ ~held /\ pc = "idle" /\ ~intentOpen
     /\ doc # base
@@ -150,7 +150,7 @@ Rename ==
 
 \* The swap: the file gets the rendered text, the temp path the text the file
 \* held. Holon's own write fires the watcher.
-\* Models: crates/holon-filesystem/src/fs_port.rs:replace_via_temp
+\* Models: crates/holon-filesystem/src/fs_port.rs:swap_via_temp
 SwapWrite ==
     /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "rendered"
     /\ disk' = tmp
@@ -162,8 +162,8 @@ SwapWrite ==
 
 \* One step: read the swapped-out text in against the Base, commit the Intent
 \* as the new Base, clear the Intent, remove the temp file.
-\* Models: crates/holon-filesystem/src/file_sync_controller/writeback.rs:catch_up_write
-\* and crates/holon-filesystem/src/base_sidecar.rs:put
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:swap_mount_file
+\* and crates/holon-filesystem/src/file_sync_controller.rs:commit_base
 Commit ==
     /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "swapped"
     /\ Ingest(tmp)
@@ -208,7 +208,7 @@ Crash ==
 \* The boot finds a temp file. After the swap (the file holds the Intent) the
 \* temp file holds the swapped-out text: read it in and commit. Before the
 \* swap the temp file holds the Intent: drop it. Else the boot holds.
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:booted_base_for
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:resolve_intent
 BootTmp ==
     /\ mode = "boot" /\ tmpPresent /\ ~held
     /\ IF disk = intent /\ hasBase
@@ -229,8 +229,8 @@ BootTmp ==
 \* commit) or the Base (no change), else the boot holds. No Base: a file that
 \* equals the render becomes the Base, else the boot holds; never an ingest
 \* against an empty Base. Else the delta Base -> file is read in.
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:ingest_file
-\* and crates/holon-filesystem/src/file_sync_controller.rs:booted_base_for
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:resolve_intent
+\* and crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 Boot ==
     /\ mode = "boot" /\ ~tmpPresent /\ ~held
     /\ ev' = FALSE
@@ -272,7 +272,7 @@ Resolve ==
     /\ ev' = FALSE
     /\ UNCHANGED <<doc, made, ingested, badIngest, crashes>>
 
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:skip_registered_mount
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 \* (the hold condition and its exits replace the skip)
 DiscardFileEdit ==
     /\ held
@@ -280,7 +280,7 @@ DiscardFileEdit ==
     /\ discarded' = discarded \cup ((disk \cup Tmp) \ doc)
     /\ UNCHANGED kept
 
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:skip_registered_mount
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 KeepCopy ==
     /\ held
     /\ Resolve

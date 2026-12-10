@@ -536,8 +536,9 @@ mod read_only_home {
         }
     }
 
-    /// A mount that counts removals. When read-only, every write and removal
-    /// of a page file fails with EROFS; Holon's own `.holon/` stays writable.
+    /// A mount that counts removals of page files. When read-only, every write
+    /// and removal of a page file fails with EROFS; Holon's own `.holon/`
+    /// stays writable.
     struct Mount {
         read_only: bool,
         removals: AtomicUsize,
@@ -587,7 +588,9 @@ mod read_only_home {
             RealFileSystem.write(path, contents).await
         }
         async fn remove(&self, path: &Path) -> std::io::Result<()> {
-            self.removals.fetch_add(1, Ordering::SeqCst);
+            if path.extension().is_some_and(|e| e == "org") {
+                self.removals.fetch_add(1, Ordering::SeqCst);
+            }
             if self.refuses(path) {
                 return Err(erofs(path));
             }

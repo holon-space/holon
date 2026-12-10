@@ -377,6 +377,22 @@ pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(path.with_file_name(temp))
 }
 
+/// The temp path of the exchange that writes `path`. One per file, so the boot
+/// finds what a crash left there: the controller writes a file once at a
+/// time. Its pid field is 0, which no user process has.
+pub fn swap_temp_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("exchange target has no file name: {}", path.display()),
+        )
+    })?;
+    let mut temp = std::ffi::OsString::from(".");
+    temp.push(name);
+    temp.push(format!("{ATOMIC_TEMP_INFIX}0-0"));
+    Ok(path.with_file_name(temp))
+}
+
 /// The target `temp` is on its way to, or `None` when `temp` is not the temp
 /// half of one of our atomic replacements.
 ///
@@ -567,7 +583,7 @@ fn replace_via_temp(
 /// happened the temp path holds the user's text, so an error after it keeps
 /// the temp file and names it: removing it would lose that text.
 fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>> {
-    let temp = atomic_temp_path(path)?;
+    let temp = swap_temp_path(path)?;
     let stage = || -> std::io::Result<()> {
         let mut file = std::fs::File::create(&temp)?;
         std::io::Write::write_all(&mut file, contents)?;
