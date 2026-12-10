@@ -1,20 +1,32 @@
-//! Edits of a page whose file is a registered share mount reach that file,
-//! whether the mount was registered before the boot scan (a restart over a
-//! store that holds the share) or after it (a live share).
+//! A registered share-mount file acts like any other org file for the user:
+//! Holon's edits of the page reach the file, and an outside edit of the file
+//! reaches the shared document (SINK1634 c). It holds whether the mount was
+//! registered before the boot scan (a restart over a store that holds the
+//! share) or after it (a live share), and whether the outside edit reaches the
+//! controller by a watcher event, by Holon's next write or by the next boot.
 //!
-//! The boot scan skips a registered mount file (Model.md invariant 11), so the
-//! skip must not also keep the document out of write-back. The registry
-//! answers by document id only, as `is_registered_mount` does for a page share
-//! on the sharing and on the receiving device alike, so one draw covers both
-//! roles.
+//! The registry answers by document id only, as `is_registered_mount` does for
+//! a page share on the sharing and on the receiving device alike, so one draw
+//! covers both roles.
+//!
+//! Oracle: each case runs twice, over the mount and over the same file
+//! unregistered (an ordinary org file). At each point where the controller has
+//! seen an outside edit, the outside edit is in the store (the same edit made
+//! in the app), and the two stores hold the same blocks.
 //!
 //! @pbt kind harness
 //! @pbt covers registered-mount-boot-writeback — boot scan over a registered
 //! page-mount file, then content edits and new headlines: the file equals the
 //! render of the store
+//! @pbt covers share-mount-outside-edit — an outside edit of a registered
+//! page-mount file (content, id-less headline, delete; seen by a watcher event,
+//! by Holon's next write or by a restart) reaches the store as on an ordinary
+//! file
 //! @pbt overlaps boot_suite::share_mount_boot_writeback — kept: that test runs
 //! one instance and cannot draw the receiver; this layer does not know the role
+//! @pbt gate nextest (holon-orgmode, test binary `main`)
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -70,46 +82,101 @@ enum Registered {
     Live,
 }
 
+/// A Holon edit. `pick` indexes the document's stored children.
 #[derive(Clone, Debug)]
 enum Edit {
-    Content { headline: usize },
+    Content { pick: usize },
     NewHeadline,
+}
+
+/// An edit of the file outside Holon. `pick` indexes the file's headlines that
+/// carry an id.
+#[derive(Clone, Debug)]
+enum OutsideEdit {
+    Content { pick: usize },
+    IdlessHeadline,
+    Delete { pick: usize },
+}
+
+/// How the controller first learns of an outside edit.
+#[derive(Clone, Copy, Debug)]
+enum Seen {
+    /// A watcher event right after the save.
+    Watch,
+    /// No event now: Holon's next write, the next boot or the final watcher
+    /// event finds it.
+    Late,
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    Holon(Edit),
+    Outside { edit: OutsideEdit, seen: Seen },
+    Restart,
 }
 
 #[derive(Clone, Debug)]
 struct Case {
     registered: Registered,
-    edits: Vec<Edit>,
+    steps: Vec<Step>,
 }
 
 fn any_case() -> impl Strategy<Value = Case> {
+    let pick = 0..4usize;
+    let seen = prop_oneof![Just(Seen::Watch), Just(Seen::Late)];
+    let outside = prop_oneof![
+        pick.clone().prop_map(|pick| OutsideEdit::Content { pick }),
+        Just(OutsideEdit::IdlessHeadline),
+        pick.clone().prop_map(|pick| OutsideEdit::Delete { pick }),
+    ];
     (
         prop_oneof![Just(Registered::BeforeBoot), Just(Registered::Live)],
         prop::collection::vec(
             prop_oneof![
-                (0..HEADLINES.len()).prop_map(|headline| Edit::Content { headline }),
-                Just(Edit::NewHeadline),
+                2 => prop_oneof![
+                    pick.prop_map(|pick| Edit::Content { pick }),
+                    Just(Edit::NewHeadline),
+                ]
+                .prop_map(Step::Holon),
+                3 => (outside, seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
+                1 => Just(Step::Restart),
             ],
-            1..4,
+            1..6,
         ),
     )
-        .prop_map(|(registered, edits)| Case { registered, edits })
+        .prop_map(|(registered, steps)| Case { registered, steps })
 }
 
 fn static_cases() -> Vec<Case> {
+    use OutsideEdit as O;
+    let outside = |edit, seen| Step::Outside { edit, seen };
     [Registered::BeforeBoot, Registered::Live]
         .into_iter()
         .flat_map(|registered| {
             [
-                Case {
-                    registered,
-                    edits: vec![Edit::Content { headline: 0 }],
-                },
-                Case {
-                    registered,
-                    edits: vec![Edit::NewHeadline],
-                },
+                vec![Step::Holon(Edit::Content { pick: 0 })],
+                vec![Step::Holon(Edit::NewHeadline)],
+                // The card's red-first case: an outside edit, its watcher
+                // event, then a Holon edit of another block.
+                vec![
+                    outside(O::Content { pick: 0 }, Seen::Watch),
+                    Step::Holon(Edit::Content { pick: 1 }),
+                ],
+                // Holon's next write is the first to see the outside edit.
+                vec![
+                    outside(O::Content { pick: 0 }, Seen::Late),
+                    Step::Holon(Edit::Content { pick: 1 }),
+                ],
+                // An edit made while Holon is closed.
+                vec![outside(O::Content { pick: 0 }, Seen::Late), Step::Restart],
+                vec![outside(O::IdlessHeadline, Seen::Watch)],
+                vec![
+                    outside(O::Delete { pick: 1 }, Seen::Watch),
+                    Step::Holon(Edit::NewHeadline),
+                ],
             ]
+            .into_iter()
+            .map(move |steps| Case { registered, steps })
         })
         .collect()
 }
@@ -154,40 +221,40 @@ fn doc_children(v: &Vault) -> Vec<Block> {
         .collect()
 }
 
+fn holon_headline_id(i: usize) -> EntityUri {
+    EntityUri::block(&format!("20260908T0901{i:02}"))
+}
+
 /// A Holon edit: the store takes it, then write-back gets its block change.
-/// Gives the edited text.
+/// Gives the edited block and its text. A content edit of a document without
+/// blocks has no target: it adds a headline instead.
 async fn apply(
     controller: &mut FileSyncController,
     v: &Vault,
     i: usize,
     edit: &Edit,
-) -> Result<String, String> {
+) -> Result<(EntityUri, String), String> {
     let doc = EntityUri::block(DOC_ID);
     let siblings = doc_children(v);
     let (block, prev) = match edit {
-        Edit::Content { headline } => {
-            let id = EntityUri::block(HEADLINES[*headline]);
-            let at = siblings
-                .iter()
-                .position(|b| b.id == id)
-                .ok_or_else(|| format!("headline {id} is not stored"))?;
+        Edit::Content { pick } if !siblings.is_empty() => {
+            let at = pick % siblings.len();
             let mut block = siblings[at].clone();
             block.content = format!("edit {i}");
-            v.store.lock().unwrap().insert(id, block.clone());
+            v.store
+                .lock()
+                .unwrap()
+                .insert(block.id.clone(), block.clone());
             (block, at.checked_sub(1).map(|p| siblings[p].id.clone()))
         }
-        Edit::NewHeadline => {
-            let mut block = Block::new_text(
-                EntityUri::block(&format!("20260908T0901{i:02}")),
-                doc.clone(),
-                format!("new {i}"),
-            );
+        Edit::Content { .. } | Edit::NewHeadline => {
+            let mut block = Block::new_text(holon_headline_id(i), doc.clone(), format!("new {i}"));
             block.set_property("shared-tree-id", "stid-1625");
             v.put(block.clone());
             (block, siblings.last().map(|b| b.id.clone()))
         }
     };
-    let text = block.content.clone();
+    let edited = (block.id.clone(), block.content.clone());
     controller
         .seed_holder_from_authority(&doc)
         .await
@@ -196,7 +263,104 @@ async fn apply(
         .on_block_changed(&doc, &BlockDelta::Upsert { block, prev })
         .await
         .map_err(|e| format!("edit {i} {edit:?}: {e:#}"))?;
-    Ok(text)
+    Ok(edited)
+}
+
+/// The file's text split at its headlines: the text before the first one, and
+/// one chunk per headline.
+fn headline_chunks(text: &str) -> (String, Vec<String>) {
+    let mut head = String::new();
+    let mut chunks: Vec<String> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("* ") {
+            chunks.push(String::new());
+        }
+        match chunks.last_mut() {
+            Some(chunk) => chunk.push_str(line),
+            None => head.push_str(line),
+        }
+    }
+    (head, chunks)
+}
+
+fn chunk_id(chunk: &str) -> Option<EntityUri> {
+    chunk
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(":ID:"))
+        .map(|id| EntityUri::block(id.trim()))
+}
+
+/// What the store must hold once the controller has seen an outside edit.
+#[derive(Clone, Debug, PartialEq)]
+enum Expect {
+    Content { id: EntityUri, text: String },
+    Exists { text: String },
+    Gone { id: EntityUri },
+}
+
+impl Expect {
+    fn block(&self) -> Option<&EntityUri> {
+        match self {
+            Expect::Content { id, .. } | Expect::Gone { id } => Some(id),
+            Expect::Exists { .. } => None,
+        }
+    }
+}
+
+/// A user's save of the file outside Holon, as an editor writes it. Gives
+/// what the store must hold once the controller has seen it.
+fn edit_outside(v: &Vault, i: usize, edit: &OutsideEdit) -> Result<Expect, String> {
+    let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
+    let (head, mut chunks) = headline_chunks(&disk);
+    let with_id: Vec<usize> = (0..chunks.len())
+        .filter(|&c| chunk_id(&chunks[c]).is_some())
+        .collect();
+    let text = format!("outside {i}");
+    let expect = match edit {
+        OutsideEdit::Content { pick } if !with_id.is_empty() => {
+            let c = with_id[pick % with_id.len()];
+            let chunk = &chunks[c];
+            let first = chunk.find('\n').map_or(chunk.len(), |n| n + 1);
+            let id = chunk_id(chunk).expect("picked among headlines with an id");
+            chunks[c] = format!("* {text}\n{}", &chunk[first..]);
+            Expect::Content { id, text }
+        }
+        OutsideEdit::Delete { pick } if !with_id.is_empty() => {
+            let c = with_id[pick % with_id.len()];
+            let id = chunk_id(&chunks[c]).expect("picked among headlines with an id");
+            chunks.remove(c);
+            Expect::Gone { id }
+        }
+        // A file without an identified headline has no target for a content
+        // edit or a delete: the user adds a headline instead.
+        OutsideEdit::Content { .. } | OutsideEdit::Delete { .. } | OutsideEdit::IdlessHeadline => {
+            chunks.push(format!("* {text}\n"));
+            Expect::Exists { text }
+        }
+    };
+    std::fs::write(&v.path, format!("{head}{}", chunks.concat()))
+        .map_err(|e| format!("write the outside edit: {e}"))?;
+    Ok(expect)
+}
+
+fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
+    let children = doc_children(v);
+    let ok = match expect {
+        Expect::Content { id, text } => children.iter().any(|b| b.id == *id && b.content == *text),
+        Expect::Exists { text } => children.iter().any(|b| b.content == *text),
+        Expect::Gone { id } => !v.store.lock().unwrap().contains_key(id),
+    };
+    if ok {
+        return Ok(());
+    }
+    let store: Vec<(String, String)> = children
+        .iter()
+        .map(|b| (b.id.as_str().to_string(), b.content.clone()))
+        .collect();
+    let disk = std::fs::read_to_string(&v.path).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+    Err(format!(
+        "the outside edit {expect:?} is not in the store.\n--- store\n{store:?}\n--- disk\n{disk}"
+    ))
 }
 
 /// The render can drop a block as the disk does, so the file must also hold
@@ -237,38 +401,162 @@ fn file_matches_store(v: &Vault) -> Result<(), String> {
     Ok(())
 }
 
-async fn run(case: &Case) -> Result<(), String> {
-    let v = vault();
-    std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
-    let mount = Arc::new(PageMount::default());
+/// One vault of a case: over the mount, or over the same file unregistered.
+struct Run {
+    v: Vault,
+    mount: Arc<PageMount>,
+    controller: FileSyncController,
+    is_mount: bool,
+    /// Outside edits the controller has not seen yet.
+    unseen: Vec<Expect>,
+}
 
-    // The life before the share: the file is an ordinary file.
-    let mut controller = v.restart().with_mount_registry(mount.clone());
-    boot_scan(&mut controller, &v).await?;
-    match case.registered {
-        Registered::Live => mount.registered.store(true, Ordering::SeqCst),
-        Registered::BeforeBoot => {
-            mount.registered.store(true, Ordering::SeqCst);
+impl Run {
+    fn name(&self) -> &'static str {
+        if self.is_mount {
+            "mount"
+        } else {
+            "ordinary file"
+        }
+    }
+
+    async fn start(registered: Registered, is_mount: bool) -> Result<Run, String> {
+        let v = vault();
+        std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
+        let mount = Arc::new(PageMount::default());
+        // The life before the share: the file is an ordinary file.
+        let mut controller = v.restart().with_mount_registry(mount.clone());
+        boot_scan(&mut controller, &v).await?;
+        mount.registered.store(is_mount, Ordering::SeqCst);
+        if let Registered::BeforeBoot = registered {
             controller = v.restart().with_mount_registry(mount.clone());
             boot_scan(&mut controller, &v).await?;
         }
+        Ok(Run {
+            v,
+            mount,
+            controller,
+            is_mount,
+            unseen: Vec::new(),
+        })
     }
-    for (i, edit) in case.edits.iter().enumerate() {
-        let text = apply(&mut controller, &v, i, edit).await?;
-        let stalls: Vec<String> = v
-            .disclosures
-            .calls()
-            .into_iter()
-            .filter(|c| c.starts_with("stalled "))
-            .collect();
-        if !stalls.is_empty() {
-            return Err(format!(
-                "after edit {i} {edit:?}: the write-back stalled: {stalls:?}"
-            ));
+
+    async fn restart(&mut self) -> Result<(), String> {
+        self.controller = self.v.restart().with_mount_registry(self.mount.clone());
+        boot_scan(&mut self.controller, &self.v).await
+    }
+
+    async fn watch(&mut self) -> Result<(), String> {
+        self.controller
+            .on_file_changed(&self.v.path)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("watcher event: {e:#}"))
+    }
+
+    /// The controller has seen every outside edit: each is in the store.
+    fn seen_all(&mut self) -> Result<(), String> {
+        std::mem::take(&mut self.unseen)
+            .iter()
+            .try_for_each(|e| holds(&self.v, e))
+    }
+
+    async fn step(&mut self, i: usize, step: &Step) -> Result<(), String> {
+        match step {
+            Step::Holon(edit) => {
+                let (id, text) = apply(&mut self.controller, &self.v, i, edit).await?;
+                // Holon's edit of a block the user changed unseen is a race;
+                // the 3-way rule of org files decides it, which the comparison
+                // with the ordinary file judges.
+                self.unseen.retain(|e| e.block() != Some(&id));
+                let stalls: Vec<String> = self
+                    .v
+                    .disclosures
+                    .calls()
+                    .into_iter()
+                    .filter(|c| c.starts_with("stalled "))
+                    .collect();
+                if !stalls.is_empty() {
+                    return Err(format!("the write-back stalled: {stalls:?}"));
+                }
+                self.seen_all()?;
+                file_matches_store(&self.v)?;
+                text_is_a_headline_on_disk(&self.v, &text)
+            }
+            Step::Outside { edit, seen } => {
+                let expect = edit_outside(&self.v, i, edit)?;
+                if let Some(id) = expect.block() {
+                    self.unseen.retain(|e| e.block() != Some(id));
+                }
+                self.unseen.push(expect);
+                match seen {
+                    Seen::Watch => {
+                        self.watch().await?;
+                        self.seen_all()
+                    }
+                    Seen::Late => Ok(()),
+                }
+            }
+            Step::Restart => {
+                self.restart().await?;
+                self.seen_all()
+            }
         }
-        file_matches_store(&v).map_err(|e| format!("after edit {i} {edit:?}: {e}"))?;
-        text_is_a_headline_on_disk(&v, &text)
-            .map_err(|e| format!("after edit {i} {edit:?}: {e}"))?;
+    }
+}
+
+/// The document's blocks in order, with the ids the store draws for id-less
+/// headlines masked: they differ between two vaults.
+fn blocks(v: &Vault) -> Vec<(String, String)> {
+    let known: HashSet<EntityUri> = HEADLINES
+        .iter()
+        .map(|id| EntityUri::block(id))
+        .chain((0..8).map(holon_headline_id))
+        .collect();
+    doc_children(v)
+        .into_iter()
+        .map(|b| {
+            let id = match known.contains(&b.id) {
+                true => b.id.as_str().to_string(),
+                false => "<drawn>".to_string(),
+            };
+            (id, b.content)
+        })
+        .collect()
+}
+
+async fn run(case: &Case) -> Result<(), String> {
+    let mut runs = [
+        Run::start(case.registered, true).await?,
+        Run::start(case.registered, false).await?,
+    ];
+    for (i, step) in case.steps.iter().enumerate() {
+        // Both runs step before a failure ends the case, so a red names
+        // whether the ordinary file fails too.
+        let mut failed = Vec::new();
+        for r in runs.iter_mut() {
+            if let Err(e) = r.step(i, step).await {
+                failed.push(format!("{}: after step {i} {step:?}: {e}", r.name()));
+            }
+        }
+        if !failed.is_empty() {
+            return Err(failed.join("\n"));
+        }
+        let [mount, ordinary] = &runs;
+        if mount.unseen.is_empty() && ordinary.unseen.is_empty() {
+            let (m, o) = (blocks(&mount.v), blocks(&ordinary.v));
+            if m != o {
+                return Err(format!(
+                    "after step {i} {step:?}: the mount's store differs from the ordinary \
+                     file's.\n--- mount\n{m:?}\n--- ordinary file\n{o:?}"
+                ));
+            }
+        }
+    }
+    for r in runs.iter_mut() {
+        r.watch().await?;
+        r.seen_all()
+            .map_err(|e| format!("{}: after the final watcher event: {e}", r.name()))?;
     }
     Ok(())
 }

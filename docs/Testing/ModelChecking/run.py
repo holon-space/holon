@@ -137,10 +137,29 @@ WORK_RUNTIME = {
         "NeverLiveDisclosed": ("INVARIANT", True, "witness of OthersKeepWritingOnFailedLoad"),
     },
     "ShareBootWriteback_base_today_fails": {
-        "EditsUnderMountReachDisk": ("PROPERTY", True, "replay of a design whose boot scan skips a "
-                                     "registered mount file and gives its document no Base, so the "
+        "EditsUnderMountReachDisk": ("PROPERTY", True, "replay of a design whose boot scan skipped a "
+                                     "registered mount file and gave its document no Base, so the "
                                      "edits under the mount never reach disk (bugfunnel "
                                      "2026-11-30-page-share-edits-lost-after-restart)"),
+    },
+    "ShareFileBase_defer_holds": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
+        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
+        "HoldOnlyAtBoot": ("PROPERTY", False, "property (F2-1634 a)"),
+        "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
+        "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
+        "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
+                                  "swap leaves the swapped-out text for the boot"),
+    },
+    "ShareFileBase_hold_fails": {
+        "HoldOnlyAtBoot": ("PROPERTY", True, "replay of the design before F2-1634 a: a save while "
+                           "Holon's write is open is held at runtime"),
+    },
+    "ShareFileBase_compare_fails": {
+        "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write (F1): a save "
+                           "between the compare and the rename is written over"),
     },
     "ShareBootWriteback_base_fixed_holds": {
         "EditsUnderMountReachDisk": ("PROPERTY", False, "property"),

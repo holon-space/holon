@@ -13,11 +13,14 @@
 (* Loads selects whether the shared document loads.                        *)
 (*                                                                         *)
 (* The page document under a page share: its file is a registered mount    *)
-(* file, which the boot scan does not ingest. BaseDesign selects how it    *)
-(* enters the write-back net:                                              *)
-(*   "today" - only the live share keeps the Base of its pre-share ingest; *)
-(*             a boot over the mount leaves the document outside the net   *)
-(*   "fixed" - the boot scan gives the skipped mount file its Base too     *)
+(* file, which the boot scan ingests as any org file (ShareFileBase.tla    *)
+(* models its Base). BaseDesign selects how it enters the write-back net:  *)
+(*   "today" - replay of a boot scan that skipped the mount file without a *)
+(*             Base: only the live share keeps the Base of its pre-share   *)
+(*             ingest, a boot over the mount leaves the document outside   *)
+(*             the net                                                     *)
+(*   "fixed" - the boot scan gives the mount file its Base, as every       *)
+(*             ingest does                                                 *)
 (*                                                                         *)
 (* ShareShape selects what a live share shares. A "block" share moves the  *)
 (* shared root and its children into a container document of their own.   *)
@@ -138,12 +141,11 @@ Seed ==
     /\ UNCHANGED pageVars
 
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:ingest_file
-\* (the initial scan calls skip_registered_mount) and
-\* crates/holon-filesystem/src/file_sync_controller.rs:skip_registered_mount
-\* (a registered mount file is not ingested; its skipped text is recorded as
-\* its last_projection Base). BaseDesign "fixed" is that code; "today"
-\* replays a skip that records no Base. Model.md invariant 11 keeps the skip
-\* in both designs: only the Base differs.
+\* (the initial scan ingests a registered mount file as any org file: the
+\* delta Base -> file goes to the shared document, and the file text becomes
+\* its Base; ShareFileBase.tla `Boot` models the Base rules). BaseDesign
+\* "fixed" is that code; "today" replays a boot scan that skipped the mount
+\* file and recorded no Base.
 BootScan ==
     /\ ~scanned
     /\ scanned' = TRUE
