@@ -28,6 +28,11 @@ slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 filter = "binary_id(holon-blit::blit_ui_pbt)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# CPU-bound with a time-free oracle; the default cap ends it under gate load.
+[[profile.default.overrides]]
+filter = "binary_id(holon-frontend::interpretation_cost)"
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
+
 # The dense_patch exactness table and property seed one page per case into one
 # full_headless session and wait for each patch to read back: ~1-2s per case,
 # 40 table rows and 64 generated cases, minutes in all.
