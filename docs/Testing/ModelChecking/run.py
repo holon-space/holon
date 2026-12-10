@@ -152,12 +152,22 @@ WORK_RUNTIME = {
         "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
         "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
                                   "swap leaves the swapped-out text for the boot"),
+        "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "
+                                     "comes out of the swap back and is kept in a copy "
+                                     "(SWAPBACK2-1634 a)"),
     },
     "ShareFileBase_hold_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
+        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
         "HoldOnlyAtBoot": ("PROPERTY", True, "replay of the design before F2-1634 a: a save while "
                            "Holon's write is open is held at runtime"),
     },
     "ShareFileBase_compare_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
+        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
         "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write (F1): a save "
                            "between the compare and the rename is written over"),
     },

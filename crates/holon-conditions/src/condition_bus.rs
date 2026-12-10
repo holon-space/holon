@@ -27,6 +27,16 @@ use holon_api::live_data::LiveData;
 use tokio::sync::broadcast;
 
 /// Whether another process still holds a database file.
+/// The text a kept copy of a file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptCopy {
+    /// What the file held when Holon replaced it at the user's exit of a hold.
+    HeldText,
+    /// The user's save that landed over Holon's text while Holon swapped an
+    /// older save back into the file.
+    LatestSave,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatabaseHold {
     Held,
@@ -139,12 +149,12 @@ pub enum ConditionKind {
     ///
     /// [`OpId::DiscardFileEdit`]: crate::condition_profile::OpId::DiscardFileEdit
     ShareFileHeld { reason: String },
-    /// Holon kept a copy of the text of `subject` it replaced, outside the
-    /// vault, at each path of `copies`.
+    /// Holon kept a copy of a text of `subject`, outside the vault, at each
+    /// path of `copies`; `of` says which text.
     ///
     /// All-clear: none in this process; the copies stay until the user
     /// removes them.
-    FileCopyKept { copies: Vec<String> },
+    FileCopyKept { copies: Vec<String>, of: KeptCopy },
     /// A block inside a shared subtree was edited, but its content could NOT be
     /// materialized to a dedicated on-disk org file (the mount is not yet a
     /// page-file, so the write-back layer cannot resolve a path). The edit is

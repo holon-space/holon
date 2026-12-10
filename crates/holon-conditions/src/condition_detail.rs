@@ -16,6 +16,7 @@
 
 use crate::condition_bus::ConditionKind;
 use crate::condition_bus::HolonChange;
+use crate::condition_bus::KeptCopy;
 
 /// One condition instance's message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +116,21 @@ impl ConditionKind {
                  keep a copy of them"
             )),
 
-            Self::FileCopyKept { copies } => ConditionDetail::prose(format!(
+            Self::FileCopyKept {
+                copies,
+                of: KeptCopy::HeldText,
+            } => ConditionDetail::prose(format!(
                 "Holon replaced the text of {subject} and kept a copy of what it held at {}",
+                copies.join(", ")
+            )),
+
+            Self::FileCopyKept {
+                copies,
+                of: KeptCopy::LatestSave,
+            } => ConditionDetail::prose(format!(
+                "You saved {subject} twice while Holon wrote it. Holon put your earlier save \
+                 back in the file and read it in. The copy at {} holds your latest save: \
+                 apply it again from there",
                 copies.join(", ")
             )),
 

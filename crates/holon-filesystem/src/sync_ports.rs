@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use holon_api::EntityUri;
 use holon_api::block::Block;
 use holon_conditions::HolonChange;
+use holon_conditions::KeptCopy;
 
 /// What the last ingest recorded for one vault file.
 ///
@@ -720,11 +721,11 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn share_file_held(&self, _path: &Path, _reason: &str) {}
 
-    /// Signal that Holon replaced the text of `path` and kept what it held at
-    /// `copies`, outside the vault. Keyed by `path`; holds for the session.
+    /// Signal that Holon kept the text `of` of `path` at `copies`, outside
+    /// the vault. Keyed by `path`; holds for the session.
     // ALLOW(unused_param): trait default; the names document the override's
     // contract.
-    fn file_copy_kept(&self, _path: &Path, _copies: &[std::path::PathBuf]) {}
+    fn file_copy_kept(&self, _path: &Path, _copies: &[PathBuf], _of: KeptCopy) {}
 
     /// All-clear for the condition `kind` of `path`.
     // ALLOW(unused_param): trait default; the names document the override's

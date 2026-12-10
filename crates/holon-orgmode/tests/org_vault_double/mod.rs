@@ -356,11 +356,16 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("held {}: {reason}", path.display()));
     }
-    fn file_copy_kept(&self, path: &std::path::Path, copies: &[std::path::PathBuf]) {
+    fn file_copy_kept(
+        &self,
+        path: &std::path::Path,
+        copies: &[std::path::PathBuf],
+        of: holon_conditions::KeptCopy,
+    ) {
         self.0
             .lock()
             .unwrap()
-            .push(format!("copy kept {}: {copies:?}", path.display()));
+            .push(format!("copy kept {} {of:?}: {copies:?}", path.display()));
     }
     fn file_condition_cleared(&self, path: &std::path::Path, kind: &'static str) {
         self.0

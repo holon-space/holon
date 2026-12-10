@@ -80,13 +80,15 @@ impl MountRegistry for PageMount {
 
 type Save = Box<dyn FnOnce() + Send>;
 
-/// The real file system, with the two things a test cannot make it do on
-/// demand: refuse the atomic exchange, and take a user's save in the instant
-/// between Holon's read and its write of the file.
+/// The real file system, with the things a test cannot make it do on
+/// demand: refuse the atomic exchange, take a user's save in the instant
+/// between Holon's read and its write of the file, and take another save
+/// over Holon's text before Holon swaps the first save back.
 #[derive(Default)]
 struct HarnessFs {
     refuses_exchange: AtomicBool,
     save_before_write: Mutex<Option<Save>>,
+    save_after_exchange: Mutex<Option<Save>>,
     /// Where the next write of the vault file dies, as a crash would.
     crash: Mutex<Option<CrashAt>>,
     wrote_file: AtomicBool,
@@ -186,6 +188,9 @@ impl FileSystem for HarnessFs {
         }
         let out = RealFileSystem.write_swapping(path, contents).await?;
         self.wrote_file.store(true, Ordering::SeqCst);
+        if let Some(save) = self.save_after_exchange.lock().unwrap().take() {
+            save();
+        }
         let at = *self.crash.lock().unwrap();
         match at {
             Some(CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave) => {
@@ -326,10 +331,11 @@ enum Step {
     /// A Holon edit whose write finds no atomic exchange.
     HolonRefused(Edit),
     /// A Holon edit; the user saves `save` between Holon's read of the file
-    /// and its write.
+    /// and its write, and `again` over Holon's text before the swap back.
     HolonRaced {
         edit: Edit,
         save: OutsideEdit,
+        again: Option<OutsideEdit>,
     },
     /// A Holon edit whose write dies at `at`; while Holon is closed a peer
     /// changes the edited block; then Holon starts again.
@@ -385,7 +391,8 @@ fn any_case() -> impl Strategy<Value = Case> {
                 3 => (outside.clone(), seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
                 1 => prop_oneof![Just(Step::Restart), Just(Step::Crash)],
                 1 => holon.clone().prop_map(Step::HolonRefused),
-                1 => (holon.clone(), outside).prop_map(|(edit, save)| Step::HolonRaced { edit, save }),
+                1 => (holon.clone(), outside.clone(), prop::option::of(outside))
+                    .prop_map(|(edit, save, again)| Step::HolonRaced { edit, save, again }),
                 1 => (holon, crash_at).prop_map(|(edit, at)| Step::HolonCrashed { edit, at }),
             ],
             1..6,
@@ -465,11 +472,22 @@ fn static_cases() -> Vec<Case> {
                 vec![Step::HolonRaced {
                     edit: Edit::Content { pick: 0 },
                     save: O::Content { pick: 1 },
+                    again: None,
+                }],
+                // TLC trace c1634.tlc.20261210T122936Z (SWAPBACK2-1634 a): the
+                // user saves before the exchange and again over Holon's text
+                // before the swap back. The older save is read in, the newer
+                // one is kept in a copy.
+                vec![Step::HolonRaced {
+                    edit: Edit::Content { pick: 0 },
+                    save: O::Content { pick: 1 },
+                    again: Some(O::Content { pick: 2 }),
                 }],
                 vec![
                     Step::HolonRaced {
                         edit: Edit::NewHeadline,
                         save: O::Delete { pick: 0 },
+                        again: None,
                     },
                     Step::Holon(Edit::Content { pick: 1 }),
                 ],
@@ -495,6 +513,7 @@ fn static_cases() -> Vec<Case> {
                     Step::HolonRaced {
                         edit: Edit::Content { pick: 0 },
                         save: O::Delete { pick: 2 },
+                        again: None,
                     },
                 ],
                 // Found by the generator: the file wins a raced edit, so
@@ -1042,20 +1061,35 @@ impl Run {
     }
 
     /// The user's save survives Holon's write and reaches the store; Holon's
-    /// edit stays unless the save raced it on the same block.
+    /// edit stays unless the save raced it on the same block. A newer save
+    /// over Holon's text (`again`, only a mount file is exchanged) is kept in
+    /// a copy that is disclosed as the user's latest save.
     async fn holon_raced(
         &mut self,
         i: usize,
         edit: &Edit,
         save: &OutsideEdit,
+        again: Option<&OutsideEdit>,
     ) -> Result<(), String> {
         let saved = Arc::new(Mutex::new(None));
         let (path, save, slot) = (self.v.path.clone(), save.clone(), saved.clone());
         *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
             *slot.lock().unwrap() = Some(edit_outside(&path, i, &save));
         }));
+        let newer = Arc::new(Mutex::new(None));
+        if let Some(again) = again {
+            let (path, again, slot) = (self.v.path.clone(), again.clone(), newer.clone());
+            *self.fs.save_after_exchange.lock().unwrap() = Some(Box::new(move || {
+                // Its own text: the older save's text may be on this block.
+                let text = edit_outside(&path, i + 100, &again)
+                    .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
+                *slot.lock().unwrap() = Some(text);
+            }));
+        }
+        let calls = self.v.disclosures.calls().len();
         let applied = apply(&mut self.controller, &self.v, i, edit).await;
         self.fs.save_before_write.lock().unwrap().take();
+        self.fs.save_after_exchange.lock().unwrap().take();
         let (id, text) = applied?;
         let expect = saved
             .lock()
@@ -1071,9 +1105,37 @@ impl Run {
         self.stalls()?;
         self.watch().await?;
         self.seen_all()?;
+        if let Some(newer) = newer.lock().unwrap().take() {
+            self.kept_latest_save(&newer?, calls)?;
+        }
         match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
             true => Ok(()),
             false => Err(format!("the user's save took Holon's edit {text:?} away")),
+        }
+    }
+
+    /// A copy under `.holon/kept` holds `newer`, and a disclosure after
+    /// `calls` names the file and that copy as the user's latest save.
+    fn kept_latest_save(&self, newer: &str, calls: usize) -> Result<(), String> {
+        let disclosed = format!("copy kept {} LatestSave: ", self.v.path.display());
+        let kept: Vec<String> = self.v.disclosures.calls()[calls..]
+            .iter()
+            .filter(|c| c.starts_with(&disclosed))
+            .cloned()
+            .collect();
+        let holds = |c: &String| {
+            let copies = c[disclosed.len()..].trim_matches(|ch| ch == '[' || ch == ']');
+            copies.split(", ").any(|copy| {
+                std::fs::read_to_string(copy.trim_matches('"')).is_ok_and(|t| t == newer)
+            })
+        };
+        match kept.iter().any(holds) {
+            true => Ok(()),
+            false => Err(format!(
+                "no copy of the user's latest save is kept and disclosed.\n--- latest save\n\
+                 {newer}\n--- disclosures\n{:?}",
+                self.v.disclosures.calls()
+            )),
         }
     }
 
@@ -1157,7 +1219,9 @@ impl Run {
             Step::Holon(edit) => self.holon(i, edit).await,
             Step::HolonRefused(edit) if self.is_mount => self.holon_refused(i, edit).await,
             Step::HolonRefused(edit) => self.holon(i, edit).await,
-            Step::HolonRaced { edit, save } => self.holon_raced(i, edit, save).await,
+            Step::HolonRaced { edit, save, again } => {
+                self.holon_raced(i, edit, save, again.as_ref()).await
+            }
             Step::Outside { edit, seen } => {
                 let expect = edit_outside(&self.v.path, i, edit)?;
                 if let Some(id) = expect.block() {

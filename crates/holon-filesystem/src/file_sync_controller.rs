@@ -5505,7 +5505,8 @@ impl FileSyncController {
                 let texts: Vec<&str> = std::iter::once(disk.as_str())
                     .chain(left.as_deref().filter(|left| *left != disk))
                     .collect();
-                self.keep_copy(path, &texts).await?
+                self.keep_copy(path, &texts, holon_conditions::KeptCopy::HeldText)
+                    .await?
             }
         };
         if left.is_some() {
@@ -5543,10 +5544,15 @@ impl FileSyncController {
         Ok(kept)
     }
 
-    /// Keep each of `texts`, which Holon replaces in `path`, as a copy
-    /// outside the vault (under `.holon/kept/`, which no scan reads), and
-    /// disclose the copies.
-    pub(crate) async fn keep_copy(&mut self, path: &Path, texts: &[&str]) -> Result<Vec<PathBuf>> {
+    /// Keep each of `texts`, the text `of` of `path`, as a copy outside the
+    /// vault (under `.holon/kept/`, which no scan reads), and disclose the
+    /// copies.
+    pub(crate) async fn keep_copy(
+        &mut self,
+        path: &Path,
+        texts: &[&str],
+        of: holon_conditions::KeptCopy,
+    ) -> Result<Vec<PathBuf>> {
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
                 "{} is outside the vault {}",
@@ -5586,7 +5592,7 @@ impl FileSyncController {
             copies.push(copy);
         }
         if let Some(disclosure) = &self.writeback_disclosure {
-            disclosure.file_copy_kept(path, &copies);
+            disclosure.file_copy_kept(path, &copies, of);
         }
         Ok(copies)
     }
@@ -11029,12 +11035,13 @@ impl FileSyncController {
     /// The write of a share mount file: one atomic exchange, never a
     /// compare-then-rename (F1 in
     /// docs/Testing/ModelChecking/ShareFileBase.tla). A save that landed after
-    /// `basis` was read comes back from the exchange; it is put back on disk
-    /// and the file is read in again (`Changed`). A newer save (or delete) that
-    /// lands meanwhile is kept instead of the older one. A file absent at
-    /// `basis` is created by a step that never replaces one.
+    /// `basis` was read comes back from the exchange; it is swapped back once
+    /// and the file is read in again (`Changed`). A newer save over Holon's
+    /// text comes out of that swap back and is kept in a copy
+    /// (SWAPBACK2-1634 a). A file absent at `basis` is created by a step that
+    /// never replaces one.
     async fn swap_mount_file(
-        &self,
+        &mut self,
         path: &Path,
         basis: &StampedRead,
         rendered: &str,
@@ -11051,9 +11058,9 @@ impl FileSyncController {
                 })?;
             return Ok(WriteBack::Written);
         }
+        let fs = &self.fs;
         let swap = |text: String| async move {
-            self.fs
-                .write_swapping(path, text.as_bytes())
+            fs.write_swapping(path, text.as_bytes())
                 .await
                 .with_context(|| {
                     format!(
@@ -11062,24 +11069,28 @@ impl FileSyncController {
                     )
                 })
         };
-        let Some(mut out) = swap(rendered.to_string()).await? else {
+        let Some(user) = swap(rendered.to_string()).await? else {
             return Ok(WriteBack::Changed);
         };
-        if basis.content.as_deref() == Some(out.as_str()) {
+        if basis.content.as_deref() == Some(user.as_str()) {
             return Ok(WriteBack::Written);
         }
-        let mut placed = rendered.to_string();
-        loop {
-            let user = out;
-            // A delete after the save is the user's newer act.
-            let Some(back) = swap(user.clone()).await? else {
-                return Ok(WriteBack::Changed);
-            };
-            if back == placed {
-                return Ok(WriteBack::Changed);
-            }
-            (placed, out) = (user, back);
+        // A delete after the save is the user's newer act.
+        let Some(newer) = swap(user).await? else {
+            return Ok(WriteBack::Changed);
+        };
+        if newer != rendered {
+            self.keep_copy(path, &[&newer], holon_conditions::KeptCopy::LatestSave)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Holon swapped the user's earlier save back into {}, but did not keep \
+                         the latest save",
+                        path.display()
+                    )
+                })?;
         }
+        Ok(WriteBack::Changed)
     }
 
     /// Write `rendered` to `path` for `doc_id`, applying the read-only

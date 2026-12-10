@@ -788,10 +788,16 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
-    fn file_copy_kept(&self, path: &Path, copies: &[std::path::PathBuf]) {
+    fn file_copy_kept(
+        &self,
+        path: &Path,
+        copies: &[std::path::PathBuf],
+        of: holon_conditions::KeptCopy,
+    ) {
         self.bus.emit(holon_conditions::Condition {
             subject: file_subject(path),
             reason: holon_conditions::ConditionKind::FileCopyKept {
+                of,
                 copies: copies.iter().map(|c| c.display().to_string()).collect(),
             },
         });
