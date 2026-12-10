@@ -670,6 +670,18 @@ pub const TITLE_ROW_HEIGHT: f32 = 38.0;
 /// does not sit on top of it.
 pub const TITLE_ROW_ID: &str = "title-row";
 
+/// Side of a title-row control on a phone: a thumb-sized target. The phone
+/// row is one target tall and has no padding or gaps, so the page trail gets
+/// every px the controls leave.
+pub const PHONE_TOUCH_TARGET_PX: f32 = 40.0;
+
+/// Bounds-tracked id of the page trail in the title row.
+pub const TITLE_BREADCRUMB_ID: &str = "title-breadcrumb";
+
+/// Bounds-tracked id of the "⋯" button that holds the title row's rarer
+/// controls on a phone.
+pub const TITLE_OVERFLOW_ID: &str = "title-overflow";
+
 // ── Modal overlay helpers ──────────────────────────────────────────────────
 
 fn interpret_and_render(
@@ -1010,6 +1022,8 @@ pub struct HolonApp {
     /// #5 row 146). Same-page block clicks move `focused_block` but NOT this
     /// counter, so they leave the scroll position untouched.
     last_main_nav_gen: u64,
+    /// Whether the phone title row's "⋯" menu is open.
+    title_overflow_open: bool,
 }
 
 impl Render for HolonApp {
@@ -1439,8 +1453,25 @@ impl Render for HolonApp {
             None
         };
 
+        let phone = holon_api::perspective::is_phone_width(
+            self.app_model
+                .read(cx)
+                .engine
+                .ui_state()
+                .viewport()
+                .expect("the window seeds the engine viewport before its first render")
+                .width_px,
+        );
+        let title_row_height = if phone {
+            PHONE_TOUCH_TARGET_PX
+        } else {
+            TITLE_ROW_HEIGHT
+        };
+
         let traffic_light_pad = if cfg!(target_os = "macos") && !cfg!(feature = "mobile") {
             px(80.0)
+        } else if phone {
+            px(0.0)
         } else {
             px(12.0)
         };
@@ -1471,13 +1502,16 @@ impl Render for HolonApp {
             services.clone(),
             search_theme,
             &self.bounds_registry,
-        );
-        let tab_count_button = tab_strip::render_tab_count_button(
-            self.tab_strip.read(cx),
-            self.tab_strip.clone(),
-            self.bounds_registry.clone(),
-            search_theme,
-        );
+        )
+        .map(|trail| {
+            crate::geometry::TransparentTracker::new(
+                TITLE_BREADCRUMB_ID.to_string(),
+                "title_breadcrumb",
+                self.bounds_registry.clone(),
+                trail,
+            )
+        });
+        let (tab_label, tab_alert) = tab_strip::tab_count_label(self.tab_strip.read(cx));
 
         // The titlebar drawer buttons drive the SAME flip production's drawer
         // handle runs (`finalize_sidebar_resize`), so the gesture cannot drift
@@ -1485,15 +1519,219 @@ impl Render for HolonApp {
         let left_drawer_services = services.clone();
         let right_drawer_services = services.clone();
 
+        // Each control's action is shared by its desktop button and its phone
+        // menu entry, so the two cannot drift apart.
+        type Action = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+        let toggle_right: Action = std::rc::Rc::new(move |_, cx| {
+            if let Some((ref bid, mode)) = right_drawer {
+                right_model.update(cx, |m, cx| {
+                    right_drawer_services.toggle_drawer(bid, mode);
+                    m.rebuild(cx);
+                    cx.notify();
+                });
+            }
+        });
+        let toggle_gallery: Action = std::rc::Rc::new(move |_, cx| {
+            gallery_model.update(cx, |m, cx| {
+                m.show_widget_gallery = !m.show_widget_gallery;
+                cx.notify();
+            });
+        });
+        let share_state = self.share_ui.clone();
+        let toggle_accept: Action = std::rc::Rc::new(move |_, cx| {
+            share_state.update(cx, |s, cx| {
+                if s.show_accept_modal {
+                    s.close_accept();
+                } else {
+                    s.open_accept();
+                }
+                cx.emit(share_ui::NotifyShareUi);
+                cx.notify();
+            });
+        });
+        let toggle_inspector: Action = std::rc::Rc::new(|window, cx| {
+            #[cfg(debug_assertions)]
+            window.toggle_inspector(cx);
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = (window, cx);
+            }
+        });
+        let tap = |action: &Action| {
+            let action = action.clone();
+            move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| action(window, cx)
+        };
+
+        let icon_button = |id: &'static str| {
+            let button = div()
+                .id(id)
+                .flex_none()
+                .cursor_pointer()
+                .text_size(px(15.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(gpui::rgba(0x00000010)));
+            if phone {
+                button
+                    .min_w(px(PHONE_TOUCH_TARGET_PX))
+                    .h(px(PHONE_TOUCH_TARGET_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+            } else {
+                button.px(px(6.0)).py(px(4.0))
+            }
+        };
+        let registry = self.bounds_registry.clone();
+        let tracked = move |id: &'static str, text: &str, el: Stateful<Div>| {
+            crate::geometry::TransparentTracker::new(
+                id.to_string(),
+                "title_control",
+                registry.clone(),
+                el.into_any_element(),
+            )
+            .with_displayed_text(text.to_string())
+        };
+
+        let sidebar_toggle = tracked(
+            "sidebar-toggle",
+            "☰",
+            icon_button("sidebar-toggle").child("☰").on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    if let Some((ref bid, mode)) = left_drawer {
+                        left_model.update(cx, |m, cx| {
+                            left_drawer_services.toggle_drawer(bid, mode);
+                            m.rebuild(cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
+        );
+        let search_button = tracked(
+            "search-open",
+            icon("🔎"),
+            icon_button("search-open").child(icon("🔎")).on_mouse_down(
+                MouseButton::Left,
+                move |_, window, cx| {
+                    search_ui_for_btn.update(cx, |s, cx| {
+                        s.open(window, cx);
+                        cx.emit(search_ui::NotifySearchUi);
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+        // Bounds-tracked: the Settings modal has no command and no keybinding,
+        // so this rect is the only way a window test reaches anything the
+        // modal paints.
+        let settings_button = crate::geometry::TransparentTracker::new(
+            SETTINGS_GEAR_ID.to_string(),
+            "settings_gear",
+            self.bounds_registry.clone(),
+            icon_button("settings-gear")
+                .child("⚙")
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let opened = settings_model.update(cx, |m, cx| {
+                        m.show_settings = !m.show_settings;
+                        m.settings_section = None;
+                        cx.notify();
+                        m.show_settings
+                    });
+                    if opened {
+                        let focus = settings_pairing.read(cx).section_focus();
+                        window.focus(&focus, cx);
+                    }
+                })
+                .into_any_element(),
+        )
+        .with_displayed_text("⚙");
+
+        let right_group = div().flex().flex_none().items_center();
+        let right_group = if phone {
+            // A failed or overdue tab read shows on the closed menu's button.
+            let overflow_label = match tab_alert {
+                Some(_) => format!("⋯ {tab_label}"),
+                None => "⋯".to_string(),
+            };
+            let this = cx.entity();
+            right_group
+                .child(search_button)
+                .child(settings_button)
+                .child(tracked(
+                    TITLE_OVERFLOW_ID,
+                    &overflow_label,
+                    icon_button(TITLE_OVERFLOW_ID)
+                        .when_some(tab_alert, |b, color| b.text_color(color))
+                        .child(overflow_label.clone())
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            this.update(cx, |app, cx| {
+                                app.title_overflow_open = !app.title_overflow_open;
+                                cx.notify();
+                            });
+                        }),
+                ))
+        } else {
+            right_group
+                .gap(px(4.0))
+                .child(tab_strip::render_tab_count_button(
+                    self.tab_strip.read(cx),
+                    self.tab_strip.clone(),
+                    self.bounds_registry.clone(),
+                    search_theme,
+                ))
+                .child(tracked(
+                    "right-sidebar-toggle",
+                    "◧",
+                    icon_button("right-sidebar-toggle")
+                        .child("◧")
+                        .on_mouse_down(MouseButton::Left, tap(&toggle_right)),
+                ))
+                .child(search_button)
+                .child(settings_button)
+                // Widget Gallery is a dev tool — demoted off the toolbar
+                // outside debug builds (matches the Inspector's gating).
+                .when(cfg!(debug_assertions), |this| {
+                    this.child(tracked(
+                        "gallery-toggle",
+                        icon("🎨"),
+                        icon_button("gallery-toggle")
+                            .child(icon("🎨"))
+                            .on_mouse_down(MouseButton::Left, tap(&toggle_gallery)),
+                    ))
+                })
+                .child(tracked(
+                    "accept-ticket-toggle",
+                    icon("🔗"),
+                    icon_button("accept-ticket-toggle")
+                        .child(icon("🔗"))
+                        .on_mouse_down(MouseButton::Left, tap(&toggle_accept)),
+                ))
+                .when(
+                    cfg!(all(debug_assertions, not(feature = "mobile"))),
+                    |this| {
+                        // 🐞 not 🔎 — the magnifier opens the user search
+                        // modal; this is the debug inspector.
+                        this.child(tracked(
+                            "inspector-toggle",
+                            icon("🐞"),
+                            icon_button("inspector-toggle")
+                                .child(icon("🐞"))
+                                .on_mouse_down(MouseButton::Left, tap(&toggle_inspector)),
+                        ))
+                    },
+                )
+        };
+
         let title_bar = div()
             .id("title-bar")
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(TITLE_ROW_HEIGHT))
+            .h(px(title_row_height))
             .pl(traffic_light_pad)
-            .pr(px(16.0))
+            .when(!phone, |row| row.pr(px(16.0)))
             .border_b_1()
             .border_color(border_color)
             .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
@@ -1512,180 +1750,108 @@ impl Render for HolonApp {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .id("sidebar-toggle")
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_size(px(15.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                            .child("☰")
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                if let Some((ref bid, mode)) = left_drawer {
-                                    left_model.update(cx, |m, cx| {
-                                        left_drawer_services.toggle_drawer(bid, mode);
-                                        m.rebuild(cx);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
+                    .when(!phone, |group| group.gap(px(12.0)))
+                    .child(sidebar_toggle)
                     .children(title_trail),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(tab_count_button)
-                    .child(
-                        div()
-                            .id("right-sidebar-toggle")
-                            .cursor_pointer()
-                            .text_size(px(15.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                            .child("◧")
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                if let Some((ref bid, mode)) = right_drawer {
-                                    right_model.update(cx, |m, cx| {
-                                        right_drawer_services.toggle_drawer(bid, mode);
-                                        m.rebuild(cx);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("search-open")
-                            .cursor_pointer()
-                            .text_size(px(15.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                            .child(icon("🔎"))
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                search_ui_for_btn.update(cx, |s, cx| {
-                                    s.open(window, cx);
-                                    cx.emit(search_ui::NotifySearchUi);
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    // Bounds-tracked: the Settings modal has no command and no
-                    // keybinding, so this rect is the only way a window test
-                    // reaches anything the modal paints.
-                    .child(
-                        crate::geometry::TransparentTracker::new(
-                            SETTINGS_GEAR_ID.to_string(),
-                            "settings_gear",
-                            self.bounds_registry.clone(),
-                            div()
-                                .id("settings-gear")
-                                .cursor_pointer()
-                                .text_size(px(15.0))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                                .child("⚙")
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    let opened = settings_model.update(cx, |m, cx| {
-                                        m.show_settings = !m.show_settings;
-                                        m.settings_section = None;
-                                        cx.notify();
-                                        m.show_settings
-                                    });
-                                    if opened {
-                                        let focus = settings_pairing.read(cx).section_focus();
-                                        window.focus(&focus, cx);
-                                    }
-                                })
-                                .into_any_element(),
-                        )
-                        .with_displayed_text("⚙"),
-                    )
-                    // Widget Gallery is a dev tool — demoted off the toolbar
-                    // outside debug builds (matches the Inspector's gating).
-                    .when(cfg!(debug_assertions), |this| {
-                        this.child(
-                            div()
-                                .id("gallery-toggle")
-                                .cursor_pointer()
-                                .text_size(px(15.0))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                                .child(icon("🎨"))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    gallery_model.update(cx, |m, cx| {
-                                        m.show_widget_gallery = !m.show_widget_gallery;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    })
-                    .child({
-                        let share_state = self.share_ui.clone();
-                        div()
-                            .id("accept-ticket-toggle")
-                            .cursor_pointer()
-                            .text_size(px(15.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                            .child(icon("🔗"))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                share_state.update(cx, |s, cx| {
-                                    if s.show_accept_modal {
-                                        s.close_accept();
-                                    } else {
-                                        s.open_accept();
-                                    }
-                                    cx.emit(share_ui::NotifyShareUi);
-                                    cx.notify();
-                                });
-                            })
-                    })
-                    .when(
-                        cfg!(all(debug_assertions, not(feature = "mobile"))),
-                        |this| {
-                            this.child(
-                                div()
-                                    .id("inspector-toggle")
-                                    .cursor_pointer()
-                                    .text_size(px(15.0))
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(gpui::rgba(0x00000010)))
-                                    // 🐞 not 🔎 — the magnifier now opens the
-                                    // user search modal; this stays the debug
-                                    // inspector (debug builds only).
-                                    .child(icon("🐞"))
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        #[cfg(debug_assertions)]
-                                        window.toggle_inspector(cx);
-                                        #[cfg(not(debug_assertions))]
-                                        {
-                                            let _ = (window, cx);
-                                        }
-                                    }),
-                            )
-                        },
-                    ),
-            );
+            .child(right_group);
+
+        // The phone row's "⋯" menu: each control the row has no room for,
+        // under a text label, since a touch screen has no hover tooltip.
+        let title_menu = (phone && self.title_overflow_open).then(|| {
+            let this = cx.entity();
+            let close = move |cx: &mut App| {
+                this.update(cx, |app, cx| {
+                    app.title_overflow_open = false;
+                    cx.notify();
+                })
+            };
+            let tab_strip_entity = self.tab_strip.clone();
+            let open_tab_list: Action = std::rc::Rc::new(move |_, cx| {
+                tab_strip::set_list_open(&tab_strip_entity, true, cx)
+            });
+            let mut entries: Vec<(&'static str, String, Option<Hsla>, Action)> = vec![
+                (
+                    tab_strip::TAB_COUNT_BUTTON_ID,
+                    format!("Open tabs {tab_label}"),
+                    tab_alert,
+                    open_tab_list,
+                ),
+                (
+                    "right-sidebar-toggle",
+                    "Right sidebar".into(),
+                    None,
+                    toggle_right,
+                ),
+                (
+                    "accept-ticket-toggle",
+                    "Accept a share ticket".into(),
+                    None,
+                    toggle_accept,
+                ),
+            ];
+            if cfg!(debug_assertions) {
+                entries.push((
+                    "gallery-toggle",
+                    "Widget gallery".into(),
+                    None,
+                    toggle_gallery,
+                ));
+            }
+            if cfg!(all(debug_assertions, not(feature = "mobile"))) {
+                entries.push((
+                    "inspector-toggle",
+                    "Inspector".into(),
+                    None,
+                    toggle_inspector,
+                ));
+            }
+            let mut panel = div()
+                .id("title-overflow-menu")
+                .absolute()
+                .top(px(self.safe_area_top + title_row_height))
+                .right_0()
+                .min_w(px(220.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border_color)
+                .rounded(px(8.0))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .text_size(px(15.0))
+                .text_color(text);
+            for (id, label, alert, action) in entries {
+                let close = close.clone();
+                panel = panel.child(tracked(
+                    id,
+                    &label,
+                    div()
+                        .id(id)
+                        .h(px(PHONE_TOUCH_TARGET_PX))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(gpui::rgba(0x00000010)))
+                        .when_some(alert, |entry, color| entry.text_color(color))
+                        .child(label.clone())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            close(cx);
+                            action(window, cx);
+                        }),
+                ));
+            }
+            div()
+                .id("title-overflow-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| close(cx))
+                .child(panel)
+        });
 
         // Page-level chord pump. Cross-block navigation (MoveUp/MoveDown
         // across editor boundaries) and the mouse-up focus mirror live
@@ -1879,7 +2045,7 @@ impl Render for HolonApp {
             services.clone(),
             self.bounds_registry.clone(),
             search_theme,
-            self.safe_area_top + TITLE_ROW_HEIGHT + 4.0,
+            self.safe_area_top + title_row_height + 4.0,
         );
 
         let overlay_theme = share_ui::OverlayTheme {
@@ -1944,6 +2110,9 @@ impl Render for HolonApp {
             ));
         }
         page = page.child(content);
+        if let Some(menu) = title_menu {
+            page = page.child(menu);
+        }
         if let Some(list) = tab_list {
             page = page.child(list);
         }
@@ -3175,6 +3344,7 @@ fn launch_holon_window_impl(
                 oracle_ui: oracle_ui_entity.clone(),
                 applied_theme: String::new(),
                 last_main_nav_gen: 0,
+                title_overflow_open: false,
             }
         });
         let _ = holon_app_slot_for_window.set(view.clone());

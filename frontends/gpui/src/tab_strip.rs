@@ -502,7 +502,7 @@ pub fn new_tab_intent() -> OperationIntent {
     )
 }
 
-fn set_list_open(entity: &Entity<TabStripState>, open: bool, cx: &mut gpui::App) {
+pub(crate) fn set_list_open(entity: &Entity<TabStripState>, open: bool, cx: &mut gpui::App) {
     entity.update(cx, |s, cx| {
         s.list_open = open;
         cx.emit(NotifyTabStrip);
@@ -521,6 +521,24 @@ pub const TAB_COUNT_WAITING_LABEL: &str = "▤ …";
 /// shows predates it.
 pub const SLOW_WRITE_DISCLOSE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The count text, with the colour of a read that failed or is overdue;
+/// `None` for a plain count.
+pub fn tab_count_label(state_read: &TabStripState) -> (String, Option<gpui::Hsla>) {
+    if state_read.error.is_some() {
+        (
+            TAB_COUNT_ERROR_LABEL.to_string(),
+            Some(gpui::rgb(0xd9534f).into()),
+        )
+    } else if state_read.write_overdue() {
+        (
+            TAB_COUNT_WAITING_LABEL.to_string(),
+            Some(gpui::rgb(0xd0a215).into()),
+        )
+    } else {
+        (format!("▤ {}", state_read.tabs.len()), None)
+    }
+}
+
 /// The title-row button: how many tabs are open, and the door to the list.
 ///
 /// When resolution failed it paints [`TAB_COUNT_ERROR_LABEL`] in the error
@@ -531,22 +549,8 @@ pub fn render_tab_count_button(
     bounds: crate::geometry::BoundsRegistry,
     theme: SearchTheme,
 ) -> gpui::AnyElement {
-    let failed = state_read.error.is_some();
-    let waiting = state_read.write_overdue();
-    let label = if failed {
-        TAB_COUNT_ERROR_LABEL.to_string()
-    } else if waiting {
-        TAB_COUNT_WAITING_LABEL.to_string()
-    } else {
-        format!("▤ {}", state_read.tabs.len())
-    };
-    let fg = if failed {
-        gpui::rgb(0xd9534f).into()
-    } else if waiting {
-        gpui::rgb(0xd0a215).into()
-    } else {
-        theme.muted_fg
-    };
+    let (label, alert) = tab_count_label(state_read);
+    let fg = alert.unwrap_or(theme.muted_fg);
     let was_open = state_read.list_open;
     crate::geometry::TransparentTracker::new(
         TAB_COUNT_BUTTON_ID.to_string(),

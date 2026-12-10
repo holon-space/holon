@@ -40,6 +40,7 @@ use holon_frontend::reactive::BuilderServices;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
+use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
 
@@ -65,10 +66,9 @@ const TAB_COUNT_WAITING_LABEL: &str = "▤ …";
 /// cost today.
 const ONE_ROW_CONTENT_TOP_MAX: f32 = 62.0;
 
-/// Phone-width and desktop-width viewports. The chrome is one row at both:
-/// there is no width gate to fall out of sync.
-const NARROW_VIEWPORT: (f32, f32) = (390.0, 780.0);
-const WIDE_VIEWPORT: (f32, f32) = (1440.0, 900.0);
+/// A phone-width and a desktop-width window. The chrome is one row at both.
+const NARROW_WIDTH: f32 = 390.0;
+const WIDE_WIDTH: f32 = 1440.0;
 
 const ACTIVE_MAIN_ROOT_SQL: &str = "SELECT fr.root_id FROM focus_roots fr JOIN navigation_cursor \
                                     nc ON nc.history_id = fr.history_id WHERE fr.region = 'main' \
@@ -406,26 +406,6 @@ fn boot_two_tab_window(title: &str) -> TwoTabWindow {
     }
 }
 
-/// Re-seed the viewport the chrome lays out against and force a repaint.
-fn set_viewport(w: &mut TwoTabWindow, (width, height): (f32, f32)) {
-    w.engine
-        .ui_state()
-        .set_viewport(holon_frontend::reactive::ViewportInfo {
-            width_px: width,
-            height_px: height,
-            scale_factor: 1.0,
-        });
-    let rebind = &w.rebind;
-    w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
-}
-
 fn shutdown(w: TwoTabWindow) {
     let TwoTabWindow {
         mut app,
@@ -452,8 +432,9 @@ fn the_chrome_is_one_row_at_every_width() {
     );
 
     let mut measured: Vec<(&str, f32, String, Option<String>)> = Vec::new();
-    for (label, viewport) in [("narrow", NARROW_VIEWPORT), ("wide", WIDE_VIEWPORT)] {
-        set_viewport(&mut w, viewport);
+    let mut phone_menu_count = None;
+    for (label, width) in [("narrow", NARROW_WIDTH), ("wide", WIDE_WIDTH)] {
+        resize_and_settle(&mut w, width);
         let (top_id, top) = content_top(&w.bounds).unwrap_or_else(|| {
             panic!(
                 "no content element was painted at {label} width, so there is nothing to measure \
@@ -466,6 +447,9 @@ fn the_chrome_is_one_row_at_every_width() {
             .element_info(TAB_COUNT_BUTTON)
             .map(|info| format!("y={:.1} text={:?}", info.y, info.displayed_text));
         measured.push((label, top, top_id, button));
+        if label == "narrow" {
+            phone_menu_count = Some(read_count_from_overflow_menu(&mut w));
+        }
     }
 
     let count_button = w.bounds.element_info(TAB_COUNT_BUTTON);
@@ -507,6 +491,14 @@ fn the_chrome_is_one_row_at_every_width() {
     );
 
     let expected = format!("{}", tabs.len());
+    let in_menu = phone_menu_count
+        .flatten()
+        .expect("at phone width the open overflow menu lists the tab count");
+    assert!(
+        in_menu.contains(&expected),
+        "{} Main tabs are open but the phone overflow menu's tab entry shows {in_menu:?}",
+        tabs.len(),
+    );
     let shown = button
         .displayed_text
         .as_ref()
@@ -1271,5 +1263,648 @@ fn a_write_that_never_lands_says_the_count_is_waiting() {
     );
 }
 
+/// The tracked title row, the box the controls and the breadcrumb share.
+const TITLE_ROW: &str = "title-row";
+/// The page trail inside the title row.
+const TITLE_BREADCRUMB: &str = "title-breadcrumb";
+/// The "⋯" button that holds the title row's rarer actions on a phone.
+const TITLE_OVERFLOW: &str = "title-overflow";
+/// What stays in the title row on a phone, left to right.
+const PHONE_ROW_CONTROLS: [&str; 4] = [
+    "sidebar-toggle",
+    "search-open",
+    "settings-gear",
+    TITLE_OVERFLOW,
+];
+/// A touch target smaller than this is hard to hit with a thumb.
+const MIN_TARGET_PX: f32 = 40.0;
+/// Layout px from taffy floats: 1 px covers rounding.
+const LAYOUT_TOLERANCE_PX: f32 = 1.0;
+const WINDOW_HEIGHT_PX: f32 = 780.0;
+const PHONE_WIDTH_CASES: u32 = 8;
+
+/// The actions a phone reaches through the overflow menu, by the element id
+/// they keep in both places, with the label the menu gives each.
+fn menu_actions(open_tabs: usize) -> Vec<(&'static str, String)> {
+    let mut actions = vec![
+        (TAB_COUNT_BUTTON, format!("Open tabs ▤ {open_tabs}")),
+        ("right-sidebar-toggle", "Right sidebar".to_string()),
+        ("accept-ticket-toggle", "Accept a share ticket".to_string()),
+    ];
+    if cfg!(debug_assertions) {
+        actions.push(("gallery-toggle", "Widget gallery".to_string()));
+        actions.push(("inspector-toggle", "Inspector".to_string()));
+    }
+    actions
+}
+
+fn right_edge(info: &ElementInfo) -> f32 {
+    info.x + info.width
+}
+
+/// Resize the real window, settle, and check the engine viewport followed:
+/// phone mode keys on the engine viewport, so a case whose viewport lags the
+/// window judges the wrong layout.
+fn resize_and_settle(w: &mut TwoTabWindow, width: f32) {
+    let window = w.rebind.window();
+    let reported = resize_window(&mut w.app, window, width, WINDOW_HEIGHT_PX);
+    assert_eq!(
+        reported, width,
+        "the window reports {reported}px after a resize to {width}px"
+    );
+    settle_frame(
+        &w.app,
+        &w.bounds,
+        &w.runtime,
+        &w.env,
+        Duration::from_secs(60),
+    );
+    let viewport = w
+        .engine
+        .ui_state()
+        .viewport()
+        .expect("the window pushed a viewport into UiState");
+    assert_eq!(
+        viewport.width_px, width,
+        "UiState viewport is {}px but the window is {width}px: the layout under test is not the \
+         one this width names",
+        viewport.width_px
+    );
+}
+
+/// Everything wrong with the title row at `width`, with the overflow menu
+/// closed. Empty when the row is right.
+fn title_row_violations(bounds: &BoundsRegistry, width: f32, open_tabs: usize) -> Vec<String> {
+    let mut bad = Vec::new();
+    if let Some((id, top)) = content_top(bounds) {
+        if top > ONE_ROW_CONTENT_TOP_MAX {
+            bad.push(format!(
+                "the first content ({id}) starts {top:.1}px down, more than one title row"
+            ));
+        }
+    } else {
+        bad.push("no content row is drawn to measure the chrome against".to_string());
+    }
+    let Some(row) = bounds.element_info(TITLE_ROW) else {
+        bad.push(format!("the title row {TITLE_ROW:?} is not drawn"));
+        return bad;
+    };
+    let actions = menu_actions(open_tabs);
+    let crumb = bounds.element_info(TITLE_BREADCRUMB);
+
+    if !holon_api::perspective::is_phone_width(width) {
+        if bounds.element_info(TITLE_OVERFLOW).is_some() {
+            bad.push(format!("{TITLE_OVERFLOW} is drawn at a desktop width"));
+        }
+        let in_row = PHONE_ROW_CONTROLS[..3]
+            .iter()
+            .copied()
+            .chain(actions.iter().map(|(id, _)| *id));
+        for id in in_row {
+            match bounds.element_info(id) {
+                None => bad.push(format!("{id} is not drawn in the desktop title row")),
+                Some(c)
+                    if c.y < row.y - LAYOUT_TOLERANCE_PX
+                        || c.y + c.height > row.y + row.height + LAYOUT_TOLERANCE_PX =>
+                {
+                    bad.push(format!(
+                        "{id} spans y {:.1}..{:.1}, outside the title row {:.1}..{:.1}",
+                        c.y,
+                        c.y + c.height,
+                        row.y,
+                        row.y + row.height
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        if crumb.is_none() {
+            bad.push(format!("the breadcrumb {TITLE_BREADCRUMB:?} is not drawn"));
+        }
+        return bad;
+    }
+
+    if row.height < MIN_TARGET_PX - LAYOUT_TOLERANCE_PX {
+        bad.push(format!(
+            "the phone title row is {:.1}px tall, less than one {MIN_TARGET_PX}px target",
+            row.height
+        ));
+    }
+    let controls: Vec<(&str, Option<ElementInfo>)> = PHONE_ROW_CONTROLS
+        .iter()
+        .map(|id| (*id, bounds.element_info(id)))
+        .collect();
+    for (id, info) in &controls {
+        match info {
+            None => bad.push(format!("{id} is not drawn in the phone title row")),
+            Some(c)
+                if c.width < MIN_TARGET_PX - LAYOUT_TOLERANCE_PX
+                    || c.height < MIN_TARGET_PX - LAYOUT_TOLERANCE_PX =>
+            {
+                bad.push(format!(
+                    "{id} is a {:.1}x{:.1} target, under {MIN_TARGET_PX}x{MIN_TARGET_PX}",
+                    c.width, c.height
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    for (id, _) in &actions {
+        if let Some(c) = bounds.element_info(id) {
+            bad.push(format!(
+                "{id} is drawn at x={:.1} y={:.1} {:.1}x{:.1} with the overflow menu closed; on a \
+                 phone it belongs in the menu",
+                c.x, c.y, c.width, c.height
+            ));
+        }
+    }
+    let Some(crumb) = crumb else {
+        let room = PHONE_ROW_CONTROLS[1..]
+            .iter()
+            .copied()
+            .chain(actions.iter().map(|(id, _)| *id))
+            .filter_map(|id| bounds.element_info(id))
+            .map(|c| c.x - row.x)
+            .fold(row.width, f32::min);
+        bad.push(format!(
+            "the breadcrumb {TITLE_BREADCRUMB:?} is not drawn; the leftmost right-hand control \
+             starts {room:.1}px into the {:.1}px row",
+            row.width
+        ));
+        return bad;
+    };
+    for (id, c) in controls
+        .iter()
+        .filter_map(|(id, c)| c.as_ref().map(|c| (id, c)))
+    {
+        if right_edge(&crumb) > c.x + LAYOUT_TOLERANCE_PX
+            && right_edge(c) > crumb.x + LAYOUT_TOLERANCE_PX
+        {
+            bad.push(format!(
+                "the breadcrumb x {:.1}..{:.1} overlaps {id} x {:.1}..{:.1}",
+                crumb.x,
+                right_edge(&crumb),
+                c.x,
+                right_edge(c)
+            ));
+        }
+    }
+    let [
+        (_, Some(toggle)),
+        (_, Some(search)),
+        (_, Some(_)),
+        (_, Some(_)),
+    ] = controls.as_slice()
+    else {
+        return bad;
+    };
+    let inset = toggle.x - row.x;
+    let controls_width: f32 = controls
+        .iter()
+        .filter_map(|(_, c)| c.as_ref())
+        .map(|c| c.width)
+        .sum();
+    let floor = row.width - inset - controls_width - LAYOUT_TOLERANCE_PX;
+    if crumb.width < floor {
+        bad.push(format!(
+            "the breadcrumb is {:.1}px wide; the {:.1}px row minus the {inset:.1}px platform inset \
+             and {controls_width:.1}px of controls leaves {floor:.1}px",
+            crumb.width, row.width
+        ));
+    }
+    if (crumb.x - right_edge(toggle)).abs() > LAYOUT_TOLERANCE_PX {
+        bad.push(format!(
+            "the breadcrumb starts at x {:.1}, not where the sidebar toggle ends ({:.1})",
+            crumb.x,
+            right_edge(toggle)
+        ));
+    }
+    if (search.x - right_edge(&crumb)).abs() > LAYOUT_TOLERANCE_PX {
+        bad.push(format!(
+            "the breadcrumb ends at x {:.1}, not where the right-hand controls start ({:.1})",
+            right_edge(&crumb),
+            search.x
+        ));
+    }
+    bad
+}
+
+/// Open the overflow menu, check each moved action is listed with its label
+/// under the row, and run the ones with an observable effect.
+fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
+    let mut bad = Vec::new();
+    let window = w.rebind.window();
+    let Some(row) = w.bounds.element_info(TITLE_ROW) else {
+        return vec![format!("the title row {TITLE_ROW:?} is not drawn")];
+    };
+    let open_menu = |w: &mut TwoTabWindow| -> bool {
+        let Some(button) = w.bounds.element_info(TITLE_OVERFLOW) else {
+            return false;
+        };
+        click_at(&mut w.app, window, center_of(&button), "overflow button");
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+        true
+    };
+    let click_entry = |w: &mut TwoTabWindow, id: &str| -> bool {
+        let Some(entry) = w.bounds.element_info(id) else {
+            return false;
+        };
+        click_at(&mut w.app, window, center_of(&entry), id);
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+        true
+    };
+
+    if !open_menu(w) {
+        return vec![format!(
+            "no {TITLE_OVERFLOW:?} button is drawn at phone width"
+        )];
+    }
+    for (id, label) in menu_actions(open_tabs) {
+        match w.bounds.element_info(id) {
+            None => bad.push(format!("the open overflow menu does not list {id}")),
+            Some(entry) => {
+                let shown = entry.displayed_text.as_deref().unwrap_or("");
+                if shown != label {
+                    bad.push(format!(
+                        "the menu labels {id} {shown:?}, expected {label:?}"
+                    ));
+                }
+                if entry.y < row.y + row.height - LAYOUT_TOLERANCE_PX {
+                    bad.push(format!(
+                        "the menu entry {id} is at y {:.1}, inside the title row; it must hang \
+                         under it",
+                        entry.y
+                    ));
+                }
+            }
+        }
+    }
+
+    // Open tabs: the entry opens the tab list and closes the menu.
+    if click_entry(w, TAB_COUNT_BUTTON) {
+        let rows = tab_list_rows(&w.bounds).len();
+        if rows != open_tabs {
+            bad.push(format!(
+                "the menu's tab entry opened a list of {rows} tabs; {open_tabs} are open"
+            ));
+        }
+        if w.bounds.element_info("right-sidebar-toggle").is_some() {
+            bad.push(
+                "the overflow menu stays open after its tab entry opened the tab list".to_string(),
+            );
+        }
+        click_at(
+            &mut w.app,
+            window,
+            Point {
+                x: Pixels::from(8.0),
+                y: Pixels::from(WINDOW_HEIGHT_PX - 20.0),
+            },
+            "tab list backdrop",
+        );
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+    }
+
+    // Right sidebar: the entry flips the same drawer the desktop button does.
+    let rebind = &w.rebind;
+    let drawers = w.app.update(|cx| rebind.drawers(cx));
+    assert!(
+        drawers.len() >= 2,
+        "the layout must have a right drawer, else the right-sidebar action does nothing to \
+         observe; drawers are {drawers:?}"
+    );
+    let (drawer_id, mode) = drawers.last().cloned().expect("a right drawer");
+    let services: Arc<dyn BuilderServices> = w.engine.clone();
+    let before = services.drawer_open(&drawer_id, mode);
+    if open_menu(w) && click_entry(w, "right-sidebar-toggle") {
+        let rebind = &w.rebind;
+        let mode = w
+            .app
+            .update(|cx| rebind.drawers(cx))
+            .into_iter()
+            .find(|(id, _)| *id == drawer_id)
+            .map(|(_, m)| m)
+            .expect("the right drawer is still in the layout");
+        if services.drawer_open(&drawer_id, mode) == before {
+            bad.push(format!(
+                "the menu's right-sidebar entry left {drawer_id} open={before}"
+            ));
+        }
+        services.toggle_drawer(&drawer_id, mode);
+        let rebind = &w.rebind;
+        w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+    } else {
+        bad.push("the overflow menu has no right-sidebar entry to click".to_string());
+    }
+
+    // Accept a share ticket: the entry opens the accept modal.
+    if open_menu(w) && click_entry(w, "accept-ticket-toggle") {
+        let rebind = &w.rebind;
+        let share = w.app.update(|cx| rebind.share_state(cx));
+        let opened = w.app.update(|cx| share.read(cx).show_accept_modal);
+        if !opened {
+            bad.push("the menu's accept-ticket entry did not open the accept modal".to_string());
+        }
+        w.app.update(|cx| {
+            share.update(cx, |s, cx| {
+                s.close_accept();
+                cx.notify();
+            })
+        });
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+    } else {
+        bad.push("the overflow menu has no accept-ticket entry to click".to_string());
+    }
+    bad
+}
+
+/// Open the overflow menu, read its tab entry's text, and close the menu again.
+fn read_count_from_overflow_menu(w: &mut TwoTabWindow) -> Option<String> {
+    let window = w.rebind.window();
+    let button = w.bounds.element_info(TITLE_OVERFLOW)?;
+    click_at(&mut w.app, window, center_of(&button), "overflow button");
+    settle_frame(
+        &w.app,
+        &w.bounds,
+        &w.runtime,
+        &w.env,
+        Duration::from_secs(60),
+    );
+    let entry = w
+        .bounds
+        .element_info(TAB_COUNT_BUTTON)
+        .map(|info| info.displayed_text.as_deref().unwrap_or("").to_string());
+    click_at(
+        &mut w.app,
+        window,
+        Point {
+            x: Pixels::from(8.0),
+            y: Pixels::from(WINDOW_HEIGHT_PX - 20.0),
+        },
+        "overflow menu backdrop",
+    );
+    settle_frame(
+        &w.app,
+        &w.bounds,
+        &w.runtime,
+        &w.env,
+        Duration::from_secs(60),
+    );
+    entry
+}
+
+/// Open a tab on a page nested under the graft page, so the trail has two pages
+/// and more text than a phone row holds: the overlap checks need a trail that
+/// would run under the controls if it did not clip.
+fn open_nested_page_with_a_long_name(w: &mut TwoTabWindow) {
+    const NESTED_PAGE: &str = "phone-trail-page";
+    let mut params: holon_api::StorageEntity = std::collections::HashMap::new();
+    params.insert(
+        "id".into(),
+        Value::String(EntityUri::block(NESTED_PAGE).to_string()),
+    );
+    params.insert(
+        "parent_id".into(),
+        Value::String(EntityUri::block(GRAFT_PAGE_ID).to_string()),
+    );
+    params.insert(
+        "content".into(),
+        Value::String("A nested page whose name is longer than a phone row".into()),
+    );
+    params.insert("content_type".into(), holon_api::ContentType::Text.into());
+    params.insert(
+        "tags".into(),
+        Value::Array(vec![Value::String(holon_api::PAGE_TAG.to_string())]),
+    );
+    w.runtime
+        .block_on(w.env.test_ctx().execute_op("block", "create", params))
+        .expect("create a page nested under the graft page");
+    let services: Arc<dyn BuilderServices> = w.engine.clone();
+    dispatch(
+        &services,
+        "open_tab",
+        vec![
+            ("region", Value::String("main".into())),
+            (
+                "block_id",
+                Value::String(EntityUri::block(NESTED_PAGE).to_string()),
+            ),
+        ],
+    );
+    w.runtime.block_on(w.env.settle());
+    settle_frame(
+        &w.app,
+        &w.bounds,
+        &w.runtime,
+        &w.env,
+        Duration::from_secs(60),
+    );
+}
+
+/// On a phone the page name gets the title row: ☰, the breadcrumb, search,
+/// settings and "⋯", each control a 40x40 target, the breadcrumb filling all
+/// width the controls leave without running under any of them; the rarer
+/// actions sit in the "⋯" menu under text labels. At desktop widths the row
+/// keeps every control.
+#[test]
+fn the_phone_title_row_gives_the_breadcrumb_room() {
+    let mut w = boot_two_tab_window("Holon-Chrome-Phone-Row");
+    open_nested_page_with_a_long_name(&mut w);
+    let open_tabs = open_main_tabs(&w.env, &w.runtime).len();
+    assert!(
+        open_tabs >= 2,
+        "the fixture must leave two Main tabs open; {open_tabs} are"
+    );
+    let rebind = &w.rebind;
+    let segments = w.app.update(|cx| rebind.drawn_breadcrumb_segments(cx));
+    assert!(
+        segments.is_some_and(|n| n >= 2),
+        "the breadcrumb must show a trail of at least two pages, else an empty trail could pass \
+         the width checks; it shows {segments:?}"
+    );
+
+    let check = |w: &mut TwoTabWindow, width: f32| -> Result<(), TestCaseError> {
+        resize_and_settle(w, width);
+        let bad = title_row_violations(&w.bounds, width, open_tabs);
+        proptest::prop_assert!(
+            bad.is_empty(),
+            "title row at {width}px:\n  {}\n{}",
+            bad.join("\n  "),
+            top_edges_report(&w.bounds)
+        );
+        Ok(())
+    };
+    let mut failure = None;
+    for width in OUTLINE_WIDTH_EXAMPLES {
+        if let Err(e) = check(&mut w, width) {
+            failure = Some(format!("static example {width}px: {e}"));
+            break;
+        }
+    }
+    if failure.is_none() {
+        let mut runner = TestRunner::new(Config {
+            cases: PHONE_WIDTH_CASES,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let w_cell = std::cell::RefCell::new(&mut w);
+        if let Err(e) = runner.run(&outline_width(), |width| {
+            check(&mut w_cell.borrow_mut(), width)
+        }) {
+            failure = Some(e.to_string());
+        }
+    }
+    let menu = if failure.is_none() {
+        resize_and_settle(&mut w, 360.0);
+        walk_overflow_menu(&mut w, open_tabs)
+    } else {
+        Vec::new()
+    };
+    shutdown(w);
+    if let Some(failure) = failure {
+        panic!("{failure}");
+    }
+    assert!(
+        menu.is_empty(),
+        "overflow menu at 360px:\n  {}",
+        menu.join("\n  ")
+    );
+}
+
+/// A tab read that fails while the tab count lives in the closed "⋯" menu must
+/// still show: on the "⋯" button itself, and on the menu's tab entry.
+#[test]
+fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
+    let mut w = boot_two_tab_window("Holon-Chrome-Phone-Tab-Error");
+    resize_and_settle(&mut w, 360.0);
+    let before = w
+        .bounds
+        .element_info(TITLE_OVERFLOW)
+        .map(|info| info.displayed_text.as_deref().unwrap_or("").to_string());
+
+    w.runtime
+        .block_on(w.env.query_sql(
+            "INSERT INTO navigation_history (region, block_id) VALUES ('main', 'not a block uri')",
+        ))
+        .expect("inject an unparseable open tab row");
+    let services: Arc<dyn BuilderServices> = w.engine.clone();
+    let cursor = cursor_history_id(&w.env, &w.runtime).expect("a Main cursor to re-activate");
+    for _ in 0..25 {
+        let rebind = &w.rebind;
+        if w.app.update(|cx| rebind.drawn_tab_count(cx)) == Some(0) {
+            break;
+        }
+        dispatch(
+            &services,
+            "activate",
+            vec![
+                ("region", Value::String("main".into())),
+                ("history_id", Value::Integer(cursor)),
+            ],
+        );
+        w.runtime.block_on(w.env.settle());
+        let rebind = &w.rebind;
+        w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+    }
+    let rebind = &w.rebind;
+    let state_tabs = w.app.update(|cx| rebind.drawn_tab_count(cx));
+    let closed_menu = w.bounds.element_info(TITLE_OVERFLOW);
+    let entry_while_closed = w.bounds.element_info(TAB_COUNT_BUTTON);
+    let mut entry = None;
+    if let Some(button) = &closed_menu {
+        let window = w.rebind.window();
+        click_at(&mut w.app, window, center_of(button), "overflow button");
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+        entry = w.bounds.element_info(TAB_COUNT_BUTTON);
+    }
+    let census = top_edges_report(&w.bounds);
+    shutdown(w);
+    eprintln!(
+        "[chrome-phone-tab-error] before={before:?} state_tabs={state_tabs:?} button={:?} \
+         entry={:?}",
+        closed_menu.as_ref().map(|b| &b.displayed_text),
+        entry.as_ref().map(|e| &e.displayed_text),
+    );
+
+    let before = before.unwrap_or_else(|| {
+        panic!("at 360px the title row draws no {TITLE_OVERFLOW:?} button:\n{census}")
+    });
+    assert!(
+        !before.contains(TAB_COUNT_ERROR_LABEL),
+        "before the fault the overflow button already shows {before:?}, so the mark proves nothing"
+    );
+    assert_eq!(state_tabs, Some(0), "the fault must make the tab read fail");
+    assert!(
+        entry_while_closed.is_none(),
+        "the tab entry is drawn with the menu closed, so this is not the closed-menu case"
+    );
+    let shown = closed_menu
+        .and_then(|b| b.displayed_text.map(|t| t.to_string()))
+        .unwrap_or_default();
+    assert!(
+        shown.contains(TAB_COUNT_ERROR_LABEL),
+        "with the tab read failing and the menu closed, the overflow button shows {shown:?}; it \
+         must carry {TAB_COUNT_ERROR_LABEL:?}, else the failure hides behind a closed menu"
+    );
+    let entry_text = entry
+        .and_then(|e| e.displayed_text.map(|t| t.to_string()))
+        .unwrap_or_default();
+    assert!(
+        entry_text.contains(TAB_COUNT_ERROR_LABEL),
+        "the open menu's tab entry shows {entry_text:?}; it must carry {TAB_COUNT_ERROR_LABEL:?}"
+    );
+}
+
+use proptest::test_runner::Config;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
+
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::OUTLINE_WIDTH_EXAMPLES;
+use crate::pbt_harness::windowed_wide::outline_width;
+use crate::pbt_harness::windowed_wide::resize_window;
 use crate::test_init;
