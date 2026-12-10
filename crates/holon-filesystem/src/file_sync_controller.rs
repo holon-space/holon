@@ -808,10 +808,10 @@ pub struct FileSyncController {
     /// removal of the store's own unwritten edit. Each entry is superseded by
     /// `last_projection` as soon as this session writes or reads that file.
     booted_base_hash: HashMap<CanonicalPath, String>,
-    /// Files whose open Intent the boot could not resolve: the file holds
-    /// neither Holon's write nor the base. A share mount trusts no base for
-    /// them.
-    unresolved_intent: HashSet<CanonicalPath>,
+    /// Files whose open Intent the boot could not resolve, with the Intent:
+    /// the file holds neither Holon's write nor the base. A share mount
+    /// trusts no base for them; an ordinary file takes the base per block.
+    unresolved_intent: HashMap<CanonicalPath, String>,
 
     /// The bytes Holon last wrote to each file, device-local beside the
     /// projection. Loaded lazily — a base is read only when a file's bytes no
@@ -1282,7 +1282,7 @@ impl FileSyncController {
             last_projection: HashMap::new(),
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
-            unresolved_intent: HashSet::new(),
+            unresolved_intent: HashMap::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
             last_projection_doc: HashMap::new(),
@@ -5436,7 +5436,7 @@ impl FileSyncController {
         if let Some(expected) = self
             .booted_base_hash
             .get(canonical)
-            .filter(|_| !self.unresolved_intent.contains(canonical))
+            .filter(|_| !self.unresolved_intent.contains_key(canonical))
         {
             let row = EntityUri::file(&rel_path.to_string_lossy());
             let persisted = self
@@ -6080,6 +6080,36 @@ impl FileSyncController {
                         .collect(),
                     Err(_) => HashMap::new(),
                 }
+            };
+            let seed = match self
+                .unresolved_intent
+                .get(&canonical)
+                .filter(|_| !booted.is_empty())
+            {
+                Some(intent) => {
+                    let intent = ingest_adapter
+                        .parse(path, intent, &EntityUri::no_parent(), &self.root_dir)
+                        .with_context(|| {
+                            format!("parse the Intent a crash left open on {}", path.display())
+                        })?
+                        .blocks;
+                    let (seed, edited) =
+                        base_per_block(seed, intent, &new_parse.blocks, ingest_adapter.as_ref());
+                    for id in edited {
+                        tracing::warn!(path = %path.display(), block = %id, "[FileSyncController] a block Holon's open write changed was edited since");
+                        if let Some(disclosure) = &self.writeback_disclosure {
+                            disclosure.writeback_degraded(&format!(
+                                "{}: Holon stopped while it wrote the block {id}, and the block \
+                                 changed since. Holon cannot tell whether its write landed, so \
+                                 the file's text of the block is read in against what it held \
+                                 before the write",
+                                path.display()
+                            ));
+                        }
+                    }
+                    seed
+                }
+                None => seed,
             };
             // Org has no fractional index — order is document position — so
             // the base's `sort_key` slot is inert here (default key). The
@@ -8334,9 +8364,9 @@ impl FileSyncController {
     /// The boot's reading of an Intent a crash left open on `row`. The file
     /// holds the Intent: Holon's own write landed, so it is committed, never
     /// read in. The file hashes to the base: the write never landed. Anything
-    /// else may sit on either (disclosed): a share mount holds, an ordinary
-    /// file is read in against the base. The Intent stays until the ingest
-    /// stores a new base or the next write replaces it.
+    /// else may sit on either: a share mount holds, an ordinary file takes
+    /// the base per block (`base_per_block`). The Intent stays until the
+    /// ingest stores a new base or the next write replaces it.
     async fn resolve_intent(&mut self, row: &EntityUri, intent: String) -> Result<()> {
         let Some(canonical) = self.file_uri_to_canonical_path(row)? else {
             return Ok(());
@@ -8410,15 +8440,7 @@ impl FileSyncController {
                 Ok(self.base_sidecars.drop_intent(row).await?)
             }
             _ => {
-                if let Some(disclosure) = &self.writeback_disclosure {
-                    disclosure.writeback_degraded(&format!(
-                        "{}: Holon stopped while it wrote this file, and the file now holds \
-                         neither what it wrote nor what it held before. It is read in against \
-                         what it held before; a share mount waits for the user instead",
-                        path.display()
-                    ));
-                }
-                self.unresolved_intent.insert(canonical);
+                self.unresolved_intent.insert(canonical, intent);
                 Ok(())
             }
         }
@@ -10891,13 +10913,26 @@ impl FileSyncController {
     /// docs/Testing/ModelChecking/ShareFileBase.tla). A save that landed after
     /// `basis` was read comes back from the exchange; it is put back on disk
     /// and the file is read in again (`Changed`). A newer save (or delete) that
-    /// lands meanwhile is kept instead of the older one.
+    /// lands meanwhile is kept instead of the older one. A file absent at
+    /// `basis` is created by a step that never replaces one.
     async fn swap_mount_file(
         &self,
         path: &Path,
         basis: &StampedRead,
         rendered: &str,
     ) -> Result<WriteBack> {
+        if basis.content.is_none() {
+            self.fs
+                .write_new(path, rendered.as_bytes())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Holon did not create the share mount file {}",
+                        path.display()
+                    )
+                })?;
+            return Ok(WriteBack::Written);
+        }
         let swap = |text: String| async move {
             self.fs
                 .write_swapping(path, text.as_bytes())
@@ -11027,16 +11062,22 @@ impl FileSyncController {
             ShareProbe::RegisteredMount(_)
         );
         let row = EntityUri::file(&rel_path.to_string_lossy());
-        self.base_sidecars
-            .put_intent(&row, rendered)
-            .await
-            .with_context(|| {
-                format!(
-                    "Holon did not write {}: it cannot store the Intent of the write in \
-                     .holon/bases",
-                    path.display()
-                )
-            })?;
+        match self.base_sidecars.put_intent(&row, rendered).await {
+            Ok(()) => {}
+            Err(e) if is_read_only_fs(&e) => {
+                self.mark_readonly_writeback(doc_id, path, &e, canonical);
+                return Ok(ProjectionWrite::SkippedReadOnly);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Holon did not write {}: it cannot store the Intent of the write in \
+                         .holon/bases",
+                        path.display()
+                    )
+                });
+            }
+        }
         let outcome = match mount {
             true => self.swap_mount_file(path, basis, rendered).await,
             false => self
@@ -11108,8 +11149,12 @@ impl FileSyncController {
             }
             Err(e)
                 if mount
-                    && e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported) =>
+                    && e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::AlreadyExists
+                        )
+                    }) =>
             {
                 let cause = format!("{e:#}");
                 tracing::error!(path = %path.display(), "[FileSyncController] {cause}");
@@ -11632,6 +11677,48 @@ fn parsed_subtree(blocks: &[Block], index: usize) -> Vec<&Block> {
         }
     }
     out
+}
+
+/// The diff base of an ordinary file whose write a crash left open
+/// (BOOTBASE1634). For each block the Intent changed against `base`: the disk
+/// holds the Intent's block, so the write landed and that block is the base;
+/// the disk holds the base's block, so it did not land. Any other block was
+/// edited since: it keeps the old base, and its id is returned. Two blocks
+/// are the same when the format's diff finds no change between them.
+fn base_per_block(
+    mut base: HashMap<EntityUri, Block>,
+    intent: Vec<Block>,
+    disk: &[Block],
+    format: &dyn FileFormatAdapter,
+) -> (HashMap<EntityUri, Block>, Vec<EntityUri>) {
+    let same = |a: Option<&Block>, b: Option<&Block>| match (a, b) {
+        (Some(a), Some(b)) => !format.content_differs(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let mut intent: HashMap<EntityUri, Block> =
+        intent.into_iter().map(|b| (b.id.clone(), b)).collect();
+    let disk: HashMap<&EntityUri, &Block> = disk.iter().map(|b| (&b.id, b)).collect();
+    let mut ids: Vec<EntityUri> = base.keys().chain(intent.keys()).cloned().collect();
+    ids.sort();
+    ids.dedup();
+    let mut edited = Vec::new();
+    for id in ids {
+        let written = intent.remove(&id);
+        let (before, now) = (base.get(&id), disk.get(&id).copied());
+        if same(written.as_ref(), before) || same(now, before) {
+            continue;
+        }
+        match (same(now, written.as_ref()), written) {
+            (true, Some(block)) => {
+                base.insert(id, block);
+            }
+            (true, None) => {
+                base.remove(&id);
+            }
+            (false, _) => edited.push(id),
+        }
+    }
+    (base, edited)
 }
 
 /// `blocks` without the subtrees rooted at `roots`.

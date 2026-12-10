@@ -22,6 +22,8 @@
 //! page-mount file (content, id-less headline, delete, move; seen by a watcher
 //! event, by Holon's next write, by a restart or by the boot after a crash)
 //! reaches the store as on an ordinary file
+//! @pbt covers share-mount-first-write — a page only the store holds: Holon's
+//! first write creates the mount file without replacing one
 //! @pbt overlaps boot_suite::share_mount_boot_writeback — kept: that test runs
 //! one instance and cannot draw the receiver; this layer does not know the role
 //! @pbt gate nextest (holon-orgmode, test binary `main`)
@@ -58,6 +60,9 @@ use proptest::prelude::*;
 use crate::org_vault_double;
 
 const HEADLINES: [&str; 2] = ["20260908T090001", "20260908T090002"];
+/// The step index of the write that creates a store-only page's file; drawn
+/// steps take the indices below it.
+const FIRST_WRITE: usize = 7;
 
 /// Registers the page `DOC_ID` once `registered` is set.
 #[derive(Default)]
@@ -198,6 +203,17 @@ impl FileSystem for HarnessFs {
             _ => Ok(out),
         }
     }
+    async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        if self.refuses_exchange.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("no atomic create for {}", path.display()),
+            ));
+        }
+        self.save_now();
+        self.file_write(RealFileSystem.write_new(path, contents))
+            .await
+    }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
         let wrote = self.wrote_file.load(Ordering::SeqCst);
         if self.dies(CrashAt::BeforeIntentDropped, wrote && is_intent(path)) {
@@ -322,9 +338,19 @@ enum Step {
     },
 }
 
+/// Where the page is when the case starts.
+#[derive(Clone, Copy, Debug)]
+enum Start {
+    FileOnDisk,
+    /// Only the store holds the page, as on a receiver: Holon's first write
+    /// creates the mount file.
+    StoreOnly,
+}
+
 #[derive(Clone, Debug)]
 struct Case {
     registered: Registered,
+    start: Start,
     steps: Vec<Step>,
 }
 
@@ -351,6 +377,7 @@ fn any_case() -> impl Strategy<Value = Case> {
     ];
     (
         prop_oneof![Just(Registered::BeforeBoot), Just(Registered::Live)],
+        prop_oneof![3 => Just(Start::FileOnDisk), 1 => Just(Start::StoreOnly)],
         prop::collection::vec(
             prop_oneof![
                 2 => holon.clone().prop_map(Step::Holon),
@@ -363,7 +390,11 @@ fn any_case() -> impl Strategy<Value = Case> {
             1..6,
         ),
     )
-        .prop_map(|(registered, steps)| Case { registered, steps })
+        .prop_map(|(registered, start, steps)| Case {
+            registered,
+            start,
+            steps,
+        })
 }
 
 fn static_cases() -> Vec<Case> {
@@ -447,6 +478,24 @@ fn static_cases() -> Vec<Case> {
                     Step::HolonRefused(Edit::NewHeadline),
                     outside(O::Move { pick: 0 }, Seen::Watch),
                 ],
+                // Found by the generator: the file wins Holon's edit of a block
+                // the user deleted unseen, so the crash finds no write.
+                vec![
+                    outside(O::Delete { pick: 0 }, Seen::Late),
+                    Step::HolonCrashed {
+                        edit: Edit::Content { pick: 2 },
+                        at: CrashAt::BeforeWrite,
+                    },
+                ],
+                // Found by the generator: after a refused exchange the save's
+                // pick names another headline in each file.
+                vec![
+                    Step::HolonRefused(Edit::NewHeadline),
+                    Step::HolonRaced {
+                        edit: Edit::Content { pick: 0 },
+                        save: O::Delete { pick: 2 },
+                    },
+                ],
                 // Found by the generator: the file wins a raced edit, so
                 // there is no write to refuse.
                 vec![
@@ -490,7 +539,26 @@ fn static_cases() -> Vec<Case> {
                     ]
                 }),
             )
-            .map(move |steps| Case { registered, steps })
+            .map(move |steps| Case {
+                registered,
+                start: Start::FileOnDisk,
+                steps,
+            })
+            .chain([
+                Case {
+                    registered,
+                    start: Start::StoreOnly,
+                    steps: vec![],
+                },
+                Case {
+                    registered,
+                    start: Start::StoreOnly,
+                    steps: vec![
+                        outside(O::Content { pick: 0 }, Seen::Watch),
+                        Step::Holon(Edit::Content { pick: 1 }),
+                    ],
+                },
+            ])
         })
         .collect()
 }
@@ -502,12 +570,14 @@ async fn boot_scan(controller: &mut FileSyncController, v: &Vault) -> Result<(),
         .await
         .map_err(|e| format!("initialize: {e:#}"))?;
     controller.begin_initial_scan();
-    let outcome = controller
-        .on_file_changed(&v.path)
-        .await
-        .map_err(|e| format!("scan {}: {e:#}", v.path.display()))?;
-    if outcome != IngestOutcome::Ingested {
-        return Err(format!("scan {}: {outcome:?}", v.path.display()));
+    if v.path.exists() {
+        let outcome = controller
+            .on_file_changed(&v.path)
+            .await
+            .map_err(|e| format!("scan {}: {e:#}", v.path.display()))?;
+        if outcome != IngestOutcome::Ingested {
+            return Err(format!("scan {}: {outcome:?}", v.path.display()));
+        }
     }
     controller
         .finish_initial_scan(30_000)
@@ -766,7 +836,9 @@ struct Run {
     /// Disclosures before this index belong to a write that died on purpose.
     stalls_from: usize,
     /// A refused exchange left the mount file without a write the ordinary
-    /// file got, so later outside edits apply to different texts.
+    /// file got, so a later outside edit picks a headline of a different
+    /// text: the two stores are no longer compared, each run's own oracle
+    /// stays.
     diverged: bool,
 }
 
@@ -779,11 +851,14 @@ impl Run {
         }
     }
 
-    async fn start(registered: Registered, is_mount: bool) -> Result<Run, String> {
+    async fn start(registered: Registered, start: Start, is_mount: bool) -> Result<Run, String> {
         let v = vault();
-        std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
         let mount = Arc::new(PageMount::default());
         let fs = Arc::new(HarnessFs::default());
+        if let Start::StoreOnly = start {
+            return Self::start_store_only(v, mount, fs, registered, is_mount).await;
+        }
+        std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
         // The life before the share: the file is an ordinary file.
         let mut controller = v
             .restart_over(fs.clone())
@@ -807,6 +882,48 @@ impl Run {
             stalls_from: 0,
             diverged: false,
         })
+    }
+
+    /// The store holds the shared page and no file exists; Holon's first
+    /// write creates it.
+    async fn start_store_only(
+        v: Vault,
+        mount: Arc<PageMount>,
+        fs: Arc<HarnessFs>,
+        registered: Registered,
+        is_mount: bool,
+    ) -> Result<Run, String> {
+        std::fs::remove_file(&v.path).map_err(|e| format!("remove: {e}"))?;
+        let doc = EntityUri::block(DOC_ID);
+        for (i, id) in HEADLINES.iter().enumerate() {
+            let mut block =
+                Block::new_text(EntityUri::block(id), doc.clone(), format!("Headline {i}"));
+            block.set_property("shared-tree-id", "stid-1625");
+            v.put(block);
+        }
+        if let Registered::BeforeBoot = registered {
+            mount.registered.store(is_mount, Ordering::SeqCst);
+        }
+        let mut controller = v
+            .restart_over(fs.clone())
+            .with_mount_registry(mount.clone());
+        boot_scan(&mut controller, &v).await?;
+        mount.registered.store(is_mount, Ordering::SeqCst);
+        let mut run = Run {
+            v,
+            mount,
+            fs,
+            controller,
+            is_mount,
+            unseen: Vec::new(),
+            swap_refused_at: None,
+            stalls_from: 0,
+            diverged: false,
+        };
+        run.holon(FIRST_WRITE, &Edit::NewHeadline)
+            .await
+            .map_err(|e| format!("the first write: {e}"))?;
+        Ok(run)
     }
 
     async fn restart(&mut self, clean: bool) -> Result<(), String> {
@@ -979,7 +1096,17 @@ impl Run {
         }
         // An ordinary file's write finds the save and does not happen.
         let saved_on_ordinary = !self.is_mount && at == CrashAt::AfterExchangeOfASave;
-        if let Some(at) = self.fs.crash.lock().unwrap().take() {
+        let unwritten = self.fs.crash.lock().unwrap().take();
+        if let (Some(at), Ok((id, _))) = (unwritten, &applied) {
+            // The file wins an edit of a block the user changed unseen, so
+            // there may be nothing to write: the 3-way rule decides, as in
+            // `holon`.
+            if self.unseen.iter().any(|e| e.block() == Some(id)) {
+                self.unseen.retain(|e| e.block() != Some(id));
+                self.stalls()?;
+                self.seen_all()?;
+                return file_matches_store(&self.v);
+            }
             if !saved_on_ordinary {
                 return Err(format!("the write never reached {at:?}: {applied:?}"));
             }
@@ -1074,8 +1201,8 @@ fn blocks(v: &Vault) -> Vec<(String, String)> {
 
 async fn run(case: &Case) -> Result<(), String> {
     let mut runs = [
-        Run::start(case.registered, true).await?,
-        Run::start(case.registered, false).await?,
+        Run::start(case.registered, case.start, true).await?,
+        Run::start(case.registered, case.start, false).await?,
     ];
     for (i, step) in case.steps.iter().enumerate() {
         // Both runs step before a failure ends the case, so a red names
@@ -1090,14 +1217,8 @@ async fn run(case: &Case) -> Result<(), String> {
             return Err(failed.join("\n"));
         }
         let [mount, ordinary] = &runs;
-        if mount.unseen.is_empty() && ordinary.unseen.is_empty() {
-            let (mut m, mut o) = (blocks(&mount.v), blocks(&ordinary.v));
-            // A move "to the end" of two different files ends in different
-            // orders; the blocks must still agree.
-            if mount.diverged {
-                m.sort();
-                o.sort();
-            }
+        if mount.unseen.is_empty() && ordinary.unseen.is_empty() && !mount.diverged {
+            let (m, o) = (blocks(&mount.v), blocks(&ordinary.v));
             if m != o {
                 return Err(format!(
                     "after step {i} {step:?}: the mount's store differs from the ordinary \
@@ -1225,4 +1346,173 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 );
             }
         });
+}
+
+/// What became of the block of a Holon write that a crash left open, while
+/// Holon was closed.
+#[derive(Clone, Copy, Debug)]
+enum History {
+    /// The write landed; the user then edited another block.
+    Landed,
+    /// The write never landed; the user then edited another block.
+    NotLanded,
+    /// The write landed and the user then edited its block.
+    LandedThenEdited,
+}
+
+#[derive(Clone, Debug)]
+struct OpenIntent {
+    edit: Edit,
+    history: History,
+}
+
+fn any_open_intent() -> impl Strategy<Value = OpenIntent> {
+    (
+        prop_oneof![
+            (0..4usize).prop_map(|pick| Edit::Content { pick }),
+            Just(Edit::NewHeadline),
+        ],
+        prop_oneof![
+            Just(History::Landed),
+            Just(History::NotLanded),
+            Just(History::LandedThenEdited),
+        ],
+    )
+        .prop_map(|(edit, history)| OpenIntent { edit, history })
+}
+
+/// The pick of [`edit_outside`] that names the headline `id` on disk.
+fn pick_of(path: &Path, id: &EntityUri) -> Result<usize, String> {
+    let disk = std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
+    headline_chunks(&disk)
+        .1
+        .iter()
+        .filter_map(|c| chunk_id(c))
+        .position(|c| c == *id)
+        .ok_or_else(|| format!("{id} is no headline on disk:\n{disk}"))
+}
+
+/// A crash leaves Holon's write open; while Holon is closed a peer changes the
+/// written block and the user edits the file, so the file holds neither the
+/// write nor the base. The boot of an ordinary file takes the base per block
+/// (BOOTBASE1634): Holon's own landed or unlanded change is never read in over
+/// the peer's; a block the user edited after Holon changed it is read in, and
+/// a visible condition names the file and the block. A mount holds.
+async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String> {
+    let mut r = Run::start(Registered::BeforeBoot, Start::FileOnDisk, is_mount).await?;
+    let at = match case.history {
+        History::NotLanded => CrashAt::BeforeWrite,
+        History::Landed | History::LandedThenEdited => CrashAt::AfterWrite,
+    };
+    *r.fs.crash.lock().unwrap() = Some(at);
+    let died = apply(&mut r.controller, &r.v, 0, &case.edit).await;
+    match &died {
+        Err(e) if e.contains("[harness] Holon dies here") => {}
+        _ => return Err(format!("the write did not die at {at:?}: {died:?}")),
+    }
+    let id = match doc_children(&r.v)
+        .into_iter()
+        .find(|b| b.content == "edit 0")
+    {
+        Some(b) => b.id,
+        None => holon_headline_id(0),
+    };
+    let peer = "peer 0".to_string();
+    r.v.store
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .ok_or("the written block is not stored")?
+        .content = peer.clone();
+    let user = match case.history {
+        History::LandedThenEdited => id.clone(),
+        History::Landed | History::NotLanded => HEADLINES
+            .iter()
+            .map(|h| EntityUri::block(h))
+            .find(|h| *h != id)
+            .expect("two headlines"),
+    };
+    let pick = pick_of(&r.v.path, &user)?;
+    let expect = edit_outside(&r.v.path, 1, &OutsideEdit::Content { pick })?;
+    let calls = r.v.disclosures.calls().len();
+    let restarted = r.restart(false).await;
+    let content = |want: &EntityUri| {
+        doc_children(&r.v)
+            .into_iter()
+            .find(|b| b.id == *want)
+            .map(|b| b.content)
+    };
+    if is_mount {
+        let refused = format!("refused {}", r.v.path.display());
+        return match r.v.disclosures.calls()[calls..]
+            .iter()
+            .any(|c| c.starts_with(&refused))
+        {
+            true => Ok(()),
+            false => Err(format!(
+                "the mount took no hold: {restarted:?} {:?}",
+                r.v.disclosures.calls()
+            )),
+        };
+    }
+    restarted?;
+    holds(&r.v, &expect)?;
+    let named =
+        r.v.disclosures
+            .degraded()
+            .iter()
+            .any(|d| d.contains(&r.v.path.display().to_string()) && d.contains(id.as_str()));
+    match case.history {
+        History::LandedThenEdited if named => Ok(()),
+        History::LandedThenEdited => Err(format!(
+            "no condition names {} and the block {id}: {:?}",
+            r.v.path.display(),
+            r.v.disclosures.degraded()
+        )),
+        _ if content(&id) != Some(peer.clone()) => Err(format!(
+            "the boot read Holon's own write of {id} in over the peer's {peer:?}: {:?}",
+            content(&id)
+        )),
+        _ if named => Err(format!(
+            "a block Holon's write resolves is disclosed as ambiguous: {:?}",
+            r.v.disclosures.degraded()
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn check_open_intent(case: &OpenIntent) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    [false, true]
+        .into_iter()
+        .try_for_each(|is_mount| rt.block_on(ambiguous_boot(case, is_mount)))
+        .map_err(|e| format!("{case:?}: {e}"))
+}
+
+/// Gate: nextest (holon-orgmode, test binary `main`).
+#[test]
+fn an_ambiguous_boot_takes_the_base_per_block() {
+    let failed: Vec<String> = [
+        History::Landed,
+        History::NotLanded,
+        History::LandedThenEdited,
+    ]
+    .into_iter()
+    .map(|history| OpenIntent {
+        edit: Edit::Content { pick: 0 },
+        history,
+    })
+    .filter_map(|c| check_open_intent(&c).err())
+    .collect();
+    assert!(
+        failed.is_empty(),
+        "static cases failed:\n{}",
+        failed.join("\n")
+    );
+    proptest!(ProptestConfig::with_cases(16), |(case in any_open_intent())| {
+        check_open_intent(&case).map_err(TestCaseError::fail)?;
+    });
 }

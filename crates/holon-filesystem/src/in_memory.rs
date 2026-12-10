@@ -675,6 +675,53 @@ impl FileSystem for InMemoryFileSystem {
         self.replace(path, contents, Some(expected))
     }
 
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        contents: &[u8],
+    ) -> std::io::Result<Option<String>> {
+        let (path, out, tick) = {
+            let mut st = self.lock();
+            let given = normalize(path);
+            st.write_targets.push(given.clone());
+            let path = st.spelled(&given);
+            let Some(entry) = st.files.get(&path) else {
+                return Ok(None);
+            };
+            let out = String::from_utf8(entry.bytes.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            st.clock += 1;
+            let tick = st.clock;
+            st.insert_file(
+                path.clone(),
+                FileEntry {
+                    bytes: contents.to_vec(),
+                    mtime_tick: tick,
+                },
+            );
+            (path, out, tick)
+        };
+        self.send(FileChange {
+            path,
+            kind: FileChangeKind::Create,
+            seq: tick,
+        });
+        Ok(Some(out))
+    }
+
+    async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        match self.replace(path, contents, Some(&FileStamp::absent()))? {
+            WriteBack::Written => Ok(()),
+            WriteBack::Changed => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "a file appeared at {} while Holon created it (in-memory)",
+                    path.display()
+                ),
+            )),
+        }
+    }
+
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
         let written = self.replace(path, contents, None)?;
         assert_eq!(written, WriteBack::Written, "an unconditional write writes");

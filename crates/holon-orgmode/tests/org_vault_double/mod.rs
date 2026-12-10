@@ -298,16 +298,23 @@ pub fn full_content() -> String {
 /// Records the disclosure seam's calls, so a test asserts on the signal the
 /// frontend's banner is built from rather than on a log line.
 #[derive(Default)]
-pub struct Disclosures(Mutex<Vec<String>>);
+pub struct Disclosures(Mutex<Vec<String>>, Mutex<Vec<String>>);
 
 impl Disclosures {
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
+
+    /// The details of the process-wide write-back degraded condition.
+    pub fn degraded(&self) -> Vec<String> {
+        self.1.lock().unwrap().clone()
+    }
 }
 
 impl holon_filesystem::WritebackDisclosure for Disclosures {
-    fn writeback_degraded(&self, _: &str) {}
+    fn writeback_degraded(&self, detail: &str) {
+        self.1.lock().unwrap().push(detail.to_string());
+    }
     fn writeback_stalled(&self, path: &std::path::Path, detail: &str) {
         self.0
             .lock()

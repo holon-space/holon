@@ -146,6 +146,21 @@ pub trait FileSystem: Send + Sync {
             ),
         ))
     }
+    /// Put `contents` at `path`, where no file was, in ONE atomic step that
+    /// never replaces a file: errs with `ErrorKind::AlreadyExists` when a file
+    /// appeared there meanwhile, and writes nothing.
+    ///
+    /// Errs with `ErrorKind::Unsupported` where the OS or the file system has
+    /// no such step.
+    async fn write_new(&self, path: &Path, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "this file system adapter has no atomic create for {}",
+                path.display()
+            ),
+        ))
+    }
     /// Replace `path`'s contents ATOMICALLY: a reader (our own ingest
     /// included) sees either the complete previous file or the complete new
     /// one, never an interior — ADR 0030 D3.1, whose motivation is that a torn
@@ -290,6 +305,14 @@ impl FileSystem for RealFileSystem {
         let path = path.to_path_buf();
         let contents = contents.to_vec();
         tokio::task::spawn_blocking(move || swap_via_temp(&path, &contents))
+            .await
+            .map_err(|e| std::io::Error::other(format!("write join error: {e}")))?
+    }
+
+    async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        let path = path.to_path_buf();
+        let contents = contents.to_vec();
+        tokio::task::spawn_blocking(move || create_via_temp(&path, &contents))
             .await
             .map_err(|e| std::io::Error::other(format!("write join error: {e}")))?
     }
@@ -565,11 +588,7 @@ fn replace_via_temp(
         Ok(WriteBack::Written)
     };
     replace()
-        .inspect_err(|_| {
-            // The write's own error is what the caller acts on; a leftover temp
-            // would be dead weight in the vault, so drop it best-effort.
-            let _ = std::fs::remove_file(&temp);
-        })
+        .map_err(|e| drop_staged(&temp, e))
         // A bare `No such file or directory (os error 2)` names neither the
         // file nor the missing parent, so a write-back failure reaches the
         // caller — and the operation error a user or a gate sees — with no way
@@ -594,35 +613,13 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
     };
     let exchanged = stage()
         .map_err(|e| at_path("staging the exchange for", path, e))
-        .and_then(|()| match exchange(&temp, path) {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    || e.raw_os_error()
-                        .is_some_and(|n| EXCHANGE_REFUSED.contains(&n)) =>
-            {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!(
-                        "the file system refuses an atomic exchange for {}: {e}",
-                        path.display()
-                    ),
-                ))
-            }
-            Err(e) => Err(at_path("atomically exchanging", path, e)),
-            Ok(()) => Ok(()),
+        .and_then(|()| {
+            rename2(&temp, path, Rename::Exchange)
+                .map_err(|e| refused_or_at(e, "an atomic exchange", "atomically exchanging", path))
         });
     if let Err(e) = exchanged {
         // Before the exchange the temp file holds only our own render.
-        let e = match std::fs::remove_file(&temp) {
-            Err(rm) if rm.kind() != std::io::ErrorKind::NotFound => std::io::Error::new(
-                e.kind(),
-                format!(
-                    "{e}; and the temp file {} was not removed: {rm}",
-                    temp.display()
-                ),
-            ),
-            _ => e,
-        };
+        let e = drop_staged(&temp, e);
         return match e.kind() {
             std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
             _ => Err(e),
@@ -644,15 +641,79 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
     Ok(Some(swapped_out))
 }
 
-/// The errnos by which the OS or the file system refuses an exchange: EPERM,
+/// [`FileSystem::write_new`] on the real file system.
+fn create_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let temp = swap_temp_path(path)?;
+    std::fs::write(&temp, contents)
+        .map_err(|e| at_path("staging the new file", path, e))
+        .and_then(|()| match rename2(&temp, path, Rename::NoReplace) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "a file appeared at {} while Holon created it: {e}",
+                    path.display()
+                ),
+            )),
+            Err(e) => Err(refused_or_at(
+                e,
+                "an atomic create",
+                "atomically creating",
+                path,
+            )),
+            Ok(()) => Ok(()),
+        })
+        .map_err(|e| drop_staged(&temp, e))?;
+    record_durability_event(DurabilityEvent::Replaced(path.to_path_buf()));
+    Ok(())
+}
+
+/// `e` of a failed write, with the removal of its staged temp file: the temp
+/// holds only Holon's own bytes, and a removal that fails is named in `e`.
+fn drop_staged(temp: &Path, e: std::io::Error) -> std::io::Error {
+    match std::fs::remove_file(temp) {
+        Err(rm) if rm.kind() != std::io::ErrorKind::NotFound => std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; and the temp file {} was not removed: {rm}",
+                temp.display()
+            ),
+        ),
+        _ => e,
+    }
+}
+
+/// A refusal of `step` by the OS or the file system becomes
+/// `ErrorKind::Unsupported`; any other error names `path`.
+fn refused_or_at(e: std::io::Error, step: &str, op: &str, path: &Path) -> std::io::Error {
+    match e.kind() == std::io::ErrorKind::Unsupported
+        || e.raw_os_error()
+            .is_some_and(|n| RENAME2_REFUSED.contains(&n))
+    {
+        true => std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("the file system refuses {step} for {}: {e}", path.display()),
+        ),
+        false => at_path(op, path, e),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Rename {
+    /// Both paths exist and trade places.
+    Exchange,
+    /// The target must not exist.
+    NoReplace,
+}
+
+/// The errnos by which the OS or the file system refuses a [`Rename`]: EPERM,
 /// EINVAL, ENOTSUP and ENOSYS.
 #[cfg(target_os = "macos")]
-const EXCHANGE_REFUSED: [i32; 4] = [1, 22, 45, 78];
+const RENAME2_REFUSED: [i32; 4] = [1, 22, 45, 78];
 /// EPERM, EINVAL, ENOSYS and EOPNOTSUPP.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const EXCHANGE_REFUSED: [i32; 4] = [1, 22, 38, 95];
+const RENAME2_REFUSED: [i32; 4] = [1, 22, 38, 95];
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-const EXCHANGE_REFUSED: [i32; 0] = [];
+const RENAME2_REFUSED: [i32; 0] = [];
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
@@ -666,24 +727,27 @@ fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
 }
 
 #[cfg(target_os = "macos")]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+fn rename2(a: &Path, b: &Path, how: Rename) -> std::io::Result<()> {
     use std::ffi::c_char;
     use std::ffi::c_int;
     use std::ffi::c_uint;
     extern "C" {
         fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
     }
-    const RENAME_SWAP: c_uint = 0x2;
+    let flags: c_uint = match how {
+        Rename::Exchange => 0x2,
+        Rename::NoReplace => 0x4,
+    };
     let (a, b) = (path_cstring(a)?, path_cstring(b)?);
     // SAFETY: both pointers are NUL-terminated strings that outlive the call.
-    match unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) } {
+    match unsafe { renamex_np(a.as_ptr(), b.as_ptr(), flags) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+fn rename2(a: &Path, b: &Path, how: Rename) -> std::io::Result<()> {
     use std::ffi::c_char;
     use std::ffi::c_int;
     use std::ffi::c_uint;
@@ -697,10 +761,13 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
         ) -> c_int;
     }
     const AT_FDCWD: c_int = -100;
-    const RENAME_EXCHANGE: c_uint = 1 << 1;
+    let flags: c_uint = match how {
+        Rename::Exchange => 1 << 1,
+        Rename::NoReplace => 1,
+    };
     let (a, b) = (path_cstring(a)?, path_cstring(b)?);
     // SAFETY: both pointers are NUL-terminated strings that outlive the call.
-    match unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } {
+    match unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), flags) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
@@ -709,7 +776,7 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 /// Bionic has a `renameat2` wrapper only from API level 30, so the raw
 /// syscall: one binary for every Android version.
 #[cfg(target_os = "android")]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+fn rename2(a: &Path, b: &Path, how: Rename) -> std::io::Result<()> {
     use std::ffi::c_long;
     extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
@@ -723,7 +790,10 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     #[cfg(target_arch = "x86")]
     const SYS_RENAMEAT2: c_long = 353;
     const AT_FDCWD: c_long = -100;
-    const RENAME_EXCHANGE: c_long = 1 << 1;
+    let flags: c_long = match how {
+        Rename::Exchange => 1 << 1,
+        Rename::NoReplace => 1,
+    };
     let (a, b) = (path_cstring(a)?, path_cstring(b)?);
     // SAFETY: both pointers are NUL-terminated strings that outlive the call.
     match unsafe {
@@ -733,7 +803,7 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
             a.as_ptr(),
             AT_FDCWD,
             b.as_ptr(),
-            RENAME_EXCHANGE,
+            flags,
         )
     } {
         0 => Ok(()),
@@ -742,10 +812,13 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-fn exchange(_: &Path, b: &Path) -> std::io::Result<()> {
+fn rename2(_: &Path, b: &Path, _: Rename) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        format!("this OS has no atomic exchange for {}", b.display()),
+        format!(
+            "this OS has no atomic rename with flags for {}",
+            b.display()
+        ),
     ))
 }
 
@@ -980,6 +1053,37 @@ mod tests {
         assert!(blocked.is_dir(), "target replaced despite the error: {err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"* Old complete\n");
         assert_eq!(walk_directory(dir.path()).files.len(), 2);
+    }
+
+    proptest::proptest! {
+        /// The create of a file never replaces one: over an absent path it
+        /// writes the bytes; over a present one it errs with AlreadyExists and
+        /// keeps the file's bytes. Neither leaves a temp file.
+        #[test]
+        fn a_create_never_replaces_a_file(
+            there in proptest::option::of(".{0,12}"),
+            ours in ".{0,12}",
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("page.org");
+            if let Some(there) = &there {
+                std::fs::write(&target, there).unwrap();
+            }
+            let created = create_via_temp(&target, ours.as_bytes());
+            let disk = std::fs::read_to_string(&target).unwrap();
+            match &there {
+                None => {
+                    proptest::prop_assert!(created.is_ok(), "{created:?}");
+                    proptest::prop_assert_eq!(&disk, &ours);
+                }
+                Some(there) => {
+                    let kind = created.as_ref().map_err(std::io::Error::kind);
+                    proptest::prop_assert_eq!(kind, Err(std::io::ErrorKind::AlreadyExists));
+                    proptest::prop_assert_eq!(&disk, there);
+                }
+            }
+            proptest::prop_assert!(!swap_temp_path(&target).unwrap().exists());
+        }
     }
 
     #[tokio::test]
