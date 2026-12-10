@@ -48,6 +48,11 @@ fn hash_of(text: Option<&str>) -> String {
     text.map_or_else(|| wn::ABSENT.to_string(), BaseSidecars::hash)
 }
 
+fn is_held(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<super::AdapterRefusal>()
+        .is_some_and(|r| r.reason.downcast_ref::<super::ShareFileHeld>().is_some())
+}
+
 fn doc_of(subject: &Subject) -> EntityUri {
     EntityUri::parse(subject.as_str()).expect("a write-back net subject is a document URI")
 }
@@ -255,6 +260,14 @@ impl FileSyncController {
                     .await
             }
             wn::REWRITE_FROM_STORE => self.rewrite_from_store(&request.subject, &doc).await,
+            wn::DISCARD_FILE_EDIT => {
+                self.exit_hold_effect(&request.subject, &doc, super::HoldExit::DiscardFileEdit)
+                    .await
+            }
+            wn::KEEP_FILE_COPY => {
+                self.exit_hold_effect(&request.subject, &doc, super::HoldExit::KeepCopy)
+                    .await
+            }
             other => panic!("the write-back net has no effect for {other}"),
         }
     }
@@ -347,6 +360,11 @@ impl FileSyncController {
             Err(e) if self.quarantined.get(&home) == Some(&super::QuarantineCause::Ingest) => {
                 EffectResult::Failed(Cause::retryable(format!("{e:#}")))
             }
+            Err(e) if is_held(e) => EffectResult::Done(vec![output(
+                wn::HELD,
+                subject,
+                [("seen", field(input, "disk"))],
+            )]),
             Err(e) if self.quarantined.contains_key(&home) => {
                 info!(
                     "[FileSyncController] {} refused on read ({e:#}); its write-back waits for \
@@ -793,6 +811,36 @@ impl FileSyncController {
             Err(e) => {
                 if let (Some(home), Some(disclosure)) = (&home, &self.writeback_disclosure) {
                     disclosure.rewrite_from_store_failed(home, &format!("{e:#}"));
+                }
+                EffectResult::Done(vec![self.disk_changed(subject)])
+            }
+        }
+    }
+
+    async fn exit_hold_effect(
+        &mut self,
+        subject: &Subject,
+        doc: &EntityUri,
+        exit: super::HoldExit,
+    ) -> EffectResult {
+        let home = match self.net_home(doc).await {
+            Ok(Some(home)) => home.as_path_buf().clone(),
+            Ok(None) => panic!("{exit:?}: the held {doc} names no file"),
+            Err(e) => return EffectResult::Failed(Cause::definite(format!("{exit:?}: {e:#}"))),
+        };
+        match self.exit_hold(&home, exit).await {
+            Ok(hash) => {
+                let authority = self
+                    .net_token(wn::AUTHORITY, doc, "hash")
+                    .expect("a held document has an Authority");
+                EffectResult::Done(vec![
+                    base(subject, &hash, &authority),
+                    on_disk(subject, &hash),
+                ])
+            }
+            Err(e) => {
+                if let Some(disclosure) = &self.writeback_disclosure {
+                    disclosure.share_file_held(&home, &format!("{exit:?} failed: {e:#}"));
                 }
                 EffectResult::Done(vec![self.disk_changed(subject)])
             }

@@ -1,6 +1,7 @@
-//! The remedies for an emptied vault file (`ConditionKind::VaultFileEmptied`):
-//! fire the write-back net's manual `AcceptRemoval` or `RewriteFromStore`
-//! for the document. The operation answers `{"accepted": <occurrence>}`;
+//! The remedies of the write-back conditions: an emptied vault file
+//! (`AcceptRemoval`, `RewriteFromStore`) and a held share mount file
+//! (`DiscardFileEdit`, `KeepFileCopy`) fire the net's manual transition for
+//! the document. The operation answers `{"accepted": <occurrence>}`;
 //! the outcome follows when the net settles that occurrence.
 
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ use holon_core::storage::types::StorageEntity;
 use holon_filesystem::writeback_net;
 use holon_net::exec::OccurrenceId;
 
-const OPS: [(OpId, &str, &str, &str); 2] = [
+const OPS: [(OpId, &str, &str, &str); 4] = [
     (
         OpId::AcceptRemoval,
         writeback_net::ACCEPT_REMOVAL,
@@ -34,6 +35,19 @@ const OPS: [(OpId, &str, &str, &str); 2] = [
         "Rewrite the file from the store",
         "Write the document's blocks back to the emptied file.",
     ),
+    (
+        OpId::DiscardFileEdit,
+        writeback_net::DISCARD_FILE_EDIT,
+        "Discard my file edit",
+        "Write the shared page over its held file. NOT UNDOABLE: the file's edits are gone.",
+    ),
+    (
+        OpId::KeepFileCopy,
+        writeback_net::KEEP_FILE_COPY,
+        "Keep a copy of my file",
+        "Keep the held file's text under .holon/kept/ in the vault, then write the shared page \
+         over the file.",
+    ),
 ];
 
 fn descriptor(op: OpId, display_name: &str, description: &str) -> OperationDescriptor {
@@ -47,7 +61,7 @@ fn descriptor(op: OpId, display_name: &str, description: &str) -> OperationDescr
         required_params: vec![OperationParam::from_hint(
             "doc".to_string(),
             TypeHint::String,
-            "The document of the emptied file".to_string(),
+            "The document of the file".to_string(),
         )],
         optional_params: vec![],
         affected_fields: vec![],
@@ -128,5 +142,52 @@ impl OperationProvider for WritebackRemedyProvider {
             "accepted".to_string(),
             Value::String(occurrence),
         )]))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every op of the write-back entity, by an exhaustive match, so a new
+    /// remedy op cannot miss this check.
+    fn writeback_ops() -> Vec<OpId> {
+        let all = [
+            OpId::PairRetryReimport,
+            OpId::DropRefusedTypeTable,
+            OpId::AcceptRemoval,
+            OpId::RewriteFromStore,
+            OpId::DiscardFileEdit,
+            OpId::KeepFileCopy,
+            OpId::CreateDeviceKey,
+            OpId::LoadDeviceKey,
+        ];
+        for op in all {
+            match op {
+                OpId::PairRetryReimport
+                | OpId::DropRefusedTypeTable
+                | OpId::AcceptRemoval
+                | OpId::RewriteFromStore
+                | OpId::DiscardFileEdit
+                | OpId::KeepFileCopy
+                | OpId::CreateDeviceKey
+                | OpId::LoadDeviceKey => {}
+            }
+        }
+        all.into_iter()
+            .filter(|op| op.entity() == "writeback")
+            .collect()
+    }
+
+    /// Each remedy button of a write-back condition reaches a net transition.
+    /// Exhaustive over the closed `OpId` set, so not a PBT.
+    #[test]
+    fn every_writeback_remedy_is_served() {
+        let served: Vec<OpId> = OPS.iter().map(|(op, ..)| *op).collect();
+        let unserved: Vec<OpId> = writeback_ops()
+            .into_iter()
+            .filter(|op| !served.contains(op))
+            .collect();
+        assert!(unserved.is_empty(), "no provider serves {unserved:?}");
     }
 }

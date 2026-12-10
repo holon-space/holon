@@ -6319,6 +6319,7 @@ dependencies = [
  "holon-core",
  "holon-filesystem",
  "holon-markdown",
+ "holon-net",
  "holon-net-shell",
  "holon-org-format",
  "proptest 1.11.0",

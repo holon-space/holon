@@ -5475,9 +5475,9 @@ impl FileSyncController {
 
     /// The user's exit from the hold of the share mount file `path`
     /// (HOLDEXIT1634 a): Holon writes the render over the file and drops a
-    /// temp file a crashed exchange left. `KeepCopy` first keeps both texts
-    /// outside the vault; the copies are returned.
-    pub async fn resolve_hold(&mut self, path: &Path, exit: HoldExit) -> Result<Vec<PathBuf>> {
+    /// temp file a crashed exchange left; the hash written. `KeepCopy` first
+    /// keeps both texts outside the vault.
+    pub(super) async fn exit_hold(&mut self, path: &Path, exit: HoldExit) -> Result<String> {
         let canonical = CanonicalPath::new(path);
         anyhow::ensure!(
             self.quarantined.get(&canonical) == Some(&QuarantineCause::Refused),
@@ -5499,16 +5499,16 @@ impl FileSyncController {
             })?),
             false => None,
         };
-        let kept = match exit {
-            HoldExit::DiscardFileEdit => Vec::new(),
+        match exit {
+            HoldExit::DiscardFileEdit => {}
             HoldExit::KeepCopy => {
                 let texts: Vec<&str> = std::iter::once(disk.as_str())
                     .chain(left.as_deref().filter(|left| *left != disk))
                     .collect();
                 self.keep_copy(path, &texts, holon_conditions::KeptCopy::HeldText)
-                    .await?
+                    .await?;
             }
-        };
+        }
         if left.is_some() {
             self.fs.remove(&tmp).await.with_context(|| {
                 format!("{exit:?}: remove the exchange temp file {}", tmp.display())
@@ -5527,7 +5527,8 @@ impl FileSyncController {
                 .await
                 .with_context(|| format!("{exit:?}: drop the open Intent of {}", path.display()))?;
         }
-        self.rewrite_doc(&page_id)
+        let hash = self
+            .rewrite_doc(&page_id)
             .await
             .with_context(|| format!("{exit:?}: write the render over {}", path.display()))?;
         self.quarantined.remove(&canonical);
@@ -5540,8 +5541,7 @@ impl FileSyncController {
             disclosure
                 .file_condition_cleared(path, holon_conditions::ConditionKind::SHARE_FILE_HELD);
         }
-        self.sync_base_at(&canonical);
-        Ok(kept)
+        Ok(hash)
     }
 
     /// Keep each of `texts`, the text `of` of `path`, as a copy outside the

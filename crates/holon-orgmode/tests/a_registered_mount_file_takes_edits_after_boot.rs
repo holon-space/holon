@@ -818,6 +818,26 @@ fn text_is_a_headline_on_disk(v: &Vault, text: &str) -> Result<(), String> {
     }
 }
 
+/// The files under `dir` and its subdirectories; none when `dir` is absent.
+fn kept_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 fn file_matches_store(v: &Vault) -> Result<(), String> {
     let doc = EntityUri::block(DOC_ID);
     let page = v
@@ -1366,7 +1386,12 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 }
                 let before = blocks(&v);
                 let disk = std::fs::read_to_string(&v.path).unwrap();
-                let mut controller = v.restart().with_mount_registry(mount.clone());
+                let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
+                    .expect("the write-back net loads");
+                let mut controller = v
+                    .restart()
+                    .with_mount_registry(mount.clone())
+                    .with_writeback_net(net.clone());
                 controller.initialize().await.unwrap();
                 controller.begin_initial_scan();
                 let scanned = controller.on_file_changed(&v.path).await;
@@ -1415,13 +1440,29 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 );
                 let exit = exit.expect("an edited file is held");
                 let store = blocks(&v);
-                let kept = controller
-                    .resolve_hold(&v.path, exit)
+                let kept_dir = v.path.parent().unwrap().join(".holon").join("kept");
+                let kept_before = kept_files(&kept_dir);
+                // The remedy of the hold condition fires this transition.
+                let transition = match exit {
+                    HoldExit::DiscardFileEdit => holon_filesystem::writeback_net::DISCARD_FILE_EDIT,
+                    HoldExit::KeepCopy => holon_filesystem::writeback_net::KEEP_FILE_COPY,
+                };
+                net.fire(
+                    transition,
+                    EntityUri::block(DOC_ID).as_str(),
+                    holon_net::exec::OccurrenceId::caller(&format!("{exit:?}")),
+                )
+                .unwrap_or_else(|e| panic!("{exit:?}: the hold remedy does not fire: {e}"));
+                controller
+                    .drive_writeback_net()
                     .await
                     .unwrap_or_else(|e| panic!("{exit:?}: {e:#}"));
+                let kept: Vec<_> = kept_files(&kept_dir)
+                    .into_iter()
+                    .filter(|k| !kept_before.contains(k))
+                    .collect();
                 assert_eq!(blocks(&v), store, "{exit:?} changed the store");
                 file_matches_store(&v).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
-                let kept_dir = v.path.parent().unwrap().join(".holon").join("kept");
                 match exit {
                     HoldExit::DiscardFileEdit => assert!(kept.is_empty(), "{kept:?}"),
                     HoldExit::KeepCopy => {

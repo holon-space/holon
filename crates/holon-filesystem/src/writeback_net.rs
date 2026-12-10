@@ -16,6 +16,8 @@
 //!   outside write on every block change.
 //! - `Refused{seen, authority}`: the file holds no content while the store
 //!   holds the document. A sink, left by new file content or a manual fire.
+//! - `Held{seen}`: a share mount file Holon neither ingests nor writes
+//!   (HOLD1634 a). Left by new file content or a manual hold exit.
 //! - `Behind` (derived): the file or the store moved away from the base.
 //!   `CatchUpIngest` ingests a file that moved; `CatchUpWrite` writes the
 //!   render of a store that moved over a file at its base. Each keeps its own
@@ -44,6 +46,7 @@ pub const ON_DISK: &str = "OnDisk";
 pub const BASE: &str = "Base";
 pub const AUTHORITY: &str = "Authority";
 pub const REFUSED: &str = "Refused";
+pub const HELD: &str = "Held";
 pub const BEHIND: &str = "Behind";
 
 pub const READ_DISK: &str = "ReadDisk";
@@ -53,6 +56,9 @@ pub const CATCH_UP: [&str; 2] = [CATCH_UP_INGEST, CATCH_UP_WRITE];
 pub const RESUME: &str = "Resume";
 pub const ACCEPT_REMOVAL: &str = "AcceptRemoval";
 pub const REWRITE_FROM_STORE: &str = "RewriteFromStore";
+pub const RESUME_HELD: &str = "ResumeHeld";
+pub const DISCARD_FILE_EDIT: &str = "DiscardFileEdit";
+pub const KEEP_FILE_COPY: &str = "KeepFileCopy";
 
 /// `OnDisk.hash` of a file that does not exist.
 pub const ABSENT: &str = "absent";
@@ -158,6 +164,17 @@ fn resumed(_: &Subject, _: &Content) -> Result<Vec<Output>, holon_net::exec::Cau
     Ok(Vec::new())
 }
 
+fn resume_held(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    let seen = r.text(HELD, s, "seen")?;
+    let disk = r.text(ON_DISK, s, "hash")?;
+    (disk != seen).then(Content::new)
+}
+
+fn held(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    let seen = r.text(HELD, s, "seen")?;
+    Some(content([("seen", seen.as_str())]))
+}
+
 fn refused(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     let seen = r.text(REFUSED, s, "seen")?;
     let at_refusal = r.text(REFUSED, s, "authority")?;
@@ -182,6 +199,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         .register(BASE, Class::Process)
         .place(AUTHORITY, Class::Data)
         .place(REFUSED, Class::Process)
+        .place(HELD, Class::Process)
         .derived(BEHIND, Arc::new(behind))
         .transition(
             TransitionDef::new(
@@ -204,6 +222,18 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         )
         .transition(manual(ACCEPT_REMOVAL))
         .transition(manual(REWRITE_FROM_STORE))
+        .transition(
+            TransitionDef::new(
+                RESUME_HELD,
+                Trigger::Auto,
+                Arc::new(resume_held),
+                Body::pure(resumed),
+            )
+            .consumes(HELD)
+            .reads(ON_DISK),
+        )
+        .transition(hold_exit(DISCARD_FILE_EDIT))
+        .transition(hold_exit(KEEP_FILE_COPY))
 }
 
 fn catch_up(
@@ -221,10 +251,12 @@ fn catch_up(
     .reads(BASE)
     .reads(AUTHORITY)
     .inhibits(REFUSED)
+    .inhibits(HELD)
     .inhibits(DISK_CHANGED)
     .fact(BASE)
     .fact(ON_DISK)
     .fact(REFUSED)
+    .fact(HELD)
     .fact(DISK_CHANGED)
     .retry(backoff, CATCH_UP_ATTEMPTS)
 }
@@ -244,6 +276,21 @@ fn manual(name: &str) -> TransitionDef {
     .reads(ON_DISK)
     .reads(BASE)
     .reads(AUTHORITY)
+    .fact(BASE)
+    .fact(ON_DISK)
+    .fact(DISK_CHANGED)
+}
+
+/// A hold exit the user fires (HOLDEXIT1634 a): Holon writes the render over
+/// the held file, so the file has a Base again.
+fn hold_exit(name: &str) -> TransitionDef {
+    TransitionDef::new(
+        name,
+        Trigger::Manual,
+        Arc::new(held),
+        Body::Effectful(Receiver::None),
+    )
+    .consumes(HELD)
     .fact(BASE)
     .fact(ON_DISK)
     .fact(DISK_CHANGED)
