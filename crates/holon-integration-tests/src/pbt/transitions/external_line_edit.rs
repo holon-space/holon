@@ -6,7 +6,8 @@
 //!   the document's own id.
 //! @pbt covers write-back-state-machine — a line edited on disk keeps its
 //!   block's id, a line deleted on disk leaves the store, and the later
-//!   observed of a store edit and a disk edit of one block wins
+//!   observed of a store edit and a disk edit of the same line wins; an
+//!   edit of another line of the block keeps both
 //!
 //! The model applies the edit when the step runs: the ingest is the step at
 //! which the store observes it, and no other step runs in between.
@@ -43,8 +44,8 @@ pub struct ExternalLineEdit {
     pub edit: ExternalFileEdit,
 }
 
-/// Childless one-line text blocks whose title is unique in their document,
-/// so the headline is found by its title even in a file without ids.
+/// Childless text blocks whose title (first line) is unique in their
+/// document, so the headline is found by its title even in a file without ids.
 fn line_candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, String)> {
     let blocks = &state.domain.block_state.blocks;
     let docs = &state.domain.block_state.block_documents;
@@ -56,8 +57,7 @@ fn line_candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, String)
             || block.is_page()
             || blocks.values().any(|b| b.parent_id == *id)
             || state.is_immutable(id)
-            || block.content.is_empty()
-            || block.content.contains('\n')
+            || headline_title(&block.content).is_empty()
             || block.content.contains(':')
             || state.block_task_state(id).is_some()
         {
@@ -65,13 +65,24 @@ fn line_candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, String)
         }
         let same_title = blocks
             .iter()
-            .filter(|(other, b)| docs.get(*other) == Some(doc) && b.content == block.content)
+            .filter(|(other, b)| {
+                docs.get(*other) == Some(doc)
+                    && headline_title(&b.content) == headline_title(&block.content)
+            })
             .count();
         if same_title == 1 {
-            out.push((doc.clone(), id.clone(), block.content.clone()));
+            out.push((
+                doc.clone(),
+                id.clone(),
+                headline_title(&block.content).to_string(),
+            ));
         }
     }
     out
+}
+
+fn headline_title(content: &str) -> &str {
+    content.lines().next().unwrap_or("")
 }
 
 /// Documents whose file Holon ingests: not refused as emptied.
@@ -185,9 +196,13 @@ impl TransitionRef<ReferenceState> for ExternalLineEdit {
     fn apply_to_ref(&self, state: &mut ReferenceState) {
         match &self.edit {
             ExternalFileEdit::EditLine { block, text, .. } => {
+                // The editor changed only the headline line: the block's other
+                // lines keep the store's text, owed write-back or not.
+                let content = &state.domain.block_state.blocks[block].content;
+                let body = content.find('\n').map_or("", |at| &content[at..]);
                 let fields = HashMap::from([(
                     "content".to_string(),
-                    holon_api::Value::String(text.clone()),
+                    holon_api::Value::String(format!("{text}{body}")),
                 )]);
                 state.apply_content_mutation(
                     &Mutation::Update {

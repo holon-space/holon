@@ -7,6 +7,7 @@
 //! pin a sequence the model once admitted wrongly, and stays a meaningful case
 //! once the model refuses it.
 
+use holon_pbt_core::TransitionRef;
 use holon_pbt_core::capabilities::RefReadOnlyHomes;
 use holon_pbt_core::wiring::Wiring;
 use proptest_state_machine::ReferenceStateMachine;
@@ -129,9 +130,89 @@ pub fn keystone_static_examples() -> Vec<StaticExample> {
             ],
         ),
     ];
+    examples.extend(outside_edit_of_another_line_of_an_unsaved_block());
     examples.extend(enter_on_every_read_only_step());
     examples.extend(instantiate_under_every_read_only_home());
     examples
+}
+
+/// In Loro mode: the user edits the body line of a block
+/// while its write-back is held, then an outside editor retitles the same
+/// block's headline in the file. The block must hold both edits.
+fn outside_edit_of_another_line_of_an_unsaved_block() -> Vec<StaticExample> {
+    use holon_api::EntityUri;
+    use holon_pbt_core::types::ExternalFileEdit;
+    use holon_pbt_core::types::Mutation;
+    use holon_pbt_core::types::MutationEvent;
+    use holon_pbt_core::types::MutationSource;
+
+    use crate::pbt::composed::wide_e2e::page_root;
+    use crate::pbt::transitions::*;
+
+    let doc = page_root();
+    let block = EntityUri::block("outside-edit-probe");
+    let title = "probe";
+    let steps = [
+        E2ETransition::ApplyMutation(ApplyMutation {
+            event: MutationEvent {
+                source: MutationSource::External,
+                mutation: Mutation::Create {
+                    id: block.clone(),
+                    parent_id: doc.clone(),
+                    fields: [
+                        (
+                            "content".to_string(),
+                            holon_api::Value::String(format!("{title}\nbodyline")),
+                        ),
+                        (
+                            "content_type".to_string(),
+                            holon_api::ContentType::Text.into(),
+                        ),
+                    ]
+                    .into(),
+                },
+            },
+        }),
+        E2ETransition::ArmWriteChurn(ArmWriteChurn { doc: doc.clone() }),
+        E2ETransition::FocusEditableText(FocusEditableText {
+            block_id: block.clone(),
+        }),
+        E2ETransition::TypeChars(TypeChars {
+            text: "inapp".to_string(),
+        }),
+        E2ETransition::PressKey(PressKey {
+            chord: serde_json::from_str(r#"["escape"]"#).expect("a key chord"),
+        }),
+        E2ETransition::ExternalLineEdit(ExternalLineEdit {
+            doc: doc.clone(),
+            edit: ExternalFileEdit::EditLine {
+                block: block.clone(),
+                disk_text: title.to_string(),
+                text: format!("{title} outside"),
+            },
+        }),
+    ]
+    .map(|t| serde_json::to_string(&t).expect("a transition serializes"));
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    // shortcut: Loro mode only; SqlOnly lacks `SutLoro`, so `ApplyMutation`
+    // cannot seed the two-line block there. The fix lane draws both modes.
+    [r#"{"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": ["UI"]}"#]
+        .iter()
+        .map(|manifest| {
+            let wiring: Wiring = serde_json::from_str(manifest).expect("a valid wiring manifest");
+            let example = example(
+                "an-outside-edit-of-another-line-keeps-the-unsaved-in-app-edit",
+                &wiring,
+                &steps,
+            );
+            assert_eq!(
+                example.transitions.len(),
+                steps.len(),
+                "{manifest} drops a step of the outside-edit example"
+            );
+            example
+        })
+        .collect()
 }
 
 /// Enter in an editor on each block homed in a read-only file, then the
@@ -199,7 +280,12 @@ fn example(name: &'static str, wiring: &Wiring, transitions: &[&str]) -> StaticE
             state = WideE2EMachine::apply(state, &transition);
             admitted.push(transition);
         } else {
-            eprintln!("[static example] {name}: the generator rejects {json}; dropped");
+            eprintln!(
+                "[static example] {name}: the generator rejects {json} (wiring and caps admit it: \
+                 {}, preconditions: {:?}); dropped",
+                crate::pbt::stepper::transition_applicable(&state, &transition),
+                transition.preconditions(&state),
+            );
         }
     }
     StaticExample {

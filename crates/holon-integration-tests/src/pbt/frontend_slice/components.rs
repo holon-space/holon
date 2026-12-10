@@ -5845,13 +5845,13 @@ impl HeadlessFrontendComponent {
         tracing::info!("[{seam}] {doc}: occurrence {occurrence} settled {settled:?}");
     }
 
-    /// Wait until `id`'s stored content is `text`, then for the projections'
-    /// fixed point: an ingest can land after the projections already look
-    /// settled.
-    async fn await_block_content(&self, id: &EntityUri, text: &str, seam: &str) {
+    /// Wait until `id`'s stored headline (first line) is `text`, then for the
+    /// projections' fixed point: an ingest can land after the projections
+    /// already look settled. The other lines are the invariants' to judge.
+    async fn await_block_headline(&self, id: &EntityUri, text: &str, seam: &str) {
         let timeout = soak_deadline(Duration::from_secs(5));
         crate::polling::wait_woken(
-            &format!("[{seam}] {id} takes the edited text {text:?}"),
+            &format!("[{seam}] {id} takes the edited headline {text:?}"),
             timeout,
             self.store_wake(),
             || async {
@@ -5861,7 +5861,7 @@ impl HeadlessFrontendComponent {
                     .into_iter()
                     .find(|b| &b.id == id)
                     .map(|b| b.content);
-                if content.as_deref() == Some(text) {
+                if content.as_deref().and_then(|c| c.lines().next()) == Some(text) {
                     crate::polling::Probe::Reached(())
                 } else {
                     crate::polling::Probe::NotYet(format!("block_raw holds {content:?}"))
@@ -5983,7 +5983,7 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
             self.settle_projections("external_file_edit").await;
             // The file converges without its watcher event, but after the
             // projections already look settled.
-            self.await_block_content(&id, text, SEAM).await;
+            self.await_block_headline(&id, text, SEAM).await;
             return;
         }
         if let ExternalFileEdit::Empty { whitespace } = edit {
