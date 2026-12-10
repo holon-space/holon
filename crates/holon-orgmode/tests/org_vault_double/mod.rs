@@ -28,6 +28,10 @@ pub type Store = Arc<Mutex<HashMap<EntityUri, Block>>>;
 /// every stored block of a many-file vault.
 pub type Children = Arc<Mutex<HashMap<EntityUri, Vec<EntityUri>>>>;
 
+/// The `file` rows by file uri: what a restart reads back, as the `file` table
+/// keeps it across a restart.
+pub type Rows = Arc<Mutex<HashMap<EntityUri, holon_filesystem::FileProjection>>>;
+
 /// Applies creates, updates AND deletes. The delete leg is the point: it is the
 /// operation a 0-byte parse emits for every block of the document.
 #[derive(Clone, Default)]
@@ -48,10 +52,29 @@ fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
 impl BlockOrdering for ApplyingOrdering {
     async fn place(
         &self,
-        _: &EntityUri,
-        _: &EntityUri,
-        _: Option<&EntityUri>,
+        id: &EntityUri,
+        parent: &EntityUri,
+        after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        let mut children = self.children.lock().unwrap();
+        for siblings in children.values_mut() {
+            siblings.retain(|c| c != id);
+        }
+        let siblings = children.entry(parent.clone()).or_default();
+        let at = match after {
+            Some(after) => {
+                siblings
+                    .iter()
+                    .position(|c| c == after)
+                    .unwrap_or_else(|| panic!("place {id} after {after}, no child of {parent}"))
+                    + 1
+            }
+            None => 0,
+        };
+        siblings.insert(at, id.clone());
+        if let Some(block) = self.store.lock().unwrap().get_mut(id) {
+            block.parent_id = parent.clone();
+        }
         Ok(())
     }
     async fn prev_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
@@ -129,7 +152,7 @@ impl ApplyingOrdering {
     }
 }
 
-struct StoreReader(Store, Children);
+struct StoreReader(Store, Children, Rows);
 
 #[async_trait]
 impl BlockReader for StoreReader {
@@ -162,6 +185,44 @@ impl BlockReader for StoreReader {
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
         Ok(Vec::new())
+    }
+    async fn load_file_projections(
+        &self,
+    ) -> anyhow::Result<Vec<(EntityUri, holon_filesystem::FileProjection)>> {
+        Ok(self
+            .2
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+    async fn persist_file_projection(
+        &self,
+        file: &EntityUri,
+        _: &str,
+        _: &str,
+        projection: &holon_filesystem::FileProjection,
+    ) -> anyhow::Result<()> {
+        self.2
+            .lock()
+            .unwrap()
+            .insert(file.clone(), projection.clone());
+        Ok(())
+    }
+    async fn record_file_hash(
+        &self,
+        file: &EntityUri,
+        hash: &str,
+        base_hash: &str,
+    ) -> anyhow::Result<()> {
+        let mut rows = self.2.lock().unwrap();
+        let row = rows
+            .get_mut(file)
+            .ok_or_else(|| anyhow::anyhow!("no file row {file}"))?;
+        row.content_hash = hash.to_string();
+        row.base_hash = base_hash.to_string();
+        Ok(())
     }
 }
 
@@ -254,11 +315,11 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .push(format!("stalled {}: {detail}", path.display()));
     }
     fn writeback_resumed(&self, _: &std::path::Path) {}
-    fn ingest_refused(&self, path: &std::path::Path, _: &str, _: &str) {
+    fn ingest_refused(&self, path: &std::path::Path, _: &str, reason: &str) {
         self.0
             .lock()
             .unwrap()
-            .push(format!("refused {}", path.display()));
+            .push(format!("refused {}: {reason}", path.display()));
     }
     fn ingest_recovered(&self, path: &std::path::Path) {
         self.0
@@ -356,6 +417,7 @@ pub struct Vault {
     pub controller: holon_filesystem::FileSyncController,
     pub store: Store,
     pub children: Children,
+    pub rows: Rows,
     pub docs: PageStore,
     pub path: std::path::PathBuf,
     pub disclosures: Arc<Disclosures>,
@@ -418,7 +480,14 @@ impl Vault {
             .parent()
             .expect("the vault file lies in its root")
             .to_path_buf();
-        controller_over(root, &self.docs, ordering, self.disclosures.clone()).0
+        controller_over(
+            root,
+            &self.docs,
+            ordering,
+            self.rows.clone(),
+            self.disclosures.clone(),
+        )
+        .0
     }
 
     /// Delete `id` from the store and the page registry.
@@ -443,11 +512,12 @@ pub fn vault() -> Vault {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let path = root.join("Notes.org");
     std::fs::write(&path, full_content()).unwrap();
-    let (controller, store, children, disclosures, net) = parts_at(root, &docs);
+    let (controller, store, children, rows, disclosures, net) = parts_at(root, &docs);
     Vault {
         controller,
         store,
         children,
+        rows,
         docs,
         path,
         disclosures,
@@ -466,7 +536,7 @@ pub fn controller_at(
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
-    let (controller, store, _, disclosures, net) = parts_at(root, docs);
+    let (controller, store, _, _, disclosures, net) = parts_at(root, docs);
     (controller, store, disclosures, net)
 }
 
@@ -477,21 +547,25 @@ fn parts_at(
     holon_filesystem::FileSyncController,
     Store,
     Children,
+    Rows,
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
     let ordering = ApplyingOrdering::default();
     let store = ordering.store.clone();
     let children = ordering.children.clone();
+    let rows = Rows::default();
     let disclosures = Arc::new(Disclosures::default());
-    let (controller, net) = controller_over(root, docs, ordering, disclosures.clone());
-    (controller, store, children, disclosures, net)
+    let (controller, net) =
+        controller_over(root, docs, ordering, rows.clone(), disclosures.clone());
+    (controller, store, children, rows, disclosures, net)
 }
 
 fn controller_over(
     root: std::path::PathBuf,
     docs: &PageStore,
     ordering: ApplyingOrdering,
+    rows: Rows,
     disclosures: Arc<Disclosures>,
 ) -> (holon_filesystem::FileSyncController, holon_net_shell::Shell) {
     let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
@@ -500,6 +574,7 @@ fn controller_over(
         Arc::new(StoreReader(
             ordering.store.clone(),
             ordering.children.clone(),
+            rows,
         )),
         Arc::new(docs.clone()),
         root,

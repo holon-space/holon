@@ -10,8 +10,8 @@
 //! - `last_projection`: the text of each file's `Base`, the merge base of the
 //!   next ingest. No ingest is skipped because the bytes equal it: Holon's own
 //!   write leaves `OnDisk` at `Base`, so it enables nothing. A registered mount
-//!   file is never ingested: its skipped text is its `Base`, and
-//!   `mount_skipped` is its echo record.
+//!   file is ingested like any org file, but never against a missing `Base`:
+//!   see [`FileSyncController::mount_base_gate`].
 //!
 //! The controller runs on a single task via `tokio::select!`, so
 //! `on_file_changed`, `on_block_changed` and the net's effects are
@@ -1130,9 +1130,6 @@ pub struct FileSyncController {
     /// Documents whose ingest owes a normalization write: their next `Base`
     /// records the `INGESTED` authority.
     write_owed: HashSet<EntityUri>,
-    /// The text the mount guard last skipped per registered mount file: its
-    /// echo record, since such a file is never ingested.
-    mount_skipped: HashMap<CanonicalPath, String>,
     /// The outcome of the last net ingest of each document, for the
     /// [`on_file_changed`](Self::on_file_changed) that asked for it.
     ingest_results: HashMap<EntityUri, Result<IngestOutcome>>,
@@ -1333,7 +1330,6 @@ impl FileSyncController {
                 .expect("the write-back net loads"),
             owed: HashMap::new(),
             write_owed: HashSet::new(),
-            mount_skipped: HashMap::new(),
             ingest_results: HashMap::new(),
             disk_generations: Default::default(),
             stall_disclosed: HashMap::new(),
@@ -2098,11 +2094,10 @@ impl FileSyncController {
             let Some(disk_content) = self.read_if_present(&file).await? else {
                 continue; // vanished between scan and heal
             };
-            // Model.md invariant 11: a registered mount's doc-root is owned by
-            // the shared Loro doc, so re-deriving its title from this file's
-            // NAME would let the projection sink write back into the store.
-            // Counted, then disclosed once — a vault of mounts must not emit a
-            // warn per file per boot.
+            // A registered mount's doc-root title is the shared document's:
+            // re-deriving it from this file's NAME is no edit of the file's
+            // text, which the scan already ingested. Counted, then disclosed
+            // once — a vault of mounts must not emit a line per file per boot.
             if matches!(
                 self.probe_share_file(&file, &disk_content).await?,
                 ShareProbe::RegisteredMount(_)
@@ -2128,9 +2123,9 @@ impl FileSyncController {
         }
         if mounts_skipped > 0 {
             info!(
-                "[FileSyncController] store-health sweep skipped {mounts_skipped} registered \
-                 shared-subtree mount file(s) (Model.md invariant 11: their truth is the shared \
-                 Loro doc, not their file name)"
+                "[FileSyncController] store-health sweep left {mounts_skipped} registered \
+                 shared-subtree mount file(s) unhealed: their title is the shared document's, \
+                 not their file name's"
             );
         }
         Ok(())
@@ -3899,27 +3894,22 @@ impl FileSyncController {
         // Post-boot pre-ingest steps, in INVARIANT ORDER. A vanished file reads
         // as `None` — that is an external deletion, which `ingest_file`
         // handles. During the initial scan neither step applies: the one-shot
-        // `heal_title_less_doc_roots` sweep runs once after the scan instead,
-        // and `ingest_file` carries the same mount guard for that path.
+        // `heal_title_less_doc_roots` sweep runs once after the scan instead.
         if !self.in_initial_scan() {
             if let Some(disk_content) = self.read_if_present(path).await? {
-                if self.mount_skipped.get(&canonical) == Some(&disk_content) {
-                    return Ok(IngestOutcome::Ingested);
-                }
-                // Model.md invariant 11 BEFORE the heal: a registered mount's
-                // truth is the shared Loro doc, so the file must trigger
-                // NEITHER the heal nor ingest — healing re-derives the
-                // doc-root's content from the file PATH, i.e. from the
-                // projection sink, exactly the direction the invariant
-                // forbids.
-                if self.skip_registered_mount(path, &disk_content).await? {
-                    return Ok(IngestOutcome::Ingested);
-                }
                 // Store-health seam (BugFunnel row 295): a runtime file-watch
                 // reingest of a title-less doc-root heals it through the SAME
                 // single implementation the boot sweep uses. Never in the
-                // ingest fast-path, which certifies byte-identity only.
-                self.heal_title_less_doc_root(path, &disk_content).await?;
+                // ingest fast-path, which certifies byte-identity only. A
+                // registered mount's doc-root title is the shared document's,
+                // never one derived from the file NAME; its text is ingested
+                // below.
+                if !matches!(
+                    self.probe_share_file(path, &disk_content).await?,
+                    ShareProbe::RegisteredMount(_)
+                ) {
+                    self.heal_title_less_doc_root(path, &disk_content).await?;
+                }
             }
         }
         match self.ingest_file(path).await {
@@ -5347,28 +5337,17 @@ impl FileSyncController {
         }
     }
 
-    /// Inc 3 (Model.md invariant 11): a shared-subtree org file is a one-way
-    /// PROJECTION SINK, rendered FROM the shared Loro doc (which converges
-    /// across devices over iroh). Re-ingesting it as fresh global intent would
-    /// duplicate the shared blocks into the GLOBAL doc — colliding with the
-    /// shared-doc→SQL projection (`first_local_collision` would then refuse the
-    /// honest projection). `true` ⇒ the caller must touch neither the store nor
-    /// the file.
+    /// Whether `path` is the file of a registered shared-subtree mount.
     ///
     /// The decision keys on AUTHORITATIVE state (a real mount node in the
     /// global Loro tree, via `mount_registry`), NOT on parsed drawer content:
     /// `:share-role: mount:` / `:shared-tree-id:` round-trip verbatim from ANY
-    /// user file, so skipping on content alone would let a hand-authored file
-    /// be silently dropped (a page that never loads). Content is only a cheap
-    /// substring PRE-FILTER that keeps normal files off the parse path — it
-    /// matches EITHER marker (`share-role` on the mount, `shared-tree-id`
-    /// stamped on descendants), since a page share's mount drawer does not
-    /// always round-trip while its descendants' `shared-tree-id` always does.
-    /// No registry (SqlOnly / tests) ⇒ never skip.
-    /// Decision only — the DISCLOSURE belongs to the caller, which alone knows
-    /// what it is about to refuse and how loudly that deserves saying (the
-    /// per-file ingest routes disclose per file; the boot sweep would flood, so
-    /// it counts and discloses once).
+    /// user file. Content is only a cheap substring PRE-FILTER that keeps
+    /// normal files off the parse path — it matches EITHER marker
+    /// (`share-role` on the mount, `shared-tree-id` stamped on descendants),
+    /// since a page share's mount drawer does not always round-trip while its
+    /// descendants' `shared-tree-id` always does. No registry (SqlOnly /
+    /// tests) ⇒ `Ordinary`.
     async fn probe_share_file(&self, path: &Path, disk_content: &str) -> Result<ShareProbe> {
         // A shared-subtree projection file is one Holon RENDERED from a shared
         // Loro doc. A read-only-tier format is authoritative input Holon never
@@ -5400,41 +5379,75 @@ impl FileSyncController {
         }
     }
 
-    async fn skip_registered_mount(&mut self, path: &Path, disk_content: &str) -> Result<bool> {
-        match self.probe_share_file(path, disk_content).await? {
-            ShareProbe::Ordinary => Ok(false),
+    /// The Base rule of a registered mount file (#1634, HOLD1634 a). Its
+    /// text is ingested as the delta Base -> disk like any org file's, but
+    /// never against a missing Base: a diff against the store would revert
+    /// every peer operation the file does not hold. Without a Base this
+    /// session, the one the previous run persisted is read. With none, a
+    /// file that equals the render becomes the Base (ADOPTBASE1634 a), and
+    /// any other file is held: refused with a visible condition, its
+    /// write-back stopped until the file changes.
+    async fn mount_base_gate(
+        &mut self,
+        path: &Path,
+        canonical: &CanonicalPath,
+        disk_content: &str,
+    ) -> Result<MountBase> {
+        let page_id = match self.probe_share_file(path, disk_content).await? {
+            ShareProbe::Ordinary => return Ok(MountBase::Ordinary),
             ShareProbe::UnregisteredDrawer(page_id) => {
-                // Content looks like a mount but the page id is NOT a
-                // registered mount — a hand-authored / imported / templated
-                // `share-role` drawer. Disclosed, then ingested as a normal
-                // file (never silently dropped).
                 tracing::warn!(
                     path = %path.display(),
                     page_id = %page_id,
                     "[FileSyncController] a `share-role` drawer property was found on a page that \
                      is NOT a registered shared-subtree mount — ingesting it as a normal file."
                 );
-                Ok(false)
+                return Ok(MountBase::Ordinary);
             }
-            ShareProbe::RegisteredMount(page_id) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    page_id = %page_id,
-                    "[FileSyncController] Model.md invariant 11: registered shared-subtree \
-                     projection file — SKIPPING ingest. Its truth is the shared Loro doc \
-                     (converges over iroh); the org file is a one-way projection sink, so \
-                     re-ingesting it would duplicate the shared blocks into the global doc."
-                );
-                // The skipped text is the file's write-back Base, as an
-                // ingest's text is: edits under the mount then write the file.
-                let canonical = CanonicalPath::new(path);
-                self.last_projection
-                    .insert(canonical.clone(), disk_content.to_string());
-                self.mount_skipped
-                    .insert(canonical, disk_content.to_string());
-                Ok(true)
+            ShareProbe::RegisteredMount(page_id) => page_id,
+        };
+        if self
+            .last_projection
+            .get(canonical)
+            .is_some_and(|base| !base.is_empty())
+        {
+            return Ok(MountBase::Ingest);
+        }
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is not under the vault root {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        if let Some(expected) = self.booted_base_hash.get(canonical) {
+            let row = EntityUri::file(&rel_path.to_string_lossy());
+            let persisted = self
+                .base_sidecars
+                .get(&row, expected)
+                .await
+                .with_context(|| format!("read the persisted Base of {}", path.display()))?;
+            // The ingest reads this Base again as an ordinary file's, so
+            // both take the same merge rule.
+            if persisted.is_some_and(|base| !base.is_empty()) {
+                return Ok(MountBase::Ingest);
             }
         }
+        let rendered = self.render_file_by_doc_id(&page_id, path).await?;
+        if rendered == disk_content {
+            self.last_projection
+                .insert(canonical.clone(), disk_content.to_string());
+            return Ok(MountBase::Adopted);
+        }
+        Err(AdapterRefusal {
+            path: path.to_path_buf(),
+            format: self.adapter(path)?.format_name(),
+            reason: anyhow::Error::new(ShareFileHeld {
+                page_id,
+                cause: HeldCause::NoBase,
+            }),
+        }
+        .into())
     }
 
     /// Echo suppression: if disk content matches last_projection, skip.
@@ -5502,13 +5515,6 @@ impl FileSyncController {
             self.last_projection.contains_key(&canonical),
             self.last_projection.get(&canonical) == Some(&disk_content),
         );
-
-        // Model.md invariant 11 (see `skip_registered_mount`). Reached on the
-        // paths that do not run the pre-ingest steps — the initial scan, and
-        // `ingest_file`'s other callers.
-        if self.skip_registered_mount(path, &disk_content).await? {
-            return Ok(IngestOutcome::Ingested);
-        }
 
         // Phase 1 cold-boot fast-path: when `last_projection` has no entry
         // (first time we see this file this session) but `last_projection_hash`
@@ -5673,6 +5679,14 @@ impl FileSyncController {
                     }
                 }
             }
+        }
+
+        if self
+            .mount_base_gate(path, &canonical, &disk_content)
+            .await?
+            == MountBase::Adopted
+        {
+            return Ok(IngestOutcome::Ingested);
         }
 
         info!(
@@ -11229,10 +11243,55 @@ enum ShareProbe {
     /// hand-authored / imported / templated drawer. Ordinary content that
     /// deserves saying out loud, never a silent skip.
     UnregisteredDrawer(EntityUri),
-    /// A real mount: this file is a one-way projection sink whose truth is the
-    /// shared Loro doc.
+    /// A real mount: the file of a shared page, whose blocks live in the
+    /// shared document.
     RegisteredMount(EntityUri),
 }
+
+/// What [`FileSyncController::mount_base_gate`] lets the ingest do.
+#[derive(Debug, PartialEq, Eq)]
+enum MountBase {
+    /// Not a registered mount: the ordinary ingest rules apply.
+    Ordinary,
+    /// A mount with a Base: the delta Base -> disk is ingested.
+    Ingest,
+    /// A mount without a Base whose file equals the render: the file became
+    /// the Base, nothing is ingested.
+    Adopted,
+}
+
+/// Why a shared page's file is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldCause {
+    /// Holon holds no Base for the file and the file differs from the render,
+    /// so the user's edit cannot be told from the peers' operations.
+    NoBase,
+}
+
+/// A shared page's file is held (HOLD1634 a): nothing of it is ingested and
+/// Holon does not write it until the file changes or the user rewrites it
+/// from Holon. Carried as the reason of an [`AdapterRefusal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareFileHeld {
+    pub page_id: EntityUri,
+    pub cause: HeldCause,
+}
+
+impl std::fmt::Display for ShareFileHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.cause {
+            HeldCause::NoBase => write!(
+                f,
+                "the file of the shared page {} differs from the shared document and Holon \
+                 holds no Base for it, so its edits cannot be told from the peers' operations. \
+                 Held: edit the file, or rewrite it from Holon to drop the file's edits",
+                self.page_id
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShareFileHeld {}
 
 /// Inc 3: whether a parsed org file is a shared-subtree PROJECTION (a mount
 /// page and its shared descendants), which must NOT be re-ingested as fresh

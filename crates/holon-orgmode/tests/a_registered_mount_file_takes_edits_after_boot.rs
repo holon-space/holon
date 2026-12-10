@@ -19,9 +19,9 @@
 //! page-mount file, then content edits and new headlines: the file equals the
 //! render of the store
 //! @pbt covers share-mount-outside-edit — an outside edit of a registered
-//! page-mount file (content, id-less headline, delete; seen by a watcher event,
-//! by Holon's next write or by a restart) reaches the store as on an ordinary
-//! file
+//! page-mount file (content, id-less headline, delete, move; seen by a watcher
+//! event, by Holon's next write, by a restart or by the boot after a crash)
+//! reaches the store as on an ordinary file
 //! @pbt overlaps boot_suite::share_mount_boot_writeback — kept: that test runs
 //! one instance and cannot draw the receiver; this layer does not know the role
 //! @pbt gate nextest (holon-orgmode, test binary `main`)
@@ -93,9 +93,17 @@ enum Edit {
 /// carry an id.
 #[derive(Clone, Debug)]
 enum OutsideEdit {
-    Content { pick: usize },
+    Content {
+        pick: usize,
+    },
     IdlessHeadline,
-    Delete { pick: usize },
+    Delete {
+        pick: usize,
+    },
+    /// The picked headline goes to the end of the file.
+    Move {
+        pick: usize,
+    },
 }
 
 /// How the controller first learns of an outside edit.
@@ -111,8 +119,14 @@ enum Seen {
 #[derive(Clone, Debug)]
 enum Step {
     Holon(Edit),
-    Outside { edit: OutsideEdit, seen: Seen },
+    Outside {
+        edit: OutsideEdit,
+        seen: Seen,
+    },
+    /// Holon stops and starts again: the stop records the written hashes.
     Restart,
+    /// Holon stops without recording the written hashes, then starts again.
+    Crash,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +142,7 @@ fn any_case() -> impl Strategy<Value = Case> {
         pick.clone().prop_map(|pick| OutsideEdit::Content { pick }),
         Just(OutsideEdit::IdlessHeadline),
         pick.clone().prop_map(|pick| OutsideEdit::Delete { pick }),
+        pick.clone().prop_map(|pick| OutsideEdit::Move { pick }),
     ];
     (
         prop_oneof![Just(Registered::BeforeBoot), Just(Registered::Live)],
@@ -139,7 +154,7 @@ fn any_case() -> impl Strategy<Value = Case> {
                 ]
                 .prop_map(Step::Holon),
                 3 => (outside, seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
-                1 => Just(Step::Restart),
+                1 => prop_oneof![Just(Step::Restart), Just(Step::Crash)],
             ],
             1..6,
         ),
@@ -169,10 +184,34 @@ fn static_cases() -> Vec<Case> {
                 ],
                 // An edit made while Holon is closed.
                 vec![outside(O::Content { pick: 0 }, Seen::Late), Step::Restart],
+                // Found by the generator: an unseen outside edit and a Holon
+                // edit of the same block after a restart race by the 3-way
+                // rule, as on an ordinary file.
+                vec![
+                    outside(O::Content { pick: 0 }, Seen::Late),
+                    Step::Holon(Edit::Content { pick: 0 }),
+                ],
                 vec![outside(O::IdlessHeadline, Seen::Watch)],
                 vec![
                     outside(O::Delete { pick: 1 }, Seen::Watch),
                     Step::Holon(Edit::NewHeadline),
+                ],
+                vec![
+                    outside(O::Move { pick: 0 }, Seen::Watch),
+                    Step::Holon(Edit::Content { pick: 1 }),
+                ],
+                // Edits made while Holon is closed, seen by the boot after a
+                // crash that recorded no hashes.
+                vec![
+                    Step::Holon(Edit::NewHeadline),
+                    outside(O::Move { pick: 0 }, Seen::Late),
+                    outside(O::IdlessHeadline, Seen::Late),
+                    Step::Crash,
+                ],
+                vec![
+                    outside(O::Delete { pick: 0 }, Seen::Late),
+                    Step::Restart,
+                    Step::Holon(Edit::Content { pick: 0 }),
                 ],
             ]
             .into_iter()
@@ -293,17 +332,33 @@ fn chunk_id(chunk: &str) -> Option<EntityUri> {
 /// What the store must hold once the controller has seen an outside edit.
 #[derive(Clone, Debug, PartialEq)]
 enum Expect {
-    Content { id: EntityUri, text: String },
-    Exists { text: String },
-    Gone { id: EntityUri },
+    Content {
+        id: EntityUri,
+        text: String,
+    },
+    Exists {
+        text: String,
+    },
+    Gone {
+        id: EntityUri,
+    },
+    /// `id` comes after `prev` among the document's blocks.
+    After {
+        id: EntityUri,
+        prev: EntityUri,
+    },
 }
 
 impl Expect {
     fn block(&self) -> Option<&EntityUri> {
         match self {
-            Expect::Content { id, .. } | Expect::Gone { id } => Some(id),
+            Expect::Content { id, .. } | Expect::Gone { id } | Expect::After { id, .. } => Some(id),
             Expect::Exists { .. } => None,
         }
+    }
+
+    fn mentions(&self, block: &EntityUri) -> bool {
+        self.block() == Some(block) || matches!(self, Expect::After { prev, .. } if prev == block)
     }
 }
 
@@ -331,9 +386,25 @@ fn edit_outside(v: &Vault, i: usize, edit: &OutsideEdit) -> Result<Expect, Strin
             chunks.remove(c);
             Expect::Gone { id }
         }
-        // A file without an identified headline has no target for a content
-        // edit or a delete: the user adds a headline instead.
-        OutsideEdit::Content { .. } | OutsideEdit::Delete { .. } | OutsideEdit::IdlessHeadline => {
+        // A move needs another identified headline to land after.
+        OutsideEdit::Move { pick } if with_id.len() >= 2 => {
+            let c = with_id[pick % (with_id.len() - 1)];
+            let moved = chunks.remove(c);
+            let id = chunk_id(&moved).expect("picked among headlines with an id");
+            let prev = chunks
+                .iter()
+                .rev()
+                .find_map(|chunk| chunk_id(chunk))
+                .expect("another headline with an id stays");
+            chunks.push(moved);
+            Expect::After { id, prev }
+        }
+        // A file without enough identified headlines has no target for a
+        // content edit, a delete or a move: the user adds a headline instead.
+        OutsideEdit::Content { .. }
+        | OutsideEdit::Delete { .. }
+        | OutsideEdit::Move { .. }
+        | OutsideEdit::IdlessHeadline => {
             chunks.push(format!("* {text}\n"));
             Expect::Exists { text }
         }
@@ -349,6 +420,10 @@ fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
         Expect::Content { id, text } => children.iter().any(|b| b.id == *id && b.content == *text),
         Expect::Exists { text } => children.iter().any(|b| b.content == *text),
         Expect::Gone { id } => !v.store.lock().unwrap().contains_key(id),
+        Expect::After { id, prev } => {
+            let at = |want: &EntityUri| children.iter().position(|b| b.id == *want);
+            matches!((at(prev), at(id)), (Some(p), Some(i)) if p < i)
+        }
     };
     if ok {
         return Ok(());
@@ -441,7 +516,13 @@ impl Run {
         })
     }
 
-    async fn restart(&mut self) -> Result<(), String> {
+    async fn restart(&mut self, clean: bool) -> Result<(), String> {
+        if clean {
+            self.controller
+                .stamp_written_hashes()
+                .await
+                .map_err(|e| format!("record the written hashes at the stop: {e:#}"))?;
+        }
         self.controller = self.v.restart().with_mount_registry(self.mount.clone());
         boot_scan(&mut self.controller, &self.v).await
     }
@@ -486,7 +567,7 @@ impl Run {
             Step::Outside { edit, seen } => {
                 let expect = edit_outside(&self.v, i, edit)?;
                 if let Some(id) = expect.block() {
-                    self.unseen.retain(|e| e.block() != Some(id));
+                    self.unseen.retain(|e| !e.mentions(id));
                 }
                 self.unseen.push(expect);
                 match seen {
@@ -497,8 +578,8 @@ impl Run {
                     Seen::Late => Ok(()),
                 }
             }
-            Step::Restart => {
-                self.restart().await?;
+            Step::Restart | Step::Crash => {
+                self.restart(matches!(step, Step::Restart)).await?;
                 self.seen_all()
             }
         }
@@ -584,4 +665,91 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     proptest!(ProptestConfig::with_cases(16), |(case in any_case())| {
         check(&case).map_err(TestCaseError::fail)?;
     });
+}
+
+/// A vault from before #1634: the mount file has no `file` row and no
+/// persisted Base. Its boot adopts a file that equals the render as the Base
+/// (ADOPTBASE1634 a) and holds any other file: nothing of it is ingested, the
+/// hold is disclosed, and Holon does not write over it.
+///
+/// Example-based: the input is one stored-format fixture (a vault the base
+/// version left), not an input space; the PBT above draws every edit once a
+/// Base exists.
+/// Gate: nextest (holon-orgmode, test binary `main`).
+#[test]
+fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async {
+            for edited in [false, true] {
+                let v = vault();
+                std::fs::write(&v.path, shared_page_file()).unwrap();
+                let mount = Arc::new(PageMount::default());
+                let mut controller = v.restart().with_mount_registry(mount.clone());
+                boot_scan(&mut controller, &v).await.unwrap();
+                // The base version persisted no Base for a mount file.
+                v.rows.lock().unwrap().clear();
+                let bases = v.path.parent().unwrap().join(".holon").join("bases");
+                if bases.exists() {
+                    std::fs::remove_dir_all(&bases).unwrap();
+                }
+                mount.registered.store(true, Ordering::SeqCst);
+                if edited {
+                    edit_outside(&v, 0, &OutsideEdit::Content { pick: 0 }).unwrap();
+                }
+                let before = blocks(&v);
+                let disk = std::fs::read_to_string(&v.path).unwrap();
+                let mut controller = v.restart().with_mount_registry(mount.clone());
+                controller.initialize().await.unwrap();
+                controller.begin_initial_scan();
+                let scanned = controller.on_file_changed(&v.path).await;
+                controller.finish_initial_scan(30_000).await.unwrap();
+                assert_eq!(
+                    blocks(&v),
+                    before,
+                    "edited={edited}: the boot changed the store"
+                );
+                if !edited {
+                    assert_eq!(scanned.unwrap(), IngestOutcome::Ingested);
+                    assert!(
+                        !v.disclosures
+                            .calls()
+                            .iter()
+                            .any(|c| c.starts_with("refused ")),
+                        "an equal file is adopted without a hold: {:?}",
+                        v.disclosures.calls()
+                    );
+                    // The adopted Base takes the next outside edit.
+                    let expect = edit_outside(&v, 1, &OutsideEdit::Content { pick: 1 }).unwrap();
+                    controller.on_file_changed(&v.path).await.unwrap();
+                    holds(&v, &expect).unwrap();
+                    continue;
+                }
+                let err = scanned.expect_err("a file that differs from the render is held");
+                let held = err
+                    .downcast_ref::<holon_filesystem::AdapterRefusal>()
+                    .and_then(|r| r.reason.downcast_ref::<holon_filesystem::ShareFileHeld>())
+                    .unwrap_or_else(|| panic!("not a hold: {err:#}"));
+                assert_eq!(held.cause, holon_filesystem::HeldCause::NoBase);
+                assert!(
+                    v.disclosures
+                        .calls()
+                        .iter()
+                        .any(|c| c.starts_with(&format!("refused {}", v.path.display()))),
+                    "the hold is disclosed: {:?}",
+                    v.disclosures.calls()
+                );
+                // A Holon edit does not write over the held file.
+                apply(&mut controller, &v, 2, &Edit::Content { pick: 1 })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&v.path).unwrap(),
+                    disk,
+                    "Holon wrote over the held file"
+                );
+            }
+        });
 }

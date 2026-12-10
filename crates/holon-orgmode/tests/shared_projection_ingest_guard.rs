@@ -15,20 +15,18 @@
 //! These tests drive the real ingest path (via `on_file_changed`) against a
 //! store fake and assert:
 //!   * content-looks-like-mount but NOT registered  → INGESTED (no false skip);
-//!   * content-looks-like-mount AND registered       → SKIPPED  (guard works);
+//!   * content-looks-like-mount AND registered, no Base, differs from the
+//!     render → HELD (#1634: never ingested against a missing Base);
 //!   * no registry seam at all                        → INGESTED (safe
 //!     default);
-//!   * a registered mount triggers neither ingest NOR the title-less doc-root
-//!     heal — for a mount, Loro is truth, so healing FROM the file path is the
-//!     direction invariant 11 forbids.
+//!   * a registered mount never takes the title-less doc-root heal: its title
+//!     is the shared document's, not its file name's.
 
 #![cfg(feature = "di")]
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering as AtomicOrdering;
 
 use async_trait::async_trait;
 use holon_api::StorageEntity;
@@ -249,30 +247,20 @@ fn row_to_block(row: &StorageEntity) -> Block {
 }
 
 /// Stub registry with a fixed answer — models "this id IS / IS NOT a real
-/// mount". Counts consultations: the guard is this seam's ONLY caller, so the
-/// count is exactly "how many times the guard decided".
+/// mount".
 struct StubMountRegistry {
     registered: bool,
-    consultations: AtomicUsize,
 }
 
 impl StubMountRegistry {
     fn new(registered: bool) -> Arc<Self> {
-        Arc::new(Self {
-            registered,
-            consultations: AtomicUsize::new(0),
-        })
-    }
-
-    fn consultations(&self) -> usize {
-        self.consultations.load(AtomicOrdering::SeqCst)
+        Arc::new(Self { registered })
     }
 }
 
 #[async_trait]
 impl MountRegistry for StubMountRegistry {
     async fn is_registered_mount(&self, _: &EntityUri) -> anyhow::Result<bool> {
-        self.consultations.fetch_add(1, AtomicOrdering::SeqCst);
         Ok(self.registered)
     }
 }
@@ -369,22 +357,21 @@ async fn unregistered_share_role_file_is_ingested_not_skipped() {
     );
 }
 
-// The guard still works for a REAL mount: registered → SKIPPED (nothing about
-// the file reaches the store).
+// A REAL mount met without a Base whose file differs from the render is held:
+// nothing about the file reaches the store.
 #[tokio::test]
-async fn registered_mount_file_is_skipped() {
+async fn registered_mount_file_without_a_base_is_held() {
     let (store, result) = ingest_mount_file(FakeStore::default(), registry(true)).await;
-    result.expect("skipping a registered mount file is a clean no-op, not an error");
+    assert_held(result);
     assert!(
         store.block_ids().is_empty(),
-        "a file whose id IS a registered mount must be skipped (projection sink) — the store \
-         must hold none of its blocks, but holds {:?}",
+        "a held mount file reaches no block of the store, but it holds {:?}",
         store.block_ids()
     );
     assert_eq!(
         store.doc_content(MOUNT_DOC_ID),
         None,
-        "the skipped mount file must not create its doc-root either"
+        "the held mount file must not create its doc-root either"
     );
 }
 
@@ -401,20 +388,18 @@ async fn no_registry_seam_ingests() {
     );
 }
 
-// Model.md invariant 11 covers the WHOLE file-change path, not just ingest: a
-// registered mount's truth is the shared Loro doc, so the title-less doc-root
-// heal — which re-derives content from the FILE PATH — must not run on it
-// either. Seeded with exactly the store row that heal would rewrite.
+// The title-less doc-root heal re-derives content from the FILE NAME; a
+// registered mount's title is the shared document's, so the heal must not run
+// on it. Seeded with exactly the store row that heal would rewrite.
 #[tokio::test]
 async fn registered_mount_file_is_not_healed() {
     let store = FakeStore::with_empty_orphan_page(MOUNT_DOC_ID);
     let (store, result) = ingest_mount_file(store, registry(true)).await;
-    result.expect("skipping a registered mount file is a clean no-op, not an error");
+    assert_held(result);
     assert!(
         store.block_ids().is_empty(),
-        "a registered mount file must trigger NEITHER the heal NOR ingest — the heal re-derives \
-         the doc-root's content from the FILE NAME, i.e. from the projection sink, exactly the \
-         direction invariant 11 forbids. Store rows written: {:?}",
+        "a registered mount file must not take the heal, which re-derives the doc-root's \
+         content from the FILE NAME. Store rows written: {:?}",
         store.block_ids()
     );
     assert_eq!(
@@ -452,50 +437,12 @@ async fn registered_mount_file_is_not_healed_by_boot_sweep() {
     );
 }
 
-// The guard decides on genuine disk changes only. A write-back echo — the file
-// watcher re-reporting bytes we ourselves just projected — must short-circuit
-// BEFORE the guard: re-deciding it re-discloses the skip on every echo and
-// re-parses content that changed by definition not at all.
-#[tokio::test]
-async fn write_back_echo_does_not_re_run_the_guard() {
-    let reg = StubMountRegistry::new(true);
-    let mut vault = mount_vault(FakeStore::default(), Some(reg.clone()));
-
-    let _ = vault
-        .controller
-        .on_file_changed(&vault.path)
-        .await
-        .expect("skipping a registered mount file is a clean no-op");
-    assert_eq!(
-        reg.consultations(),
-        1,
-        "the first change of a mount file must consult the registry (and disclose the skip)"
-    );
-
-    // Byte-identical re-notification: our own projection output coming back.
-    let _ = vault
-        .controller
-        .on_file_changed(&vault.path)
-        .await
-        .expect("an echo is a clean no-op");
-    assert_eq!(
-        reg.consultations(),
-        1,
-        "a byte-identical write-back echo must be short-circuited before the guard — deciding it \
-         again re-discloses the skip on every echo of our own output"
-    );
-
-    // A genuine external edit is NOT an echo — the guard must decide again.
-    let edited = format!("{}\n", std::fs::read_to_string(&vault.path).unwrap());
-    std::fs::write(&vault.path, edited).unwrap();
-    let _ = vault
-        .controller
-        .on_file_changed(&vault.path)
-        .await
-        .expect("skipping a registered mount file is a clean no-op");
-    assert_eq!(
-        reg.consultations(),
-        2,
-        "a genuine external edit of a mount file must re-run the guard"
-    );
+/// The file is held (#1634, HOLD1634 a): refused with the hold as its reason.
+fn assert_held(result: anyhow::Result<()>) {
+    let err = result.expect_err("a mount file without a Base that differs from the render is held");
+    let held = err
+        .downcast_ref::<holon_filesystem::AdapterRefusal>()
+        .and_then(|r| r.reason.downcast_ref::<holon_filesystem::ShareFileHeld>())
+        .unwrap_or_else(|| panic!("not a hold: {err:#}"));
+    assert_eq!(held.cause, holon_filesystem::HeldCause::NoBase);
 }
