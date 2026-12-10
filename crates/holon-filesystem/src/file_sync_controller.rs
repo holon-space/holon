@@ -5547,7 +5547,7 @@ impl FileSyncController {
     /// Keep each of `texts`, the text `of` of `path`, as a copy outside the
     /// vault (under `.holon/kept/`, which no scan reads), and disclose the
     /// copies.
-    pub(crate) async fn keep_copy(
+    pub async fn keep_copy(
         &mut self,
         path: &Path,
         texts: &[&str],

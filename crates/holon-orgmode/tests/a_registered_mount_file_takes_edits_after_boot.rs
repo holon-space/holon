@@ -522,6 +522,16 @@ fn static_cases() -> Vec<Case> {
                     outside(O::Content { pick: 1 }, Seen::Late),
                     Step::HolonRefused(Edit::Content { pick: 1 }),
                 ],
+                // Found by the generator: the file wins a raced edit, so
+                // there is no write for the user's save to race.
+                vec![
+                    outside(O::Content { pick: 2 }, Seen::Late),
+                    Step::HolonRaced {
+                        edit: Edit::Content { pick: 0 },
+                        save: O::Content { pick: 0 },
+                        again: None,
+                    },
+                ],
                 // Found by the generator: the user deletes Holon's new
                 // headline, then Holon crashes. The written bytes must be the
                 // base the boot diffs the file against (CRASHBASE1634 a).
@@ -1111,12 +1121,19 @@ impl Run {
         self.fs.save_before_write.lock().unwrap().take();
         self.fs.save_after_exchange.lock().unwrap().take();
         let (id, text) = applied?;
-        let expect = saved
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or("Holon wrote no file, so the user's save never landed")??;
-        let raced = self.unseen.iter().any(|e| e.block() == Some(&id)) || expect.mentions(&id);
+        let unseen_raced = self.unseen.iter().any(|e| e.block() == Some(&id));
+        let Some(expect) = saved.lock().unwrap().take() else {
+            // A raced edit the file wins (3-way rule) leaves no write to race.
+            self.unseen.retain(|e| e.block() != Some(&id));
+            self.stalls()?;
+            self.seen_all()?;
+            return match unseen_raced && file_matches_store(&self.v).is_ok() {
+                true => Ok(()),
+                false => Err("Holon wrote no file, so the user's save never landed".to_string()),
+            };
+        };
+        let expect = expect?;
+        let raced = unseen_raced || expect.mentions(&id);
         self.unseen.retain(|e| e.block() != Some(&id));
         if let Some(block) = expect.block() {
             self.unseen.retain(|e| !e.mentions(block));

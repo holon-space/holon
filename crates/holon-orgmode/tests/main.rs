@@ -17,6 +17,7 @@ mod incremental_org_writeback_smoke;
 mod ingest_contract;
 mod ingest_data_loss_guard;
 mod initial_scan_cost;
+mod kept_copies_stay_outside_the_vault;
 mod name_chain_error_propagation;
 mod org_block_round_trip_pbt;
 mod org_vault_double;
