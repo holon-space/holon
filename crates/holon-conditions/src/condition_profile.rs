@@ -403,6 +403,15 @@ const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const CRASH_WRITE_AMBIGUOUS: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Check blocks an interrupted write touched",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const SHARED_SUBTREE_NOT_MATERIALIZED: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Shared subtree not materialized",
@@ -1147,6 +1156,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
+            Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
             Self::SharedSubtreeNotMaterialized { .. } => SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::EditRefusedReadOnlyFormat { .. } => EDIT_REFUSED_READ_ONLY_FORMAT,
             Self::EditRefusedByShape { .. } => EDIT_REFUSED_BY_SHAPE,

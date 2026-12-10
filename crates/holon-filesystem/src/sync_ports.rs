@@ -706,6 +706,14 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn mount_swap_refused(&self, _path: &Path, _cause: &str) {}
 
+    /// Signal that a crash left Holon's write of `path` open, and each block
+    /// in `blocks` was changed by that write and edited since: the boot read
+    /// the file's text of them against what the file held before the write.
+    /// Keyed by `path`; holds for the session.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn crash_write_ambiguous(&self, _path: &Path, _blocks: &[EntityUri]) {}
+
     /// All-clear for the condition `kind` of `path`.
     // ALLOW(unused_param): trait default; the names document the override's
     // contract.

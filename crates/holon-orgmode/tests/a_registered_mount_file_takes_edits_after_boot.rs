@@ -1458,16 +1458,15 @@ async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String>
     restarted?;
     holds(&r.v, &expect)?;
     let named =
-        r.v.disclosures
-            .degraded()
-            .iter()
-            .any(|d| d.contains(&r.v.path.display().to_string()) && d.contains(id.as_str()));
+        r.v.disclosures.ambiguous().iter().any(|d| {
+            d.starts_with(&format!("{}: ", r.v.path.display())) && d.contains(id.as_str())
+        });
     match case.history {
         History::LandedThenEdited if named => Ok(()),
         History::LandedThenEdited => Err(format!(
             "no condition names {} and the block {id}: {:?}",
             r.v.path.display(),
-            r.v.disclosures.degraded()
+            r.v.disclosures.ambiguous()
         )),
         _ if content(&id) != Some(peer.clone()) => Err(format!(
             "the boot read Holon's own write of {id} in over the peer's {peer:?}: {:?}",
@@ -1475,7 +1474,7 @@ async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String>
         )),
         _ if named => Err(format!(
             "a block Holon's write resolves is disclosed as ambiguous: {:?}",
-            r.v.disclosures.degraded()
+            r.v.disclosures.ambiguous()
         )),
         _ => Ok(()),
     }

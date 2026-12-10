@@ -121,6 +121,14 @@ pub enum ConditionKind {
     ///
     /// All-clear: the next write of that file by an exchange.
     MountSwapRefused { cause: String },
+    /// A crash left Holon's write of an ordinary file open, and each block in
+    /// `blocks` was changed by that write and edited since. Holon cannot tell
+    /// whether its write landed, so the boot read the file's text of those
+    /// blocks against what the file held before the write. `subject` is the
+    /// file.
+    ///
+    /// All-clear: none in this process; the user checks the named blocks.
+    CrashWriteAmbiguous { blocks: Vec<String> },
     /// A block inside a shared subtree was edited, but its content could NOT be
     /// materialized to a dedicated on-disk org file (the mount is not yet a
     /// page-file, so the write-back layer cannot resolve a path). The edit is
@@ -907,6 +915,7 @@ impl ConditionKind {
     pub const REMOVAL_NOT_ACCEPTED: &'static str = "removal-not-accepted";
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
     pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
+    pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
     pub const WRITEBACK_DEGRADED: &'static str = "writeback-degraded";
     pub const WRITEBACK_LOSSY: &'static str = "writeback-lossy";
     pub const EDIT_REFUSED_READ_ONLY_FORMAT: &'static str = "edit-refused-read-only-format";
@@ -1008,6 +1017,7 @@ impl ConditionKind {
             Self::RemovalNotAccepted { .. } => Self::REMOVAL_NOT_ACCEPTED,
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
+            Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
             Self::SharedSubtreeNotMaterialized { .. } => Self::SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::WritebackDegraded(_) => Self::WRITEBACK_DEGRADED,
             Self::WritebackLossy { .. } => Self::WRITEBACK_LOSSY,

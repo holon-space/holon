@@ -6095,16 +6095,10 @@ impl FileSyncController {
                         .blocks;
                     let (seed, edited) =
                         base_per_block(seed, intent, &new_parse.blocks, ingest_adapter.as_ref());
-                    for id in edited {
-                        tracing::warn!(path = %path.display(), block = %id, "[FileSyncController] a block Holon's open write changed was edited since");
+                    if !edited.is_empty() {
+                        tracing::warn!(path = %path.display(), blocks = ?edited, "[FileSyncController] blocks Holon's open write changed were edited since");
                         if let Some(disclosure) = &self.writeback_disclosure {
-                            disclosure.writeback_degraded(&format!(
-                                "{}: Holon stopped while it wrote the block {id}, and the block \
-                                 changed since. Holon cannot tell whether its write landed, so \
-                                 the file's text of the block is read in against what it held \
-                                 before the write",
-                                path.display()
-                            ));
+                            disclosure.crash_write_ambiguous(path, &edited);
                         }
                     }
                     seed

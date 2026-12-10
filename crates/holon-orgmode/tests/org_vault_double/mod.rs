@@ -305,15 +305,19 @@ impl Disclosures {
         self.0.lock().unwrap().clone()
     }
 
-    /// The details of the process-wide write-back degraded condition.
-    pub fn degraded(&self) -> Vec<String> {
+    /// Each ambiguous-crash-write condition as `<path>: <block ids>`.
+    pub fn ambiguous(&self) -> Vec<String> {
         self.1.lock().unwrap().clone()
     }
 }
 
 impl holon_filesystem::WritebackDisclosure for Disclosures {
-    fn writeback_degraded(&self, detail: &str) {
-        self.1.lock().unwrap().push(detail.to_string());
+    fn writeback_degraded(&self, _: &str) {}
+    fn crash_write_ambiguous(&self, path: &std::path::Path, blocks: &[holon_api::EntityUri]) {
+        self.1
+            .lock()
+            .unwrap()
+            .push(format!("{}: {blocks:?}", path.display()));
     }
     fn writeback_stalled(&self, path: &std::path::Path, detail: &str) {
         self.0

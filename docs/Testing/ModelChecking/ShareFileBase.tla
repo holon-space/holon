@@ -13,9 +13,9 @@
 (* WriteDesign selects how Holon replaces the file:                        *)
 (*   "compare" - compare the file with the Base, then rename the temp file *)
 (*               over it: two steps (F1)                                   *)
-(*   "swap"    - swap the temp file and the file in one step; the temp     *)
-(*               path then holds the swapped-out text, which the commit    *)
-(*               reads in                                                  *)
+(*   "swap"    - swap the temp file and the file in one step. A swapped-  *)
+(*               out text other than the Base is a save: swap it back      *)
+(*               (COMMIT1634 a); the Base stays, the watcher reads it in   *)
 (* WatchDesign selects what a watcher event does while an Intent is open:  *)
 (*   "hold"    - it holds the file for the user when the text matches     *)
 (*               neither Intent nor Base                                   *)
@@ -43,7 +43,8 @@ VARIABLES
     intentOpen, \* an Intent is open
     tmp,        \* the text at the temp path
     tmpPresent, \* a temp file exists
-    pc,         \* Holon's write: "idle", "rendered", "compared", "swapped"
+    pc,         \* Holon's write: "idle", "rendered", "compared", "swapped", "back"
+    placed,     \* the text Holon's last swap put on disk
     mode,       \* "boot" (Holon starts, before its boot scan) or "run"
     held,       \* the file waits for the user's exit choice
     ev,         \* a watcher event is pending
@@ -54,7 +55,7 @@ VARIABLES
     badIngest,  \* an ingest ran without a Base
     crashes
 
-vars == <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode,
+vars == <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, placed, mode,
           held, ev, made, ingested, kept, discarded, badIngest, crashes>>
 history == <<made, ingested, kept, discarded, badIngest, crashes>>
 
@@ -79,6 +80,7 @@ Init ==
     /\ tmp = {}
     /\ tmpPresent = FALSE
     /\ pc = "idle"
+    /\ placed = {}
     /\ mode = "boot"
     /\ held = FALSE
     /\ ev = FALSE
@@ -96,14 +98,14 @@ UserEdit ==
         /\ disk' = disk \cup {u}
         /\ made' = made \cup {u}
         /\ ev' = TRUE
-        /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
+        /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, placed, mode, held>>
         /\ UNCHANGED <<ingested, kept, discarded, badIngest, crashes>>
 
 \* A peer's operation reaches the shared document.
 PeerOp ==
     \E p \in P \ doc:
         /\ doc' = doc \cup {p}
-        /\ UNCHANGED <<disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
+        /\ UNCHANGED <<disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, placed, mode, held, ev>>
         /\ UNCHANGED history
 
 \* Holon stores the Intent (the next text) and writes it to the temp path.
@@ -116,7 +118,7 @@ StartRender ==
     /\ tmp' = doc
     /\ tmpPresent' = TRUE
     /\ pc' = "rendered"
-    /\ UNCHANGED <<doc, disk, base, hasBase, mode, held, ev>>
+    /\ UNCHANGED <<doc, disk, base, hasBase, placed, mode, held, ev>>
     /\ UNCHANGED history
 
 \* F1: the compare of a two-step write. A changed file aborts the write; the
@@ -131,7 +133,7 @@ Compare ==
               /\ intent' = {} /\ intentOpen' = FALSE
               /\ tmp' = {} /\ tmpPresent' = FALSE
               /\ ev' = TRUE
-    /\ UNCHANGED <<doc, disk, base, hasBase, mode, held>>
+    /\ UNCHANGED <<doc, disk, base, hasBase, placed, mode, held>>
     /\ UNCHANGED history
 
 \* F1: the rename after the compare. It is not conditional: a save between
@@ -145,7 +147,7 @@ Rename ==
     /\ intent' = {} /\ intentOpen' = FALSE
     /\ pc' = "idle"
     /\ ev' = TRUE
-    /\ UNCHANGED <<doc, hasBase, mode, held>>
+    /\ UNCHANGED <<doc, hasBase, placed, mode, held>>
     /\ UNCHANGED history
 
 \* The swap: the file gets the rendered text, the temp path the text the file
@@ -156,23 +158,46 @@ SwapWrite ==
     /\ disk' = tmp
     /\ tmp' = disk
     /\ pc' = "swapped"
+    /\ placed' = tmp
     /\ ev' = TRUE
     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmpPresent, mode, held>>
     /\ UNCHANGED history
 
-\* One step: read the swapped-out text in against the Base, commit the Intent
-\* as the new Base, clear the Intent, remove the temp file.
+\* The swapped-out text is the Base: no save landed. Commit the Intent as the
+\* new Base, clear the Intent, remove the temp file.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:swap_mount_file
 \* and crates/holon-filesystem/src/file_sync_controller.rs:commit_base
 Commit ==
-    /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "swapped"
-    /\ Ingest(tmp)
+    /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "swapped" /\ tmp = base
     /\ base' = intent
     /\ intent' = {} /\ intentOpen' = FALSE
     /\ tmp' = {} /\ tmpPresent' = FALSE
     /\ pc' = "idle"
-    /\ UNCHANGED <<disk, hasBase, mode, held, ev>>
-    /\ UNCHANGED <<made, kept, discarded, crashes>>
+    /\ UNCHANGED <<doc, disk, hasBase, placed, mode, held, ev>>
+    /\ UNCHANGED history
+
+\* A save landed before the swap: swap the user's text back. When the text
+\* that comes out is not the one Holon placed, the user saved again during
+\* the swap back: swap that newer save in too. The Base stays; the watcher
+\* reads the file in against it.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:swap_mount_file
+SwapBack ==
+    /\ WriteDesign = "swap" /\ mode = "run"
+    /\ \/ pc = "swapped" /\ tmp # base
+       \/ pc = "back"
+    /\ disk' = tmp
+    /\ IF disk = placed
+         THEN /\ intent' = {} /\ intentOpen' = FALSE
+              /\ tmp' = {} /\ tmpPresent' = FALSE
+              /\ pc' = "idle"
+              /\ UNCHANGED placed
+         ELSE /\ tmp' = disk
+              /\ pc' = "back"
+              /\ placed' = tmp
+              /\ UNCHANGED <<intent, intentOpen, tmpPresent>>
+    /\ ev' = TRUE
+    /\ UNCHANGED <<doc, base, hasBase, mode, held>>
+    /\ UNCHANGED history
 
 \* A watcher event while Holon runs. Without an open Intent it reads the delta
 \* Base -> file in. With an open Intent, "defer" waits for the commit; "hold"
@@ -191,7 +216,7 @@ Watcher ==
                    ELSE held' = TRUE
               /\ ev' = FALSE
               /\ UNCHANGED <<doc, base, ingested, badIngest>>
-    /\ UNCHANGED <<disk, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode>>
+    /\ UNCHANGED <<disk, hasBase, intent, intentOpen, tmp, tmpPresent, pc, placed, mode>>
     /\ UNCHANGED <<made, kept, discarded, crashes>>
 
 \* Holon stops at any step. The files, the Intent and the Base persist; the
@@ -202,27 +227,33 @@ Crash ==
     /\ mode' = "boot"
     /\ pc' = "idle"
     /\ ev' = FALSE
-    /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, held>>
+    /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, placed, held>>
     /\ UNCHANGED <<made, ingested, kept, discarded, badIngest>>
 
 \* The boot finds a temp file. After the swap (the file holds the Intent) the
-\* temp file holds the swapped-out text: read it in and commit. Before the
-\* swap the temp file holds the Intent: drop it. Else the boot holds.
+\* temp file holds the swapped-out text: the Base commits the Intent, a save
+\* goes back on disk and the boot scan reads it in. Before the swap the temp
+\* file holds the Intent: drop it. Else the boot holds.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:resolve_intent
 BootTmp ==
     /\ mode = "boot" /\ tmpPresent /\ ~held
-    /\ IF disk = intent /\ hasBase
-         THEN /\ Ingest(tmp)
+    /\ CASE disk = intent /\ hasBase /\ tmp = base ->
               /\ base' = intent
               /\ intent' = {} /\ intentOpen' = FALSE
               /\ tmp' = {} /\ tmpPresent' = FALSE
-              /\ UNCHANGED held
-         ELSE IF tmp = intent
-              THEN /\ tmp' = {} /\ tmpPresent' = FALSE
-                   /\ UNCHANGED <<doc, base, intent, intentOpen, held, ingested, badIngest>>
-              ELSE /\ held' = TRUE
-                   /\ UNCHANGED <<doc, base, intent, intentOpen, tmp, tmpPresent, ingested, badIngest>>
-    /\ UNCHANGED <<disk, hasBase, pc, mode, ev>>
+              /\ UNCHANGED <<disk, held>>
+         [] disk = intent /\ hasBase /\ tmp # intent ->
+              /\ disk' = tmp
+              /\ intent' = {} /\ intentOpen' = FALSE
+              /\ tmp' = {} /\ tmpPresent' = FALSE
+              /\ UNCHANGED <<base, held>>
+         [] tmp = intent ->
+              /\ tmp' = {} /\ tmpPresent' = FALSE
+              /\ UNCHANGED <<disk, base, intent, intentOpen, held>>
+         [] OTHER ->
+              /\ held' = TRUE
+              /\ UNCHANGED <<disk, base, intent, intentOpen, tmp, tmpPresent>>
+    /\ UNCHANGED <<doc, ingested, badIngest, hasBase, pc, placed, mode, ev>>
     /\ UNCHANGED <<made, kept, discarded, crashes>>
 
 \* The boot scan of the file. An open Intent: the file holds it (own write,
@@ -255,7 +286,7 @@ Boot ==
               /\ base' = disk
               /\ mode' = "run"
               /\ UNCHANGED <<hasBase, intent, intentOpen, held>>
-    /\ UNCHANGED <<disk, tmp, tmpPresent, pc>>
+    /\ UNCHANGED <<disk, tmp, tmpPresent, pc, placed>>
     /\ UNCHANGED <<made, kept, discarded, crashes>>
 
 \* The exit of a hold: Holon writes the render over the file and the temp
@@ -270,7 +301,7 @@ Resolve ==
     /\ mode' = "run"
     /\ pc' = "idle"
     /\ ev' = FALSE
-    /\ UNCHANGED <<doc, made, ingested, badIngest, crashes>>
+    /\ UNCHANGED <<doc, placed, made, ingested, badIngest, crashes>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 \* (the hold condition and its exits replace the skip)
@@ -294,7 +325,7 @@ Quiescent ==
 
 Done == Quiescent /\ UNCHANGED vars
 
-Next == UserEdit \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit
+Next == UserEdit \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit \/ SwapBack
         \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -302,7 +333,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ doc \subseteq U \cup P /\ disk \subseteq U \cup P /\ base \subseteq U \cup P
     /\ intent \subseteq U \cup P /\ tmp \subseteq U \cup P
-    /\ pc \in {"idle", "rendered", "compared", "swapped"}
+    /\ pc \in {"idle", "rendered", "compared", "swapped", "back"}
     /\ mode \in {"boot", "run"}
 
 \* Every edit a user made is in the shared document, in the file, in the temp
@@ -327,4 +358,7 @@ NeverHeld == ~held
 
 \* Witness of the swap: the boot reads a swapped-out text in.
 NeverSwappedOutAtBoot == ~(mode = "boot" /\ tmpPresent /\ disk = intent /\ tmp # intent)
+
+\* Witness of the swap back: a second save lands during the swap back.
+NeverSavedDuringSwapBack == pc # "back"
 ================================================================================
