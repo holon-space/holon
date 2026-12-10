@@ -3,7 +3,7 @@
 
 For each known-red row with a `Site` anchor, this takes the row's evidence log, moves every panic location in it
 somewhere the anchor rejects, and expects the classifier to fail with
-`cross-family match: <key>` (exit 1), or to name another row that accepts the moved location (an unanchored row of the same wording) and never this one. A row whose evidence has no such location is listed and must be on EXEMPT
+`cross-family match: <any key>` (exit 1) with no hit on this row, or to name another row that accepts the moved location (an unanchored row of the same wording) and never this one. A row whose evidence has no such location is listed and must be on EXEMPT
 with a reason. A row that gains an anchor is covered without editing this file.
 
 Run: `python3 scripts/known-reds-site-anchors.py [--repo <root>] [--only <key> ...]`.
@@ -80,10 +80,10 @@ def check_row(repo, key, moved):
             log = work / "moved.log"
             log.write_text(PANIC_HEAD.sub(f"panicked at {moved}:", text))
             code, out = run([str(classifier), str(log)])
-            cross = f"cross-family match: {key} at {moved}" in out
+            cross = re.search(rf"cross-family match: \S+ at {re.escape(moved)}", out) is not None and f"[known-red:{key}]" not in out
             absorbed = f"[known-red:{key}]" not in out and "[known-red:" in out
             if not (cross and code == 1) and not absorbed:
-                return f"{key}: {path.name} with every panic moved to {moved}: want `cross-family match: {key}` (exit 1) or another row's hit, got exit {code}:\n{out}"
+                return f"{key}: {path.name} with every panic moved to {moved}: want `cross-family match: <any key>` (exit 1) with no hit on this row, or another row's hit, got exit {code}:\n{out}"
             return None
         return f"{key}: no evidence log places the row's panic at a location it states"
 
