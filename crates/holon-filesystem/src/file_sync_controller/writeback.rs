@@ -455,6 +455,16 @@ impl FileSyncController {
         }
         let sanctioned = self.pending_removals.get(doc).cloned().unwrap_or_default();
         match self.quarantined.get(&canonical).copied() {
+            // The refused bytes are gone: the file is back at its Base, which
+            // the store already holds.
+            Some(QuarantineCause::Refused) if at_home && disk == base_hash => {
+                if let Err(e) = self
+                    .lift_quarantine(&path, "the file is back at its Base")
+                    .await
+                {
+                    return EffectResult::Failed(Cause::definite(format!("{e:#}")));
+                }
+            }
             Some(QuarantineCause::Ingest | QuarantineCause::Refused) => {
                 self.note_quarantine_skip(&path);
                 return unchanged();
@@ -854,8 +864,8 @@ impl FileSyncController {
         }
     }
 
-    /// "Publish it here": the consent stands for the file's current text, and
-    /// the re-read of the file takes its foreign ids in.
+    /// "Publish it here": the foreign blocks move into the shared page, then
+    /// the file is read again.
     async fn publish_here_effect(&mut self, subject: &Subject, doc: &EntityUri) -> EffectResult {
         let home = match self.net_home(doc).await {
             Ok(Some(home)) => home.as_path_buf().clone(),

@@ -20,7 +20,7 @@ use holon_core::storage::types::StorageEntity;
 use holon_filesystem::writeback_net;
 use holon_net::exec::OccurrenceId;
 
-const OPS: [(OpId, &str, &str, &str); 4] = [
+const OPS: [(OpId, &str, &str, &str); 5] = [
     (
         OpId::AcceptRemoval,
         writeback_net::ACCEPT_REMOVAL,

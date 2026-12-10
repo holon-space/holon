@@ -23,15 +23,16 @@
 (*               neither Intent nor Base                                   *)
 (*   "defer"   - it waits for the commit, then diffs against the new Base  *)
 (*               (F2-1634 a)                                               *)
-(* Not modelled: deletes and moves (users only add), several files, the   *)
-(* foreign-id hold of HOLD1634 a (a rule on the delta, not on the order of *)
-(* events).                                                                *)
+(* Foreign: the user edits that paste a block of another document. An    *)
+(* ingest holds them (HOLD1634 a) until the user publishes them here.     *)
+(* Not modelled: deletes and moves (users only add), several files.       *)
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS U, P, MaxCrash, WriteDesign, WatchDesign
+CONSTANTS U, P, Foreign, MaxCrash, WriteDesign, WatchDesign
 
 ASSUME /\ U \cap P = {}
+       /\ Foreign \subseteq U
        /\ MaxCrash \in Nat
        /\ WriteDesign \in {"compare", "swap"}
        /\ WatchDesign \in {"hold", "defer"}
@@ -62,6 +63,9 @@ vars == <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mod
 history == <<made, ingested, kept, swapKept, discarded, badIngest, crashes>>
 
 Tmp == IF tmpPresent THEN tmp ELSE {}
+
+\* The text pastes a block of another document since the Base.
+HasForeign(text) == (text \ base) \cap Foreign # {}
 
 \* Read `from` in: the delta against the Base goes to the shared document as
 \* block operations.
@@ -197,11 +201,17 @@ SwapBack ==
 \* A watcher event while Holon runs. Without an open Intent it reads the delta
 \* Base -> file in. With an open Intent, "defer" waits for the commit; "hold"
 \* holds a text that matches neither Intent nor Base.
+\* A text with a foreign block is held in both designs.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:on_file_changed_unpersisted
+\* and crates/holon-filesystem/src/file_sync_controller.rs:foreign_id_gate
 Watcher ==
     /\ mode = "run" /\ ev /\ ~held
     /\ WatchDesign = "defer" => ~intentOpen
-    /\ IF ~intentOpen
+    /\ IF ~intentOpen /\ HasForeign(disk)
+         THEN /\ held' = TRUE
+              /\ ev' = FALSE
+              /\ UNCHANGED <<doc, base, ingested, badIngest>>
+       ELSE IF ~intentOpen
          THEN /\ Ingest(disk)
               /\ base' = disk
               /\ ev' = FALSE
@@ -276,6 +286,9 @@ Boot ==
                 [] OTHER ->
                      /\ held' = TRUE
                      /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
+         [] HasForeign(disk) ->
+              /\ held' = TRUE
+              /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
          [] OTHER ->
               /\ Ingest(disk)
               /\ base' = disk
@@ -313,6 +326,19 @@ KeepCopy ==
     /\ kept' = kept \cup disk \cup Tmp
     /\ UNCHANGED discarded
 
+\* "Publish it here" (HOLDEXIT1634 a): the foreign blocks move into the
+\* shared document, then the file is read in as an ordinary edit.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:publish_here
+PublishHere ==
+    /\ held /\ hasBase /\ ~intentOpen /\ ~tmpPresent /\ HasForeign(disk)
+    /\ Ingest(disk)
+    /\ base' = disk
+    /\ held' = FALSE
+    /\ mode' = "run"
+    /\ ev' = FALSE
+    /\ UNCHANGED <<disk, hasBase, intent, intentOpen, tmp, tmpPresent, pc>>
+    /\ UNCHANGED <<made, kept, swapKept, discarded, crashes>>
+
 \* Nothing is owed: the file holds the render, no write and no event is open.
 Quiescent ==
     /\ mode = "run" /\ ~held /\ pc = "idle" /\ ~intentOpen /\ ~tmpPresent /\ ~ev
@@ -321,7 +347,8 @@ Quiescent ==
 Done == Quiescent /\ UNCHANGED vars
 
 Next == UserEdit \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit \/ SwapBack
-        \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ Done
+        \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ PublishHere
+        \/ Done
 
 Spec == Init /\ [][Next]_vars
 
@@ -342,8 +369,9 @@ NoOwnWriteIngested == ingested \subseteq U
 \* No ingest runs without a persisted Base.
 NoIngestWithoutBase == ~badIngest
 
-\* A hold starts only at boot (F2-1634 a): a save while Holon runs is read in.
-HoldOnlyAtBoot == [][(~held /\ held') => mode = "boot"]_vars
+\* A hold starts only at boot (F2-1634 a): a save while Holon runs is read in,
+\* unless it pastes a foreign block (HOLD1634 a).
+HoldOnlyAtBoot == [][(~held /\ held') => (mode = "boot" \/ HasForeign(disk'))]_vars
 
 \* Witness of NoUserEditLost: an outside edit reaches the shared document.
 NeverUserEditIngested == ingested = {}
@@ -353,6 +381,9 @@ NeverHeld == ~held
 
 \* Witness of the swap: the boot reads a swapped-out text in.
 NeverSwappedOutAtBoot == ~(mode = "boot" /\ tmpPresent /\ disk = intent /\ tmp # intent)
+
+\* Witness of NoUserEditLost and PublishHere: a foreign block is read in.
+NeverForeignIngested == ingested \cap Foreign = {}
 
 \* Witness of the swap back: a second save lands during the swap back.
 NeverSavedDuringSwapBack == ~swapKept

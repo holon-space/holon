@@ -812,9 +812,6 @@ pub struct FileSyncController {
     /// the file holds neither Holon's write nor the base. A share mount
     /// trusts no base for them; an ordinary file takes the base per block.
     unresolved_intent: HashMap<CanonicalPath, String>,
-    /// Mount files whose user chose "publish it here" for this text: its
-    /// foreign ids are read in once, as a move into the shared document.
-    publish_consent: HashMap<CanonicalPath, String>,
 
     /// The bytes Holon last wrote to each file, device-local beside the
     /// projection. Loaded lazily — a base is read only when a file's bytes no
@@ -1286,7 +1283,6 @@ impl FileSyncController {
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
             unresolved_intent: HashMap::new(),
-            publish_consent: HashMap::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
             last_projection_doc: HashMap::new(),
@@ -3937,33 +3933,7 @@ impl FileSyncController {
                 // file proves nothing of the sort — nothing of it was read into
                 // the store — so its quarantine stands.
                 if outcome == IngestOutcome::Ingested {
-                    // All-clear for a prior refusal of this file.
-                    // Unconditional: clearing a condition that was never raised
-                    // broadcasts nothing.
-                    if let Some(disclosure) = &self.writeback_disclosure {
-                        disclosure.ingest_recovered(path);
-                    }
-                    self.clear_recorded_refusal(path).await?;
-                }
-                if outcome == IngestOutcome::Ingested
-                    && self.quarantined.remove(&canonical).is_some()
-                {
-                    self.quarantine_skip_logged
-                        .lock()
-                        .expect("quarantine_skip_logged poisoned")
-                        .remove(&canonical);
-                    // A held share file that is read in is no longer held.
-                    if let Some(disclosure) = &self.writeback_disclosure {
-                        disclosure.file_condition_cleared(
-                            path,
-                            holon_conditions::ConditionKind::SHARE_FILE_HELD,
-                        );
-                    }
-                    info!(
-                        "[FileSyncController] write-back quarantine CLEARED for {} (ingest fully \
-                         succeeded)",
-                        path.display()
-                    );
+                    self.lift_quarantine(path, "ingest fully succeeded").await?;
                 }
                 Ok(outcome)
             }
@@ -4079,6 +4049,33 @@ impl FileSyncController {
 
     /// Lift a veto-caused quarantine after a render passed the removal guard
     /// fully grounded.
+    /// All-clear for `path`: what is on disk is what the store holds, so a
+    /// prior refusal or hold of it no longer stands.
+    async fn lift_quarantine(&mut self, path: &Path, why: &str) -> Result<()> {
+        // Unconditional: clearing a condition that was never raised
+        // broadcasts nothing.
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.ingest_recovered(path);
+        }
+        self.clear_recorded_refusal(path).await?;
+        let canonical = CanonicalPath::new(path);
+        if self.quarantined.remove(&canonical).is_some() {
+            self.quarantine_skip_logged
+                .lock()
+                .expect("quarantine_skip_logged poisoned")
+                .remove(&canonical);
+            if let Some(disclosure) = &self.writeback_disclosure {
+                disclosure
+                    .file_condition_cleared(path, holon_conditions::ConditionKind::SHARE_FILE_HELD);
+            }
+            info!(
+                "[FileSyncController] write-back quarantine CLEARED for {} ({why})",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
     fn clear_writeback_quarantine(&mut self, canonical: &CanonicalPath, path: &Path) {
         self.quarantined.remove(canonical);
         self.quarantine_skip_logged
@@ -5448,9 +5445,7 @@ impl FileSyncController {
             .get(canonical)
             .is_some_and(|base| !base.is_empty())
         {
-            return self
-                .foreign_id_gate(path, canonical, page_id, disk_content)
-                .await;
+            return self.foreign_id_gate(path, page_id, disk_content).await;
         }
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
@@ -5473,9 +5468,7 @@ impl FileSyncController {
             // The ingest reads this Base again as an ordinary file's, so
             // both take the same merge rule.
             if persisted.is_some_and(|base| !base.is_empty()) {
-                return self
-                    .foreign_id_gate(path, canonical, page_id, disk_content)
-                    .await;
+                return self.foreign_id_gate(path, page_id, disk_content).await;
             }
         }
         let rendered = self.render_file_by_doc_id(&page_id, path).await?;
@@ -5502,14 +5495,9 @@ impl FileSyncController {
     async fn foreign_id_gate(
         &mut self,
         path: &Path,
-        canonical: &CanonicalPath,
         page_id: EntityUri,
         disk_content: &str,
     ) -> Result<MountBase> {
-        if self.publish_consent.get(canonical).map(String::as_str) == Some(disk_content) {
-            self.publish_consent.remove(canonical);
-            return Ok(MountBase::Ingest);
-        }
         let ids = self.foreign_ids(path, &page_id, disk_content).await?;
         if ids.is_empty() {
             return Ok(MountBase::Ingest);
@@ -5563,8 +5551,9 @@ impl FileSyncController {
             .collect())
     }
 
-    /// "Publish it here" (HOLDEXIT1634 a): the user consents to the foreign
-    /// ids of the held mount file `path`; its next read takes them in.
+    /// "Publish it here" (HOLDEXIT1634 a): the foreign blocks of the held
+    /// mount file `path` move into its shared page, so the next read of the
+    /// file is an ordinary edit.
     pub(super) async fn publish_here(&mut self, path: &Path) -> Result<()> {
         let canonical = CanonicalPath::new(path);
         anyhow::ensure!(
@@ -5580,12 +5569,31 @@ impl FileSyncController {
         let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
             anyhow::bail!("PublishHere: {} is no share mount file", path.display());
         };
+        let foreign = self.foreign_ids(path, &page_id, &disk).await?;
         anyhow::ensure!(
-            !self.foreign_ids(path, &page_id, &disk).await?.is_empty(),
+            !foreign.is_empty(),
             "PublishHere: {} declares no block of another document",
             path.display()
         );
-        self.publish_consent.insert(canonical, disk);
+        let parsed =
+            self.adapter(path)?
+                .parse(path, &disk, &EntityUri::no_parent(), &self.root_dir)?;
+        // A foreign block under a foreign parent moves with that parent.
+        let roots = parsed
+            .blocks
+            .iter()
+            .filter(|b| foreign.contains(&b.id) && !foreign.contains(&b.parent_id));
+        for block in roots {
+            let last = self.ordering.last_child(&page_id).await.map_err(|e| {
+                anyhow::anyhow!("PublishHere: read the last block of {page_id}: {e}")
+            })?;
+            self.ordering
+                .place(&block.id, &page_id, last.as_ref())
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("PublishHere: move {} into {page_id}: {e}", block.id)
+                })?;
+        }
         Ok(())
     }
 

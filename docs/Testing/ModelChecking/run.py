@@ -155,6 +155,9 @@ WORK_RUNTIME = {
         "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "
                                      "comes out of the swap back and is kept in a copy "
                                      "(SWAPBACK2-1634 a)"),
+        "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
+                                 "held foreign block is published into the shared document "
+                                 "(HOLDEXIT1634 a)"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),

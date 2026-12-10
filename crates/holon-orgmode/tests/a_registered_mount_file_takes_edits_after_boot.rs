@@ -526,6 +526,16 @@ fn static_cases() -> Vec<Case> {
                         at: CrashAt::BeforeWrite,
                     },
                 ],
+                // Found by the generator: with every headline deleted, Holon's
+                // content edit makes a new headline.
+                vec![
+                    outside(O::Delete { pick: 0 }, Seen::Watch),
+                    outside(O::Delete { pick: 0 }, Seen::Watch),
+                    Step::HolonCrashed {
+                        edit: Edit::Content { pick: 0 },
+                        at: CrashAt::BeforeWrite,
+                    },
+                ],
                 // Found by the generator: after a refused exchange the save's
                 // pick names another headline in each file.
                 vec![
@@ -1202,6 +1212,7 @@ impl Run {
     async fn holon_crashed(&mut self, i: usize, edit: &Edit, at: CrashAt) -> Result<(), String> {
         self.fs.wrote_file.store(false, Ordering::SeqCst);
         *self.fs.crash.lock().unwrap() = Some(at);
+        let had_headlines = !doc_children(&self.v).is_empty();
         let saved = Arc::new(Mutex::new(None));
         if at == CrashAt::AfterExchangeOfASave {
             let (path, slot) = (self.v.path.clone(), saved.clone());
@@ -1235,7 +1246,7 @@ impl Run {
             Ok((id, _)) if saved_on_ordinary => id,
             Ok(_) => return Err("the write went on after Holon died".to_string()),
             Err(e) if e.contains("[harness] Holon dies here") => match edit {
-                Edit::Content { .. } if !doc_children(&self.v).is_empty() => {
+                Edit::Content { .. } if had_headlines => {
                     doc_children(&self.v)
                         .into_iter()
                         .find(|b| b.content == format!("edit {i}"))
