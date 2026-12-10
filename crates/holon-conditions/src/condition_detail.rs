@@ -15,6 +15,7 @@
 //! belongs in `body`, where it is never truncated.
 
 use crate::condition_bus::ConditionKind;
+use crate::condition_bus::HeldFor;
 use crate::condition_bus::HolonChange;
 use crate::condition_bus::KeptCopy;
 
@@ -110,10 +111,21 @@ impl ConditionKind {
                  kept in Holon and reach your peers; the file keeps what it held"
             )),
 
-            Self::ShareFileHeld { reason } => ConditionDetail::prose(format!(
+            Self::ShareFileHeld {
+                reason,
+                of: HeldFor::NoBase,
+            } => ConditionDetail::prose(format!(
                 "Holon holds the shared page file {subject}: {reason}. Nothing of it reaches \
                  your peers and Holon does not write it until you discard the file's edits or \
                  keep a copy of them"
+            )),
+            Self::ShareFileHeld {
+                reason,
+                of: HeldFor::ForeignId,
+            } => ConditionDetail::prose(format!(
+                "Holon holds the shared page file {subject}: {reason}. Nothing of it reaches \
+                 your peers and Holon does not write it until you publish those blocks here, \
+                 discard the file's edits or keep a copy of them"
             )),
 
             Self::FileCopyKept {

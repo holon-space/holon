@@ -22,6 +22,7 @@ pub use condition_bus::DerivedFieldSeat;
 pub use condition_bus::DroppedPanics;
 pub use condition_bus::EarlierPanic;
 pub use condition_bus::EarlierPanics;
+pub use condition_bus::HeldFor;
 pub use condition_bus::HolonChange;
 pub use condition_bus::IngestRefusals;
 pub use condition_bus::KeptCopy;

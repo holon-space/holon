@@ -779,11 +779,12 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
-    fn share_file_held(&self, path: &Path, reason: &str) {
+    fn share_file_held(&self, path: &Path, reason: &str, of: holon_conditions::HeldFor) {
         self.bus.emit(holon_conditions::Condition {
             subject: file_subject(path),
             reason: holon_conditions::ConditionKind::ShareFileHeld {
                 reason: reason.to_string(),
+                of,
             },
         });
     }

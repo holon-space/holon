@@ -26,7 +26,6 @@ use std::sync::Arc;
 use holon_api::live_data::LiveData;
 use tokio::sync::broadcast;
 
-/// Whether another process still holds a database file.
 /// The text a kept copy of a file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeptCopy {
@@ -37,6 +36,16 @@ pub enum KeptCopy {
     LatestSave,
 }
 
+/// Why a shared page file is held; it decides the exits the user is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldFor {
+    /// Holon holds no Base for the file.
+    NoBase,
+    /// The file declares blocks of another document.
+    ForeignId,
+}
+
+/// Whether another process still holds a database file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatabaseHold {
     Held,
@@ -143,12 +152,14 @@ pub enum ConditionKind {
     /// edits from the peers' operations (`reason`), so nothing of it is read
     /// in and Holon does not write it.
     ///
-    /// All-clear: the user's exit ([`OpId::DiscardFileEdit`] or
-    /// [`OpId::KeepFileCopy`](crate::condition_profile::OpId::KeepFileCopy)),
-    /// or a later read of the file that holds nothing to hold.
+    /// All-clear: the user's exit ([`OpId::DiscardFileEdit`],
+    /// [`OpId::KeepFileCopy`](crate::condition_profile::OpId::KeepFileCopy),
+    /// and for [`HeldFor::ForeignId`]
+    /// [`OpId::PublishHere`](crate::condition_profile::OpId::PublishHere)), or
+    /// a later read of the file that holds nothing to hold.
     ///
     /// [`OpId::DiscardFileEdit`]: crate::condition_profile::OpId::DiscardFileEdit
-    ShareFileHeld { reason: String },
+    ShareFileHeld { reason: String, of: HeldFor },
     /// Holon kept a copy of a text of `subject`, outside the vault, at each
     /// path of `copies`; `of` says which text.
     ///

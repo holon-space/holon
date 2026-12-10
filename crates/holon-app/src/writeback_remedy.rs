@@ -1,8 +1,8 @@
 //! The remedies of the write-back conditions: an emptied vault file
 //! (`AcceptRemoval`, `RewriteFromStore`) and a held share mount file
-//! (`DiscardFileEdit`, `KeepFileCopy`) fire the net's manual transition for
-//! the document. The operation answers `{"accepted": <occurrence>}`;
-//! the outcome follows when the net settles that occurrence.
+//! (`DiscardFileEdit`, `KeepFileCopy`, `PublishHere`) fire the net's manual
+//! transition for the document. The operation answers `{"accepted":
+//! <occurrence>}`; the outcome follows when the net settles that occurrence.
 
 use std::collections::HashMap;
 
@@ -47,6 +47,13 @@ const OPS: [(OpId, &str, &str, &str); 4] = [
         "Keep a copy of my file",
         "Keep the held file's text under .holon/kept/ in the vault, then write the shared page \
          over the file.",
+    ),
+    (
+        OpId::PublishHere,
+        writeback_net::PUBLISH_HERE,
+        "Publish it here",
+        "Read the held file in: the blocks of other pages it holds move into the shared page and \
+         reach every peer.",
     ),
 ];
 
@@ -159,6 +166,7 @@ mod tests {
             OpId::RewriteFromStore,
             OpId::DiscardFileEdit,
             OpId::KeepFileCopy,
+            OpId::PublishHere,
             OpId::CreateDeviceKey,
             OpId::LoadDeviceKey,
         ];
@@ -170,6 +178,7 @@ mod tests {
                 | OpId::RewriteFromStore
                 | OpId::DiscardFileEdit
                 | OpId::KeepFileCopy
+                | OpId::PublishHere
                 | OpId::CreateDeviceKey
                 | OpId::LoadDeviceKey => {}
             }

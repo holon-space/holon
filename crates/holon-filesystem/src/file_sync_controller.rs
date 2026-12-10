@@ -812,6 +812,9 @@ pub struct FileSyncController {
     /// the file holds neither Holon's write nor the base. A share mount
     /// trusts no base for them; an ordinary file takes the base per block.
     unresolved_intent: HashMap<CanonicalPath, String>,
+    /// Mount files whose user chose "publish it here" for this text: its
+    /// foreign ids are read in once, as a move into the shared document.
+    publish_consent: HashMap<CanonicalPath, String>,
 
     /// The bytes Holon last wrote to each file, device-local beside the
     /// projection. Loaded lazily — a base is read only when a file's bytes no
@@ -1283,6 +1286,7 @@ impl FileSyncController {
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
             unresolved_intent: HashMap::new(),
+            publish_consent: HashMap::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
             last_projection_doc: HashMap::new(),
@@ -3948,6 +3952,13 @@ impl FileSyncController {
                         .lock()
                         .expect("quarantine_skip_logged poisoned")
                         .remove(&canonical);
+                    // A held share file that is read in is no longer held.
+                    if let Some(disclosure) = &self.writeback_disclosure {
+                        disclosure.file_condition_cleared(
+                            path,
+                            holon_conditions::ConditionKind::SHARE_FILE_HELD,
+                        );
+                    }
                     info!(
                         "[FileSyncController] write-back quarantine CLEARED for {} (ingest fully \
                          succeeded)",
@@ -3981,7 +3992,14 @@ impl FileSyncController {
                     .and_then(|r| r.reason.downcast_ref::<ShareFileHeld>());
                 if let Some(disclosure) = &self.writeback_disclosure {
                     match held {
-                        Some(held) => disclosure.share_file_held(path, &held.to_string()),
+                        Some(held) => disclosure.share_file_held(
+                            path,
+                            &held.to_string(),
+                            match held.cause {
+                                HeldCause::NoBase => holon_conditions::HeldFor::NoBase,
+                                HeldCause::ForeignId { .. } => holon_conditions::HeldFor::ForeignId,
+                            },
+                        ),
                         None => disclosure.ingest_refused(path, format, &reason),
                     }
                 }
@@ -5430,7 +5448,9 @@ impl FileSyncController {
             .get(canonical)
             .is_some_and(|base| !base.is_empty())
         {
-            return Ok(MountBase::Ingest);
+            return self
+                .foreign_id_gate(path, canonical, page_id, disk_content)
+                .await;
         }
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
@@ -5453,7 +5473,9 @@ impl FileSyncController {
             // The ingest reads this Base again as an ordinary file's, so
             // both take the same merge rule.
             if persisted.is_some_and(|base| !base.is_empty()) {
-                return Ok(MountBase::Ingest);
+                return self
+                    .foreign_id_gate(path, canonical, page_id, disk_content)
+                    .await;
             }
         }
         let rendered = self.render_file_by_doc_id(&page_id, path).await?;
@@ -5471,6 +5493,100 @@ impl FileSyncController {
             }),
         }
         .into())
+    }
+
+    /// The foreign-id rule of a mount file with a Base (HOLD1634 a): a block
+    /// the file declares that the store holds in another document is a move
+    /// into the shared document, which every peer would get. The file is
+    /// held until the user publishes it here or takes another exit.
+    async fn foreign_id_gate(
+        &mut self,
+        path: &Path,
+        canonical: &CanonicalPath,
+        page_id: EntityUri,
+        disk_content: &str,
+    ) -> Result<MountBase> {
+        if self.publish_consent.get(canonical).map(String::as_str) == Some(disk_content) {
+            self.publish_consent.remove(canonical);
+            return Ok(MountBase::Ingest);
+        }
+        let ids = self.foreign_ids(path, &page_id, disk_content).await?;
+        if ids.is_empty() {
+            return Ok(MountBase::Ingest);
+        }
+        Err(AdapterRefusal {
+            path: path.to_path_buf(),
+            format: self.adapter(path)?.format_name(),
+            reason: anyhow::Error::new(ShareFileHeld {
+                page_id,
+                cause: HeldCause::ForeignId { ids },
+            }),
+        }
+        .into())
+    }
+
+    /// The blocks `disk_content` declares that the store holds outside the
+    /// document `page_id`.
+    async fn foreign_ids(
+        &self,
+        path: &Path,
+        page_id: &EntityUri,
+        disk_content: &str,
+    ) -> Result<Vec<EntityUri>> {
+        let parsed = self.adapter(path)?.parse(
+            path,
+            disk_content,
+            &EntityUri::no_parent(),
+            &self.root_dir,
+        )?;
+        let own: HashSet<EntityUri> = self
+            .block_reader
+            .doc_block_topology(page_id)
+            .await
+            .with_context(|| format!("read the blocks of the shared page {page_id}"))?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let unknown: Vec<EntityUri> = parsed
+            .blocks
+            .iter()
+            .map(|b| b.id.clone())
+            .filter(|id| id != page_id && !own.contains(id))
+            .collect();
+        Ok(self
+            .block_reader
+            .get_blocks_authoritative(&unknown)
+            .await
+            .with_context(|| format!("look up the blocks {} declares", path.display()))?
+            .into_iter()
+            .map(|b| b.id)
+            .collect())
+    }
+
+    /// "Publish it here" (HOLDEXIT1634 a): the user consents to the foreign
+    /// ids of the held mount file `path`; its next read takes them in.
+    pub(super) async fn publish_here(&mut self, path: &Path) -> Result<()> {
+        let canonical = CanonicalPath::new(path);
+        anyhow::ensure!(
+            self.quarantined.get(&canonical) == Some(&QuarantineCause::Refused),
+            "PublishHere: {} is not held",
+            path.display()
+        );
+        let disk = self
+            .fs
+            .read_to_string(path)
+            .await
+            .with_context(|| format!("PublishHere: read the held {}", path.display()))?;
+        let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
+            anyhow::bail!("PublishHere: {} is no share mount file", path.display());
+        };
+        anyhow::ensure!(
+            !self.foreign_ids(path, &page_id, &disk).await?.is_empty(),
+            "PublishHere: {} declares no block of another document",
+            path.display()
+        );
+        self.publish_consent.insert(canonical, disk);
+        Ok(())
     }
 
     /// The user's exit from the hold of the share mount file `path`
@@ -5501,6 +5617,7 @@ impl FileSyncController {
         };
         match exit {
             HoldExit::DiscardFileEdit => {}
+            HoldExit::PublishHere => unreachable!("publish_here takes the PublishHere exit"),
             HoldExit::KeepCopy => {
                 let texts: Vec<&str> = std::iter::once(disk.as_str())
                     .chain(left.as_deref().filter(|left| *left != disk))
@@ -11678,6 +11795,9 @@ pub enum HeldCause {
     /// Holon holds no Base for the file and the file differs from the render,
     /// so the user's edit cannot be told from the peers' operations.
     NoBase,
+    /// The file declares blocks `ids` that the store holds in another
+    /// document: reading them in moves them into the shared document.
+    ForeignId { ids: Vec<EntityUri> },
 }
 
 /// The user's exit from a [`ShareFileHeld`] hold.
@@ -11687,6 +11807,9 @@ pub enum HoldExit {
     DiscardFileEdit,
     /// Keep the file's text outside the vault, then write the render over it.
     KeepCopy,
+    /// Read the file in with its foreign ids: they move into the shared
+    /// document ([`HeldCause::ForeignId`] only).
+    PublishHere,
 }
 
 /// A shared page's file is held (HOLD1634 a): nothing of it is ingested and
@@ -11700,7 +11823,18 @@ pub struct ShareFileHeld {
 
 impl std::fmt::Display for ShareFileHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.cause {
+        match &self.cause {
+            HeldCause::ForeignId { ids } => write!(
+                f,
+                "the file of the shared page {} declares blocks of another document ({}); \
+                 reading it in moves them into the shared page, to every peer. Held: publish \
+                 them here, edit the file, or rewrite it from Holon to drop the file's edits",
+                self.page_id,
+                ids.iter()
+                    .map(EntityUri::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             HeldCause::NoBase => write!(
                 f,
                 "the file of the shared page {} differs from the shared document and Holon \

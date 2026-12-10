@@ -59,6 +59,7 @@ pub const REWRITE_FROM_STORE: &str = "RewriteFromStore";
 pub const RESUME_HELD: &str = "ResumeHeld";
 pub const DISCARD_FILE_EDIT: &str = "DiscardFileEdit";
 pub const KEEP_FILE_COPY: &str = "KeepFileCopy";
+pub const PUBLISH_HERE: &str = "PublishHere";
 
 /// `OnDisk.hash` of a file that does not exist.
 pub const ABSENT: &str = "absent";
@@ -234,6 +235,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         )
         .transition(hold_exit(DISCARD_FILE_EDIT))
         .transition(hold_exit(KEEP_FILE_COPY))
+        .transition(hold_exit(PUBLISH_HERE))
 }
 
 fn catch_up(

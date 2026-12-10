@@ -61,6 +61,9 @@ use proptest::prelude::*;
 use crate::org_vault_double;
 
 const HEADLINES: [&str; 2] = ["20260908T090001", "20260908T090002"];
+/// Another page and one of its blocks, whose id a user pastes into the file.
+const OTHER_PAGE: &str = "20260908T095000";
+const FOREIGN_ID: &str = "20260908T095001";
 /// The step index of the write that creates a store-only page's file; drawn
 /// steps take the indices below it.
 const FIRST_WRITE: usize = 7;
@@ -343,6 +346,12 @@ enum Step {
         edit: Edit,
         at: CrashAt,
     },
+    /// The user pastes a headline that carries the id of a block of another
+    /// page, seen by a watcher event or, `at_boot`, by the next boot; then
+    /// takes the paste out again.
+    Foreign {
+        at_boot: bool,
+    },
 }
 
 /// Where the page is when the case starts.
@@ -394,6 +403,7 @@ fn any_case() -> impl Strategy<Value = Case> {
                 1 => (holon.clone(), outside.clone(), prop::option::of(outside))
                     .prop_map(|(edit, save, again)| Step::HolonRaced { edit, save, again }),
                 1 => (holon, crash_at).prop_map(|(edit, at)| Step::HolonCrashed { edit, at }),
+                1 => any::<bool>().prop_map(|at_boot| Step::Foreign { at_boot }),
             ],
             1..6,
         ),
@@ -427,6 +437,16 @@ fn static_cases() -> Vec<Case> {
                 ],
                 // An edit made while Holon is closed.
                 vec![outside(O::Content { pick: 0 }, Seen::Late), Step::Restart],
+                // A foreign id holds the mount file (HOLD1634 a), at runtime
+                // and at boot, also with an unseen edit before it.
+                vec![
+                    Step::Foreign { at_boot: false },
+                    Step::Holon(Edit::Content { pick: 0 }),
+                ],
+                vec![
+                    outside(O::Content { pick: 1 }, Seen::Late),
+                    Step::Foreign { at_boot: true },
+                ],
                 // Found by the generator: an unseen outside edit and a Holon
                 // edit of the same block after a restart race by the 3-way
                 // rule, as on an ordinary file.
@@ -1277,7 +1297,100 @@ impl Run {
                 self.restart(matches!(step, Step::Restart)).await?;
                 self.seen_all()
             }
+            Step::Foreign { at_boot } => self.foreign(i, *at_boot).await,
         }
+    }
+
+    /// A mount file is held (HOLD1634 a): nothing of it is read in, the
+    /// hold names the foreign id and is disclosed, and the foreign block
+    /// stays in its page. An ordinary file reads the paste in as a move. Once
+    /// the paste is out again, the file is read in as before.
+    async fn foreign(&mut self, i: usize, at_boot: bool) -> Result<(), String> {
+        let page = EntityUri::block(OTHER_PAGE);
+        let foreign = EntityUri::block(FOREIGN_ID);
+        if !self.v.store.lock().unwrap().contains_key(&page) {
+            let mut other = Block::new_text(page.clone(), EntityUri::no_parent(), "Other");
+            other.set_page(true);
+            self.v.put(other);
+        }
+        if !self.v.store.lock().unwrap().contains_key(&foreign) {
+            self.v
+                .put(Block::new_text(foreign.clone(), page.clone(), "foreign"));
+        }
+        let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
+        let store = blocks(&self.v);
+        let calls = self.v.disclosures.calls().len();
+        std::fs::write(
+            &self.v.path,
+            format!("{before}* pasted {i}\n:PROPERTIES:\n:ID: {FOREIGN_ID}\n:END:\n"),
+        )
+        .map_err(|e| format!("paste: {e}"))?;
+        let seen = match at_boot {
+            false => self.controller.on_file_changed(&self.v.path).await,
+            true => {
+                self.controller
+                    .stamp_written_hashes()
+                    .await
+                    .map_err(|e| format!("record the written hashes at the stop: {e:#}"))?;
+                self.controller = self
+                    .v
+                    .restart_over(self.fs.clone())
+                    .with_mount_registry(self.mount.clone());
+                self.controller
+                    .initialize()
+                    .await
+                    .map_err(|e| format!("initialize: {e:#}"))?;
+                self.controller.begin_initial_scan();
+                let seen = self.controller.on_file_changed(&self.v.path).await;
+                self.controller
+                    .finish_initial_scan(30_000)
+                    .await
+                    .map_err(|e| format!("finish the scan: {e:#}"))?;
+                seen
+            }
+        };
+        if self.is_mount {
+            let err = match seen {
+                Ok(outcome) => return Err(format!("the foreign id was not held: {outcome:?}")),
+                Err(e) => e,
+            };
+            let held = err
+                .downcast_ref::<holon_filesystem::AdapterRefusal>()
+                .and_then(|r| r.reason.downcast_ref::<holon_filesystem::ShareFileHeld>())
+                .ok_or_else(|| format!("not a hold: {err:#}"))?;
+            if held.cause
+                != (holon_filesystem::HeldCause::ForeignId {
+                    ids: vec![foreign.clone()],
+                })
+            {
+                return Err(format!("the hold names {:?}", held.cause));
+            }
+            if blocks(&self.v) != store {
+                return Err(format!(
+                    "the held file reached the store:\n{:?}\n{store:?}",
+                    blocks(&self.v)
+                ));
+            }
+            let home = self.v.store.lock().unwrap()[&foreign].parent_id.clone();
+            if home != page {
+                return Err(format!("the foreign block left its page for {home}"));
+            }
+            let disclosed = format!("held {} ForeignId", self.v.path.display());
+            if !self.v.disclosures.calls()[calls..]
+                .iter()
+                .any(|c| c.starts_with(&disclosed))
+            {
+                return Err(format!(
+                    "the hold is not disclosed: {:?}",
+                    &self.v.disclosures.calls()[calls..]
+                ));
+            }
+        } else {
+            seen.map_err(|e| format!("the paste: {e:#}"))?;
+        }
+        std::fs::write(&self.v.path, &before).map_err(|e| format!("unpaste: {e}"))?;
+        self.watch().await?;
+        self.seen_all()
     }
 }
 
@@ -1463,6 +1576,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 let transition = match exit {
                     HoldExit::DiscardFileEdit => holon_filesystem::writeback_net::DISCARD_FILE_EDIT,
                     HoldExit::KeepCopy => holon_filesystem::writeback_net::KEEP_FILE_COPY,
+                    HoldExit::PublishHere => unreachable!("not drawn for a hold without a Base"),
                 };
                 net.fire(
                     transition,
@@ -1481,6 +1595,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 assert_eq!(blocks(&v), store, "{exit:?} changed the store");
                 file_matches_store(&v).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
                 match exit {
+                    HoldExit::PublishHere => unreachable!("not drawn for a hold without a Base"),
                     HoldExit::DiscardFileEdit => assert!(kept.is_empty(), "{kept:?}"),
                     HoldExit::KeepCopy => {
                         assert_eq!(kept.len(), 1, "{kept:?}");
@@ -1510,6 +1625,84 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 controller.on_file_changed(&v.path).await.unwrap();
                 holds(&v, &expect).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
             }
+        });
+}
+
+/// "Publish it here" (HOLDEXIT1634 a), fired as the remedy of the hold: the
+/// held mount file is read in with its foreign id, so the pasted block moves
+/// into the shared page, and the hold is lifted.
+///
+/// Example-based: the exit's input is the hold itself, which the harness PBT
+/// above draws (`Step::Foreign`); this test fires the net transition once.
+/// Gate: nextest (holon-orgmode, test binary `main`).
+#[test]
+fn publish_here_moves_the_foreign_block_into_the_shared_page() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async {
+            let v = vault();
+            std::fs::write(&v.path, shared_page_file()).unwrap();
+            let mount = Arc::new(PageMount::default());
+            let mut controller = v.restart().with_mount_registry(mount.clone());
+            boot_scan(&mut controller, &v).await.unwrap();
+            mount.registered.store(true, Ordering::SeqCst);
+            let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
+                .expect("the write-back net loads");
+            controller.stamp_written_hashes().await.unwrap();
+            let mut controller = v
+                .restart()
+                .with_mount_registry(mount.clone())
+                .with_writeback_net(net.clone());
+            boot_scan(&mut controller, &v).await.unwrap();
+            let page = EntityUri::block(OTHER_PAGE);
+            let foreign = EntityUri::block(FOREIGN_ID);
+            let mut other = Block::new_text(page.clone(), EntityUri::no_parent(), "Other");
+            other.set_page(true);
+            v.put(other);
+            v.put(Block::new_text(foreign.clone(), page.clone(), "foreign"));
+            let disk = std::fs::read_to_string(&v.path).unwrap();
+            std::fs::write(
+                &v.path,
+                format!("{disk}* pasted\n:PROPERTIES:\n:ID: {FOREIGN_ID}\n:END:\n"),
+            )
+            .unwrap();
+            controller
+                .on_file_changed(&v.path)
+                .await
+                .expect_err("a foreign id is held");
+            controller.drive_writeback_net().await.unwrap();
+            assert_eq!(v.store.lock().unwrap()[&foreign].parent_id, page);
+            net.fire(
+                holon_filesystem::writeback_net::PUBLISH_HERE,
+                EntityUri::block(DOC_ID).as_str(),
+                holon_net::exec::OccurrenceId::caller("publish"),
+            )
+            .unwrap_or_else(|e| panic!("the publish remedy does not fire: {e}"));
+            controller.drive_writeback_net().await.unwrap();
+            let moved = v.store.lock().unwrap()[&foreign].clone();
+            assert_eq!(
+                (moved.parent_id, moved.content.as_str()),
+                (EntityUri::block(DOC_ID), "pasted"),
+                "the pasted block is not in the shared page: {:?}",
+                v.disclosures.calls()
+            );
+            file_matches_store(&v).unwrap();
+            assert!(
+                v.disclosures.calls().iter().any(|c| *c
+                    == format!(
+                        "cleared {} {}",
+                        v.path.display(),
+                        holon_conditions::ConditionKind::SHARE_FILE_HELD
+                    )),
+                "publishing lifts the hold condition: {:?}",
+                v.disclosures.calls()
+            );
+            // The block now belongs here: the next outside edit is read in.
+            let expect = edit_outside(&v.path, 3, &OutsideEdit::Content { pick: 0 }).unwrap();
+            controller.on_file_changed(&v.path).await.unwrap();
+            holds(&v, &expect).unwrap();
         });
 }
 

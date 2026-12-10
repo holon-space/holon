@@ -268,6 +268,7 @@ impl FileSyncController {
                 self.exit_hold_effect(&request.subject, &doc, super::HoldExit::KeepCopy)
                     .await
             }
+            wn::PUBLISH_HERE => self.publish_here_effect(&request.subject, &doc).await,
             other => panic!("the write-back net has no effect for {other}"),
         }
     }
@@ -840,11 +841,37 @@ impl FileSyncController {
             }
             Err(e) => {
                 if let Some(disclosure) = &self.writeback_disclosure {
-                    disclosure.share_file_held(&home, &format!("{exit:?} failed: {e:#}"));
+                    // The re-read below raises the hold again with its own
+                    // cause.
+                    disclosure.share_file_held(
+                        &home,
+                        &format!("{exit:?} failed: {e:#}"),
+                        holon_conditions::HeldFor::NoBase,
+                    );
                 }
                 EffectResult::Done(vec![self.disk_changed(subject)])
             }
         }
+    }
+
+    /// "Publish it here": the consent stands for the file's current text, and
+    /// the re-read of the file takes its foreign ids in.
+    async fn publish_here_effect(&mut self, subject: &Subject, doc: &EntityUri) -> EffectResult {
+        let home = match self.net_home(doc).await {
+            Ok(Some(home)) => home.as_path_buf().clone(),
+            Ok(None) => panic!("PublishHere: the held {doc} names no file"),
+            Err(e) => return EffectResult::Failed(Cause::definite(format!("PublishHere: {e:#}"))),
+        };
+        if let Err(e) = self.publish_here(&home).await {
+            if let Some(disclosure) = &self.writeback_disclosure {
+                disclosure.share_file_held(
+                    &home,
+                    &format!("PublishHere failed: {e:#}"),
+                    holon_conditions::HeldFor::ForeignId,
+                );
+            }
+        }
+        EffectResult::Done(vec![self.disk_changed(subject)])
     }
 
     /// Writes the store's render of `doc` over its file; the hash written.

@@ -70,6 +70,8 @@ pub enum OpId {
     DiscardFileEdit,
     /// Takes the held file's document as `doc`.
     KeepFileCopy,
+    /// Takes the held file's document as `doc`.
+    PublishHere,
     /// Replaces an unreadable device key; only the user's own gesture fires it.
     CreateDeviceKey,
     LoadDeviceKey,
@@ -83,7 +85,8 @@ impl OpId {
             Self::AcceptRemoval
             | Self::RewriteFromStore
             | Self::DiscardFileEdit
-            | Self::KeepFileCopy => "writeback",
+            | Self::KeepFileCopy
+            | Self::PublishHere => "writeback",
         }
     }
 
@@ -95,6 +98,7 @@ impl OpId {
             Self::RewriteFromStore => "rewrite_from_store",
             Self::DiscardFileEdit => "discard_file_edit",
             Self::KeepFileCopy => "keep_file_copy",
+            Self::PublishHere => "publish_here",
             Self::CreateDeviceKey => "create_device_key",
             Self::LoadDeviceKey => "load_device_key",
         }
@@ -428,6 +432,19 @@ const SHARE_FILE_HELD: ConditionProfile = ConditionProfile::new(
     ConditionPlacement::Toast,
     AllClear::RemedyApplied,
     &[
+        RemedySlot::Retry(OpId::DiscardFileEdit),
+        RemedySlot::Retry(OpId::KeepFileCopy),
+    ],
+);
+
+const SHARE_FILE_HELD_FOREIGN_ID: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Shared page file holds blocks of another page",
+    icons::BLOCKED,
+    ConditionPlacement::Toast,
+    AllClear::RemedyApplied,
+    &[
+        RemedySlot::Retry(OpId::PublishHere),
         RemedySlot::Retry(OpId::DiscardFileEdit),
         RemedySlot::Retry(OpId::KeepFileCopy),
     ],
@@ -1187,7 +1204,14 @@ impl ConditionKind {
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
-            Self::ShareFileHeld { .. } => SHARE_FILE_HELD,
+            Self::ShareFileHeld {
+                of: crate::HeldFor::NoBase,
+                ..
+            } => SHARE_FILE_HELD,
+            Self::ShareFileHeld {
+                of: crate::HeldFor::ForeignId,
+                ..
+            } => SHARE_FILE_HELD_FOREIGN_ID,
             Self::FileCopyKept { .. } => FILE_COPY_KEPT,
             Self::SharedSubtreeNotMaterialized { .. } => SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::EditRefusedReadOnlyFormat { .. } => EDIT_REFUSED_READ_ONLY_FORMAT,
