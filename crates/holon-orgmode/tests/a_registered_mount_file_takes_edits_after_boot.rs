@@ -650,6 +650,19 @@ fn static_cases() -> Vec<Case> {
                         again: None,
                     },
                 ],
+                // Found by the generator (c1634.nextest.20261210T141557Z):
+                // the file wins Holon's edit of the block the user changed
+                // unseen, and the user's id-less headline still owes a write,
+                // so the crash fires after the store took the file's text.
+                vec![
+                    outside(O::Delete { pick: 0 }, Seen::Watch),
+                    outside(O::Content { pick: 0 }, Seen::Late),
+                    outside(O::Move { pick: 0 }, Seen::Late),
+                    Step::HolonCrashed {
+                        edit: Edit::Content { pick: 0 },
+                        at: CrashAt::BeforeWrite,
+                    },
+                ],
                 // Found by the generator: the user deletes Holon's new
                 // headline, then Holon crashes. The written bytes must be the
                 // base the boot diffs the file against (CRASHBASE1634 a).
@@ -1312,7 +1325,13 @@ impl Run {
     async fn holon_crashed(&mut self, i: usize, edit: &Edit, at: CrashAt) -> Result<(), String> {
         self.fs.wrote_file.store(false, Ordering::SeqCst);
         *self.fs.crash.lock().unwrap() = Some(at);
-        let had_headlines = !doc_children(&self.v).is_empty();
+        let children = doc_children(&self.v);
+        let target = match edit {
+            Edit::Content { pick } if !children.is_empty() => {
+                Some(children[pick % children.len()].id.clone())
+            }
+            _ => None,
+        };
         let saved = Arc::new(Mutex::new(None));
         if at == CrashAt::AfterExchangeOfASave {
             let (path, slot) = (self.v.path.clone(), saved.clone());
@@ -1342,21 +1361,40 @@ impl Run {
                 return Err(format!("the write never reached {at:?}: {applied:?}"));
             }
         }
-        let id = match applied {
-            Ok((id, _)) if saved_on_ordinary => id,
-            Ok(_) => return Err("the write went on after Holon died".to_string()),
-            Err(e) if e.contains("[harness] Holon dies here") => match edit {
-                Edit::Content { .. } if had_headlines => {
-                    doc_children(&self.v)
+        let id =
+            match applied {
+                Ok((id, _)) if saved_on_ordinary => id,
+                Ok(_) => return Err("the write went on after Holon died".to_string()),
+                Err(e) if e.contains("[harness] Holon dies here") => match target {
+                    // The file wins Holon's edit of a block the user changed
+                    // unseen, and the write that dies is still owed for another
+                    // part of the file: the store holds the user's edit of it.
+                    Some(id) if self.unseen.iter().any(|e| e.block() == Some(&id)) => {
+                        let (won, rest) = std::mem::take(&mut self.unseen)
+                            .into_iter()
+                            .partition::<Vec<_>, _>(|e| e.block() == Some(&id));
+                        self.unseen = rest;
+                        won.iter().try_for_each(|e| holds(&self.v, e))?;
+                        self.stalls_from = self.v.disclosures.calls().len();
+                        self.restart(false).await?;
+                        return self.seen_all();
+                    }
+                    Some(id) => doc_children(&self.v)
                         .into_iter()
-                        .find(|b| b.content == format!("edit {i}"))
-                        .ok_or("the store lost Holon's edit")?
-                        .id
-                }
-                _ => holon_headline_id(i),
-            },
-            Err(e) => return Err(e),
-        };
+                        .find(|b| b.id == id && b.content == format!("edit {i}"))
+                        .ok_or_else(|| {
+                            format!(
+                                "the store lost Holon's edit; store {:?}; unseen {:?}; disk {:?}",
+                                blocks(&self.v),
+                                self.unseen,
+                                std::fs::read_to_string(&self.v.path)
+                            )
+                        })?
+                        .id,
+                    None => holon_headline_id(i),
+                },
+                Err(e) => return Err(e),
+            };
         self.stalls_from = self.v.disclosures.calls().len();
         let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
         self.unseen.retain(|e| e.block() != Some(&id));
