@@ -779,6 +779,24 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn share_file_held(&self, path: &Path, reason: &str) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(path),
+            reason: holon_conditions::ConditionKind::ShareFileHeld {
+                reason: reason.to_string(),
+            },
+        });
+    }
+
+    fn file_copy_kept(&self, path: &Path, copies: &[std::path::PathBuf]) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(path),
+            reason: holon_conditions::ConditionKind::FileCopyKept {
+                copies: copies.iter().map(|c| c.display().to_string()).collect(),
+            },
+        });
+    }
+
     fn file_condition_cleared(&self, path: &Path, kind: &'static str) {
         self.bus.clear(&holon_conditions::ConditionKey {
             subject: file_subject(path),

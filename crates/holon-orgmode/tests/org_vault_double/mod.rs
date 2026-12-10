@@ -350,6 +350,18 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("swap refused {}: {cause}", path.display()));
     }
+    fn share_file_held(&self, path: &std::path::Path, reason: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("held {}: {reason}", path.display()));
+    }
+    fn file_copy_kept(&self, path: &std::path::Path, copies: &[std::path::PathBuf]) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("copy kept {}: {copies:?}", path.display()));
+    }
     fn file_condition_cleared(&self, path: &std::path::Path, kind: &'static str) {
         self.0
             .lock()

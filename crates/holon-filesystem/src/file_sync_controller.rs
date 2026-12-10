@@ -3976,8 +3976,14 @@ impl FileSyncController {
                     .expect("the ingest that just refused this file resolved an adapter for it")
                     .format_name();
                 let reason = format!("{e:#}");
+                let held = e
+                    .downcast_ref::<AdapterRefusal>()
+                    .and_then(|r| r.reason.downcast_ref::<ShareFileHeld>());
                 if let Some(disclosure) = &self.writeback_disclosure {
-                    disclosure.ingest_refused(path, format, &reason);
+                    match held {
+                        Some(held) => disclosure.share_file_held(path, &held.to_string()),
+                        None => disclosure.ingest_refused(path, format, &reason),
+                    }
                 }
                 if let Err(record) = self.record_refusal(path, format, reason).await {
                     return Err(
@@ -5465,6 +5471,124 @@ impl FileSyncController {
             }),
         }
         .into())
+    }
+
+    /// The user's exit from the hold of the share mount file `path`
+    /// (HOLDEXIT1634 a): Holon writes the render over the file and drops a
+    /// temp file a crashed exchange left. `KeepCopy` first keeps both texts
+    /// outside the vault; the copies are returned.
+    pub async fn resolve_hold(&mut self, path: &Path, exit: HoldExit) -> Result<Vec<PathBuf>> {
+        let canonical = CanonicalPath::new(path);
+        anyhow::ensure!(
+            self.quarantined.get(&canonical) == Some(&QuarantineCause::Refused),
+            "{exit:?}: {} is not held",
+            path.display()
+        );
+        let disk = self
+            .fs
+            .read_to_string(path)
+            .await
+            .with_context(|| format!("{exit:?}: read the held {}", path.display()))?;
+        let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
+            anyhow::bail!("{exit:?}: {} is no share mount file", path.display());
+        };
+        let tmp = crate::fs_port::swap_temp_path(path)?;
+        let left = match self.fs.exists(&tmp) {
+            true => Some(self.fs.read_to_string(&tmp).await.with_context(|| {
+                format!("{exit:?}: read the exchange temp file {}", tmp.display())
+            })?),
+            false => None,
+        };
+        let kept = match exit {
+            HoldExit::DiscardFileEdit => Vec::new(),
+            HoldExit::KeepCopy => {
+                let texts: Vec<&str> = std::iter::once(disk.as_str())
+                    .chain(left.as_deref().filter(|left| *left != disk))
+                    .collect();
+                self.keep_copy(path, &texts).await?
+            }
+        };
+        if left.is_some() {
+            self.fs.remove(&tmp).await.with_context(|| {
+                format!("{exit:?}: remove the exchange temp file {}", tmp.display())
+            })?;
+        }
+        if self.unresolved_intent.remove(&canonical).is_some() {
+            let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+                format!(
+                    "{} is outside the vault {}",
+                    path.display(),
+                    self.root_dir.display()
+                )
+            })?;
+            self.base_sidecars
+                .drop_intent(&EntityUri::file(&rel_path.to_string_lossy()))
+                .await
+                .with_context(|| format!("{exit:?}: drop the open Intent of {}", path.display()))?;
+        }
+        self.rewrite_doc(&page_id)
+            .await
+            .with_context(|| format!("{exit:?}: write the render over {}", path.display()))?;
+        self.quarantined.remove(&canonical);
+        self.quarantine_skip_logged
+            .lock()
+            .expect("quarantine_skip_logged poisoned")
+            .remove(&canonical);
+        self.clear_recorded_refusal(path).await?;
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure
+                .file_condition_cleared(path, holon_conditions::ConditionKind::SHARE_FILE_HELD);
+        }
+        self.sync_base_at(&canonical);
+        Ok(kept)
+    }
+
+    /// Keep each of `texts`, which Holon replaces in `path`, as a copy
+    /// outside the vault (under `.holon/kept/`, which no scan reads), and
+    /// disclose the copies.
+    pub(crate) async fn keep_copy(&mut self, path: &Path, texts: &[&str]) -> Result<Vec<PathBuf>> {
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let at = self.root_dir.join(".holon").join("kept").join(rel_path);
+        let dir = at.parent().expect("a vault file has a parent directory");
+        self.fs
+            .create_dir_all(dir)
+            .await
+            .with_context(|| format!("create {} for a kept copy", dir.display()))?;
+        let millis = self.clock.now_millis();
+        let mut copies: Vec<PathBuf> = Vec::new();
+        for text in texts {
+            let copy = (0..holon_core::conflict_copy::SEQ_COUNT)
+                .map(|seq| holon_core::conflict_copy::path_for(&at, millis, seq))
+                .find(|c| !self.fs.exists(c) && !copies.contains(c))
+                .with_context(|| {
+                    format!(
+                        "every kept-copy name of {} for this second is taken, so Holon does not \
+                         replace its text",
+                        path.display()
+                    )
+                })?;
+            self.fs
+                .write(&copy, text.as_bytes())
+                .await
+                .with_context(|| {
+                    format!(
+                        "keep the text Holon replaces in {} at {}",
+                        path.display(),
+                        copy.display()
+                    )
+                })?;
+            copies.push(copy);
+        }
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.file_copy_kept(path, &copies);
+        }
+        Ok(copies)
     }
 
     /// Echo suppression: if disk content matches last_projection, skip.
@@ -11545,9 +11669,18 @@ pub enum HeldCause {
     NoBase,
 }
 
+/// The user's exit from a [`ShareFileHeld`] hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldExit {
+    /// Write the render over the file; its edits are gone.
+    DiscardFileEdit,
+    /// Keep the file's text outside the vault, then write the render over it.
+    KeepCopy,
+}
+
 /// A shared page's file is held (HOLD1634 a): nothing of it is ingested and
-/// Holon does not write it until the file changes or the user rewrites it
-/// from Holon. Carried as the reason of an [`AdapterRefusal`].
+/// Holon does not write it until the file changes or the user takes a
+/// [`HoldExit`]. Carried as the reason of an [`AdapterRefusal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareFileHeld {
     pub page_id: EntityUri,

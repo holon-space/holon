@@ -714,6 +714,18 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn crash_write_ambiguous(&self, _path: &Path, _blocks: &[EntityUri]) {}
 
+    /// Signal that Holon holds the share mount file `path` (`reason`) until
+    /// the user's exit. Keyed by `path`.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn share_file_held(&self, _path: &Path, _reason: &str) {}
+
+    /// Signal that Holon replaced the text of `path` and kept what it held at
+    /// `copies`, outside the vault. Keyed by `path`; holds for the session.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn file_copy_kept(&self, _path: &Path, _copies: &[std::path::PathBuf]) {}
+
     /// All-clear for the condition `kind` of `path`.
     // ALLOW(unused_param): trait default; the names document the override's
     // contract.

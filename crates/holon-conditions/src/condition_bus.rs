@@ -129,6 +129,22 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process; the user checks the named blocks.
     CrashWriteAmbiguous { blocks: Vec<String> },
+    /// Holon holds the shared page file `subject`: it cannot tell the file's
+    /// edits from the peers' operations (`reason`), so nothing of it is read
+    /// in and Holon does not write it.
+    ///
+    /// All-clear: the user's exit ([`OpId::DiscardFileEdit`] or
+    /// [`OpId::KeepFileCopy`](crate::condition_profile::OpId::KeepFileCopy)),
+    /// or a later read of the file that holds nothing to hold.
+    ///
+    /// [`OpId::DiscardFileEdit`]: crate::condition_profile::OpId::DiscardFileEdit
+    ShareFileHeld { reason: String },
+    /// Holon kept a copy of the text of `subject` it replaced, outside the
+    /// vault, at each path of `copies`.
+    ///
+    /// All-clear: none in this process; the copies stay until the user
+    /// removes them.
+    FileCopyKept { copies: Vec<String> },
     /// A block inside a shared subtree was edited, but its content could NOT be
     /// materialized to a dedicated on-disk org file (the mount is not yet a
     /// page-file, so the write-back layer cannot resolve a path). The edit is
@@ -916,6 +932,8 @@ impl ConditionKind {
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
     pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
     pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
+    pub const SHARE_FILE_HELD: &'static str = "share-file-held";
+    pub const FILE_COPY_KEPT: &'static str = "file-copy-kept";
     pub const WRITEBACK_DEGRADED: &'static str = "writeback-degraded";
     pub const WRITEBACK_LOSSY: &'static str = "writeback-lossy";
     pub const EDIT_REFUSED_READ_ONLY_FORMAT: &'static str = "edit-refused-read-only-format";
@@ -1018,6 +1036,8 @@ impl ConditionKind {
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
             Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
+            Self::ShareFileHeld { .. } => Self::SHARE_FILE_HELD,
+            Self::FileCopyKept { .. } => Self::FILE_COPY_KEPT,
             Self::SharedSubtreeNotMaterialized { .. } => Self::SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::WritebackDegraded(_) => Self::WRITEBACK_DEGRADED,
             Self::WritebackLossy { .. } => Self::WRITEBACK_LOSSY,

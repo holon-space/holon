@@ -42,6 +42,7 @@ use holon_api::entity_uri::EntityUri;
 use holon_core::FileFormatAdapter;
 use holon_filesystem::BlockDelta;
 use holon_filesystem::FileSyncController;
+use holon_filesystem::HoldExit;
 use holon_filesystem::IngestOutcome;
 use holon_filesystem::MountRegistry;
 use holon_filesystem::RealFileSystem;
@@ -1263,7 +1264,9 @@ fn a_registered_mount_file_takes_edits_after_boot() {
 /// A vault from before #1634: the mount file has no `file` row and no
 /// persisted Base. Its boot adopts a file that equals the render as the Base
 /// (ADOPTBASE1634 a) and holds any other file: nothing of it is ingested, the
-/// hold is disclosed, and Holon does not write over it.
+/// hold is disclosed, and Holon does not write over it. Each exit of the
+/// hold (HOLDEXIT1634 a) writes the render over the file and lifts the hold;
+/// "keep a copy" first keeps the file's text outside the vault.
 ///
 /// Example-based: the input is one stored-format fixture (a vault the base
 /// version left), not an input space; the PBT above draws every edit once a
@@ -1276,7 +1279,12 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
         .build()
         .expect("tokio runtime")
         .block_on(async {
-            for edited in [false, true] {
+            for exit in [
+                None,
+                Some(HoldExit::DiscardFileEdit),
+                Some(HoldExit::KeepCopy),
+            ] {
+                let edited = exit.is_some();
                 let v = vault();
                 std::fs::write(&v.path, shared_page_file()).unwrap();
                 let mount = Arc::new(PageMount::default());
@@ -1307,10 +1315,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 if !edited {
                     assert_eq!(scanned.unwrap(), IngestOutcome::Ingested);
                     assert!(
-                        !v.disclosures
-                            .calls()
-                            .iter()
-                            .any(|c| c.starts_with("refused ")),
+                        !v.disclosures.calls().iter().any(|c| c.starts_with("held ")),
                         "an equal file is adopted without a hold: {:?}",
                         v.disclosures.calls()
                     );
@@ -1331,7 +1336,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                     v.disclosures
                         .calls()
                         .iter()
-                        .any(|c| c.starts_with(&format!("refused {}", v.path.display()))),
+                        .any(|c| c.starts_with(&format!("held {}", v.path.display()))),
                     "the hold is disclosed: {:?}",
                     v.disclosures.calls()
                 );
@@ -1344,6 +1349,44 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                     disk,
                     "Holon wrote over the held file"
                 );
+                let exit = exit.expect("an edited file is held");
+                let store = blocks(&v);
+                let kept = controller
+                    .resolve_hold(&v.path, exit)
+                    .await
+                    .unwrap_or_else(|e| panic!("{exit:?}: {e:#}"));
+                assert_eq!(blocks(&v), store, "{exit:?} changed the store");
+                file_matches_store(&v).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
+                let kept_dir = v.path.parent().unwrap().join(".holon").join("kept");
+                match exit {
+                    HoldExit::DiscardFileEdit => assert!(kept.is_empty(), "{kept:?}"),
+                    HoldExit::KeepCopy => {
+                        assert_eq!(kept.len(), 1, "{kept:?}");
+                        assert!(kept[0].starts_with(&kept_dir), "{kept:?}");
+                        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), disk);
+                        assert!(
+                            v.disclosures.calls().iter().any(|c| c
+                                .starts_with(&format!("copy kept {}", v.path.display()))
+                                && c.contains(&kept[0].display().to_string())),
+                            "the kept copy is disclosed: {:?}",
+                            v.disclosures.calls()
+                        );
+                    }
+                }
+                assert!(
+                    v.disclosures.calls().iter().any(|c| *c
+                        == format!(
+                            "cleared {} {}",
+                            v.path.display(),
+                            holon_conditions::ConditionKind::SHARE_FILE_HELD
+                        )),
+                    "{exit:?} lifts the hold condition: {:?}",
+                    v.disclosures.calls()
+                );
+                // The file has a Base again: the next outside edit is read in.
+                let expect = edit_outside(&v.path, 3, &OutsideEdit::Content { pick: 2 }).unwrap();
+                controller.on_file_changed(&v.path).await.unwrap();
+                holds(&v, &expect).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
             }
         });
 }
@@ -1443,7 +1486,7 @@ async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String>
             .map(|b| b.content)
     };
     if is_mount {
-        let refused = format!("refused {}", r.v.path.display());
+        let refused = format!("held {}", r.v.path.display());
         return match r.v.disclosures.calls()[calls..]
             .iter()
             .any(|c| c.starts_with(&refused))

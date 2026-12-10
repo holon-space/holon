@@ -66,6 +66,10 @@ pub enum OpId {
     AcceptRemoval,
     /// Takes the document as `doc`.
     RewriteFromStore,
+    /// Takes the held file's document as `doc`.
+    DiscardFileEdit,
+    /// Takes the held file's document as `doc`.
+    KeepFileCopy,
     /// Replaces an unreadable device key; only the user's own gesture fires it.
     CreateDeviceKey,
     LoadDeviceKey,
@@ -76,7 +80,10 @@ impl OpId {
         match self {
             Self::PairRetryReimport | Self::CreateDeviceKey | Self::LoadDeviceKey => "device",
             Self::DropRefusedTypeTable => "type_table",
-            Self::AcceptRemoval | Self::RewriteFromStore => "writeback",
+            Self::AcceptRemoval
+            | Self::RewriteFromStore
+            | Self::DiscardFileEdit
+            | Self::KeepFileCopy => "writeback",
         }
     }
 
@@ -86,6 +93,8 @@ impl OpId {
             Self::DropRefusedTypeTable => "drop_refused_table",
             Self::AcceptRemoval => "accept_removal",
             Self::RewriteFromStore => "rewrite_from_store",
+            Self::DiscardFileEdit => "discard_file_edit",
+            Self::KeepFileCopy => "keep_file_copy",
             Self::CreateDeviceKey => "create_device_key",
             Self::LoadDeviceKey => "load_device_key",
         }
@@ -406,6 +415,27 @@ const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
 const CRASH_WRITE_AMBIGUOUS: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Check blocks an interrupted write touched",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::UntilRestart,
+    &[],
+);
+
+const SHARE_FILE_HELD: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Shared page file held",
+    icons::BLOCKED,
+    ConditionPlacement::Toast,
+    AllClear::RemedyApplied,
+    &[
+        RemedySlot::Retry(OpId::DiscardFileEdit),
+        RemedySlot::Retry(OpId::KeepFileCopy),
+    ],
+);
+
+const FILE_COPY_KEPT: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "A copy of a file's text was kept",
     icons::WARN,
     ConditionPlacement::Toast,
     AllClear::UntilRestart,
@@ -1157,6 +1187,8 @@ impl ConditionKind {
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
+            Self::ShareFileHeld { .. } => SHARE_FILE_HELD,
+            Self::FileCopyKept { .. } => FILE_COPY_KEPT,
             Self::SharedSubtreeNotMaterialized { .. } => SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::EditRefusedReadOnlyFormat { .. } => EDIT_REFUSED_READ_ONLY_FORMAT,
             Self::EditRefusedByShape { .. } => EDIT_REFUSED_BY_SHAPE,

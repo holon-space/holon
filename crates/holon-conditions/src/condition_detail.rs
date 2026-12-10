@@ -109,6 +109,17 @@ impl ConditionKind {
                  kept in Holon and reach your peers; the file keeps what it held"
             )),
 
+            Self::ShareFileHeld { reason } => ConditionDetail::prose(format!(
+                "Holon holds the shared page file {subject}: {reason}. Nothing of it reaches \
+                 your peers and Holon does not write it until you discard the file's edits or \
+                 keep a copy of them"
+            )),
+
+            Self::FileCopyKept { copies } => ConditionDetail::prose(format!(
+                "Holon replaced the text of {subject} and kept a copy of what it held at {}",
+                copies.join(", ")
+            )),
+
             Self::CrashWriteAmbiguous { blocks } => ConditionDetail::prose(format!(
                 "Holon stopped while it wrote {subject}, and the blocks {} changed since. Holon \
                  cannot tell whether its write landed, so it read your text of them in against \

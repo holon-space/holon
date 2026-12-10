@@ -800,7 +800,7 @@ impl FileSyncController {
     }
 
     /// Writes the store's render of `doc` over its file; the hash written.
-    async fn rewrite_doc(&mut self, doc: &EntityUri) -> Result<String> {
+    pub(super) async fn rewrite_doc(&mut self, doc: &EntityUri) -> Result<String> {
         let vault_path = self
             .doc_id_to_path(doc, PathIntent::WriteOwnFile)
             .await?
