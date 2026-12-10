@@ -27,7 +27,8 @@
 (* ingest holds them (HOLD1634 a) until the user publishes them here: a   *)
 (* block the source document no longer holds (`cut`) moves into the      *)
 (* shared document; any other is published as a copy with a fresh id,    *)
-(* which Holon writes into the file (FOREIGN1634).                        *)
+(* which Holon writes into the file (FOREIGN1634). A cut that Holon read  *)
+(* in from the source belongs to no document: the paste is read in.      *)
 (* Not modelled: deletes and moves (users only add), several files.       *)
 (***************************************************************************)
 EXTENDS Naturals
@@ -58,7 +59,7 @@ VARIABLES
     kept,       \* the edits kept in a copy outside the vault
     swapKept,   \* a swap back kept a newer save in a copy
     discarded,  \* the edits the user chose to discard
-    cut,        \* the foreign blocks the user cut from their source document
+    cut,        \* per foreign block: "kept" in its source, "cut" from it, the cut "read" in
     badIngest,  \* an ingest ran without a Base
     crashes
 
@@ -75,8 +76,11 @@ Copies == {Copy(f) : f \in Foreign}
 \* The edits a set of texts carries: a copy carries the paste it was made of.
 Carried(S) == S \cup {f \in Foreign : Copy(f) \in S}
 
-\* The text pastes a block of another document since the Base.
-HasForeign(text) == ((text \ base) \cap Foreign) \ doc # {}
+\* The foreign blocks the text pasted since the Base.
+Pasted(text) == ((text \ base) \cap Foreign) \ doc
+
+\* The text pastes a block that another document holds.
+HasForeign(text) == \E f \in Pasted(text) : cut[f] # "read"
 
 \* Read `from` in: the delta against the Base goes to the shared document as
 \* block operations.
@@ -105,7 +109,7 @@ Init ==
     /\ kept = {}
     /\ swapKept = FALSE
     /\ discarded = {}
-    /\ cut = {}
+    /\ cut = [f \in Foreign |-> "kept"]
     /\ badIngest = FALSE
     /\ crashes = 0
 
@@ -121,8 +125,21 @@ UserEdit ==
 
 \* A user cuts a foreign block from its source document, at any time.
 SourceCut ==
-    \E f \in Foreign \ cut:
-        /\ cut' = cut \cup {f}
+    \E f \in Foreign:
+        /\ cut[f] = "kept"
+        /\ cut' = [cut EXCEPT ![f] = "cut"]
+        /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
+        /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, badIngest, crashes>>
+
+\* Holon reads the source's cut in, before or after the paste: the block then
+\* belongs to no document.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:publish_here
+\* (a paste no document holds is left to the re-read).
+SourceRead ==
+    \E f \in Foreign:
+        /\ cut[f] = "cut"
+        /\ f \notin doc
+        /\ cut' = [cut EXCEPT ![f] = "read"]
         /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
         /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, badIngest, crashes>>
 
@@ -348,13 +365,13 @@ KeepCopy ==
 \* "Publish it here" (HOLDEXIT1634 a, FOREIGN1634): a cut block moves into
 \* the shared document; any other foreign block is renamed to a fresh id in
 \* the file, its source keeps it. The Base stays: the watcher reads the file
-\* in as an ordinary edit.
+\* in as an ordinary edit, and so a paste whose cut was read in.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:publish_here
 PublishHere ==
-    /\ held /\ hasBase /\ ~intentOpen /\ ~tmpPresent /\ HasForeign(disk)
-    /\ LET foreign == ((disk \ base) \cap Foreign) \ doc
-           copied == foreign \ cut
-       IN /\ doc' = doc \cup (foreign \cap cut)
+    /\ held /\ hasBase /\ ~intentOpen /\ ~tmpPresent /\ Pasted(disk) # {}
+    /\ LET moved == {f \in Pasted(disk) : cut[f] = "cut"}
+           copied == {f \in Pasted(disk) : cut[f] = "kept"}
+       IN /\ doc' = doc \cup moved
           /\ disk' = (disk \ copied) \cup {Copy(f) : f \in copied}
     /\ held' = FALSE
     /\ mode' = "run"
@@ -369,7 +386,7 @@ Quiescent ==
 
 Done == Quiescent /\ UNCHANGED vars
 
-Next == UserEdit \/ SourceCut \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit \/ SwapBack
+Next == UserEdit \/ SourceCut \/ SourceRead \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit \/ SwapBack
         \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ PublishHere
         \/ Done
 
@@ -381,6 +398,7 @@ TypeOK ==
     /\ intent \subseteq U \cup P \cup Copies /\ tmp \subseteq U \cup P \cup Copies
     /\ pc \in {"idle", "rendered", "compared", "swapped"}
     /\ mode \in {"boot", "run"}
+    /\ cut \in [Foreign -> {"kept", "cut", "read"}]
 
 \* Every edit a user made is in the shared document, in the file, in the temp
 \* file, in a copy the user kept, or discarded by the user's choice.
@@ -411,6 +429,10 @@ NeverForeignIngested == ingested \cap Foreign = {}
 
 \* Witness of NoUserEditLost and PublishHere: a copy is read in.
 NeverCopyIngested == ingested \cap Copies = {}
+
+\* Witness of PublishHere: the user publishes a paste whose cut Holon read in.
+NeverPublishedAfterSourceRead ==
+    [][~(PublishHere /\ \E f \in Pasted(disk) : cut[f] = "read")]_vars
 
 \* Witness of the swap back: a second save lands during the swap back.
 NeverSavedDuringSwapBack == ~swapKept

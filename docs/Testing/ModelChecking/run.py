@@ -161,6 +161,8 @@ WORK_RUNTIME = {
         "NeverCopyIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
                               "held foreign block is published as a copy with a fresh id "
                               "(FOREIGN1634)"),
+        "NeverPublishedAfterSourceRead": ("PROPERTY", True, "witness of PublishHere: the source's "
+                                          "cut is read in before the publish (FOREIGN1634)"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),

@@ -3978,6 +3978,11 @@ impl FileSyncController {
                         record.context(format!("record the refusal of {}: {e:#}", path.display()))
                     );
                 }
+                // The held page is homed at its file, so the write-back net
+                // takes the file and holds it: every exit of the hold can fire.
+                if let Some(page) = held.map(|h| h.page_id.clone()) {
+                    self.note_doc_home(&page, path, HomeMembership::Untouched)?;
+                }
                 if !already_ingest_caused {
                     // New quarantine episode: re-arm the once-per-episode
                     // skip-log so the first write-back skip is loud again.
@@ -11827,7 +11832,10 @@ async fn read_disk_or_empty(fs: &Arc<dyn FileSystem>, path: &Path) -> Result<Str
 /// `text` with each id of `fresh` that stands as a whole word replaced by its
 /// fresh id; an id inside a link stays.
 fn with_fresh_ids(text: &str, fresh: &HashMap<EntityUri, EntityUri>) -> String {
-    let bare: HashMap<&str, &str> = fresh.iter().map(|(old, new)| (old.id(), new.id())).collect();
+    let bare: HashMap<&str, &str> = fresh
+        .iter()
+        .map(|(old, new)| (old.id(), new.id()))
+        .collect();
     text.split_inclusive('\n')
         .map(|line| {
             let mut out = String::with_capacity(line.len());

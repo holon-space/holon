@@ -1486,9 +1486,8 @@ impl Run {
         } else {
             seen.map_err(|e| format!("the paste: {e:#}"))?;
         }
-        // The ordinary file keeps the block in its source page when that page
-        // has a file ("two files"), so it takes the paste out as the
-        // reference; the user's publish of a mount differs from it.
+        // An ordinary file keeps a pasted foreign id as a block in two files
+        // (lead decision): holds are for share mount files only.
         if exit == Exit::TakeOut || !self.is_mount {
             std::fs::write(&self.v.path, &before).map_err(|e| format!("unpaste: {e}"))?;
             self.watch().await?;
@@ -1563,7 +1562,12 @@ impl Run {
         let source = store
             .get(foreign)
             .map(|b| (b.parent_id.as_str().to_string(), b.content.clone()));
-        if source != Some((EntityUri::block(OTHER_PAGE).as_str().to_string(), "foreign".into())) {
+        if source
+            != Some((
+                EntityUri::block(OTHER_PAGE).as_str().to_string(),
+                "foreign".into(),
+            ))
+        {
             return Err(format!("the source lost its block to the copy: {source:?}"));
         }
         let disk = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
@@ -1581,7 +1585,15 @@ impl Run {
         let page = EntityUri::block(OTHER_PAGE);
         let mut text = format!(":PROPERTIES:\n:ID: {OTHER_PAGE}\n:END:\n#+TITLE: Other\n");
         let store = self.v.store.lock().unwrap().clone();
-        for id in self.v.children.lock().unwrap().get(&page).cloned().unwrap_or_default() {
+        for id in self
+            .v
+            .children
+            .lock()
+            .unwrap()
+            .get(&page)
+            .cloned()
+            .unwrap_or_default()
+        {
             if Some(&id) != cut {
                 text.push_str(&format!(
                     "* {}\n:PROPERTIES:\n:ID: {}\n:END:\n",
@@ -1777,16 +1789,19 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                     "the hold is disclosed: {:?}",
                     v.disclosures.calls()
                 );
-                // A Holon edit does not write over the held file.
-                apply(&mut controller, &v, 2, &Edit::Content { pick: 1 })
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    std::fs::read_to_string(&v.path).unwrap(),
-                    disk,
-                    "Holon wrote over the held file"
-                );
                 let exit = exit.expect("an edited file is held");
+                // "Keep a copy" fires straight after the boot hold; "discard"
+                // after a Holon edit, which does not write over the held file.
+                if exit == HoldExit::DiscardFileEdit {
+                    apply(&mut controller, &v, 2, &Edit::Content { pick: 1 })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        std::fs::read_to_string(&v.path).unwrap(),
+                        disk,
+                        "Holon wrote over the held file"
+                    );
+                }
                 let store = blocks(&v);
                 let kept_dir = v.path.parent().unwrap().join(".holon").join("kept");
                 let kept_before = kept_files(&kept_dir);
@@ -1892,7 +1907,10 @@ fn publish_here_copies_a_block_whose_source_has_no_file() {
             let disk = std::fs::read_to_string(&run.v.path).unwrap();
             std::fs::write(
                 &run.v.path,
-                format!("{disk}* pasted 0\n:PROPERTIES:\n:ID: {}\n:END:\n", foreign.id()),
+                format!(
+                    "{disk}* pasted 0\n:PROPERTIES:\n:ID: {}\n:END:\n",
+                    foreign.id()
+                ),
             )
             .unwrap();
             run.controller
