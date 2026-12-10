@@ -5551,9 +5551,12 @@ impl FileSyncController {
             .collect())
     }
 
-    /// "Publish it here" (HOLDEXIT1634 a): the foreign blocks of the held
-    /// mount file `path` move into its shared page, so the next read of the
-    /// file is an ordinary edit.
+    /// "Publish it here" (HOLDEXIT1634 a, FOREIGN1634): a foreign block its
+    /// source document's file no longer declares (a cut) moves into the
+    /// shared page; any other is published as a copy under a fresh id, which
+    /// replaces its id in the file. The next read of the file is an ordinary
+    /// edit. With no foreign block left (the source's cut was read in first)
+    /// only that read is owed.
     pub(super) async fn publish_here(&mut self, path: &Path) -> Result<()> {
         let canonical = CanonicalPath::new(path);
         anyhow::ensure!(
@@ -5561,29 +5564,42 @@ impl FileSyncController {
             "PublishHere: {} is not held",
             path.display()
         );
-        let disk = self
-            .fs
-            .read_to_string(path)
-            .await
-            .with_context(|| format!("PublishHere: read the held {}", path.display()))?;
+        let basis = read_basis(&self.fs, path).await?;
+        let disk = basis
+            .content
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("PublishHere: the held {} is gone", path.display()))?;
         let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
             anyhow::bail!("PublishHere: {} is no share mount file", path.display());
         };
         let foreign = self.foreign_ids(path, &page_id, &disk).await?;
-        anyhow::ensure!(
-            !foreign.is_empty(),
-            "PublishHere: {} declares no block of another document",
-            path.display()
-        );
         let parsed =
             self.adapter(path)?
                 .parse(path, &disk, &EntityUri::no_parent(), &self.root_dir)?;
-        // A foreign block under a foreign parent moves with that parent.
-        let roots = parsed
-            .blocks
-            .iter()
-            .filter(|b| foreign.contains(&b.id) && !foreign.contains(&b.parent_id));
-        for block in roots {
+        let sources: HashMap<EntityUri, EntityUri> =
+            crate::sync_ports::find_foreign_blocks(self.block_reader.as_ref(), &foreign, &page_id)
+                .await
+                .with_context(|| format!("PublishHere: the sources of {}", path.display()))?
+                .into_iter()
+                .map(|(block, doc)| (block.id, doc))
+                .collect();
+        // A foreign block under a foreign parent goes with that parent.
+        let mut fresh: HashMap<EntityUri, EntityUri> = HashMap::new();
+        for block in parsed.blocks.iter().filter(|b| foreign.contains(&b.id)) {
+            if fresh.contains_key(&block.parent_id) {
+                fresh.insert(block.id.clone(), EntityUri::block_random());
+                continue;
+            }
+            if foreign.contains(&block.parent_id) {
+                continue;
+            }
+            let source = sources.get(&block.id).ok_or_else(|| {
+                anyhow::anyhow!("PublishHere: {} names no source document", block.id)
+            })?;
+            if self.source_declares(source, &block.id).await? {
+                fresh.insert(block.id.clone(), EntityUri::block_random());
+                continue;
+            }
             let last = self.ordering.last_child(&page_id).await.map_err(|e| {
                 anyhow::anyhow!("PublishHere: read the last block of {page_id}: {e}")
             })?;
@@ -5594,7 +5610,52 @@ impl FileSyncController {
                     anyhow::anyhow!("PublishHere: move {} into {page_id}: {e}", block.id)
                 })?;
         }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let text = with_fresh_ids(&disk, &fresh);
+        let declared: HashSet<EntityUri> = self
+            .adapter(path)?
+            .parse(path, &text, &EntityUri::no_parent(), &self.root_dir)?
+            .blocks
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        anyhow::ensure!(
+            fresh
+                .iter()
+                .all(|(old, new)| !declared.contains(old) && declared.contains(new)),
+            "PublishHere: the copy of {} does not declare the fresh ids {fresh:?}",
+            path.display()
+        );
+        self.swap_mount_file(path, &basis, &text).await?;
         Ok(())
+    }
+
+    /// Whether the file of the document `source` still declares `block`. A
+    /// document without a file is its store, which still holds the block.
+    async fn source_declares(&self, source: &EntityUri, block: &EntityUri) -> Result<bool> {
+        let Some(file) = self
+            .doc_id_to_path(source, PathIntent::LookupResidence)
+            .await?
+        else {
+            return Ok(true);
+        };
+        let file = file.as_path();
+        if !self.fs.exists(file) {
+            return Ok(true);
+        }
+        let text = self
+            .fs
+            .read_to_string(file)
+            .await
+            .with_context(|| format!("PublishHere: read the source file {}", file.display()))?;
+        Ok(self
+            .adapter(file)?
+            .parse(file, &text, &EntityUri::no_parent(), &self.root_dir)?
+            .blocks
+            .iter()
+            .any(|b| b.id == *block))
     }
 
     /// The user's exit from the hold of the share mount file `path`
@@ -11763,6 +11824,29 @@ async fn read_disk_or_empty(fs: &Arc<dyn FileSystem>, path: &Path) -> Result<Str
 }
 
 /// The read a write-back over `path` is based on.
+/// `text` with each id of `fresh` that stands as a whole word replaced by its
+/// fresh id; an id inside a link stays.
+fn with_fresh_ids(text: &str, fresh: &HashMap<EntityUri, EntityUri>) -> String {
+    let bare: HashMap<&str, &str> = fresh.iter().map(|(old, new)| (old.id(), new.id())).collect();
+    text.split_inclusive('\n')
+        .map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut rest = line;
+            while !rest.is_empty() {
+                let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                let (word, tail) = rest.split_at(word_end);
+                out.push_str(bare.get(word).copied().unwrap_or(word));
+                let space_end = tail
+                    .find(|c: char| !c.is_whitespace())
+                    .unwrap_or(tail.len());
+                out.push_str(&tail[..space_end]);
+                rest = &tail[space_end..];
+            }
+            out
+        })
+        .collect()
+}
+
 async fn read_basis(fs: &Arc<dyn FileSystem>, path: &Path) -> Result<StampedRead> {
     fs.read_stamped(path)
         .await
