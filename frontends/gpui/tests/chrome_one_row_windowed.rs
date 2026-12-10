@@ -1806,13 +1806,26 @@ fn the_phone_title_row_gives_the_breadcrumb_room() {
 /// still show: on the "⋯" button itself, and on the menu's tab entry.
 #[test]
 fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
-    let mut w = boot_two_tab_window("Holon-Chrome-Phone-Tab-Error");
-    resize_and_settle(&mut w, 360.0);
-    let before = w
-        .bounds
-        .element_info(TITLE_OVERFLOW)
-        .map(|info| info.displayed_text.as_deref().unwrap_or("").to_string());
+    assert_phone_tab_alert(
+        "Holon-Chrome-Phone-Tab-Error",
+        TAB_COUNT_ERROR_LABEL,
+        inject_failed_tab_read,
+    );
+}
 
+/// A tab write that never reports back must say so on the closed "⋯" button
+/// and on the menu's tab entry, as the desktop count button does.
+#[test]
+fn the_overflow_button_shows_an_overdue_tab_write_at_phone_width() {
+    assert_phone_tab_alert(
+        "Holon-Chrome-Phone-Hung-Write",
+        TAB_COUNT_WAITING_LABEL,
+        inject_overdue_tab_write,
+    );
+}
+
+/// Makes the tab read fail; `Err` if the read never fails.
+fn inject_failed_tab_read(w: &mut TwoTabWindow) -> Result<(), String> {
     w.runtime
         .block_on(w.env.query_sql(
             "INSERT INTO navigation_history (region, block_id) VALUES ('main', 'not a block uri')",
@@ -1845,7 +1858,55 @@ fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
         );
     }
     let rebind = &w.rebind;
-    let state_tabs = w.app.update(|cx| rebind.drawn_tab_count(cx));
+    match w.app.update(|cx| rebind.drawn_tab_count(cx)) {
+        Some(0) => Ok(()),
+        tabs => Err(format!(
+            "the fault must make the tab read fail; the state holds {tabs:?} tabs"
+        )),
+    }
+}
+
+/// Puts a tab write in flight that never lands, and settles until the closed
+/// "⋯" button discloses it. The app exposes no overdue read-out, so the wait
+/// keys on the button, as the desktop test keys on the count button.
+fn inject_overdue_tab_write(w: &mut TwoTabWindow) -> Result<(), String> {
+    let rebind = &w.rebind;
+    w.app.update(|cx| rebind.begin_stuck_tab_write_for_test(cx));
+    for _ in 0..12 {
+        let shown = w
+            .bounds
+            .element_info(TITLE_OVERFLOW)
+            .and_then(|info| info.displayed_text.map(|t| t.to_string()));
+        if shown.is_some_and(|t| t.contains(TAB_COUNT_WAITING_LABEL)) {
+            break;
+        }
+        settle_frame(
+            &w.app,
+            &w.bounds,
+            &w.runtime,
+            &w.env,
+            Duration::from_secs(60),
+        );
+    }
+    Ok(())
+}
+
+/// One fault state per caller, at the 360 px the contract names: the input is
+/// the fault, not a range to draw from. Each fault needs a fresh window,
+/// because a stuck write never clears.
+fn assert_phone_tab_alert(
+    window_title: &str,
+    alert_label: &str,
+    inject: fn(&mut TwoTabWindow) -> Result<(), String>,
+) {
+    let mut w = boot_two_tab_window(window_title);
+    resize_and_settle(&mut w, 360.0);
+    let before = w
+        .bounds
+        .element_info(TITLE_OVERFLOW)
+        .map(|info| info.displayed_text.as_deref().unwrap_or("").to_string());
+
+    let fault = inject(&mut w);
     let closed_menu = w.bounds.element_info(TITLE_OVERFLOW);
     let entry_while_closed = w.bounds.element_info(TAB_COUNT_BUTTON);
     let mut entry = None;
@@ -1864,7 +1925,7 @@ fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
     let census = top_edges_report(&w.bounds);
     shutdown(w);
     eprintln!(
-        "[chrome-phone-tab-error] before={before:?} state_tabs={state_tabs:?} button={:?} \
+        "[chrome-phone-tab-alert] {window_title} before={before:?} fault={fault:?} button={:?} \
          entry={:?}",
         closed_menu.as_ref().map(|b| &b.displayed_text),
         entry.as_ref().map(|e| &e.displayed_text),
@@ -1874,10 +1935,12 @@ fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
         panic!("at 360px the title row draws no {TITLE_OVERFLOW:?} button:\n{census}")
     });
     assert!(
-        !before.contains(TAB_COUNT_ERROR_LABEL),
+        !before.contains(alert_label),
         "before the fault the overflow button already shows {before:?}, so the mark proves nothing"
     );
-    assert_eq!(state_tabs, Some(0), "the fault must make the tab read fail");
+    if let Err(e) = fault {
+        panic!("{e}");
+    }
     assert!(
         entry_while_closed.is_none(),
         "the tab entry is drawn with the menu closed, so this is not the closed-menu case"
@@ -1886,16 +1949,16 @@ fn the_overflow_button_shows_a_failed_tab_read_at_phone_width() {
         .and_then(|b| b.displayed_text.map(|t| t.to_string()))
         .unwrap_or_default();
     assert!(
-        shown.contains(TAB_COUNT_ERROR_LABEL),
-        "with the tab read failing and the menu closed, the overflow button shows {shown:?}; it \
-         must carry {TAB_COUNT_ERROR_LABEL:?}, else the failure hides behind a closed menu"
+        shown.contains(alert_label),
+        "with the fault in place and the menu closed, the overflow button shows {shown:?}; it \
+         must carry {alert_label:?}, else the fault hides behind a closed menu"
     );
     let entry_text = entry
         .and_then(|e| e.displayed_text.map(|t| t.to_string()))
         .unwrap_or_default();
     assert!(
-        entry_text.contains(TAB_COUNT_ERROR_LABEL),
-        "the open menu's tab entry shows {entry_text:?}; it must carry {TAB_COUNT_ERROR_LABEL:?}"
+        entry_text.contains(alert_label),
+        "the open menu's tab entry shows {entry_text:?}; it must carry {alert_label:?}"
     );
 }
 
