@@ -5507,12 +5507,22 @@ impl FileSyncController {
         if ids.is_empty() {
             return Ok(MountBase::Ingest);
         }
+        let mut cut = Vec::new();
+        for (block, source) in
+            crate::sync_ports::find_foreign_blocks(self.block_reader.as_ref(), &ids, &page_id)
+                .await
+                .with_context(|| format!("the sources of the blocks {} declares", path.display()))?
+        {
+            if !self.source_declares(&source, &block.id).await? {
+                cut.push(block.id);
+            }
+        }
         Err(AdapterRefusal {
             path: path.to_path_buf(),
             format: self.adapter(path)?.format_name(),
             reason: anyhow::Error::new(ShareFileHeld {
                 page_id,
-                cause: HeldCause::ForeignId { ids },
+                cause: HeldCause::ForeignId { ids, cut },
             }),
         }
         .into())
@@ -5556,12 +5566,11 @@ impl FileSyncController {
             .collect())
     }
 
-    /// "Publish it here" (HOLDEXIT1634 a, FOREIGN1634): a foreign block its
-    /// source document's file no longer declares (a cut) moves into the
-    /// shared page; any other is published as a copy under a fresh id, which
-    /// replaces its id in the file. The next read of the file is an ordinary
-    /// edit. With no foreign block left (the source's cut was read in first)
-    /// only that read is owed.
+    /// "Publish it here" (HOLDEXIT1634 a, CUTMOVE1634): every foreign block,
+    /// copied or cut, is published as a new block under a fresh id, which
+    /// replaces its id in the file; Loro moves no block across documents.
+    /// The next read of the file is an ordinary edit. With no foreign block
+    /// left (the source's cut was read in first) only that read is owed.
     pub(super) async fn publish_here(&mut self, path: &Path) -> Result<()> {
         let canonical = CanonicalPath::new(path);
         anyhow::ensure!(
@@ -5581,40 +5590,12 @@ impl FileSyncController {
         let parsed =
             self.adapter(path)?
                 .parse(path, &disk, &EntityUri::no_parent(), &self.root_dir)?;
-        let sources: HashMap<EntityUri, EntityUri> =
-            crate::sync_ports::find_foreign_blocks(self.block_reader.as_ref(), &foreign, &page_id)
-                .await
-                .with_context(|| format!("PublishHere: the sources of {}", path.display()))?
-                .into_iter()
-                .map(|(block, doc)| (block.id, doc))
-                .collect();
-        // A foreign block under a foreign parent goes with that parent.
-        let mut fresh: HashMap<EntityUri, EntityUri> = HashMap::new();
-        for block in parsed.blocks.iter().filter(|b| foreign.contains(&b.id)) {
-            if fresh.contains_key(&block.parent_id) {
-                fresh.insert(block.id.clone(), EntityUri::block_random());
-                continue;
-            }
-            if foreign.contains(&block.parent_id) {
-                continue;
-            }
-            let source = sources.get(&block.id).ok_or_else(|| {
-                anyhow::anyhow!("PublishHere: {} names no source document", block.id)
-            })?;
-            if self.source_declares(source, &block.id).await? {
-                fresh.insert(block.id.clone(), EntityUri::block_random());
-                continue;
-            }
-            let last = self.ordering.last_child(&page_id).await.map_err(|e| {
-                anyhow::anyhow!("PublishHere: read the last block of {page_id}: {e}")
-            })?;
-            self.ordering
-                .place(&block.id, &page_id, last.as_ref())
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("PublishHere: move {} into {page_id}: {e}", block.id)
-                })?;
-        }
+        let fresh: HashMap<EntityUri, EntityUri> = parsed
+            .blocks
+            .iter()
+            .filter(|b| foreign.contains(&b.id))
+            .map(|b| (b.id.clone(), EntityUri::block_random()))
+            .collect();
         if fresh.is_empty() {
             return Ok(());
         }
@@ -5633,8 +5614,13 @@ impl FileSyncController {
             "PublishHere: the copy of {} does not declare the fresh ids {fresh:?}",
             path.display()
         );
-        self.swap_mount_file(path, &basis, &text).await?;
-        Ok(())
+        match self.swap_mount_file(path, &basis, &text).await? {
+            crate::fs_port::WriteBack::Written => Ok(()),
+            crate::fs_port::WriteBack::Changed => anyhow::bail!(
+                "PublishHere: {} changed while Holon published it; nothing written",
+                path.display()
+            ),
+        }
     }
 
     /// Whether the file of the document `source` still declares `block`. A
@@ -11896,8 +11882,12 @@ pub enum HeldCause {
     /// so the user's edit cannot be told from the peers' operations.
     NoBase,
     /// The file declares blocks `ids` that the store holds in another
-    /// document: reading them in moves them into the shared document.
-    ForeignId { ids: Vec<EntityUri> },
+    /// document: reading them in moves them into the shared document. The
+    /// source files of `cut` no longer declare them.
+    ForeignId {
+        ids: Vec<EntityUri>,
+        cut: Vec<EntityUri>,
+    },
 }
 
 /// The user's exit from a [`ShareFileHeld`] hold.
@@ -11907,8 +11897,8 @@ pub enum HoldExit {
     DiscardFileEdit,
     /// Keep the file's text outside the vault, then write the render over it.
     KeepCopy,
-    /// Read the file in with its foreign ids: they move into the shared
-    /// document ([`HeldCause::ForeignId`] only).
+    /// Publish the foreign blocks as new blocks of the shared document
+    /// ([`HeldCause::ForeignId`] only).
     PublishHere,
 }
 
@@ -11924,17 +11914,32 @@ pub struct ShareFileHeld {
 impl std::fmt::Display for ShareFileHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.cause {
-            HeldCause::ForeignId { ids } => write!(
-                f,
-                "the file of the shared page {} declares blocks of another document ({}); \
-                 reading it in moves them into the shared page, to every peer. Held: publish \
-                 them here, edit the file, or rewrite it from Holon to drop the file's edits",
-                self.page_id,
-                ids.iter()
-                    .map(EntityUri::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            HeldCause::ForeignId { ids, cut } => {
+                let list = |ids: &[EntityUri]| {
+                    ids.iter()
+                        .map(EntityUri::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                write!(
+                    f,
+                    "the file of the shared page {} declares blocks of another document ({}); \
+                     reading it in moves them into the shared page, to every peer. Held: \
+                     publish them here as new blocks, edit the file, or rewrite it from Holon to \
+                     drop the file's edits",
+                    self.page_id,
+                    list(ids)
+                )?;
+                if !cut.is_empty() {
+                    write!(
+                        f,
+                        ". Their source page no longer holds {}: if you publish them as new \
+                         blocks, links to the old block break",
+                        list(cut)
+                    )?;
+                }
+                Ok(())
+            }
             HeldCause::NoBase => write!(
                 f,
                 "the file of the shared page {} differs from the shared document and Holon \

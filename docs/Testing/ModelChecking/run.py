@@ -148,6 +148,7 @@ WORK_RUNTIME = {
         "NoOwnWriteIngested": ("INVARIANT", False, "property"),
         "NoIngestWithoutBase": ("INVARIANT", False, "property"),
         "HoldOnlyAtBoot": ("PROPERTY", False, "property (F2-1634 a)"),
+        "NoMoveAcrossDocuments": ("INVARIANT", False, "property (CUTMOVE1634)"),
         "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
         "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
         "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
@@ -155,12 +156,15 @@ WORK_RUNTIME = {
         "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "
                                      "comes out of the swap back and is kept in a copy "
                                      "(SWAPBACK2-1634 a)"),
-        "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
-                                 "held foreign block is published into the shared document "
-                                 "(HOLDEXIT1634 a), moved as a cut (FOREIGN1634)"),
+        "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost: a paste whose "
+                                 "cut Holon read first is read in as an ordinary edit "
+                                 "(FOREIGN1634)"),
         "NeverCopyIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
-                              "held foreign block is published as a copy with a fresh id "
-                              "(FOREIGN1634)"),
+                              "held foreign block, copied or cut, is published as a new block "
+                              "with a fresh id (CUTMOVE1634)"),
+        "NeverCutPublished": ("PROPERTY", True, "witness of PublishHere and "
+                              "NoMoveAcrossDocuments: a cut block is published as a new "
+                              "block (CUTMOVE1634)"),
         "NeverPublishedAfterSourceRead": ("PROPERTY", True, "witness of PublishHere: the source's "
                                           "cut is read in before the publish (FOREIGN1634)"),
     },

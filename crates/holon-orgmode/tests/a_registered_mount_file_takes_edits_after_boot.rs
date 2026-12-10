@@ -354,6 +354,9 @@ enum Step {
     },
 }
 
+/// What the condition of a held cut says it costs to publish it here.
+const BROKEN_LINKS: &str = "links to the old block break";
+
 /// The user's way out of a pasted foreign id (FOREIGN1634).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exit {
@@ -363,7 +366,7 @@ enum Exit {
     /// block: a copy.
     PublishCopy,
     /// The user cut the block from the source page's file; Holon publishes
-    /// before it reads that file in.
+    /// it as a new block before it reads that file in.
     PublishCut,
     /// The user cut the block from the source page's file and Holon read that
     /// cut in before the publish: the id belongs to no document.
@@ -519,6 +522,18 @@ fn static_cases() -> Vec<Case> {
                         exit: Exit::PublishAfterCutSeen,
                     },
                     Step::Holon(Edit::Content { pick: 2 }),
+                ],
+                // Found by the generator: a second paste whose source page's
+                // file a first paste wrote is a copy, not a cut.
+                vec![
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::PublishCopy,
+                    },
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::TakeOut,
+                    },
                 ],
                 // Found by the generator: an unseen outside edit and a Holon
                 // edit of the same block after a restart race by the 3-way
@@ -1412,9 +1427,7 @@ impl Run {
         self.v
             .put(Block::new_text(foreign.clone(), page.clone(), "foreign"));
         let cut = matches!(exit, Exit::PublishCut | Exit::PublishAfterCutSeen);
-        if exit != Exit::TakeOut {
-            self.write_other_page(cut.then_some(&foreign))?;
-        }
+        self.write_other_page(cut.then_some(&foreign))?;
         let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         let store = blocks(&self.v);
         let calls = self.v.disclosures.calls().len();
@@ -1456,10 +1469,7 @@ impl Run {
                 .downcast_ref::<holon_filesystem::AdapterRefusal>()
                 .and_then(|r| r.reason.downcast_ref::<holon_filesystem::ShareFileHeld>())
                 .ok_or_else(|| format!("not a hold: {err:#}"))?;
-            if held.cause
-                != (holon_filesystem::HeldCause::ForeignId {
-                    ids: vec![foreign.clone()],
-                })
+            if !matches!(&held.cause, holon_filesystem::HeldCause::ForeignId { ids, .. } if *ids == [foreign.clone()])
             {
                 return Err(format!("the hold names {:?}", held.cause));
             }
@@ -1473,13 +1483,15 @@ impl Run {
             if home != page {
                 return Err(format!("the foreign block left its page for {home}"));
             }
+            // CUTMOVE1634: a cut publishes as a new block, so the condition
+            // names the links that break; a copy breaks none.
             let disclosed = format!("held {} ForeignId", self.v.path.display());
             if !self.v.disclosures.calls()[calls..]
                 .iter()
-                .any(|c| c.starts_with(&disclosed))
+                .any(|c| c.starts_with(&disclosed) && c.contains(BROKEN_LINKS) == cut)
             {
                 return Err(format!(
-                    "the hold is not disclosed: {:?}",
+                    "the hold is not disclosed (cut {cut}: names {BROKEN_LINKS:?}): {:?}",
                     &self.v.disclosures.calls()[calls..]
                 ));
             }
@@ -1535,10 +1547,11 @@ impl Run {
         }
     }
 
-    /// The paste is a block of the shared page. A mount publishes a block
-    /// its source page still declares as a copy under a fresh id, which the
-    /// file declares, and the source keeps its block; a cut block moves, as
-    /// the paste does on an ordinary file.
+    /// The paste is a block of the shared page. A mount publishes a foreign
+    /// block as a new block under a fresh id, which the file declares; the
+    /// source keeps a copied block and loses a cut one once its file is read
+    /// (CUTMOVE1634). A cut read in first leaves no foreign id: the paste
+    /// keeps its id.
     fn published(&self, i: usize, foreign: &EntityUri, exit: Exit) -> Result<(), String> {
         let pasted = format!("pasted {i}");
         let store = self.v.store.lock().unwrap().clone();
@@ -1553,7 +1566,7 @@ impl Run {
                     self.v.disclosures.calls()
                 )
             })?;
-        if exit != Exit::PublishCopy {
+        if exit == Exit::PublishAfterCutSeen {
             return match here.id == *foreign {
                 true => Ok(()),
                 false => Err(format!("the paste is {} here, not {foreign}", here.id)),
@@ -1562,13 +1575,14 @@ impl Run {
         let source = store
             .get(foreign)
             .map(|b| (b.parent_id.as_str().to_string(), b.content.clone()));
-        if source
-            != Some((
-                EntityUri::block(OTHER_PAGE).as_str().to_string(),
-                "foreign".into(),
-            ))
-        {
-            return Err(format!("the source lost its block to the copy: {source:?}"));
+        let kept = (
+            EntityUri::block(OTHER_PAGE).as_str().to_string(),
+            "foreign".to_string(),
+        );
+        match (exit, source) {
+            (Exit::PublishCopy, Some(s)) if s == kept => {}
+            (Exit::PublishCut, None) => {}
+            (exit, source) => return Err(format!("{exit:?}: the source holds {source:?}")),
         }
         let disk = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         match here.id != *foreign && disk.contains(&format!(":ID: {}\n", here.id.id())) {

@@ -25,10 +25,10 @@
 (*               (F2-1634 a)                                               *)
 (* Foreign: the user edits that paste a block of another document. An    *)
 (* ingest holds them (HOLD1634 a) until the user publishes them here: a   *)
-(* block the source document no longer holds (`cut`) moves into the      *)
-(* shared document; any other is published as a copy with a fresh id,    *)
-(* which Holon writes into the file (FOREIGN1634). A cut that Holon read  *)
-(* in from the source belongs to no document: the paste is read in.      *)
+(* copied or cut (`cut`) block is published as a new block with a fresh  *)
+(* id, which Holon writes into the file; no block moves across documents *)
+(* (CUTMOVE1634). A cut that Holon read in from the source belongs to no  *)
+(* document: the paste is read in.                                        *)
 (* Not modelled: deletes and moves (users only add), several files.       *)
 (***************************************************************************)
 EXTENDS Naturals
@@ -362,21 +362,19 @@ KeepCopy ==
     /\ kept' = kept \cup disk \cup Tmp
     /\ UNCHANGED discarded
 
-\* "Publish it here" (HOLDEXIT1634 a, FOREIGN1634): a cut block moves into
-\* the shared document; any other foreign block is renamed to a fresh id in
-\* the file, its source keeps it. The Base stays: the watcher reads the file
-\* in as an ordinary edit, and so a paste whose cut was read in.
+\* "Publish it here" (HOLDEXIT1634 a, CUTMOVE1634): a foreign block another
+\* document holds, copied or cut, is renamed to a fresh id in the file. The
+\* Base stays: the watcher reads the file in as an ordinary edit, and so a
+\* paste whose cut was read in.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:publish_here
 PublishHere ==
     /\ held /\ hasBase /\ ~intentOpen /\ ~tmpPresent /\ Pasted(disk) # {}
-    /\ LET moved == {f \in Pasted(disk) : cut[f] = "cut"}
-           copied == {f \in Pasted(disk) : cut[f] = "kept"}
-       IN /\ doc' = doc \cup moved
-          /\ disk' = (disk \ copied) \cup {Copy(f) : f \in copied}
+    /\ LET copied == {f \in Pasted(disk) : cut[f] # "read"}
+       IN disk' = (disk \ copied) \cup {Copy(f) : f \in copied}
     /\ held' = FALSE
     /\ mode' = "run"
     /\ ev' = TRUE
-    /\ UNCHANGED <<base, hasBase, intent, intentOpen, tmp, tmpPresent, pc>>
+    /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc>>
     /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
 
 \* Nothing is owed: the file holds the render, no write and no event is open.
@@ -411,6 +409,10 @@ NoOwnWriteIngested == ingested \cap P = {}
 \* No ingest runs without a persisted Base.
 NoIngestWithoutBase == ~badIngest
 
+\* No block moves across documents (CUTMOVE1634): a foreign id reaches the
+\* shared document only once no other document holds it.
+NoMoveAcrossDocuments == \A f \in Foreign : f \in doc => cut[f] = "read"
+
 \* A hold starts only at boot (F2-1634 a): a save while Holon runs is read in,
 \* unless it pastes a foreign block (HOLD1634 a).
 HoldOnlyAtBoot == [][(~held /\ held') => (mode = "boot" \/ HasForeign(disk'))]_vars
@@ -424,11 +426,14 @@ NeverHeld == ~held
 \* Witness of the swap: the boot reads a swapped-out text in.
 NeverSwappedOutAtBoot == ~(mode = "boot" /\ tmpPresent /\ disk = intent /\ tmp # intent)
 
-\* Witness of NoUserEditLost and PublishHere: a cut foreign block is read in.
+\* Witness of NoUserEditLost: a paste whose cut Holon read first is read in.
 NeverForeignIngested == ingested \cap Foreign = {}
 
 \* Witness of NoUserEditLost and PublishHere: a copy is read in.
 NeverCopyIngested == ingested \cap Copies = {}
+
+\* Witness of PublishHere and NoMoveAcrossDocuments: a cut is published.
+NeverCutPublished == [][~(PublishHere /\ \E f \in Pasted(disk) : cut[f] = "cut")]_vars
 
 \* Witness of PublishHere: the user publishes a paste whose cut Holon read in.
 NeverPublishedAfterSourceRead ==
