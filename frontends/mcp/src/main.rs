@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use rmcp::ServiceExt;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -22,7 +21,7 @@ use holon_mcp::server::HolonMcpServer;
 /// The subscriber filter: `RUST_LOG` when set, else a default that suppresses
 /// noisy HTTP client and OpenTelemetry logs. Built by the shared
 /// `env_filter_with_default`, which also applies the `holon_latency` directive.
-fn default_env_filter() -> EnvFilter {
+fn default_env_filter<S: tracing::Subscriber>() -> impl tracing_subscriber::Layer<S> {
     // Some crates use dashes in target names, others use underscores - filter
     // both variants
     holon_frontend::logging::env_filter_with_default(
@@ -295,9 +294,6 @@ async fn run() -> Result<()> {
                     anyhow::anyhow!("Failed to create log file at {:?}: {}", log_file_path, e)
                 })?;
 
-            // Configure log level - use default filter if RUST_LOG not set
-            let log_level = default_env_filter();
-
             // Build subscriber with all layers
             let registry = tracing_subscriber::registry();
 
@@ -311,7 +307,7 @@ async fn run() -> Result<()> {
                         let telemetry_layer = telemetry::create_opentelemetry_layer();
                         registry
                             .with(telemetry_layer)
-                            .with(log_level)
+                            .with(default_env_filter())
                             .with(
                                 fmt::layer()
                                     .with_writer(log_file)
@@ -327,7 +323,7 @@ async fn run() -> Result<()> {
                         eprintln!("Warning: Failed to initialize OpenTelemetry: {}", e);
                         eprintln!("Continuing without OpenTelemetry support");
                         registry
-                            .with(log_level)
+                            .with(default_env_filter())
                             .with(
                                 fmt::layer()
                                     .with_writer(log_file)
@@ -343,7 +339,7 @@ async fn run() -> Result<()> {
             } else {
                 // Add EnvFilter and fmt layer (no OpenTelemetry)
                 registry
-                    .with(log_level)
+                    .with(default_env_filter())
                     .with(
                         fmt::layer()
                             .with_writer(log_file)
@@ -363,8 +359,6 @@ async fn run() -> Result<()> {
         }
         TransportMode::Http { .. } => {
             // In HTTP mode, normal stderr logging is fine
-            let log_level = default_env_filter();
-
             // Build subscriber with all layers
             let registry = tracing_subscriber::registry();
 
@@ -378,7 +372,7 @@ async fn run() -> Result<()> {
                         let telemetry_layer = telemetry::create_opentelemetry_layer();
                         registry
                             .with(telemetry_layer)
-                            .with(log_level)
+                            .with(default_env_filter())
                             .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
                             .init();
                     }
@@ -386,7 +380,7 @@ async fn run() -> Result<()> {
                         eprintln!("Warning: Failed to initialize OpenTelemetry: {}", e);
                         eprintln!("Continuing without OpenTelemetry support");
                         registry
-                            .with(log_level)
+                            .with(default_env_filter())
                             .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
                             .init();
                     }
@@ -394,7 +388,7 @@ async fn run() -> Result<()> {
             } else {
                 // Add EnvFilter and fmt layer (no OpenTelemetry)
                 registry
-                    .with(log_level)
+                    .with(default_env_filter())
                     .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false))
                     .init();
             }

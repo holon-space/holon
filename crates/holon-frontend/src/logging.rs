@@ -21,16 +21,25 @@
 //! HOLON_LOG=otlp                            # collector only
 //! ```
 //!
-//! `RUST_LOG` controls filtering for all destinations. The `holon_latency`
-//! target is the one exception: its events are INFO-level (they must survive
+//! `RUST_LOG` controls filtering for all destinations, under a fixed cap that
+//! no `RUST_LOG` directive raises: the rmcp modules that print whole MCP
+//! messages stay at `warn`, and the `holon_latency` target is held at `warn`
+//! unless `HOLON_LATENCY_SLO=1` or an explicit `RUST_LOG` directive names it.
+//! Its events are INFO-level (they must survive
 //! `tracing/release_max_level_info` in release builds) and would otherwise be
-//! printed by the workspace-wide `holon=info` directive, so the target is held
-//! at `warn` unless `HOLON_LATENCY_SLO=1` or an explicit `RUST_LOG` directive
-//! names it.
+//! printed by the workspace-wide `holon=info` directive.
 // TODO: Why is this in holon-frontend? Logging is not frontend-specific. Is
 // there a duplicate implementation outside of holon-frontend?
+use tracing::Level;
+use tracing::Metadata;
+use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::FilterExt;
+use tracing_subscriber::filter::FilterFn;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt;
+use tracing_subscriber::layer::Filter;
+use tracing_subscriber::layer::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -72,29 +81,95 @@ pub struct LogGuard {
 /// default — hundreds per boot — so the target is held at `warn` unless the
 /// opt-in is on. An explicit `holon_latency` directive in `RUST_LOG` always
 /// wins.
-fn env_filter() -> EnvFilter {
-    env_filter_with_default(DEFAULT_FILTER)
+fn env_filter<S: Subscriber>() -> impl Filter<S> {
+    layer_filter(&rust_log_or(DEFAULT_FILTER), latency_events_enabled())
 }
 
-/// The single filter-building entry point: `RUST_LOG` when set, else
-/// `default_spec`, always with the `holon_latency` directive applied and the
-/// [`MESSAGE_PRINTING_TARGETS`] held at `warn`.
+/// The single filter-building entry point, as a global layer: `RUST_LOG` when
+/// set, else `default_spec`, always under [`event_cap`].
 ///
 /// Every subscriber in the workspace must go through this — a self-built
 /// `EnvFilter` inherits none of the above and floods its output with the INFO
 /// stage events. Enforced by
 /// `latency_target_is_suppressed_by_every_filter_builder`.
-pub fn env_filter_with_default(default_spec: &str) -> EnvFilter {
-    let base = std::env::var("RUST_LOG")
+pub fn env_filter_with_default<S: Subscriber>(default_spec: &str) -> impl Layer<S> {
+    global_filter(&rust_log_or(default_spec), latency_events_enabled())
+}
+
+fn rust_log_or(default_spec: &str) -> String {
+    std::env::var("RUST_LOG")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| default_spec.to_string());
-    let spec = filter_spec(&base, latency_events_enabled());
+        .unwrap_or_else(|| default_spec.to_string())
+}
+
+/// The filter of one destination layer, from the `RUST_LOG` value `base`.
+fn layer_filter<S: Subscriber>(base: &str, latency_on: bool) -> impl Filter<S> {
+    let (env, cap) = capped(base, latency_on);
+    env.and(cap)
+}
+
+/// The same filter, installed as a global layer of a subscriber.
+fn global_filter<S: Subscriber>(base: &str, latency_on: bool) -> impl Layer<S> {
+    let (env, cap) = capped(base, latency_on);
+    env.and_then(cap)
+}
+
+fn capped(base: &str, latency_on: bool) -> (EnvFilter, FilterFn<impl Fn(&Metadata<'_>) -> bool>) {
+    let env = spec_filter(base, latency_on);
+    let hint = env
+        .max_level_hint()
+        .expect("an EnvFilter always gives a level hint");
+    (env, event_cap(base, latency_on, hint))
+}
+
+/// The ceiling that `filter_spec` cannot give: an `EnvFilter` enables an
+/// event when ANY directive does, and a span directive in `RUST_LOG` enables
+/// every event inside its span. This filter is ANDed with it and never reads
+/// a directive, so no `RUST_LOG` value raises a target it caps. Spans pass: a
+/// span directive must still reach the other targets inside rmcp's spans.
+///
+/// `hint` is the `EnvFilter`'s own: global layers combine level hints by max,
+/// and a wider hint lets spans that `RUST_LOG` leaves disabled start to
+/// filter events.
+fn event_cap(
+    base: &str,
+    latency_on: bool,
+    hint: LevelFilter,
+) -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    let latency_capped = !latency_on && !names_latency_target(base);
+    tracing_subscriber::filter::filter_fn(move |meta| {
+        let target = meta.target();
+        let capped =
+            prints_messages(target) || (latency_capped && target.starts_with(LATENCY_TARGET));
+        hint >= *meta.level() && !(meta.is_event() && capped && *meta.level() > Level::WARN)
+    })
+    .with_max_level_hint(hint)
+}
+
+/// The filter of the trace-file layer, which records every event with its
+/// fields and reads no `RUST_LOG`.
+#[cfg(any(test, feature = "chrome-trace"))]
+fn trace_file_filter<S: Subscriber>() -> impl Filter<S> {
+    tracing_subscriber::filter::filter_fn(|meta| {
+        !(meta.is_event() && prints_messages(meta.target()) && *meta.level() > Level::WARN)
+    })
+}
+
+fn prints_messages(target: &str) -> bool {
+    MESSAGE_PRINTING_TARGETS
+        .iter()
+        .any(|t| target.starts_with(t))
+}
+
+fn spec_filter(base: &str, latency_on: bool) -> EnvFilter {
+    let spec = filter_spec(base, latency_on);
     EnvFilter::builder()
         .parse(&spec)
         .unwrap_or_else(|e| panic!("invalid RUST_LOG filter '{spec}': {e}"))
 }
 
+/// The floor: these directives keep the capped targets' `warn` events visible.
 fn filter_spec(base: &str, latency_on: bool) -> String {
     // Appended last: a later directive for the same target replaces an
     // earlier one, so no `RUST_LOG` target directive lowers these.
@@ -197,8 +272,6 @@ fn parse_single_dest(s: &str) -> LogDest {
 }
 
 fn init_with_destinations(destinations: &[LogDest]) -> LogGuard {
-    use tracing_subscriber::Layer;
-
     #[cfg(not(target_arch = "wasm32"))]
     let mut file_guards = Vec::new();
     let mut layers: Vec<Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync>> = Vec::new();
@@ -319,7 +392,9 @@ fn init_with_destinations(destinations: &[LogDest]) -> LogGuard {
     let registry = tracing_subscriber::registry().with(layers);
 
     #[cfg(feature = "chrome-trace")]
-    registry.with(chrome_layer).init();
+    registry
+        .with(chrome_layer.with_filter(trace_file_filter()))
+        .init();
 
     #[cfg(not(feature = "chrome-trace"))]
     registry.init();
@@ -477,70 +552,245 @@ mod tests {
         }
     }
 
-    /// Every probe event that `spec` lets through, as `target@level`.
-    fn rmcp_events_passing(spec: &str) -> Vec<String> {
-        #[derive(Clone, Default)]
-        struct Leveled(Arc<Mutex<Vec<String>>>);
-        impl<S: Subscriber> Layer<S> for Leveled {
-            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-                let meta = event.metadata();
-                self.0.lock().expect("seen lock").push(format!(
-                    "{}@{}",
-                    meta.target(),
-                    meta.level()
-                ));
-            }
+    /// The two spans rmcp runs its request loop in, as rmcp declares them
+    /// (`serve_inner` in rmcp's service module, the session span in its
+    /// streamable HTTP server).
+    #[derive(Clone, Copy, Debug)]
+    enum Scope {
+        Outside,
+        ServeInner,
+        Session,
+        SessionThenServeInner,
+    }
+
+    const SCOPES: [Scope; 4] = [
+        Scope::Outside,
+        Scope::ServeInner,
+        Scope::Session,
+        Scope::SessionThenServeInner,
+    ];
+
+    fn in_scope(scope: Scope, f: impl FnOnce()) {
+        let serve = || tracing::info_span!(target: "rmcp::service", "serve_inner");
+        let session = || {
+            tracing::info_span!(
+                target: "rmcp::transport::streamable_http_server::session::local",
+                "streamable_http_session",
+                id = "session-1"
+            )
+        };
+        match scope {
+            Scope::Outside => f(),
+            Scope::ServeInner => serve().in_scope(f),
+            Scope::Session => session().in_scope(f),
+            Scope::SessionThenServeInner => session().in_scope(|| serve().in_scope(f)),
         }
-        let seen = Leveled::default();
-        let subscriber =
-            tracing_subscriber::registry().with(seen.clone().with_filter(EnvFilter::new(spec)));
+    }
+
+    /// Where the filter sits: on the destination layer, or as a global layer.
+    #[derive(Clone, Copy, Debug)]
+    enum Form {
+        PerLayer,
+        Global,
+    }
+
+    #[derive(Clone, Default)]
+    struct Leveled(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for Leveled {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let meta = event.metadata();
+            self.0
+                .lock()
+                .expect("seen lock")
+                .push(format!("{}@{}", meta.target(), meta.level()));
+        }
+    }
+
+    /// Every probe event that reaches the destination inside `scope`, as
+    /// `target@level`.
+    fn probes_passing(
+        subscriber: impl Subscriber + Send + Sync,
+        seen: &Leveled,
+        scope: Scope,
+    ) -> Vec<String> {
         tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "rmcp::service", "x");
-            tracing::info!(target: "rmcp::service", "x");
-            tracing::warn!(target: "rmcp::service", "x");
-            tracing::debug!(target: "rmcp::transport::streamable_http_server::tower", "x");
-            tracing::info!(target: "rmcp::transport::streamable_http_server::tower", "x");
-            tracing::warn!(target: "rmcp::transport::streamable_http_server::tower", "x");
-            tracing::debug!(target: "rmcp::handler::server", "x");
+            in_scope(scope, || {
+                for_each_message_printing_level();
+                tracing::debug!(target: "rmcp::handler::server", "x");
+                tracing::info!(target: "holon_latency", stage = "x");
+                tracing::warn!(target: "holon_latency", stage = "x");
+            })
         });
         let out = seen.0.lock().expect("seen lock").clone();
         out
     }
 
-    /// Under any `RUST_LOG`, the two message-printing rmcp modules print
-    /// `warn` and nothing below it; every other rmcp target follows
-    /// `RUST_LOG` alone.
-    fn rmcp_case(
+    fn for_each_message_printing_level() {
+        tracing::trace!(target: "rmcp::service", "x");
+        tracing::debug!(target: "rmcp::service", "x");
+        tracing::info!(target: "rmcp::service", "x");
+        tracing::warn!(target: "rmcp::service", "x");
+        tracing::trace!(target: "rmcp::transport::streamable_http_server::tower", "x");
+        tracing::debug!(target: "rmcp::transport::streamable_http_server::tower", "x");
+        tracing::info!(target: "rmcp::transport::streamable_http_server::tower", "x");
+        tracing::warn!(target: "rmcp::transport::streamable_http_server::tower", "x");
+    }
+
+    fn production_passing(
+        form: Form,
         rust_log: &str,
         latency_on: bool,
-    ) -> Result<(), proptest::test_runner::TestCaseError> {
-        let spec = filter_spec(rust_log, latency_on);
-        let passed = rmcp_events_passing(&spec);
-        for target in super::MESSAGE_PRINTING_TARGETS {
-            for level in ["DEBUG", "INFO"] {
-                let event = format!("{target}@{level}");
-                proptest::prop_assert!(!passed.contains(&event), "{event} passes {spec}");
+        scope: Scope,
+    ) -> Vec<String> {
+        let seen = Leveled::default();
+        match form {
+            Form::PerLayer => {
+                let filter = super::layer_filter(rust_log, latency_on);
+                let subscriber =
+                    tracing_subscriber::registry().with(seen.clone().with_filter(filter));
+                probes_passing(subscriber, &seen, scope)
             }
-            let warn = format!("{target}@WARN");
-            proptest::prop_assert!(passed.contains(&warn), "{warn} is dropped by {spec}");
+            Form::Global => {
+                let filter = super::global_filter(rust_log, latency_on);
+                let subscriber = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(seen.clone());
+                probes_passing(subscriber, &seen, scope)
+            }
         }
-        let other = "rmcp::handler::server@DEBUG".to_string();
-        proptest::prop_assert_eq!(
-            passed.contains(&other),
-            rmcp_events_passing(rust_log).contains(&other),
-            "spec: {}",
-            spec
+    }
+
+    /// What `RUST_LOG` alone lets through in the same form, by
+    /// tracing-subscriber's own rules.
+    fn rust_log_alone_passing(form: Form, rust_log: &str, scope: Scope) -> Vec<String> {
+        let seen = Leveled::default();
+        let filter = EnvFilter::builder()
+            .parse(rust_log)
+            .unwrap_or_else(|e| panic!("drawn RUST_LOG '{rust_log}' does not parse: {e}"));
+        match form {
+            Form::PerLayer => {
+                let subscriber =
+                    tracing_subscriber::registry().with(seen.clone().with_filter(filter));
+                probes_passing(subscriber, &seen, scope)
+            }
+            Form::Global => {
+                let subscriber = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(seen.clone());
+                probes_passing(subscriber, &seen, scope)
+            }
+        }
+    }
+
+    /// Under any `RUST_LOG`, in or out of rmcp's spans: the two
+    /// message-printing rmcp modules print `warn` and nothing below it; the
+    /// `holon_latency` stage events print only under the opt-in or a
+    /// `RUST_LOG` directive for that target; every other target follows
+    /// `RUST_LOG` alone.
+    fn capped_case(
+        rust_log: &str,
+        latency_on: bool,
+        form: Form,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let mut violations = Vec::new();
+        for scope in SCOPES {
+            let passed = production_passing(form, rust_log, latency_on, scope);
+            let alone = rust_log_alone_passing(form, rust_log, scope);
+            let passes = |event: &str| passed.iter().any(|p| p == event);
+            let mut expect = |event: String, want: bool| {
+                if passes(&event) != want {
+                    let verb = if want { "is dropped" } else { "passes" };
+                    violations.push(format!("{event} {verb} in {scope:?}"));
+                }
+            };
+            for target in super::MESSAGE_PRINTING_TARGETS {
+                for level in ["TRACE", "DEBUG", "INFO"] {
+                    expect(format!("{target}@{level}"), false);
+                }
+                expect(format!("{target}@WARN"), true);
+            }
+            let follows_rust_log = |event: &str| alone.iter().any(|p| p == event);
+            let other = "rmcp::handler::server@DEBUG";
+            expect(other.to_string(), follows_rust_log(other));
+            for (event, outside_the_cap) in [
+                ("holon_latency@INFO", latency_on),
+                ("holon_latency@WARN", true),
+            ] {
+                let want = if super::names_latency_target(rust_log) {
+                    follows_rust_log(event)
+                } else {
+                    outside_the_cap
+                };
+                expect(event.to_string(), want);
+            }
+        }
+        proptest::prop_assert!(
+            violations.is_empty(),
+            "RUST_LOG={:?} latency_on={} {:?}: {}",
+            rust_log,
+            latency_on,
+            form,
+            violations.join("; ")
         );
         Ok(())
     }
 
     #[test]
-    fn message_printing_rmcp_targets_stay_at_warn_fixed_cases() {
-        for rust_log in ["debug", "rmcp=trace"] {
-            rmcp_case(rust_log, false).unwrap();
+    fn rust_log_cannot_raise_the_capped_targets_fixed_cases() {
+        let fixed = [
+            "debug",
+            "rmcp=trace",
+            "[serve_inner]=debug",
+            "[streamable_http_session]=trace",
+            "[{id}]=debug",
+            "[serve_inner]=info,holon=info",
+            "[serve_inner]=trace",
+            "error,[serve_inner]=warn,holon_latency=error",
+            "[serve_inner]=warn,holon_latency=error",
+        ];
+        let mut failures = Vec::new();
+        for rust_log in fixed {
+            for latency_on in [false, true] {
+                for form in [Form::PerLayer, Form::Global] {
+                    if let Err(e) = capped_case(rust_log, latency_on, form) {
+                        failures.push(e.to_string());
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The trace file reads no `RUST_LOG`: in every scope it drops exactly the
+    /// message-printing events below `warn`.
+    #[test]
+    fn trace_file_drops_only_the_message_printing_events() {
+        let mut want: Vec<String> = super::MESSAGE_PRINTING_TARGETS
+            .iter()
+            .map(|t| format!("{t}@WARN"))
+            .chain(
+                [
+                    "rmcp::handler::server@DEBUG",
+                    "holon_latency@INFO",
+                    "holon_latency@WARN",
+                ]
+                .map(String::from),
+            )
+            .collect();
+        want.sort();
+        for scope in SCOPES {
+            let seen = Leveled::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(seen.clone().with_filter(super::trace_file_filter()));
+            let mut passed = probes_passing(subscriber, &seen, scope);
+            passed.sort();
+            assert_eq!(passed, want, "trace file in {scope:?}");
         }
     }
 
+    /// Directives of every kind `RUST_LOG` accepts: a bare level, a target,
+    /// a span (by name, by field, or both), each at every level.
     fn rust_log() -> impl proptest::strategy::Strategy<Value = String> {
         use proptest::prelude::*;
         let level = prop::sample::select(vec!["trace", "debug", "info", "warn", "error", "off"]);
@@ -554,20 +804,36 @@ mod tests {
             "holon",
             "holon_latency",
         ]);
-        let directive = (target, level).prop_map(|(target, level)| match target {
-            "" => level.to_string(),
-            target => format!("{target}={level}"),
-        });
+        let span = prop::sample::select(vec![
+            "",
+            "[serve_inner]",
+            "[streamable_http_session]",
+            "[{id}]",
+            "[streamable_http_session{id}]",
+        ]);
+        let directive =
+            (target, span, level).prop_map(|(target, span, level)| match (target, span) {
+                ("", "") => level.to_string(),
+                (target, span) => format!("{target}{span}={level}"),
+            });
         prop::collection::vec(directive, 1..5).prop_map(|d| d.join(","))
+    }
+
+    fn form() -> impl proptest::strategy::Strategy<Value = Form> {
+        proptest::prop_oneof![
+            proptest::strategy::Just(Form::PerLayer),
+            proptest::strategy::Just(Form::Global)
+        ]
     }
 
     proptest::proptest! {
         #[test]
-        fn message_printing_rmcp_targets_stay_at_warn(
+        fn rust_log_cannot_raise_the_capped_targets(
             rust_log in rust_log(),
             latency_on in proptest::prelude::any::<bool>(),
+            form in form(),
         ) {
-            rmcp_case(&rust_log, latency_on)?;
+            capped_case(&rust_log, latency_on, form)?;
         }
     }
 }

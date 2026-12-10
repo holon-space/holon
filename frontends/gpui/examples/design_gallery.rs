@@ -20,10 +20,13 @@ use subsecond;
 const DESIGN_GALLERY_MCP_PORT: u16 = 8523;
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(holon_frontend::logging::env_filter_with_default(
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    tracing_subscriber::registry()
+        .with(holon_frontend::logging::env_filter_with_default(
             "info,holon_mcp=info",
         ))
+        .with(tracing_subscriber::fmt::layer())
         .init();
 
     let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
