@@ -613,7 +613,16 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
         });
     if let Err(e) = exchanged {
         // Before the exchange the temp file holds only our own render.
-        let _ = std::fs::remove_file(&temp);
+        let e = match std::fs::remove_file(&temp) {
+            Err(rm) if rm.kind() != std::io::ErrorKind::NotFound => std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; and the temp file {} was not removed: {rm}",
+                    temp.display()
+                ),
+            ),
+            _ => e,
+        };
         return match e.kind() {
             std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
             _ => Err(e),
