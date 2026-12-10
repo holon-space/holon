@@ -548,7 +548,9 @@ impl Run {
                 let (id, text) = apply(&mut self.controller, &self.v, i, edit).await?;
                 // Holon's edit of a block the user changed unseen is a race;
                 // the 3-way rule of org files decides it, which the comparison
-                // with the ordinary file judges.
+                // with the ordinary file judges. The harness wires no text
+                // merger, so the rule there is whole-value LWW: the file wins.
+                let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
                 self.unseen.retain(|e| e.block() != Some(&id));
                 let stalls: Vec<String> = self
                     .v
@@ -562,7 +564,10 @@ impl Run {
                 }
                 self.seen_all()?;
                 file_matches_store(&self.v)?;
-                text_is_a_headline_on_disk(&self.v, &text)
+                match raced {
+                    true => Ok(()),
+                    false => text_is_a_headline_on_disk(&self.v, &text),
+                }
             }
             Step::Outside { edit, seen } => {
                 let expect = edit_outside(&self.v, i, edit)?;

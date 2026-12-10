@@ -130,6 +130,22 @@ pub trait FileSystem: Send + Sync {
         expected: &FileStamp,
         contents: &[u8],
     ) -> std::io::Result<WriteBack>;
+    /// Put `contents` at `path` in ONE atomic exchange and give the text the
+    /// file held at that instant: a save that lands at any moment before the
+    /// exchange comes back here, never written over. `None`: the file is
+    /// absent and nothing was written.
+    ///
+    /// Errs with `ErrorKind::Unsupported` where the OS or the file system has
+    /// no exchange; the caller then does not write the file at all.
+    async fn write_swapping(&self, path: &Path, _: &[u8]) -> std::io::Result<Option<String>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "this file system adapter has no atomic exchange for {}",
+                path.display()
+            ),
+        ))
+    }
     /// Replace `path`'s contents ATOMICALLY: a reader (our own ingest
     /// included) sees either the complete previous file or the complete new
     /// one, never an interior — ADR 0030 D3.1, whose motivation is that a torn
@@ -264,6 +280,18 @@ impl FileSystem for RealFileSystem {
         })
         .await
         .map_err(|e| std::io::Error::other(format!("write join error: {e}")))?
+    }
+
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        contents: &[u8],
+    ) -> std::io::Result<Option<String>> {
+        let path = path.to_path_buf();
+        let contents = contents.to_vec();
+        tokio::task::spawn_blocking(move || swap_via_temp(&path, &contents))
+            .await
+            .map_err(|e| std::io::Error::other(format!("write join error: {e}")))?
     }
 
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -533,6 +561,116 @@ fn replace_via_temp(
         // exists: that distinguishes "the vault directory went away" from "the
         // document's folder was never created".
         .map_err(|e| at_path("atomically writing", path, e))
+}
+
+/// [`FileSystem::write_swapping`] on the real file system. Once the exchange
+/// happened the temp path holds the user's text, so an error after it keeps
+/// the temp file and names it: removing it would lose that text.
+fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>> {
+    let temp = atomic_temp_path(path)?;
+    let stage = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        std::io::Write::write_all(&mut file, contents)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&temp, meta.permissions())?;
+        }
+        Ok(())
+    };
+    let exchanged = stage().and_then(|()| exchange(&temp, path));
+    match exchanged {
+        Ok(()) => {}
+        Err(e) => {
+            // Before the exchange the temp file holds only our own render.
+            let _ = std::fs::remove_file(&temp);
+            return match e.kind() {
+                std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput => {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!(
+                            "the file system refuses an atomic exchange for {}: {e}",
+                            path.display()
+                        ),
+                    ))
+                }
+                _ => Err(at_path("atomically exchanging", path, e)),
+            };
+        }
+    }
+    record_durability_event(DurabilityEvent::Replaced(path.to_path_buf()));
+    let swapped_out = std::fs::read_to_string(&temp).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "{} was replaced, and the text it held is kept at {}, which Holon cannot \
+                 read: {e}",
+                path.display(),
+                temp.display()
+            ),
+        )
+    })?;
+    std::fs::remove_file(&temp).map_err(|e| at_path("removing the swapped-out", &temp, e))?;
+    Ok(Some(swapped_out))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} holds a NUL byte: {e}", path.display()),
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::ffi::c_char;
+    use std::ffi::c_int;
+    use std::ffi::c_uint;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_SWAP: c_uint = 0x2;
+    let (a, b) = (path_cstring(a)?, path_cstring(b)?);
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+    match unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::ffi::c_char;
+    use std::ffi::c_int;
+    use std::ffi::c_uint;
+    extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_EXCHANGE: c_uint = 1 << 1;
+    let (a, b) = (path_cstring(a)?, path_cstring(b)?);
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+    match unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exchange(_: &Path, b: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("this OS has no atomic exchange for {}", b.display()),
+    ))
 }
 
 /// Synchronous gitignore-aware recursive walk — the single source of truth

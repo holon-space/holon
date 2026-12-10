@@ -10749,6 +10749,49 @@ impl FileSyncController {
             .or_insert_with(|| basis.unwrap_or_default().to_string());
     }
 
+    /// The write of a share mount file: one atomic exchange, never a
+    /// compare-then-rename (F1 in
+    /// docs/Testing/ModelChecking/ShareFileBase.tla). A save that landed after
+    /// `basis` was read comes back from the exchange; it is put back on disk
+    /// and the file is read in again (`Changed`). A newer save (or delete) that
+    /// lands meanwhile is kept instead of the older one.
+    async fn swap_mount_file(
+        &self,
+        path: &Path,
+        basis: &StampedRead,
+        rendered: &str,
+    ) -> Result<WriteBack> {
+        let swap = |text: String| async move {
+            self.fs
+                .write_swapping(path, text.as_bytes())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Holon did not write the share mount file {}",
+                        path.display()
+                    )
+                })
+        };
+        let Some(mut out) = swap(rendered.to_string()).await? else {
+            return Ok(WriteBack::Changed);
+        };
+        if basis.content.as_deref() == Some(out.as_str()) {
+            return Ok(WriteBack::Written);
+        }
+        let mut placed = rendered.to_string();
+        loop {
+            let user = out;
+            // A delete after the save is the user's newer act.
+            let Some(back) = swap(user.clone()).await? else {
+                return Ok(WriteBack::Changed);
+            };
+            if back == placed {
+                return Ok(WriteBack::Changed);
+            }
+            (placed, out) = (user, back);
+        }
+    }
+
     /// Write `rendered` to `path` for `doc_id`, applying the read-only
     /// skip-with-one-loud-error posture (BugFunnel EROFS row 346).
     ///
@@ -10842,12 +10885,19 @@ impl FileSyncController {
                     path.display()
                 )
             })?;
-        match self
-            .fs
-            .write_if_unchanged(path, &basis.stamp, rendered.as_bytes())
-            .await
-            .map_err(anyhow::Error::from)
-        {
+        let mount = matches!(
+            self.probe_share_file(path, rendered).await?,
+            ShareProbe::RegisteredMount(_)
+        );
+        let outcome = match mount {
+            true => self.swap_mount_file(path, basis, rendered).await,
+            false => self
+                .fs
+                .write_if_unchanged(path, &basis.stamp, rendered.as_bytes())
+                .await
+                .map_err(anyhow::Error::from),
+        };
+        match outcome {
             Ok(WriteBack::Changed) => {
                 self.schedule_reingest(&canonical, path, basis.content.as_deref());
                 Ok(ProjectionWrite::Changed)
