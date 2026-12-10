@@ -157,7 +157,10 @@ WORK_RUNTIME = {
                                      "(SWAPBACK2-1634 a)"),
         "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
                                  "held foreign block is published into the shared document "
-                                 "(HOLDEXIT1634 a)"),
+                                 "(HOLDEXIT1634 a), moved as a cut (FOREIGN1634)"),
+        "NeverCopyIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
+                              "held foreign block is published as a copy with a fresh id "
+                              "(FOREIGN1634)"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),
