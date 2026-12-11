@@ -123,6 +123,30 @@ pub struct EditorView {
     focus_gen: std::cell::Cell<u64>,
 }
 
+/// A context-menu label registered in the bounds registry, so a test can find
+/// where the item is painted and that the menu is open.
+fn menu_item_label(
+    el_id: String,
+    text: &'static str,
+    row_id: &str,
+    registry: &BoundsRegistry,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyElement + 'static {
+    let row_id = row_id.to_string();
+    let registry = registry.clone();
+    move |_window, _cx| {
+        crate::geometry::tracked(
+            el_id.clone(),
+            gpui::div().child(text).into_any_element(),
+            &registry,
+            "editor_menu_item",
+            Some(&row_id),
+            true,
+            Some(Arc::from(text)),
+        )
+        .into_any_element()
+    }
+}
+
 impl EditorView {
     // Renders from many independently-owned pieces of view state; grouping them
     // is a view refactor, not a lint fix.
@@ -201,6 +225,7 @@ impl EditorView {
 
         let input = cx.new(|cx| {
             let row_id_for_menu = row_id.clone();
+            let registry_for_menu = bounds_registry.clone();
             // Bare block UUID (no `block:` scheme) — the form org files store
             // and the form the user pastes into org refs / hands to agents.
             let bare_block_id = row_uri.id().to_string();
@@ -210,9 +235,21 @@ impl EditorView {
                 .context_menu_extender(move |menu, _window, _cx| {
                     let row_id_for_click = row_id_for_menu.clone();
                     let bare_for_copy = bare_block_id.clone();
+                    let label = |id: &str, text: &'static str| {
+                        menu_item_label(
+                            format!("{id}-{row_id_for_menu}"),
+                            text,
+                            &row_id_for_menu,
+                            &registry_for_menu,
+                        )
+                    };
                     menu.separator()
-                        .item(PopupMenuItem::new("Copy block ID").on_click(
-                            move |_, _window, cx| {
+                        .item(
+                            PopupMenuItem::element(label(
+                                "editor-menu-copy-block-id",
+                                "Copy block ID",
+                            ))
+                            .on_click(move |_, _window, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                     bare_for_copy.clone(),
                                 ));
@@ -228,13 +265,17 @@ impl EditorView {
                                     },
                                     cx,
                                 );
-                            },
-                        ))
-                        .item(PopupMenuItem::new("Share subtree…").on_click(
-                            move |_, _window, cx| {
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::element(label(
+                                "editor-menu-share-subtree",
+                                "Share subtree…",
+                            ))
+                            .on_click(move |_, _window, cx| {
                                 ShareTrigger::trigger(row_id_for_click.clone(), cx);
-                            },
-                        ))
+                            }),
+                        )
                 })
         });
 

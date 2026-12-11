@@ -1,21 +1,22 @@
-//! Finger input as the Android platform layer delivers it to gpui.
+//! Finger input as gpui-mobile delivers it to gpui.
 //!
-//! gpui-mobile (rev 49f07d2, `src/android/window.rs`) turns touches into
-//! mouse and scroll-wheel events before gpui sees them; these helpers dispatch
-//! that same event sequence into a test window. Momentum fling after the
-//! finger lifts is not modelled.
+//! Every touch goes through the fork's own classifier
+//! (`gpui_mobile::touch::TouchClassifier`), and the events it makes are
+//! dispatched into a test window, one frame per touch. Momentum fling after
+//! the finger lifts is not modelled.
+
+use std::time::Duration;
 
 use gpui::AnyWindowHandle;
 use gpui::HeadlessAppContext;
-use gpui::InputEvent;
-use gpui::MouseButton;
 use gpui::Pixels;
 use gpui::Point;
-
-/// The distance a finger travels before a touch is a scroll, not a tap.
-/// shortcut: a copy of gpui-mobile `SCROLL_SLOP` (src/android/window.rs:1602),
-/// replace when the gpui fork exports its touch classifier.
-pub const SCROLL_SLOP: f32 = 8.0;
+use gpui_mobile::touch::Gesture;
+use gpui_mobile::touch::LONG_PRESS;
+pub use gpui_mobile::touch::SCROLL_SLOP;
+use gpui_mobile::touch::Touch;
+use gpui_mobile::touch::TouchAction;
+use gpui_mobile::touch::TouchClassifier;
 
 fn dispatch(
     app: &mut HeadlessAppContext,
@@ -45,43 +46,71 @@ fn assert_inside(app: &mut HeadlessAppContext, window: AnyWindowHandle, p: Point
     );
 }
 
-/// A finger that lands and lifts within the slop: gpui sees MouseDown and
-/// MouseUp at the landing point when the finger lifts (window.rs:1735-1764).
+/// One finger on the Android path: pointer 0, a tap's click count 1.
+struct Finger {
+    classifier: TouchClassifier,
+}
+
+impl Finger {
+    fn new() -> Self {
+        Self {
+            classifier: TouchClassifier::default(),
+        }
+    }
+
+    fn touch(
+        &mut self,
+        app: &mut HeadlessAppContext,
+        window: AnyWindowHandle,
+        action: TouchAction,
+        at: Point<Pixels>,
+        time: Duration,
+    ) {
+        let gestures = self.classifier.touch(Touch {
+            pointer: 0,
+            action,
+            x: f32::from(at.x),
+            y: f32::from(at.y),
+            at: time,
+        });
+        Self::send(app, window, gestures);
+    }
+
+    fn frame(&mut self, app: &mut HeadlessAppContext, window: AnyWindowHandle, time: Duration) {
+        let gestures = self.classifier.frame(time).into_iter().collect();
+        Self::send(app, window, gestures);
+    }
+
+    fn send(app: &mut HeadlessAppContext, window: AnyWindowHandle, gestures: Vec<Gesture>) {
+        let events = gestures
+            .into_iter()
+            .flat_map(|g| g.platform_inputs(Default::default(), 1))
+            .collect();
+        dispatch(app, window, events);
+    }
+}
+
+/// A finger that lands and lifts at once within the slop: a tap.
 pub fn touch_tap(app: &mut HeadlessAppContext, window: AnyWindowHandle, at: Point<Pixels>) {
     assert_inside(app, window, at);
-    dispatch(
-        app,
-        window,
-        vec![
-            gpui::MouseDownEvent {
-                position: at,
-                button: MouseButton::Left,
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            }
-            .to_platform_input(),
-            gpui::MouseUpEvent {
-                position: at,
-                button: MouseButton::Left,
-                modifiers: Default::default(),
-                click_count: 1,
-            }
-            .to_platform_input(),
-        ],
-    );
+    let mut finger = Finger::new();
+    finger.touch(app, window, TouchAction::Down, at, Duration::ZERO);
+    finger.touch(app, window, TouchAction::Up, at, Duration::ZERO);
+}
+
+/// A finger that lands and rests still until the long-press time has passed,
+/// then lifts. The fork's frame clock decides what gpui sees.
+pub fn touch_long_press(app: &mut HeadlessAppContext, window: AnyWindowHandle, at: Point<Pixels>) {
+    assert_inside(app, window, at);
+    let mut finger = Finger::new();
+    finger.touch(app, window, TouchAction::Down, at, Duration::ZERO);
+    finger.frame(app, window, LONG_PRESS);
+    finger.touch(app, window, TouchAction::Up, at, LONG_PRESS);
 }
 
 /// A finger drag from `from` to `to` in `steps` equal moves, one frame per
-/// move. The sequence is the fork's for a drag past the slop:
-/// - every move: MouseMove with the left button pressed (window.rs:1729);
-/// - the first move past the slop: ScrollWheel `Started` with the delta from
-///   the landing point; each later move: ScrollWheel `Moved` with its own delta
-///   (window.rs:1678-1709, flushed once per frame at :1395-1430);
-/// - the lift: ScrollWheel `Ended` with the rest of the delta, then MouseUp
-///   (window.rs:1801, :1807). No MouseDown.
-///
-/// The caller settles the window afterwards.
+/// move, then the lift. The moves come 1 ms apart, so a drag never rests long
+/// enough to be a long press. The caller settles the window afterwards.
 pub fn touch_drag(
     app: &mut HeadlessAppContext,
     window: AnyWindowHandle,
@@ -100,62 +129,27 @@ pub fn touch_drag(
     assert_inside(app, window, from);
     assert_inside(app, window, to);
 
-    let point = |x: f32, y: f32| Point {
-        x: Pixels::from(x),
-        y: Pixels::from(y),
-    };
-    let wheel = |at: Point<Pixels>, dx: f32, dy: f32, phase: gpui::TouchPhase| {
-        gpui::ScrollWheelEvent {
-            position: at,
-            delta: gpui::ScrollDelta::Pixels(point(dx, dy)),
-            modifiers: Default::default(),
-            touch_phase: phase,
-        }
-        .to_platform_input()
-    };
-
-    let mut scrolling_from: Option<(f32, f32)> = None;
+    let mut finger = Finger::new();
+    finger.touch(app, window, TouchAction::Down, from, Duration::ZERO);
     for k in 1..=steps {
         let t = k as f32 / steps as f32;
-        let (x, y) = (fx + (tx - fx) * t, fy + (ty - fy) * t);
-        let at = point(x, y);
-        let mut frame = vec![
-            gpui::MouseMoveEvent {
-                position: at,
-                pressed_button: Some(MouseButton::Left),
-                modifiers: Default::default(),
-            }
-            .to_platform_input(),
-        ];
-        match scrolling_from {
-            None => {
-                let (dx, dy) = (x - fx, y - fy);
-                if (dx * dx + dy * dy).sqrt() > SCROLL_SLOP {
-                    frame.push(wheel(at, dx, dy, gpui::TouchPhase::Started));
-                    scrolling_from = Some((x, y));
-                }
-            }
-            Some((px, py)) => {
-                frame.push(wheel(at, x - px, y - py, gpui::TouchPhase::Moved));
-                scrolling_from = Some((x, y));
-            }
-        }
-        dispatch(app, window, frame);
+        let at = Point {
+            x: Pixels::from(fx + (tx - fx) * t),
+            y: Pixels::from(fy + (ty - fy) * t),
+        };
+        finger.touch(
+            app,
+            window,
+            TouchAction::Move,
+            at,
+            Duration::from_millis(k as u64),
+        );
     }
-
-    let (px, py) = scrolling_from.expect("the last move is past the slop, so the drag scrolls");
-    dispatch(
+    finger.touch(
         app,
         window,
-        vec![
-            wheel(to, tx - px, ty - py, gpui::TouchPhase::Ended),
-            gpui::MouseUpEvent {
-                position: to,
-                button: MouseButton::Left,
-                modifiers: Default::default(),
-                click_count: 1,
-            }
-            .to_platform_input(),
-        ],
+        TouchAction::Up,
+        to,
+        Duration::from_millis(steps as u64),
     );
 }

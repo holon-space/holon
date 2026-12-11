@@ -121,6 +121,7 @@ mod test_platform_geometry_determinism;
 mod test_platform_smoke;
 mod text_colour_windowed;
 mod toast_stack_order_windowed;
+mod touch_context_menu_windowed;
 mod touch_scroll_windowed;
 mod tracked_layout_neutrality;
 mod tree_row_first_line_alignment;
