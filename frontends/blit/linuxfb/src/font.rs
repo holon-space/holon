@@ -53,6 +53,17 @@ impl FontdueText {
     }
 }
 
+/// The copy reuses the parsed faces and starts with an empty run cache.
+impl Clone for FontdueText {
+    fn clone(&self) -> Self {
+        Self {
+            regular: self.regular.clone(),
+            bold: self.bold.clone(),
+            runs: DeferredCache::new(RunScale, RUN_CACHE_BYTES),
+        }
+    }
+}
+
 fn load_face(path: &Path) -> Result<fontdue::Font, Error> {
     let bytes = fs::read(path).map_err(|source| Error::io(path, "read font", source))?;
     fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())

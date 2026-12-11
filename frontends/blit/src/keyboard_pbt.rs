@@ -362,14 +362,17 @@ fn taps_edit_the_text_their_labels_name() {
     }
 
     let cases = (
-        "[a-z ]{0,8}",
+        "\\PC{0,8}",
         0usize..9,
         prop::collection::vec(any::<Index>().prop_map(Tap::Pick), 0..40),
     );
-    TestRunner::new(Config::default())
-        .run(&cases, |(before, cursor, taps)| {
-            let cursor = cursor.min(before.chars().count());
-            run(&before, cursor, &taps).map(|_| ())
-        })
-        .unwrap();
+    TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&cases, |(before, cursor, taps)| {
+        let cursor = cursor.min(before.chars().count());
+        run(&before, cursor, &taps).map(|_| ())
+    })
+    .unwrap();
 }

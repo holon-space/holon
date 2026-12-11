@@ -175,6 +175,11 @@ fn planting() -> impl Strategy<Value = (&'static str, Break)> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
     /// A planted off-level grey, alpha, or colour outside the accents in any
     /// field of the Kindle theme is found and named.
     #[test]

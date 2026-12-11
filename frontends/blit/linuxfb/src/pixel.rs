@@ -6,8 +6,9 @@ use blit_gui::color::Color;
 /// the Kindle Colorsoft.
 pub type Rgba32 = blit_cpu::PackedPixel<0, 8, 16, 0xff00_0000>;
 
-/// An 8 bit grey pixel, 0 black and 255 white. A grey colour (R = G = B)
-/// becomes exactly that level.
+/// An 8 bit grey pixel, 0 black and 255 white. An opaque colour becomes the
+/// level nearest its luma among the 16 an e-ink panel shows without dithering
+/// (multiples of 0x11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Gray8(pub u8);
@@ -30,7 +31,10 @@ impl Pixel for Gray8 {
 
     #[inline(always)]
     fn from_rgb(red: u8, green: u8, blue: u8) -> Self {
-        Self(Self::luma(red, green, blue))
+        // Rounds the unshifted luma, so the snap sees the luma's fraction.
+        let weighted = 77 * u32::from(red) + 150 * u32::from(green) + 29 * u32::from(blue);
+        let level = (weighted + 0x11 * 128) / (0x11 * 256);
+        Self(level as u8 * 0x11)
     }
 
     #[inline(always)]

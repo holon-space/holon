@@ -5,6 +5,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use blit::LogicalRect;
 use blit_cpu::Pixel;
@@ -93,17 +94,25 @@ fn panel_level() -> impl Strategy<Value = u8> {
     (0u8..16).prop_map(|level| level * 0x11)
 }
 
-/// A theme colour the given depth must show unchanged: a grey on a grey panel
-/// (panel levels and any other grey), any opaque colour on an RGBA panel.
+/// An opaque colour; on a grey panel also the panel levels themselves.
 fn opaque_color(depth: Depth) -> BoxedStrategy<Color> {
     match depth {
-        Depth::Gray8 => prop_oneof![panel_level(), any::<u8>()]
-            .prop_map(|v| Color::rgb(v, v, v))
-            .boxed(),
-        Depth::Rgba32 => any::<[u8; 3]>()
-            .prop_map(|[r, g, b]| Color::rgb(r, g, b))
-            .boxed(),
+        Depth::Gray8 => prop_oneof![
+            panel_level().prop_map(|v| Color::rgb(v, v, v)),
+            any_opaque()
+        ]
+        .boxed(),
+        Depth::Rgba32 => any_opaque().boxed(),
     }
+}
+
+/// The panel level nearest the colour's Rec. 601 luma.
+fn nearest_level(color: Color) -> u8 {
+    let luma = (77.0 * f64::from(color.red)
+        + 150.0 * f64::from(color.green)
+        + 29.0 * f64::from(color.blue))
+        / 256.0;
+    ((luma / 17.0).round() * 17.0) as u8
 }
 
 /// A filled grid cell in physical pixels.
@@ -199,8 +208,11 @@ fn context<P: Pixel>(path: &Path, geometry: FbGeometry) -> EinkCtx<blit_linuxfb:
         .expect("map the fake framebuffer")
         .into_buffer::<P>()
         .expect("a buffer of the panel's depth");
-    let text = FontdueText::open(&font(), &font()).expect("load the test font");
-    EinkCtx::new(buffer, Box::new(text))
+    // Parsing the font is most of a case's time, so it is parsed once.
+    static TEXT: OnceLock<FontdueText> = OnceLock::new();
+    let text =
+        TEXT.get_or_init(|| FontdueText::open(&font(), &font()).expect("load the test font"));
+    EinkCtx::new(buffer, Box::new(text.clone()))
 }
 
 fn rect(cell: &Cell) -> LogicalRect {
@@ -236,13 +248,7 @@ fn render_cells<P: Pixel>(path: &Path, panel: Panel, cells: &[Cell]) {
 
 fn pixel_bytes(depth: Depth, color: Color) -> Vec<u8> {
     match depth {
-        Depth::Gray8 => {
-            assert!(
-                color.red == color.green && color.green == color.blue,
-                "grey panels get greys only"
-            );
-            vec![color.red]
-        }
+        Depth::Gray8 => vec![nearest_level(color)],
         Depth::Rgba32 => vec![color.red, color.green, color.blue, 0xFF],
     }
 }
@@ -285,12 +291,55 @@ fn refusal_paint<B: blit_cpu::PixelBuffer + 'static>(
     }
 }
 
+/// kindle.yaml's accents: primary, primaryDark, primaryLight, success, error,
+/// warning.
+const KINDLE_ACCENTS: [[u8; 3]; 6] = [
+    [0x00, 0x66, 0x6A],
+    [0x00, 0x44, 0x48],
+    [0x2A, 0x8A, 0x8A],
+    [0x2E, 0x6B, 0x2E],
+    [0xB0, 0x28, 0x1C],
+    [0xA8, 0x5A, 0x00],
+];
+
+/// A grey panel shows any opaque colour as the panel level nearest its luma,
+/// so no colour reaches the panel as a grey it dithers. The Kindle accents run
+/// first.
+#[test]
+fn opaque_colours_snap_to_the_nearest_panel_level() {
+    let check = |[r, g, b]: [u8; 3]| {
+        prop_assert_eq!(
+            Gray8::from_rgb(r, g, b).0,
+            nearest_level(Color::rgb(r, g, b)),
+            "#{:02X}{:02X}{:02X}",
+            r,
+            g,
+            b
+        );
+        Ok(())
+    };
+    for accent in KINDLE_ACCENTS {
+        check(accent).unwrap();
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&any::<[u8; 3]>(), check)
+    .unwrap();
+}
+
 proptest! {
-    /// Every pixel of an opaque fill is the fill's colour, byte for byte: a
-    /// grey reaches a grey panel unchanged, so a theme grey on a panel level
-    /// shows without dithering. The line padding stays untouched.
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Every pixel of an opaque fill is the colour the panel shows for it,
+    /// byte for byte: the colour itself on an RGBA panel, the nearest panel
+    /// level on a grey panel. The line padding stays untouched.
     #[test]
-    fn opaque_fills_reach_the_panel_unchanged((panel, cells) in scene()) {
+    fn opaque_fills_reach_the_panel_as_the_panel_shows_them((panel, cells) in scene()) {
         let dir = tempfile::tempdir().unwrap();
         let path = fake_framebuffer(dir.path(), panel);
         match panel.depth {
