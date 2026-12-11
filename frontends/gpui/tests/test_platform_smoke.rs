@@ -106,6 +106,7 @@ fn holon_renders_under_test_platform() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-Spike",
                 cx,
             )

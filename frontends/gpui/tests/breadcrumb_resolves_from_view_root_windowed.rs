@@ -231,6 +231,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Breadcrumb-View-Root",
                 cx,
             )
@@ -610,6 +611,7 @@ fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Breadcrumb-Slot",
                 cx,
             )
@@ -784,6 +786,7 @@ fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Breadcrumb-ErrorToast",
                 cx,
             )
@@ -952,6 +955,7 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
                 NavigationState::new(),
                 bounds.clone(),
                 Some(debug_services.clone()),
+                None,
                 None,
                 "Holon-Breadcrumb-Newborn",
                 cx,

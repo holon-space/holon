@@ -368,6 +368,7 @@ fn boot_two_tab_window(title: &str) -> TwoTabWindow {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 title,
                 cx,
             )

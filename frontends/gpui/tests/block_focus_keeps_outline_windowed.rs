@@ -264,6 +264,7 @@ fn raising_the_keyboard_must_not_hide_the_block_rows() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Keyboard-Inset",
                 cx,
             )
@@ -393,6 +394,7 @@ fn a_short_window_still_paints_the_outline() {
                 nav,
                 bounds.clone(),
                 Some(debug_services.clone()),
+                None,
                 None,
                 "Holon-Block-Focus-Outline",
                 cx,

@@ -184,6 +184,7 @@ fn an_in_memory_secret_session_paints_the_banner_that_admits_it() {
                 bounds.clone(),
                 None,
                 Some(bus),
+                None,
                 "Holon-SecretsInMemoryBanner-Windowed",
                 cx,
             )

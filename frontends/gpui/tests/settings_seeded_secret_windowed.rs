@@ -219,6 +219,7 @@ fn a_secret_planted_by_a_seed_file_paints_as_stored_and_masked() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SeededSecret-Windowed",
                 cx,
             )

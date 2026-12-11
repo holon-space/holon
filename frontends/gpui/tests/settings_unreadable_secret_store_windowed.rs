@@ -242,6 +242,7 @@ fn settings_paint_and_disclose_a_secret_store_that_cannot_be_read() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-UnreadableSecretStore-Windowed",
                 cx,
             )

@@ -104,6 +104,7 @@ fn capture_screenshot_through_the_pump_returns_the_painted_frame() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "screenshot-readback-windowed",
                 cx,
             )

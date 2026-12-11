@@ -307,6 +307,7 @@ fn the_settings_modal_paints_the_integration_rows_operations() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SettingsIntegrations-Windowed",
                 cx,
             )

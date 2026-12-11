@@ -426,6 +426,7 @@ fn the_last_integrations_row_switch_is_clickable() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SettingsIntegrationsLastRowToggle-Windowed",
                 cx,
             )

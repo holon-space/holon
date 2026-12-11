@@ -417,6 +417,7 @@ fn the_setup_columns_operation_buttons_wrap_instead_of_leaving_the_column() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SetupColumnWraps-Windowed",
                 cx,
             )

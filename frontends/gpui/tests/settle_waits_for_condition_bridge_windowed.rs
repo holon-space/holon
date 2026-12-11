@@ -166,6 +166,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
                 bounds.clone(),
                 None,
                 Some(bus.clone()),
+                None,
                 "Holon-SettleConditionBridge-Windowed",
                 cx,
             )

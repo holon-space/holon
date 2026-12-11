@@ -267,6 +267,7 @@ fn boot_holon_window(
         bounds_registry,
         Some(debug.clone()),
         Some(degraded_bus),
+        None,
         "Holon",
         cx,
     )

@@ -107,6 +107,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-CmdEnter",
                 cx,
             )

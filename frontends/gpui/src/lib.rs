@@ -2467,6 +2467,7 @@ pub fn launch_holon_window_rebindable(
     bounds_registry: BoundsRegistry,
     debug: Option<Arc<holon_mcp::server::DebugServices>>,
     degraded_bus: Option<Arc<holon_conditions::ConditionBus>>,
+    share_backend: Option<Arc<holon_loro::loro_share_backend::LoroShareBackend>>,
     title: &str,
     cx: &mut App,
 ) -> Option<RebindHandle> {
@@ -2474,7 +2475,7 @@ pub fn launch_holon_window_rebindable(
         session,
         engine,
         debug,
-        None,
+        share_backend,
         degraded_bus,
         rt_handle,
         nav,

@@ -520,6 +520,7 @@ fn boot() -> (Booted, Arc<DevicePairing>) {
                 bounds.clone(),
                 None,
                 Some(bus.clone()),
+                None,
                 "Holon-PairingEntry-Windowed",
                 cx,
             )

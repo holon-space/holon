@@ -227,6 +227,7 @@ fn paint(page_id: &str, file: &str, org: &str, window_title: &'static str) -> Pa
                 bounds.clone(),
                 None,
                 None,
+                None,
                 window_title,
                 cx,
             )

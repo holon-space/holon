@@ -161,6 +161,7 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Windowed-Slice",
                 cx,
             )
@@ -620,6 +621,7 @@ fn nested_live_block_paints_the_rows_its_model_holds() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Nested-LiveBlock-Slice",
                 cx,
             )
@@ -811,6 +813,7 @@ fn boot_band_page(app: &mut HeadlessAppContext, post_count: usize) -> BandPage {
                 nav,
                 bounds.clone(),
                 Some(debug_services.clone()),
+                None,
                 None,
                 "Holon-Band-Geometry-Slice",
                 cx,

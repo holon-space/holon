@@ -76,6 +76,7 @@ fn blur_commits_pending_text() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-Blur-Test",
                 app,
             )

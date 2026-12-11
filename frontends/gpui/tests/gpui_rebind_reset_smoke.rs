@@ -142,6 +142,7 @@ fn rebind_reset_smoke() {
                 bounds.clone(),
                 Some(debug.clone()),
                 None,
+                None,
                 "Holon-Rebind-Smoke",
                 cx,
             )

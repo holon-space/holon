@@ -267,6 +267,7 @@ fn drive_external_split_then_chord(
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 window_title,
                 cx,
             )

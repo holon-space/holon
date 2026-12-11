@@ -368,6 +368,7 @@ fn boot(title: &'static str) -> Booted {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 title,
                 cx,
             )
