@@ -229,10 +229,20 @@ fn boot_holon_window(
 
         let degraded_bus =
             (*injector.resolve::<std::sync::Arc<holon_conditions::ConditionBus>>()).clone();
+        let share_backend = (*injector
+            .try_resolve::<std::sync::Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
+            .map_err(|e| {
+                BootError::new(
+                    BootComponent::Loro,
+                    BootStage::SessionResolve,
+                    anyhow::anyhow!("resolve the subtree share backend: {e}"),
+                )
+            })?)
+        .clone();
 
-        Ok::<_, BootError>((session, engine, debug, degraded_bus, app))
+        Ok::<_, BootError>((session, engine, debug, degraded_bus, share_backend, app))
     });
-    let (session, engine, debug, degraded_bus, app) = match booted {
+    let (session, engine, debug, degraded_bus, share_backend, app) = match booted {
         Ok(booted) => booted,
         Err(e) => {
             // A plain drop would wait on this UI thread for the failed boot's
@@ -259,15 +269,15 @@ fn boot_holon_window(
         crate::navigation_state::NavigationState::with_input_router(debug.input_router.clone());
     nav.set_navigation_debug(debug.navigation_state.clone());
     let bounds_registry = BoundsRegistry::new();
-    let handle = crate::launch_holon_window_rebindable(
+    let handle = crate::launch_holon_window_rebindable_with_share(
         session,
         engine,
         rt_handle,
         nav,
         bounds_registry,
         Some(debug.clone()),
-        Some(degraded_bus),
-        None,
+        degraded_bus,
+        share_backend,
         "Holon",
         cx,
     )

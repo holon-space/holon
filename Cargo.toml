@@ -448,7 +448,7 @@ gpui_macros = { git = "https://github.com/holon-space/zed.git", rev = "94b5ac565
 # `InstanceDescriptor` on iOS (without it the Metal layer shows only its clear
 # color) and ports gpui-mobile to the Zed base rev above.
 [patch."https://github.com/itsbalamurali/gpui-mobile"]
-gpui-mobile = { git = "https://github.com/holon-space/gpui-mobile.git", rev = "49f07d280d5295cc0d546062eb245e670c631b2f" }
+gpui-mobile = { git = "https://github.com/holon-space/gpui-mobile.git", rev = "620e59632103eebc8ba1500098e84af3222afc6f" }
 
 [patch.crates-io]
 # core-graphics 0.24.0 unchanged EXCEPT the never-called `set_font_smoothing_style`

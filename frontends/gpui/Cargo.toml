@@ -171,6 +171,8 @@ tracing-oslog = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# The touch helpers of the windowed tests run the fork's own touch classifier.
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", default-features = false }
 # The settings window rung stores a preference before the modal renders.
 toml.workspace = true
 # Installs the capturing tracing subscriber before `main`/the libtest harness in
