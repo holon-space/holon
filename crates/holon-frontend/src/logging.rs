@@ -617,9 +617,9 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             in_scope(scope, || {
                 for_each_message_printing_level();
-                tracing::debug!(target: "rmcp::handler::server", "x");
                 tracing::info!(target: "holon_latency", stage = "x");
                 tracing::warn!(target: "holon_latency", stage = "x");
+                tracing::debug!(target: "rmcp::handler::server", "x");
             })
         });
         let out = seen.0.lock().expect("seen lock").clone();
