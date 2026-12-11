@@ -10761,7 +10761,7 @@ mod tests {
             failures.push("the advertiser still serves the share after stop returned".to_string());
             tokio::time::timeout(
                 STOP_HANG,
-                peer.accept_shared_subtree("block:root-b", ticket),
+                peer.accept_shared_subtree("block:root-b", holon_api::Secret::new(ticket)),
             )
             .await
             .expect("the dial to the stopped backend never ended: hung")
