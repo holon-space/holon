@@ -97,6 +97,7 @@ fn the_tab_strip_draws_an_open_tab_without_being_prodded() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Tab-Strip-Boot",
                 cx,
             )

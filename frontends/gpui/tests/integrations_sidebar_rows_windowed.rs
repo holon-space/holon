@@ -494,6 +494,7 @@ fn integration_rows_show_name_icon_aligned_status_and_open_their_view() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntegrationsSidebarRows-Windowed",
                 cx,
             )

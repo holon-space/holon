@@ -166,6 +166,7 @@ fn boot_and_snapshot(runtime: &Arc<tokio::runtime::Runtime>) -> Snap {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-Determinism",
                 cx,
             )

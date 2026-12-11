@@ -250,6 +250,7 @@ fn sim_driver_waits_wait_for_their_change() {
                 bounds,
                 Some(debug_services),
                 None,
+                None,
                 "Holon-TestPlatform-SimDriverWaits",
                 cx,
             )

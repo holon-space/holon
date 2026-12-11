@@ -211,6 +211,7 @@ fn a_failing_sync_paints_its_own_glyph_not_the_healthy_one() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntegrationSyncFailing-Windowed",
                 cx,
             )

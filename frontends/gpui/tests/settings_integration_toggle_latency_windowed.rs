@@ -232,6 +232,7 @@ fn clicking_the_settings_switch_opens_and_closes_a_latency_interaction() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntegrationToggleLatency-Windowed",
                 cx,
             )

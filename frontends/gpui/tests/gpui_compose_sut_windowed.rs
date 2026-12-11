@@ -142,6 +142,7 @@ fn window_renders_compose_sut_base_and_base_hosts_backend() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-ComposeSut-Windowed",
                 cx,
             )
@@ -235,6 +236,7 @@ fn overlay_windowed_caps_composes_layout_backend_and_driver_over_a_live_window()
                 nav,
                 bounds.clone(),
                 Some(debug.clone()),
+                None,
                 None,
                 "Holon-ComposeSut-Overlay",
                 cx,

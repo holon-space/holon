@@ -232,6 +232,7 @@ fn a_real_engine_nested_page_paints_its_children_when_opened() {
                 bounds.clone(),
                 Some(debug.clone()),
                 None,
+                None,
                 "Holon-NestedPage-RealEngine",
                 cx,
             )

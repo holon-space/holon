@@ -180,6 +180,7 @@ fn boot(title: &'static str, window_size: &str) -> Harness {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 title,
                 cx,
             )

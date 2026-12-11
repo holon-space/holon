@@ -70,6 +70,7 @@ fn spurious_blur_does_not_dismiss_the_soft_keyboard() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SoftKeyboard-Test",
                 app,
             )

@@ -144,6 +144,7 @@ impl Fixture {
                     bounds.clone(),
                     Some(debug_services.clone()),
                     None,
+                    None,
                     window_name,
                     cx,
                 )

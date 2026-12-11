@@ -150,6 +150,7 @@ fn window_registry_chords_reach_their_window() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-WindowChords",
                 cx,
             )

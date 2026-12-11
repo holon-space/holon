@@ -347,6 +347,7 @@ pub(crate) fn with_action_bar_window(window_size: &str, run: impl FnOnce(&mut Fi
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Action-Bar",
                 cx,
             )

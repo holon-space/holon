@@ -124,6 +124,7 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Journals-Viewport",
                 cx,
             )

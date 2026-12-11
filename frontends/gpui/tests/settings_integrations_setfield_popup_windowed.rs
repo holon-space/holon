@@ -231,6 +231,7 @@ fn clicking_multi_param_set_field_opens_param_popup_then_dispatches() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SetFieldPopup-Windowed",
                 cx,
             )
@@ -433,6 +434,7 @@ fn with_settings_open(
                 runtime.handle().clone(),
                 nav,
                 bounds.clone(),
+                None,
                 None,
                 None,
                 "Holon-SetFieldPopup-Dismissal-Windowed",

@@ -246,6 +246,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-Journals-LogSeq",
                 cx,
             )

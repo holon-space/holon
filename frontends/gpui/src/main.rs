@@ -268,6 +268,7 @@ fn main() -> Result<()> {
                     bounds_registry,
                     Some(debug.clone()),
                     Some(degraded_bus),
+                    None,
                     "Holon",
                     cx,
                 )

@@ -531,6 +531,7 @@ impl Sweep {
                     bounds.clone(),
                     None,
                     None,
+                    None,
                     "Holon-SettingsIntegrationsTableFits-Windowed",
                     cx,
                 )

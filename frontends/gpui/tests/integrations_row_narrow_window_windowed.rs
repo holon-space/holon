@@ -251,6 +251,7 @@ fn a_long_integration_name_does_not_push_the_status_out_of_its_row() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntegrationsNarrowRow-Windowed",
                 cx,
             )
