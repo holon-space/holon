@@ -183,7 +183,9 @@ fn refused() -> impl Strategy<Value = Refused> {
 }
 
 fn font() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/DejaVuSans.ttf")
+    let dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR for a test run");
+    Path::new(&dir).join("../../../assets/fonts/DejaVuSans.ttf")
 }
 
 fn fake_framebuffer(dir: &Path, panel: Panel) -> PathBuf {

@@ -17,6 +17,137 @@
         "layer": "UI",
         "dirs": [
           {
+            "name": "linuxfb",
+            "path": "blit/linuxfb",
+            "c4_level": "unknown",
+            "description": "blit on a Linux framebuffer device: 8 bpp grey and 32 bpp RGBA panels, evdev touch, fontdue text and the e-ink refresh of MediaTek Kindles. Depends on blit crates and libc only, never on a Holon crate.",
+            "pattern_status": "planned",
+            "content": "blit on a Linux framebuffer device: 8 bpp grey and 32 bpp RGBA panels,\nevdev touch, fontdue text and the e-ink refresh of MediaTek Kindles.\nDepends on blit crates and libc only, never on a Holon crate.",
+            "source_file": "blit/linuxfb/src/lib.rs",
+            "parent": "blit",
+            "dirs": [
+              {
+                "name": "examples",
+                "path": "blit/linuxfb/examples",
+                "files": [
+                  {
+                    "name": "grey_levels.rs"
+                  }
+                ]
+              },
+              {
+                "name": "kindle",
+                "path": "blit/linuxfb/kindle",
+                "dirs": [
+                  {
+                    "name": "cc-probe",
+                    "path": "blit/linuxfb/kindle/cc-probe",
+                    "dirs": [
+                      {
+                        "name": "src",
+                        "path": "blit/linuxfb/kindle/cc-probe/src",
+                        "files": [
+                          {
+                            "name": "main.rs"
+                          }
+                        ]
+                      }
+                    ],
+                    "files": [
+                      {
+                        "name": "Cargo.toml"
+                      },
+                      {
+                        "name": "build.rs"
+                      }
+                    ]
+                  },
+                  {
+                    "name": "kual",
+                    "path": "blit/linuxfb/kindle/kual",
+                    "dirs": [
+                      {
+                        "name": "grey-levels",
+                        "path": "blit/linuxfb/kindle/kual/grey-levels",
+                        "files": [
+                          {
+                            "name": "menu.json"
+                          },
+                          {
+                            "name": "run.sh"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "cargo-armv7.sh"
+                  },
+                  {
+                    "name": "stage-grey-levels.sh"
+                  }
+                ]
+              },
+              {
+                "name": "src",
+                "path": "blit/linuxfb/src",
+                "dirs": [
+                  {
+                    "name": "eink",
+                    "path": "blit/linuxfb/src/eink",
+                    "files": [
+                      {
+                        "name": "mxcfb_mtk.rs"
+                      }
+                    ]
+                  }
+                ],
+                "files": [
+                  {
+                    "name": "context.rs"
+                  },
+                  {
+                    "name": "error.rs"
+                  },
+                  {
+                    "name": "fb.rs"
+                  },
+                  {
+                    "name": "font.rs"
+                  },
+                  {
+                    "name": "lib.rs"
+                  },
+                  {
+                    "name": "pixel.rs"
+                  },
+                  {
+                    "name": "simd_arm.rs"
+                  },
+                  {
+                    "name": "touch.rs"
+                  }
+                ]
+              },
+              {
+                "name": "tests",
+                "path": "blit/linuxfb/tests",
+                "files": [
+                  {
+                    "name": "backend_pbt.rs"
+                  }
+                ]
+              }
+            ],
+            "files": [
+              {
+                "name": "Cargo.toml"
+              }
+            ]
+          },
+          {
             "name": "src",
             "path": "blit/src",
             "dirs": [
@@ -63,6 +194,15 @@
               },
               {
                 "name": "input_pump.rs"
+              },
+              {
+                "name": "keyboard.rs"
+              },
+              {
+                "name": "keyboard_pbt.rs"
+              },
+              {
+                "name": "kindle_theme_rules.rs"
               },
               {
                 "name": "kitty_keys.rs"

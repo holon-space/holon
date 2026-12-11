@@ -320,10 +320,19 @@ fn run(
     Ok((editor.text, editor.exit))
 }
 
+/// (text before, cursor, tapped labels, text after, how the edit ended)
+type FixedCase = (
+    &'static str,
+    usize,
+    &'static [&'static str],
+    &'static str,
+    Option<EditExit>,
+);
+
 /// Fixed cases run first: shift is one-shot, the second layer types digits
 /// and `abc` returns, erase removes the last typed character, enter submits
 /// the typed text, and an erase at the start joins the block.
-const FIXED: &[(&str, usize, &[&str], &str, Option<EditExit>)] = &[
+const FIXED: &[FixedCase] = &[
     ("", 0, &["shift", "H", "i"], "Hi", None),
     ("", 0, &["123", "1", "2", "abc", "a"], "12a", None),
     ("", 0, &["a", "b", "del", "c"], "ac", None),
