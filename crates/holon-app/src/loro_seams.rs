@@ -1046,16 +1046,19 @@ fn file_subject(path: &Path) -> String {
 
 /// `MountRegistry` (Inc 3) backed by the global Loro tree's mount nodes — the
 /// authoritative, non-user-authorable signal for "is this id a real shared
-/// subtree mount?". Delegates to `LoroShareBackend::is_registered_mount`.
+/// subtree mount?". Delegates to `LoroShareBackend::registered_mount`.
 pub struct LoroMountRegistry {
     pub backend: Arc<holon_loro::loro_share_backend::LoroShareBackend>,
 }
 
 #[async_trait]
 impl holon_filesystem::MountRegistry for LoroMountRegistry {
-    async fn is_registered_mount(&self, block_id: &EntityUri) -> anyhow::Result<bool> {
+    async fn registered_mount(
+        &self,
+        block_id: &EntityUri,
+    ) -> anyhow::Result<Option<holon_filesystem::MountKind>> {
         self.backend
-            .is_registered_mount(block_id.as_str())
+            .registered_mount(block_id.as_str())
             .await
             .map_err(|e| anyhow::anyhow!("mount registry check for {block_id}: {e}"))
     }

@@ -1456,16 +1456,19 @@ impl LoroShareBackend {
         Ok(())
     }
 
-    /// Whether `block_id` is an AUTHORITATIVELY-registered shared-subtree mount
-    /// — i.e. a real mount NODE exists for it in the global Loro tree
-    /// (created by `share_subtree`/`accept_shared_subtree`, carrying
-    /// non-user-authorable mount metadata). This is the sound signal the
-    /// org write-back ingest guard consults so a hand-authored file that
-    /// merely carries a `:share-role: mount:` drawer property (which
-    /// round-trips into SQL) is still ingested normally instead of being
-    /// silently skipped (data loss). The global doc is loaded before the
-    /// org ingest sweep, so this is answerable at first ingest.
-    pub async fn is_registered_mount(&self, block_id: &str) -> Result<bool> {
+    /// The kind of the AUTHORITATIVELY-registered shared-subtree mount whose
+    /// file has the document id `block_id` — a real mount NODE in the global
+    /// Loro tree (created by `share_subtree`/`accept_shared_subtree`, carrying
+    /// non-user-authorable mount metadata) — or `None` when there is none. The
+    /// org write-back ingest guard consults it, so a hand-authored file that
+    /// merely carries a `:share-role: mount:` drawer property is still
+    /// ingested normally. A mount whose kind cannot be read is an error. The
+    /// global doc is loaded before the org ingest sweep, so this is
+    /// answerable at first ingest.
+    pub async fn registered_mount(
+        &self,
+        block_id: &str,
+    ) -> Result<Option<holon_filesystem::MountKind>> {
         let bare = block_id.strip_prefix("block:").unwrap_or(block_id);
         let collab = self.global_doc().await?;
         Ok(collab.with_read(|doc| {
@@ -1480,17 +1483,20 @@ impl LoroShareBackend {
                 if let Some(sid) = read_stable_id(&tree, node.id)
                     && sid.strip_prefix("block:").unwrap_or(&sid) == bare
                 {
-                    return Ok(true);
+                    return Ok(Some(match info.kind()? {
+                        ShareKind::Page { .. } => holon_filesystem::MountKind::PageShare,
+                        ShareKind::Block => holon_filesystem::MountKind::BlockShare,
+                    }));
                 }
                 // A page share's file is the page's own: its document id is
                 // the shared root's, placed by this mount.
                 if let shared_tree::KindRecord::Recorded(ShareKind::Page { root }) = &info.kind
                     && root == bare
                 {
-                    return Ok(true);
+                    return Ok(Some(holon_filesystem::MountKind::PageShare));
                 }
             }
-            Ok(false)
+            Ok(None)
         })?)
     }
 
@@ -7384,10 +7390,11 @@ mod tests {
         seed_page(&backend_b, "root-b", None, "Root B").await;
         for (side, backend) in [("sharer", &backend_a), ("receiver", &backend_b)] {
             assert!(
-                !backend
-                    .is_registered_mount("block:shared-page")
+                backend
+                    .registered_mount("block:shared-page")
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .is_none(),
                 "the {side} registers the page as a mount before any share"
             );
         }
@@ -7413,15 +7420,17 @@ mod tests {
 
         for (side, backend) in [("sharer", &backend_a), ("receiver", &backend_b)] {
             assert!(
-                backend
-                    .is_registered_mount("block:shared-page")
-                    .await
-                    .unwrap(),
+                backend.registered_mount("block:shared-page").await.unwrap()
+                    == Some(holon_filesystem::MountKind::PageShare),
                 "the {side} does not register the shared page as a mount"
             );
         }
         assert!(
-            !backend_b.is_registered_mount("block:root-b").await.unwrap(),
+            backend_b
+                .registered_mount("block:root-b")
+                .await
+                .unwrap()
+                .is_none(),
             "the page the share hangs under is not a mount"
         );
 

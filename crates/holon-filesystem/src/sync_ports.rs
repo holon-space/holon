@@ -721,6 +721,15 @@ pub trait WritebackDisclosure: Send + Sync {
     // contract.
     fn share_file_held(&self, _path: &Path, _reason: &str, _of: holon_conditions::HeldFor) {}
 
+    /// Signal that Holon did not read in the edit of the title line of
+    /// `path`, the file of the container page `block` of a block share: that
+    /// title is this device's own and never reaches peers, so Holon renders
+    /// it again. The rest of the file is read in. Keyed by `path`; holds for
+    /// the session.
+    // ALLOW(unused_param): trait default; the names document the override's
+    // contract.
+    fn container_title_refused(&self, _path: &Path, _block: &EntityUri) {}
+
     /// Signal that Holon kept the text `of` of `path` at `copies`, outside
     /// the vault. Keyed by `path`; holds for the session.
     // ALLOW(unused_param): trait default; the names document the override's
@@ -883,10 +892,22 @@ pub trait WritebackDisclosure: Send + Sync {
 /// tests) ⇒ the guard treats nothing as a projection and ingests normally.
 #[async_trait]
 pub trait MountRegistry: Send + Sync {
-    /// True iff `block_id` is an authoritatively-registered shared-subtree
-    /// mount (a real mount node in the global tree), NOT merely a block
-    /// carrying a user-authored `share-role` drawer property.
-    async fn is_registered_mount(&self, block_id: &EntityUri) -> Result<bool>;
+    /// The kind of the authoritatively-registered shared-subtree mount whose
+    /// file has the document id `block_id` (a real mount node in the global
+    /// tree), or `None` when it is not one, even if the block carries a
+    /// user-authored `share-role` drawer property. A mount whose kind cannot
+    /// be read is an error.
+    async fn registered_mount(&self, block_id: &EntityUri) -> Result<Option<MountKind>>;
+}
+
+/// What a registered mount's file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountKind {
+    /// The shared page itself: its title is shared content.
+    PageShare,
+    /// A synthetic container page around a shared block: its title line is
+    /// the mount's own, never shared.
+    BlockShare,
 }
 
 /// Resolved once the boot has loaded every persisted share document. Write-back

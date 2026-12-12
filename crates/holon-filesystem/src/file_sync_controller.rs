@@ -2113,7 +2113,7 @@ impl FileSyncController {
             // once — a vault of mounts must not emit a line per file per boot.
             if matches!(
                 self.probe_share_file(&file, &disk_content).await?,
-                ShareProbe::RegisteredMount(_)
+                ShareProbe::RegisteredMount(..)
             ) {
                 mounts_skipped += 1;
                 continue;
@@ -3919,7 +3919,7 @@ impl FileSyncController {
                 // below.
                 if !matches!(
                     self.probe_share_file(path, &disk_content).await?,
-                    ShareProbe::RegisteredMount(_)
+                    ShareProbe::RegisteredMount(..)
                 ) {
                     self.heal_title_less_doc_root(path, &disk_content).await?;
                 }
@@ -5410,12 +5410,14 @@ impl FileSyncController {
         if !is_shared_subtree_projection(&parsed.document, &parsed.blocks) {
             return Ok(ShareProbe::Ordinary);
         }
-        match &self.mount_registry {
-            Some(reg) if reg.is_registered_mount(&parsed.document.id).await? => {
-                Ok(ShareProbe::RegisteredMount(parsed.document.id))
-            }
-            _ => Ok(ShareProbe::UnregisteredDrawer(parsed.document.id)),
-        }
+        let kind = match &self.mount_registry {
+            Some(reg) => reg.registered_mount(&parsed.document.id).await?,
+            None => None,
+        };
+        Ok(match kind {
+            Some(kind) => ShareProbe::RegisteredMount(parsed.document.id, kind),
+            None => ShareProbe::UnregisteredDrawer(parsed.document.id),
+        })
     }
 
     /// The Base rule of a registered mount file (#1634, HOLD1634 a). Its
@@ -5443,7 +5445,7 @@ impl FileSyncController {
                 );
                 return Ok(MountBase::Ordinary);
             }
-            ShareProbe::RegisteredMount(page_id) => page_id,
+            ShareProbe::RegisteredMount(page_id, _) => page_id,
         };
         if self
             .last_projection
@@ -5583,7 +5585,8 @@ impl FileSyncController {
             .content
             .clone()
             .ok_or_else(|| anyhow::anyhow!("PublishHere: the held {} is gone", path.display()))?;
-        let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
+        let ShareProbe::RegisteredMount(page_id, _) = self.probe_share_file(path, &disk).await?
+        else {
             anyhow::bail!("PublishHere: {} is no share mount file", path.display());
         };
         let foreign = self.foreign_ids(path, &page_id, &disk).await?;
@@ -5665,7 +5668,8 @@ impl FileSyncController {
             .read_to_string(path)
             .await
             .with_context(|| format!("{exit:?}: read the held {}", path.display()))?;
-        let ShareProbe::RegisteredMount(page_id) = self.probe_share_file(path, &disk).await? else {
+        let ShareProbe::RegisteredMount(page_id, _) = self.probe_share_file(path, &disk).await?
+        else {
             anyhow::bail!("{exit:?}: {} is no share mount file", path.display());
         };
         let tmp = crate::fs_port::swap_temp_path(path)?;
@@ -11365,7 +11369,7 @@ impl FileSyncController {
             })?;
         let mount = matches!(
             self.probe_share_file(path, rendered).await?,
-            ShareProbe::RegisteredMount(_)
+            ShareProbe::RegisteredMount(..)
         );
         let row = EntityUri::file(&rel_path.to_string_lossy());
         match self.base_sidecars.put_intent(&row, rendered).await {
@@ -11528,9 +11532,9 @@ impl FileSyncController {
         }
         // A registered mount IS the share's own file — the gap does not exist.
         if let Some(reg) = &self.mount_registry {
-            match reg.is_registered_mount(doc_id).await {
-                Ok(true) => return,
-                Ok(false) => {}
+            match reg.registered_mount(doc_id).await {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(
                         doc_id = %doc_id,
@@ -11860,7 +11864,7 @@ enum ShareProbe {
     UnregisteredDrawer(EntityUri),
     /// A real mount: the file of a shared page, whose blocks live in the
     /// shared document.
-    RegisteredMount(EntityUri),
+    RegisteredMount(EntityUri, crate::sync_ports::MountKind),
 }
 
 /// What [`FileSyncController::mount_base_gate`] lets the ingest do.

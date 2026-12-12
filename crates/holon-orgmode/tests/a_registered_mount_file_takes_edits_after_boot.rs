@@ -44,6 +44,7 @@ use holon_filesystem::BlockDelta;
 use holon_filesystem::FileSyncController;
 use holon_filesystem::HoldExit;
 use holon_filesystem::IngestOutcome;
+use holon_filesystem::MountKind;
 use holon_filesystem::MountRegistry;
 use holon_filesystem::RealFileSystem;
 use holon_filesystem::fs_port::FileMeta;
@@ -67,16 +68,28 @@ const OTHER_PAGE: &str = "20260908T095000";
 /// steps take the indices below it.
 const FIRST_WRITE: usize = 7;
 
-/// Registers the page `DOC_ID` once `registered` is set.
-#[derive(Default)]
+/// Registers the page `DOC_ID` as a mount of `kind` once `registered` is set.
 struct PageMount {
     registered: AtomicBool,
+    kind: MountKind,
+}
+
+impl PageMount {
+    fn new(kind: MountKind) -> Arc<Self> {
+        Arc::new(PageMount {
+            registered: AtomicBool::new(false),
+            kind,
+        })
+    }
 }
 
 #[async_trait]
 impl MountRegistry for PageMount {
-    async fn is_registered_mount(&self, block_id: &EntityUri) -> anyhow::Result<bool> {
-        Ok(self.registered.load(Ordering::SeqCst) && *block_id == EntityUri::block(DOC_ID))
+    async fn registered_mount(&self, block_id: &EntityUri) -> anyhow::Result<Option<MountKind>> {
+        Ok(
+            (self.registered.load(Ordering::SeqCst) && *block_id == EntityUri::block(DOC_ID))
+                .then_some(self.kind),
+        )
     }
 }
 
@@ -288,6 +301,9 @@ enum OutsideEdit {
     Move {
         pick: usize,
     },
+    /// The page's title line. A block share's container title is refused
+    /// (P4); a page share's title is shared content.
+    Title,
 }
 
 /// How the controller first learns of an outside edit.
@@ -384,6 +400,7 @@ enum Start {
 
 #[derive(Clone, Debug)]
 struct Case {
+    kind: MountKind,
     registered: Registered,
     start: Start,
     steps: Vec<Step>,
@@ -398,6 +415,7 @@ fn any_case() -> impl Strategy<Value = Case> {
         pick.clone().prop_map(|pick| OutsideEdit::Delete { pick }),
         pick.clone().prop_map(|pick| OutsideEdit::Move { pick }),
     ];
+    let outside_or_title = prop_oneof![4 => outside.clone(), 1 => Just(OutsideEdit::Title)];
     let crash_at = prop_oneof![
         Just(CrashAt::BeforeWrite),
         Just(CrashAt::AfterWrite),
@@ -411,12 +429,13 @@ fn any_case() -> impl Strategy<Value = Case> {
         Just(Edit::NewHeadline),
     ];
     (
+        prop_oneof![Just(MountKind::PageShare), Just(MountKind::BlockShare)],
         prop_oneof![Just(Registered::BeforeBoot), Just(Registered::Live)],
         prop_oneof![3 => Just(Start::FileOnDisk), 1 => Just(Start::StoreOnly)],
         prop::collection::vec(
             prop_oneof![
                 2 => holon.clone().prop_map(Step::Holon),
-                3 => (outside.clone(), seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
+                3 => (outside_or_title, seen).prop_map(|(edit, seen)| Step::Outside { edit, seen }),
                 1 => prop_oneof![Just(Step::Restart), Just(Step::Crash)],
                 1 => holon.clone().prop_map(Step::HolonRefused),
                 1 => (holon.clone(), outside.clone(), prop::option::of(outside))
@@ -433,7 +452,8 @@ fn any_case() -> impl Strategy<Value = Case> {
             1..6,
         ),
     )
-        .prop_map(|(registered, start, steps)| Case {
+        .prop_map(|(kind, registered, start, steps)| Case {
+            kind,
             registered,
             start,
             steps,
@@ -701,17 +721,20 @@ fn static_cases() -> Vec<Case> {
                 }),
             )
             .map(move |steps| Case {
+                kind: MountKind::PageShare,
                 registered,
                 start: Start::FileOnDisk,
                 steps,
             })
             .chain([
                 Case {
+                    kind: MountKind::PageShare,
                     registered,
                     start: Start::StoreOnly,
                     steps: vec![],
                 },
                 Case {
+                    kind: MountKind::PageShare,
                     registered,
                     start: Start::StoreOnly,
                     steps: vec![
@@ -720,6 +743,21 @@ fn static_cases() -> Vec<Case> {
                     ],
                 },
             ])
+            // A title edit seen by its watcher event, then one Holon's next
+            // write finds: refused for a block share's container (P4), read
+            // in for a page share.
+            .chain(
+                [MountKind::PageShare, MountKind::BlockShare].map(|kind| Case {
+                    kind,
+                    registered,
+                    start: Start::FileOnDisk,
+                    steps: vec![
+                        outside(O::Title, Seen::Watch),
+                        outside(O::Title, Seen::Late),
+                        Step::Holon(Edit::Content { pick: 1 }),
+                    ],
+                }),
+            )
         })
         .collect()
 }
@@ -853,18 +891,31 @@ enum Expect {
         id: EntityUri,
         prev: EntityUri,
     },
+    /// The page's title is `text`.
+    Title {
+        text: String,
+    },
+    /// A block share's container title stays `line` (the render's title
+    /// line), the file holds it again, and the refusal is disclosed (P4).
+    TitleKept {
+        line: Option<String>,
+    },
 }
 
 impl Expect {
     fn block(&self) -> Option<&EntityUri> {
         match self {
             Expect::Content { id, .. } | Expect::Gone { id } | Expect::After { id, .. } => Some(id),
-            Expect::Exists { .. } => None,
+            Expect::Exists { .. } | Expect::Title { .. } | Expect::TitleKept { .. } => None,
         }
     }
 
     fn mentions(&self, block: &EntityUri) -> bool {
         self.block() == Some(block) || matches!(self, Expect::After { prev, .. } if prev == block)
+    }
+
+    fn is_title(&self) -> bool {
+        matches!(self, Expect::Title { .. } | Expect::TitleKept { .. })
     }
 }
 
@@ -878,6 +929,18 @@ fn edit_outside(path: &Path, i: usize, edit: &OutsideEdit) -> Result<Expect, Str
         .collect();
     let text = format!("outside {i}");
     let expect = match edit {
+        OutsideEdit::Title => {
+            let line = format!("#+TITLE: {text}\n");
+            let mut lines: Vec<&str> = head.split_inclusive('\n').collect();
+            match lines.iter().position(|l| l.starts_with("#+TITLE:")) {
+                Some(at) => lines[at] = &line,
+                None => lines.push(&line),
+            }
+            let head = lines.concat();
+            std::fs::write(path, format!("{head}{}", chunks.concat()))
+                .map_err(|e| format!("write the outside edit: {e}"))?;
+            return Ok(Expect::Title { text });
+        }
         OutsideEdit::Content { pick } if !with_id.is_empty() => {
             let c = with_id[pick % with_id.len()];
             let chunk = &chunks[c];
@@ -930,6 +993,18 @@ fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
             let at = |want: &EntityUri| children.iter().position(|b| b.id == *want);
             matches!((at(prev), at(id)), (Some(p), Some(i)) if p < i)
         }
+        Expect::Title { text } => title_line(&render(v)?) == Some(format!("#+TITLE: {text}")),
+        Expect::TitleKept { line } => {
+            let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
+            let refused = format!(
+                "container title refused {} {}",
+                v.path.display(),
+                EntityUri::block(DOC_ID)
+            );
+            title_line(&render(v)?) == *line
+                && title_line(&disk) == *line
+                && v.disclosures.calls().contains(&refused)
+        }
     };
     if ok {
         return Ok(());
@@ -939,9 +1014,18 @@ fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
         .map(|b| (b.id.as_str().to_string(), b.content.clone()))
         .collect();
     let disk = std::fs::read_to_string(&v.path).unwrap_or_else(|e| format!("<unreadable: {e}>"));
+    let render = render(v).unwrap_or_else(|e| format!("<no render: {e}>"));
     Err(format!(
-        "the outside edit {expect:?} is not in the store.\n--- store\n{store:?}\n--- disk\n{disk}"
+        "the outside edit {expect:?} is not in the store.\n--- store\n{store:?}\n--- render\n\
+         {render}\n--- disk\n{disk}\n--- disclosures\n{:?}",
+        v.disclosures.calls()
     ))
+}
+
+fn title_line(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.starts_with("#+TITLE:"))
+        .map(str::to_string)
 }
 
 /// The render can drop a block as the disk does, so the file must also hold
@@ -979,7 +1063,8 @@ fn kept_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-fn file_matches_store(v: &Vault) -> Result<(), String> {
+/// The store's render of the page.
+fn render(v: &Vault) -> Result<String, String> {
     let doc = EntityUri::block(DOC_ID);
     let page = v
         .docs
@@ -989,10 +1074,14 @@ fn file_matches_store(v: &Vault) -> Result<(), String> {
         .get(&doc)
         .cloned()
         .ok_or("the page is not registered")?;
-    let rendered = OrgFormatAdapter::new()
+    Ok(OrgFormatAdapter::new()
         .render_document(&page, &doc_children(v), &v.path, &doc)
         .map_err(|e| format!("render {doc}: {e:#}"))?
-        .text;
+        .text)
+}
+
+fn file_matches_store(v: &Vault) -> Result<(), String> {
+    let rendered = render(v)?;
     let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
     if disk != rendered {
         return Err(format!(
@@ -1051,9 +1140,14 @@ impl Run {
         }
     }
 
-    async fn start(registered: Registered, start: Start, is_mount: bool) -> Result<Run, String> {
+    async fn start(
+        kind: MountKind,
+        registered: Registered,
+        start: Start,
+        is_mount: bool,
+    ) -> Result<Run, String> {
         let v = vault();
-        let mount = Arc::new(PageMount::default());
+        let mount = PageMount::new(kind);
         let fs = Arc::new(HarnessFs::default());
         if let Start::StoreOnly = start {
             return Self::start_store_only(v, mount, fs, registered, is_mount).await;
@@ -1429,9 +1523,21 @@ impl Run {
                 self.holon_raced(i, edit, save, again.as_ref()).await
             }
             Step::Outside { edit, seen } => {
-                let expect = edit_outside(&self.v.path, i, edit)?;
+                let expect = match edit_outside(&self.v.path, i, edit)? {
+                    Expect::Title { .. }
+                        if self.is_mount && self.mount.kind == MountKind::BlockShare =>
+                    {
+                        Expect::TitleKept {
+                            line: title_line(&render(&self.v)?),
+                        }
+                    }
+                    expect => expect,
+                };
                 if let Some(id) = expect.block() {
                     self.unseen.retain(|e| !e.mentions(id));
+                }
+                if expect.is_title() {
+                    self.unseen.retain(|e| !e.is_title());
                 }
                 self.unseen.push(expect);
                 match seen {
@@ -1698,8 +1804,8 @@ fn blocks(v: &Vault) -> Vec<(String, String)> {
 
 async fn run(case: &Case) -> Result<(), String> {
     let mut runs = [
-        Run::start(case.registered, case.start, true).await?,
-        Run::start(case.registered, case.start, false).await?,
+        Run::start(case.kind, case.registered, case.start, true).await?,
+        Run::start(case.kind, case.registered, case.start, false).await?,
     ];
     for (i, step) in case.steps.iter().enumerate() {
         // Both runs step before a failure ends the case, so a red names
@@ -1783,7 +1889,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 let edited = exit.is_some();
                 let v = vault();
                 std::fs::write(&v.path, shared_page_file()).unwrap();
-                let mount = Arc::new(PageMount::default());
+                let mount = PageMount::new(MountKind::PageShare);
                 let mut controller = v.restart().with_mount_registry(mount.clone());
                 boot_scan(&mut controller, &v).await.unwrap();
                 // The base version persisted no Base for a mount file.
@@ -1930,7 +2036,7 @@ fn publish_here_copies_a_block_whose_source_has_no_file() {
         .block_on(async {
             let v = vault();
             std::fs::write(&v.path, shared_page_file()).unwrap();
-            let mount = Arc::new(PageMount::default());
+            let mount = PageMount::new(MountKind::PageShare);
             let fs = Arc::new(HarnessFs::default());
             let (mut controller, _) = controller(&v, &fs, &mount);
             boot_scan(&mut controller, &v).await.unwrap();
@@ -2029,7 +2135,13 @@ fn pick_of(path: &Path, id: &EntityUri) -> Result<usize, String> {
 /// the peer's; a block the user edited after Holon changed it is read in, and
 /// a visible condition names the file and the block. A mount holds.
 async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String> {
-    let mut r = Run::start(Registered::BeforeBoot, Start::FileOnDisk, is_mount).await?;
+    let mut r = Run::start(
+        MountKind::PageShare,
+        Registered::BeforeBoot,
+        Start::FileOnDisk,
+        is_mount,
+    )
+    .await?;
     let at = match case.history {
         History::NotLanded => CrashAt::BeforeWrite,
         History::Landed | History::LandedThenEdited => CrashAt::AfterWrite,

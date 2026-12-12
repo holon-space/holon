@@ -125,6 +125,7 @@ pub use sync_ports::IngestRefusal;
 pub use sync_ports::MatchBasis;
 pub use sync_ports::MatchVerdict;
 pub use sync_ports::MemoSeam;
+pub use sync_ports::MountKind;
 pub use sync_ports::MountRegistry;
 pub use sync_ports::PageAncestor;
 pub use sync_ports::PageWalkBreak;

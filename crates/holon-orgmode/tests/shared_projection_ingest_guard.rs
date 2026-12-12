@@ -260,8 +260,13 @@ impl StubMountRegistry {
 
 #[async_trait]
 impl MountRegistry for StubMountRegistry {
-    async fn is_registered_mount(&self, _: &EntityUri) -> anyhow::Result<bool> {
-        Ok(self.registered)
+    async fn registered_mount(
+        &self,
+        _: &EntityUri,
+    ) -> anyhow::Result<Option<holon_filesystem::MountKind>> {
+        Ok(self
+            .registered
+            .then_some(holon_filesystem::MountKind::PageShare))
     }
 }
 

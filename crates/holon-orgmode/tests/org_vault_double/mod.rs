@@ -356,6 +356,12 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("held {} {of:?}: {reason}", path.display()));
     }
+    fn container_title_refused(&self, path: &std::path::Path, block: &holon_api::EntityUri) {
+        self.0.lock().unwrap().push(format!(
+            "container title refused {} {block}",
+            path.display()
+        ));
+    }
     fn file_copy_kept(
         &self,
         path: &std::path::Path,
