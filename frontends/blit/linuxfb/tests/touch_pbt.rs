@@ -1,6 +1,7 @@
 //! Touch decoding against a finger model: a drawn finger script is rendered to
-//! the evdev stream a multi-touch (type B) kernel driver sends, and the decoded
-//! touches must be the script's own down/move/up list.
+//! the evdev stream a kernel driver sends, multi-touch (type B, with or without
+//! pointer emulation) or single-touch, and the decoded touches must be the
+//! script's own down/move/up list.
 //!
 //! Generator restrictions, each true of the production input:
 //! - Raw coordinates stay inside the calibrated axis range: the kernel reports
@@ -17,6 +18,7 @@ use blit::input::TouchPhase;
 use blit_linuxfb::touch;
 use blit_linuxfb::touch::Calibration;
 use blit_linuxfb::touch::Event;
+use blit_linuxfb::touch::Protocol;
 use blit_linuxfb::touch::SlotOutOfRange;
 use blit_linuxfb::touch::Slots;
 use blit_linuxfb::touch::TouchCalibration;
@@ -64,12 +66,39 @@ struct Action {
     sync: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Device {
+    /// With `pointer_emulation` the driver also sends `ABS_X`/`ABS_Y` and
+    /// `BTN_TOUCH` for the oldest finger, as
+    /// `input_mt_report_pointer_emulation`.
+    Multitouch {
+        capacity: usize,
+        pointer_emulation: bool,
+    },
+    /// One finger on `ABS_X`/`ABS_Y`, down and up on `BTN_TOUCH`.
+    Single,
+}
+
+impl Device {
+    fn protocol(self) -> Protocol {
+        match self {
+            Device::Multitouch { .. } => Protocol::Multitouch,
+            Device::Single => Protocol::Single,
+        }
+    }
+
+    fn capacity(self) -> usize {
+        match self {
+            Device::Multitouch { capacity, .. } => capacity,
+            Device::Single => 1,
+        }
+    }
+}
+
 /// A device and what its fingers do on it.
 #[derive(Clone, Debug)]
 struct Script {
-    capacity: usize,
-    /// Slot 0 reports its position on the single-touch axes `ABS_X`/`ABS_Y`.
-    single_touch_axes: bool,
+    device: Device,
     actions: Vec<Action>,
     /// Lengths of the reads the stream arrives in; the last read takes the
     /// rest.
@@ -77,9 +106,18 @@ struct Script {
 }
 
 fn script() -> impl Strategy<Value = Script> {
-    (1usize..=5, any::<bool>()).prop_flat_map(|(capacity, single_touch_axes)| {
+    let device = prop_oneof![
+        3 => (1usize..=5, any::<bool>()).prop_map(|(capacity, pointer_emulation)| {
+            Device::Multitouch {
+                capacity,
+                pointer_emulation,
+            }
+        }),
+        1 => Just(Device::Single),
+    ];
+    device.prop_flat_map(|device| {
         let action = (
-            0..capacity,
+            0..device.capacity(),
             prop::bool::weighted(0.3),
             prop_oneof![Just(0), Just(MAX_X), 0..=MAX_X],
             prop_oneof![Just(0), Just(MAX_Y), 0..=MAX_Y],
@@ -97,8 +135,7 @@ fn script() -> impl Strategy<Value = Script> {
             prop::collection::vec(1usize..=32, 0..8),
         )
             .prop_map(move |(actions, reads)| Script {
-                capacity,
-                single_touch_axes,
+                device,
                 actions,
                 reads,
             })
@@ -135,13 +172,13 @@ fn abs(code: u16, value: i32) -> Event {
 }
 
 fn render(script: &Script) -> Rendered {
-    let mut fingers = vec![Finger::default(); script.capacity];
+    let mut fingers = vec![Finger::default(); script.device.capacity()];
     let mut frame: Vec<(usize, Change)> = Vec::new();
     let mut out = Rendered {
         events: Vec::new(),
         touches: Vec::new(),
     };
-    let mut kernel = Kernel::new(script.capacity, script.single_touch_axes);
+    let mut kernel = Kernel::new(script.device);
     let mut close = |frame: &mut Vec<(usize, Change)>, fingers: &[Finger], out: &mut Rendered| {
         if frame.is_empty() {
             return;
@@ -149,6 +186,7 @@ fn render(script: &Script) -> Rendered {
         for &(slot, change) in frame.iter() {
             kernel.send(slot, change, fingers[slot], &mut out.events);
         }
+        kernel.emulate_pointer(fingers, &mut out.events);
         out.events.push(Event {
             kind: touch::EV_SYN,
             code: touch::SYN_REPORT,
@@ -207,25 +245,52 @@ fn render(script: &Script) -> Rendered {
 
 /// The axis values a kernel driver holds, so it sends only what changed.
 struct Kernel {
+    device: Device,
     slot: usize,
     next_tracking_id: i32,
+    tracking_ids: Vec<Option<i32>>,
     positions: Vec<(i32, i32)>,
-    single_touch_axes: bool,
-    single_touch: (i32, i32),
+    pointer: (i32, i32),
+    touching: bool,
 }
 
 impl Kernel {
-    fn new(capacity: usize, single_touch_axes: bool) -> Self {
+    fn new(device: Device) -> Self {
         Self {
+            device,
             slot: 0,
             next_tracking_id: 0,
-            positions: vec![(0, 0); capacity],
-            single_touch_axes,
-            single_touch: (0, 0),
+            tracking_ids: vec![None; device.capacity()],
+            positions: vec![(0, 0); device.capacity()],
+            pointer: (0, 0),
+            touching: false,
         }
     }
 
     fn send(&mut self, slot: usize, change: Change, finger: Finger, events: &mut Vec<Event>) {
+        if let Device::Single = self.device {
+            match change {
+                Change::Down => {
+                    send_changed(
+                        &mut self.pointer,
+                        touch::ABS_X,
+                        touch::ABS_Y,
+                        finger,
+                        events,
+                    );
+                    events.push(key(touch::BTN_TOUCH, 1));
+                }
+                Change::Move => send_changed(
+                    &mut self.pointer,
+                    touch::ABS_X,
+                    touch::ABS_Y,
+                    finger,
+                    events,
+                ),
+                Change::Up => events.push(key(touch::BTN_TOUCH, 0)),
+            }
+            return;
+        }
         if slot != self.slot {
             events.push(abs(touch::ABS_MT_SLOT, slot as i32));
             self.slot = slot;
@@ -233,30 +298,76 @@ impl Kernel {
         match change {
             Change::Down => {
                 events.push(abs(touch::ABS_MT_TRACKING_ID, self.next_tracking_id));
+                self.tracking_ids[slot] = Some(self.next_tracking_id);
                 self.next_tracking_id += 1;
             }
             Change::Up => {
                 events.push(abs(touch::ABS_MT_TRACKING_ID, -1));
+                self.tracking_ids[slot] = None;
                 return;
             }
             Change::Move => {}
         }
-        let (held, x_code, y_code) = if slot == 0 && self.single_touch_axes {
-            (&mut self.single_touch, touch::ABS_X, touch::ABS_Y)
-        } else {
-            (
-                &mut self.positions[slot],
-                touch::ABS_MT_POSITION_X,
-                touch::ABS_MT_POSITION_Y,
-            )
+        send_changed(
+            &mut self.positions[slot],
+            touch::ABS_MT_POSITION_X,
+            touch::ABS_MT_POSITION_Y,
+            finger,
+            events,
+        );
+    }
+
+    /// The end of a frame of a multi-touch driver with pointer emulation: the
+    /// oldest finger on `ABS_X`/`ABS_Y`, and `BTN_TOUCH` while any is down.
+    fn emulate_pointer(&mut self, fingers: &[Finger], events: &mut Vec<Event>) {
+        let Device::Multitouch {
+            pointer_emulation: true,
+            ..
+        } = self.device
+        else {
+            return;
         };
-        if held.0 != finger.x {
-            events.push(abs(x_code, finger.x));
+        let oldest = (0..fingers.len())
+            .filter_map(|slot| self.tracking_ids[slot].map(|id| (id, slot)))
+            .min()
+            .map(|(_, slot)| slot);
+        if let Some(slot) = oldest {
+            send_changed(
+                &mut self.pointer,
+                touch::ABS_X,
+                touch::ABS_Y,
+                fingers[slot],
+                events,
+            );
         }
-        if held.1 != finger.y {
-            events.push(abs(y_code, finger.y));
+        if oldest.is_some() != self.touching {
+            self.touching = oldest.is_some();
+            events.push(key(touch::BTN_TOUCH, i32::from(self.touching)));
         }
-        *held = (finger.x, finger.y);
+    }
+}
+
+fn send_changed(
+    held: &mut (i32, i32),
+    x_code: u16,
+    y_code: u16,
+    finger: Finger,
+    events: &mut Vec<Event>,
+) {
+    if held.0 != finger.x {
+        events.push(abs(x_code, finger.x));
+    }
+    if held.1 != finger.y {
+        events.push(abs(y_code, finger.y));
+    }
+    *held = (finger.x, finger.y);
+}
+
+fn key(code: u16, value: i32) -> Event {
+    Event {
+        kind: touch::EV_KEY,
+        code,
+        value,
     }
 }
 
@@ -276,12 +387,17 @@ fn reads(script: &Script, len: usize) -> Vec<(usize, usize)> {
 /// The decoded touches, read by read, are the finger model's touches.
 fn decode_is_the_finger_model(script: &Script) -> Result<(), TestCaseError> {
     let rendered = render(script);
-    let mut slots = Slots::new(script.capacity);
+    let mut slots = Slots::new(script.device.capacity());
     let mut got = Vec::new();
     for (start, end) in reads(script, rendered.events.len()) {
         got.extend(
-            touch::decode(&rendered.events[start..end], &mut slots, &calibration())
-                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            touch::decode(
+                &rendered.events[start..end],
+                script.device.protocol(),
+                &mut slots,
+                &calibration(),
+            )
+            .map_err(|e| TestCaseError::fail(e.to_string()))?,
         );
     }
     let want: Vec<_> = rendered.touches.into_iter().map(|(_, t)| t).collect();
@@ -314,10 +430,15 @@ fn coalesced(touches: Vec<Input<f32>>) -> Vec<Input<f32>> {
 /// Each read queues the model's touches of the frames it ends, coalesced.
 fn queued_touches_are_coalesced(script: &Script) -> Result<(), TestCaseError> {
     let rendered = render(script);
-    let mut slots = Slots::new(script.capacity);
+    let mut slots = Slots::new(script.device.capacity());
     for (start, end) in reads(script, rendered.events.len()) {
-        let got = touch::inputs(&rendered.events[start..end], &mut slots, &calibration())
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let got = touch::inputs(
+            &rendered.events[start..end],
+            script.device.protocol(),
+            &mut slots,
+            &calibration(),
+        )
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
         let want = coalesced(
             rendered
                 .touches
@@ -348,14 +469,32 @@ fn action(slot: usize, lift: bool, x: i32, y: i32, sync: bool) -> Action {
     }
 }
 
-/// Fixed scripts: two fingers down, moving and lifting in shared frames; a
-/// lift and re-touch of slot 0 at its old spot; the highest slot; one finger
-/// on the single-touch axes moving in small reads.
+/// Fixed scripts: pointer emulation of an oldest finger in slot 1 while slot
+/// 0 moves; two fingers down, moving and lifting in shared frames; a lift and
+/// re-touch of slot 0 at its old spot; the highest slot; a single-touch finger
+/// moving in small reads.
 fn fixed_scripts() -> Vec<Script> {
     vec![
         Script {
-            capacity: 2,
-            single_touch_axes: false,
+            device: Device::Multitouch {
+                capacity: 2,
+                pointer_emulation: true,
+            },
+            actions: vec![
+                action(1, false, 500, 600, true),
+                action(0, false, 10, 20, true),
+                action(0, false, 11, 21, true),
+                action(1, true, 0, 0, true),
+                action(0, false, 12, 22, true),
+                action(0, true, 0, 0, true),
+            ],
+            reads: vec![],
+        },
+        Script {
+            device: Device::Multitouch {
+                capacity: 2,
+                pointer_emulation: false,
+            },
             actions: vec![
                 action(0, false, 10, 20, false),
                 action(1, false, 500, 600, true),
@@ -368,8 +507,10 @@ fn fixed_scripts() -> Vec<Script> {
             reads: vec![],
         },
         Script {
-            capacity: 3,
-            single_touch_axes: false,
+            device: Device::Multitouch {
+                capacity: 3,
+                pointer_emulation: false,
+            },
             actions: vec![
                 action(0, false, 7, 9, true),
                 action(0, true, 0, 0, true),
@@ -381,8 +522,7 @@ fn fixed_scripts() -> Vec<Script> {
             reads: vec![3, 1],
         },
         Script {
-            capacity: 1,
-            single_touch_axes: true,
+            device: Device::Single,
             actions: vec![
                 action(0, false, 100, 200, true),
                 action(0, false, 101, 200, true),
@@ -419,7 +559,12 @@ fn queued_moves_of_one_finger_coalesce() {
 fn a_slot_outside_the_device_is_an_error() {
     let check = |capacity: usize, slot: i32| -> Result<(), TestCaseError> {
         let mut slots = Slots::new(capacity);
-        let result = touch::decode(&[abs(touch::ABS_MT_SLOT, slot)], &mut slots, &calibration());
+        let result = touch::decode(
+            &[abs(touch::ABS_MT_SLOT, slot)],
+            Protocol::Multitouch,
+            &mut slots,
+            &calibration(),
+        );
         let err = match result {
             Ok(touches) => {
                 return Err(TestCaseError::fail(format!(

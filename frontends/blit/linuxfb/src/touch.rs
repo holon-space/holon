@@ -14,6 +14,7 @@ use blit::input::TouchPhase;
 use crate::Error;
 
 pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
 pub const EV_ABS: u16 = 0x03;
 pub const SYN_REPORT: u16 = 0x00;
 pub const ABS_MT_SLOT: u16 = 0x2f;
@@ -22,6 +23,7 @@ pub const ABS_MT_POSITION_Y: u16 = 0x36;
 pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const BTN_TOUCH: u16 = 0x14a;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -58,6 +60,7 @@ pub struct TouchInput {
     path: PathBuf,
     file: File,
     cal: Calibration,
+    protocol: Protocol,
     slots: Slots,
     queue: VecDeque<Input<f32>>,
 }
@@ -78,6 +81,8 @@ impl TouchInput {
         if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1 as libc::c_int) } < 0 {
             return Err(Error::os(path, "grab"));
         }
+        let protocol = probe_protocol(file.as_raw_fd())
+            .map_err(|e| Error::io(path, "read EV_ABS capabilities", e))?;
         let slots = Slots::new(slot_count(file.as_raw_fd()));
         Ok(Self {
             path: path.to_path_buf(),
@@ -89,6 +94,7 @@ impl TouchInput {
                 min_y: abs_y.minimum as f32,
                 max_y: abs_y.maximum as f32,
             },
+            protocol,
             slots,
             queue: VecDeque::new(),
         })
@@ -161,11 +167,22 @@ impl TouchInput {
                 }
             })
             .collect();
-        let decoded = inputs(&events, &mut self.slots, &self.cal)
+        let decoded = inputs(&events, self.protocol, &mut self.slots, &self.cal)
             .map_err(|e| Error::device(&self.path, e.to_string()))?;
         self.queue.extend(decoded);
         Ok(self.queue.pop_front())
     }
+}
+
+/// How a device reports its fingers; read from its capabilities, never from
+/// the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// Type B slots; `ABS_X`/`ABS_Y` and `BTN_TOUCH` only emulate a pointer
+    /// for the oldest finger and are ignored.
+    Multitouch,
+    /// One finger on `ABS_X`/`ABS_Y`, down and up on `BTN_TOUCH`.
+    Single,
 }
 
 /// One evdev event without its timestamp.
@@ -259,6 +276,7 @@ impl std::error::Error for SlotOutOfRange {}
 /// `Input::Touch` per slot that changed in that frame.
 pub fn decode(
     events: &[Event],
+    protocol: Protocol,
     slots: &mut Slots,
     cal: &Calibration,
 ) -> Result<Vec<Input<f32>>, SlotOutOfRange> {
@@ -292,12 +310,16 @@ pub fn decode(
                 contact.raw_y = ev.value;
                 contact.dirty = true;
             }
-            (EV_ABS, ABS_X) => {
+            (EV_ABS, ABS_X) if protocol == Protocol::Single => {
                 slots.contacts[0].raw_x = ev.value;
                 slots.contacts[0].dirty = true;
             }
-            (EV_ABS, ABS_Y) => {
+            (EV_ABS, ABS_Y) if protocol == Protocol::Single => {
                 slots.contacts[0].raw_y = ev.value;
+                slots.contacts[0].dirty = true;
+            }
+            (EV_KEY, BTN_TOUCH) if protocol == Protocol::Single => {
+                slots.contacts[0].tracking_id = if ev.value == 0 { -1 } else { 0 };
                 slots.contacts[0].dirty = true;
             }
             (EV_SYN, SYN_REPORT) => {
@@ -357,10 +379,11 @@ pub fn coalesce(inputs: Vec<Input<f32>>) -> Vec<Input<f32>> {
 /// The touches `poll_event` queues for `events`: decoded, then coalesced.
 pub fn inputs(
     events: &[Event],
+    protocol: Protocol,
     slots: &mut Slots,
     cal: &Calibration,
 ) -> Result<Vec<Input<f32>>, SlotOutOfRange> {
-    Ok(coalesce(decode(events, slots, cal)?))
+    Ok(coalesce(decode(events, protocol, slots, cal)?))
 }
 
 fn read_abs(fd: libc::c_int, axis: u16) -> Option<InputAbsInfo> {
@@ -390,6 +413,25 @@ fn probe_abs_axes(fd: libc::c_int) -> Option<(InputAbsInfo, InputAbsInfo)> {
 }
 
 /// The multi-touch slots of the device; one for a device without them.
+fn probe_protocol(fd: libc::c_int) -> std::io::Result<Protocol> {
+    // EVIOCGBIT(EV_ABS, len) = _IOC(_IOC_READ, 'E', 0x20 + EV_ABS, len)
+    let mut bits = [0u8; 8];
+    let request = (2u64 << 30) as libc::c_ulong
+        | ((bits.len() as libc::c_ulong) << 16)
+        | ((b'E' as libc::c_ulong) << 8)
+        | (0x20 + EV_ABS as libc::c_ulong);
+    // safety: ioctl writes at most bits.len() bytes into bits
+    if unsafe { libc::ioctl(fd, request as _, bits.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let has = |axis: u16| bits[usize::from(axis / 8)] & (1 << (axis % 8)) != 0;
+    Ok(if has(ABS_MT_SLOT) || has(ABS_MT_POSITION_X) {
+        Protocol::Multitouch
+    } else {
+        Protocol::Single
+    })
+}
+
 fn slot_count(fd: libc::c_int) -> usize {
     read_abs(fd, ABS_MT_SLOT).map_or(1, |slot| slot.maximum as usize + 1)
 }
