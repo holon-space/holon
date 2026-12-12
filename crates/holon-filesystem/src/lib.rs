@@ -77,6 +77,7 @@ pub use file_sync_controller::ClaimedId;
 pub use file_sync_controller::FileSyncController;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::HeldCause;
+#[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::HoldExit;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::IngestOutcome;
@@ -84,7 +85,6 @@ pub use file_sync_controller::IngestOutcome;
 pub use file_sync_controller::RENDERER_VERSION;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::ShareFileHeld;
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::already_disclosed;
 #[cfg(not(target_arch = "wasm32"))]
