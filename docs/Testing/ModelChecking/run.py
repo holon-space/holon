@@ -147,40 +147,38 @@ WORK_RUNTIME = {
         "NoUserEditLost": ("INVARIANT", False, "property"),
         "NoOwnWriteIngested": ("INVARIANT", False, "property"),
         "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "HoldOnlyAtBoot": ("PROPERTY", False, "property (F2-1634 a)"),
-        "NoMoveAcrossDocuments": ("INVARIANT", False, "property (CUTMOVE1634)"),
+        "HoldOnlyAtBoot": ("PROPERTY", False, "property"),
+        "NoMoveAcrossDocuments": ("INVARIANT", False, "property"),
         "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
         "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
         "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
                                   "swap leaves the swapped-out text for the boot"),
         "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "
-                                     "comes out of the swap back and is kept in a copy "
-                                     "(SWAPBACK2-1634 a)"),
+                                     "comes out of the swap back and is kept in a copy"),
         "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost: a paste whose "
-                                 "cut Holon read first is read in as an ordinary edit "
-                                 "(FOREIGN1634)"),
+                                 "cut Holon read first is read in as an ordinary edit"),
         "NeverCopyIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
                               "held foreign block, copied or cut, is published as a new block "
-                              "with a fresh id (CUTMOVE1634)"),
+                              "with a fresh id"),
         "NeverCutPublished": ("PROPERTY", True, "witness of PublishHere and "
                               "NoMoveAcrossDocuments: a cut block is published as a new "
-                              "block (CUTMOVE1634)"),
+                              "block"),
         "NeverPublishedAfterSourceRead": ("PROPERTY", True, "witness of PublishHere: the source's "
-                                          "cut is read in before the publish (FOREIGN1634)"),
+                                          "cut is read in before the publish"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),
         "NoUserEditLost": ("INVARIANT", False, "property"),
         "NoOwnWriteIngested": ("INVARIANT", False, "property"),
         "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "HoldOnlyAtBoot": ("PROPERTY", True, "replay of the design before F2-1634 a: a save while "
+        "HoldOnlyAtBoot": ("PROPERTY", True, "replay of the hold design: a save while "
                            "Holon's write is open is held at runtime"),
     },
     "ShareFileBase_compare_fails": {
         "TypeOK": ("INVARIANT", False, "property"),
         "NoOwnWriteIngested": ("INVARIANT", False, "property"),
         "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write (F1): a save "
+        "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write: a save "
                            "between the compare and the rename is written over"),
     },
     "ShareBootWriteback_base_fixed_holds": {

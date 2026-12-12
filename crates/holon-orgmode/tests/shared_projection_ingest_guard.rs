@@ -442,7 +442,7 @@ async fn registered_mount_file_is_not_healed_by_boot_sweep() {
     );
 }
 
-/// The file is held (#1634, HOLD1634 a): refused with the hold as its reason.
+/// The file is held: refused with the hold as its reason.
 fn assert_held(result: anyhow::Result<()>) {
     let err = result.expect_err("a mount file without a Base that differs from the render is held");
     let held = err

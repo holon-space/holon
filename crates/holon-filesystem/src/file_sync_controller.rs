@@ -5464,12 +5464,12 @@ impl FileSyncController {
         })
     }
 
-    /// The Base rule of a registered mount file (#1634, HOLD1634 a). Its
+    /// The Base rule of a registered mount file. Its
     /// text is ingested as the delta Base -> disk like any org file's, but
     /// never against a missing Base: a diff against the store would revert
     /// every peer operation the file does not hold. Without a Base this
     /// session, the one the previous run persisted is read. With none, a
-    /// file that equals the render becomes the Base (ADOPTBASE1634 a), and
+    /// file that equals the render becomes the Base, and
     /// any other file is held: refused with a visible condition, its
     /// write-back stopped until the file changes.
     async fn mount_base_gate(
@@ -5550,7 +5550,7 @@ impl FileSyncController {
         .into())
     }
 
-    /// The foreign-id rule of a mount file with a Base (HOLD1634 a): a block
+    /// The foreign-id rule of a mount file with a Base: a block
     /// the file declares that the store holds in another document is a move
     /// into the shared document, which every peer would get. The file is
     /// held until the user publishes it here or takes another exit.
@@ -5624,7 +5624,7 @@ impl FileSyncController {
             .collect())
     }
 
-    /// "Publish it here" (HOLDEXIT1634 a, CUTMOVE1634): every foreign block,
+    /// "Publish it here": every foreign block,
     /// copied or cut, is published as a new block under a fresh id, which
     /// replaces its id in the file; Loro moves no block across documents.
     /// The next read of the file is an ordinary edit. With no foreign block
@@ -5714,7 +5714,7 @@ impl FileSyncController {
     }
 
     /// The user's exit from the hold of the share mount file `path`
-    /// (HOLDEXIT1634 a): Holon writes the render over the file and drops a
+    ///: Holon writes the render over the file and drops a
     /// temp file a crashed exchange left; the hash written. `KeepCopy` first
     /// keeps both texts outside the vault.
     pub(super) async fn exit_hold(&mut self, path: &Path, exit: HoldExit) -> Result<String> {
@@ -6519,7 +6519,7 @@ impl FileSyncController {
         let stored_title = doc.properties.get(holon_core::DOCUMENT_TITLE_KEY).cloned();
         let mut title_refused = false;
         if ingest_adapter.sync_document_metadata(&new_parse.document, &mut doc) {
-            // A block share's container title is this device's own (P4): an
+            // A block share's container title is this device's own: an
             // edit of it is refused, and the render writes it back below.
             if mount == MountBase::Ingest(crate::sync_ports::MountKind::BlockShare)
                 && doc.properties.get(holon_core::DOCUMENT_TITLE_KEY) != stored_title.as_ref()
@@ -11317,12 +11317,12 @@ impl FileSyncController {
     }
 
     /// The write of a share mount file: one atomic exchange, never a
-    /// compare-then-rename (F1 in
-    /// docs/Testing/ModelChecking/ShareFileBase.tla). A save that landed after
-    /// `basis` was read comes back from the exchange; it is swapped back once
-    /// and the file is read in again (`Changed`). A newer save over Holon's
-    /// text comes out of that swap back and is kept in a copy
-    /// (SWAPBACK2-1634 a). A file absent at `basis` is created by a step that
+    /// compare-then-rename, whose window
+    /// loses a save (docs/Testing/ModelChecking/ShareFileBase.tla). A save that
+    /// landed after `basis` was read comes back from the exchange; it is
+    /// swapped back once and the file is read in again (`Changed`). A newer
+    /// save over Holon's text comes out of that swap back and is kept in a copy
+    ///. A file absent at `basis` is created by a step that
     /// never replaces one. `Written` leaves the swapped-out text at the
     /// exchange temp path for the caller's commit to remove.
     async fn swap_mount_file(
@@ -12037,7 +12037,7 @@ pub enum HoldExit {
     PublishHere,
 }
 
-/// A shared page's file is held (HOLD1634 a): nothing of it is ingested and
+/// A shared page's file is held: nothing of it is ingested and
 /// Holon does not write it until the file changes or the user takes a
 /// [`HoldExit`]. Carried as the reason of an [`AdapterRefusal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12192,7 +12192,7 @@ fn parsed_subtree(blocks: &[Block], index: usize) -> Vec<&Block> {
 }
 
 /// The diff base of an ordinary file whose write a crash left open
-/// (BOOTBASE1634). For each block the Intent changed against `base`: the disk
+///. For each block the Intent changed against `base`: the disk
 /// holds the Intent's block, so the write landed and that block is the base;
 /// the disk holds the base's block, so it did not land. Any other block was
 /// edited since: it keeps the old base, and its id is returned. Two blocks

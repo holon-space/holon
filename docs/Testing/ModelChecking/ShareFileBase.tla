@@ -12,23 +12,20 @@
 (*                                                                         *)
 (* WriteDesign selects how Holon replaces the file:                        *)
 (*   "compare" - compare the file with the Base, then rename the temp file *)
-(*               over it: two steps (F1)                                   *)
-(*   "swap"    - swap the temp file and the file in one step. A swapped-  *)
-(*               out text other than the Base is a save: swap it back      *)
-(*               (COMMIT1634 a); the Base stays, the watcher reads it in.  *)
-(*               A newer save that comes out of the swap back goes to a    *)
-(*               kept copy (SWAPBACK2-1634 a)                              *)
+(*               over it: two steps                                        *)
+(*   "swap"    - swap the temp file and the file in one step. A swapped-   *)
+(*               out text other than the Base is a save: swap it back;     *)
+(*               the Base stays, the watcher reads it in. A newer save     *)
+(*               that comes out of the swap back goes to a kept copy       *)
 (* WatchDesign selects what a watcher event does while an Intent is open:  *)
-(*   "hold"    - it holds the file for the user when the text matches     *)
+(*   "hold"    - it holds the file for the user when the text matches      *)
 (*               neither Intent nor Base                                   *)
 (*   "defer"   - it waits for the commit, then diffs against the new Base  *)
-(*               (F2-1634 a)                                               *)
-(* Foreign: the user edits that paste a block of another document. An    *)
-(* ingest holds them (HOLD1634 a) until the user publishes them here: a   *)
-(* copied or cut (`cut`) block is published as a new block with a fresh  *)
-(* id, which Holon writes into the file; no block moves across documents *)
-(* (CUTMOVE1634). A cut that Holon read in from the source belongs to no  *)
-(* document: the paste is read in.                                        *)
+(* Foreign: the user edits that paste a block of another document. An      *)
+(* ingest holds them until the user publishes them here: a copied or cut   *)
+(* (`cut`) block is published as a new block with a fresh id, which Holon  *)
+(* writes into the file; no block moves across documents. A cut that Holon *)
+(* read in from the source belongs to no document: the paste is read in.   *)
 (* Not modelled: deletes and moves (users only add), several files.       *)
 (***************************************************************************)
 EXTENDS Naturals
@@ -172,7 +169,7 @@ StartRender ==
     /\ UNCHANGED <<doc, disk, base, hasBase, mode, held, ev>>
     /\ UNCHANGED history
 
-\* F1: the compare of a two-step write. A changed file aborts the write; the
+\* The compare of a two-step write. A changed file aborts the write; the
 \* watcher reads the change in.
 \* Models: crates/holon-filesystem/src/fs_port.rs:replace_via_temp
 Compare ==
@@ -187,7 +184,7 @@ Compare ==
     /\ UNCHANGED <<doc, disk, base, hasBase, mode, held>>
     /\ UNCHANGED history
 
-\* F1: the rename after the compare. It is not conditional: a save between
+\* The rename after the compare. It is not conditional: a save between
 \* the compare and the rename is written over.
 \* Models: crates/holon-filesystem/src/fs_port.rs:replace_via_temp
 Rename ==
@@ -213,7 +210,7 @@ SwapWrite ==
     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmpPresent, mode, held>>
     /\ UNCHANGED history
 
-\* The file system refuses the exchange (SWAPOS1634): the Intent is dropped,
+\* The file system refuses the exchange: the Intent is dropped,
 \* the file is not written, and a visible condition names it.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:write_back_or_skip_readonly
 SwapRefused ==
@@ -240,7 +237,7 @@ Commit ==
 \* A save landed before the swap: swap the user's text back, once. The Base
 \* stays; the watcher reads the file in against it. When the text that comes
 \* out is not the Intent, the user saved again over Holon's text: that newer
-\* save goes to a kept copy, with no hold (SWAPBACK2-1634 a).
+\* save goes to a kept copy, with no hold.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:swap_mount_file
 SwapBack ==
     /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "swapped" /\ tmp # base
@@ -392,7 +389,7 @@ KeepCopy ==
     /\ kept' = kept \cup disk \cup Tmp
     /\ UNCHANGED discarded
 
-\* "Publish it here" (HOLDEXIT1634 a, CUTMOVE1634): a foreign block another
+\* "Publish it here": a foreign block another
 \* document holds, copied or cut, is renamed to a fresh id in the file. The
 \* Base stays: the watcher reads the file in as an ordinary edit, and so a
 \* paste whose cut was read in.
@@ -457,12 +454,12 @@ NoOwnWriteIngested == ingested \cap P = {}
 \* No ingest runs without a persisted Base.
 NoIngestWithoutBase == ~badIngest
 
-\* No block moves across documents (CUTMOVE1634): a foreign id reaches the
+\* No block moves across documents: a foreign id reaches the
 \* shared document only once no other document holds it.
 NoMoveAcrossDocuments == \A f \in Foreign : f \in doc => cut[f] = "read"
 
-\* A hold starts only at boot (F2-1634 a): a save while Holon runs is read in,
-\* unless it pastes a foreign block (HOLD1634 a).
+\* A hold starts only at boot: a save while Holon runs is read in,
+\* unless it pastes a foreign block.
 HoldOnlyAtBoot == [][(~held /\ held') => (mode = "boot" \/ HasForeign(disk'))]_vars
 
 \* Witness of NoUserEditLost: an outside edit reaches the shared document.

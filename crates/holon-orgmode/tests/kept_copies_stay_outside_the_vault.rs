@@ -1,4 +1,4 @@
-//! A kept copy (KEPTDIR1634) lies under `<vault root>/.holon/kept/`: no walk
+//! A kept copy lies under `<vault root>/.holon/kept/`: no walk
 //! and no watcher event reaches it, so a restart's boot scan ingests nothing
 //! of it, even an org file of headlines with ids. Copies made in the same
 //! millisecond keep the source file name and never replace each other.

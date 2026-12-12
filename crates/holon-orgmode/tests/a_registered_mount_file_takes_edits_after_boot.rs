@@ -1,6 +1,6 @@
 //! A registered share-mount file acts like any other org file for the user:
 //! Holon's edits of the page reach the file, and an outside edit of the file
-//! reaches the shared document (SINK1634 c). It holds whether the mount was
+//! reaches the shared document. It holds whether the mount was
 //! registered before the boot scan (a restart over a store that holds the
 //! share) or after it (a live share), and whether the outside edit reaches the
 //! controller by a watcher event, by Holon's next write or by the next boot.
@@ -320,8 +320,8 @@ enum OutsideEdit {
     Move {
         pick: usize,
     },
-    /// The page's title line. A block share's container title is refused
-    /// (P4); a page share's title is shared content.
+    /// The page's title line. A block share's container title is refused;
+    /// a page share's title is shared content.
     Title,
 }
 
@@ -396,7 +396,7 @@ enum Step {
 /// What the condition of a held cut says it costs to publish it here.
 const BROKEN_LINKS: &str = "links to the old block break";
 
-/// The user's way out of a pasted foreign id (FOREIGN1634).
+/// The user's way out of a pasted foreign id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Exit {
     /// The user takes the paste out of the file again.
@@ -513,7 +513,7 @@ fn static_cases() -> Vec<Case> {
                 ],
                 // An edit made while Holon is closed.
                 vec![outside(O::Content { pick: 0 }, Seen::Late), Step::Restart],
-                // A foreign id holds the mount file (HOLD1634 a), at runtime
+                // A foreign id holds the mount file, at runtime
                 // and at boot, also with an unseen edit before it.
                 vec![
                     Step::Foreign {
@@ -529,7 +529,7 @@ fn static_cases() -> Vec<Case> {
                         exit: Exit::TakeOut,
                     },
                 ],
-                // Each publish of a paste (FOREIGN1634), held at run time and
+                // Each publish of a paste, held at run time and
                 // at boot, then edited by Holon; the cut read in before the
                 // publish is the order the lead fixed.
                 vec![
@@ -575,7 +575,7 @@ fn static_cases() -> Vec<Case> {
                     Step::Holon(Edit::Content { pick: 2 }),
                 ],
                 // Each exit that writes the render over the held file, at run
-                // time and at boot (HOLDEXIT1634 a).
+                // time and at boot.
                 vec![
                     Step::Foreign {
                         at_boot: false,
@@ -656,17 +656,16 @@ fn static_cases() -> Vec<Case> {
                     outside(O::Content { pick: 1 }, Seen::Watch),
                     Step::Restart,
                 ],
-                // The user saves while Holon's write is open (COMMIT1634 a:
-                // the save goes back on disk and is read in).
+                // The user saves while Holon's write is open: the save goes
+                // back on disk and is read in.
                 vec![Step::HolonRaced {
                     edit: Edit::Content { pick: 0 },
                     save: O::Content { pick: 1 },
                     again: None,
                 }],
-                // TLC trace c1634.tlc.20261210T122936Z (SWAPBACK2-1634 a): the
-                // user saves before the exchange and again over Holon's text
-                // before the swap back. The older save is read in, the newer
-                // one is kept in a copy.
+                // A TLC trace: the user saves before the exchange and again
+                // over Holon's text before the swap back. The older save is
+                // read in, the newer one is kept in a copy.
                 vec![Step::HolonRaced {
                     edit: Edit::Content { pick: 0 },
                     save: O::Content { pick: 1 },
@@ -731,7 +730,7 @@ fn static_cases() -> Vec<Case> {
                         again: None,
                     },
                 ],
-                // Found by the generator (c1634.nextest.20261210T141557Z):
+                // Found by the generator:
                 // the file wins Holon's edit of the block the user changed
                 // unseen, and the user's id-less headline still owes a write,
                 // so the crash fires after the store took the file's text.
@@ -746,7 +745,7 @@ fn static_cases() -> Vec<Case> {
                 ],
                 // Found by the generator: the user deletes Holon's new
                 // headline, then Holon crashes. The written bytes must be the
-                // base the boot diffs the file against (CRASHBASE1634 a).
+                // base the boot diffs the file against.
                 vec![
                     Step::Holon(Edit::NewHeadline),
                     outside(O::Delete { pick: 2 }, Seen::Late),
@@ -806,7 +805,7 @@ fn static_cases() -> Vec<Case> {
                 },
             ])
             // A title edit seen by its watcher event, then one Holon's next
-            // write finds: refused for a block share's container (P4), read
+            // write finds: refused for a block share's container, read
             // in for a page share.
             .chain(
                 [MountKind::PageShare, MountKind::BlockShare].map(|kind| Case {
@@ -838,7 +837,8 @@ fn static_cases() -> Vec<Case> {
                 ],
             }])
             // One read meets a title edit and a content edit: the title is
-            // refused, the content read in (P4 never holds the whole file).
+            // refused, the content read in (a refused title never holds
+            // the whole file).
             .chain(
                 [MountKind::PageShare, MountKind::BlockShare].map(|kind| Case {
                     kind,
@@ -988,7 +988,7 @@ enum Expect {
         text: String,
     },
     /// A block share's container title stays `line` (the render's title
-    /// line), the file holds it again, and the refusal is disclosed (P4).
+    /// line), the file holds it again, and the refusal is disclosed.
     TitleKept {
         line: Option<String>,
     },
@@ -1706,10 +1706,10 @@ impl Run {
         }
     }
 
-    /// A mount file is held (HOLD1634 a): nothing of it is read in, the
+    /// A mount file is held: nothing of it is read in, the
     /// hold names the foreign id and is disclosed, and the foreign block
     /// stays in its page. An ordinary file reads the paste in as a move. Then
-    /// the user takes `exit` (FOREIGN1634).
+    /// the user takes `exit`.
     async fn foreign(&mut self, i: usize, at_boot: bool, exit: Exit) -> Result<(), String> {
         let page = EntityUri::block(OTHER_PAGE);
         let foreign = foreign_id(i);
@@ -1785,7 +1785,7 @@ impl Run {
             if home != page {
                 return Err(format!("the foreign block left its page for {home}"));
             }
-            // CUTMOVE1634: a cut publishes as a new block, so the condition
+            // A cut publishes as a new block, so the condition
             // names the links that break; a copy breaks none.
             let disclosed = format!("held {} ForeignId", self.v.path.display());
             if !self.v.disclosures.calls()[calls..]
@@ -1892,7 +1892,7 @@ impl Run {
     /// The paste is a block of the shared page. A mount publishes a foreign
     /// block as a new block under a fresh id, which the file declares; the
     /// source keeps a copied block and loses a cut one once its file is read
-    /// (CUTMOVE1634). A cut read in first leaves no foreign id: the paste
+    ///. A cut read in first leaves no foreign id: the paste
     /// keeps its id.
     fn published(&self, i: usize, foreign: &EntityUri, exit: Exit) -> Result<(), String> {
         let pasted = format!("pasted {i}");
@@ -2114,9 +2114,9 @@ fn a_registered_mount_file_takes_edits_after_boot() {
 
 /// A vault from before #1634: the mount file has no `file` row and no
 /// persisted Base. Its boot adopts a file that equals the render as the Base
-/// (ADOPTBASE1634 a) and holds any other file: nothing of it is ingested, the
+/// and holds any other file: nothing of it is ingested, the
 /// hold is disclosed, and Holon does not write over it. Each exit of the
-/// hold (HOLDEXIT1634 a) writes the render over the file and lifts the hold;
+/// hold writes the render over the file and lifts the hold;
 /// "keep a copy" first keeps the file's text outside the vault.
 ///
 /// Example-based: the input is one stored-format fixture (a vault the base
@@ -2268,7 +2268,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
         });
 }
 
-/// "Publish it here" (HOLDEXIT1634 a, FOREIGN1634), fired as the remedy of
+/// "Publish it here", fired as the remedy of
 /// the hold, for a source page that has no file: the store is the source and
 /// still holds the block, so the paste is published as a copy under a fresh
 /// id, and the hold is lifted.
@@ -2383,7 +2383,7 @@ fn pick_of(path: &Path, id: &EntityUri) -> Result<usize, String> {
 /// A crash leaves Holon's write open; while Holon is closed a peer changes the
 /// written block and the user edits the file, so the file holds neither the
 /// write nor the base. The boot of an ordinary file takes the base per block
-/// (BOOTBASE1634): Holon's own landed or unlanded change is never read in over
+///: Holon's own landed or unlanded change is never read in over
 /// the peer's; a block the user edited after Holon changed it is read in, and
 /// a visible condition names the file and the block. A mount holds.
 async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String> {
