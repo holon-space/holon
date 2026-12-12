@@ -329,6 +329,115 @@ fn opaque_colours_snap_to_the_nearest_panel_level() {
     .unwrap();
 }
 
+/// A glyph pixel of full coverage in an opaque text colour is the pixel an
+/// opaque fill of that colour gives, on every path of the target.
+fn full_coverage_text_snaps(color: [u8; 3], below: Vec<u8>) -> Result<(), TestCaseError> {
+    let [r, g, b] = color;
+    let mut pixels: Vec<Gray8> = below.iter().map(|&v| Gray8(v)).collect();
+    let coverage = vec![255u8; pixels.len()];
+    Gray8::blend_alpha_slice(&mut pixels, Color::rgb(r, g, b), &coverage);
+    let want = nearest_level(Color::rgb(r, g, b));
+    for (i, pixel) in pixels.iter().enumerate() {
+        prop_assert_eq!(
+            pixel.0,
+            want,
+            "pixel {} of {} under #{:02X}{:02X}{:02X}",
+            i,
+            pixels.len(),
+            r,
+            g,
+            b
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn opaque_text_reaches_a_grey_panel_on_panel_levels() {
+    for accent in KINDLE_ACCENTS {
+        full_coverage_text_snaps(accent, vec![0xFF; 16]).unwrap();
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(
+        &(any::<[u8; 3]>(), prop::collection::vec(any::<u8>(), 0..64)),
+        |(color, below)| full_coverage_text_snaps(color, below),
+    )
+    .unwrap();
+}
+
+/// Coverage in runs: empty and full groups of 8 reach the skips of the NEON
+/// blend, free bytes its arithmetic.
+fn coverage() -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(
+        prop_oneof![
+            Just(vec![0u8; 8]),
+            Just(vec![255u8; 8]),
+            prop::collection::vec(any::<u8>(), 1..12),
+        ],
+        0..10,
+    )
+    .prop_map(|runs| runs.concat())
+}
+
+/// `Gray8::blend_alpha_slice` writes the bytes of the scalar blend over the
+/// colour's grey `Gray8::luma`: on armv7 this compares the NEON path with it.
+fn blend_equals_scalar(
+    color: Color,
+    below: Vec<u8>,
+    coverage: Vec<u8>,
+) -> Result<(), TestCaseError> {
+    let mut pixels: Vec<Gray8> = below.iter().map(|&v| Gray8(v)).collect();
+    Gray8::blend_alpha_slice(&mut pixels, color, &coverage);
+    let mut want = below.clone();
+    let len = want.len().min(coverage.len());
+    Gray8::blend_coverage_slice(
+        &mut want[..len],
+        Gray8::luma(color.red, color.green, color.blue),
+        color.alpha,
+        &coverage[..len],
+    );
+    let got: Vec<u8> = pixels.iter().map(|pixel| pixel.0).collect();
+    prop_assert_eq!(
+        got,
+        want,
+        "{:?} over {:?} with coverage {:?}",
+        color,
+        below,
+        coverage
+    );
+    Ok(())
+}
+
+#[test]
+fn the_simd_text_blend_writes_the_scalar_bytes() {
+    for [r, g, b] in KINDLE_ACCENTS {
+        blend_equals_scalar(
+            Color::rgb(r, g, b),
+            vec![0xFF; 24],
+            [vec![255; 16], vec![128; 8]].concat(),
+        )
+        .unwrap();
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(
+        &(
+            (any::<[u8; 3]>(), prop_oneof![Just(255u8), any::<u8>()]),
+            coverage(),
+            prop::collection::vec(any::<u8>(), 0..96),
+        ),
+        |(([r, g, b], a), coverage, below)| {
+            blend_equals_scalar(Color::rgba(r, g, b, a), below, coverage)
+        },
+    )
+    .unwrap();
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         failure_persistence: None,

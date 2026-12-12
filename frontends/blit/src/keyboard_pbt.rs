@@ -362,7 +362,7 @@ fn taps_edit_the_text_their_labels_name() {
     }
 
     let cases = (
-        "\\PC{0,8}",
+        "(\\PC|\\n|\\t){0,8}",
         0usize..9,
         prop::collection::vec(any::<Index>().prop_map(Tap::Pick), 0..40),
     );
