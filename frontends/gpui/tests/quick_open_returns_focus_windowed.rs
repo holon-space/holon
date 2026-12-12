@@ -56,7 +56,9 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 const FOCUS_INVARIANT: &str = "inv-window-focus-matches-engine-focus";
 
@@ -335,12 +337,12 @@ impl Fixture {
         outcome
     }
 
-    /// Whether the window consumes a raw character within `timeout`.
-    fn keystroke_lands(&self, key: &str, timeout: Duration) -> bool {
+    /// Whether the window consumes a raw character within `deadline`.
+    fn keystroke_lands(&self, key: &str, deadline: Duration) -> bool {
         self.runtime
             .block_on(
                 self.driver
-                    .send_raw_keystroke_until_handled(key, &[], timeout),
+                    .send_raw_keystroke_until_handled(key, &[], deadline),
             )
             .is_ok()
     }
@@ -812,9 +814,10 @@ fn a_window_keystroke_is_one_key_trace_with_its_local_echo_frame() {
     f.runtime
         .block_on(f.driver.send_raw_keystroke("x", &[]))
         .expect("the focused row's editor consumes a character");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let window = f.rebind.window();
-    let finished = loop {
+    let mut finished = Vec::new();
+    let mut released = Err("the root is open".to_string());
+    let closed = poll_until(SETTLE_DEADLINE, || {
         f.settle();
         // The test platform draws without a frame request, so the next-frame
         // callbacks a display link would run are delivered here.
@@ -823,29 +826,27 @@ fn a_window_keystroke_is_one_key_trace_with_its_local_echo_frame() {
                 .update(cx, |_, window, cx| window.simulate_next_frame(cx))
                 .expect("deliver the next frame")
         });
-        let finished = spans.finished_spans();
+        finished = spans.finished_spans();
         let keys: Vec<_> = finished
             .iter()
             .filter(|s| s.name == "interaction.key")
             .collect();
-        let mut released = Err("the root is open".to_string());
+        released = Err("the root is open".to_string());
         if !keys.is_empty() {
             released =
                 holon_integration_tests::test_tracing::check_roots_released(&finished, &keys);
-            if released.is_ok() {
-                break finished;
-            }
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the keystroke's interaction.key root never closed and released ({released:?}); finished: {:?}; pending clocks: {:?}",
-            finished
-                .iter()
-                .map(|s| s.name.as_ref())
-                .collect::<std::collections::BTreeSet<_>>(),
-            holon_api::latency_e2e::pending_targets(),
-        );
-    };
+        released.is_ok()
+    });
+    assert!(
+        closed,
+        "the keystroke's interaction.key root never closed and released ({released:?}); finished: {:?}; pending clocks: {:?}",
+        finished
+            .iter()
+            .map(|s| s.name.as_ref())
+            .collect::<std::collections::BTreeSet<_>>(),
+        holon_api::latency_e2e::pending_targets(),
+    );
     let roots: Vec<_> = finished
         .iter()
         .filter(|s| s.name == "interaction.key")

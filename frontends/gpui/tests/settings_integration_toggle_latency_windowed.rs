@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -43,13 +42,17 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -239,14 +242,14 @@ fn clicking_the_settings_switch_opens_and_closes_a_latency_interaction() {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let gear = bounds
         .element_info(SETTINGS_GEAR)
         .expect("the toolbar gear is the modal's only door");
     let window = rebind.window();
     click_at(&mut app, window, center_of(&gear), "gear");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let before = mirror_enabled(&runtime, &db, SUBJECT)
         .expect("the projector writes a row for every bundled provider");
@@ -298,15 +301,17 @@ fn clicking_the_settings_switch_opens_and_closes_a_latency_interaction() {
     );
 
     // Give the dispatch -> store write -> projector mirror chain time to land.
-    let deadline = Instant::now() + Duration::from_secs(20);
     let mut after = before;
-    while Instant::now() < deadline {
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(2));
+    poll_until(HANG_DEADLINE.at_most(Duration::from_secs(20)), || {
+        settle_frame(
+            &app,
+            &bounds,
+            &engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(2)),
+        );
         after = mirror_enabled(&runtime, &db, SUBJECT).unwrap_or(before);
-        if after != before {
-            break;
-        }
-    }
+        after != before
+    });
 
     // Read the correlator BEFORE teardown: a dropped window cannot close a
     // sample, so reading after would measure the teardown.

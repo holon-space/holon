@@ -42,8 +42,11 @@ use holon_frontend::size_expectation::SizeBounds;
 use holon_gpui::geometry::BoundsRegistry;
 use proptest::prelude::*;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::Pump;
 use crate::pbt_harness::settle::SettleError;
+use crate::pbt_harness::settle::pause;
 use crate::pbt_harness::settle::settle_window;
 
 /// A settle the reference predicts to time out fails as fast as this; a wrong
@@ -492,8 +495,8 @@ fn settles_on_every_shown_view(
     let case = format!("{arrivals:?} at deadline offset {deadline_offset}");
     let spins = arrivals.contains(&Arrival::Spin);
     let deadline = match views_that_never_settle(&modes_after_every_arrival(n, &arrivals)) {
-        None if !spins => Duration::from_secs(5),
-        _ => SCRIPTED_TIMEOUT + Duration::from_millis(deadline_offset),
+        None if !spins => HANG_DEADLINE.at_most(Duration::from_secs(5)),
+        _ => HANG_DEADLINE.at_most(SCRIPTED_TIMEOUT + Duration::from_millis(deadline_offset)),
     };
     let window = ScriptedWindow::new(n, arrivals.clone());
     let settled = settle_window(
@@ -886,8 +889,8 @@ mod real_window {
                     .collect()
             });
         let deadline = match never_settle {
-            None => Duration::from_secs(5),
-            Some(_) => PREDICTED_TIMEOUT,
+            None => HANG_DEADLINE.at_most(Duration::from_secs(5)),
+            Some(_) => HANG_DEADLINE.at_most(PREDICTED_TIMEOUT),
         };
         let case = format!("{behaviours:?} {outside_notifies:?}");
         match (
@@ -1097,8 +1100,8 @@ mod driver_hop {
             Pump::force_frame(self.app, go_on)
         }
 
-        fn park(&self, timeout: Duration) {
-            Pump::park(self.app, timeout)
+        fn park(&self, deadline: Duration) {
+            Pump::park(self.app, deadline)
         }
     }
 
@@ -1324,9 +1327,12 @@ mod driver_hop {
                     short_deadline,
                 } => {
                     settle_engine();
-                    hold_tokio_workers(runtime, Duration::from_millis(hold_ms));
+                    hold_tokio_workers(
+                        runtime,
+                        HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)),
+                    );
                     let deadline = if short_deadline {
-                        SHORT_DEADLINE
+                        HANG_DEADLINE.at_most(SHORT_DEADLINE)
                     } else {
                         HANG_DEADLINE
                     };
@@ -1339,7 +1345,10 @@ mod driver_hop {
                     )
                 }
                 Hop::HeldBeforeEngine { hold_ms } => {
-                    hold_tokio_workers(runtime, Duration::from_millis(hold_ms));
+                    hold_tokio_workers(
+                        runtime,
+                        HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)),
+                    );
                     settle_window(
                         &app,
                         &self.bounds,
@@ -1719,7 +1728,7 @@ mod driver_hop {
             &window.bounds,
             watermark,
             &mut || {},
-            SHORT_DEADLINE,
+            HANG_DEADLINE.at_most(SHORT_DEADLINE),
         );
         let routed = watermark.routed().expect("routed seq");
         drop(held);
@@ -1866,15 +1875,15 @@ mod waits_at_rest {
             true
         }
 
-        fn park(&self, timeout: Duration) {
+        fn park(&self, deadline: Duration) {
             assert!(
-                timeout <= HANG_DEADLINE,
-                "a park of {timeout:?} outlives the nextest cap"
+                deadline <= Duration::from_secs(60),
+                "a park of {deadline:?} outlives the nextest cap"
             );
             self.parks.fetch_add(1, Ordering::Relaxed);
             let start = std::time::Instant::now();
-            std::thread::park_timeout(timeout);
-            if start.elapsed() >= timeout {
+            std::thread::park_timeout(deadline);
+            if start.elapsed() >= deadline {
                 self.parks_ran_out.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1888,7 +1897,7 @@ mod waits_at_rest {
         window: &AtRest,
         watermark: &Arc<UiWatermark>,
         ready: &dyn Fn() -> bool,
-        deadline: Duration,
+        deadline: HangDeadline,
     ) -> bool {
         let bounds = BoundsRegistry::new();
         let pump = || {
@@ -1956,7 +1965,7 @@ mod waits_at_rest {
                 tries.fetch_add(1, Ordering::Relaxed);
                 false
             },
-            Duration::from_millis(deadline_ms),
+            HANG_DEADLINE.at_most(Duration::from_millis(deadline_ms)),
         );
         prop_assert!(!held, "{waiter:?} ended as if something changed");
         let tries = tries.load(Ordering::Relaxed);
@@ -1996,7 +2005,7 @@ mod waits_at_rest {
             let changed = changed.clone();
             let watermark = watermark.clone();
             move || {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                pause(HANG_DEADLINE.at_most(Duration::from_millis(delay_ms)));
                 changed.store(true, Ordering::Relaxed);
                 watermark.poke();
             }
@@ -2006,7 +2015,7 @@ mod waits_at_rest {
             &window,
             &watermark,
             &|| changed.load(Ordering::Relaxed),
-            WAKE_DEADLINE,
+            HANG_DEADLINE.at_most(WAKE_DEADLINE),
         );
         changer.join().expect("the changer thread panicked");
         prop_assert!(held, "{waiter:?} ended before the change it waits for");
@@ -2055,7 +2064,7 @@ mod waits_at_rest {
                 }
                 !first
             },
-            WAKE_DEADLINE,
+            HANG_DEADLINE.at_most(WAKE_DEADLINE),
         );
         prop_assert!(held, "{waiter:?} ended before its second check");
         let parks = window.parks.load(Ordering::Relaxed);

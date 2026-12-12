@@ -37,14 +37,17 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::settle::settle_window_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -314,7 +317,7 @@ fn the_settings_modal_paints_the_integration_rows_operations() {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     assert!(
         painted_op_buttons(&bounds).is_empty(),
@@ -336,7 +339,7 @@ fn the_settings_modal_paints_the_integration_rows_operations() {
     let window = rebind.window();
     click_at(&mut app, window, center_of(&gear), "gear");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let painted = painted_op_buttons(&bounds);
     let census = painted_widget_census(&bounds);
@@ -444,12 +447,12 @@ fn the_settings_modal_paints_the_integration_rows_operations() {
         &bounds,
         engine.ui_watermark(),
         &|_| !gcal_configure_progress(&runtime, &db).is_empty(),
-        Duration::from_secs(20),
+        HANG_DEADLINE.at_most(Duration::from_secs(20)),
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
     // The write may land after the settle above; its seq is one the watermark
     // counts.
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
     let progress = gcal_configure_progress(&runtime, &db);
     let withdrew = bounds.element_info(GCAL_CONFIGURE).is_none();
 
@@ -461,12 +464,22 @@ fn the_settings_modal_paints_the_integration_rows_operations() {
         .element_info(SETTINGS_GEAR)
         .expect("the gear is still painted");
     click_at(&mut app, window, center_of(&gear), "gear (close)");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(5));
+    settle_frame(
+        &app,
+        &bounds,
+        &engine,
+        HANG_DEADLINE.at_most(Duration::from_secs(5)),
+    );
     let gear = bounds
         .element_info(SETTINGS_GEAR)
         .expect("the gear is still painted");
     click_at(&mut app, window, center_of(&gear), "gear (reopen)");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(5));
+    settle_frame(
+        &app,
+        &bounds,
+        &engine,
+        HANG_DEADLINE.at_most(Duration::from_secs(5)),
+    );
     let withdrew_on_reopen = bounds.element_info(GCAL_CONFIGURE).is_none();
 
     // Teardown BEFORE the assertions so a red does not also trip the gpui leak

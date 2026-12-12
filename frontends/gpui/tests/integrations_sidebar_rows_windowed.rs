@@ -58,13 +58,18 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::pause_async;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::within;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -229,30 +234,35 @@ fn visible(bounds: &BoundsRegistry, id: &str) -> Option<ElementInfo> {
 /// Poll `provider`'s mirrored status until it reads `want`; panics with the
 /// last reading after 30 s.
 async fn wait_for_status(db: &holon::storage::DbHandle, provider: &str, want: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let rows = db
-            .query(
-                &format!("SELECT status FROM integration_state WHERE provider_name = '{provider}'"),
-                Default::default(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("read {provider}'s mirrored status: {e}"));
-        let status = rows
-            .first()
-            .and_then(|r| r.get("status"))
-            .and_then(|v| v.as_string())
-            .map(str::to_string);
-        if status.as_deref() == Some(want) {
-            return;
+    let mut status: Option<String> = None;
+    let reached = within(SETTLE_DEADLINE, async {
+        loop {
+            let rows = db
+                .query(
+                    &format!(
+                        "SELECT status FROM integration_state WHERE provider_name = '{provider}'"
+                    ),
+                    Default::default(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("read {provider}'s mirrored status: {e}"));
+            status = rows
+                .first()
+                .and_then(|r| r.get("status"))
+                .and_then(|v| v.as_string())
+                .map(str::to_string);
+            if status.as_deref() == Some(want) {
+                return;
+            }
+            pause_async(HANG_DEADLINE.at_most(Duration::from_millis(50))).await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{provider} never reached {want:?} in integration_state within 30 s; last status \
-             {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
+    assert!(
+        reached.is_some(),
+        "{provider} never reached {want:?} in integration_state within 30 s; last status \
+         {status:?}"
+    );
 }
 
 fn main_test(bounds: &BoundsRegistry, mirror: &[MirrorRow]) {
@@ -502,7 +512,7 @@ fn integration_rows_show_name_icon_aligned_status_and_open_their_view() {
         .expect("window opened over the booted session");
     let window = rebind.window();
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // The oracle is the mirror as it stands when the paint is judged. Reading
     // it back rather than hardcoding the bundle keeps it true when the bundled
@@ -580,7 +590,7 @@ fn integration_rows_show_name_icon_aligned_status_and_open_their_view() {
         let row = visible(&bounds, &selectable_id(CLAUDE_HISTORY))
             .expect("the Claude History row must be painted to be clicked");
         click_at(&mut app, window, center_of(&row), "the Claude History row");
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
         let after = focus_of_main();
         assert_eq!(
@@ -597,7 +607,7 @@ fn integration_rows_show_name_icon_aligned_status_and_open_their_view() {
         let todoist_row = visible(&bounds, &selectable_id(TODOIST))
             .expect("the Todoist row must be painted to be clicked");
         click_at(&mut app, window, center_of(&todoist_row), "the Todoist row");
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
         let after_todoist = focus_of_main();
         assert_eq!(

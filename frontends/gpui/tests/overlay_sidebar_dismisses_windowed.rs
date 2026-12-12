@@ -13,7 +13,7 @@
 //! main overlay_sidebar_dismisses_windowed:: --features holon-gpui/pbt`
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -40,6 +40,7 @@ use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::PUMP_TICKS;
 use crate::pbt_harness::settle::Pump;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::pump_parks;
 use crate::pbt_harness::settle::settle_window;
 
@@ -281,7 +282,7 @@ impl Harness {
         self.dispatch_nav_unsettled(op, params);
         self.draw_while_dispatch_waits(op);
         self.runtime
-            .block_on(hold.release(1, HANG_DEADLINE))
+            .block_on(hold.release(1, Duration::from_secs(60)))
             .unwrap_or_else(|e| panic!("release the parked navigation.{op}: {e:#}"));
         self.runtime.block_on(self.env.settle());
         self.settle();
@@ -297,15 +298,18 @@ impl Harness {
         let view_before = self.engine.ui_state().main_view_generation();
         hold.hold_next_committed("navigation", op);
         self.dispatch_nav_unsettled(op, params);
-        let start = Instant::now();
-        while hold.parked_runs("navigation", op) == 0 {
-            assert!(
-                start.elapsed() < HANG_DEADLINE,
-                "navigation.{op} never reached its commit; parked runs: {:?}",
-                hold.parked_names(),
-            );
+        let reached = poll_until(HANG_DEADLINE, || {
+            if hold.parked_runs("navigation", op) > 0 {
+                return true;
+            }
             self.app.run_until_parked();
-        }
+            false
+        });
+        assert!(
+            reached,
+            "navigation.{op} never reached its commit; parked runs: {:?}",
+            hold.parked_names(),
+        );
         self.draw_while_dispatch_waits(op);
         assert_eq!(
             self.engine.ui_state().main_view_generation(),
@@ -326,7 +330,7 @@ impl Harness {
             );
         }
         self.runtime
-            .block_on(hold.release(1, HANG_DEADLINE))
+            .block_on(hold.release(1, Duration::from_secs(60)))
             .unwrap_or_else(|e| panic!("release the committed navigation.{op}: {e:#}"));
         self.runtime.block_on(self.env.settle());
         self.settle();
@@ -337,19 +341,22 @@ impl Harness {
     fn draw_while_dispatch_waits(&self, op: &str) {
         let dispatch = format!("dispatch navigation.{op}:");
         let watermark = self.engine.ui_watermark();
-        let start = Instant::now();
-        while watermark
-            .owed()
-            .iter()
-            .any(|owed| !owed.starts_with(&dispatch))
-        {
-            assert!(
-                start.elapsed() < HANG_DEADLINE,
-                "with navigation.{op} waiting the window still owes {:?}",
-                watermark.owed(),
-            );
+        let waits_only_on_the_dispatch = poll_until(HANG_DEADLINE, || {
+            if !watermark
+                .owed()
+                .iter()
+                .any(|owed| !owed.starts_with(&dispatch))
+            {
+                return true;
+            }
             self.app.run_until_parked();
-        }
+            false
+        });
+        assert!(
+            waits_only_on_the_dispatch,
+            "with navigation.{op} waiting the window still owes {:?}",
+            watermark.owed(),
+        );
         assert!(
             pump_parks(|go_on| self.app.force_frame(go_on)),
             "the forced frame did not park within {PUMP_TICKS} tasks"
@@ -1100,15 +1107,18 @@ impl Harness {
                 });
             }
         }
-        let start = Instant::now();
-        while hold.parked_runs("navigation", "focus") == 0 {
-            assert!(
-                start.elapsed() < HANG_DEADLINE,
-                "{path:?} focus never reached its commit; parked runs: {:?}",
-                hold.parked_names(),
-            );
+        let reached = poll_until(HANG_DEADLINE, || {
+            if hold.parked_runs("navigation", "focus") > 0 {
+                return true;
+            }
             self.app.run_until_parked();
-        }
+            false
+        });
+        assert!(
+            reached,
+            "{path:?} focus never reached its commit; parked runs: {:?}",
+            hold.parked_names(),
+        );
         self.draw_while_dispatch_waits("focus");
         assert_eq!(self.engine.ui_state().main_view_generation(), view_before);
         let watermark = self.engine.ui_watermark();
@@ -1120,7 +1130,7 @@ impl Harness {
                 )
             });
         self.runtime
-            .block_on(hold.release(1, HANG_DEADLINE))
+            .block_on(hold.release(1, Duration::from_secs(60)))
             .unwrap_or_else(|e| panic!("release the committed {path:?} focus: {e:#}"));
         self.runtime.block_on(self.env.settle());
         self.settle();
@@ -1239,28 +1249,31 @@ impl Harness {
             }
             SpawnedTask::Chain => dispatch_intent_chain(&services, vec![focus(target.to_string())]),
         }
-        let start = Instant::now();
-        while hold.parked_runs(entity, op) == 0 {
-            assert!(
-                start.elapsed() < HANG_DEADLINE,
-                "{task:?}: {entity}.{op} never reached its commit; parked runs: {:?}",
-                hold.parked_names(),
-            );
-            self.app.run_until_parked();
-        }
         let watermark = self.engine.ui_watermark();
-        while watermark
-            .owed()
-            .iter()
-            .any(|owed| !owes.iter().any(|label| owed.starts_with(label)))
-        {
-            assert!(
-                start.elapsed() < HANG_DEADLINE,
-                "{task:?}: with {entity}.{op} held the window still owes {:?}",
-                watermark.owed(),
-            );
+        let mut committed = false;
+        let waits_only_on_the_hold = poll_until(HANG_DEADLINE, || {
+            committed = committed || hold.parked_runs(entity, op) > 0;
+            if committed
+                && !watermark
+                    .owed()
+                    .iter()
+                    .any(|owed| !owes.iter().any(|label| owed.starts_with(label)))
+            {
+                return true;
+            }
             self.app.run_until_parked();
-        }
+            false
+        });
+        assert!(
+            committed,
+            "{task:?}: {entity}.{op} never reached its commit; parked runs: {:?}",
+            hold.parked_names(),
+        );
+        assert!(
+            waits_only_on_the_hold,
+            "{task:?}: with {entity}.{op} held the window still owes {:?}",
+            watermark.owed(),
+        );
         assert!(
             pump_parks(|go_on| self.app.force_frame(go_on)),
             "the forced frame did not park within {PUMP_TICKS} tasks"
@@ -1273,7 +1286,7 @@ impl Harness {
                 )
             });
         self.runtime
-            .block_on(hold.release(1, HANG_DEADLINE))
+            .block_on(hold.release(1, Duration::from_secs(60)))
             .unwrap_or_else(|e| panic!("release the committed {task:?} {entity}.{op}: {e:#}"));
         self.runtime.block_on(self.env.settle());
         self.settle();

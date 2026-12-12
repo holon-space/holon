@@ -78,6 +78,8 @@ use holon_mcp::server::InteractionEvent;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::SettleError;
+use crate::pbt_harness::settle::pause;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::settle::settle_window_until;
 
@@ -117,7 +119,7 @@ fn draws_a_frame(event: &InteractionEvent) -> bool {
 /// (test builds draw dirty windows inside `flush_effects`), fire fake timers,
 /// drain again, promote staged bounds.
 fn pump(app: &mut HeadlessAppContext, bounds: &BoundsRegistry) {
-    std::thread::sleep(Duration::from_millis(10));
+    pause(HANG_DEADLINE.at_most(Duration::from_millis(10)));
     app.run_until_parked();
     app.advance_clock(Duration::from_millis(500));
     app.run_until_parked();
@@ -229,17 +231,11 @@ impl Fixture {
         self.proxy_tx
             .try_send(InteractionCommand { event, response_tx })
             .unwrap_or_else(|e| panic!("{label}: proxy channel: {e}"));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
+        let answered = poll_until(HANG_DEADLINE, || {
             self.pump_and_forward();
-            if response_rx.try_recv().is_ok() {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{label}: the window pump never answered"
-            );
-        }
+            response_rx.try_recv().is_ok()
+        });
+        assert!(answered, "{label}: the window pump never answered");
     }
 
     /// Create a block the way the MCP `execute_operation` tool does: straight
@@ -322,17 +318,17 @@ fn drive<T>(fx: &mut Fixture, fut: impl Future<Output = T>, label: &str) -> T {
     let waker = futures::task::noop_waker();
     let mut task_cx = std::task::Context::from_waker(&waker);
     let mut fut = std::pin::pin!(fut);
-    let deadline = Instant::now() + HANG_DEADLINE;
-    loop {
-        if let std::task::Poll::Ready(value) = fut.as_mut().poll(&mut task_cx) {
-            return value;
+    let mut value = None;
+    let completed = poll_until(HANG_DEADLINE, || {
+        if let std::task::Poll::Ready(ready) = fut.as_mut().poll(&mut task_cx) {
+            value = Some(ready);
+            return true;
         }
         fx.pump_and_forward();
-        assert!(
-            Instant::now() < deadline,
-            "{label}: the driver future never completed"
-        );
-    }
+        false
+    });
+    assert!(completed, "{label}: the driver future never completed");
+    value.expect("poll_until held, so the future resolved")
 }
 
 /// Boot a window over a seeded vault, hand the body a fixture and the real

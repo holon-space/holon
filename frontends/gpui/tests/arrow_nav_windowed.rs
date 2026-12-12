@@ -12,8 +12,6 @@
 //! main arrow_nav_windowed::
 
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -30,7 +28,10 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -40,7 +41,7 @@ fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -152,22 +153,25 @@ fn drive(home_first: bool) {
         .expect("window opened");
 
     let second_element = format!("block:{second_id}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let mut painted = false;
-    while Instant::now() < boot_deadline {
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
-        painted = bounds
-            .all_elements()
-            .iter()
-            .any(|(_, info)| info.entity_id.as_deref() == Some(second_element.as_str()));
-        if painted {
-            break;
-        }
-        eprintln!(
-            "[arrow-nav-boot] second row not painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+    let painted = wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &env, SETTLE_DEADLINE),
+        &mut || {
+            let painted = bounds
+                .all_elements()
+                .iter()
+                .any(|(_, info)| info.entity_id.as_deref() == Some(second_element.as_str()));
+            if !painted {
+                eprintln!(
+                    "[arrow-nav-boot] second row not painted yet; {} elements",
+                    bounds.all_elements().len()
+                );
+            }
+            painted
+        },
+        HANG_DEADLINE,
+    );
     assert!(painted, "boot precondition: both sibling rows must paint");
 
     let interaction_tx = debug_services
@@ -191,7 +195,7 @@ fn drive(home_first: bool) {
 
     futures::executor::block_on(driver.click_entity(&second_uri, "main"))
         .expect("click the second row's painted text");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     assert_eq!(
         engine.focused_block(),
         Some(second_uri.clone()),
@@ -206,12 +210,12 @@ fn drive(home_first: bool) {
     if home_first {
         futures::executor::block_on(driver.send_raw_keystroke("home", &[]))
             .expect("caret to the start of the row");
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     }
 
     futures::executor::block_on(driver.send_raw_keystroke("up", &[]))
         .expect("the window must consume a bare up arrow");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     let first_element = format!("block:{first_id}");
     assert_eq!(
         engine.focused_block(),
@@ -226,7 +230,7 @@ fn drive(home_first: bool) {
 
     futures::executor::block_on(driver.send_raw_keystroke("down", &[]))
         .expect("the window must consume a bare down arrow");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     assert_eq!(
         engine.focused_block(),
         Some(second_uri),

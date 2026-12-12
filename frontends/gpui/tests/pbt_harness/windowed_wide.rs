@@ -44,10 +44,10 @@ use holon_integration_tests::pbt::window_slice::builders::WindowMountConvention;
 use holon_integration_tests::pbt::window_slice::builders::overlay_windowed_caps;
 
 use super::capture::FrameSink;
+use super::settle::HangDeadline;
 use super::settle::PUMP_TICKS;
 use super::settle::Pump;
 use super::settle::SettleError;
-use super::settle::HangDeadline;
 use super::settle::SettleTimeout;
 use super::settle::pump_parks;
 use super::settle::settle_window;

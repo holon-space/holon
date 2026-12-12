@@ -44,7 +44,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -65,7 +64,11 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::pause;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -75,7 +78,7 @@ fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -217,24 +220,28 @@ fn drive_undo_then_blur(
     // click can seat a caret in one and move focus to the other.
     let edit_element = format!("block:{edit_id}");
     let blur_element = format!("block:{blur_id}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let mut painted = false;
-    while Instant::now() < boot_deadline {
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
-        let ids: Vec<String> = bounds
-            .all_elements()
-            .iter()
-            .filter_map(|(_, info)| info.entity_id.as_ref().map(|e| e.to_string()))
-            .collect();
-        painted = ids.iter().any(|e| e == &edit_element) && ids.iter().any(|e| e == &blur_element);
-        if painted {
-            break;
-        }
-        eprintln!(
-            "[undo-blur-boot] rows not both painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+    let painted = wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &env, SETTLE_DEADLINE),
+        &mut || {
+            let ids: Vec<String> = bounds
+                .all_elements()
+                .iter()
+                .filter_map(|(_, info)| info.entity_id.as_ref().map(|e| e.to_string()))
+                .collect();
+            let painted =
+                ids.iter().any(|e| e == &edit_element) && ids.iter().any(|e| e == &blur_element);
+            if !painted {
+                eprintln!(
+                    "[undo-blur-boot] rows not both painted yet; {} elements",
+                    bounds.all_elements().len()
+                );
+            }
+            painted
+        },
+        HANG_DEADLINE,
+    );
     assert!(
         painted,
         "boot precondition: both grafted rows must paint before anything is typed"
@@ -274,24 +281,24 @@ fn drive_undo_then_blur(
     if rebuild_rowset_first {
         futures::executor::block_on(driver.click_entity(&blur_target, "main"))
             .expect("pre-click the sibling row to rebuild the row set");
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     }
 
     // ── append `QQ` through a REAL click + REAL keystrokes ────────────────
     futures::executor::block_on(driver.click_entity(&edit_target, "main"))
         .expect("click the edit target row's painted text");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
         .expect("caret to the end of the row");
     let keys = ["Q", "Q"];
     for (i, key) in keys.into_iter().enumerate() {
         if i > 0 {
-            std::thread::sleep(key_gap);
+            pause(HANG_DEADLINE.at_most(key_gap));
         }
         futures::executor::block_on(driver.send_raw_keystroke(key, &[]))
             .unwrap_or_else(|e| panic!("typing {key:?} into the edit target row: {e}"));
     }
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
 
     let typed = format!("{UNDO_EDIT_CONTENT}{}", keys.concat());
     assert_eq!(
@@ -320,7 +327,7 @@ fn drive_undo_then_blur(
             Default::default(),
         ))
         .expect("cmd+z pressed into the edited row");
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
         presses += 1;
         let after = stored_content(&env, &edit_id);
         assert!(
@@ -353,7 +360,7 @@ fn drive_undo_then_blur(
     // carries the pre-undo buffer, the undo is silently thrown away.
     futures::executor::block_on(driver.click_entity(&blur_target, "main"))
         .expect("click the sibling row to blur the edited one");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
 
     // NON-VACUITY: the whole finding is about what a blur commits, so a click
     // that never moved focus would make the assertion below pass for the wrong

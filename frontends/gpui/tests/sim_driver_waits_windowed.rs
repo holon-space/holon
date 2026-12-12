@@ -33,7 +33,10 @@ use proptest::prelude::*;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 /// Settles a wait at rest may spend beyond its gestures: one try before the
 /// wait and one after it, plus a spurious wake or two. A wait that polls by
@@ -102,7 +105,7 @@ impl Window {
             &self.bounds,
             engine.ui_watermark(),
             &mut || self.runtime.block_on(self.env.settle()),
-            Duration::from_secs(30),
+            SETTLE_DEADLINE,
         )
         .unwrap_or_else(|e| panic!("window settle: {e}"));
     }
@@ -258,19 +261,20 @@ fn sim_driver_waits_wait_for_their_change() {
         .expect("window opened");
 
     let target_element = format!("block:{CHORD_TARGET_ID}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    while !window
-        .bounds
-        .all_elements()
-        .iter()
-        .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()))
-    {
-        assert!(
-            Instant::now() < boot_deadline,
-            "boot: the chord target row never painted"
-        );
-        window.settle();
-    }
+    let painted = wait_until(
+        &window.app,
+        engine.ui_watermark(),
+        &mut || window.settle(),
+        &mut || {
+            window
+                .bounds
+                .all_elements()
+                .iter()
+                .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()))
+        },
+        HANG_DEADLINE,
+    );
+    assert!(painted, "boot: the chord target row never painted");
 
     let inert = EntityUri::parse("block:default-right-sidebar").expect("a block uri");
     assert!(
@@ -292,7 +296,7 @@ fn sim_driver_waits_wait_for_their_change() {
     let replier = std::thread::spawn(move || {
         while let Some(command) = handle.block_on(interactions.next()) {
             let delay = delays.recv().expect("each request has its reply delay");
-            std::thread::sleep(delay);
+            pause(HANG_DEADLINE.at_most(delay));
             command
                 .response_tx
                 .send(InteractionResponse {

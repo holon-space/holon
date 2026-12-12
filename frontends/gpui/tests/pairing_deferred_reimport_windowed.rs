@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -52,6 +51,7 @@ use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle(
     app: &HeadlessAppContext,
@@ -63,7 +63,7 @@ fn settle(
         bounds,
         engine.ui_watermark(),
         &mut || {},
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
 }
@@ -297,7 +297,7 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
         &bounds,
         engine.ui_watermark(),
         &mut || {},
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
 
@@ -330,7 +330,7 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
         &bounds,
         engine.ui_watermark(),
         &mut || {},
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
     assert!(

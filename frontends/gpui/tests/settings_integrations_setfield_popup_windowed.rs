@@ -53,13 +53,17 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -239,14 +243,14 @@ fn clicking_multi_param_set_field_opens_param_popup_then_dispatches() {
         .expect("window opened over the booted session");
     let window = rebind.window();
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // Open Settings.
     let gear = bounds
         .element_info(SETTINGS_GEAR)
         .expect("the toolbar gear must be painted so Settings can be opened");
     click_at(&mut app, window, center_of(&gear), "gear");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // The multi-param button must be on screen; the whole test is about
     // clicking it, so its absence is a harness failure, not a feature red.
@@ -268,7 +272,12 @@ fn clicking_multi_param_set_field_opens_param_popup_then_dispatches() {
     // it painted.
     let click_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         click_at(&mut app, window, center_of(&set_field_btn), "set_field");
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(10));
+        settle_frame(
+            &app,
+            &bounds,
+            &engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
     }));
 
     let popup_painted = painted_count(&bounds, PARAM_POPUP_TAG) > 0;
@@ -282,7 +291,12 @@ fn clicking_multi_param_set_field_opens_param_popup_then_dispatches() {
             .element_info(FIELD_ITEM_ENABLED)
             .expect("the popup's first step must offer the Enum field choice 'enabled'");
         click_at(&mut app, window, center_of(&field_item), "field=enabled");
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(10));
+        settle_frame(
+            &app,
+            &bounds,
+            &engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
 
         let value_id = if target_enabled == 1 {
             VALUE_ITEM_ON
@@ -306,14 +320,16 @@ fn clicking_multi_param_set_field_opens_param_popup_then_dispatches() {
 
         // Give the dispatch → store write → projector mirror chain time to
         // land.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < deadline {
-            settle_frame(&app, &bounds, &engine, Duration::from_secs(2));
+        poll_until(HANG_DEADLINE.at_most(Duration::from_secs(20)), || {
+            settle_frame(
+                &app,
+                &bounds,
+                &engine,
+                HANG_DEADLINE.at_most(Duration::from_secs(2)),
+            );
             final_enabled = mirror_enabled(&runtime, &db, GCAL).unwrap_or(initial_enabled);
-            if final_enabled == target_enabled {
-                break;
-            }
-        }
+            final_enabled == target_enabled
+        });
     }
 
     // F2: once the mirror has flipped, the integration_state row is visible, so
@@ -444,12 +460,12 @@ fn with_settings_open(
         .expect("window opened over the booted session");
     let window = rebind.window();
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
     let gear = bounds
         .element_info(SETTINGS_GEAR)
         .expect("the toolbar gear must be painted so Settings can be opened");
     click_at(&mut app, window, center_of(&gear), "gear");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         body(&mut app, window, &bounds, &runtime, &db, &engine);
@@ -476,7 +492,12 @@ fn outside_click_on_inert_space_closes_the_popup_without_dispatching() {
             .element_info(SET_FIELD_GCAL)
             .expect("gcal's set_field op_button must be painted");
         click_at(app, window, center_of(&btn), "gcal set_field");
-        settle_frame(app, bounds, engine, Duration::from_secs(10));
+        settle_frame(
+            app,
+            bounds,
+            engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
         assert!(
             painted_count(bounds, PARAM_POPUP_TAG) > 0,
             "precondition: clicking set_field opens the popup"
@@ -498,7 +519,12 @@ fn outside_click_on_inert_space_closes_the_popup_without_dispatching() {
             y: Pixels::from(btn.y + 60.0),
         };
         click_at(app, window, inert, "inert space on gcal's row");
-        settle_frame(app, bounds, engine, Duration::from_secs(10));
+        settle_frame(
+            app,
+            bounds,
+            engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
 
         assert_eq!(
             painted_count(bounds, PARAM_POPUP_TAG),
@@ -522,7 +548,12 @@ fn escape_closes_the_param_popup_without_dispatching() {
             .element_info(SET_FIELD_GCAL)
             .expect("gcal's set_field op_button must be painted");
         click_at(app, window, center_of(&btn), "set_field");
-        settle_frame(app, bounds, engine, Duration::from_secs(10));
+        settle_frame(
+            app,
+            bounds,
+            engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
         assert!(
             painted_count(bounds, PARAM_POPUP_TAG) > 0,
             "precondition: clicking set_field opens the popup"
@@ -533,7 +564,12 @@ fn escape_closes_the_param_popup_without_dispatching() {
         // closes and the loop simply runs out — the red.
         for _ in 0..5 {
             press_escape(app, window);
-            settle_frame(app, bounds, engine, Duration::from_secs(2));
+            settle_frame(
+                app,
+                bounds,
+                engine,
+                HANG_DEADLINE.at_most(Duration::from_secs(2)),
+            );
             if painted_count(bounds, PARAM_POPUP_TAG) == 0 {
                 break;
             }
@@ -560,7 +596,12 @@ fn opening_a_second_rows_op_button_closes_the_first() {
             .element_info(SET_FIELD_GCAL)
             .expect("gcal's set_field op_button must be painted");
         click_at(app, window, center_of(&gcal_btn), "gcal set_field");
-        settle_frame(app, bounds, engine, Duration::from_secs(10));
+        settle_frame(
+            app,
+            bounds,
+            engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
         assert_eq!(
             painted_count(bounds, PARAM_POPUP_TAG),
             1,
@@ -579,7 +620,12 @@ fn opening_a_second_rows_op_button_closes_the_first() {
             .element_info(SET_FIELD_TODOIST)
             .expect("todoist's set_field op_button must be painted");
         click_at(app, window, center_of(&todoist_btn), "todoist set_field");
-        settle_frame(app, bounds, engine, Duration::from_secs(10));
+        settle_frame(
+            app,
+            bounds,
+            engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
 
         // gcal's popup must be gone — the click landed outside it (on another
         // row), so its `on_mouse_down_out` dismissed it.

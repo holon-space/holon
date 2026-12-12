@@ -22,7 +22,6 @@
 //! --features holon-gpui/pbt`
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -83,7 +82,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -220,13 +219,7 @@ fn count_settles_to(w: &mut TwoTabWindow, expected: &str) -> Option<String> {
         if seen.as_deref() == Some(expected) {
             break;
         }
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         seen = count_button_text(&w.bounds);
     }
     seen
@@ -374,13 +367,13 @@ fn boot_two_tab_window(title: &str) -> TwoTabWindow {
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     runtime
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft a page and navigate Main onto it");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let services: Arc<dyn BuilderServices> = engine.clone();
     dispatch(
@@ -395,7 +388,7 @@ fn boot_two_tab_window(title: &str) -> TwoTabWindow {
         ],
     );
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     TwoTabWindow {
         app,
@@ -536,13 +529,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
 
     let window = w.rebind.window();
     click_at(&mut w.app, window, center_of(&button), "tab-count button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let rows = tab_list_rows(&w.bounds);
     let missing_close: Vec<i64> = rows
@@ -601,13 +588,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
         .expect("the list draws a row for the tab being switched to");
     click_at(&mut w.app, window, target_row, "tab list row");
     w.runtime.block_on(w.env.settle());
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let switched_root = active_main_root(&w.env, &w.runtime);
     eprintln!(
@@ -643,13 +624,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
         .element_info(TAB_COUNT_BUTTON)
         .expect("the count button survives a tab switch");
     click_at(&mut w.app, window, center_of(&button), "tab-count button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let doomed = tabs
         .iter()
@@ -667,13 +642,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
         "tab list close",
     );
     w.runtime.block_on(w.env.settle());
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let open_after_close = open_main_tabs(&w.env, &w.runtime);
     let cursor_after_close = cursor_history_id(&w.env, &w.runtime);
@@ -710,13 +679,7 @@ fn the_tab_count_button_opens_a_list_that_switches_and_creates_tabs() {
         .expect("closing a tab keeps the list open, so its new-tab action is still drawn");
     click_at(&mut w.app, window, center_of(&new_button), "new tab");
     w.runtime.block_on(w.env.settle());
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let list_after_new: Vec<i64> = tab_list_rows(&w.bounds)
         .iter()
@@ -826,13 +789,7 @@ fn the_count_button_shows_the_failure_not_a_plausible_zero() {
         // carries a notify; stand in for one.
         let rebind = &w.rebind;
         w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     }
     let after = count_button_text(&w.bounds);
     let rebind = &w.rebind;
@@ -848,13 +805,7 @@ fn the_count_button_shows_the_failure_not_a_plausible_zero() {
         .expect("the count button is still drawn while the read is failing");
     let window = w.rebind.window();
     click_at(&mut w.app, window, center_of(&button), "tab-count button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let error_panel = w
         .bounds
@@ -890,13 +841,7 @@ fn the_count_button_shows_the_failure_not_a_plausible_zero() {
         w.runtime.block_on(w.env.settle());
         let rebind = &w.rebind;
         w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         recovered = count_button_text(&w.bounds);
     }
     eprintln!("[chrome-tab-error] recovered={recovered:?}");
@@ -939,13 +884,7 @@ fn the_tab_list_hangs_under_the_title_row_beneath_a_notch() {
     const NOTCH: f32 = 40.0;
     let rebind = &w.rebind;
     w.app.update(|cx| rebind.set_safe_area_top(NOTCH, cx));
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let button = w
         .bounds
@@ -954,13 +893,7 @@ fn the_tab_list_hangs_under_the_title_row_beneath_a_notch() {
     let button_y = button.y;
     let window = w.rebind.window();
     click_at(&mut w.app, window, center_of(&button), "tab-count button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     let rows = tab_list_rows(&w.bounds);
     let first_row_y = rows.first().map(|(_, info)| info.y);
@@ -1008,13 +941,7 @@ fn closing_the_active_tab_counts_down_and_moves_the_highlight() {
         .expect("the count button is drawn");
     let window = w.rebind.window();
     click_at(&mut w.app, window, center_of(&button), "tab-count button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 
     // Close the ACTIVE tab, not a background one.
     let close_control = w
@@ -1095,13 +1022,7 @@ fn a_no_op_tab_switch_costs_one_read() {
     for _ in 0..6 {
         let rebind = &w.rebind;
         w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     }
 
     let rebind = &w.rebind;
@@ -1159,13 +1080,7 @@ fn a_refused_tab_write_keeps_saying_so() {
 
     let mut frames = Vec::new();
     for _ in 0..6 {
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         frames.push(count_button_text(&w.bounds));
     }
     let logged: Vec<String> = test_init::captured_problems()
@@ -1232,13 +1147,7 @@ fn a_write_that_never_lands_says_the_count_is_waiting() {
         if label.as_deref() == Some(TAB_COUNT_WAITING_LABEL) {
             break;
         }
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         label = count_button_text(&w.bounds);
     }
     let warned: Vec<String> = test_init::captured_warnings()
@@ -1313,13 +1222,7 @@ fn resize_and_settle(w: &mut TwoTabWindow, width: f32) {
         reported, width,
         "the window reports {reported}px after a resize to {width}px"
     );
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     let viewport = w
         .engine
         .ui_state()
@@ -1503,13 +1406,7 @@ fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
             return false;
         };
         click_at(&mut w.app, window, center_of(&button), "overflow button");
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         true
     };
     let click_entry = |w: &mut TwoTabWindow, id: &str| -> bool {
@@ -1517,13 +1414,7 @@ fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
             return false;
         };
         click_at(&mut w.app, window, center_of(&entry), id);
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         true
     };
 
@@ -1575,13 +1466,7 @@ fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
             },
             "tab list backdrop",
         );
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     }
 
     // Right sidebar: the entry flips the same drawer the desktop button does.
@@ -1612,13 +1497,7 @@ fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
         services.toggle_drawer(&drawer_id, mode);
         let rebind = &w.rebind;
         w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     } else {
         bad.push("the overflow menu has no right-sidebar entry to click".to_string());
     }
@@ -1637,13 +1516,7 @@ fn walk_overflow_menu(w: &mut TwoTabWindow, open_tabs: usize) -> Vec<String> {
                 cx.notify();
             })
         });
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     } else {
         bad.push("the overflow menu has no accept-ticket entry to click".to_string());
     }
@@ -1655,13 +1528,7 @@ fn read_count_from_overflow_menu(w: &mut TwoTabWindow) -> Option<String> {
     let window = w.rebind.window();
     let button = w.bounds.element_info(TITLE_OVERFLOW)?;
     click_at(&mut w.app, window, center_of(&button), "overflow button");
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     let entry = w
         .bounds
         .element_info(TAB_COUNT_BUTTON)
@@ -1675,13 +1542,7 @@ fn read_count_from_overflow_menu(w: &mut TwoTabWindow) -> Option<String> {
         },
         "overflow menu backdrop",
     );
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     entry
 }
 
@@ -1724,13 +1585,7 @@ fn open_nested_page_with_a_long_name(w: &mut TwoTabWindow) {
         ],
     );
     w.runtime.block_on(w.env.settle());
-    settle_frame(
-        &w.app,
-        &w.bounds,
-        &w.runtime,
-        &w.env,
-        Duration::from_secs(60),
-    );
+    settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
 }
 
 /// On a phone the page name gets the title row: ☰, the breadcrumb, search,
@@ -1850,13 +1705,7 @@ fn inject_failed_tab_read(w: &mut TwoTabWindow) -> Result<(), String> {
         w.runtime.block_on(w.env.settle());
         let rebind = &w.rebind;
         w.app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     }
     let rebind = &w.rebind;
     match w.app.update(|cx| rebind.drawn_tab_count(cx)) {
@@ -1881,13 +1730,7 @@ fn inject_overdue_tab_write(w: &mut TwoTabWindow) -> Result<(), String> {
         if shown.is_some_and(|t| t.contains(TAB_COUNT_WAITING_LABEL)) {
             break;
         }
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
     }
     Ok(())
 }
@@ -1914,13 +1757,7 @@ fn assert_phone_tab_alert(
     if let Some(button) = &closed_menu {
         let window = w.rebind.window();
         click_at(&mut w.app, window, center_of(button), "overflow button");
-        settle_frame(
-            &w.app,
-            &w.bounds,
-            &w.runtime,
-            &w.env,
-            Duration::from_secs(60),
-        );
+        settle_frame(&w.app, &w.bounds, &w.runtime, &w.env, HANG_DEADLINE);
         entry = w.bounds.element_info(TAB_COUNT_BUTTON);
     }
     let census = top_edges_report(&w.bounds);
@@ -1967,8 +1804,11 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::windowed_wide::OUTLINE_WIDTH_EXAMPLES;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 use crate::pbt_harness::windowed_wide::outline_width;
 use crate::pbt_harness::windowed_wide::resize_window;
 use crate::test_init;

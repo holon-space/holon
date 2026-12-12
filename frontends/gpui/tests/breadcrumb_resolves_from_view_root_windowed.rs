@@ -12,7 +12,6 @@
 //! holon-gpui/pbt`
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -31,7 +30,10 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 /// The row `graft_displayed_text_tree` hangs `c1`/`c2` under. Navigating Main
 /// onto it is a zoom-in: a view root that is NOT itself a page, so the trail
@@ -74,7 +76,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -237,7 +239,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // THE COLD-BOOT CLAIM. Nothing has been navigated, tapped or typed yet:
     // this is the frame the user is handed when the app opens.
@@ -275,14 +277,14 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft a page and navigate Main onto it");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // Navigating Main moves the bar with the view.
     let services: Arc<dyn BuilderServices> = engine.clone();
     let zoom = EntityUri::block(ZOOM_ROW);
     navigate_main_to(&services, &zoom);
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let zoomed_root = active_main_root(&env, &runtime);
     assert_eq!(
@@ -341,7 +343,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
     runtime
         .block_on(async { driver.click_entity(&tapped, "main").await })
         .expect("tap the outline row to put the caret in it");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     assert_eq!(
         engine.ui_state().focused_block().as_ref(),
@@ -367,7 +369,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         vec![("region", Value::String("main".into()))],
     );
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let back_root = active_main_root(&env, &runtime);
     assert_ne!(
@@ -407,7 +409,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         ],
     );
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let tabs = open_main_tabs(&env, &runtime);
     let current = active_main_root(&env, &runtime);
@@ -428,7 +430,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         ],
     );
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let switched_root = active_main_root(&env, &runtime);
     assert_eq!(
@@ -454,7 +456,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
     runtime
         .block_on(async { driver.click_entity(&recaret, "main").await })
         .expect("put the caret back in an outline row");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
     let bar_before_close = app.update(|cx| rebind.breadcrumb_block(cx));
     assert_eq!(
         bar_before_close.as_ref(),
@@ -471,7 +473,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
         vec![("history_id", Value::Integer(background))],
     );
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let root_after_close = active_main_root(&env, &runtime);
     let block = app.update(|cx| rebind.breadcrumb_block(cx));
@@ -513,7 +515,7 @@ fn the_breadcrumb_follows_the_view_root_and_then_the_focus() {
             .collect(),
     ));
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     assert_eq!(
         engine.ui_state().focused_block(),
@@ -623,12 +625,12 @@ fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
         reported, PHONE_W,
         "the window reports {reported}px after a resize to {PHONE_W}px"
     );
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
     runtime
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft a page and navigate Main onto it");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let interaction_tx = debug_services
         .interaction_tx
@@ -660,7 +662,7 @@ fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
         let label = format!("{target} caret by {by:?}");
         navigate_main_to(&services, target);
         runtime.block_on(env.settle());
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+        settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
         assert_eq!(
             &active_main_root(&env, &runtime),
             target,
@@ -702,7 +704,7 @@ fn the_bar_paints_no_error_when_the_caret_sits_on_a_creation_slot() {
                     }
                     Caret::Unfocused => panic!("vacuity: {label}: the navigation seated no caret"),
                 };
-                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
                 eprintln!(
                     "[breadcrumb-slot] {label} after tap caret={:?}",
                     engine.ui_state().caret()
@@ -795,12 +797,12 @@ fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
     let reported =
         pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), TAP_W, PHONE_H);
     assert_eq!(reported, TAP_W, "the window reports {reported}px");
-    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &test_env, SETTLE_DEADLINE);
 
     let services: Arc<dyn BuilderServices> = engine.clone();
     navigate_main_to(&services, &EntityUri::block(MISSING_ROOT));
     runtime.block_on(test_env.settle());
-    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &test_env, HANG_DEADLINE);
 
     let error = bounds.element_info(BREADCRUMB_ERROR_ID).unwrap_or_else(|| {
         panic!("vacuity: a view root with no row painted no {BREADCRUMB_ERROR_ID} line")
@@ -836,11 +838,11 @@ fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
     );
     let (x, y) = error.center();
     driver.click_point(x, y);
-    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &test_env, SETTLE_DEADLINE);
     let reported =
         pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), PHONE_W, PHONE_H);
     assert_eq!(reported, PHONE_W, "the window reports {reported}px");
-    settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &test_env, SETTLE_DEADLINE);
 
     let toast: Vec<(String, holon_frontend::geometry::ElementInfo)> = bounds
         .all_elements()
@@ -867,7 +869,7 @@ fn a_tap_on_the_breadcrumb_error_opens_a_toast_with_the_full_text() {
         });
         let (x, y) = c.center();
         driver.click_point(x, y);
-        settle_frame(&app, &bounds, &runtime, &test_env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &test_env, SETTLE_DEADLINE);
         app.update(|cx| cx.read_from_clipboard())
             .and_then(|item| item.text())
     });
@@ -963,12 +965,12 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
         })
         .expect("window opened");
     pbt_harness::windowed_wide::resize_window(&mut app, rebind.window(), PHONE_W, PHONE_H);
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
     runtime
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft a page and navigate Main onto it");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let interaction_tx = debug_services
         .interaction_tx
@@ -993,7 +995,7 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
                 let leaf = EntityUri::block(TAPPED_ROW);
                 navigate_main_to(&services, &leaf);
                 runtime.block_on(env.settle());
-                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
                 let Caret::Slot(slot) = engine.ui_state().caret() else {
                     panic!(
                         "vacuity: {label}: Main on the empty {leaf} must seat the caret on its \
@@ -1011,12 +1013,12 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
                 let zoom = EntityUri::block(ZOOM_ROW);
                 navigate_main_to(&services, &zoom);
                 runtime.block_on(env.settle());
-                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
                 let row = tap_target(engine.ui_state().focused_block());
                 runtime
                     .block_on(async { driver.click_entity(&row, "main").await })
                     .unwrap_or_else(|e| panic!("{label}: tap {row}: {e:#}"));
-                settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+                settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
                 let before = engine.ui_state().focused_block();
                 assert_eq!(
                     before.as_ref(),
@@ -1030,7 +1032,7 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
             }
         };
         runtime.block_on(env.settle());
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+        settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
         let newborn = engine
             .ui_state()
@@ -1060,7 +1062,7 @@ fn the_bar_follows_the_caret_onto_a_block_created_in_the_same_gesture() {
     let ghost = EntityUri::block(MISSING_ROOT);
     holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(ghost.clone()));
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
     let snap = holon_layout_testing::snapshot::snapshot_from_provider(&bounds);
     let errors: Vec<&str> = snap
         .entries

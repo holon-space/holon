@@ -25,7 +25,6 @@
 //! main tab_strip_resolves_at_boot_windowed::       --features holon-gpui/pbt`
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -36,7 +35,10 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -47,7 +49,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -103,7 +105,7 @@ fn the_tab_strip_draws_an_open_tab_without_being_prodded() {
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // Open a tab, the way navigating to a page opens one. Nothing here touches
     // the editor, so the focused block never moves — which is the whole point:
@@ -112,7 +114,7 @@ fn the_tab_strip_draws_an_open_tab_without_being_prodded() {
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft a page and navigate Main onto it");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // VACUITY GUARD, read from the table the strip is a view of. Without this a
     // failure below could just mean no tab was ever opened.

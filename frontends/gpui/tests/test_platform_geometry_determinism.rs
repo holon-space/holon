@@ -69,7 +69,7 @@ fn settle_frame_with_tokio_held(
     env: &TestEnvironment,
 ) {
     runtime.block_on(env.settle());
-    hold_tokio_workers(runtime, TOKIO_HOLD);
+    hold_tokio_workers(runtime, HANG_DEADLINE.at_most(TOKIO_HOLD));
     let engine = env
         .reactive_engine
         .get()

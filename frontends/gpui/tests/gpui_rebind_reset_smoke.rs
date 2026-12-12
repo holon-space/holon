@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::PlatformTextSystem;
@@ -23,11 +22,14 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::reset::FreshSut;
 use holon_gpui::reset::build_fresh_sut;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause_async;
+use crate::pbt_harness::settle::poll_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
+
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
 }
-
-const FIXED_POINT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Pump until the element count is stable and no `"loading"` placeholders
 /// remain. `settle_window` does not settle after an engine rebind: a CDC demux
@@ -37,11 +39,12 @@ fn settle_to_fixed_point(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
 ) {
-    let start = Instant::now();
     let mut last_count = 0usize;
     let mut stable_iters = 0u32;
-    while start.elapsed() < FIXED_POINT_DEADLINE {
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+    let fixed = poll_until(SETTLE_DEADLINE, || {
+        runtime.block_on(pause_async(
+            HANG_DEADLINE.at_most(Duration::from_millis(20)),
+        ));
         app.run_until_parked();
         app.advance_clock(Duration::from_secs(1));
         app.run_until_parked();
@@ -53,16 +56,15 @@ fn settle_to_fixed_point(
             .any(|(_, info)| info.widget_type.as_ref() == "loading");
         if count == last_count && count > 0 && !still_loading {
             stable_iters += 1;
-            if stable_iters >= 5 {
-                return;
-            }
         } else {
             stable_iters = 0;
         }
         last_count = count;
-    }
-    panic!(
-        "window never reached a fixed point within {FIXED_POINT_DEADLINE:?}: {} elements",
+        stable_iters >= 5
+    });
+    assert!(
+        fixed,
+        "window never reached a fixed point within {SETTLE_DEADLINE:?}: {} elements",
         bounds.all_elements().len()
     );
 }

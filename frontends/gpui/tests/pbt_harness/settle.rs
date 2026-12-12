@@ -38,7 +38,7 @@ impl HangDeadline {
 
     /// This deadline, or `duration` when that is shorter: a deadline only
     /// shrinks, so it stays below the cap.
-    pub(in crate::pbt_harness) fn at_most(self, duration: Duration) -> Self {
+    pub fn at_most(self, duration: Duration) -> Self {
         Self {
             duration: self.duration.min(duration),
         }
@@ -571,4 +571,38 @@ pub fn pause(pause: HangDeadline) {
 /// [`pause`] on a tokio task.
 pub async fn pause_async(pause: HangDeadline) {
     tokio::time::sleep(pause.duration).await;
+}
+
+#[cfg(test)]
+mod hang_deadline_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn any_duration() -> impl Strategy<Value = Duration> {
+        prop_oneof![
+            Just(Duration::ZERO),
+            Just(Duration::MAX),
+            (any::<u64>(), 0..1_000_000_000u32).prop_map(|(s, n)| Duration::new(s, n)),
+            (0..120_000u64).prop_map(Duration::from_millis),
+        ]
+    }
+
+    proptest! {
+        // The fixed cases are the zero and MAX draws of `any_duration`, not seeds.
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// A deadline only shrinks: `at_most` never returns more than its
+        /// receiver, so every HangDeadline stays below the const it came from.
+        #[test]
+        fn at_most_never_exceeds_its_receiver(
+            shrinks in proptest::collection::vec(any_duration(), 0..4),
+            duration in any_duration(),
+        ) {
+            let receiver = shrinks.iter().fold(HANG_DEADLINE, |d, s| d.at_most(*s));
+            let shrunk = receiver.at_most(duration);
+            prop_assert!(shrunk <= receiver, "{shrunk:?} > {receiver:?}");
+            prop_assert!(shrunk.duration() <= duration, "{shrunk:?} > {duration:?}");
+        }
+    }
 }

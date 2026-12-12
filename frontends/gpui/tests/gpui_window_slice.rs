@@ -42,7 +42,6 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -85,7 +84,10 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 /// `probe`, read after the window's tasks ran: they run only when this thread
 /// pumps them, and a check blocks it.
@@ -108,7 +110,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -169,7 +171,7 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
         .expect("window opened");
 
     // Harness settle (the windowed realization's pump-to-fixed-point).
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // The component holds only the Send geometry handle; build the composed
     // CapMap.
@@ -317,7 +319,7 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
         .expect("graft fixed-id tree under Main focus root");
     // Re-settle: the new blocks must propagate (Turso → CDC → engine → paint)
     // and the window must repaint them before the invariants read geometry/VM.
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // Both displayed-text arms compare the grafted content: `/widget` reads the
     // on-screen geometry (`SutLayout`), and `/viewmodel` reads the ViewModel
@@ -449,7 +451,7 @@ fn capmap_hosts_windowed_sutlayout_over_real_geometry() {
         .expect("click block:c1 to focus it (mount its editable_text)");
     // Settle the editor mount + the spawned window-focus binding to a fixed
     // point.
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // Prove the click actually focused c1's editor on-screen, so the Ok below
     // is non-vacuous: c1 must be window-focused AND its editable_text mounted.
@@ -643,30 +645,33 @@ fn nested_live_block_paints_the_rows_its_model_holds() {
     // (1) MODEL: pump until the recursive ViewModel snapshot descends through
     // the nested `live_block` and carries one marker-bearing node per query
     // row.
-    let model_deadline = Instant::now() + Duration::from_secs(60);
     let mut vm_rows = 0usize;
-    while Instant::now() < model_deadline {
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
-        vm_rows = marker_rows_in_vm(&sut, &runtime);
-        if vm_rows >= NESTED_QUERY_ROW_COUNT {
-            break;
-        }
-    }
+    wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE),
+        &mut || {
+            vm_rows = marker_rows_in_vm(&sut, &runtime);
+            vm_rows >= NESTED_QUERY_ROW_COUNT
+        },
+        HANG_DEADLINE,
+    );
     // Then keep pumping (bounded) until the widget's rows are on screen, so the
     // judgement below reads a settled frame rather than an in-flight one. On
     // the defective build this simply runs to its deadline.
-    let paint_deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < paint_deadline {
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
-        let painted_now = bounds.all_elements().iter().any(|(_, i)| {
-            i.displayed_text
-                .as_deref()
-                .is_some_and(|t| t.contains(NESTED_QUERY_ROW_MARKER))
-        });
-        if painted_now {
-            break;
-        }
-    }
+    wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE),
+        &mut || {
+            bounds.all_elements().iter().any(|(_, i)| {
+                i.displayed_text
+                    .as_deref()
+                    .is_some_and(|t| t.contains(NESTED_QUERY_ROW_MARKER))
+            })
+        },
+        HANG_DEADLINE.at_most(Duration::from_secs(20)),
+    );
 
     let seeded_rows = runtime
         .block_on(env.query_sql(
@@ -829,41 +834,43 @@ fn boot_band_page(app: &mut HeadlessAppContext, post_count: usize) -> BandPage {
     // that the band's rows exist in the ViewModel; where they are on screen is
     // the question the tests then ask.
     let sut = window_wide(Box::new(bounds.clone()), engine.clone());
-    let deadline = Instant::now() + HANG_DEADLINE;
     let mut round = 0u32;
     let mut vm_rows = 0usize;
-    while Instant::now() < deadline {
-        settle_frame(app, &bounds, &runtime, &env, Duration::from_secs(30));
-        let vm = runtime.block_on(async { SutRenderer::widget_tree_snapshot(&sut).await });
-        vm_rows = vm
-            .walk()
-            .filter(|n| n.props.values().any(|v| v.contains(BAND_ROW_MARKER)))
-            .count();
-        let elements = bounds.all_elements();
-        let texts: Vec<String> = elements
-            .iter()
-            .filter_map(|(_, i)| i.displayed_text.as_deref().map(str::to_string))
-            .collect();
-        eprintln!(
-            "[band-boot] round {round}: vm_rows={vm_rows} elements={} painted_band={} pre={} \
+    wait_until(
+        &*app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&*app, &bounds, &runtime, &env, SETTLE_DEADLINE),
+        &mut || {
+            let vm = runtime.block_on(async { SutRenderer::widget_tree_snapshot(&sut).await });
+            vm_rows = vm
+                .walk()
+                .filter(|n| n.props.values().any(|v| v.contains(BAND_ROW_MARKER)))
+                .count();
+            let elements = bounds.all_elements();
+            let texts: Vec<String> = elements
+                .iter()
+                .filter_map(|(_, i)| i.displayed_text.as_deref().map(str::to_string))
+                .collect();
+            eprintln!(
+                "[band-boot] round {round}: vm_rows={vm_rows} elements={} painted_band={} pre={} \
              sib={} head={}",
-            elements.len(),
-            texts.iter().filter(|t| t.contains(BAND_ROW_MARKER)).count(),
-            texts.iter().filter(|t| t.contains(BAND_PRE_MARKER)).count(),
-            texts
-                .iter()
-                .filter(|t| t.contains(BAND_SIBLING_CONTENT))
-                .count(),
-            texts
-                .iter()
-                .filter(|t| t.contains("Band Query Head"))
-                .count(),
-        );
-        round += 1;
-        if vm_rows >= BAND_ROW_COUNT {
-            break;
-        }
-    }
+                elements.len(),
+                texts.iter().filter(|t| t.contains(BAND_ROW_MARKER)).count(),
+                texts.iter().filter(|t| t.contains(BAND_PRE_MARKER)).count(),
+                texts
+                    .iter()
+                    .filter(|t| t.contains(BAND_SIBLING_CONTENT))
+                    .count(),
+                texts
+                    .iter()
+                    .filter(|t| t.contains("Band Query Head"))
+                    .count(),
+            );
+            round += 1;
+            vm_rows >= BAND_ROW_COUNT
+        },
+        HANG_DEADLINE,
+    );
     assert!(
         vm_rows >= BAND_ROW_COUNT,
         "model precondition: the band's ViewModel must hold all {BAND_ROW_COUNT} query rows before \
@@ -1048,19 +1055,21 @@ fn band_rows_do_not_overlap_the_following_sibling_row() {
     // cascade needs to commit before geometry is read. On a build where the
     // band paints nothing this simply runs to its deadline and the assert below
     // reports it.
-    let paint_deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < paint_deadline {
-        settle_frame(
-            &app,
-            &page.bounds,
-            &page.runtime,
-            &page.env,
-            Duration::from_secs(30),
-        );
-        if painted_rows(&page.bounds, BAND_ROW_MARKER).len() >= BAND_ROW_COUNT {
-            break;
-        }
-    }
+    wait_until(
+        &app,
+        page.engine.ui_watermark(),
+        &mut || {
+            settle_frame(
+                &app,
+                &page.bounds,
+                &page.runtime,
+                &page.env,
+                SETTLE_DEADLINE,
+            )
+        },
+        &mut || painted_rows(&page.bounds, BAND_ROW_MARKER).len() >= BAND_ROW_COUNT,
+        SETTLE_DEADLINE,
+    );
 
     let band = painted_rows(&page.bounds, BAND_ROW_MARKER);
     eprintln!(
@@ -1204,19 +1213,21 @@ fn page_with_a_nested_band_scrolls_to_its_last_row() {
     // enough for the reveal's scroll → mount → paint cascade to commit, and
     // reading geometry from an in-flight frame reports an empty band as a #60
     // regression.
-    let paint_deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < paint_deadline {
-        settle_frame(
-            &app,
-            &page.bounds,
-            &page.runtime,
-            &page.env,
-            Duration::from_secs(30),
-        );
-        if !painted_rows(&page.bounds, BAND_ROW_MARKER).is_empty() {
-            break;
-        }
-    }
+    wait_until(
+        &app,
+        page.engine.ui_watermark(),
+        &mut || {
+            settle_frame(
+                &app,
+                &page.bounds,
+                &page.runtime,
+                &page.env,
+                SETTLE_DEADLINE,
+            )
+        },
+        &mut || !painted_rows(&page.bounds, BAND_ROW_MARKER).is_empty(),
+        SETTLE_DEADLINE,
+    );
 
     let band = painted_rows(&page.bounds, BAND_ROW_MARKER);
     assert!(
@@ -1259,7 +1270,7 @@ fn page_with_a_nested_band_scrolls_to_its_last_row() {
             &page.bounds,
             &page.runtime,
             &page.env,
-            Duration::from_secs(30),
+            SETTLE_DEADLINE,
         );
         let last = painted_rows(&page.bounds, BAND_LAST_CONTENT);
         let topmost = painted_rows(&page.bounds, BAND_POST_MARKER)

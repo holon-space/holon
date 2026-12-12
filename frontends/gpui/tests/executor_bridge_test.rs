@@ -1,11 +1,17 @@
 //! Experiment: Can tokio channels be awaited from GPUI's executor?
 //!
 //! Run: cargo test -p holon-gpui --test executor_bridge_test
+#![recursion_limit = "256"]
+
+#[path = "pbt_harness/mod.rs"]
+mod pbt_harness;
 
 use std::pin::pin;
 use std::time::Duration;
 
 use gpui::Application;
+use pbt_harness::settle::HANG_DEADLINE;
+use pbt_harness::settle::pause_async;
 
 fn main() {
     if holon_integration_tests::libtest_list::handled_list_protocol("executor_bridge_test") {
@@ -31,7 +37,7 @@ fn main() {
                 let (tx, rx) = tokio::sync::oneshot::channel::<String>();
 
                 tokio_handle.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    pause_async(HANG_DEADLINE.at_most(Duration::from_millis(50))).await;
                     tx.send("h1_ok".to_string()).ok();
                 });
 
@@ -50,7 +56,7 @@ fn main() {
             // === H2: Spawn on tokio, await JoinHandle from GPUI ===
             {
                 let join_handle = tokio_handle.spawn(async {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    pause_async(HANG_DEADLINE.at_most(Duration::from_millis(50))).await;
                     "h2_ok".to_string()
                 });
 
@@ -78,7 +84,7 @@ fn main() {
                     let handle = handle.clone();
                     async move {
                         let join = handle.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            pause_async(HANG_DEADLINE.at_most(Duration::from_millis(50))).await;
                             format!("results_for_{}", f)
                         });
                         join.await.unwrap_or_else(|e| format!("error: {}", e))

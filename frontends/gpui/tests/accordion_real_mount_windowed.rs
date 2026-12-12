@@ -66,7 +66,7 @@ fn settle_frame(
         ),
         Some(hold) => {
             runtime.block_on(env.settle());
-            hold_tokio_workers(runtime, hold);
+            hold_tokio_workers(runtime, HANG_DEADLINE.at_most(hold));
             settle_window(
                 app,
                 bounds,

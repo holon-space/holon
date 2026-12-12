@@ -31,7 +31,6 @@
 //! directly instead.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -42,7 +41,9 @@ use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -53,7 +54,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -110,7 +111,7 @@ fn undo_redo_chords_resolve_without_editor_focus() {
         .expect("window opened");
     let any_handle = rebind_handle.window();
 
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // A fresh boot has no focused editor — exactly the state that used to
     // make cmd-z fall all the way through to "No handler matched the key

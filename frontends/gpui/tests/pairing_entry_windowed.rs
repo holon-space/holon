@@ -20,7 +20,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -50,6 +49,8 @@ use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::touch::touch_tap;
 
@@ -79,7 +80,7 @@ const MAX_TABS: usize = 16;
 const NO_INVITE: &str = "no invite";
 /// A join dials for up to 30 s (`DIAL_BUDGET`) before it refuses; the settle
 /// harness caps a deadline at 60 s.
-const OP_SETTLE: Duration = Duration::from_secs(60);
+const OP_SETTLE: HangDeadline = HANG_DEADLINE;
 
 /// Each case replays several window settles and may dial, so few cases; the
 /// static examples run first through the same checks.
@@ -220,7 +221,7 @@ struct Booted {
 }
 
 impl Booted {
-    fn settle(&self, deadline: Duration) {
+    fn settle(&self, deadline: HangDeadline) {
         settle_window(
             &*self.app.borrow(),
             &self.bounds,

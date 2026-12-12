@@ -17,7 +17,6 @@
 //! state and two windowed tests in one process abort.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -40,7 +39,10 @@ use holon_pbt_core::composition::run_selected;
 use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 /// `probe`, read after the window's tasks ran: they run only when this thread
 /// pumps them, and a check blocks it.
@@ -63,7 +65,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -130,7 +132,7 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let days = runtime
         .block_on(graft_journal_days(&env, JOURNAL_DAY_COUNT))
@@ -139,7 +141,7 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
     // CDC/org-writeback wave finish before asking the window for a stable
     // frame, or the settle chases a backend that is still moving.
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // Navigate through the sidebar, not a synthesized dispatch: the click's
     // bound `navigation.focus` is what writes `focus_roots`, and the panel
@@ -162,7 +164,7 @@ fn journals_feed_expands_only_the_day_pages_on_screen() {
     runtime
         .block_on(async { driver.click_entity(&journals, "left_sidebar").await })
         .expect("click the journals page in the sidebar to focus the Main panel on it");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let focus_rows = runtime
         .block_on(env.query_sql("SELECT root_id FROM focus_roots WHERE region = 'main'"))

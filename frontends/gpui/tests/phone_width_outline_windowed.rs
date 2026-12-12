@@ -55,6 +55,7 @@ use proptest::test_runner::TestRunner;
 
 use crate::pbt_harness;
 use crate::pbt_harness::capture::FrameSink;
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::settle_window;
 
 const WINDOW_H: f32 = 800.0;
@@ -105,7 +106,7 @@ fn settle_frame(
         bounds,
         engine.ui_watermark(),
         &mut || runtime.block_on(env.settle()),
-        Duration::from_secs(60),
+        HANG_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
 }
@@ -756,7 +757,7 @@ impl Wrap<'_> {
                 painted = Some(elements);
                 ok
             },
-            HANG_GUARD,
+            HANG_DEADLINE.at_most(HANG_GUARD),
         );
         assert!(reached, "hang guard: after {HANG_GUARD:?} {}", what());
         painted.expect("wait_until tried ready at least once")

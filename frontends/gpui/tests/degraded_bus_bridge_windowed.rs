@@ -33,6 +33,7 @@ use holon_conditions::ConditionKind;
 use holon_gpui::launch_holon_window_with_engine_and_share;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::hold_tokio_workers;
 
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
@@ -101,7 +102,7 @@ fn shipped_window_launch_subscribes_to_the_degraded_bus_in_sql_only_mode() {
 
     // The subscriber must survive delivery, not unsubscribe on the first event,
     // also when a loaded host delays every tokio task.
-    hold_tokio_workers(&runtime, Duration::from_millis(500));
+    hold_tokio_workers(&runtime, HANG_DEADLINE.at_most(Duration::from_millis(500)));
     bus.emit(Condition {
         subject: "integration:probe".to_string(),
         reason: ConditionKind::IntegrationConnectFailed {

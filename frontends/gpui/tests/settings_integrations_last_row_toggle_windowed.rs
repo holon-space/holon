@@ -40,7 +40,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -59,13 +58,17 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::poll_until;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -433,7 +436,7 @@ fn the_last_integrations_row_switch_is_clickable() {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let gear = bounds.element_info(SETTINGS_GEAR).unwrap_or_else(|| {
         panic!(
@@ -444,7 +447,7 @@ fn the_last_integrations_row_switch_is_clickable() {
     let window = rebind.window();
     click_at(&mut app, window, center_of(&gear), "gear");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let unscrolled = Painted::snapshot(&bounds);
     let headers = unscrolled.headers();
@@ -481,7 +484,12 @@ fn the_last_integrations_row_switch_is_clickable() {
         && notches < MAX_NOTCHES
     {
         wheel(&mut app, window, modal_center(), -WHEEL_DY);
-        settle_frame(&app, &bounds, &engine, Duration::from_secs(5));
+        settle_frame(
+            &app,
+            &bounds,
+            &engine,
+            HANG_DEADLINE.at_most(Duration::from_secs(5)),
+        );
         notches += 1;
         painted = Painted::snapshot(&bounds);
     }
@@ -522,14 +530,16 @@ fn the_last_integrations_row_switch_is_clickable() {
         .map(|(row, _, _)| row.rsplit(':').next().unwrap_or(row).to_string());
     let mut after = before.clone();
     if let Some(provider) = &target_provider {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            settle_frame(&app, &bounds, &engine, Duration::from_secs(2));
+        poll_until(HANG_DEADLINE.at_most(Duration::from_secs(20)), || {
+            settle_frame(
+                &app,
+                &bounds,
+                &engine,
+                HANG_DEADLINE.at_most(Duration::from_secs(2)),
+            );
             after = mirror_enabled();
-            if after.get(provider) != before.get(provider) {
-                break;
-            }
-        }
+            after.get(provider) != before.get(provider)
+        });
     }
 
     // Teardown BEFORE the assertions (see above).

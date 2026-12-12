@@ -42,6 +42,7 @@ use proptest_state_machine::StateMachineTest;
 
 use crate::pbt_harness::capture::FrameSink;
 use crate::pbt_harness::panic_message;
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::windowed_wide::LivePanels;
 use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 use crate::pbt_harness::windowed_wide::with_windowed_wide_sut_live;
@@ -131,7 +132,7 @@ fn held_write(
                 );
             }
         };
-        live.set_settle_deadline(HELD_SETTLE_DEADLINE);
+        live.set_settle_deadline(HANG_DEADLINE.at_most(HELD_SETTLE_DEADLINE));
         let held = catch_unwind(AssertUnwindSafe(|| {
             ComposedSut::<WideE2E>::check_invariants(&sut, &ref_state);
         }));

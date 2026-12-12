@@ -49,13 +49,17 @@ use holon_pbt_core::capabilities::SutFocusWrite;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::within;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -151,15 +155,12 @@ fn probe_descendants(
             Err(e) => return Err(format!("{e:#}")),
         };
         let mut count = 0usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let next = tokio::time::timeout_at(deadline, stream.next()).await;
-            match next {
-                Err(_) => break,
-                Ok(None) => break,
-                Ok(Some(batch)) => count += batch.inner.items.len(),
+        within(HANG_DEADLINE.at_most(Duration::from_secs(3)), async {
+            while let Some(batch) = stream.next().await {
+                count += batch.inner.items.len();
             }
-        }
+        })
+        .await;
         Ok(count)
     });
     match rows {
@@ -239,7 +240,7 @@ fn a_real_engine_nested_page_paints_its_children_when_opened() {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     eprintln!(
         "engine focus after boot: {:?}",
@@ -305,7 +306,12 @@ fn a_real_engine_nested_page_paints_its_children_when_opened() {
             .expect("window alive for the chevron click");
     });
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(5));
+    settle_frame(
+        &app,
+        &bounds,
+        &engine,
+        HANG_DEADLINE.at_most(Duration::from_secs(5)),
+    );
 
     dump_painted("AFTER CLICK", &bounds);
 

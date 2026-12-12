@@ -595,11 +595,7 @@ impl UserDriver for SimUserDriver {
                 continue;
             };
             let ks_str = format!("{mod_prefix}{name}");
-            self.dispatch_keystroke_until_handled(
-                &ks_str,
-                KEY_DEADLINE,
-                "send_key_chord",
-            )?;
+            self.dispatch_keystroke_until_handled(&ks_str, KEY_DEADLINE, "send_key_chord")?;
         }
         Ok(true)
     }

@@ -11,8 +11,6 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -27,7 +25,11 @@ use holon_mcp::server::InteractionCommand;
 use holon_mcp::server::InteractionEvent;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
+use crate::pbt_harness::settle::pump_until_resolved;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -37,7 +39,7 @@ fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -112,21 +114,23 @@ fn capture_screenshot_through_the_pump_returns_the_painted_frame() {
         .expect("window opened");
 
     let row_element = format!("block:{second_id}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let row = loop {
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
-        let row = bounds.all_elements().into_iter().find(|(_, info)| {
-            info.entity_id.as_deref() == Some(row_element.as_str())
-                && info.widget_type.as_ref() == "rendered_text"
-        });
-        if let Some((_, info)) = row {
-            break info;
-        }
-        assert!(
-            Instant::now() < boot_deadline,
-            "boot precondition: the seeded row {row_element} never painted"
-        );
-    };
+    let mut row = None;
+    wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &env, SETTLE_DEADLINE),
+        &mut || {
+            row = bounds.all_elements().into_iter().find_map(|(_, info)| {
+                (info.entity_id.as_deref() == Some(row_element.as_str())
+                    && info.widget_type.as_ref() == "rendered_text")
+                    .then_some(info)
+            });
+            row.is_some()
+        },
+        HANG_DEADLINE,
+    );
+    let row = row
+        .unwrap_or_else(|| panic!("boot precondition: the seeded row {row_element} never painted"));
 
     let (viewport, scale) = app
         .update_window(rebind.window(), |_, window, _| {
@@ -134,7 +138,7 @@ fn capture_screenshot_through_the_pump_returns_the_painted_frame() {
         })
         .expect("read the window's viewport");
 
-    let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     debug_services
         .interaction_tx
         .get()
@@ -145,23 +149,14 @@ fn capture_screenshot_through_the_pump_returns_the_painted_frame() {
             response_tx,
         })
         .expect("the interaction pump accepts a command");
-    let response_deadline = Instant::now() + Duration::from_secs(30);
-    let response = loop {
-        app.run_until_parked();
-        match response_rx.try_recv() {
-            Ok(response) => break response,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                assert!(
-                    Instant::now() < response_deadline,
-                    "the pump never answered CaptureScreenshot"
-                );
-                futures::executor::block_on(async {
-                    tokio::time::sleep(Duration::from_millis(20)).await
-                });
-            }
-            Err(e) => panic!("the pump dropped the CaptureScreenshot reply: {e}"),
-        }
-    };
+    let response = pump_until_resolved(
+        &app,
+        &mut || app.run_until_parked(),
+        std::pin::pin!(response_rx),
+        SETTLE_DEADLINE,
+    )
+    .expect("the pump never answered CaptureScreenshot")
+    .unwrap_or_else(|e| panic!("the pump dropped the CaptureScreenshot reply: {e}"));
 
     assert!(
         response.handled,

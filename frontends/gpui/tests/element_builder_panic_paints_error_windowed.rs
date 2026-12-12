@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::TestAppContext;
 use gpui::px;
@@ -26,25 +25,25 @@ use holon_frontend::panic_record;
 use holon_frontend::reactive_view_model::ReactiveViewModel;
 use support::render_reactive_fixture_quiescent_sized;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::poll_until;
 use crate::support;
 
 const MESSAGE: &str = "view_mode_switcher requires a slot";
 const BUILDER_FILE: &str = "view_mode_switcher.rs";
 
 fn shown_panics(bus: &ConditionBus) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let shown: Vec<String> = bus
-            .current()
+    let shown = || -> Vec<String> {
+        bus.current()
             .into_iter()
             .filter(|c| matches!(&c.reason, ConditionKind::TaskPanicked { message, .. } if message == MESSAGE))
             .map(|c| c.subject)
-            .collect();
-        if !shown.is_empty() || Instant::now() >= deadline {
-            return shown;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+            .collect()
+    };
+    poll_until(HANG_DEADLINE.at_most(Duration::from_secs(5)), || {
+        !shown().is_empty()
+    });
+    shown()
 }
 
 #[gpui::test]

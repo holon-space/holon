@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -34,13 +33,15 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -90,7 +91,7 @@ fn note_copy(
         ))
     });
     click_at(app, window, center_of(copy), "note copy");
-    settle_frame(app, bounds, engine, Duration::from_secs(30));
+    settle_frame(app, bounds, engine, SETTLE_DEADLINE);
     Some(
         app.update(|cx| cx.read_from_clipboard())
             .and_then(|item| item.text()),
@@ -258,14 +259,14 @@ fn settings_paint_and_disclose_a_secret_store_that_cannot_be_read() {
             scale_factor: 1.0,
         });
     app.update(|cx| rebind.set_safe_area_bottom(0.0, cx));
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let gear = bounds
         .element_info(SETTINGS_GEAR)
         .unwrap_or_else(|| panic!("the toolbar gear is the only door into Settings"));
     let window = rebind.window();
     click_at(&mut app, window, center_of(&gear), "gear");
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let texts = painted_texts(&bounds);
     let widgets = census(&bounds);

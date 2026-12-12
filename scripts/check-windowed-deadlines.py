@@ -62,7 +62,12 @@ BANNED = frozenset(
 )
 
 # One entry per test file that must read the clock, with why.
-EXEMPT = {}
+EXEMPT = {
+    "frontends/gpui/tests/gpui_composed_windowed_loop.rs": "measures the wall time of each case",
+    "frontends/gpui/tests/mcp_write_repaints_windowed.rs": "measures that a click wait spends its whole budget",
+    "frontends/gpui/tests/settle_window_fixed_point.rs": "tests the harness: a Pump on a scripted clock",
+    "frontends/gpui/tests/sim_driver_waits_windowed.rs": "tests the harness: counts settles on the executor's clock",
+}
 
 SECTION = re.compile(r"^\[\[?([\w.-]+)\]\]?\s*$")
 FILTER = re.compile(r'^filter\s*=\s*"(.*)"\s*(#.*)?$')
@@ -498,10 +503,10 @@ def hang_deadline_consts():
 
 def fixed_cases():
     """(name, sources, toml, exempt, expected failures): the deadline forms that
-    rounds 1-4 of the position check missed (F1, F2, F3 and the C1 probes), in a
-    test file, each failing once per line that names a clock or a timed wait."""
+    position-based check missed (a deadline in a helper argument, a const, a
+    clock reading and a timed wait), in a test file, each failing once per line that names a clock or a timed wait."""
     hang = "const HANG_DEADLINE: Duration = Duration::from_secs(60);\n"
-    positions = [
+    deadline_spots = [
         "let until = Instant::now() + {x};",
         "let until = clock.now().checked_add({x}).unwrap();",
         "while start.elapsed() <= {x} {{}}",
@@ -539,7 +544,7 @@ def fixed_cases():
         TEST: "fn f(wait: Duration) {\n    let start = clock.now();\n    while clock.now() < start + wait {}\n}\n"
         "fn t() {\n    f(Duration::from_secs(180));\n}\n"}, TOML, {}, 2
     guard = 'assert!(timeout <= HANG_DEADLINE, "too long");'
-    for pos in positions:
+    for pos in deadline_spots:
         use = pos.format(x="timeout")
         for via, body, n in [
             ("asserted before the deadline", f"{guard}\n    {use}", 3),

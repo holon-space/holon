@@ -31,7 +31,6 @@
 //! CapMap) directly, so it needs no reference matching.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -68,7 +67,9 @@ use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -78,7 +79,7 @@ fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -149,7 +150,7 @@ fn window_renders_compose_sut_base_and_base_hosts_backend() {
         })
         .expect("window opened over compose_sut session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // (3) SutLayout over the window reads real, non-degenerate geometry —
     // proving the     window RENDERS compose_sut's session (the foundational
@@ -244,7 +245,7 @@ fn overlay_windowed_caps_composes_layout_backend_and_driver_over_a_live_window()
         })
         .expect("window opened over compose_sut session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // The same real windowed driver the windowed PBT loop uses.
     let interaction_tx = debug

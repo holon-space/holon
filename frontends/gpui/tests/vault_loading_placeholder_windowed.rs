@@ -17,7 +17,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -32,6 +31,10 @@ use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause_async;
+use crate::pbt_harness::settle::poll_until;
+use crate::pbt_harness::settle::recv_within;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 const LOADING: &str = "Loading vault…";
 const FAILED: &str = "The vault could not be loaded";
@@ -76,7 +79,7 @@ fn guarded<R>(what: &str, step: impl FnOnce() -> R) -> R {
     let (returned, watch) = mpsc::channel::<()>();
     let what = what.to_string();
     let watchdog = std::thread::spawn(move || {
-        if watch.recv_timeout(HANG_DEADLINE) == Err(mpsc::RecvTimeoutError::Timeout) {
+        if recv_within(&watch, HANG_DEADLINE) == Err(mpsc::RecvTimeoutError::Timeout) {
             eprintln!(
                 "step `{what}` did not return within {HANG_DEADLINE:?}; stacks of every thread:"
             );
@@ -102,7 +105,9 @@ fn guarded<R>(what: &str, step: impl FnOnce() -> R) -> R {
 
 fn pump(app: &mut HeadlessAppContext, bounds: &BoundsRegistry, runtime: &tokio::runtime::Runtime) {
     guarded("pump", || {
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        runtime.block_on(pause_async(
+            HANG_DEADLINE.at_most(Duration::from_millis(20)),
+        ));
         app.run_until_parked();
         app.advance_clock(Duration::from_secs(1));
         app.run_until_parked();
@@ -110,10 +115,8 @@ fn pump(app: &mut HeadlessAppContext, bounds: &BoundsRegistry, runtime: &tokio::
     });
 }
 
-const PUMP_DEADLINE: Duration = Duration::from_secs(30);
-
 /// Pump frames until `done` holds; panic with the painted text after
-/// [`PUMP_DEADLINE`].
+/// [`SETTLE_DEADLINE`].
 fn pump_until(
     app: &mut HeadlessAppContext,
     bounds: &BoundsRegistry,
@@ -121,15 +124,18 @@ fn pump_until(
     what: &str,
     done: impl Fn(&BoundsRegistry) -> bool,
 ) {
-    let start = Instant::now();
-    while !done(bounds) {
-        assert!(
-            start.elapsed() < PUMP_DEADLINE,
-            "the window did not reach `{what}` within {PUMP_DEADLINE:?}. Painted text: {:#?}",
-            painted_text(bounds)
-        );
+    let reached = poll_until(SETTLE_DEADLINE, || {
+        if done(bounds) {
+            return true;
+        }
         pump(app, bounds, runtime);
-    }
+        false
+    });
+    assert!(
+        reached,
+        "the window did not reach `{what}` within {SETTLE_DEADLINE:?}. Painted text: {:#?}",
+        painted_text(bounds)
+    );
 }
 
 fn launch(

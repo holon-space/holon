@@ -5,7 +5,6 @@
 //! a Zed fork change — `from_window` is public.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::Keystroke;
 use gpui::TestAppContext;
@@ -17,6 +16,8 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_integration_tests::test_environment::TestEnvironment;
 
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::within;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 #[test]
 fn blur_commits_pending_text() {
@@ -47,7 +48,7 @@ fn blur_commits_pending_text() {
         let sig = engine.watch_data_signal(&root_uri);
         let got = runtime.block_on(async move {
             let mut stream = sig.to_stream();
-            tokio::time::timeout(Duration::from_secs(30), async {
+            within(SETTLE_DEADLINE, async {
                 while let Some(rvm) = stream.next().await {
                     if rvm.widget_name().as_deref() != Some("loading") {
                         return true;
@@ -56,7 +57,7 @@ fn blur_commits_pending_text() {
                 false
             })
             .await
-            .unwrap_or(false)
+                == Some(true)
         });
         assert!(got, "backend root layout watcher never produced real data");
     }
@@ -90,7 +91,7 @@ fn blur_commits_pending_text() {
         &bounds,
         &watermark,
         &mut || runtime.block_on(env.settle()),
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("boot: {e}"));
 

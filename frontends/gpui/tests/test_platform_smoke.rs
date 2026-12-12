@@ -18,7 +18,11 @@ use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::within;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -29,7 +33,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -76,7 +80,7 @@ fn holon_renders_under_test_platform() {
         let sig = engine.watch_data_signal(&root_uri);
         let got = runtime.block_on(async move {
             let mut stream = sig.to_stream();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            within(HANG_DEADLINE.at_most(Duration::from_secs(10)), async {
                 while let Some(rvm) = stream.next().await {
                     eprintln!("[probe] root signal fired: widget={:?}", rvm.widget_name());
                     if rvm.widget_name().as_deref() != Some("loading") {
@@ -86,7 +90,7 @@ fn holon_renders_under_test_platform() {
                 false
             })
             .await
-            .unwrap_or(false)
+                == Some(true)
         });
         eprintln!("[probe] root signal produced real data on tokio: {got}");
         assert!(got, "backend root layout watcher never produced real data");
@@ -116,7 +120,7 @@ fn holon_renders_under_test_platform() {
 
     // Cross-runtime settle: the prewarm timeout and root-layout signal
     // pump need tokio advancement between gpui pump cycles.
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let elements = bounds.all_elements();
     eprintln!(

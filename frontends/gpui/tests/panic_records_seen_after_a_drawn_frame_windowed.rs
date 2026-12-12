@@ -44,6 +44,9 @@ use holon_gpui::share_ui::PREVIOUS_RUN_TOAST;
 use holon_gpui::share_ui::open_settings_id;
 use holon_integration_tests::test_environment::TestEnvironment;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause_async;
+
 /// The records `install` showed and nothing has marked seen yet.
 fn unshown(dir: &Path) -> Vec<String> {
     let mut left: Vec<String> = std::fs::read_dir(dir.join(UNSHOWN_DIR))
@@ -232,7 +235,9 @@ fn open_and_acknowledge(size: &str, seed: Seed) -> Acknowledged {
             cx,
         )
     });
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    runtime.block_on(pause_async(
+        HANG_DEADLINE.at_most(Duration::from_millis(50)),
+    ));
     app.run_until_parked();
     let window = the_window(&mut app);
     let (width, height) = size.split_once('x').expect("a WxH size");

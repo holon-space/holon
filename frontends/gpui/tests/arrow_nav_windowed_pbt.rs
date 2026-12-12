@@ -44,7 +44,6 @@
 //! `gpui_composed_windowed_loop.rs`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -66,6 +65,7 @@ use proptest::test_runner::TestRunner;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -83,7 +83,7 @@ fn settle_frame(app: &HeadlessAppContext, bounds: &BoundsRegistry, env: &TestEnv
         bounds,
         engine.ui_watermark(),
         &mut || futures::executor::block_on(env.settle()),
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
 }

@@ -35,8 +35,6 @@
 //! above the headless keystone, so no headless rung can reach them.
 
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -58,7 +56,10 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -68,7 +69,7 @@ fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -174,22 +175,25 @@ fn the_focused_row_paints_its_vault_syntax_and_cmd_z_walks_the_text_back() {
     // Precondition, not a timing guess: the row must be PAINTED before a click
     // can seat a caret in it.
     let target_element = format!("block:{PROMOTION_TARGET_ID}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let mut painted = false;
-    while Instant::now() < boot_deadline {
-        settle_frame(&app, &bounds, &env, Duration::from_secs(30));
-        painted = bounds
-            .all_elements()
-            .iter()
-            .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
-        if painted {
-            break;
-        }
-        eprintln!(
-            "[promotion-boot] target not painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+    let painted = wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &env, SETTLE_DEADLINE),
+        &mut || {
+            let painted = bounds
+                .all_elements()
+                .iter()
+                .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
+            if !painted {
+                eprintln!(
+                    "[promotion-boot] target not painted yet; {} elements",
+                    bounds.all_elements().len()
+                );
+            }
+            painted
+        },
+        HANG_DEADLINE,
+    );
     assert!(
         painted,
         "boot precondition: the grafted promotion target row must paint before anything is typed"
@@ -231,14 +235,14 @@ fn the_focused_row_paints_its_vault_syntax_and_cmd_z_walks_the_text_back() {
     // bullet — so this is the same targeting a user's click gets.
     futures::executor::block_on(driver.click_entity(&target, "main"))
         .expect("click the promotion target row's painted text");
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
     futures::executor::block_on(driver.send_raw_keystroke("home", &[]))
         .expect("caret to the head of the row");
     for key in ["T", "O", "D", "O", "space"] {
         futures::executor::block_on(driver.send_raw_keystroke(key, &[]))
             .unwrap_or_else(|e| panic!("typing {key:?} into the promotion target row: {e}"));
     }
-    settle_frame(&app, &bounds, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &env, SETTLE_DEADLINE);
 
     // ── the promoted rendering ───────────────────────────────────────────
     assert_eq!(
@@ -281,7 +285,7 @@ fn the_focused_row_paints_its_vault_syntax_and_cmd_z_walks_the_text_back() {
         ))
         .map(|_| ())
         .map_err(|e| format!("{label}: {e}"));
-        settle_frame(app, &bounds, &env, Duration::from_secs(30));
+        settle_frame(app, &bounds, &env, SETTLE_DEADLINE);
         delivered
     };
 

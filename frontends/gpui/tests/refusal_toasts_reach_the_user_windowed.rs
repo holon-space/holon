@@ -59,14 +59,17 @@ use holon_pbt_core::ComponentSet;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::hold_tokio_workers;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     engine: &holon_frontend::reactive::ReactiveEngine,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     settle_window(app, bounds, engine.ui_watermark(), &mut || {}, deadline)
         .unwrap_or_else(|e| panic!("window settle: {e}"));
@@ -272,10 +275,10 @@ fn run_at(window: &str, window_w: f32, window_h: f32) {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     // A loaded host's tokio hop: the settle must wait for the toasts anyway.
-    hold_tokio_workers(&runtime, Duration::from_millis(500));
+    hold_tokio_workers(&runtime, HANG_DEADLINE.at_most(Duration::from_millis(500)));
 
     // The reason every real load refusal uses, with the loader's own words, and
     // FIRST: the stack paints as many toasts as fit and counts the rest, so a
@@ -304,7 +307,7 @@ fn run_at(window: &str, window_w: f32, window_h: f32) {
         });
     }
 
-    settle_frame(&app, &bounds, &engine, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &engine, SETTLE_DEADLINE);
 
     let lines: Vec<(String, ElementInfo)> = bounds
         .all_elements()

@@ -91,6 +91,13 @@ state its write must reach instead:
   the watermark does not count waits with `settle_window_until` and its
   delivered predicate. A gesture takes its point from
   `click_point_when_painted`, which pumps until a frame paints the target.
+  Every harness wait takes a `HangDeadline`: only the harness builds one, as a
+  const below the smallest holon-gpui nextest cap, and a test can only shorten
+  it (`HANG_DEADLINE.at_most(..)`), so a hang fails with the settle report,
+  never a bare runner timeout. A windowed test outside the harness names no
+  clock or timed wait (`Instant`, `elapsed`, `now`, `timeout`, `sleep`, `timer`
+  and the rest of the ban list in `scripts/check-windowed-deadlines.py`); it
+  waits through the harness, or the check's exempt list names it with why.
 - A deadline only detects a hang, and it fails loud with the last value it
   observed (`WaitHung`). A raised cap, more headroom or a longer sleep does not
   fix a red deadline: cut the work per case, or wait on the event that names

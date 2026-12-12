@@ -16,7 +16,6 @@
 //! for itself is a render-time decision; no headless tier makes it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -44,6 +43,7 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -64,7 +64,7 @@ fn settle_frame(
         bounds,
         engine.ui_watermark(),
         &mut || runtime.block_on(env.settle()),
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
 }

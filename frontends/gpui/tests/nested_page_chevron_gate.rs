@@ -34,6 +34,8 @@ use holon_frontend::reactive_view_model::ReactiveViewModel;
 use holon_gpui::geometry::BoundsRegistry;
 use support::ReactiveFixtureView;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause_async;
 use crate::support;
 
 const GLYPH_COLLAPSED: &str = "\u{25B6}";
@@ -506,7 +508,7 @@ async fn settle() {
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    pause_async(HANG_DEADLINE.at_most(std::time::Duration::from_millis(50))).await;
 }
 
 /// THE REGRESSION the round-1 fix introduced: unfolding the OUTLINE row (the

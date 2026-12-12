@@ -22,7 +22,6 @@
 //! process, which the gpui test platform's thread-local state requires).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -44,16 +43,19 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::touch::touch_drag;
 use crate::pbt_harness::touch::touch_tap;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -263,7 +265,7 @@ impl Fixture<'_> {
             &self.bounds,
             &self.runtime,
             self.env,
-            Duration::from_secs(60),
+            HANG_DEADLINE,
         );
     }
 
@@ -353,13 +355,13 @@ pub(crate) fn with_action_bar_window(window_size: &str, run: impl FnOnce(&mut Fi
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     runtime
         .block_on(graft_displayed_text_tree(&env))
         .expect("graft the outline the panel draws");
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     let app_ptr: *const HeadlessAppContext = &app;
     let driver = SimUserDriver::new(

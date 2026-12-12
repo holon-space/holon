@@ -27,8 +27,6 @@
 //! dispatch). No headless rung reaches GPUI's action dispatch tree.
 
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -51,7 +49,10 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -62,7 +63,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -160,22 +161,25 @@ fn window_registry_chords_reach_their_window() {
     // Precondition: the row must be PAINTED before a chord is pressed into it,
     // or the press would fail for a reason unrelated to the dispatch path.
     let target_element = format!("block:{CHORD_TARGET_ID}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let mut painted = false;
-    while Instant::now() < boot_deadline {
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
-        painted = bounds
-            .all_elements()
-            .iter()
-            .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
-        if painted {
-            break;
-        }
-        eprintln!(
-            "[window-chord-boot] chord target not painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+    let painted = wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE),
+        &mut || {
+            let painted = bounds
+                .all_elements()
+                .iter()
+                .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
+            if !painted {
+                eprintln!(
+                    "[window-chord-boot] chord target not painted yet; {} elements",
+                    bounds.all_elements().len()
+                );
+            }
+            painted
+        },
+        HANG_DEADLINE,
+    );
     assert!(
         painted,
         "boot precondition: the grafted chord target row must paint before any chord is pressed"
@@ -205,7 +209,7 @@ fn window_registry_chords_reach_their_window() {
         .expect("the real engine journals its dispatches");
 
     engine.set_focus_with_caret(target.clone(), 0);
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let press = |chord: KeyChord| -> Vec<DispatchedIntent> {
         let mark = journal.mark();
@@ -218,7 +222,7 @@ fn window_registry_chords_reach_their_window() {
                 Default::default(),
             ))
             .unwrap_or_else(|e| panic!("{chord:?} pressed into the chord target row: {e}"));
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
         journal.since(mark).expect("read back the dispatch journal")
     };
 

@@ -104,7 +104,7 @@ fn click_and_settle(
         return;
     }
     runtime.block_on(env.settle());
-    hold_tokio_workers(runtime, TOKIO_HOLD);
+    hold_tokio_workers(runtime, HANG_DEADLINE.at_most(TOKIO_HOLD));
     futures::executor::block_on(driver.click_entity(target, "main"))
         .unwrap_or_else(|e| panic!("click {target} with the tokio workers held: {e:#}"));
     let engine = env

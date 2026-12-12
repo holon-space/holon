@@ -27,7 +27,6 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use gpui::TestAppContext;
 use gpui::VisualTestContext;
@@ -40,6 +39,8 @@ use holon_integration_tests::pbt::window_slice::seed::graft_undo_blur_pair;
 use holon_integration_tests::test_environment::TestEnvironment;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause;
+use crate::pbt_harness::settle::poll_until;
 
 #[test]
 fn spurious_blur_does_not_dismiss_the_soft_keyboard() {
@@ -83,19 +84,18 @@ fn spurious_blur_does_not_dismiss_the_soft_keyboard() {
     // Precondition, not a timing guess: the row must be PAINTED before a tap
     // can focus its editor.
     let row_element = format!("block:{edit_id}");
-    let deadline = Instant::now() + HANG_DEADLINE;
     let mut target = None;
-    while Instant::now() < deadline {
+    poll_until(HANG_DEADLINE, || {
         settle(&cx, &bounds);
         target = row_center(&bounds, &row_element);
-        if target.is_some() {
-            break;
+        if target.is_none() {
+            eprintln!(
+                "[soft-kbd] row {row_element} not painted yet; {} elements",
+                bounds.all_elements().len()
+            );
         }
-        eprintln!(
-            "[soft-kbd] row {row_element} not painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+        target.is_some()
+    });
     let target = target.expect("boot precondition: the grafted row must paint before it is tapped");
 
     // A phone app is the active window while the user types in it; under
@@ -191,7 +191,7 @@ fn settle(cx: &TestAppContext, bounds: &BoundsRegistry) {
     let mut last_count = 0usize;
     let mut stable = 0u32;
     for _ in 0..500 {
-        std::thread::sleep(Duration::from_millis(10));
+        pause(HANG_DEADLINE.at_most(Duration::from_millis(10)));
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();

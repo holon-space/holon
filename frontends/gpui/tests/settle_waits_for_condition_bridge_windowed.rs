@@ -46,8 +46,11 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::hold_tokio_workers_until_released;
+use crate::pbt_harness::settle::pause;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 use crate::pbt_harness::windowed_wide::real_text_system;
 
 /// Two subjects fit the toast stack of the default window, so each shown
@@ -105,7 +108,7 @@ fn oracle_violations(on: bool) -> Vec<Finding> {
         vec![Finding::violation(
             "settle-probe",
             "probe violation".to_string(),
-            std::time::SystemTime::now(),
+            std::time::UNIX_EPOCH,
         )]
     } else {
         Vec::new()
@@ -178,7 +181,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
             &bounds,
             engine.ui_watermark(),
             &mut || {},
-            Duration::from_secs(30),
+            SETTLE_DEADLINE,
         )
         .unwrap_or_else(|e| panic!("window settle: {e}"))
     };
@@ -186,7 +189,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
 
     let held = hold_tokio_workers_until_released(&runtime);
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(hold_ms));
+        pause(HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)));
         drop(held);
     });
     let mut raised = BTreeSet::new();
@@ -248,7 +251,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
                 emitter.join().expect("the emitting thread");
             }
         },
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("window settle: {e}"));
     let painted = bounds

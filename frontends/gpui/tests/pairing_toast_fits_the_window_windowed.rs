@@ -20,8 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
-use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -70,6 +69,7 @@ use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::text_fit::DISCLOSURE_TEXT_EXAMPLES;
 use crate::pbt_harness::text_fit::disclosure_text;
 use crate::pbt_harness::text_fit::text_outside_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 const WINDOW: &str = "1512x900";
 const WINDOW_W: f32 = 1512.0;
@@ -167,7 +167,7 @@ impl Booted {
             &self.bounds,
             self.engine.ui_watermark(),
             &mut || {},
-            Duration::from_secs(30),
+            SETTLE_DEADLINE,
         )
         .unwrap_or_else(|e| panic!("window settle: {e}"));
     }
@@ -408,7 +408,7 @@ fn banners_fit(booted: &Booted, text: &str) -> Result<(), String> {
     OracleStatus::global().set_structural(vec![Finding::violation(
         "inv-disclosure-fits",
         text.to_string(),
-        SystemTime::now(),
+        UNIX_EPOCH,
     )]);
     booted.settle();
 

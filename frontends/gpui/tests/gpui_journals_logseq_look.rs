@@ -46,7 +46,6 @@
 //! state and two windowed tests in one process abort.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -67,7 +66,10 @@ use holon_pbt_core::capabilities::SutLayout;
 use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 /// A day header wider than this is an h2 HEADING, not body text. Height cannot
 /// discriminate — text elements carry a `min_h` floor, so both `style:"h2"`
@@ -98,7 +100,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -252,7 +254,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
             )
         })
         .expect("window opened");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     // Three days with a block each, plus one truly EMPTY day (no blocks) — the
     // fresh-journal case whose bullet needs the explicit-empty affordance.
@@ -264,7 +266,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         .expect("graft empty day");
     feed.push(empty_day.clone());
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // Click the journals page in the sidebar to focus the Main panel on the
     // feed (the click's bound `navigation.focus` is what writes `focus_roots`).
@@ -286,7 +288,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     runtime
         .block_on(async { driver.click_entity(&journals, "left_sidebar").await })
         .expect("click journals");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // ── REQ5 drive: mutate the feed while it is LIVE ─────────────────────────
     // Everything above grafts BEFORE the feed view exists, so the feed's first
@@ -319,7 +321,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         .expect("graft the late day's entry row");
     feed.push(late_day.clone());
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // Rename to another date that still sorts FIRST — a real content change, so
     // the `set_neq` CDC-echo suppressor cannot swallow it.
@@ -329,7 +331,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         .expect("rename the late day");
     feed.last_mut().expect("late day in feed").1 = LATE_DAY_RENAMED.to_string();
     runtime.block_on(env.settle());
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(60));
+    settle_frame(&app, &bounds, &runtime, &env, HANG_DEADLINE);
 
     // Converge the frame, don't just settle it. `settle` stops at the first
     // STABLE element count, and the streaming creation slot can arrive after
@@ -347,7 +349,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         if slot_painted(&elements, &empty) {
             break;
         }
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
         elements = runtime.block_on(async { sut.rendered_elements().await });
     }
 
@@ -538,13 +540,13 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
     req6.extend(judge_slot("S1 journal day", &elements, &empty_slot));
 
     holon_frontend::reactive::BuilderServices::set_focus(&*engine, Some(empty_slot.clone()));
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
     let mut seated = runtime.block_on(async { sut.rendered_elements().await });
     for _ in 0..10 {
         if slot_painted(&seated, &empty) {
             break;
         }
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
         seated = runtime.block_on(async { sut.rendered_elements().await });
     }
     assert_eq!(
@@ -589,7 +591,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         if slot_painted(&on_page, &late_page) && bullet_box(&on_page, LATE_ENTRY_ID).is_some() {
             break;
         }
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
         on_page = runtime.block_on(async { sut.rendered_elements().await });
     }
     assert!(
@@ -625,7 +627,7 @@ fn journals_logseq_look_heading_floor_and_empty_bullet() {
         {
             break;
         }
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+        settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
         clicked = runtime.block_on(async { sut.rendered_elements().await });
     }
     let newborn = born(&engine).expect("a click on the slot births a block and seats the caret");

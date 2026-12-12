@@ -12,9 +12,10 @@ use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
-use std::time::Instant;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::pause;
+use crate::pbt_harness::settle::poll_until;
 
 const VAULT_ORG: &str = "\
 * Stop page
@@ -81,21 +82,21 @@ impl Gui {
     }
 
     fn wait_for_log(&mut self, line: &str) {
-        let deadline = Instant::now() + HANG_DEADLINE;
-        loop {
+        let logged = poll_until(HANG_DEADLINE, || {
             let text = self.log_text();
             if text.contains(line) {
-                return;
+                return true;
             }
             if let Some(status) = self.child.try_wait().expect("poll holon-gpui") {
                 panic!("holon-gpui exited before `{line}` with {status}; log:\n{text}");
             }
-            assert!(
-                Instant::now() < deadline,
-                "holon-gpui did not log `{line}` within {HANG_DEADLINE:?}; log:\n{text}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            false
+        });
+        assert!(
+            logged,
+            "holon-gpui did not log `{line}` within {HANG_DEADLINE:?}; log:\n{}",
+            self.log_text()
+        );
     }
 
     fn signal(&self, name: &str) {
@@ -112,20 +113,18 @@ impl Gui {
     }
 
     fn wait_for_exit(&mut self, name: &str) -> std::process::ExitStatus {
-        let deadline = Instant::now() + HANG_DEADLINE;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("poll holon-gpui") {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                self.child.kill().expect("kill the hung holon-gpui");
-                panic!(
-                    "holon-gpui did not exit within {HANG_DEADLINE:?} of SIG{name}; log:\n{}",
-                    self.log_text()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let mut status = None;
+        poll_until(HANG_DEADLINE, || {
+            status = self.child.try_wait().expect("poll holon-gpui");
+            status.is_some()
+        });
+        status.unwrap_or_else(|| {
+            self.child.kill().expect("kill the hung holon-gpui");
+            panic!(
+                "holon-gpui did not exit within {HANG_DEADLINE:?} of SIG{name}; log:\n{}",
+                self.log_text()
+            );
+        })
     }
 }
 
@@ -134,7 +133,7 @@ fn a_signal_to_the_open_window_quits_through_the_session_shutdown(name: &str) {
     gui.wait_for_log(BOOTED);
     // The window opens after the boot; a signal before the app runs would
     // test the boot, not the quit.
-    std::thread::sleep(Duration::from_secs(3));
+    pause(HANG_DEADLINE.at_most(Duration::from_secs(3)));
     gui.signal(name);
     let status = gui.wait_for_exit(name);
     let text = gui.log_text();

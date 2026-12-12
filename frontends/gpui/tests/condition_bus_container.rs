@@ -30,7 +30,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use fluxdi::Injector;
 use fluxdi::Module;
@@ -42,6 +41,9 @@ use holon_frontend::config::McpConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_gpui::di::GpuiModule;
+
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::poll_until_async;
 
 fn shipped_module(dir: &std::path::Path, crdt_enabled: Option<bool>) -> GpuiModule {
     GpuiModule::new(
@@ -166,15 +168,15 @@ fn a_panic_reaches_the_bus_a_reset_session_resolves() {
 async fn assert_a_panic_reaches(bus: &ConditionBus, message: &'static str) {
     let joined = std::thread::spawn(move || panic!("{message}")).join();
     assert!(joined.is_err(), "the probe thread must die of its panic");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !bus.current().iter().any(
-        |c| matches!(&c.reason, ConditionKind::TaskPanicked { message: m, .. } if m == message),
-    ) {
-        assert!(
-            Instant::now() < deadline,
-            "the panic never reached the session's bus; it has {:?}",
-            bus.current()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let reached = poll_until_async(HANG_DEADLINE.at_most(Duration::from_secs(5)), || {
+        bus.current().iter().any(
+            |c| matches!(&c.reason, ConditionKind::TaskPanicked { message: m, .. } if m == message),
+        )
+    })
+    .await;
+    assert!(
+        reached,
+        "the panic never reached the session's bus; it has {:?}",
+        bus.current()
+    );
 }

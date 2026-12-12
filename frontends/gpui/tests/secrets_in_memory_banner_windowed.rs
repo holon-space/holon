@@ -42,15 +42,18 @@ use holon_integration_tests::test_environment::TestEnvironment;
 use pbt_harness::windowed_wide::real_text_system;
 
 use crate::pbt_harness;
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::hold_tokio_workers;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn settle_frame(
     app: &HeadlessAppContext,
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -172,7 +175,7 @@ fn an_in_memory_secret_session_paints_the_banner_that_admits_it() {
     );
 
     // A loaded host's tokio hop: the window must replay the condition anyway.
-    hold_tokio_workers(&runtime, Duration::from_millis(500));
+    hold_tokio_workers(&runtime, HANG_DEADLINE.at_most(Duration::from_millis(500)));
     let bounds = BoundsRegistry::new();
     let rebind = app
         .update(|cx| {
@@ -191,7 +194,7 @@ fn an_in_memory_secret_session_paints_the_banner_that_admits_it() {
         })
         .expect("window opened over the booted session");
 
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let painted = painted_text(&bounds);
 

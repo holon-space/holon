@@ -46,8 +46,11 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::hold_tokio_workers_until_released;
+use crate::pbt_harness::settle::pause;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 use crate::pbt_harness::windowed_wide::real_text_system;
 
 /// The toast an approval of a write the store does not hold raises.
@@ -120,7 +123,7 @@ fn case(dispatches: &[Dispatch], hold_ms: u64) -> Result<(), TestCaseError> {
             &bounds,
             engine.ui_watermark(),
             &mut || {},
-            Duration::from_secs(30),
+            SETTLE_DEADLINE,
         )
         .unwrap_or_else(|e| panic!("window settle: {e}"))
     };
@@ -132,7 +135,7 @@ fn case(dispatches: &[Dispatch], hold_ms: u64) -> Result<(), TestCaseError> {
     let journal = engine.ui_state().dispatch_journal();
     let held = hold_tokio_workers_until_released(&runtime);
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(hold_ms));
+        pause(HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)));
         drop(held);
     });
     let mut search_generation = None;

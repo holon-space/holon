@@ -24,8 +24,6 @@
 //! headless rung can reach it.
 
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -45,7 +43,10 @@ use pbt_harness::sim_windowed_replay::SimUserDriver;
 
 use crate::pbt_harness;
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::settle_window;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 
 fn real_text_system() -> Arc<dyn gpui::PlatformTextSystem> {
     gpui_platform::current_text_system()
@@ -56,7 +57,7 @@ fn settle_frame(
     bounds: &BoundsRegistry,
     runtime: &tokio::runtime::Runtime,
     env: &TestEnvironment,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) {
     let engine = env
         .reactive_engine
@@ -119,22 +120,25 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
     // several settle rounds, and a test that pressed keys before the row
     // existed would fail for a reason that has nothing to do with the chord.
     let target_element = format!("block:{CHORD_TARGET_ID}");
-    let boot_deadline = Instant::now() + HANG_DEADLINE;
-    let mut painted = false;
-    while Instant::now() < boot_deadline {
-        settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
-        painted = bounds
-            .all_elements()
-            .iter()
-            .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
-        if painted {
-            break;
-        }
-        eprintln!(
-            "[cmd-enter-boot] chord target not painted yet; {} elements",
-            bounds.all_elements().len()
-        );
-    }
+    let painted = wait_until(
+        &app,
+        engine.ui_watermark(),
+        &mut || settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE),
+        &mut || {
+            let painted = bounds
+                .all_elements()
+                .iter()
+                .any(|(_, info)| info.entity_id.as_deref() == Some(target_element.as_str()));
+            if !painted {
+                eprintln!(
+                    "[cmd-enter-boot] chord target not painted yet; {} elements",
+                    bounds.all_elements().len()
+                );
+            }
+            painted
+        },
+        HANG_DEADLINE,
+    );
     assert!(
         painted,
         "boot precondition: the grafted chord target row must paint before any chord is pressed"
@@ -185,7 +189,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
     // Click TARGETING is a separate concern with its own coverage; mixing it in
     // would let a click regression masquerade as a chord regression.
     engine.set_focus_with_caret(target.clone(), 0);
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let blocks = || runtime.block_on(env.non_page_block_rows()).len();
     let before_cmd_enter = blocks();
@@ -201,7 +205,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
             Default::default(),
         ))
         .expect("cmd+enter pressed into the chord target row");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let dispatched = journal.since(mark).expect("read back the dispatch journal");
     let ops: Vec<&str> = dispatched.iter().map(|d| d.op_name.as_str()).collect();
@@ -233,7 +237,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
             Default::default(),
         ))
         .expect("enter pressed into the chord target row");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let dispatched = journal.since(mark).expect("read back the dispatch journal");
     let ops: Vec<&str> = dispatched.iter().map(|d| d.op_name.as_str()).collect();
@@ -259,7 +263,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
     // and the driver would otherwise fall back to click-to-focus (the gap
     // this test routes around).
     engine.set_focus_with_caret(target.clone(), 0);
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
     let mark = journal.mark();
     runtime
         .block_on(driver.send_key_chord(
@@ -270,7 +274,7 @@ fn cmd_enter_cycles_task_state_and_plain_enter_still_splits() {
             Default::default(),
         ))
         .expect("cmd+z pressed into the chord target row");
-    settle_frame(&app, &bounds, &runtime, &env, Duration::from_secs(30));
+    settle_frame(&app, &bounds, &runtime, &env, SETTLE_DEADLINE);
 
     let dispatched = journal.since(mark).expect("read back the dispatch journal");
     let undo = dispatched
