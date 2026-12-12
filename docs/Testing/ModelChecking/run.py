@@ -151,6 +151,7 @@ WORK_RUNTIME = {
         "NoMoveAcrossDocuments": ("INVARIANT", False, "property"),
         "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
         "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
+        "NeverReverted": ("INVARIANT", True, "witness of NoUserEditLost: the user undoes edits outside Holon"),
         "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
                                   "swap leaves the swapped-out text for the boot"),
         "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "

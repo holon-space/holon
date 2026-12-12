@@ -59,6 +59,9 @@ const EXPECTED_ANALYZABLE: &[&str] = &[
     "op:type-table.drop_refused_table",
     "op:type.declare_type",
     "op:writeback.accept_removal",
+    "op:writeback.discard_file_edit",
+    "op:writeback.keep_file_copy",
+    "op:writeback.publish_here",
     "op:writeback.rewrite_from_store",
     "rule:block:journals::action::0",
 ];

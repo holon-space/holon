@@ -56,13 +56,14 @@ VARIABLES
     kept,       \* the edits kept in a copy outside the vault
     swapKept,   \* a swap back kept a newer save in a copy
     discarded,  \* the edits the user chose to discard
+    reverted,   \* the edits the user undid outside Holon
     cut,        \* per foreign block: "kept" in its source, "cut" from it, the cut "read" in
     badIngest,  \* an ingest ran without a Base
     crashes
 
 vars == <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode,
-          held, ev, made, ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
-history == <<made, ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
+          held, ev, made, ingested, kept, swapKept, discarded, reverted, cut, badIngest, crashes>>
+history == <<made, ingested, kept, swapKept, discarded, reverted, cut, badIngest, crashes>>
 
 Tmp == IF tmpPresent THEN tmp ELSE {}
 
@@ -106,6 +107,7 @@ Init ==
     /\ kept = {}
     /\ swapKept = FALSE
     /\ discarded = {}
+    /\ reverted = {}
     /\ cut = [f \in Foreign |-> "kept"]
     /\ badIngest = FALSE
     /\ crashes = 0
@@ -118,7 +120,7 @@ UserEdit ==
         /\ made' = made \cup {u}
         /\ ev' = TRUE
         /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
-        /\ UNCHANGED <<ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
+        /\ UNCHANGED <<ingested, kept, swapKept, discarded, reverted, cut, badIngest, crashes>>
 
 \* The user takes a pasted foreign block out of the file again: the user's
 \* choice, as a discard.
@@ -128,14 +130,24 @@ UserTakeOut ==
         /\ discarded' = discarded \cup {f}
         /\ ev' = TRUE
         /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
-        /\ UNCHANGED <<made, ingested, kept, swapKept, cut, badIngest, crashes>>
+        /\ UNCHANGED <<made, ingested, kept, swapKept, reverted, cut, badIngest, crashes>>
+\* The user's save puts the file back at its Base bytes: the edits since
+\* are undone by the user, outside Holon.
+UserRevert ==
+    /\ hasBase
+    /\ disk # base
+    /\ disk' = base
+    /\ reverted' = reverted \cup (disk \ base)
+    /\ ev' = TRUE
+    /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
+    /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
 \* A user cuts a foreign block from its source document, at any time.
 SourceCut ==
     \E f \in Foreign:
         /\ cut[f] = "kept"
         /\ cut' = [cut EXCEPT ![f] = "cut"]
         /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
-        /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, badIngest, crashes>>
+        /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, reverted, badIngest, crashes>>
 
 \* Holon reads the source's cut in, before or after the paste: the block then
 \* belongs to no document.
@@ -147,7 +159,7 @@ SourceRead ==
         /\ f \notin doc
         /\ cut' = [cut EXCEPT ![f] = "read"]
         /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
-        /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, badIngest, crashes>>
+        /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, reverted, badIngest, crashes>>
 
 \* A peer's operation reaches the shared document.
 PeerOp ==
@@ -249,7 +261,7 @@ SwapBack ==
     /\ pc' = "idle"
     /\ ev' = TRUE
     /\ UNCHANGED <<doc, base, hasBase, mode, held>>
-    /\ UNCHANGED <<made, ingested, discarded, cut, badIngest, crashes>>
+    /\ UNCHANGED <<made, ingested, discarded, reverted, cut, badIngest, crashes>>
 
 \* A watcher event while Holon runs. Without an open Intent it reads the delta
 \* Base -> file in. With an open Intent, "defer" waits for the commit; "hold"
@@ -277,7 +289,7 @@ Watcher ==
               /\ ev' = FALSE
               /\ UNCHANGED <<doc, base, ingested, badIngest>>
     /\ UNCHANGED <<disk, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode>>
-    /\ UNCHANGED <<made, kept, swapKept, discarded, cut, crashes>>
+    /\ UNCHANGED <<made, kept, swapKept, discarded, reverted, cut, crashes>>
 
 \* Holon stops at any step. The files, the Intent and the Base persist; the
 \* write in flight and the pending event do not.
@@ -288,7 +300,7 @@ Crash ==
     /\ pc' = "idle"
     /\ ev' = FALSE
     /\ UNCHANGED <<doc, disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, held>>
-    /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, cut, badIngest>>
+    /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, reverted, cut, badIngest>>
 
 \* The boot finds a temp file. After the swap (the file holds the Intent) the
 \* temp file holds the swapped-out text: the Base commits the Intent, a save
@@ -314,7 +326,7 @@ BootTmp ==
               /\ held' = TRUE
               /\ UNCHANGED <<disk, base, intent, intentOpen, tmp, tmpPresent>>
     /\ UNCHANGED <<doc, ingested, badIngest, hasBase, pc, mode, ev>>
-    /\ UNCHANGED <<made, kept, swapKept, discarded, cut, crashes>>
+    /\ UNCHANGED <<made, kept, swapKept, discarded, reverted, cut, crashes>>
 
 \* The boot scan of the file. An open Intent: the file holds it (own write,
 \* commit) or the Base (no change), else the boot holds. No Base: a file that
@@ -358,7 +370,7 @@ Boot ==
               /\ held' = FALSE
               /\ UNCHANGED <<hasBase, intent, intentOpen>>
     /\ UNCHANGED <<disk, tmp, tmpPresent, pc>>
-    /\ UNCHANGED <<made, kept, swapKept, discarded, cut, crashes>>
+    /\ UNCHANGED <<made, kept, swapKept, discarded, reverted, cut, crashes>>
 
 \* The exit of a hold: Holon writes the render over the file and the temp
 \* file; the user's edits in them are gone by the user's choice.
@@ -380,14 +392,14 @@ DiscardFileEdit ==
     /\ held
     /\ Resolve
     /\ discarded' = discarded \cup ((disk \cup Tmp) \ doc)
-    /\ UNCHANGED kept
+    /\ UNCHANGED <<kept, reverted>>
 
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 KeepCopy ==
     /\ held
     /\ Resolve
     /\ kept' = kept \cup disk \cup Tmp
-    /\ UNCHANGED discarded
+    /\ UNCHANGED <<discarded, reverted>>
 
 \* "Publish it here": a foreign block another
 \* document holds, copied or cut, is renamed to a fresh id in the file. The
@@ -402,7 +414,7 @@ PublishHere ==
     /\ mode' = "run"
     /\ ev' = TRUE
     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc>>
-    /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
+    /\ UNCHANGED <<made, ingested, kept, swapKept, discarded, reverted, cut, badIngest, crashes>>
 
 \* Nothing is owed: the file holds the render, no write and no event is open.
 Quiescent ==
@@ -414,6 +426,7 @@ Done == Quiescent /\ UNCHANGED vars
 Next ==
     \/ UserEdit
     \/ UserTakeOut
+    \/ UserRevert
     \/ SourceCut
     \/ SourceRead
     \/ PeerOp
@@ -437,7 +450,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ doc \subseteq U \cup P \cup Copies /\ disk \subseteq U \cup P \cup Copies
-    /\ base \subseteq U \cup P \cup Copies
+    /\ base \subseteq U \cup P \cup Copies /\ reverted \subseteq U \cup P \cup Copies
     /\ intent \subseteq U \cup P \cup Copies /\ tmp \subseteq U \cup P \cup Copies
     /\ pc \in {"idle", "rendered", "compared", "swapped"}
     /\ mode \in {"boot", "run"}
@@ -445,7 +458,7 @@ TypeOK ==
 
 \* Every edit a user made is in the shared document, in the file, in the temp
 \* file, in a copy the user kept, or discarded by the user's choice.
-NoUserEditLost == made \subseteq Carried(doc \cup disk \cup Tmp \cup kept \cup discarded)
+NoUserEditLost == made \subseteq Carried(doc \cup disk \cup Tmp \cup kept \cup discarded \cup reverted)
 
 \* An ingest reads in only the user's edits: never Holon's own write (a peer's
 \* edit that Holon rendered) as a user edit.
@@ -461,6 +474,9 @@ NoMoveAcrossDocuments == \A f \in Foreign : f \in doc => cut[f] = "read"
 \* A hold starts only at boot: a save while Holon runs is read in,
 \* unless it pastes a foreign block.
 HoldOnlyAtBoot == [][(~held /\ held') => (mode = "boot" \/ HasForeign(disk'))]_vars
+
+\* Witness of NoUserEditLost: the user undoes edits outside Holon.
+NeverReverted == reverted = {}
 
 \* Witness of NoUserEditLost: an outside edit reaches the shared document.
 NeverUserEditIngested == ingested = {}

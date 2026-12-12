@@ -65,8 +65,20 @@ impl Trace {
         self.push(action, None);
     }
 
+    /// A user's save of the mount file `path` outside Holon: an undo of the
+    /// edits since its Base when the bytes are the Base's again.
+    pub fn user_save(&mut self, root: &Path, path: &Path) {
+        let disk = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("user_save: read {}: {e}", path.display()));
+        if base_text(root, path).is_some_and(|base| base == disk) {
+            self.push("UserRevert", None);
+        } else {
+            self.user_edit();
+        }
+    }
+
     /// A user's save of the file outside Holon.
-    pub fn user_edit(&mut self) {
+    fn user_edit(&mut self) {
         self.users += 1;
         assert!(
             FOREIGN + self.users <= USERS,
@@ -129,17 +141,8 @@ impl Trace {
 /// Texts are compared, never mapped to edit sets: the harness draws deletes,
 /// moves and overwrites, the spec's users only add.
 pub fn observe(root: &Path, path: &Path, held: bool) -> String {
-    let rel = path
-        .strip_prefix(root)
-        .expect("the mount file is in the vault");
-    let row = EntityUri::file(&rel.to_string_lossy());
-    let bases = root.join(".holon").join("bases");
-    let base_path = bases.join(BaseSidecars::hash(&row.to_string()));
-    let read = |p: &Path| match std::fs::read_to_string(p) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => panic!("observe: read {}: {e}", p.display()),
-    };
+    let base_path = base_path(root, path);
+    let read = read_if_present;
     let disk = read(path).unwrap_or_default();
     let base = read(&base_path);
     let intent = read(&base_path.with_extension("intent"));
@@ -167,6 +170,28 @@ pub fn observe(root: &Path, path: &Path, held: bool) -> String {
         }
     }
     conds.join(" /\\ ")
+}
+
+fn base_path(root: &Path, path: &Path) -> PathBuf {
+    let rel = path
+        .strip_prefix(root)
+        .expect("the mount file is in the vault");
+    let row = EntityUri::file(&rel.to_string_lossy());
+    root.join(".holon")
+        .join("bases")
+        .join(BaseSidecars::hash(&row.to_string()))
+}
+
+fn base_text(root: &Path, path: &Path) -> Option<String> {
+    read_if_present(&base_path(root, path))
+}
+
+fn read_if_present(p: &Path) -> Option<String> {
+    match std::fs::read_to_string(p) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("read {}: {e}", p.display()),
+    }
 }
 
 /// Captures the component's spec actions into `sink` on this thread while
@@ -201,7 +226,10 @@ pub fn capture(sink: Sink) -> tracing::subscriber::DefaultGuard {
 }
 
 fn model_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/Testing/ModelChecking")
+    Path::new(
+        &std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR for tests"),
+    )
+    .join("../../docs/Testing/ModelChecking")
 }
 
 pub struct SpecModel {

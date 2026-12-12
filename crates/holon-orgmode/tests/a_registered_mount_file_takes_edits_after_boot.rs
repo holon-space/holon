@@ -760,6 +760,12 @@ fn static_cases() -> Vec<Case> {
                     outside(O::Delete { pick: 2 }, Seen::Late),
                     Step::Crash,
                 ],
+                // Found by the generator: the second move undoes the first
+                // unseen one, so the file is back at its Base bytes.
+                vec![
+                    outside(O::Move { pick: 0 }, Seen::Late),
+                    outside(O::Move { pick: 0 }, Seen::Watch),
+                ],
             ]
             .into_iter()
             .chain(
@@ -1492,17 +1498,17 @@ impl Run {
         let trace = self.trace.clone();
         *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
             *slot.lock().unwrap() = Some(edit_outside(&path, i, &save));
-            user_edit(&trace);
+            user_save(&trace, &path);
         }));
         let newer = Arc::new(Mutex::new(None));
         if let Some(again) = again {
             let (path, again, slot) = (self.v.path.clone(), again.clone(), newer.clone());
             let trace = self.trace.clone();
             *self.fs.save_after_exchange.lock().unwrap() = Some(Box::new(move || {
-                user_edit(&trace);
                 // Its own text: the older save's text may be on this block.
                 let text = edit_outside(&path, i + 100, &again)
                     .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
+                user_save(&trace, &path);
                 *slot.lock().unwrap() = Some(text);
             }));
         }
@@ -1586,7 +1592,7 @@ impl Run {
             let trace = self.trace.clone();
             *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
                 *slot.lock().unwrap() = Some(edit_outside(&path, i, &OutsideEdit::IdlessHeadline));
-                user_edit(&trace);
+                user_save(&trace, &path);
             }));
         }
         let applied = self.apply(i, edit).await;
@@ -1690,8 +1696,9 @@ impl Run {
                     }
                     expect => expect,
                 };
+                let path = &self.v.path;
                 self.record(|t| {
-                    t.user_edit();
+                    t.user_save(path.parent().expect("the vault root"), path);
                 });
                 if let Some(id) = expect.block() {
                     self.unseen.retain(|e| !e.mentions(id));
@@ -2082,9 +2089,12 @@ fn check(case: &Case) -> Result<(), String> {
 }
 
 /// The spec value of a save a file system hook makes, in a mount run.
-fn user_edit(trace: &Option<Sink>) {
+fn user_save(trace: &Option<Sink>, path: &Path) {
     if let Some(trace) = trace {
-        trace.lock().unwrap().user_edit();
+        trace
+            .lock()
+            .unwrap()
+            .user_save(path.parent().expect("the vault root"), path);
     }
 }
 

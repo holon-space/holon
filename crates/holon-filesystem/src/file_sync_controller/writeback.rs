@@ -456,8 +456,12 @@ impl FileSyncController {
         let sanctioned = self.pending_removals.get(doc).cloned().unwrap_or_default();
         match self.quarantined.get(&canonical).copied() {
             // The refused bytes are gone: the file is back at its Base, which
-            // the store already holds.
-            Some(QuarantineCause::Refused) if at_home && disk == base_hash => {
+            // the store already holds. A refused read's Base is those bytes.
+            Some(QuarantineCause::Refused)
+                if at_home
+                    && disk == base_hash
+                    && field(input, "base_authority") != wn::REFUSED_READ =>
+            {
                 if let Err(e) = self
                     .lift_quarantine(&path, "the file is back at its Base")
                     .await

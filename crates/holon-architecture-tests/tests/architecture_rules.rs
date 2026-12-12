@@ -343,9 +343,6 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
         1,
     ),
     ("crates/holon-loro-testing/src/sut_loro.rs", 1),
-    // +1: the layout doc's retained container handle, same cell-backing
-    // rationale as the global one.
-    ("crates/holon-loro/src/block_cell_registry.rs", 2),
     ("crates/holon-loro/src/container_registry.rs", 2),
     ("crates/holon-loro/src/deleted_container_purge.rs", 2),
     // Both are long-lived transport sites: the advertiser retains the document
@@ -361,7 +358,8 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     ("crates/holon-loro/src/tree_event_delivery_probe.rs", 4),
     // +1: `layout_writer`, re-wrapping an existing `Arc<LoroDoc>` via
     // `from_existing` so the wrapper keeps the same boundary lock.
-    ("crates/holon-loro/src/loro_backend.rs", 9),
+    // +1: `resolve_node`, the cell backings' retained container handles.
+    ("crates/holon-loro/src/loro_backend.rs", 10),
     // +1: the origin-watching subscription the scope-origin tests register.
     // +1: the stray-batch pin, which must build the state a broken write path
     // would leave behind and so cannot go through `with_write`.
@@ -547,6 +545,8 @@ const STABLE_ID_WRITERS: &[(&str, usize)] = &[
     ("crates/holon-loro/src/loro_backend.rs", 3),
     ("crates/holon-loro/src/loro_meta_cell_backing.rs", 1),
     ("crates/holon-loro/src/loro_share_backend.rs", 14),
+    // The mount index PBT builds raw trees on purpose.
+    ("crates/holon-loro/src/mount_index_pbt.rs", 3),
     ("crates/holon-loro/src/multi_peer.rs", 1),
     ("crates/holon-loro/src/tree_event_delivery_probe.rs", 7),
     (
