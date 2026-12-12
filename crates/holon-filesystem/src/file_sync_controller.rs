@@ -5623,7 +5623,7 @@ impl FileSyncController {
             path.display()
         );
         match self.swap_mount_file(path, &basis, &text).await? {
-            crate::fs_port::WriteBack::Written => Ok(()),
+            crate::fs_port::WriteBack::Written => self.remove_swap_temp(path).await,
             crate::fs_port::WriteBack::Changed => anyhow::bail!(
                 "PublishHere: {} changed while Holon published it; nothing written",
                 path.display()
@@ -8683,10 +8683,24 @@ impl FileSyncController {
         self.write_file_row(canonical, rel_path, "", &base, doc_id, &[])
             .await
             .context("record the new merge base in the file row")?;
+        self.remove_swap_temp(canonical.as_path_buf()).await?;
         self.base_sidecars
             .drop_intent(&row)
             .await
             .context("drop the committed Intent from .holon/bases")?;
+        Ok(())
+    }
+
+    /// Remove the text a committed exchange swapped out of `path`, before the
+    /// Intent goes: the boot reads a temp file beside an open Intent as a save.
+    async fn remove_swap_temp(&self, path: &Path) -> Result<()> {
+        let tmp = crate::fs_port::swap_temp_path(path)?;
+        if self.fs.exists(&tmp) {
+            self.fs
+                .remove(&tmp)
+                .await
+                .with_context(|| format!("remove the exchange temp file {}", tmp.display()))?;
+        }
         Ok(())
     }
 
@@ -8708,6 +8722,7 @@ impl FileSyncController {
             .unwrap_or_default();
         let path = canonical.as_path_buf().clone();
         if base_hash == intent_hash {
+            self.remove_swap_temp(&path).await?;
             return Ok(self.base_sidecars.drop_intent(row).await?);
         }
         let disk = match self.fs.read_to_string(&path).await {
@@ -8737,14 +8752,10 @@ impl FileSyncController {
             } else if swapped {
                 // A save came back from the exchange: it goes back on disk,
                 // and the boot ingest reads it against the base.
+                // The temp file keeps what comes out, or `left` when the file
+                // is gone.
                 let out = self.fs.write_swapping(&path, left.as_bytes()).await?;
-                let kept = match out {
-                    Some(out) if out == intent => None,
-                    Some(out) => Some(out),
-                    None => Some(left),
-                };
-                if let Some(kept) = kept {
-                    self.fs.write(&tmp, kept.as_bytes()).await?;
+                if out.as_deref() != Some(intent.as_str()) {
                     anyhow::bail!(
                         "{} changed while the boot put a save back on it; the text it held is \
                          at {}",
@@ -8752,6 +8763,7 @@ impl FileSyncController {
                         tmp.display()
                     );
                 }
+                self.remove_swap_temp(&path).await?;
                 return Ok(self.base_sidecars.drop_intent(row).await?);
             }
         }
@@ -11244,7 +11256,8 @@ impl FileSyncController {
     /// and the file is read in again (`Changed`). A newer save over Holon's
     /// text comes out of that swap back and is kept in a copy
     /// (SWAPBACK2-1634 a). A file absent at `basis` is created by a step that
-    /// never replaces one.
+    /// never replaces one. `Written` leaves the swapped-out text at the
+    /// exchange temp path for the caller's commit to remove.
     async fn swap_mount_file(
         &mut self,
         path: &Path,
@@ -11282,6 +11295,7 @@ impl FileSyncController {
         }
         // A delete after the save is the user's newer act.
         let Some(newer) = swap(user).await? else {
+            self.remove_swap_temp(path).await?;
             return Ok(WriteBack::Changed);
         };
         if newer != rendered {
@@ -11295,6 +11309,7 @@ impl FileSyncController {
                     )
                 })?;
         }
+        self.remove_swap_temp(path).await?;
         Ok(WriteBack::Changed)
     }
 

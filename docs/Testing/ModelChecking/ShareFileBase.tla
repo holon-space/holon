@@ -248,11 +248,13 @@ SwapBack ==
 \* A watcher event while Holon runs. Without an open Intent it reads the delta
 \* Base -> file in. With an open Intent, "defer" waits for the commit; "hold"
 \* holds a text that matches neither Intent nor Base.
-\* A text with a foreign block is held in both designs.
+\* A text with a foreign block is held in both designs. A file held for a
+\* foreign block is read again: without one (the user took the paste out) the
+\* hold lifts and the text is read in.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:on_file_changed_unpersisted
 \* and crates/holon-filesystem/src/file_sync_controller.rs:foreign_id_gate
 Watcher ==
-    /\ mode = "run" /\ ev /\ ~held
+    /\ mode = "run" /\ ev
     /\ WatchDesign = "defer" => ~intentOpen
     /\ IF ~intentOpen /\ HasForeign(disk)
          THEN /\ held' = TRUE
@@ -262,7 +264,7 @@ Watcher ==
          THEN /\ Ingest(disk)
               /\ base' = disk
               /\ ev' = FALSE
-              /\ UNCHANGED held
+              /\ held' = FALSE
          ELSE /\ IF disk \in {intent, base}
                    THEN UNCHANGED held
                    ELSE held' = TRUE
@@ -311,25 +313,28 @@ BootTmp ==
 \* The boot scan of the file. An open Intent: the file holds it (own write,
 \* commit) or the Base (no change), else the boot holds. No Base: a file that
 \* equals the render becomes the Base, else the boot holds; never an ingest
-\* against an empty Base. Else the delta Base -> file is read in.
+\* against an empty Base. Else the delta Base -> file is read in. A held
+\* file is scanned again: the hold lifts only where the scan reads it in.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:resolve_intent
 \* and crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 Boot ==
-    /\ mode = "boot" /\ ~tmpPresent /\ ~held
+    /\ mode = "boot" /\ ~tmpPresent
     /\ ev' = FALSE
     /\ CASE ~hasBase ->
               IF disk = doc
-                THEN /\ base' = disk /\ hasBase' = TRUE /\ mode' = "run"
-                     /\ UNCHANGED <<doc, intent, intentOpen, held, ingested, badIngest>>
+                THEN /\ base' = disk /\ hasBase' = TRUE /\ mode' = "run" /\ held' = FALSE
+                     /\ UNCHANGED <<doc, intent, intentOpen, ingested, badIngest>>
                 ELSE /\ held' = TRUE
                      /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
          [] hasBase /\ intentOpen ->
               CASE disk = intent ->
                      /\ base' = intent /\ intent' = {} /\ intentOpen' = FALSE /\ mode' = "run"
-                     /\ UNCHANGED <<doc, hasBase, held, ingested, badIngest>>
+                     /\ held' = FALSE
+                     /\ UNCHANGED <<doc, hasBase, ingested, badIngest>>
                 [] disk = base ->
                      /\ intent' = {} /\ intentOpen' = FALSE /\ mode' = "run"
-                     /\ UNCHANGED <<doc, base, hasBase, held, ingested, badIngest>>
+                     /\ held' = FALSE
+                     /\ UNCHANGED <<doc, base, hasBase, ingested, badIngest>>
                 [] OTHER ->
                      /\ held' = TRUE
                      /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
@@ -340,7 +345,8 @@ Boot ==
               /\ Ingest(disk)
               /\ base' = disk
               /\ mode' = "run"
-              /\ UNCHANGED <<hasBase, intent, intentOpen, held>>
+              /\ held' = FALSE
+              /\ UNCHANGED <<hasBase, intent, intentOpen>>
     /\ UNCHANGED <<disk, tmp, tmpPresent, pc>>
     /\ UNCHANGED <<made, kept, swapKept, discarded, cut, crashes>>
 

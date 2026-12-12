@@ -135,6 +135,11 @@ pub trait FileSystem: Send + Sync {
     /// exchange comes back here, never written over. `None`: the file is
     /// absent and nothing was written.
     ///
+    /// The returned text stays at [`swap_temp_path`] until the caller removes
+    /// it, so a crash before the caller acts on it loses no save. A text
+    /// already there is replaced only by the exchange's own staging, and
+    /// kept when the exchange fails.
+    ///
     /// Errs with `ErrorKind::Unsupported` where the OS or the file system has
     /// no exchange; the caller then does not write the file at all.
     async fn write_swapping(&self, path: &Path, _: &[u8]) -> std::io::Result<Option<String>> {
@@ -599,27 +604,36 @@ fn replace_via_temp(
 }
 
 /// [`FileSystem::write_swapping`] on the real file system. Once the exchange
-/// happened the temp path holds the user's text, so an error after it keeps
-/// the temp file and names it: removing it would lose that text.
+/// happened the temp path holds the user's text, which stays there for the
+/// caller. A temp file a swap back finds holds the save it puts back, so the
+/// staging replaces it in one rename and a failed exchange keeps it.
 fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>> {
     let temp = swap_temp_path(path)?;
+    let held = temp.exists();
+    let staged = atomic_temp_path(path)?;
     let stage = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
+        let mut file = std::fs::File::create(&staged)?;
         std::io::Write::write_all(&mut file, contents)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&temp, meta.permissions())?;
+            std::fs::set_permissions(&staged, meta.permissions())?;
         }
-        Ok(())
+        std::fs::rename(&staged, &temp)
     };
-    let exchanged = stage()
-        .map_err(|e| at_path("staging the exchange for", path, e))
-        .and_then(|()| {
-            rename2(&temp, path, Rename::Exchange)
-                .map_err(|e| refused_or_at(e, "an atomic exchange", "atomically exchanging", path))
-        });
+    stage().map_err(|e| drop_staged(&staged, at_path("staging the exchange for", path, e)))?;
+    let exchanged = rename2(&temp, path, Rename::Exchange)
+        .map_err(|e| refused_or_at(e, "an atomic exchange", "atomically exchanging", path));
     if let Err(e) = exchanged {
-        // Before the exchange the temp file holds only our own render.
-        let e = drop_staged(&temp, e);
+        let e = match held {
+            true => std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; the text Holon was putting back stays at {}",
+                    temp.display()
+                ),
+            ),
+            // The temp file holds only our own render.
+            false => drop_staged(&temp, e),
+        };
         return match e.kind() {
             std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
             _ => Err(e),
@@ -637,7 +651,6 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
             ),
         )
     })?;
-    std::fs::remove_file(&temp).map_err(|e| at_path("removing the swapped-out", &temp, e))?;
     Ok(Some(swapped_out))
 }
 
@@ -1083,6 +1096,37 @@ mod tests {
                 }
             }
             proptest::prop_assert!(!swap_temp_path(&target).unwrap().exists());
+        }
+    }
+
+    proptest::proptest! {
+        /// The exchange gives the text the file held and leaves it at the
+        /// temp path for the caller; a swap back over that temp puts it back
+        /// and leaves Holon's text there. An absent file is not created.
+        #[test]
+        fn an_exchange_leaves_the_swapped_out_text_at_the_temp_path(
+            there in proptest::option::of(".{0,12}"),
+            ours in ".{0,12}",
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("page.org");
+            let temp = swap_temp_path(&target).unwrap();
+            if let Some(there) = &there {
+                std::fs::write(&target, there).unwrap();
+            }
+            let out = swap_via_temp(&target, ours.as_bytes()).unwrap();
+            proptest::prop_assert_eq!(&out, &there);
+            let Some(there) = there else {
+                proptest::prop_assert!(!target.exists() && !temp.exists());
+                return Ok(());
+            };
+            proptest::prop_assert_eq!(std::fs::read_to_string(&target).unwrap(), ours.clone());
+            proptest::prop_assert_eq!(std::fs::read_to_string(&temp).unwrap(), there.clone());
+            let back = swap_via_temp(&target, there.as_bytes()).unwrap();
+            proptest::prop_assert_eq!(back, Some(ours.clone()));
+            proptest::prop_assert_eq!(std::fs::read_to_string(&target).unwrap(), there);
+            proptest::prop_assert_eq!(std::fs::read_to_string(&temp).unwrap(), ours);
+            proptest::prop_assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         }
     }
 

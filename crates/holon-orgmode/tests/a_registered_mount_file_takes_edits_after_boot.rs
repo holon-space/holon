@@ -139,7 +139,12 @@ impl HarnessFs {
         let mut crash = self.crash.lock().unwrap();
         // An ordinary file's write leaves no exchange temp file.
         match *crash {
-            Some(CrashAt::AfterWrite | CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave) => {
+            Some(
+                CrashAt::AfterWrite
+                | CrashAt::AfterExchange
+                | CrashAt::AfterExchangeOfASave
+                | CrashAt::BeforeSwapBack,
+            ) => {
                 *crash = None;
                 Err(died())
             }
@@ -196,6 +201,10 @@ impl FileSystem for HarnessFs {
                 std::io::ErrorKind::Unsupported,
                 format!("no atomic exchange for {}", path.display()),
             ));
+        }
+        let swapped_before = self.wrote_file.load(Ordering::SeqCst);
+        if self.dies(CrashAt::BeforeSwapBack, swapped_before) {
+            return Err(died());
         }
         self.save_now();
         if self.dies(CrashAt::BeforeWrite, true) {
@@ -329,6 +338,10 @@ enum CrashAt {
     /// As `AfterExchange`, and the user saved between Holon's read and its
     /// write, so the temp file holds that save.
     AfterExchangeOfASave,
+    /// The user saved between Holon's read and its write; the exchange gave
+    /// that save to Holon, which dies before it swaps the save back. An
+    /// ordinary file: `AfterExchangeOfASave`.
+    BeforeSwapBack,
     /// The written bytes are the base file; the row still names the old base.
     AfterBaseSaved,
     /// Base and row are committed; the Intent is still there.
@@ -387,6 +400,11 @@ enum Exit {
     /// The user cut the block from the source page's file and Holon read that
     /// cut in before the publish: the id belongs to no document.
     PublishAfterCutSeen,
+    /// "Discard my file edit": the render goes over the file.
+    Discard,
+    /// "Keep a copy": the file's text goes to `.holon/kept/`, then the render
+    /// over the file.
+    Keep,
 }
 
 /// Where the page is when the case starts.
@@ -421,6 +439,7 @@ fn any_case() -> impl Strategy<Value = Case> {
         Just(CrashAt::AfterWrite),
         Just(CrashAt::AfterExchange),
         Just(CrashAt::AfterExchangeOfASave),
+        Just(CrashAt::BeforeSwapBack),
         Just(CrashAt::AfterBaseSaved),
         Just(CrashAt::BeforeIntentDropped),
     ];
@@ -446,6 +465,8 @@ fn any_case() -> impl Strategy<Value = Case> {
                     Just(Exit::PublishCopy),
                     Just(Exit::PublishCut),
                     Just(Exit::PublishAfterCutSeen),
+                    Just(Exit::Discard),
+                    Just(Exit::Keep),
                 ])
                     .prop_map(|(at_boot, exit)| Step::Foreign { at_boot, exit }),
             ],
@@ -540,6 +561,36 @@ fn static_cases() -> Vec<Case> {
                     Step::Foreign {
                         at_boot: true,
                         exit: Exit::PublishAfterCutSeen,
+                    },
+                    Step::Holon(Edit::Content { pick: 2 }),
+                ],
+                // Each exit that writes the render over the held file, at run
+                // time and at boot (HOLDEXIT1634 a).
+                vec![
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::Discard,
+                    },
+                    Step::Holon(Edit::Content { pick: 2 }),
+                ],
+                vec![
+                    Step::Foreign {
+                        at_boot: true,
+                        exit: Exit::Discard,
+                    },
+                    Step::Holon(Edit::Content { pick: 2 }),
+                ],
+                vec![
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::Keep,
+                    },
+                    Step::Holon(Edit::Content { pick: 2 }),
+                ],
+                vec![
+                    Step::Foreign {
+                        at_boot: true,
+                        exit: Exit::Keep,
                     },
                     Step::Holon(Edit::Content { pick: 2 }),
                 ],
@@ -699,6 +750,7 @@ fn static_cases() -> Vec<Case> {
                     CrashAt::AfterWrite,
                     CrashAt::AfterExchange,
                     CrashAt::AfterExchangeOfASave,
+                    CrashAt::BeforeSwapBack,
                     CrashAt::AfterBaseSaved,
                     CrashAt::BeforeIntentDropped,
                 ]
@@ -1457,7 +1509,8 @@ impl Run {
             _ => None,
         };
         let saved = Arc::new(Mutex::new(None));
-        if at == CrashAt::AfterExchangeOfASave {
+        let saves = matches!(at, CrashAt::AfterExchangeOfASave | CrashAt::BeforeSwapBack);
+        if saves {
             let (path, slot) = (self.v.path.clone(), saved.clone());
             *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
                 *slot.lock().unwrap() = Some(edit_outside(&path, i, &OutsideEdit::IdlessHeadline));
@@ -1469,7 +1522,7 @@ impl Run {
             self.unseen.push(expect?);
         }
         // An ordinary file's write finds the save and does not happen.
-        let saved_on_ordinary = !self.is_mount && at == CrashAt::AfterExchangeOfASave;
+        let saved_on_ordinary = !self.is_mount && saves;
         let unwritten = self.fs.crash.lock().unwrap().take();
         if let (Some(at), Ok((id, _))) = (unwritten, &applied) {
             // The file wins an edit of a block the user changed unseen, so
@@ -1611,14 +1664,11 @@ impl Run {
         let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         let store = blocks(&self.v);
         let calls = self.v.disclosures.calls().len();
-        std::fs::write(
-            &self.v.path,
-            format!(
-                "{before}* pasted {i}\n:PROPERTIES:\n:ID: {}\n:END:\n",
-                foreign.id()
-            ),
-        )
-        .map_err(|e| format!("paste: {e}"))?;
+        let pasted = format!(
+            "{before}* pasted {i}\n:PROPERTIES:\n:ID: {}\n:END:\n",
+            foreign.id()
+        );
+        std::fs::write(&self.v.path, &pasted).map_err(|e| format!("paste: {e}"))?;
         let seen = match at_boot {
             false => self.controller.on_file_changed(&self.v.path).await,
             true => {
@@ -1685,10 +1735,14 @@ impl Run {
             self.watch().await?;
             return self.seen_all();
         }
+        if let Exit::Discard | Exit::Keep = exit {
+            return self.write_over_held(i, exit, &store, &pasted).await;
+        }
         if exit == Exit::PublishAfterCutSeen {
             self.see_other_page().await?;
         }
-        self.publish(i).await?;
+        self.fire_exit(i, holon_filesystem::writeback_net::PUBLISH_HERE)
+            .await?;
         self.diverged = true;
         if exit == Exit::PublishCut {
             self.see_other_page().await?;
@@ -1696,9 +1750,42 @@ impl Run {
         self.published(i, &foreign, exit)
     }
 
-    /// The user fires "publish it here", the remedy of the hold; the hold is
-    /// lifted.
-    async fn publish(&mut self, i: usize) -> Result<(), String> {
+    /// "Discard" or "keep a copy" of the held `pasted` file: the store stays
+    /// `store`, the file holds the render, and only "keep" leaves one copy,
+    /// of the paste, under `.holon/kept/`.
+    async fn write_over_held(
+        &mut self,
+        i: usize,
+        exit: Exit,
+        store: &[(String, String)],
+        pasted: &str,
+    ) -> Result<(), String> {
+        let kept_dir = self.v.path.parent().unwrap().join(".holon").join("kept");
+        let kept_before = kept_files(&kept_dir);
+        let transition = match exit {
+            Exit::Discard => holon_filesystem::writeback_net::DISCARD_FILE_EDIT,
+            _ => holon_filesystem::writeback_net::KEEP_FILE_COPY,
+        };
+        self.fire_exit(i, transition).await?;
+        if blocks(&self.v) != store {
+            return Err(format!("{exit:?} changed the store: {:?}", blocks(&self.v)));
+        }
+        file_matches_store(&self.v).map_err(|e| format!("{exit:?}: {e}"))?;
+        let kept: Vec<String> = kept_files(&kept_dir)
+            .into_iter()
+            .filter(|k| !kept_before.contains(k))
+            .map(|k| std::fs::read_to_string(&k).map_err(|e| format!("read {k:?}: {e}")))
+            .collect::<Result<_, _>>()?;
+        match (exit, kept.as_slice()) {
+            (Exit::Discard, []) => {}
+            (Exit::Keep, [copy]) if copy == pasted => {}
+            (exit, kept) => return Err(format!("{exit:?} kept {kept:?}")),
+        }
+        self.seen_all()
+    }
+
+    /// The user fires `transition`, a remedy of the hold; the hold is lifted.
+    async fn fire_exit(&mut self, i: usize, transition: &str) -> Result<(), String> {
         let calls = self.v.disclosures.calls().len();
         self.controller
             .drive_writeback_net()
@@ -1706,24 +1793,24 @@ impl Run {
             .map_err(|e| format!("drive the net before the publish: {e:#}"))?;
         self.net
             .fire(
-                holon_filesystem::writeback_net::PUBLISH_HERE,
+                transition,
                 EntityUri::block(DOC_ID).as_str(),
-                holon_net::exec::OccurrenceId::caller(&format!("publish {i}")),
+                holon_net::exec::OccurrenceId::caller(&format!("{transition} {i}")),
             )
-            .map_err(|e| format!("the publish remedy does not fire: {e}"))?;
+            .map_err(|e| format!("the {transition} remedy does not fire: {e}"))?;
         self.controller
             .drive_writeback_net()
             .await
-            .map_err(|e| format!("drive the publish: {e:#}"))?;
+            .map_err(|e| format!("drive the {transition}: {e:#}"))?;
         let cleared = format!(
             "cleared {} {}",
             self.v.path.display(),
             holon_conditions::ConditionKind::SHARE_FILE_HELD
         );
         let after = &self.v.disclosures.calls()[calls..];
-        match after.contains(&cleared) && !after.iter().any(|c| c.contains("PublishHere failed")) {
+        match after.contains(&cleared) && !after.iter().any(|c| c.contains(" failed")) {
             true => Ok(()),
-            false => Err(format!("the publish did not lift the hold: {after:?}")),
+            false => Err(format!("{transition} did not lift the hold: {after:?}")),
         }
     }
 
@@ -2111,7 +2198,9 @@ fn publish_here_copies_a_block_whose_source_has_no_file() {
                 .on_file_changed(&run.v.path)
                 .await
                 .expect_err("a foreign id is held");
-            run.publish(0).await.unwrap();
+            run.fire_exit(0, holon_filesystem::writeback_net::PUBLISH_HERE)
+                .await
+                .unwrap();
             run.published(0, &foreign, Exit::PublishCopy).unwrap();
             // The copy now belongs here: the next outside edit is read in.
             let expect = edit_outside(&run.v.path, 3, &OutsideEdit::Content { pick: 2 }).unwrap();

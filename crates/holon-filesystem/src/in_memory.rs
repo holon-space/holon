@@ -699,6 +699,13 @@ impl FileSystem for InMemoryFileSystem {
                     mtime_tick: tick,
                 },
             );
+            st.insert_file(
+                crate::fs_port::swap_temp_path(&path)?,
+                FileEntry {
+                    bytes: out.clone().into_bytes(),
+                    mtime_tick: tick,
+                },
+            );
             (path, out, tick)
         };
         self.send(FileChange {
