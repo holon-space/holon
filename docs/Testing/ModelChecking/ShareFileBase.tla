@@ -95,7 +95,7 @@ Init ==
     /\ doc = {}
     /\ disk = {}
     /\ base = {}
-    /\ hasBase \in BOOLEAN
+    /\ hasBase \in {TRUE, FALSE}
     /\ intent = {}
     /\ intentOpen = FALSE
     /\ tmp = {}
@@ -123,6 +123,15 @@ UserEdit ==
         /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
         /\ UNCHANGED <<ingested, kept, swapKept, discarded, cut, badIngest, crashes>>
 
+\* The user takes a pasted foreign block out of the file again: the user's
+\* choice, as a discard.
+UserTakeOut ==
+    \E f \in Pasted(disk):
+        /\ disk' = disk \ {f}
+        /\ discarded' = discarded \cup {f}
+        /\ ev' = TRUE
+        /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held>>
+        /\ UNCHANGED <<made, ingested, kept, swapKept, cut, badIngest, crashes>>
 \* A user cuts a foreign block from its source document, at any time.
 SourceCut ==
     \E f \in Foreign:
@@ -150,11 +159,11 @@ PeerOp ==
         /\ UNCHANGED <<disk, base, hasBase, intent, intentOpen, tmp, tmpPresent, pc, mode, held, ev>>
         /\ UNCHANGED history
 
-\* Holon stores the Intent (the next text) and writes it to the temp path.
+\* Holon stores the Intent (the next text) and writes it to the temp path:
+\* after a store change, or to normalise the text an ingest read in.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:write_back_or_skip_readonly
 StartRender ==
     /\ mode = "run" /\ ~held /\ pc = "idle" /\ ~intentOpen
-    /\ doc # base
     /\ intent' = doc
     /\ intentOpen' = TRUE
     /\ tmp' = doc
@@ -315,10 +324,13 @@ BootTmp ==
 \* equals the render becomes the Base, else the boot holds; never an ingest
 \* against an empty Base. Else the delta Base -> file is read in. A held
 \* file is scanned again: the hold lifts only where the scan reads it in.
+\* A foreign-id hold ends the boot; the boot's scan may read the held file
+\* again, and so may the watcher.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:resolve_intent
 \* and crates/holon-filesystem/src/file_sync_controller.rs:mount_base_gate
 Boot ==
-    /\ mode = "boot" /\ ~tmpPresent
+    /\ mode = "boot" \/ (held /\ HasForeign(disk))
+    /\ ~tmpPresent
     /\ ev' = FALSE
     /\ CASE ~hasBase ->
               IF disk = doc
@@ -327,7 +339,7 @@ Boot ==
                 ELSE /\ held' = TRUE
                      /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
          [] hasBase /\ intentOpen ->
-              CASE disk = intent ->
+             (CASE disk = intent ->
                      /\ base' = intent /\ intent' = {} /\ intentOpen' = FALSE /\ mode' = "run"
                      /\ held' = FALSE
                      /\ UNCHANGED <<doc, hasBase, ingested, badIngest>>
@@ -337,10 +349,11 @@ Boot ==
                      /\ UNCHANGED <<doc, base, hasBase, ingested, badIngest>>
                 [] OTHER ->
                      /\ held' = TRUE
-                     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
+                     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>)
          [] HasForeign(disk) ->
               /\ held' = TRUE
-              /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, mode, ingested, badIngest>>
+              /\ mode' = "run"
+              /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, ingested, badIngest>>
          [] OTHER ->
               /\ Ingest(disk)
               /\ base' = disk
@@ -401,10 +414,27 @@ Quiescent ==
 
 Done == Quiescent /\ UNCHANGED vars
 
-Next == UserEdit \/ SourceCut \/ SourceRead \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ SwapRefused
-        \/ Commit \/ SwapBack
-        \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ PublishHere
-        \/ Done
+Next ==
+    \/ UserEdit
+    \/ UserTakeOut
+    \/ SourceCut
+    \/ SourceRead
+    \/ PeerOp
+    \/ StartRender
+    \/ Compare
+    \/ Rename
+    \/ SwapWrite
+    \/ SwapRefused
+    \/ Commit
+    \/ SwapBack
+    \/ Watcher
+    \/ Crash
+    \/ BootTmp
+    \/ Boot
+    \/ DiscardFileEdit
+    \/ KeepCopy
+    \/ PublishHere
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 

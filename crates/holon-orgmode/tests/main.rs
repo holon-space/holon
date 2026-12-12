@@ -35,6 +35,7 @@ mod render_refusal_is_per_file;
 mod round_trip_pbt;
 #[cfg(feature = "di")]
 mod routing_applicability;
+mod share_file_base_trace;
 mod shared_projection_ingest_guard;
 mod sync_controller_mutation_pbt;
 mod template_block_roundtrip;

@@ -1476,6 +1476,24 @@ impl FileSyncController {
         self.scan_feed_ids.is_some()
     }
 
+    /// Whether `path` waits for the user's exit choice of a hold.
+    pub fn is_held(&self, path: &Path) -> bool {
+        self.quarantined.get(&CanonicalPath::new(path)) == Some(&QuarantineCause::Refused)
+    }
+
+    /// Emits `action` of ShareFileBase.tla when `path` is a registered mount.
+    async fn trace_mount_step(&self, action: &'static str, path: &Path, disk: &str) -> Result<()> {
+        if tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE)
+            && matches!(
+                self.probe_share_file(path, disk).await?,
+                ShareProbe::RegisteredMount(..)
+            )
+        {
+            spec_step(action, path);
+        }
+        Ok(())
+    }
+
     /// Leave initial-scan mode: do exactly ONE feed-convergence wait over the
     /// union of every id the scan's deferred barriers buffered, then reset to
     /// steady state. Fail loud (never silently continue) if the `block`-matview
@@ -3948,6 +3966,12 @@ impl FileSyncController {
                 };
                 let already_ingest_caused =
                     self.quarantined.insert(canonical.clone(), cause) == Some(cause);
+                let held = e
+                    .downcast_ref::<AdapterRefusal>()
+                    .and_then(|r| r.reason.downcast_ref::<ShareFileHeld>());
+                if held.is_some() && already_ingest_caused && !self.in_initial_scan() {
+                    spec_step("Watcher", path);
+                }
                 // Raise the file's degraded condition, named by the format that
                 // refused it. Every episode re-raises: `emit` replaces by key,
                 // so the banner carries the current reason.
@@ -3957,9 +3981,6 @@ impl FileSyncController {
                     .expect("the ingest that just refused this file resolved an adapter for it")
                     .format_name();
                 let reason = format!("{e:#}");
-                let held = e
-                    .downcast_ref::<AdapterRefusal>()
-                    .and_then(|r| r.reason.downcast_ref::<ShareFileHeld>());
                 if let Some(disclosure) = &self.writeback_disclosure {
                     match held {
                         Some(held) => disclosure.share_file_held(
@@ -4064,7 +4085,17 @@ impl FileSyncController {
         }
         self.clear_recorded_refusal(path).await?;
         let canonical = CanonicalPath::new(path);
-        if self.quarantined.remove(&canonical).is_some() {
+        if let Some(cause) = self.quarantined.remove(&canonical) {
+            // The read that lifts a hold is the spec's watcher step on a held
+            // file.
+            if cause == QuarantineCause::Refused
+                && !self.in_initial_scan()
+                && tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE)
+            {
+                if let Some(disk) = self.read_if_present(path).await? {
+                    self.trace_mount_step("Watcher", path, &disk).await?;
+                }
+            }
             self.quarantine_skip_logged
                 .lock()
                 .expect("quarantine_skip_logged poisoned")
@@ -5447,6 +5478,13 @@ impl FileSyncController {
             }
             ShareProbe::RegisteredMount(page_id, kind) => (page_id, kind),
         };
+        if self.in_initial_scan() {
+            spec_step("Boot", path);
+        } else if !self.is_held(path)
+            && self.last_projection.get(canonical).map(String::as_str) != Some(disk_content)
+        {
+            spec_step("Watcher", path);
+        }
         if self
             .last_projection
             .get(canonical)
@@ -5605,6 +5643,7 @@ impl FileSyncController {
             .map(|b| (b.id.clone(), EntityUri::block_random()))
             .collect();
         if fresh.is_empty() {
+            spec_step("PublishHere", path);
             return Ok(());
         }
         let text = with_fresh_ids(&disk, &fresh);
@@ -5623,7 +5662,11 @@ impl FileSyncController {
             path.display()
         );
         match self.swap_mount_file(path, &basis, &text).await? {
-            crate::fs_port::WriteBack::Written => self.remove_swap_temp(path).await,
+            crate::fs_port::WriteBack::Written => {
+                self.remove_swap_temp(path).await?;
+                spec_step("PublishHere", path);
+                Ok(())
+            }
             crate::fs_port::WriteBack::Changed => anyhow::bail!(
                 "PublishHere: {} changed while Holon published it; nothing written",
                 path.display()
@@ -5727,6 +5770,14 @@ impl FileSyncController {
             disclosure
                 .file_condition_cleared(path, holon_conditions::ConditionKind::SHARE_FILE_HELD);
         }
+        spec_step(
+            match exit {
+                HoldExit::DiscardFileEdit => "DiscardFileEdit",
+                HoldExit::KeepCopy => "KeepCopy",
+                HoldExit::PublishHere => unreachable!("publish_here takes the PublishHere exit"),
+            },
+            path,
+        );
         Ok(hash)
     }
 
@@ -6007,6 +6058,7 @@ impl FileSyncController {
                         if let Some(ref registrar) = self.alias_registrar {
                             registrar.register_alias(root, path).await;
                         }
+                        self.trace_mount_step("Boot", path, &disk_content).await?;
                         self.last_projection.insert(canonical.clone(), disk_content);
                         return Ok(IngestOutcome::Ingested);
                     }
@@ -8736,6 +8788,8 @@ impl FileSyncController {
         };
         let tmp = crate::fs_port::swap_temp_path(&path)?;
         if self.fs.exists(&tmp) {
+            self.trace_mount_step("BootTmp", &path, disk.as_deref().unwrap_or_default())
+                .await?;
             let left = self
                 .fs
                 .read_to_string(&tmp)
@@ -11427,6 +11481,10 @@ impl FileSyncController {
                 });
             }
         }
+        let traced = mount && !self.is_held(path);
+        if traced {
+            spec_step("StartRender", path);
+        }
         let outcome = match mount {
             true => self.swap_mount_file(path, basis, rendered).await,
             false => self
@@ -11454,15 +11512,25 @@ impl FileSyncController {
         }
         match outcome {
             Ok(WriteBack::Changed) => {
+                if traced {
+                    spec_step("SwapWrite", path);
+                    spec_step("SwapBack", path);
+                }
                 self.schedule_reingest(&canonical, path, basis.content.as_deref());
                 Ok(ProjectionWrite::Changed)
             }
             Ok(WriteBack::Written) => {
                 #[cfg(feature = "crash-injection")]
                 crate::crash_injection::reached("after_write_back");
+                if traced {
+                    spec_step("SwapWrite", path);
+                }
                 self.commit_base(&canonical, rel_path, doc_id, rendered)
                     .await
                     .with_context(|| format!("Holon wrote {}", path.display()))?;
+                if traced {
+                    spec_step("Commit", path);
+                }
                 if let (true, Some(disclosure)) = (mount, &self.writeback_disclosure) {
                     disclosure.file_condition_cleared(
                         path,
@@ -11505,6 +11573,9 @@ impl FileSyncController {
                         )
                     }) =>
             {
+                if traced {
+                    spec_step("SwapRefused", path);
+                }
                 let cause = format!("{e:#}");
                 tracing::error!(path = %path.display(), "[FileSyncController] {cause}");
                 if let Some(disclosure) = &self.writeback_disclosure {
@@ -11904,6 +11975,14 @@ enum ShareProbe {
     /// A real mount: the file of a shared page, whose blocks live in the
     /// shared document.
     RegisteredMount(EntityUri, crate::sync_ports::MountKind),
+}
+
+/// The tracing target of the ShareFileBase.tla actions a registered mount
+/// file takes; the harness replays them against the spec.
+pub const SHARE_FILE_BASE: &str = "holon::share_file_base";
+
+fn spec_step(action: &'static str, path: &Path) {
+    tracing::trace!(target: SHARE_FILE_BASE, action, path = %path.display());
 }
 
 /// What [`FileSyncController::mount_base_gate`] lets the ingest do.

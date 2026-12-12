@@ -60,6 +60,9 @@ use org_vault_double::vault;
 use proptest::prelude::*;
 
 use crate::org_vault_double;
+use crate::share_file_base_trace::Sink;
+use crate::share_file_base_trace::SpecModel;
+use crate::share_file_base_trace::Trace;
 
 const HEADLINES: [&str; 2] = ["20260908T090001", "20260908T090002"];
 /// Another page, whose blocks a user pastes into the file.
@@ -107,9 +110,18 @@ struct HarnessFs {
     /// Where the next write of the vault file dies, as a crash would.
     crash: Mutex<Option<CrashAt>>,
     wrote_file: AtomicBool,
+    /// The spec trace of a mount run: the component steps that die inside
+    /// this port are recorded here.
+    trace: Option<Sink>,
 }
 
 impl HarnessFs {
+    fn record(&self, f: impl FnOnce(&mut Trace)) {
+        if let Some(trace) = &self.trace {
+            f(&mut trace.lock().unwrap());
+        }
+    }
+
     fn save_now(&self) {
         if let Some(save) = self.save_before_write.lock().unwrap().take() {
             save();
@@ -204,10 +216,14 @@ impl FileSystem for HarnessFs {
         }
         let swapped_before = self.wrote_file.load(Ordering::SeqCst);
         if self.dies(CrashAt::BeforeSwapBack, swapped_before) {
+            self.record(|t| t.env("SwapWrite"));
             return Err(died());
         }
         self.save_now();
         if self.dies(CrashAt::BeforeWrite, true) {
+            // The port stages the render at the temp path before the
+            // exchange; Holon dies between the two.
+            std::fs::write(holon_filesystem::fs_port::swap_temp_path(path)?, contents)?;
             return Err(died());
         }
         let out = RealFileSystem.write_swapping(path, contents).await?;
@@ -217,17 +233,9 @@ impl FileSystem for HarnessFs {
         }
         let at = *self.crash.lock().unwrap();
         match at {
-            Some(CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave) => {
-                // Dies before the exchange's temp file, which now holds the
-                // swapped-out text, is removed.
-                if let Some(out) = &out {
-                    std::fs::write(holon_filesystem::fs_port::swap_temp_path(path)?, out)?;
-                }
+            Some(CrashAt::AfterExchange | CrashAt::AfterExchangeOfASave | CrashAt::AfterWrite) => {
                 *self.crash.lock().unwrap() = None;
-                Err(died())
-            }
-            Some(CrashAt::AfterWrite) => {
-                *self.crash.lock().unwrap() = None;
+                self.record(|t| t.env("SwapWrite"));
                 Err(died())
             }
             _ => Ok(out),
@@ -247,6 +255,8 @@ impl FileSystem for HarnessFs {
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
         let wrote = self.wrote_file.load(Ordering::SeqCst);
         if self.dies(CrashAt::BeforeIntentDropped, wrote && is_intent(path)) {
+            // Base and row are committed, the temp file is gone.
+            self.record(|t| t.env("Commit"));
             return Err(died());
         }
         RealFileSystem.remove(path).await
@@ -1211,6 +1221,8 @@ struct Run {
     /// text: the two stores are no longer compared, each run's own oracle
     /// stays.
     diverged: bool,
+    /// The spec trace of a mount run.
+    trace: Option<Sink>,
 }
 
 impl Run {
@@ -1227,12 +1239,16 @@ impl Run {
         registered: Registered,
         start: Start,
         is_mount: bool,
+        trace: Option<Sink>,
     ) -> Result<Run, String> {
         let v = vault();
         let mount = PageMount::new(kind);
-        let fs = Arc::new(HarnessFs::default());
+        let fs = Arc::new(HarnessFs {
+            trace: trace.clone(),
+            ..HarnessFs::default()
+        });
         if let Start::StoreOnly = start {
-            return Self::start_store_only(v, mount, fs, registered, is_mount).await;
+            return Self::start_store_only(v, mount, fs, registered, is_mount, trace).await;
         }
         std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
         // The life before the share: the file is an ordinary file.
@@ -1243,7 +1259,7 @@ impl Run {
             (controller, net) = self::controller(&v, &fs, &mount);
             boot_scan(&mut controller, &v).await?;
         }
-        Ok(Run {
+        let run = Run {
             v,
             mount,
             fs,
@@ -1254,7 +1270,44 @@ impl Run {
             swap_refused_at: None,
             stalls_from: 0,
             diverged: false,
-        })
+            trace,
+        };
+        run.boot_unless_booted();
+        Ok(run)
+    }
+
+    fn record(&self, f: impl FnOnce(&mut Trace)) {
+        if let Some(trace) = &self.trace {
+            f(&mut trace.lock().unwrap());
+        }
+    }
+
+    /// A live registration, or a mount without a file, has no boot of the
+    /// mount in the component: the spec's start is its boot.
+    fn boot_unless_booted(&self) {
+        self.record(|t| {
+            if t.is_empty() {
+                t.env("Boot");
+            }
+        });
+    }
+
+    /// Attaches the component's state to the trace's last step.
+    fn observe(&self) {
+        if let Some(trace) = &self.trace {
+            let state = crate::share_file_base_trace::observe(
+                self.v.path.parent().expect("the vault root"),
+                &self.v.path,
+                self.controller.is_held(&self.v.path),
+            );
+            trace.lock().unwrap().observed(state);
+        }
+    }
+
+    /// A Holon edit: a peer's operation reaches the shared document.
+    async fn apply(&mut self, i: usize, edit: &Edit) -> Result<(EntityUri, String), String> {
+        self.record(|t| t.peer_op());
+        apply(&mut self.controller, &self.v, i, edit).await
     }
 
     /// The store holds the shared page and no file exists; Holon's first
@@ -1265,6 +1318,7 @@ impl Run {
         fs: Arc<HarnessFs>,
         registered: Registered,
         is_mount: bool,
+        trace: Option<Sink>,
     ) -> Result<Run, String> {
         std::fs::remove_file(&v.path).map_err(|e| format!("remove: {e}"))?;
         let doc = EntityUri::block(DOC_ID);
@@ -1291,7 +1345,9 @@ impl Run {
             swap_refused_at: None,
             stalls_from: 0,
             diverged: false,
+            trace,
         };
+        run.boot_unless_booted();
         run.holon(FIRST_WRITE, &Edit::NewHeadline)
             .await
             .map_err(|e| format!("the first write: {e}"))?;
@@ -1305,6 +1361,7 @@ impl Run {
                 .await
                 .map_err(|e| format!("record the written hashes at the stop: {e:#}"))?;
         }
+        self.record(|t| t.env("Crash"));
         (self.controller, self.net) = controller(&self.v, &self.fs, &self.mount);
         boot_scan(&mut self.controller, &self.v).await
     }
@@ -1340,7 +1397,7 @@ impl Run {
     }
 
     async fn holon(&mut self, i: usize, edit: &Edit) -> Result<(), String> {
-        let (id, text) = apply(&mut self.controller, &self.v, i, edit).await?;
+        let (id, text) = self.apply(i, edit).await?;
         // Holon's edit of a block the user changed unseen is a race; the
         // 3-way rule of org files decides it, which the comparison with the
         // ordinary file judges. The harness wires no text merger, so the
@@ -1371,7 +1428,7 @@ impl Run {
         let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         let calls = self.v.disclosures.calls().len();
         self.fs.refuses_exchange.store(true, Ordering::SeqCst);
-        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        let applied = self.apply(i, edit).await;
         self.fs.refuses_exchange.store(false, Ordering::SeqCst);
         let (id, text) = applied?;
         let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
@@ -1422,13 +1479,17 @@ impl Run {
     ) -> Result<(), String> {
         let saved = Arc::new(Mutex::new(None));
         let (path, save, slot) = (self.v.path.clone(), save.clone(), saved.clone());
+        let trace = self.trace.clone();
         *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
             *slot.lock().unwrap() = Some(edit_outside(&path, i, &save));
+            user_edit(&trace);
         }));
         let newer = Arc::new(Mutex::new(None));
         if let Some(again) = again {
             let (path, again, slot) = (self.v.path.clone(), again.clone(), newer.clone());
+            let trace = self.trace.clone();
             *self.fs.save_after_exchange.lock().unwrap() = Some(Box::new(move || {
+                user_edit(&trace);
                 // Its own text: the older save's text may be on this block.
                 let text = edit_outside(&path, i + 100, &again)
                     .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
@@ -1436,7 +1497,7 @@ impl Run {
             }));
         }
         let calls = self.v.disclosures.calls().len();
-        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        let applied = self.apply(i, edit).await;
         self.fs.save_before_write.lock().unwrap().take();
         self.fs.save_after_exchange.lock().unwrap().take();
         let (id, text) = applied?;
@@ -1512,11 +1573,13 @@ impl Run {
         let saves = matches!(at, CrashAt::AfterExchangeOfASave | CrashAt::BeforeSwapBack);
         if saves {
             let (path, slot) = (self.v.path.clone(), saved.clone());
+            let trace = self.trace.clone();
             *self.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
                 *slot.lock().unwrap() = Some(edit_outside(&path, i, &OutsideEdit::IdlessHeadline));
+                user_edit(&trace);
             }));
         }
-        let applied = apply(&mut self.controller, &self.v, i, edit).await;
+        let applied = self.apply(i, edit).await;
         self.fs.save_before_write.lock().unwrap().take();
         if let Some(expect) = saved.lock().unwrap().take() {
             self.unseen.push(expect?);
@@ -1576,6 +1639,7 @@ impl Run {
         let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
         self.unseen.retain(|e| e.block() != Some(&id));
         let peer = format!("peer {i}");
+        self.record(|t| t.peer_op());
         {
             let mut store = self.v.store.lock().unwrap();
             let block = store.get_mut(&id).ok_or("the edited block is not stored")?;
@@ -1616,6 +1680,9 @@ impl Run {
                     }
                     expect => expect,
                 };
+                self.record(|t| {
+                    t.user_edit();
+                });
                 if let Some(id) = expect.block() {
                     self.unseen.retain(|e| !e.mentions(id));
                 }
@@ -1654,12 +1721,15 @@ impl Run {
         self.v
             .put(Block::new_text(foreign.clone(), page.clone(), "foreign"));
         let cut = matches!(exit, Exit::PublishCut | Exit::PublishAfterCutSeen);
+        let mut token = String::new();
+        self.record(|t| token = t.foreign_value());
         // The source file holds the block before the user cuts it, as
         // Holon's write-back leaves it: a cut is a delete against its Base.
         self.write_other_page(None)?;
         self.see_other_page().await?;
         if cut {
             self.write_other_page(Some(&foreign))?;
+            self.record(|t| t.source_cut(&token));
         }
         let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         let store = blocks(&self.v);
@@ -1669,6 +1739,7 @@ impl Run {
             foreign.id()
         );
         std::fs::write(&self.v.path, &pasted).map_err(|e| format!("paste: {e}"))?;
+        self.record(|t| t.paste(&token));
         let seen = match at_boot {
             false => self.controller.on_file_changed(&self.v.path).await,
             true => {
@@ -1676,6 +1747,7 @@ impl Run {
                     .stamp_written_hashes()
                     .await
                     .map_err(|e| format!("record the written hashes at the stop: {e:#}"))?;
+                self.record(|t| t.env("Crash"));
                 (self.controller, self.net) = controller(&self.v, &self.fs, &self.mount);
                 self.controller
                     .initialize()
@@ -1732,6 +1804,7 @@ impl Run {
         // (lead decision): holds are for share mount files only.
         if exit == Exit::TakeOut || !self.is_mount {
             std::fs::write(&self.v.path, &before).map_err(|e| format!("unpaste: {e}"))?;
+            self.record(|t| t.take_out(&token));
             self.watch().await?;
             return self.seen_all();
         }
@@ -1740,12 +1813,14 @@ impl Run {
         }
         if exit == Exit::PublishAfterCutSeen {
             self.see_other_page().await?;
+            self.record(|t| t.source_read(&token));
         }
         self.fire_exit(i, holon_filesystem::writeback_net::PUBLISH_HERE)
             .await?;
         self.diverged = true;
         if exit == Exit::PublishCut {
             self.see_other_page().await?;
+            self.record(|t| t.source_read(&token));
         }
         self.published(i, &foreign, exit)
     }
@@ -1925,11 +2000,19 @@ fn blocks(v: &Vault) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn run(case: &Case) -> Result<(), String> {
+async fn run(case: &Case, trace: &Sink) -> Result<(), String> {
     let mut runs = [
-        Run::start(case.kind, case.registered, case.start, true).await?,
-        Run::start(case.kind, case.registered, case.start, false).await?,
+        Run::start(
+            case.kind,
+            case.registered,
+            case.start,
+            true,
+            Some(trace.clone()),
+        )
+        .await?,
+        Run::start(case.kind, case.registered, case.start, false, None).await?,
     ];
+    runs[0].observe();
     for (i, step) in case.steps.iter().enumerate() {
         // Both runs step before a failure ends the case, so a red names
         // whether the ordinary file fails too.
@@ -1938,6 +2021,7 @@ async fn run(case: &Case) -> Result<(), String> {
             if let Err(e) = r.step(i, step).await {
                 failed.push(format!("{}: after step {i} {step:?}: {e}", r.name()));
             }
+            r.observe();
         }
         if !failed.is_empty() {
             return Err(failed.join("\n"));
@@ -1957,17 +2041,36 @@ async fn run(case: &Case) -> Result<(), String> {
         r.watch().await?;
         r.seen_all()
             .map_err(|e| format!("{}: after the final watcher event: {e}", r.name()))?;
+        r.observe();
     }
     Ok(())
 }
 
+/// Runs `case`, then replays the mount run's trace against ShareFileBase.tla.
 fn check(case: &Case) -> Result<(), String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(run(case))
-        .map_err(|e| format!("{case:?}: {e}"))
+    let trace = Sink::default();
+    let ran = {
+        let _capture = crate::share_file_base_trace::capture(trace.clone());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(run(case, &trace))
+    };
+    ran.map_err(|e| format!("{case:?}: {e}"))?;
+    let trace = trace.lock().unwrap();
+    SpecModel::share_file_base()
+        .conforms(&trace)
+        .map_err(|e| format!("{case:?}: the mount run is no behaviour of the spec: {e}"))?;
+    crate::share_file_base_trace::count(&trace);
+    Ok(())
+}
+
+/// The spec value of a save a file system hook makes, in a mount run.
+fn user_edit(trace: &Option<Sink>) {
+    if let Some(trace) = trace {
+        trace.lock().unwrap().user_edit();
+    }
 }
 
 #[test]
@@ -2177,6 +2280,7 @@ fn publish_here_copies_a_block_whose_source_has_no_file() {
                 swap_refused_at: None,
                 stalls_from: 0,
                 diverged: false,
+                trace: None,
             };
             boot_scan(&mut run.controller, &run.v).await.unwrap();
             let page = EntityUri::block(OTHER_PAGE);
@@ -2265,6 +2369,7 @@ async fn ambiguous_boot(case: &OpenIntent, is_mount: bool) -> Result<(), String>
         Registered::BeforeBoot,
         Start::FileOnDisk,
         is_mount,
+        None,
     )
     .await?;
     let at = match case.history {
