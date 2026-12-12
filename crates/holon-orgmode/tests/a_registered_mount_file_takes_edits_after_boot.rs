@@ -576,6 +576,15 @@ fn static_cases() -> Vec<Case> {
                 ],
                 // Each exit that writes the render over the held file, at run
                 // time and at boot.
+                // Found by the generator: the exit also takes an unseen
+                // outside edit of the held file.
+                vec![
+                    outside(O::Content { pick: 0 }, Seen::Late),
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::Discard,
+                    },
+                ],
                 vec![
                     Step::Foreign {
                         at_boot: false,
@@ -1218,7 +1227,8 @@ struct Run {
     stalls_from: usize,
     /// A refused exchange left the mount file without a write the ordinary
     /// file got, so a later outside edit picks a headline of a different
-    /// text: the two stores are no longer compared, each run's own oracle
+    /// text; or a discard or keep exit took an unseen edit the ordinary file
+    /// ingests: the two stores are no longer compared, each run's own oracle
     /// stays.
     diverged: bool,
     /// The spec trace of a mount run.
@@ -1856,7 +1866,12 @@ impl Run {
             (Exit::Keep, [copy]) if copy == pasted => {}
             (exit, kept) => return Err(format!("{exit:?} kept {kept:?}")),
         }
-        self.seen_all()
+        // The exit takes the unseen file edits with it, as the spec's
+        // `discarded` and `kept` do; the ordinary file, never held, keeps them.
+        if !std::mem::take(&mut self.unseen).is_empty() {
+            self.diverged = true;
+        }
+        Ok(())
     }
 
     /// The user fires `transition`, a remedy of the hold; the hold is lifted.
