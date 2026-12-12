@@ -190,6 +190,7 @@ mod tests {
 
     /// Each remedy button of a write-back condition reaches a net transition.
     /// Exhaustive over the closed `OpId` set, so not a PBT.
+    /// Gate: nextest (holon-app lib).
     #[test]
     fn every_writeback_remedy_is_served() {
         let served: Vec<OpId> = OPS.iter().map(|(op, ..)| *op).collect();

@@ -12089,8 +12089,8 @@ impl std::fmt::Display for ShareFileHeld {
 impl std::error::Error for ShareFileHeld {}
 
 /// Inc 3: whether a parsed org file is a shared-subtree PROJECTION (a mount
-/// page and its shared descendants), which must NOT be re-ingested as fresh
-/// global intent (Model.md invariant 11 — its truth is the shared Loro doc).
+/// page and its shared descendants), which is ingested only through its
+/// mount's Base gate into the shared doc, never as fresh global intent.
 /// True when the page block IS the mount, or any block carries the mount role
 /// or a `shared-tree-id` stamp.
 fn is_shared_subtree_projection(document: &Block, blocks: &[Block]) -> bool {

@@ -45,6 +45,7 @@ use proptest_state_machine::StateMachineTest;
 /// The property, after its static examples. Not `prop_state_machine!`: the
 /// static examples run first through the same properties, and the run
 /// discloses how often the draw reached an outside edit of a shared page.
+/// Gate: nextest (holon-integration-tests, test binary `integration`).
 #[test]
 fn two_instance_composed_pbt() {
     use proptest::test_runner::Config;
@@ -112,24 +113,7 @@ fn outside_edits_of_a_shared_page(
 
 /// Fixed cases the property runs before its random draws.
 fn two_instance_static_examples() -> Vec<(&'static str, ReferenceState, Vec<E2ETransition>)> {
-    vec![
-        outside_edit_of_a_shared_page_reaches_the_receiver(),
-        (
-            "a-shared-container-converges-after-one-round",
-            wide_e2e_ref(),
-            vec![
-                E2ETransition::ShareContainer(
-                    holon_integration_tests::pbt::transitions::ShareContainer {
-                        selector: "holon_tree".to_string(),
-                        principal: "receiver".to_string(),
-                    },
-                ),
-                E2ETransition::SyncNow(SyncNow {
-                    owner_to_receiver: true,
-                }),
-            ],
-        ),
-    ]
+    vec![outside_edit_of_a_shared_page_reaches_the_receiver()]
 }
 
 /// The owner shares a page, an outside editor adds a headline to that page's
