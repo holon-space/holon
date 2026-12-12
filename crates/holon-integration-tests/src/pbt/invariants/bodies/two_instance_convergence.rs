@@ -24,12 +24,20 @@
 //! 3. **CRDT.** The two documents reach the same state under a pairwise
 //!    fork-and-sync fixed point.
 //!
+//! ## Page-share text, against the model
+//! A page share syncs live, so after every settled step each block of a page
+//! share the receiver holds carries the MODEL's text, an outside edit of the
+//! owner's page file included. Judged against the model, not the owner: an
+//! owner that never ingested the edit converges with its receiver and still
+//! lost it.
+//!
 //! ## The unshared branch has teeth too
 //! With nothing shared, the receiver must hold NO owner-exclusive block — the
 //! Inc0 negative. That branch is only meaningful beside the executed-witness
 //! (`SyncRoundWitness`) proving `sync_once` ran and consulted the transport, so
 //! this body demands a witness and FAILS on a vacuous zero-round claim.
 
+use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutReceiverBackend;
 use holon_pbt_core::capabilities::SutTwoInstance;
@@ -46,7 +54,7 @@ impl InvTwoInstanceConvergence {
 #[allow(async_fn_in_trait)]
 impl<R, S> Invariant<R, S> for InvTwoInstanceConvergence
 where
-    R: RefSharedView,
+    R: RefSharedView + RefBlockTree,
     S: SutReceiverBackend + SutTwoInstance,
 {
     fn id(&self) -> InvariantId {
@@ -54,6 +62,9 @@ where
     }
 
     async fn check(&self, ref_: &R, sut: &S) -> InvariantResult {
+        if let Some(lag) = page_share_text_off_model(ref_, sut).await {
+            return InvariantResult::Fail(format!("[inv-two-instance-convergence] {lag}"));
+        }
         let receiver = sut.receiver_block_ids().await;
         let boot = sut.receiver_boot_block_ids().await;
         let witness = sut.sync_witness().await;
@@ -171,4 +182,35 @@ where
             _ => InvariantResult::Ok,
         }
     }
+}
+
+/// The first block of a page share the receiver holds whose receiver text is
+/// not the model's.
+async fn page_share_text_off_model<R, S>(ref_: &R, sut: &S) -> Option<String>
+where
+    R: RefSharedView + RefBlockTree,
+    S: SutReceiverBackend,
+{
+    let members = super::share_mount_carries_page_identity::held_page_share_members(ref_);
+    if members.is_empty() {
+        return None;
+    }
+    let rows = sut.receiver_block_raw_snapshot().await;
+    members.iter().find_map(|id| {
+        let want = ref_.block_content(id).unwrap_or_else(|| {
+            panic!("the model puts {id} in a page share but holds no such block")
+        });
+        match rows.iter().find(|b| &b.id == id) {
+            None => Some(format!(
+                "the receiver lacks {id}, which the model puts in a page share it holds, with \
+                 text {want:?}"
+            )),
+            Some(row) if row.content != want => Some(format!(
+                "the receiver's {id} reads {:?}, the model's {want:?}: an edit of the shared \
+                 page did not reach the peer",
+                row.content
+            )),
+            Some(_) => None,
+        }
+    })
 }

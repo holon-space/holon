@@ -90,6 +90,7 @@ use crate::pbt::transitions::DeletePlacedRoot;
 use crate::pbt::transitions::DeletePlacementParent;
 use crate::pbt::transitions::DeletePlacementRecord;
 use crate::pbt::transitions::E2ETransition;
+use crate::pbt::transitions::ExternalLineEdit;
 use crate::pbt::transitions::JoinPlacedRoot;
 use crate::pbt::transitions::MovePlacedRoot;
 use crate::pbt::transitions::Nothing;
@@ -1344,6 +1345,10 @@ impl ReferenceStateMachine for TwoInstanceMachine {
         offer!(JoinPlacedRoot);
         offer!(DeletePlacementParent);
         offer!(DeletePlacementRecord);
+        // An outside save of an org file, the shared page's included: the
+        // owner ingests it and the next round carries it to the receiver.
+        // Drawn only under `HOLON_PBT_WRITEBACK_FAULTS=1`.
+        offer!(ExternalLineEdit);
         // `Nothing` has no preconditions, so `arms` is never empty and the
         // Union below cannot panic on a state where everything else is gated.
         offer!(Nothing);
@@ -1448,6 +1453,9 @@ impl ComposedSlice for TwoInstanceE2E {
         // floor, so a settled pair costs one poll.
         converge_handle(handle.owner(), CONVERGE_BUDGET).await;
         converge_handle(handle.receiver(), CONVERGE_BUDGET).await;
+        // A page share syncs live, not by `SyncNow`: an owner edit of a
+        // shared page reaches the receiver only once the share workers idle.
+        handle.settle_shares().await;
     }
 
     fn owed_probe(

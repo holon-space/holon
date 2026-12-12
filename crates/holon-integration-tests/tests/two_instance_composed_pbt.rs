@@ -41,18 +41,139 @@ use holon_pbt_core::capabilities::SutTwoInstance;
 use holon_pbt_core::capabilities::SyncRoundWitness;
 use holon_pbt_core::capabilities::SyncTransportKind;
 use proptest_state_machine::StateMachineTest;
-use proptest_state_machine::prop_state_machine;
 
-prop_state_machine! {
-    #![proptest_config(proptest::test_runner::Config {
-        // Bounded: each case boots TWO full_headless sessions.
-        cases: holon_integration_tests::pbt::composed::case_budget::composed_cases("two_instance_composed_pbt", "PROPTEST_CASES", 3, 8),
+/// The property, after its static examples. Not `prop_state_machine!`: the
+/// static examples run first through the same properties, and the run
+/// discloses how often the draw reached an outside edit of a shared page.
+#[test]
+fn two_instance_composed_pbt() {
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestRunner;
+
+    // Bounded: each case boots TWO full_headless sessions.
+    let cases = holon_integration_tests::pbt::composed::case_budget::composed_cases(
+        "two_instance_composed_pbt",
+        "PROPTEST_CASES",
+        3,
+        8,
+    );
+    let mut config = proptest::test_runner::contextualize_config(Config {
+        cases,
         max_shrink_iters: 50,
         failure_persistence: None,
-        .. proptest::test_runner::Config::default()
-    })]
-    #[test]
-    fn two_instance_composed_pbt(sequential 1..8 => ComposedSut<TwoInstanceE2E>);
+        ..Config::default()
+    });
+    config.test_name = Some(concat!(module_path!(), "::two_instance_composed_pbt"));
+    config.source_file = Some(file!());
+
+    for (name, initial_state, transitions) in two_instance_static_examples() {
+        eprintln!("[static example] running {name}");
+        Sut::test_sequential(config.clone(), initial_state, transitions, None);
+    }
+
+    let reach = std::sync::atomic::AtomicUsize::new(0);
+    let strategy = Machine::sequential_strategy(1..8);
+    let mut runner = TestRunner::new(config.clone());
+    let result = runner.run(&strategy, |(initial_state, transitions, seen_counter)| {
+        reach.fetch_add(
+            outside_edits_of_a_shared_page(&initial_state, &transitions),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Sut::test_sequential(config.clone(), initial_state, transitions, seen_counter);
+        Ok(())
+    });
+    eprintln!(
+        "[reach] ExternalLineEdit on a shared page: {} drawn step(s) over {cases} case(s)",
+        reach.into_inner()
+    );
+    if let Err(e) = result {
+        panic!("{e}\n{runner}");
+    }
+}
+
+/// Drawn `ExternalLineEdit` steps whose document is a page the model shares
+/// at that step.
+fn outside_edits_of_a_shared_page(
+    initial: &ReferenceState,
+    transitions: &[E2ETransition],
+) -> usize {
+    let mut state = initial.clone();
+    let mut count = 0;
+    for t in transitions {
+        if let E2ETransition::ExternalLineEdit(edit) = t
+            && state.page_shares().contains_key(&edit.doc)
+        {
+            count += 1;
+        }
+        state = Machine::apply(state, t);
+    }
+    count
+}
+
+/// Fixed cases the property runs before its random draws.
+fn two_instance_static_examples() -> Vec<(&'static str, ReferenceState, Vec<E2ETransition>)> {
+    vec![outside_edit_of_a_shared_page_reaches_the_receiver()]
+}
+
+/// The owner shares a page, an outside editor adds a headline to that page's
+/// file, a round runs, the editor changes the headline's text, and a second
+/// round runs: after each round the receiver must read the model's text.
+fn outside_edit_of_a_shared_page_reaches_the_receiver()
+-> (&'static str, ReferenceState, Vec<E2ETransition>) {
+    use holon_integration_tests::pbt::transitions::ExternalLineEdit;
+    use holon_pbt_core::TransitionRef;
+    use holon_pbt_core::types::ExternalFileEdit;
+
+    let initial = wide_e2e_ref();
+    let page = initial
+        .shareable_pages()
+        .into_iter()
+        .next()
+        .expect("the booted owner holds a user page to share");
+    let round = || {
+        E2ETransition::SyncNow(SyncNow {
+            owner_to_receiver: true,
+        })
+    };
+    let added = vec![
+        E2ETransition::SharePage(SharePage { page: page.clone() }),
+        E2ETransition::ExternalLineEdit(ExternalLineEdit {
+            doc: page.clone(),
+            edit: ExternalFileEdit::AddIdlessHeadline {
+                title: "outside".to_string(),
+            },
+        }),
+        round(),
+    ];
+    let state = added.iter().fold(initial.clone(), Machine::apply);
+    let blocks = &state.domain.block_state;
+    let [block] = blocks
+        .block_documents
+        .iter()
+        .filter(|(id, doc)| **doc == page && blocks.blocks[*id].content == "outside")
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("the model holds exactly one `outside` headline in the shared page");
+    let edit = ExternalLineEdit {
+        doc: page.clone(),
+        edit: ExternalFileEdit::EditLine {
+            block,
+            text: "outside edited".to_string(),
+            disk_text: "outside".to_string(),
+        },
+    };
+    assert!(
+        edit.preconditions(&state).is_good(),
+        "the added headline is a line the outside editor can edit: {edit:?}"
+    );
+    let mut transitions = added;
+    transitions.extend([E2ETransition::ExternalLineEdit(edit), round()]);
+    (
+        "outside-edit-of-a-shared-page-reaches-the-receiver",
+        initial,
+        transitions,
+    )
 }
 
 /// The executed-witness, in the vocabulary of whichever wire ran. Every

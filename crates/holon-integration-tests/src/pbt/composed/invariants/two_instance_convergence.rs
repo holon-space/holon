@@ -1,11 +1,12 @@
 //! `inv-two-instance-convergence` wired into the composed catalog.
 //!
-//! `Needs SutReceiverBackend + SutTwoInstance + RefSharedView`. Only the
-//! two-instance slice supplies the SUT caps, so this deselects (disclosed) on
-//! every single-instance draw — including the keystone — and cannot false-RED
-//! it.
+//! `Needs SutReceiverBackend + SutTwoInstance + RefSharedView + RefBlockTree`.
+//! Only the two-instance slice supplies the SUT caps, so this deselects
+//! (disclosed) on every single-instance draw — including the keystone — and
+//! cannot false-RED it.
 
 use holon_pbt_core::RunMode;
+use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutReceiverBackend;
 use holon_pbt_core::capabilities::SutTwoInstance;
@@ -28,7 +29,10 @@ pub fn wire() -> Box<dyn CapInvariant> {
                 CapId::of::<dyn SutTwoInstance>(),
             ],
             sut_absent: Vec::new(),
-            ref_present: vec![CapId::of::<dyn RefSharedView>()],
+            ref_present: vec![
+                CapId::of::<dyn RefSharedView>(),
+                CapId::of::<dyn RefBlockTree>(),
+            ],
         },
         Attribution::at(Layer::StoreCrdt, file!()),
     ))
