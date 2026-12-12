@@ -212,6 +212,7 @@ impl BlockQuerySource for TursoBlockQuerySource {
     }
 }
 
+// arch-gap: PN-DI-READS
 /// Register `Arc<dyn BlockQuerySource>` backed by Turso's CDC mirrors.
 ///
 /// This is the Turso arm of the Phase-9 resolution rule (the `LoroMemory` arm

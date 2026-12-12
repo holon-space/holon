@@ -968,6 +968,7 @@ impl DocumentManager for LiveDocumentManager {
 pub struct OrgModeModule;
 
 impl Module for OrgModeModule {
+    // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         use tracing::error;
         use tracing::info;

@@ -31,6 +31,7 @@ use holon_frontend::reactive::RenderInterpreterInjectorExt;
 use holon_frontend::reactive::make_interpret_fn;
 use holon_frontend::render_services::register_render_services;
 
+// arch-gap: PN-DI-READS
 /// Register the block-query (Turso-free) `FrontendSession` + `ReactiveEngine`
 /// stack into `injector`.
 ///

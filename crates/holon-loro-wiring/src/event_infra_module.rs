@@ -79,6 +79,7 @@ use holon_api::live_data::BlockFeed;
 pub struct EventInfraModule;
 
 impl Module for EventInfraModule {
+    // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         injector.provide::<QueryableCache<Block>>(Provider::root_async(|r| async move {
             Shared::new(holon::di::create_queryable_cache_async(&r).await)

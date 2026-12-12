@@ -1,0 +1,20 @@
+# Architecture gaps: places where the code does not yet follow its target design.
+# A line `// arch-gap: <id>` marks each item that must change; scripts/flow-checks/arch-gaps.py checks
+# that a lane which touches a marked item says in its summary whether it applied the target design.
+# query.pattern is a Rust regex (jj file search); its matches outside marked items are reported, never failed.
+- id: PN-SUPERVISOR
+  target:
+    doc: docs/Architecture/Integrations.md
+    section: The integration supervisor as a Petri subnet
+  card: 1339
+  query:
+    pattern: record_status|ConditionKind::Integration|refusals|no_route
+    paths: [crates/holon-app/src/mcp_integrations.rs, crates/holon-connections/src]
+- id: PN-DI-READS
+  target:
+    doc: docs/Design/DI-as-PetriNet.md
+    section: Current choice and next questions
+  card: 81
+  query:
+    pattern: '\.provide::<|\.provide\('
+    paths: [crates]

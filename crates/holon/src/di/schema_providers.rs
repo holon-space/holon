@@ -195,6 +195,7 @@ async fn run_schema_module(
 // Provider registration
 // ---------------------------------------------------------------------------
 
+// arch-gap: PN-DI-READS
 /// Register all core schema providers on the injector.
 ///
 /// After calling this, `injector.resolve_all_eager().await` will create all

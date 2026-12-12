@@ -101,6 +101,7 @@ impl LoroConfig {
 pub struct LoroModule;
 
 impl Module for LoroModule {
+    // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         info!("[LoroModule] register_services called");
 
@@ -649,6 +650,7 @@ fn disclose_legacy_key_files(
     }
 }
 
+// arch-gap: PN-DI-READS
 #[cfg(all(
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))

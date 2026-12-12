@@ -2733,6 +2733,7 @@ impl Drop for RebuildRunning<'_> {
 pub struct OperationModule;
 
 impl Module for OperationModule {
+    // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         injector.provide::<OperationDispatcher>(Provider::root_async(|r| async move {
             let providers = r

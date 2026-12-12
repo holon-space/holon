@@ -829,6 +829,7 @@ async fn resolve_format_registry(resolver: &Injector) -> Arc<holon_core::FormatR
     )
 }
 
+// arch-gap: PN-DI-READS
 /// Register the backend-blind file-sync core: FileSystem/FileChangeSource
 /// port defaults, the ready/idle signals, OrgRenderer, and the
 /// [`FileSyncStarted`] marker whose resolution spawns the controller over

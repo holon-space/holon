@@ -46,6 +46,7 @@ use tracing::warn;
 use crate::integration_projection::IntegrationStatus;
 use crate::integrations_settings::IntegrationsSettingsVm;
 
+// arch-gap: PN-SUPERVISOR
 /// Record `name`'s boot outcome in the `integration_state` mirror, so the
 /// left-sidebar Integrations section shows an enabled-but-broken integration as
 /// broken rather than as healthy.
@@ -91,6 +92,7 @@ pub(crate) fn status_for_sync_health(
     }
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Follow one connected integration's sync health for the life of the SESSION,
 /// writing the status its batches actually justify.
 ///
@@ -170,6 +172,7 @@ fn spawn_disclose_signal_loss(
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Follow one connected integration's transport for the life of the SESSION,
 /// recording and disclosing the bound that ends a leg.
 ///
@@ -256,6 +259,7 @@ fn boot_cause(error: &anyhow::Error) -> String {
     }
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that `name` could not be connected at boot. Without this the
 /// failure is log-only and every page backed by the integration's `cc_*`
 /// tables renders blank as if the remote had no data.
@@ -269,6 +273,7 @@ fn disclose_connect_failure(name: &str, error: &anyhow::Error, bus: &ConditionBu
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that `name`'s config was refused, so the connection does not run.
 ///
 /// Same condition as a file the directory scan refuses
@@ -295,6 +300,7 @@ fn disclose_unusable_config(
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that `name` connected but came up without part of what its peer
 /// publishes.
 ///
@@ -315,6 +321,7 @@ fn disclose_discovery_incomplete(name: &str, error: &str, bus: &ConditionBus) {
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that `name`'s peer pushed more resource-change signals than one
 /// connection may hold.
 ///
@@ -337,6 +344,7 @@ fn disclose_signals_collapsed(name: &str, reason: &str, bus: &ConditionBus) {
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that a bound ended `name`'s transport, so it serves nothing for
 /// the rest of the session.
 ///
@@ -357,6 +365,7 @@ fn disclose_connection_ended(name: &str, reason: &str, bus: &ConditionBus) {
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that `name` is connectable but waiting on an OAuth grant — same
 /// blank-page consequence as a failed connect, different remedy.
 fn disclose_needs_auth(name: &str, auth_url: &str, bus: &ConditionBus) {
@@ -392,6 +401,7 @@ where
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that an installed sidecar was ignored in favour of the bundled
 /// one. The integration works, so nothing else in the boot path would ever say
 /// that the file on disk is not what is running.
@@ -407,6 +417,7 @@ fn disclose_superseded_sidecar(s: &SupersededSidecar, bus: &ConditionBus) {
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Disclose that an installed sidecar produced no provider at all. Its pages
 /// render blank exactly like a failed connect, but nothing else in the boot
 /// path would say why — the file is present, so from the user's side it looks
@@ -489,6 +500,7 @@ fn log_inert_integration(i: &InertIntegration) {
     );
 }
 
+// arch-gap: PN-SUPERVISOR
 fn disclose_inert_integration(i: &InertIntegration, bus: &ConditionBus) {
     bus.emit(Condition {
         subject: i.provider.clone(),
@@ -499,6 +511,7 @@ fn disclose_inert_integration(i: &InertIntegration, bus: &ConditionBus) {
     });
 }
 
+// arch-gap: PN-SUPERVISOR
 /// An enabled integration whose sidecar declares a datatype its home cannot
 /// carry. Refused as ONE unit at load: syncing the entities that pass would be
 /// a silent subset, and nothing of it is built, so there is nothing to undo.
@@ -522,6 +535,7 @@ impl RefusedIntegration {
     }
 }
 
+// arch-gap: PN-SUPERVISOR
 /// Admit every enabled sidecar's datatypes; a refused integration leaves
 /// `configs`, so nothing connects, builds or registers for it.
 ///
@@ -548,6 +562,7 @@ fn refuse_inadmissible(
     Ok(refused)
 }
 
+// arch-gap: PN-SUPERVISOR
 fn disclose_refused_integration(r: &RefusedIntegration, bus: &ConditionBus) {
     bus.emit(Condition {
         subject: r.provider.clone(),
@@ -610,6 +625,7 @@ pub struct IntegrationSupervisor {
     connected: Mutex<Vec<Arc<McpIntegration>>>,
 }
 
+// arch-gap: PN-SUPERVISOR
 impl IntegrationSupervisor {
     /// Disclose what the integrations directory enabled, record every
     /// integration's first status, and spawn one connect task per integration.
@@ -1211,6 +1227,7 @@ impl McpIntegrationsModule {
 }
 
 impl Module for McpIntegrationsModule {
+    // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
         let (store, loaded, refused) = self.loaded.as_ref().map_err(|msg| {
             fluxdi::Error::module_lifecycle_failed("McpIntegrationsModule", "configure", msg)

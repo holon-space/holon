@@ -19,6 +19,7 @@ use crate::reactive::ReactiveEngine;
 use crate::reactive::RenderInterpreterFn;
 use crate::render_interpreter::RenderInterpreter;
 
+// arch-gap: PN-DI-READS
 /// Register the render stack: `BuilderServicesSlot` (OnceLock that breaks the
 /// engine↔interpreter cycle, populated by the platform shell after resolving
 /// the engine), the shared shadow interpreter (built ONCE here), and the

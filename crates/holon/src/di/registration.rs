@@ -636,6 +636,7 @@ fn follow_operation_catalog(
     );
 }
 
+// arch-gap: PN-DI-READS
 /// Register core services with a pre-created TursoBackend and DbHandle.
 pub fn register_core_services_with_backend(
     injector: &Injector,

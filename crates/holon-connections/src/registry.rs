@@ -168,6 +168,7 @@ impl ConfiguredRemoteLists {
             .join(", ")
     }
 
+    // arch-gap: PN-SUPERVISOR
     /// No connection serves this dispatch. The refusals are named because the
     /// usual reason a connection is missing is that its sidecar was rejected,
     /// and "none configured" without them reads as "nothing was written".

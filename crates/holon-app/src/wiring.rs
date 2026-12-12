@@ -72,6 +72,7 @@ pub trait FrontendInjectorExt {
 }
 
 impl FrontendInjectorExt for Injector {
+    // arch-gap: PN-DI-READS
     fn add_frontend(
         &self,
         holon_config: HolonConfig,
