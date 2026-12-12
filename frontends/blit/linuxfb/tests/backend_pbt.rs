@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use blit::LogicalRect;
+use blit::ScratchBuffer;
 use blit_cpu::Pixel;
 use blit_gui::blur::BackdropBlur;
 use blit_gui::color::Color;
@@ -19,7 +20,13 @@ use blit_gui::style::Fill;
 use blit_gui::style::GradientStop;
 use blit_gui::style::LinearGradient;
 use blit_gui::text::FrameText;
+use blit_gui::text::HorizontalAlign;
+use blit_gui::text::TextOptions;
+use blit_gui::text::TextOverflow;
+use blit_gui::text::TextRequest;
 use blit_gui::text::TextStyle;
+use blit_gui::text::TextSystem;
+use blit_gui::text::TextWrap;
 use blit_linuxfb::EinkCtx;
 use blit_linuxfb::FbGeometry;
 use blit_linuxfb::FontdueText;
@@ -208,11 +215,14 @@ fn context<P: Pixel>(path: &Path, geometry: FbGeometry) -> EinkCtx<blit_linuxfb:
         .expect("map the fake framebuffer")
         .into_buffer::<P>()
         .expect("a buffer of the panel's depth");
-    // Parsing the font is most of a case's time, so it is parsed once.
+    EinkCtx::new(buffer, Box::new(text_system()))
+}
+
+/// Parsing the font is most of a case's time, so it is parsed once.
+fn text_system() -> FontdueText {
     static TEXT: OnceLock<FontdueText> = OnceLock::new();
-    let text =
-        TEXT.get_or_init(|| FontdueText::open(&font(), &font()).expect("load the test font"));
-    EinkCtx::new(buffer, Box::new(text.clone()))
+    TEXT.get_or_init(|| FontdueText::open(&font(), &font()).expect("load the test font"))
+        .clone()
 }
 
 fn rect(cell: &Cell) -> LogicalRect {
@@ -554,4 +564,149 @@ proptest! {
             }
         }
     }
+}
+
+/// A text to lay out and the box it is laid out in.
+#[derive(Clone, Debug)]
+struct Layout {
+    text: String,
+    size: f32,
+    area: LogicalRect,
+    options: TextOptions,
+}
+
+/// Empty, spaces only, one long word, words and lines of printable text.
+fn layout_text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        " {1,12}",
+        "[a-zA-Z]{8,60}",
+        "[a-z]{1,12}( {1,3}[a-z]{1,12}){0,10}",
+        "[ -~\n\u{c0}-\u{ff}]{0,80}",
+    ]
+}
+
+fn layout() -> impl Strategy<Value = Layout> {
+    (
+        layout_text(),
+        6.0f32..48.0,
+        (0.0f32..64.0, 1.0f32..480.0),
+        prop_oneof![
+            Just(TextWrap::None),
+            Just(TextWrap::Word),
+            Just(TextWrap::Character)
+        ],
+        prop_oneof![Just(TextOverflow::Clip), Just(TextOverflow::Ellipsis)],
+        prop_oneof![
+            Just(HorizontalAlign::Left),
+            Just(HorizontalAlign::Center),
+            Just(HorizontalAlign::Right)
+        ],
+        prop::option::of(1u16..6),
+    )
+        .prop_map(
+            |(text, size, (x, width), wrap, overflow, align, max_lines)| Layout {
+                text,
+                size,
+                area: LogicalRect::new(x, 0.0, width, 4096.0),
+                options: TextOptions::new()
+                    .wrap(wrap)
+                    .overflow(overflow)
+                    .horizontal_align(align)
+                    .max_lines(max_lines),
+            },
+        )
+}
+
+/// How far a glyph's ink may lie outside its pen box: rounding the pen to a
+/// whole pixel and flooring the ink's left edge move it by less than 1.5 px,
+/// and the test font's side bearings (the left bearing of `j`) stay below a
+/// tenth of the font size.
+fn ink_slack(size: f32) -> f32 {
+    1.5 + 0.1 * size
+}
+
+/// Every glyph's ink lies inside the width of the box. Two layouts are exempt:
+/// `TextWrap::None` with `TextOverflow::Clip` lays a line out at full length
+/// and leaves the cut to the renderer, and a glyph wider than the whole width
+/// stands alone on its line.
+fn glyphs_stay_inside_the_width(layout: &Layout) -> Result<(), TestCaseError> {
+    if layout.options.wrap == TextWrap::None && layout.options.overflow == TextOverflow::Clip {
+        return Ok(());
+    }
+    let mut text = text_system();
+    let run = text.text_run(&layout.text, TextStyle::new().size(layout.size));
+    let scratch = ScratchBuffer::default();
+    let glyphs = text.resolve(
+        layout.area,
+        &TextRequest::new(run).options(layout.options),
+        1.0,
+        &scratch,
+    );
+    let inks: Vec<(i32, f32, f32)> = glyphs
+        .iter()
+        .map(|glyph| {
+            let metrics = text.rasterize(glyph.key).metrics;
+            let left = (glyph.origin.x + i32::from(metrics.left)) as f32;
+            (glyph.origin.y, left, left + f32::from(metrics.width))
+        })
+        .collect();
+    let lo = layout.area.x - ink_slack(layout.size);
+    let hi = layout.area.x + layout.area.width + ink_slack(layout.size);
+    for &(baseline, left, right) in &inks {
+        let alone = inks.iter().filter(|ink| ink.0 == baseline).count() == 1;
+        prop_assert!(
+            alone || (lo <= left && right <= hi),
+            "ink {}..{} on baseline {} outside {}..{}",
+            left,
+            right,
+            baseline,
+            lo,
+            hi
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn laid_out_text_stays_inside_the_wrap_width() {
+    let fixed = [
+        ("", 16.0, 100.0, TextWrap::Word),
+        ("     ", 16.0, 10.0, TextWrap::Word),
+        (
+            "Supercalifragilisticexpialidocious",
+            24.0,
+            60.0,
+            TextWrap::Word,
+        ),
+        (
+            "Supercalifragilisticexpialidocious",
+            24.0,
+            60.0,
+            TextWrap::Character,
+        ),
+        (
+            "the quick brown fox jumps over the lazy dog",
+            16.0,
+            90.0,
+            TextWrap::Word,
+        ),
+        ("W", 40.0, 4.0, TextWrap::Character),
+    ];
+    for (text, size, width, wrap) in fixed {
+        let layout = Layout {
+            text: text.to_owned(),
+            size,
+            area: LogicalRect::new(0.0, 0.0, width, 4096.0),
+            options: TextOptions::new().wrap(wrap),
+        };
+        glyphs_stay_inside_the_width(&layout).unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 512,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&layout(), |layout| glyphs_stay_inside_the_width(&layout))
+    .unwrap();
 }

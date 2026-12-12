@@ -1,4 +1,4 @@
-//! evdev touch input: one finger, mapped to screen pixels.
+//! evdev touch input: multi-touch slots, mapped to screen pixels.
 use std::collections::VecDeque;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -13,15 +13,15 @@ use blit::input::TouchPhase;
 
 use crate::Error;
 
-const EV_SYN: u16 = 0x00;
-const EV_ABS: u16 = 0x03;
-const SYN_REPORT: u16 = 0x00;
-const ABS_MT_SLOT: u16 = 0x2f;
-const ABS_MT_POSITION_X: u16 = 0x35;
-const ABS_MT_POSITION_Y: u16 = 0x36;
-const ABS_MT_TRACKING_ID: u16 = 0x39;
-const ABS_X: u16 = 0x00;
-const ABS_Y: u16 = 0x01;
+pub const EV_SYN: u16 = 0x00;
+pub const EV_ABS: u16 = 0x03;
+pub const SYN_REPORT: u16 = 0x00;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -57,17 +57,8 @@ pub struct TouchCalibration {
 pub struct TouchInput {
     path: PathBuf,
     file: File,
-    cal: TouchCalibration,
-    min_x: f32,
-    max_x: f32,
-    min_y: f32,
-    max_y: f32,
-    slot: usize,
-    tracking_id: i32,
-    down: bool,
-    dirty: bool,
-    raw_x: i32,
-    raw_y: i32,
+    cal: Calibration,
+    slots: Slots,
     queue: VecDeque<Input<f32>>,
 }
 
@@ -87,20 +78,18 @@ impl TouchInput {
         if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1 as libc::c_int) } < 0 {
             return Err(Error::os(path, "grab"));
         }
+        let slots = Slots::new(slot_count(file.as_raw_fd()));
         Ok(Self {
             path: path.to_path_buf(),
             file,
-            cal,
-            min_x: abs_x.minimum as f32,
-            max_x: abs_x.maximum as f32,
-            min_y: abs_y.minimum as f32,
-            max_y: abs_y.maximum as f32,
-            slot: 0,
-            tracking_id: -1,
-            down: false,
-            dirty: false,
-            raw_x: 0,
-            raw_y: 0,
+            cal: Calibration {
+                screen: cal,
+                min_x: abs_x.minimum as f32,
+                max_x: abs_x.maximum as f32,
+                min_y: abs_y.minimum as f32,
+                max_y: abs_y.maximum as f32,
+            },
+            slots,
             queue: VecDeque::new(),
         })
     }
@@ -158,107 +147,249 @@ impl TouchInput {
             .file
             .read(&mut buf)
             .map_err(|e| Error::io(&self.path, "read", e))?;
-        let count = n / std::mem::size_of::<InputEvent>();
-
-        for i in 0..count {
-            let start = i * std::mem::size_of::<InputEvent>();
-            // safety: InputEvent is plain old data and slice has exact size
-            let ev: InputEvent = unsafe { std::ptr::read_unaligned(buf[start..].as_ptr().cast()) };
-            match (ev.kind, ev.code) {
-                (EV_ABS, ABS_MT_SLOT) => self.slot = ev.value.max(0) as usize,
-                (EV_ABS, ABS_MT_TRACKING_ID) if self.slot == 0 => {
-                    self.tracking_id = ev.value;
-                    self.dirty = true;
+        let (chunks, _) = buf[..n].as_chunks::<{ std::mem::size_of::<InputEvent>() }>();
+        let events: Vec<Event> = chunks
+            .iter()
+            .map(|chunk| {
+                // safety: InputEvent is plain old data and the chunk has its
+                // exact size
+                let ev: InputEvent = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast()) };
+                Event {
+                    kind: ev.kind,
+                    code: ev.code,
+                    value: ev.value,
                 }
-                (EV_ABS, ABS_MT_POSITION_X | ABS_X) if self.slot == 0 => {
-                    self.raw_x = ev.value;
-                    self.dirty = true;
-                }
-                (EV_ABS, ABS_MT_POSITION_Y | ABS_Y) if self.slot == 0 => {
-                    self.raw_y = ev.value;
-                    self.dirty = true;
-                }
-                (EV_SYN, SYN_REPORT) if self.dirty => {
-                    self.dirty = false;
-                    let position = self.map_point(self.raw_x, self.raw_y);
-                    if self.tracking_id >= 0 {
-                        let phase = if self.down {
-                            TouchPhase::Move
-                        } else {
-                            TouchPhase::Down
-                        };
-                        self.down = true;
-                        let ev = Input::Touch {
-                            id: 0,
-                            position,
-                            phase,
-                        };
-                        // coalesce consecutive move events so slow e-ink
-                        // refreshes never lag behind
-                        if phase == TouchPhase::Move
-                            && matches!(
-                                self.queue.back(),
-                                Some(Input::Touch {
-                                    phase: TouchPhase::Move,
-                                    ..
-                                })
-                            )
-                        {
-                            *self.queue.back_mut().unwrap() = ev;
-                        } else {
-                            self.queue.push_back(ev);
-                        }
-                    } else if self.down {
-                        self.down = false;
-                        self.queue.push_back(Input::Touch {
-                            id: 0,
-                            position,
-                            phase: TouchPhase::Up,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
+            })
+            .collect();
+        let decoded = inputs(&events, &mut self.slots, &self.cal)
+            .map_err(|e| Error::device(&self.path, e.to_string()))?;
+        self.queue.extend(decoded);
         Ok(self.queue.pop_front())
-    }
-
-    fn map_point(&self, rx: i32, ry: i32) -> Point<f32> {
-        let mut nx = ((rx as f32 - self.min_x) / (self.max_x - self.min_x)).clamp(0.0, 1.0);
-        let mut ny = ((ry as f32 - self.min_y) / (self.max_y - self.min_y)).clamp(0.0, 1.0);
-        if self.cal.swap_axes {
-            std::mem::swap(&mut nx, &mut ny);
-        }
-        if self.cal.mirror_x {
-            nx = 1.0 - nx;
-        }
-        if self.cal.mirror_y {
-            ny = 1.0 - ny;
-        }
-        Point::new(nx * self.cal.width, ny * self.cal.height)
     }
 }
 
-fn probe_abs_axes(fd: libc::c_int) -> Option<(InputAbsInfo, InputAbsInfo)> {
+/// One evdev event without its timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+/// The raw axis ranges of a device and where they land on the screen.
+#[derive(Clone, Copy, Debug)]
+pub struct Calibration {
+    pub screen: TouchCalibration,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+impl Calibration {
+    fn map_point(&self, rx: i32, ry: i32) -> Point<f32> {
+        let mut nx = ((rx as f32 - self.min_x) / (self.max_x - self.min_x)).clamp(0.0, 1.0);
+        let mut ny = ((ry as f32 - self.min_y) / (self.max_y - self.min_y)).clamp(0.0, 1.0);
+        if self.screen.swap_axes {
+            std::mem::swap(&mut nx, &mut ny);
+        }
+        if self.screen.mirror_x {
+            nx = 1.0 - nx;
+        }
+        if self.screen.mirror_y {
+            ny = 1.0 - ny;
+        }
+        Point::new(nx * self.screen.width, ny * self.screen.height)
+    }
+}
+
+/// The contacts a device tracks between frames, one per multi-touch slot.
+pub struct Slots {
+    current: usize,
+    contacts: Vec<Contact>,
+}
+
+#[derive(Clone, Copy)]
+struct Contact {
+    tracking_id: i32,
+    down: bool,
+    dirty: bool,
+    raw_x: i32,
+    raw_y: i32,
+}
+
+impl Slots {
+    /// No contact down, in a device of `capacity` slots.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "a touch device has at least one slot");
+        let up = Contact {
+            tracking_id: -1,
+            down: false,
+            dirty: false,
+            raw_x: 0,
+            raw_y: 0,
+        };
+        Self {
+            current: 0,
+            contacts: vec![up; capacity],
+        }
+    }
+}
+
+/// An `ABS_MT_SLOT` event named a slot the device does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotOutOfRange {
+    pub slot: i32,
+    pub capacity: usize,
+}
+
+impl std::fmt::Display for SlotOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "touch slot {} outside the {} slots of the device",
+            self.slot, self.capacity
+        )
+    }
+}
+
+impl std::error::Error for SlotOutOfRange {}
+
+/// The touches of `events` in kernel order: at each `SYN_REPORT` one
+/// `Input::Touch` per slot that changed in that frame.
+pub fn decode(
+    events: &[Event],
+    slots: &mut Slots,
+    cal: &Calibration,
+) -> Result<Vec<Input<f32>>, SlotOutOfRange> {
+    let mut out = Vec::new();
+    for ev in events {
+        match (ev.kind, ev.code) {
+            (EV_ABS, ABS_MT_SLOT) => {
+                let capacity = slots.contacts.len();
+                slots.current = match usize::try_from(ev.value) {
+                    Ok(slot) if slot < capacity => slot,
+                    _ => {
+                        return Err(SlotOutOfRange {
+                            slot: ev.value,
+                            capacity,
+                        });
+                    }
+                };
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                let contact = &mut slots.contacts[slots.current];
+                contact.tracking_id = ev.value;
+                contact.dirty = true;
+            }
+            (EV_ABS, ABS_MT_POSITION_X) => {
+                let contact = &mut slots.contacts[slots.current];
+                contact.raw_x = ev.value;
+                contact.dirty = true;
+            }
+            (EV_ABS, ABS_MT_POSITION_Y) => {
+                let contact = &mut slots.contacts[slots.current];
+                contact.raw_y = ev.value;
+                contact.dirty = true;
+            }
+            (EV_ABS, ABS_X) => {
+                slots.contacts[0].raw_x = ev.value;
+                slots.contacts[0].dirty = true;
+            }
+            (EV_ABS, ABS_Y) => {
+                slots.contacts[0].raw_y = ev.value;
+                slots.contacts[0].dirty = true;
+            }
+            (EV_SYN, SYN_REPORT) => {
+                for (id, contact) in slots.contacts.iter_mut().enumerate() {
+                    if !contact.dirty {
+                        continue;
+                    }
+                    contact.dirty = false;
+                    let position = cal.map_point(contact.raw_x, contact.raw_y);
+                    let phase = match (contact.tracking_id >= 0, contact.down) {
+                        (true, false) => TouchPhase::Down,
+                        (true, true) => TouchPhase::Move,
+                        (false, true) => TouchPhase::Up,
+                        (false, false) => continue,
+                    };
+                    contact.down = contact.tracking_id >= 0;
+                    out.push(Input::Touch {
+                        id: id as u64,
+                        position,
+                        phase,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Of each run of consecutive `Move`s of one contact only the last stays, so
+/// slow e-ink refreshes never lag behind the finger.
+pub fn coalesce(inputs: Vec<Input<f32>>) -> Vec<Input<f32>> {
+    let mut out: Vec<Input<f32>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if let (
+            Input::Touch {
+                id,
+                phase: TouchPhase::Move,
+                ..
+            },
+            Some(Input::Touch {
+                id: last_id,
+                phase: TouchPhase::Move,
+                ..
+            }),
+        ) = (&input, out.last())
+            && id == last_id
+        {
+            *out.last_mut().expect("matched Some above") = input;
+        } else {
+            out.push(input);
+        }
+    }
+    out
+}
+
+/// The touches `poll_event` queues for `events`: decoded, then coalesced.
+pub fn inputs(
+    events: &[Event],
+    slots: &mut Slots,
+    cal: &Calibration,
+) -> Result<Vec<Input<f32>>, SlotOutOfRange> {
+    Ok(coalesce(decode(events, slots, cal)?))
+}
+
+fn read_abs(fd: libc::c_int, axis: u16) -> Option<InputAbsInfo> {
     // EVIOCGABS(axis) = _IOR('E', 0x40 + axis, struct input_absinfo)
-    let eviocgabs = |axis: u16| -> libc::c_ulong {
-        let size = std::mem::size_of::<InputAbsInfo>() as libc::c_ulong;
-        (2u64 << 30) as libc::c_ulong
-            | (size << 16)
-            | ((b'E' as libc::c_ulong) << 8)
-            | (0x40 + axis as libc::c_ulong)
-    };
-    let read_abs = |axis: u16| -> Option<InputAbsInfo> {
-        let mut info = InputAbsInfo::default();
-        // safety: ioctl writes into valid InputAbsInfo
-        let rc = unsafe { libc::ioctl(fd, eviocgabs(axis) as _, &mut info) };
-        (rc == 0 && info.maximum > info.minimum).then_some(info)
-    };
-    if let (Some(x), Some(y)) = (read_abs(ABS_MT_POSITION_X), read_abs(ABS_MT_POSITION_Y)) {
+    let size = std::mem::size_of::<InputAbsInfo>() as libc::c_ulong;
+    let eviocgabs = (2u64 << 30) as libc::c_ulong
+        | (size << 16)
+        | ((b'E' as libc::c_ulong) << 8)
+        | (0x40 + axis as libc::c_ulong);
+    let mut info = InputAbsInfo::default();
+    // safety: ioctl writes into valid InputAbsInfo
+    let rc = unsafe { libc::ioctl(fd, eviocgabs as _, &mut info) };
+    (rc == 0 && info.maximum > info.minimum).then_some(info)
+}
+
+fn probe_abs_axes(fd: libc::c_int) -> Option<(InputAbsInfo, InputAbsInfo)> {
+    if let (Some(x), Some(y)) = (
+        read_abs(fd, ABS_MT_POSITION_X),
+        read_abs(fd, ABS_MT_POSITION_Y),
+    ) {
         return Some((x, y));
     }
-    if let (Some(x), Some(y)) = (read_abs(ABS_X), read_abs(ABS_Y)) {
+    if let (Some(x), Some(y)) = (read_abs(fd, ABS_X), read_abs(fd, ABS_Y)) {
         return Some((x, y));
     }
     None
+}
+
+/// The multi-touch slots of the device; one for a device without them.
+fn slot_count(fd: libc::c_int) -> usize {
+    read_abs(fd, ABS_MT_SLOT).map_or(1, |slot| slot.maximum as usize + 1)
 }

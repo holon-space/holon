@@ -197,8 +197,7 @@ impl TextSystem for FontdueText {
             let mut pen_x = x_start * scale;
             let mut prev = None;
 
-            let suffix = if line.ellipsis { "..." } else { "" };
-            for ch in line.text.chars().chain(suffix.chars()) {
+            for ch in line.text.chars().chain(line.ellipsis.chars()) {
                 if let Some(p) = prev
                     && let Some(kern) = face.horizontal_kern(p, ch, px_size)
                 {
@@ -254,7 +253,6 @@ impl FontdueText {
         options: TextOptions,
     ) -> Vec<Line<'a>> {
         let limit = options.max_lines.map(usize::from);
-        let ellipsis_w = Self::measure_str(face, "...", run.size);
         let mut out = Vec::new();
 
         for raw in run.text.split('\n') {
@@ -279,18 +277,18 @@ impl FontdueText {
                         out.push(Line {
                             text: slice,
                             width: Self::measure_str(face, slice, run.size),
-                            ellipsis: false,
+                            ellipsis: "",
                         });
                         line_start = cut;
                         while raw[line_start..].starts_with(' ') {
                             line_start += 1;
                         }
                         last_break = None;
-                        w = Self::measure_str(
-                            face,
-                            &raw[line_start..idx + ch.len_utf8()],
-                            run.size,
-                        );
+                        w = if line_start <= idx {
+                            Self::measure_str(face, &raw[line_start..idx + ch.len_utf8()], run.size)
+                        } else {
+                            0.0
+                        };
                     } else {
                         w += adv;
                     }
@@ -299,35 +297,19 @@ impl FontdueText {
                 out.push(Line {
                     text: tail,
                     width: Self::measure_str(face, tail, run.size),
-                    ellipsis: false,
+                    ellipsis: "",
                 });
             } else {
-                let mut text = raw;
-                let mut width = Self::measure_str(face, text, run.size);
-                let mut ellipsis = false;
-                if let Some(max_w) = max_width
-                    && options.overflow == TextOverflow::Ellipsis
-                    && width > max_w
-                {
-                    let target = (max_w - ellipsis_w).max(0.0);
-                    let mut end = 0;
-                    let mut w = 0.0;
-                    for (idx, ch) in text.char_indices() {
-                        let adv = face.metrics(ch, run.size).advance_width;
-                        if w + adv > target {
-                            break;
-                        }
-                        w += adv;
-                        end = idx + ch.len_utf8();
+                let width = Self::measure_str(face, raw, run.size);
+                out.push(match max_width {
+                    Some(max_w) if options.overflow == TextOverflow::Ellipsis && width > max_w => {
+                        Self::ellipsized(face, raw, run.size, max_w)
                     }
-                    text = &text[..end];
-                    width = w + ellipsis_w;
-                    ellipsis = true;
-                }
-                out.push(Line {
-                    text,
-                    width,
-                    ellipsis,
+                    _ => Line {
+                        text: raw,
+                        width,
+                        ellipsis: "",
+                    },
                 });
             }
         }
@@ -339,10 +321,40 @@ impl FontdueText {
             if options.overflow == TextOverflow::Ellipsis
                 && let Some(last) = out.last_mut()
             {
-                last.ellipsis = true;
+                *last = Self::ellipsized(
+                    face,
+                    last.text,
+                    run.size,
+                    max_width.unwrap_or(f32::INFINITY),
+                );
             }
         }
         out
+    }
+
+    /// The longest start of `text` that fits `max_w` with an ellipsis; the
+    /// ellipsis loses dots when even it alone does not fit.
+    fn ellipsized<'a>(face: &fontdue::Font, text: &'a str, size: f32, max_w: f32) -> Line<'a> {
+        let mut ellipsis = "...";
+        while Self::measure_str(face, ellipsis, size) > max_w {
+            ellipsis = &ellipsis[1..];
+        }
+        let target = max_w - Self::measure_str(face, ellipsis, size);
+        let mut end = 0;
+        let mut w = 0.0;
+        for (idx, ch) in text.char_indices() {
+            let adv = face.metrics(ch, size).advance_width;
+            if w + adv > target {
+                break;
+            }
+            w += adv;
+            end = idx + ch.len_utf8();
+        }
+        Line {
+            text: &text[..end],
+            width: w + Self::measure_str(face, ellipsis, size),
+            ellipsis,
+        }
     }
 
     fn measure_str(face: &fontdue::Font, s: &str, size: f32) -> f32 {
@@ -437,5 +449,5 @@ fn hash_run(text: &str, size: f32, bold: bool, line_height: LineHeight, state: &
 struct Line<'a> {
     text: &'a str,
     width: f32,
-    ellipsis: bool,
+    ellipsis: &'static str,
 }
