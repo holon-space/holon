@@ -2112,7 +2112,7 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     );
 }
 
-/// A vault from before #1634: the mount file has no `file` row and no
+/// A vault from before persisted Bases: the mount file has no `file` row and no
 /// persisted Base. Its boot adopts a file that equals the render as the Base
 /// and holds any other file: nothing of it is ingested, the
 /// hold is disclosed, and Holon does not write over it. Each exit of the

@@ -1,5 +1,5 @@
 //! Trace validation of the share mount file component against
-//! docs/Testing/ModelChecking/ShareFileBase.tla (contract #1634 section 4).
+//! docs/Testing/ModelChecking/ShareFileBase.tla, its actions and invariants.
 //!
 //! The component emits each spec action it takes as a tracing event (target
 //! [`SHARE_FILE_BASE`]); the harness adds the environment's steps (a user's

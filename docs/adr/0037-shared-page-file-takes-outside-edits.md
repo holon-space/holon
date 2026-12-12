@@ -95,7 +95,7 @@ configurations.
 ## Consequences
 
 - The user can edit a shared page in any editor; the edit reaches peers.
-- The vault grows a device-local `.holon/` tree (`bases/`, `kept/`) that the
+- The vault grows a device-local `<vault>/.holon/` tree (`<vault>/.holon/bases/`, `<vault>/.holon/kept/`) that the
   scan never ingests and that no peer receives.
 - A file system without an atomic exchange cannot hold a writable mount file:
   the write stops with a visible condition instead of risking a lost save.

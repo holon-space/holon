@@ -16,7 +16,7 @@
 //! store fake and assert:
 //!   * content-looks-like-mount but NOT registered  → INGESTED (no false skip);
 //!   * content-looks-like-mount AND registered, no Base, differs from the
-//!     render → HELD (#1634: never ingested against a missing Base);
+//!     render → HELD (never ingested against a missing Base);
 //!   * no registry seam at all                        → INGESTED (safe
 //!     default);
 //!   * a registered mount never takes the title-less doc-root heal: its title
