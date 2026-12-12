@@ -319,6 +319,7 @@ fn every_row_op_button_stays_on_its_own_row() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-RowOpAlignment-Windowed",
                 cx,
             )

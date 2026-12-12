@@ -206,6 +206,7 @@ fn drive_undo_then_blur(
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 window_title,
                 cx,
             )

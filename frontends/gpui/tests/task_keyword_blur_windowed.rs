@@ -267,6 +267,7 @@ fn drive_promote_then_blur(loro: bool, hold: bool, suffix: &str, window_title: &
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 window_title,
                 cx,
             )

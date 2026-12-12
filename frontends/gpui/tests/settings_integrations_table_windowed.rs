@@ -228,6 +228,7 @@ fn the_settings_modal_renders_integrations_as_an_aligned_table() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-SettingsIntegrationsTable-Windowed",
                 cx,
             )

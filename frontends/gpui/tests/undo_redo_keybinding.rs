@@ -102,6 +102,7 @@ fn undo_redo_chords_resolve_without_editor_focus() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-UndoRedo",
                 cx,
             )

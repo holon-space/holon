@@ -251,23 +251,31 @@ fn main() -> Result<()> {
                 // Disclosed degraded/test mode — unmissable by design.
                 tracing::warn!(
                     "MCP reset builder enabled — TEST MODE (HOLON_MCP_ALLOW_RESET): rebindable \
-                     window, share/accept actions not wired (the degraded-disclosure bridge is)"
+                     window"
                 );
                 eprintln!("[holon] MCP reset builder enabled — TEST MODE (HOLON_MCP_ALLOW_RESET)");
+                let share_backend = share_backend.unwrap_or_else(|| {
+                    eprintln!(
+                        "[holon] the subtree share backend did not resolve; the reset test mode \
+                         opens the window the mobile app opens, which needs it"
+                    );
+                    std::process::exit(1);
+                });
 
                 let mut nav = holon_gpui::navigation_state::NavigationState::with_input_router(
                     debug.input_router.clone(),
                 );
                 nav.set_navigation_debug(debug.navigation_state.clone());
                 let bounds_registry = holon_gpui::geometry::BoundsRegistry::new();
-                let handle = holon_gpui::launch_holon_window_rebindable(
+                let handle = holon_gpui::launch_holon_window_rebindable_with_share(
                     session,
                     engine,
                     rt_handle,
                     nav,
                     bounds_registry,
                     Some(debug.clone()),
-                    Some(degraded_bus),
+                    degraded_bus,
+                    share_backend,
                     "Holon",
                     cx,
                 )

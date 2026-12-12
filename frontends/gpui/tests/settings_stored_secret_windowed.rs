@@ -204,6 +204,7 @@ fn a_secret_held_only_in_the_keychain_paints_as_stored() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-StoredSecret-Windowed",
                 cx,
             )

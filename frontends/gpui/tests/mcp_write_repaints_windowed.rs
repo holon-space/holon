@@ -375,6 +375,7 @@ fn with_fixture(title: &str, body: impl FnOnce(&mut Fixture, &GpuiUserDriver)) {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 title,
                 cx,
             )

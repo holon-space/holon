@@ -186,6 +186,7 @@ fn drive_case(start: usize, steps: u32) -> Result<(), String> {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "arrow-nav-windowed-pbt",
                 cx,
             )

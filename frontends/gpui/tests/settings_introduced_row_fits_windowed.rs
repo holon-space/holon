@@ -367,6 +367,7 @@ fn an_introduced_rows_origin_line_stays_inside_its_column() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntroducedRowFits-Windowed",
                 cx,
             )

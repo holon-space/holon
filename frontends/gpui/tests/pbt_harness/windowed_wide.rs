@@ -247,6 +247,7 @@ pub fn with_windowed_wide_sut_live(
                 bounds.clone(),
                 Some(debug.clone()),
                 None,
+                None,
                 "Holon-ComposeSut-Windowed-Loop",
                 cx,
             )

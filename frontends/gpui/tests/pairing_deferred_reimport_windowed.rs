@@ -284,6 +284,7 @@ fn the_window_paints_the_deferred_reimport_banner_and_its_retry_completes_the_pa
                 bounds.clone(),
                 None,
                 Some(bus.clone()),
+                None,
                 "Holon-PairingDeferredReimport-Windowed",
                 cx,
             )

@@ -4801,7 +4801,7 @@ dependencies = [
 [[package]]
 name = "gpui-mobile"
 version = "0.1.0"
-source = "git+https://github.com/holon-space/gpui-mobile.git?rev=49f07d280d5295cc0d546062eb245e670c631b2f#49f07d280d5295cc0d546062eb245e670c631b2f"
+source = "git+https://github.com/holon-space/gpui-mobile.git?rev=620e59632103eebc8ba1500098e84af3222afc6f#620e59632103eebc8ba1500098e84af3222afc6f"
 dependencies = [
  "android-activity",
  "android_logger 0.15.1",

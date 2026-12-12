@@ -281,6 +281,7 @@ fn boot(window: &str, title: &'static str) -> Booted {
                 bounds.clone(),
                 None,
                 Some(bus.clone()),
+                None,
                 title,
                 cx,
             )

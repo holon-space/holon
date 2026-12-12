@@ -164,6 +164,7 @@ fn the_focused_row_paints_its_vault_syntax_and_cmd_z_walks_the_text_back() {
                 bounds.clone(),
                 Some(debug_services.clone()),
                 None,
+                None,
                 "Holon-TestPlatform-LivePromotion",
                 cx,
             )

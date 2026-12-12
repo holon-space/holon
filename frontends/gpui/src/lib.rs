@@ -2456,8 +2456,12 @@ impl RebindHandle {
 /// Like [`launch_holon_window_with_title`] but returns a [`RebindHandle`] so
 /// the caller can re-point the window at fresh SUTs over its lifetime. `None`
 /// if the window failed to open.
+///
+/// Absent from mobile builds: the mobile app must open its window with
+/// [`launch_holon_window_rebindable_with_share`], so it cannot drop sharing.
 // Renders from many independently-owned pieces of view state; grouping them
 // is a view refactor, not a lint fix.
+#[cfg(not(feature = "mobile"))]
 #[allow(clippy::too_many_arguments)]
 pub fn launch_holon_window_rebindable(
     session: Arc<FrontendSession>,
@@ -2467,22 +2471,56 @@ pub fn launch_holon_window_rebindable(
     bounds_registry: BoundsRegistry,
     debug: Option<Arc<holon_mcp::server::DebugServices>>,
     degraded_bus: Option<Arc<holon_conditions::ConditionBus>>,
+    share_backend: Option<Arc<holon_loro::loro_share_backend::LoroShareBackend>>,
     title: &str,
     cx: &mut App,
 ) -> Option<RebindHandle> {
-    launch_holon_window_impl(
+    rebind_handle(launch_holon_window_impl(
         session,
         engine,
         debug,
-        None,
+        share_backend,
         degraded_bus,
         rt_handle,
         nav,
         bounds_registry,
         Some(title.to_string()),
         cx,
-    )
-    .map(
+    ))
+}
+
+/// The rebindable window with subtree sharing wired: how the mobile app and
+/// the desktop reset test mode open their window, compiled on every host so a
+/// windowed test opens it the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_holon_window_rebindable_with_share(
+    session: Arc<FrontendSession>,
+    engine: Arc<ReactiveEngine>,
+    rt_handle: tokio::runtime::Handle,
+    nav: NavigationState,
+    bounds_registry: BoundsRegistry,
+    debug: Option<Arc<holon_mcp::server::DebugServices>>,
+    degraded_bus: Arc<holon_conditions::ConditionBus>,
+    share_backend: Arc<holon_loro::loro_share_backend::LoroShareBackend>,
+    title: &str,
+    cx: &mut App,
+) -> Option<RebindHandle> {
+    rebind_handle(launch_holon_window_impl(
+        session,
+        engine,
+        debug,
+        Some(share_backend),
+        Some(degraded_bus),
+        rt_handle,
+        nav,
+        bounds_registry,
+        Some(title.to_string()),
+        cx,
+    ))
+}
+
+fn rebind_handle(launched: Option<LaunchedWindow>) -> Option<RebindHandle> {
+    launched.map(
         |(window, app_model, entity_cache, live_engine, search_ui, holon_app)| RebindHandle {
             holon_app,
             window,

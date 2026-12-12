@@ -190,6 +190,7 @@ fn an_introduced_connections_row_paints_its_origin_and_its_hosts() {
                 bounds.clone(),
                 None,
                 None,
+                None,
                 "Holon-IntroducedConnectionDisclosure-Windowed",
                 cx,
             )
