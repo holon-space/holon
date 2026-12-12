@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -110,6 +111,8 @@ struct HarnessFs {
     /// Where the next write of the vault file dies, as a crash would.
     crash: Mutex<Option<CrashAt>>,
     wrote_file: AtomicBool,
+    /// The atomic exchanges of the vault file that went through.
+    exchanges: Arc<AtomicUsize>,
     /// The spec trace of a mount run: the component steps that die inside
     /// this port are recorded here.
     trace: Option<Sink>,
@@ -228,6 +231,7 @@ impl FileSystem for HarnessFs {
         }
         let out = RealFileSystem.write_swapping(path, contents).await?;
         self.wrote_file.store(true, Ordering::SeqCst);
+        self.exchanges.fetch_add(1, Ordering::SeqCst);
         if let Some(save) = self.save_after_exchange.lock().unwrap().take() {
             save();
         }
@@ -865,6 +869,17 @@ fn static_cases() -> Vec<Case> {
                     ],
                 }),
             )
+            // Found by the generator: a refused exchange meets an unseen
+            // container title edit, so the file keeps the user's title.
+            .chain([Case {
+                kind: MountKind::BlockShare,
+                registered,
+                start: Start::FileOnDisk,
+                steps: vec![
+                    outside(O::Title, Seen::Late),
+                    Step::HolonRefused(Edit::Content { pick: 0 }),
+                ],
+            }])
         })
         .collect()
 }
@@ -981,7 +996,7 @@ fn chunk_id(chunk: &str) -> Option<EntityUri> {
 }
 
 /// What the store must hold once the controller has seen an outside edit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Expect {
     Content {
         id: EntityUri,
@@ -1003,9 +1018,13 @@ enum Expect {
         text: String,
     },
     /// A block share's container title stays `line` (the render's title
-    /// line), the file holds it again, and the refusal is disclosed.
+    /// line) and the refusal is disclosed. The file holds `line` again once
+    /// an exchange ran after the edit (`exchanges` passed `at`): a refusal
+    /// blocks every write.
     TitleKept {
         line: Option<String>,
+        at: usize,
+        exchanges: Arc<AtomicUsize>,
     },
 }
 
@@ -1101,15 +1120,20 @@ fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
             matches!((at(prev), at(id)), (Some(p), Some(i)) if p < i)
         }
         Expect::Title { text } => title_line(&render(v)?) == Some(format!("#+TITLE: {text}")),
-        Expect::TitleKept { line } => {
+        Expect::TitleKept {
+            line,
+            at,
+            exchanges,
+        } => {
             let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
             let refused = format!(
                 "container title refused {} {}",
                 v.path.display(),
                 EntityUri::block(DOC_ID)
             );
+            let exchanged = exchanges.load(Ordering::SeqCst) > *at;
             title_line(&render(v)?) == *line
-                && title_line(&disk) == *line
+                && (!exchanged || title_line(&disk) == *line)
                 && v.disclosures.calls().contains(&refused)
         }
     };
@@ -1692,6 +1716,8 @@ impl Run {
                     {
                         Expect::TitleKept {
                             line: title_line(&render(&self.v)?),
+                            at: self.fs.exchanges.load(Ordering::SeqCst),
+                            exchanges: self.fs.exchanges.clone(),
                         }
                     }
                     expect => expect,
