@@ -207,6 +207,7 @@ fn assert_index_is_scan(doc: &LoroDoc, index: &MountCache, step: usize) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
+    /// Gate: nextest (holon-loro lib).
     #[test]
     fn the_mount_index_answers_as_the_scan(
         boot in prop::collection::vec(op(), 0..12),

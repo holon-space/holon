@@ -1072,6 +1072,7 @@ mod tests {
         /// The create of a file never replaces one: over an absent path it
         /// writes the bytes; over a present one it errs with AlreadyExists and
         /// keeps the file's bytes. Neither leaves a temp file.
+        /// Gate: nextest (holon-filesystem lib).
         #[test]
         fn a_create_never_replaces_a_file(
             there in proptest::option::of(".{0,12}"),
@@ -1103,6 +1104,7 @@ mod tests {
         /// The exchange gives the text the file held and leaves it at the
         /// temp path for the caller; a swap back over that temp puts it back
         /// and leaves Holon's text there. An absent file is not created.
+        /// Gate: nextest (holon-filesystem lib).
         #[test]
         fn an_exchange_leaves_the_swapped_out_text_at_the_temp_path(
             there in proptest::option::of(".{0,12}"),

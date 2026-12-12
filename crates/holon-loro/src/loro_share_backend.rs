@@ -8538,6 +8538,7 @@ mod tests {
     /// A field write through the cell registry on a block that lives in a
     /// page share's doc lands in that doc: the ingest of an outside edit and
     /// an editor keystroke both write this way.
+    /// Gate: nextest (holon-loro lib).
     #[test]
     fn a_field_write_on_a_shared_page_block_lands_in_the_share_doc() {
         use holon_api::repository::CoreOperations;
