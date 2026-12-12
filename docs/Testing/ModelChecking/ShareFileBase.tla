@@ -204,6 +204,17 @@ SwapWrite ==
     /\ UNCHANGED <<doc, base, hasBase, intent, intentOpen, tmpPresent, mode, held>>
     /\ UNCHANGED history
 
+\* The file system refuses the exchange (SWAPOS1634): the Intent is dropped,
+\* the file is not written, and a visible condition names it.
+\* Models: crates/holon-filesystem/src/file_sync_controller.rs:write_back_or_skip_readonly
+SwapRefused ==
+    /\ WriteDesign = "swap" /\ mode = "run" /\ pc = "rendered"
+    /\ intent' = {} /\ intentOpen' = FALSE
+    /\ tmp' = {} /\ tmpPresent' = FALSE
+    /\ pc' = "idle"
+    /\ UNCHANGED <<doc, disk, base, hasBase, mode, held, ev>>
+    /\ UNCHANGED history
+
 \* The swapped-out text is the Base: no save landed. Commit the Intent as the
 \* new Base, clear the Intent, remove the temp file.
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:swap_mount_file
@@ -384,7 +395,8 @@ Quiescent ==
 
 Done == Quiescent /\ UNCHANGED vars
 
-Next == UserEdit \/ SourceCut \/ SourceRead \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ Commit \/ SwapBack
+Next == UserEdit \/ SourceCut \/ SourceRead \/ PeerOp \/ StartRender \/ Compare \/ Rename \/ SwapWrite \/ SwapRefused
+        \/ Commit \/ SwapBack
         \/ Watcher \/ Crash \/ BootTmp \/ Boot \/ DiscardFileEdit \/ KeepCopy \/ PublishHere
         \/ Done
 

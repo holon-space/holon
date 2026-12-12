@@ -15,6 +15,8 @@ How model checking, the Petri-net executor and the tests fit together:
 | `SettleWake.tla` | A windowed settle that waits on `UiWatermark::changed` |
 | `HomeBySettle.tla` | The `home_by` fold, its write-back consumer and the delivery cursor; the action alphabet of the PBT in `crates/holon-api/src/live_data/home_by/tests/supervision/settle_spec.rs` |
 | `HomeBySettle_trace.cfg` | The design that PBT replays its recorded runs against, in process (tla-checker) |
+| `ShareFileBase.tla` | The org file of a shared page, its persisted Base, Intent and swap write; the action alphabet of the harness PBT in `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` |
+| `ShareFileBase_trace.cfg` | The design that harness PBT replays its recorded runs against, in process (tla-checker) |
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |
 | `Writeback.qnt` | The pre-fix settle of `Writeback.tla` in Quint |
