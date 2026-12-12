@@ -699,14 +699,12 @@ areas:
         entry: "`crates/holon-sharing/src/alias_ledger.rs`"
         unpinned_exempt: crate-local `tests/inc56_pbt.rs`
       - feature: Mount boundary
-        what: A shared subtree's org file is a one-way projection sink
-        pin_note: >
-          *(oracles are taught to MAP the Loro↔SQL shape difference; no dedicated
-          invariant)*
-        ruled_by: Model.md inv 11 (disclosed exception)
+        what: A writable shared page's org file takes outside edits; Holon writes it by swap against a persisted Base and holds it only at boot without a Base or for a foreign id
+        pin_note: "`crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` (crate-local)"
+        ruled_by: "Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md)"
         mode_axes: Transport; File adapter
-        entry: "[Model.md](Model.md)"
-        unpinned_exempt: the oracles map the shape difference instead
+        entry: "`crates/holon-filesystem/src/file_sync_controller.rs`"
+        unpinned_exempt: crate-local `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs`
       - feature: Page-share placement
         what: A shared page keeps its identity on every peer; where a peer hangs it is that peer's own placement record
         transitions: [SharePage, MovePlacedRoot]

@@ -5434,7 +5434,7 @@ impl FileSyncController {
         canonical: &CanonicalPath,
         disk_content: &str,
     ) -> Result<MountBase> {
-        let page_id = match self.probe_share_file(path, disk_content).await? {
+        let (page_id, kind) = match self.probe_share_file(path, disk_content).await? {
             ShareProbe::Ordinary => return Ok(MountBase::Ordinary),
             ShareProbe::UnregisteredDrawer(page_id) => {
                 tracing::warn!(
@@ -5445,14 +5445,16 @@ impl FileSyncController {
                 );
                 return Ok(MountBase::Ordinary);
             }
-            ShareProbe::RegisteredMount(page_id, _) => page_id,
+            ShareProbe::RegisteredMount(page_id, kind) => (page_id, kind),
         };
         if self
             .last_projection
             .get(canonical)
             .is_some_and(|base| !base.is_empty())
         {
-            return self.foreign_id_gate(path, page_id, disk_content).await;
+            return self
+                .foreign_id_gate(path, page_id, kind, disk_content)
+                .await;
         }
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
@@ -5475,7 +5477,9 @@ impl FileSyncController {
             // The ingest reads this Base again as an ordinary file's, so
             // both take the same merge rule.
             if persisted.is_some_and(|base| !base.is_empty()) {
-                return self.foreign_id_gate(path, page_id, disk_content).await;
+                return self
+                    .foreign_id_gate(path, page_id, kind, disk_content)
+                    .await;
             }
         }
         let rendered = self.render_file_by_doc_id(&page_id, path).await?;
@@ -5503,11 +5507,12 @@ impl FileSyncController {
         &mut self,
         path: &Path,
         page_id: EntityUri,
+        kind: crate::sync_ports::MountKind,
         disk_content: &str,
     ) -> Result<MountBase> {
         let ids = self.foreign_ids(path, &page_id, disk_content).await?;
         if ids.is_empty() {
-            return Ok(MountBase::Ingest);
+            return Ok(MountBase::Ingest(kind));
         }
         let mut cut = Vec::new();
         for (block, source) in
@@ -6009,11 +6014,10 @@ impl FileSyncController {
             }
         }
 
-        if self
+        let mount = self
             .mount_base_gate(path, &canonical, &disk_content)
-            .await?
-            == MountBase::Adopted
-        {
+            .await?;
+        if mount == MountBase::Adopted {
             return Ok(IngestOutcome::Ingested);
         }
 
@@ -6447,7 +6451,26 @@ impl FileSyncController {
         // org overrides it to route the same two things through its header and
         // file-level drawer.
         let mut doc = document;
+        let stored_title = doc.properties.get(holon_core::DOCUMENT_TITLE_KEY).cloned();
+        let mut title_refused = false;
         if ingest_adapter.sync_document_metadata(&new_parse.document, &mut doc) {
+            // A block share's container title is this device's own (P4): an
+            // edit of it is refused, and the render writes it back below.
+            if mount == MountBase::Ingest(crate::sync_ports::MountKind::BlockShare)
+                && doc.properties.get(holon_core::DOCUMENT_TITLE_KEY) != stored_title.as_ref()
+            {
+                match stored_title {
+                    Some(title) => doc
+                        .properties
+                        .insert(holon_core::DOCUMENT_TITLE_KEY.to_string(), title),
+                    None => doc.properties.remove(holon_core::DOCUMENT_TITLE_KEY),
+                };
+                tracing::warn!(path = %path.display(), container = %document_uri, "[FileSyncController] the edit of a block share's container title is not read in");
+                if let Some(disclosure) = &self.writeback_disclosure {
+                    disclosure.container_title_refused(path, &document_uri);
+                }
+                title_refused = true;
+            }
             self.doc_manager.update_metadata(&doc).await?;
         }
 
@@ -8273,6 +8296,7 @@ impl FileSyncController {
             && released_here.is_empty()
             && !puts_back
             && overruled.is_empty()
+            && !title_refused
         {
             self.last_projection
                 .insert(canonical.clone(), disk_content.to_string());
@@ -11872,8 +11896,8 @@ enum ShareProbe {
 enum MountBase {
     /// Not a registered mount: the ordinary ingest rules apply.
     Ordinary,
-    /// A mount with a Base: the delta Base -> disk is ingested.
-    Ingest,
+    /// A mount of this kind with a Base: the delta Base -> disk is ingested.
+    Ingest(crate::sync_ports::MountKind),
     /// A mount without a Base whose file equals the render: the file became
     /// the Base, nothing is ingested.
     Adopted,

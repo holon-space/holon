@@ -758,6 +758,36 @@ fn static_cases() -> Vec<Case> {
                     ],
                 }),
             )
+            // A second cut: its source file held the block before the cut
+            // (found by the generator).
+            .chain([Case {
+                kind: MountKind::PageShare,
+                registered,
+                start: Start::FileOnDisk,
+                steps: vec![
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::PublishCut,
+                    },
+                    Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::PublishCut,
+                    },
+                ],
+            }])
+            // One read meets a title edit and a content edit: the title is
+            // refused, the content read in (P4 never holds the whole file).
+            .chain(
+                [MountKind::PageShare, MountKind::BlockShare].map(|kind| Case {
+                    kind,
+                    registered,
+                    start: Start::FileOnDisk,
+                    steps: vec![
+                        outside(O::Title, Seen::Late),
+                        outside(O::Content { pick: 0 }, Seen::Watch),
+                    ],
+                }),
+            )
         })
         .collect()
 }
@@ -1571,7 +1601,13 @@ impl Run {
         self.v
             .put(Block::new_text(foreign.clone(), page.clone(), "foreign"));
         let cut = matches!(exit, Exit::PublishCut | Exit::PublishAfterCutSeen);
-        self.write_other_page(cut.then_some(&foreign))?;
+        // The source file holds the block before the user cuts it, as
+        // Holon's write-back leaves it: a cut is a delete against its Base.
+        self.write_other_page(None)?;
+        self.see_other_page().await?;
+        if cut {
+            self.write_other_page(Some(&foreign))?;
+        }
         let before = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
         let store = blocks(&self.v);
         let calls = self.v.disclosures.calls().len();

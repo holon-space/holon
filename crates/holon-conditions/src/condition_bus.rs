@@ -148,6 +148,13 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process; the user checks the named blocks.
     CrashWriteAmbiguous { blocks: Vec<String> },
+    /// Holon did not read in the user's edit of the title line of `subject`,
+    /// the file of the container page `block` of a block share: that title is
+    /// this device's own and never reaches peers, so Holon wrote it back. The
+    /// rest of the file was read in.
+    ///
+    /// All-clear: none in this process.
+    ContainerTitleRefused { block: String },
     /// Holon holds the shared page file `subject`: it cannot tell the file's
     /// edits from the peers' operations (`reason`), so nothing of it is read
     /// in and Holon does not write it.
@@ -953,6 +960,7 @@ impl ConditionKind {
     pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
     pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
     pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
+    pub const CONTAINER_TITLE_REFUSED: &'static str = "container-title-refused";
     pub const SHARE_FILE_HELD: &'static str = "share-file-held";
     pub const FILE_COPY_KEPT: &'static str = "file-copy-kept";
     pub const WRITEBACK_DEGRADED: &'static str = "writeback-degraded";
@@ -1057,6 +1065,7 @@ impl ConditionKind {
             Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
             Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
+            Self::ContainerTitleRefused { .. } => Self::CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld { .. } => Self::SHARE_FILE_HELD,
             Self::FileCopyKept { .. } => Self::FILE_COPY_KEPT,
             Self::SharedSubtreeNotMaterialized { .. } => Self::SHARED_SUBTREE_NOT_MATERIALIZED,

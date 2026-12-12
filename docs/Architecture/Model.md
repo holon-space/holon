@@ -151,16 +151,47 @@ worst case is not "LWW per field": create the container with its node
     with wrong attribution, order oscillation, and `.sync-conflict` files
     ingested as duplicate-ID documents.
 
-    **Disclosed exception — shared/mounted subtrees (share write-back):** a
-    shared subtree is exactly the inverse setup of the failure above, and turns
-    it into the design. The subtree lives in its OWN shared `LoroDoc` that
-    converges across devices over iroh (invariant 11's sanctioned P2P channel).
-    For that subtree, **Loro is truth and the on-disk org file is a one-way
-    projection SINK** — rendered FROM the shared doc, never re-ingested as
-    fresh global intent (Inc 3 marks the file so the file-sync controller
-    suppresses its ingest). This is the deliberate carve-out from "org files
-    are truth": for a mounted subtree the org file is a materialized view, and
-    convergence still travels only through Loro/P2P, never through the file.
+    **Shared/mounted subtrees (share write-back):** the subtree lives in its
+    OWN shared `LoroDoc` that converges across devices over iroh (the
+    sanctioned P2P channel); convergence never travels through the file. The
+    org file of a writable shared page is a replica like any other org file:
+    it takes outside edits, and the org-file component reads them into the
+    shared doc through the normal operation path, so they reach every peer.
+    The rules ([ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md),
+    spec `docs/Testing/ModelChecking/ShareFileBase.tla`):
+    - **Base per file.** The component persists the bytes it last wrote as the
+      file's Base in `<vault>/.holon/bases/` (device-local, never synced), and
+      the bytes it is about to write as the file's Intent beside it.
+    - **Write by swap.** The component writes the file by exchanging a temp
+      file with it in one step (`renamex_np` `RENAME_SWAP` on macOS,
+      `renameat2` `RENAME_EXCHANGE` on Linux and Android). Where the OS or
+      the file system refuses the exchange, it raises the visible
+      `mount-swap-refused` condition and does not write the file. No
+      compare-then-rename path exists for a mount file.
+    - **Swap back.** When the swapped-out text is not the text the render
+      read, the user saved in between: the component swaps the user's text
+      back, keeps the old Base, and ingests the save against it. A second save
+      during the swap back goes to a kept copy in `<vault>/.holon/kept/` with
+      a visible condition.
+    - **Ingest = Base vs disk.** An outside edit is the delta Base → disk text,
+      applied as id-keyed block operations. A watcher event while an Intent is
+      open waits for the commit, then diffs against the new Base.
+    - **Holds.** The file is held (nothing ingested, nothing written, a
+      `share-file-held` condition with exits) only at boot without a Base, or
+      when the file declares a block of another document. At boot, a file with
+      no Base whose bytes equal the render is adopted as its Base instead. The
+      exits: discard my file edit, keep a copy in `<vault>/.holon/kept/`, and
+      for a foreign id publish it here as a new block.
+    - **Block share container.** The title of the container page of a block
+      share is not shared content: an edit of it is refused with a warning and
+      the title is rendered again; the rest of the save is ingested.
+    - **Crash.** A boot that finds an open Intent picks the base per block:
+      a block equal to its Intent text landed, a block equal to its Base text
+      did not; a block Holon changed and the user then edited is read against
+      the old Base with a `crash-write-ambiguous` condition. A mount file in
+      that state is held.
+
+    Read-only shares are outside these rules (card #1703).
 
     **Own-device pairing is the other sanctioned P2P shape, and it is not a
     share:** it replicates the WHOLE store, keeps the UI layout in a second

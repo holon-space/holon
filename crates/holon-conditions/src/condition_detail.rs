@@ -153,6 +153,13 @@ impl ConditionKind {
                 blocks.join(", ")
             )),
 
+            Self::ContainerTitleRefused { block } => ConditionDetail::prose(format!(
+                "You changed the title line of {subject}. That file holds the shared block \
+                 {block} in a page of this device only, so its title never reaches the people \
+                 you share with: Holon kept the old title and wrote it back. The rest of your \
+                 edit was read in"
+            )),
+
             // The file the shared content was inlined into — what the user
             // opens to see the stale projection.
             Self::SharedSubtreeNotMaterialized { file } => ConditionDetail::prose(file.clone()),

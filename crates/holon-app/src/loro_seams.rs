@@ -779,6 +779,15 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn container_title_refused(&self, path: &Path, block: &holon_api::EntityUri) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: file_subject(path),
+            reason: holon_conditions::ConditionKind::ContainerTitleRefused {
+                block: block.to_string(),
+            },
+        });
+    }
+
     fn share_file_held(&self, path: &Path, reason: &str, of: holon_conditions::HeldFor) {
         self.bus.emit(holon_conditions::Condition {
             subject: file_subject(path),

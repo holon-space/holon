@@ -425,6 +425,15 @@ const CRASH_WRITE_AMBIGUOUS: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const CONTAINER_TITLE_REFUSED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "Title of a shared block's page not changed",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const SHARE_FILE_HELD: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Shared page file held",
@@ -1204,6 +1213,7 @@ impl ConditionKind {
             Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
             Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
+            Self::ContainerTitleRefused { .. } => CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld {
                 of: crate::HeldFor::NoBase,
                 ..

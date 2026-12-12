@@ -1578,6 +1578,18 @@ cargo-free-checks:
     check known-reds-fixture target/gate-logs/gate-arch-known-reds-fixture.log ./scripts/keystone-known-reds-fixture.sh
     check known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log known_reds_property_checks
     check adr-net-names target/gate-logs/gate-arch-adr-net-names.log with_self_check ./scripts/check-adr-net-names.py
+    # A changed doc must not state the share rule that ADR 0037 replaced; tr joins a phrase that wraps.
+    share_sink_docs() {
+        local f changed hit=0
+        changed=$(python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}") || return
+        while read -r f; do
+            case $f in docs/Testing/bugfunnel/entries/*) continue ;; docs/*) ;; *) continue ;; esac
+            [ -f "$f" ] || continue
+            if tr -s '[:space:]' ' ' <"$f" | grep -q -i 'one-way projection sink'; then echo "$f: one-way projection sink"; hit=1; fi
+        done <<<"$changed"
+        return $hit
+    }
+    check share-sink-docs target/gate-logs/gate-arch-share-sink-docs.log share_sink_docs
     check red-logs target/gate-logs/gate-arch-red-logs.log with_self_check ./scripts/check-red-logs.py
     check compile-shape target/gate-logs/gate-arch-compile-shape.log ./scripts/test-check-compile-shape.py
     check nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log nextest_no_tests
