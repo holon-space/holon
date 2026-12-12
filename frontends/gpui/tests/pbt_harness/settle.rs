@@ -22,9 +22,35 @@ use holon_frontend::render_epoch::RenderEpoch;
 use holon_frontend::render_epoch::UiWatermark;
 use holon_gpui::geometry::BoundsRegistry;
 
-/// The longest settle a test may ask for: below the 2-minute nextest cap of a
-/// windowed test, so a hang ends as a settle timeout that names its laggard.
-pub const HANG_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a harness wait may run before it fails with a report of what it
+/// still waits for. Only the harness builds one, as a const below the smallest
+/// nextest cap of holon-gpui (scripts/check-windowed-deadlines.py), so a hung
+/// windowed test ends with that report, never with a bare runner timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HangDeadline {
+    duration: Duration,
+}
+
+impl HangDeadline {
+    pub(in crate::pbt_harness) const fn new(duration: Duration) -> Self {
+        Self { duration }
+    }
+
+    /// This deadline, or `duration` when that is shorter: a deadline only
+    /// shrinks, so it stays below the cap.
+    pub(in crate::pbt_harness) fn at_most(self, duration: Duration) -> Self {
+        Self {
+            duration: self.duration.min(duration),
+        }
+    }
+
+    pub(in crate::pbt_harness) fn duration(self) -> Duration {
+        self.duration
+    }
+}
+
+/// The longest settle a test may ask for.
+pub const HANG_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(60));
 
 /// The window was not at rest with a frame at the engine's target by the hang
 /// deadline.
@@ -274,10 +300,10 @@ pub fn settle_window(
     bounds: &BoundsRegistry,
     watermark: &UiWatermark,
     settle_engine: &mut dyn FnMut(),
-    deadline: Duration,
+    deadline: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
     watermark.poke();
-    settle_window_poked(app, bounds, watermark, settle_engine, deadline)
+    settle_window_poked(app, bounds, watermark, settle_engine, deadline.duration)
 }
 
 /// [`settle_window`] after its caller poked the watermark.
@@ -289,10 +315,6 @@ fn settle_window_poked(
     settle_engine: &mut dyn FnMut(),
     deadline: Duration,
 ) -> Result<RenderEpoch, SettleError> {
-    assert!(
-        deadline <= HANG_DEADLINE,
-        "a settle deadline of {deadline:?} outlives the nextest cap; ask for at most {HANG_DEADLINE:?}"
-    );
     let clock = app.clock();
     let until = clock.now() + deadline;
     let timeout = |before: RenderEpoch, forced_frame_changed_screen: bool, runnable: bool| {
@@ -379,12 +401,9 @@ pub fn settle_window_until(
     bounds: &BoundsRegistry,
     watermark: &UiWatermark,
     delivered: &dyn Fn(&BoundsRegistry) -> bool,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
-    assert!(
-        deadline <= HANG_DEADLINE,
-        "a settle deadline of {deadline:?} outlives the nextest cap; ask for at most {HANG_DEADLINE:?}"
-    );
+    let deadline = deadline.duration;
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -413,12 +432,9 @@ pub fn wait_until(
     watermark: &UiWatermark,
     pump: &mut dyn FnMut(),
     ready: &mut dyn FnMut() -> bool,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) -> bool {
-    assert!(
-        deadline <= HANG_DEADLINE,
-        "a wait deadline of {deadline:?} outlives the nextest cap; ask for at most {HANG_DEADLINE:?}"
-    );
+    let deadline = deadline.duration;
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -443,12 +459,9 @@ pub fn pump_until_resolved<T>(
     app: &impl Pump,
     pump: &mut dyn FnMut(),
     mut reply: Pin<&mut impl Future<Output = T>>,
-    deadline: Duration,
+    deadline: HangDeadline,
 ) -> Option<T> {
-    assert!(
-        deadline <= HANG_DEADLINE,
-        "a reply deadline of {deadline:?} outlives the nextest cap; ask for at most {HANG_DEADLINE:?}"
-    );
+    let deadline = deadline.duration;
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     let clock = app.clock();
     let start = clock.now();
@@ -471,7 +484,8 @@ pub fn pump_until_resolved<T>(
 /// Keep every tokio worker of `runtime` busy for `hold`, so a task woken now
 /// runs only after it: a tokio hop then takes longer than a window settle, as
 /// it does on a loaded host.
-pub fn hold_tokio_workers(runtime: &tokio::runtime::Runtime, hold: Duration) {
+pub fn hold_tokio_workers(runtime: &tokio::runtime::Runtime, hold: HangDeadline) {
+    let hold = hold.duration;
     for _ in 0..runtime.metrics().num_workers() {
         runtime.spawn(async move { std::thread::sleep(hold) });
     }
@@ -503,4 +517,58 @@ pub fn hold_tokio_workers_until_released(runtime: &tokio::runtime::Runtime) -> H
     }
     held.wait();
     HeldWorkers { release }
+}
+
+/// Try `ready` until it holds (true) or `deadline` passes (false): for a change
+/// that no watermark or waker reports, such as a child process or a real
+/// window on its own thread. It yields between tries and never sleeps, so a
+/// try that pumps the executor runs again at once.
+pub fn poll_until(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if ready() {
+            return true;
+        }
+        if start.elapsed() >= deadline.duration {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// [`poll_until`] on a tokio task.
+pub async fn poll_until_async(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if ready() {
+            return true;
+        }
+        if start.elapsed() >= deadline.duration {
+            return false;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// `future`'s output, or None when `deadline` passes first.
+pub async fn within<T>(deadline: HangDeadline, future: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(deadline.duration, future).await.ok()
+}
+
+/// The next message of `rx` within `deadline`.
+pub fn recv_within<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    deadline: HangDeadline,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    rx.recv_timeout(deadline.duration)
+}
+
+/// Block this thread for `pause`: a scripted delay, never a wait for a change.
+pub fn pause(pause: HangDeadline) {
+    std::thread::sleep(pause.duration);
+}
+
+/// [`pause`] on a tokio task.
+pub async fn pause_async(pause: HangDeadline) {
+    tokio::time::sleep(pause.duration).await;
 }

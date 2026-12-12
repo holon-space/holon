@@ -47,6 +47,7 @@ use super::capture::FrameSink;
 use super::settle::PUMP_TICKS;
 use super::settle::Pump;
 use super::settle::SettleError;
+use super::settle::HangDeadline;
 use super::settle::SettleTimeout;
 use super::settle::pump_parks;
 use super::settle::settle_window;
@@ -146,16 +147,16 @@ pub struct LivePanels<'a> {
     rebind: &'a RebindHandle,
     engine: Arc<ReactiveEngine>,
     bounds: BoundsRegistry,
-    settle_deadline: Arc<std::sync::Mutex<Duration>>,
+    settle_deadline: Arc<std::sync::Mutex<HangDeadline>>,
     last_timeout: Arc<std::sync::Mutex<Option<SettleTimeout>>>,
 }
 
 /// The hang deadline of the per-check window settle.
-pub const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
+pub const SETTLE_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(30));
 
 impl LivePanels<'_> {
     /// Set the hang deadline of the per-check window settle.
-    pub fn set_settle_deadline(&self, deadline: Duration) {
+    pub fn set_settle_deadline(&self, deadline: HangDeadline) {
         *self.settle_deadline.lock().unwrap() = deadline;
     }
 
@@ -264,7 +265,7 @@ pub fn with_windowed_wide_sut_live(
         &bounds,
         engine.ui_watermark(),
         &mut settle_engine,
-        Duration::from_secs(30),
+        SETTLE_DEADLINE,
     )
     .unwrap_or_else(|e| panic!("boot: {e}"));
 

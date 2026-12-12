@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Fail when a windowed test's deadline is not below its nextest cap.
+"""Fail when a windowed test can wait past its nextest cap.
 
-A deadline at or past the cap never fires: nextest kills the test first, and the
-kill prints a bare TIMEOUT instead of the deadline's message with the last value
-it observed. The cap of a `holon-gpui::main` module is `period x terminate-after`
-of the first `[[profile.default.overrides]]` block whose filter names it as
-`binary_id(holon-gpui::main) & test(/^<module>::/)`, else of `[profile.default]`.
+A wait that outlives the cap never fails by itself: nextest kills the test first
+and prints a bare TIMEOUT instead of the wait's message with the last value it
+observed. So a windowed test waits only through the harness (pbt_harness/,
+support/, test_init/), and every harness wait takes a `HangDeadline`, a type
+that only the harness can build.
 
-A deadline is the longest `Duration` a statement computes when the statement
-names a deadline, an `elapsed()` or adds to a `now()`. A `Duration` is any of
-its constructors, `Duration::new`, `Duration::MAX`, a `const` of the tests tree
-or a `let` of its fn, and sums and products of those with numbers.
+Rule 1: outside the harness and the exempt files, no test names a clock or a
+timed wait: no identifier of BANNED, after comments and string literals are
+stripped.
 
-The check fails a deadline it cannot evaluate: a Duration added to a `now()`,
-compared with an `elapsed()` or a `now() - start`, or given to `time::timeout`
-or `recv_timeout` must be such a value, or a name that its fn asserts below the
-cap (`assert!(timeout <= HANG_DEADLINE, ..)`).
+Rule 2: each `HangDeadline` construction is a `const` item of the harness whose
+value this check evaluates below the smallest cap of a `holon-gpui::main`
+module. That cap is `period x terminate-after` of `[profile.default]` and of
+each `[[profile.default.overrides]]` block whose filter is
+`binary_id(holon-gpui::main) & test(/^<module>::/)`.
 
   check-windowed-deadlines.py [NEXTEST.toml]   default: .config/nextest.toml
-  check-windowed-deadlines.py --self-check     prove the check fails every spelling of a 180 s deadline
+  check-windowed-deadlines.py --self-check     prove the check fails every banned spelling and every long deadline
 """
 
 import itertools
@@ -29,7 +29,40 @@ from fractions import Fraction
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 NEXTEST = REPO / ".config/nextest.toml"
-TESTS = REPO / "frontends/gpui/tests"
+TESTS_DIR = "frontends/gpui/tests"
+HARNESS = ("pbt_harness", "support", "test_init")
+
+BANNED = frozenset(
+    {
+        "Instant",
+        "SystemTime",
+        "elapsed",
+        "duration_since",
+        "checked_duration_since",
+        "saturating_duration_since",
+        "timeout",
+        "timeout_at",
+        "recv_timeout",
+        "recv_deadline",
+        "wait_timeout",
+        "wait_timeout_while",
+        "wait_timeout_ms",
+        "park_timeout",
+        "sleep",
+        "sleep_until",
+        "sleep_ms",
+        "interval",
+        "interval_at",
+        "timer",
+        "Timer",
+        "Delay",
+        # Beyond timed waits: a clock reading polled in a loop is a deadline too.
+        "now",
+    }
+)
+
+# One entry per test file that must read the clock, with why.
+EXEMPT = {}
 
 SECTION = re.compile(r"^\[\[?([\w.-]+)\]\]?\s*$")
 FILTER = re.compile(r'^filter\s*=\s*"(.*)"\s*(#.*)?$')
@@ -38,15 +71,18 @@ SLOW = re.compile(
 )
 GPUI_MODULE = re.compile(r"^binary_id\(holon-gpui::main\) & test\(/\^(\w+)::/\)$")
 
-LITERAL = re.compile(r'r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+LITERAL = re.compile(
+    r"""r(#*)"[\s\S]*?"\1|b?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\[\s\S][^']*|[^'\\\n])'|//[^\n]*|/\*[\s\S]*?\*/"""
+)
+IDENT = re.compile(r"(?<![\w])[A-Za-z_]\w*")
 TOKEN = re.compile(
     r"(?P<num>\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?(?:_?(?:[ui](?:8|16|32|64|128|size)|f32|f64))?)"
     r"|(?P<path>[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)"
     r"|(?P<punct>[()*+\-/,.])"
     r"|(?P<other>\S)"
 )
-ANCHOR = re.compile(r"(?i:deadline)|\belapsed\b|\bnow\s*\(\s*\)\s*(?:\+|\.\s*checked_add\s*\()")
 CONST = re.compile(r"\b(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:[^=;]*=([^;]*);")
+CONST_ITEM = re.compile(r"^(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+[A-Z][A-Z0-9_]*\s*:\s*(?:\w+\s*::\s*)*HangDeadline\s*=$")
 UNIT = {
     "from_secs": 1,
     "from_secs_f64": 1,
@@ -61,8 +97,8 @@ NUMBER = re.compile(r"_?(?:[ui](?:8|16|32|64|128|size)|f32|f64)$")
 
 
 def strip(text):
-    """`text` without comments and string contents, newlines kept."""
-    return LITERAL.sub(lambda m: '""' + "\n" * m.group(0).count("\n"), text)
+    """`text` without comments, string and char contents, newlines kept."""
+    return LITERAL.sub(lambda m: ("" if m.group(0)[0] == "/" else '""') + "\n" * m.group(0).count("\n"), text)
 
 
 def tokens(code):
@@ -183,18 +219,6 @@ class Parser:
         return None
 
 
-def longest(toks, consts):
-    """(seconds, line) of the longest Duration any sub-expression of `toks`
-    computes, or None."""
-    p = Parser(toks, consts)
-    best = None
-    for i in range(len(toks)):
-        r = p.sum(i)
-        if r and r[0][0] and (best is None or r[0][1] > best[0]):
-            best = (r[0][1], toks[i][2])
-    return best
-
-
 def consts_of(codes):
     """{name: value} of every `const`/`static` of `codes` ({path: stripped
     text}) that is a number or a Duration, resolved through each other."""
@@ -215,186 +239,73 @@ def consts_of(codes):
         consts = found
 
 
-def statements(toks):
-    """(start, end) index ranges of `toks` split at `;`, `{` and `}`."""
-    out, start = [], 0
-    for i, tok in enumerate(toks):
-        if tok[0] == "other" and tok[1] in ";{}":
-            out.append((start, i))
-            start = i + 1
-    out.append((start, len(toks)))
-    return out
+def in_harness(path):
+    return pathlib.PurePosixPath(path).relative_to(TESTS_DIR).parts[0] in HARNESS
 
 
-def fn_bodies(toks):
-    """(start, end) index ranges of every `fn` body of `toks`."""
+def banned_lines(code):
+    """(line, identifier) of the first banned identifier of each line of `code`."""
+    out = {}
+    for m in IDENT.finditer(code):
+        if m.group(0) in BANNED:
+            out.setdefault(code.count("\n", 0, m.start()) + 1, m.group(0))
+    return sorted(out.items())
+
+
+def constructions(toks):
+    """(index, kind) of every `HangDeadline::new` call and `HangDeadline { .. }`
+    literal of `toks`."""
     out = []
-    for i, tok in enumerate(toks):
-        if tok[1] != "fn":
+    for i, (kind, text, _) in enumerate(toks):
+        name = text.split("::")
+        if kind != "path":
             continue
-        depth, j = 0, i + 1
-        while j < len(toks) and not (depth == 0 and toks[j][1] in ";{"):
-            depth += {"(": 1, ")": -1}.get(toks[j][1], 0)
-            j += 1
-        if j == len(toks) or toks[j][1] == ";":
-            continue
-        start, depth = j, 0
-        while j < len(toks):
-            depth += {"{": 1, "}": -1}.get(toks[j][1], 0)
-            j += 1
-            if depth == 0:
-                break
-        out.append((start, j))
+        if name[-2:] == ["HangDeadline", "new"]:
+            out.append(i)
+        elif name[-1] == "HangDeadline" and i + 1 < len(toks) and toks[i + 1][1] == "{" and (
+            i == 0 or toks[i - 1][1] not in ("struct", "impl", "for", ">")
+        ):
+            out.append(i)
     return out
 
 
-def scope_of(i, bodies, n):
-    """The innermost fn body around token `i`, else the whole file."""
-    inside = [b for b in bodies if b[0] <= i < b[1]]
-    return max(inside) if inside else (0, n)
-
-
-def is_ident(toks, k):
-    """Whether `toks[k]` is a bare local name, not a field, call or path."""
-    return (
-        k < len(toks)
-        and toks[k][0] == "path"
-        and "::" not in toks[k][1]
-        and (k == 0 or toks[k - 1][1] != ".")
-        and (k + 1 == len(toks) or toks[k + 1][1] not in (".", "("))
-    )
-
-
-def locals_of(toks, scope, consts):
-    """`consts` plus every `let` of `scope` bound to a number or a Duration."""
-    out = dict(consts)
-    for i in range(*scope):
-        if toks[i][1] != "let":
-            continue
-        k = i + 2 if toks[i + 1][1] == "mut" else i + 1
-        if not is_ident(toks, k):
-            continue
-        j = k + 1
-        while j < scope[1] and toks[j][1] not in ("=", ";"):
-            j += 1
-        if j < scope[1] and toks[j][1] == "=":
-            r = Parser(toks, out).sum(j + 1)
-            if r and r[1] < len(toks) and toks[r[1]][1] == ";":
-                out[toks[k][1]] = r[0]
-    return out
-
-
-def asserted_below(toks, scope, name, consts, cap):
-    """Whether `scope` holds `assert!(name <= D` or `assert!(name < D` with D
-    a Duration below `cap`."""
-    for i in range(scope[0], scope[1] - 5):
-        if [t[1] for t in toks[i : i + 5]] != ["assert", "!", "(", name, "<"]:
-            continue
-        k = i + 6 if toks[i + 5][1] == "=" else i + 5
-        r = Parser(toks, consts).sum(k)
-        if r and r[0][0] and r[0][1] < cap and toks[r[1]][1] in (",", ")"):
-            return True
-    return False
-
-
-ARITH = ("+", "-", "*", "/", ".")
-
-
-def operand(toks, start, end, consts):
-    """The Duration operand that starts at `start`, or (`start` None) ends at
-    `end`: ("value", seconds), ("name", its name), or None for anything else."""
-    p = Parser(toks, consts)
-    for j in [start] if start is not None else range(end):
-        r = p.sum(j)
-        if r and r[0][0] and (r[1] == end if start is None else r[1] >= len(toks) or toks[r[1]][1] not in ARITH):
-            return "value", r[0][1]
-    j = start if start is not None else end - 1
-    if is_ident(toks, j) and (start is None or j + 1 >= len(toks) or toks[j + 1][1] not in ARITH):
-        return "name", toks[j][1]
-    return None
-
-
-def positions(toks, s, e):
-    """(start, end) of every Duration operand in a deadline position of
-    `toks[s:e]`, as `operand` takes them: added to a `now()`, compared with an
-    `elapsed()` or a `now() - start`, or given to `time::timeout` or
-    `recv_timeout`."""
+def deadline_violations(path, toks, consts, cap):
+    """Rule 2 for one file."""
     out = []
-    texts = [t[1] for t in toks]
-
-    def at(i, *seq):
-        return texts[i : i + len(seq)] == list(seq)
-
-    for i in range(s, e):
-        t = texts[i]
-        name = t.split("::")
-        marker = None
-        if name[-1] == "now" and at(i + 1, "(", ")", "+"):
-            out.append((i + 4, e))
-        elif name[-1] == "now" and at(i + 1, "(", ")", ".", "checked_add", "("):
-            out.append((i + 6, e))
-        elif name[-2:] == ["time", "timeout"] and at(i + 1, "("):
-            out.append((i + 2, e))
-        elif t == "recv_timeout" and at(i - 1, ".") and at(i + 1, "("):
-            out.append((i + 2, e))
-        elif t == "elapsed" and at(i + 1, "(", ")"):
-            marker = i + 3
-        elif name[-1] == "now" and at(i + 1, "(", ")", "-") and is_ident(toks, i + 4):
-            marker = i + 5
-        if marker is None:
-            continue
-        if marker < e and texts[marker] in ("<", ">"):
-            out.append((marker + 2 if at(marker + 1, "=") else marker + 1, e))
-        b = i
-        while b - 2 >= s and texts[b - 1] == "." and toks[b - 2][0] == "path":
-            b -= 2
-        c = b - 2 if b - 2 >= s and texts[b - 1] == "=" and texts[b - 2] in ("<", ">") else b - 1
-        if c >= s and texts[c] in ("<", ">"):
-            out.append((None, c))
+    for i in constructions(toks):
+        line = toks[i][2]
+        start = i
+        while start > 0 and toks[start - 1][1] not in (";", "{", "}"):
+            start -= 1
+        head = " ".join(t[1] for t in toks[start:i])
+        p = Parser(toks, consts)
+        r = p.sum(i + 2) if toks[i][1].endswith("::new") and p.at(i + 1, "(") else None
+        close = r[1] + 1 if r and p.at(r[1], ",") else r[1] if r else None
+        evaluated = r is not None and r[0][0] and p.at(close, ")") and p.at(close + 1, ";")
+        if not in_harness(path) or not CONST_ITEM.match(head):
+            out.append(f"{path}:{line}: a HangDeadline built outside a const item of the pbt_harness")
+        elif not evaluated:
+            out.append(f"{path}:{line}: a HangDeadline whose value this check cannot evaluate")
+        elif r[0][1] >= cap:
+            out.append(f"{path}:{line}: HangDeadline {float(r[0][1]):g} s is not below the nextest cap {cap} s")
     return out
 
 
-def violations(sources, default, modules):
-    """`path:line` lines, at most one per statement, for every deadline in
-    `sources` ({path: text}) not below its cap, and for every Duration in a
-    deadline position that is no literal, const or `let` of them, and no name
-    its fn asserts below the cap."""
+def violations(sources, default, modules, exempt):
+    """`path:line` lines for Rule 1 and Rule 2 over `sources` ({repo-relative
+    path: text}), and one line per stale `exempt` entry."""
     codes = {path: strip(text) for path, text in sources.items()}
-    consts = consts_of(codes)
+    consts = consts_of({p: c for p, c in codes.items() if in_harness(p)})
+    cap = min([default, *modules.values()])
     out = []
     for path, code in sorted(codes.items()):
-        cap = modules.get(pathlib.Path(path).stem, default)
-        toks = tokens(code)
-        bodies = fn_bodies(toks)
-        known_in = {}
-        for s, e in statements(toks):
-            spots = positions(toks, s, e)
-            if not spots and not ANCHOR.search(" ".join(t[1] for t in toks[s:e])):
-                continue
-            scope = scope_of(s, bodies, len(toks))
-            if scope not in known_in:
-                known_in[scope] = locals_of(toks, scope, consts)
-            known = known_in[scope]
-            found = [operand(toks, k, end, known) for k, end in spots]
-            best = longest(toks[s:e], known)
-            longest_spot = max((f[1] for f in found if f and f[0] == "value"), default=None)
-            if longest_spot is not None and (best is None or longest_spot > best[0]):
-                best = (longest_spot, toks[s][2])
-            unbounded = [
-                (k, end) for (k, end), f in zip(spots, found)
-                if f is None or (f[0] == "name" and not asserted_below(toks, scope, f[1], known, cap))
-            ]
-            if unbounded:
-                k, end = unbounded[0]
-                out.append(
-                    f"{path}:{toks[k if k is not None else end - 1][2]}: a Duration in a deadline position that is "
-                    f"no literal, const or `let` of them, and no name its fn asserts below the nextest cap {cap} s"
-                )
-            elif best and best[0] >= cap:
-                out.append(
-                    f"{path}:{best[1]}: deadline {float(best[0]):g} s is not below the nextest cap "
-                    f"{cap} s (.config/nextest.toml period x terminate-after)"
-                )
+        named = banned_lines(code)
+        if not in_harness(path) and path not in exempt:
+            out += [f"{path}:{line}: names {name}; wait through the pbt_harness (HangDeadline)" for line, name in named]
+        if path in exempt and not named:
+            out.append(f"{path}: exempt ({exempt[path]}) but names no banned identifier; drop the entry")
+        out += deadline_violations(path, tokens(code), consts, cap)
+    out += [f"{path}: exempt ({why}) but not a test file" for path, why in sorted(exempt.items()) if path not in codes]
     return out
 
 
@@ -434,10 +345,7 @@ def caps(text):
 
 
 def sources_of(root):
-    return {
-        str(p.relative_to(REPO)): p.read_text()
-        for p in sorted(root.rglob("*.rs"))
-    }
+    return {str(p.relative_to(REPO)): p.read_text() for p in sorted((root / TESTS_DIR).rglob("*.rs"))}
 
 
 def durations(secs):
@@ -467,142 +375,198 @@ def durations(secs):
     yield f"Duration::from_secs({half}).mul_f32(2.0)"
 
 
-ANCHORS = [
-    "let boot_deadline = {d};",
-    "let until = Instant::now() + {d};",
-    "let until = Instant::now().checked_add({d}).unwrap();",
-    "let until = clock.now() + {d};",
-    "let wait = Wait {{ deadline: {d}, step: 1 }};",
-    "settle(&app, HANG_DEADLINE.max({d}));",
+TEST = f"{TESTS_DIR}/a_windowed.rs"
+EXEMPT_TEST = f"{TESTS_DIR}/a_latency_windowed.rs"
+HARNESS_FILES = [f"{TESTS_DIR}/pbt_harness/settle.rs", f"{TESTS_DIR}/support/mod.rs", f"{TESTS_DIR}/test_init/mod.rs"]
+TOML = (
+    '[profile.default]\nslow-timeout = { period = "60s", terminate-after = 2 }\n'
+    "[[profile.default.overrides]]\n"
+    'filter = "binary_id(holon-gpui::main) & test(/^long_loop::/)"\n'
+    'slow-timeout = { period = "60s", terminate-after = 10 }\n'
+)
+
+# Each spelling names the identifier `{x}` on exactly one line.
+SPELLINGS = [
+    ("bare", "fn t() {{\n    let a = {x};\n}}\n"),
+    ("path-qualified", "fn t() {{\n    let a = std::time::{x}::new();\n}}\n"),
+    ("imported under another name", "use std::time::{x} as Other;\nfn t() {{}}\n"),
+    ("glob-imported and called", "use tokio::time::*;\nfn t() {{\n    {x}(1);\n}}\n"),
+    ("a method", "fn t() {{\n    let a = b.{x}();\n}}\n"),
+    ("a field type", "struct S {{\n    f: Option<{x}>,\n}}\n"),
+    ("a parameter name", "fn t({x}: Duration) {{}}\n"),
+    ("a closure body", "fn t() {{\n    let f = |b| b.{x}(1);\n}}\n"),
+    ("a macro argument", 'fn t() {{\n    assert!(b.{x}() > c, "{{c}}");\n}}\n'),
+    ("an argument over several lines", "fn t() {{\n    f(\n        a,\n        b.{x}(),\n    );\n}}\n"),
+    ("after a char literal and a lifetime", "fn t<'a>(s: &'a str) {{\n    let q = '\"';\n    let a = {x};\n}}\n"),
+]
+
+# Each hides `{x}` from the code: no identifier.
+HIDDEN = [
+    ("a line comment", "fn t() {{\n    // {x}\n}}\n"),
+    ("a doc comment", "/// {x}\nfn t() {{}}\n"),
+    ("a block comment", "fn t() {{\n    /* a\n    {x} */\n}}\n"),
+    ("a string", 'fn t() {{\n    let a = "{x}";\n}}\n'),
+    ("a string with an escaped quote", 'fn t() {{\n    let a = "\\" {x}";\n}}\n'),
+    ("a raw string", 'fn t() {{\n    let a = r#"" {x}"#;\n}}\n'),
+    ("a longer identifier", "fn t() {{\n    let a = {x}s + my_{x} + {x}2;\n}}\n"),
 ]
 
 
-def layouts(src):
-    yield "on one line", src
-    yield "over several lines", src.replace("(", "(\n        ").replace(" + ", "\n        + ").replace(" * ", "\n        * ")
+def banned_identifiers():
+    """(name, sources, toml, exempt, expected failures) for every banned
+    identifier in every spelling and place: a test file fails once; the harness,
+    an exempt file, a comment, a string or a longer identifier pass."""
+    for x in sorted(BANNED):
+        for how, src in SPELLINGS:
+            text = src.format(x=x)
+            yield f"`{x}` {how} in a test file", {TEST: text}, TOML, {}, 1
+            for h in HARNESS_FILES:
+                yield f"`{x}` {how} in {h}", {h: text}, TOML, {}, 0
+            yield f"`{x}` {how} in an exempt file", {EXEMPT_TEST: text}, TOML, {EXEMPT_TEST: "measures latency"}, 0
+        for how, src in HIDDEN:
+            yield f"`{x}` in {how} of a test file", {TEST: src.format(x=x)}, TOML, {}, 0
+    yield "an exempt file that names no banned identifier", {EXEMPT_TEST: "fn t() {}\n"}, TOML, {EXEMPT_TEST: "measures latency"}, 1
+    yield "an exempt file that names one only in a comment", {EXEMPT_TEST: "// sleep\n"}, TOML, {EXEMPT_TEST: "measures latency"}, 1
+    yield "an exempt entry with no file", {TEST: "fn t() {}\n"}, TOML, {EXEMPT_TEST: "measures latency"}, 1
 
 
-def indirections(d):
-    """(name, {path: text} prefix, the expression a statement names)."""
-    yield "inline", {}, d
-    yield "through a const of another file", {"t/consts.rs": f"pub const WAIT: Duration = {d};\n"}, "WAIT"
-    if d.startswith("Duration::from_secs(") and d.endswith(")") and d.count("(") == 1:
-        n = d[len("Duration::from_secs("):-1]
-        yield "through a number const", {"t/consts.rs": f"const SECS: u64 = {n};\n"}, "Duration::from_secs(SECS)"
+def hang_deadline_consts():
+    """(name, sources, toml, exempt, expected failures) for HangDeadline consts
+    below, at and over the smallest cap, in every Duration spelling, through
+    other consts; constructions outside a harness const item; and caps that a
+    generated nextest.toml lowers."""
+    h = HARNESS_FILES[0]
+    item = "pub const D: HangDeadline = HangDeadline::new({d});\n"
+    for secs, want in ((60, 0), (120, 1), (180, 1)):
+        for d in durations(secs):
+            vias = [
+                ("inline", {h: item.format(d=d)}),
+                ("through a Duration const of another harness file", {
+                    HARNESS_FILES[1]: f"pub const WAIT: Duration = {d};\n", h: item.format(d="WAIT")}),
+                ("in a pub(in crate::pbt_harness) const", {
+                    h: f"pub(in crate::pbt_harness) const D: HangDeadline = HangDeadline::new({d});\n"}),
+                ("path-qualified over several lines", {
+                    h: f"pub const D: settle::HangDeadline =\n    settle::HangDeadline::new(\n        {d},\n    );\n"}),
+                ("after a doc comment and an attribute", {
+                    h: f"/// The hang guard.\n#[allow(dead_code)]\n" + item.format(d=d)}),
+                ("in a const of a fn body", {h: f"fn f() {{\n    const D: HangDeadline = HangDeadline::new({d});\n}}\n"}),
+            ]
+            if d == f"Duration::from_secs({secs})":
+                vias.append(("through a number const", {
+                    h: f"const SECS: u64 = {secs};\n" + item.format(d="Duration::from_secs(SECS)")}))
+            for via, sources in vias:
+                yield f"a {secs} s HangDeadline `{d}` {via}", sources, TOML, {}, want
+    one = "Duration::from_secs(1)"
+    for place, src in [
+        ("a let", f"fn f() {{\n    let d = HangDeadline::new({one});\n}}\n"),
+        ("a static", f"static D: HangDeadline = HangDeadline::new({one});\n"),
+        ("a call argument", f"fn f() {{\n    settle(HangDeadline::new({one}));\n}}\n"),
+        ("a struct literal", f"fn f() -> HangDeadline {{\n    HangDeadline {{ duration: {one} }}\n}}\n"),
+        ("a const of a struct literal", f"const D: HangDeadline = HangDeadline {{ duration: {one} }};\n"),
+        ("a const that calls a fn", "const D: HangDeadline = HangDeadline::new(short());\n"),
+        ("a const of a runtime name", "const D: HangDeadline = HangDeadline::new(wait);\n"),
+        ("a const of a number", "const D: HangDeadline = HangDeadline::new(1);\n"),
+        ("a const followed by more", f"const D: HangDeadline = HangDeadline::new({one}).max(X);\n"),
+    ]:
+        yield f"a HangDeadline built in {place} of the harness", {h: src}, TOML, {}, 1
+    yield "a HangDeadline const in a test file", {TEST: item.format(d=one)}, TOML, {}, 1
+    yield ("a HangDeadline const in an exempt file", {EXEMPT_TEST: "use std::time::Instant;\n" + item.format(d=one)},
+           TOML, {EXEMPT_TEST: "measures latency"}, 1)
+    yield "the struct and impl of HangDeadline", {
+        h: "pub struct HangDeadline {\n    duration: Duration,\n}\nimpl HangDeadline {\n"
+        "    const fn new(duration: Duration) -> Self {\n        Self { duration }\n    }\n}\n"
+        "impl From<HangDeadline> for HangDeadline {}\n"}, TOML, {}, 0
+    for period, after in ((60, 2), (30, 3), (10, 5), (20, 9)):
+        cap = period * after
+        for module_cap in (None, cap // 2, cap * 5):
+            toml = f'[profile.default]\nslow-timeout = {{ period = "{period}s", terminate-after = {after} }}\n'
+            if module_cap is not None:
+                toml += (
+                    "[[profile.default.overrides]]\n"
+                    'filter = "binary_id(holon-gpui::main) & test(/^some_loop::/)"\n'
+                    f'slow-timeout = {{ period = "{module_cap}s", terminate-after = 1 }}\n'
+                    "[[profile.default.overrides]]\n"
+                    'filter = "binary_id(holon-app::main) & test(/^x::/)"\n'
+                    'slow-timeout = { period = "1s", terminate-after = 1 }\n'
+                )
+            smallest = min(cap, module_cap or cap)
+            for secs, want in ((smallest - 1, 0), (smallest, 1), (smallest + 1, 1)):
+                for d in (f"Duration::from_secs({secs})", f"Duration::from_millis({secs * 1000})"):
+                    yield (f"a {secs} s HangDeadline under a {cap} s cap and a {module_cap} s module cap",
+                           {h: item.format(d=d)}, toml, {}, want)
 
 
-def deadline_forms():
-    """Every spelling of a 180 s deadline: each Duration constructor of that
-    length, bound to a name that says deadline or added to `Instant::now()`."""
-    durations = [
-        "Duration::from_secs(180)",
-        "Duration::from_millis(180_000)",
-        "Duration::from_millis(180000)",
-        "Duration::from_micros(180_000_000)",
-        "Duration::from_secs_f64(180.0)",
-        "Duration::from_secs_f32(180.0)",
-    ]
-    for d in durations:
-        yield f"{d} named a deadline", f"let boot_deadline = {d};"
-        yield f"Instant::now() + {d}", f"let until = Instant::now() + {d};"
-        yield f"Instant::now().checked_add({d})", f"let until = Instant::now().checked_add({d}).unwrap();"
-
-
-def deadline_cases():
-    """(name, sources, expected failures) for each spelling of a 180 s deadline
-    (one failure) and of a 60 s one (none), under a 120 s cap."""
-    for secs, want in ((180, 1), (60, 0)):
-        for d, anchor in itertools.product(list(durations(secs)), ANCHORS):
-            for via, prefix, expr in indirections(d):
-                for layout, src in layouts(anchor.format(d=expr)):
-                    name = f"{secs} s as `{d}` in `{anchor}` {via} {layout}"
-                    yield name, {**prefix, "t/form.rs": f"fn t() {{\n    {src}\n}}\n"}, want
-
-
-def carried_deadlines():
-    """(name, sources, expected failures) for a 180 s deadline (one failure)
-    and a 60 s one (none, unless a helper's argument that nothing bounds
-    carries it) whose Duration reaches the deadline through a local binding, a
-    helper's argument, or an `elapsed()` comparison."""
-    carriers = [
-        ("a local binding", "fn t() {{\n    let wait = {d};\n    let deadline = Instant::now() + wait;\n}}\n", 0),
-        ("a helper argument added to now()", "fn f(timeout: Duration) {{\n    let until = Instant::now() + timeout;\n}}\nfn t() {{\n    f({d});\n}}\n", 1),
-        ("a helper argument against elapsed()", "fn f(timeout: Duration) {{\n    let start = Instant::now();\n    while start.elapsed() < timeout {{}}\n}}\nfn t() {{\n    f({d});\n}}\n", 1),
-        ("elapsed() against the Duration", "fn t() {{\n    let start = Instant::now();\n    while start.elapsed() < {d} {{}}\n}}\n", 0),
-    ]
-    for secs, want in ((180, 1), (60, 0)):
-        for d, (via, src, unbounded) in itertools.product(list(durations(secs)), carriers):
-            yield f"{secs} s as `{d}` through {via}", {"t/carried.rs": src.format(d=d)}, max(want, unbounded)
-
-
-POSITIONS = [
-    "let until = Instant::now() + {x};",
-    "let until = clock.now().checked_add({x}).unwrap();",
-    "while start.elapsed() <= {x} {{}}",
-    "assert!({x} > start.elapsed(), \"hung\");",
-    "if clock.now() - start >= {x} {{}}",
-    "let row = rx.recv_timeout({x});",
-    "let row = tokio::time::timeout({x}, fut).await;",
-]
-
-
-def bounded_positions():
-    """(name, sources, expected failures) for each deadline position given a
-    Duration by each carrier: a literal or a `let` of one fails at 180 s and
-    passes at 60 s; a helper's argument fails unless the helper asserts it
-    below the cap; a field fails."""
+def fixed_cases():
+    """(name, sources, toml, exempt, expected failures): the deadline forms that
+    rounds 1-4 of the position check missed (F1, F2, F3 and the C1 probes), in a
+    test file, each failing once per line that names a clock or a timed wait."""
     hang = "const HANG_DEADLINE: Duration = Duration::from_secs(60);\n"
-    for pos in POSITIONS:
-        for secs, want in ((180, 1), (60, 0)):
-            for d in durations(secs):
-                carriers = [
-                    ("inline", f"fn t() {{\n    {pos.format(x=d)}\n}}\n", want),
-                    ("through a let", f"fn t() {{\n    let wait = {d};\n    {pos.format(x='wait')}\n}}\n", want),
-                ]
-                for via, src, n in carriers:
-                    yield f"{secs} s as `{d}` {via} in `{pos}`", {"t/pos.rs": src}, n
-        for via, guard, n in [
-            ("an argument nothing bounds", "", 1),
-            ("an argument asserted below the cap", 'assert!(timeout <= HANG_DEADLINE, "too long");', 0),
-            ("an argument asserted strictly below the cap", "assert!(timeout < Duration::from_secs(90));", 0),
-            ("an argument asserted below 180 s", "assert!(timeout <= Duration::from_secs(180));", 1),
-            ("another argument asserted", 'assert!(other <= HANG_DEADLINE, "too long");', 1),
+    positions = [
+        "let until = Instant::now() + {x};",
+        "let until = clock.now().checked_add({x}).unwrap();",
+        "while start.elapsed() <= {x} {{}}",
+        'assert!({x} > start.elapsed(), "hung");',
+        "if clock.now() - start >= {x} {{}}",
+        "let row = rx.recv_timeout({x});",
+        "let row = tokio::time::timeout({x}, fut).await;",
+    ]
+    for secs in (180, 60):
+        for d in durations(secs):
+            for via, body, n in [
+                ("a bound Instant plus the Duration",
+                 "let start = Instant::now();\n    let end = start + {d};\n    while Instant::now() < end {{}}", 2),
+                ("duration_since against the Duration",
+                 "let start = Instant::now();\n    while Instant::now().duration_since(start) < {d} {{}}", 2),
+                ("Instant::now().add", "let until = Instant::now().add({d});", 1),
+                ("a timeout imported by name", "let r = timeout({d}, fut).await;", 1),
+                ("the Duration minus elapsed()",
+                 "let start = Instant::now();\n    let left = {d}.saturating_sub(start.elapsed());", 2),
+                ("a condvar wait_timeout", "let r = cv.wait_timeout(g, {d});", 1),
+                ("a select! against a sleep",
+                 'tokio::select! {{ _ = tokio::time::sleep({d}) => panic!("hung"), _ = fut => {{}} }}', 1),
+                ("an executor timer", "cx.background_executor().timer({d}).await;", 1),
+            ]:
+                yield (f"{secs} s as `{d}` through {via}", {TEST: f"fn t() {{\n    {body.format(d=d)}\n}}\n"},
+                       TOML, {}, n)
+        for unit, n in (("as_secs", secs), ("as_millis", secs * 1000)):
+            yield (f"{secs} s as elapsed().{unit}() < {n}",
+                   {TEST: f"fn t() {{\n    let start = Instant::now();\n    while start.elapsed().{unit}() < {n} {{}}\n}}\n"},
+                   TOML, {}, 2)
+    yield "a helper argument added to a bound Instant", {
+        TEST: "fn f(timeout: Duration) {\n    let start = Instant::now();\n    let end = start + timeout;\n"
+        "    while Instant::now() < end {}\n}\n"}, TOML, {}, 4
+    yield "a helper argument against a bound clock reading", {
+        TEST: "fn f(wait: Duration) {\n    let start = clock.now();\n    while clock.now() < start + wait {}\n}\n"
+        "fn t() {\n    f(Duration::from_secs(180));\n}\n"}, TOML, {}, 2
+    guard = 'assert!(timeout <= HANG_DEADLINE, "too long");'
+    for pos in positions:
+        use = pos.format(x="timeout")
+        for via, body, n in [
+            ("asserted before the deadline", f"{guard}\n    {use}", 3),
+            ("bound again after the assert", f"{guard}\n    let timeout = timeout * 3;\n    {use}", 4),
+            ("bound again with mut after the assert", f"{guard}\n    let mut timeout = timeout;\n    timeout *= 3;\n    {use}", 5),
+            ("asserted after the deadline", f"{use}\n    {guard}", 3),
         ]:
-            src = f"{hang}fn f(timeout: Duration, other: Duration) {{\n    {guard}\n    {pos.format(x='timeout')}\n}}\n"
-            yield f"{via} in `{pos}`", {"t/pos.rs": src}, n
-        yield f"a field in `{pos}`", {"t/pos.rs": f"fn t(&self) {{\n    {pos.format(x='self.timeout')}\n}}\n"}, 1
+            yield f"an argument {via} in `{pos}`", {TEST: f"{hang}fn f(timeout: Duration) {{\n    {body}\n}}\n"}, TOML, {}, n
+
+
+def cases():
+    yield from banned_identifiers()
+    yield from hang_deadline_consts()
+    yield from fixed_cases()
 
 
 def self_check():
-    toml = (
-        '[profile.default]\nslow-timeout = { period = "30s", terminate-after = 4 }\n'
-        "[[profile.default.overrides]]\n"
-        'filter = "binary_id(holon-gpui::main) & test(/^long_loop::/)"\n'
-        'slow-timeout = { period = "60s", terminate-after = 10 }\n'
-    )
-    default, modules = caps(toml)
-    cases = [
-        ("a 180 s boot deadline", {"t/boot.rs": "let boot_deadline = Instant::now() + Duration::from_secs(180);"}, 1),
-        ("a deadline equal to the cap", {"t/eq.rs": "let deadline = Duration::from_secs(120);"}, 1),
-        ("a 60 s hang guard", {"t/ok.rs": "let deadline = Instant::now() + Duration::from_secs(60);"}, 0),
-        ("a 180 s deadline under a 600 s override", {"t/long_loop.rs": "let deadline = Instant::now() + Duration::from_secs(180);"}, 0),
-        ("a 180 s duration that is no deadline", {"t/hold.rs": "let hold = Duration::from_secs(180);"}, 0),
-        ("a 180 s deadline in a comment", {"t/c.rs": "// let deadline = Duration::from_secs(180);\nlet x = 1;"}, 0),
-        ("a 180 s deadline in a string", {"t/s.rs": 'let msg = "deadline Duration::from_secs(180)";'}, 0),
-        ("a 180 s hold beside a deadline statement", {"t/h.rs": "let hold = Duration::from_secs(180);\nlet deadline = Duration::from_secs(60);"}, 0),
-        ("a 180 s deadline after a multi-line string", {"t/m.rs": 'let s = "a\nb";\nlet deadline =\n    Duration::from_secs(180);'}, 1),
-    ]
-    cases += list(deadline_cases())
-    cases += [(f"a 180 s deadline written as {form}", {"t/form.rs": src}, 1) for form, src in deadline_forms()]
-    cases += list(carried_deadlines())
-    cases += list(bounded_positions())
     wrong = 0
-    for name, sources, want in cases:
-        got = violations(sources, default, modules)
+    total = 0
+    for name, sources, toml, exempt, want in cases():
+        default, modules = caps(toml)
+        got = violations(sources, default, modules, exempt)
+        total += 1
         if len(got) != want:
             print(f"[windowed-deadlines] self-check {name}: {len(got)} failure(s), expected {want}: {got}")
             wrong += 1
-    print(f"[windowed-deadlines] self-check: {len(cases) - wrong} of {len(cases)} cases as expected")
+    print(f"[windowed-deadlines] self-check: {total - wrong} of {total} cases as expected")
     return wrong
 
 
@@ -613,10 +577,10 @@ def main(argv):
         return 1 if wrong else 0
     toml = pathlib.Path(argv[0]) if argv else NEXTEST
     default, modules = caps(toml.read_text())
-    bad = violations(sources_of(TESTS), default, modules)
+    bad = violations(sources_of(REPO), default, modules, EXEMPT)
     for line in bad:
         print(line)
-    print(f"[windowed-deadlines] {len(bad)} deadline(s) not below the cap (default cap {default} s)")
+    print(f"[windowed-deadlines] {len(bad)} violation(s) (smallest holon-gpui cap {min([default, *modules.values()])} s)")
     return 1 if bad else 0
 
 

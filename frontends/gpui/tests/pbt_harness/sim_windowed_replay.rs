@@ -32,6 +32,7 @@ use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
 
 use super::settle::HANG_DEADLINE;
+use super::settle::HangDeadline;
 use super::settle::PUMP_TICKS;
 use super::settle::Pump;
 use super::settle::SettleError;
@@ -70,7 +71,15 @@ const CHORD_FOCUS_CLICK_ATTEMPTS: usize = 3;
 
 /// How long [`SimUserDriver::scroll_to_entity`] waits for the interaction
 /// pump's reply: a hang guard below the nextest cap, not a pace.
-const SCROLL_REPLY_DEADLINE: Duration = Duration::from_secs(10);
+const SCROLL_REPLY_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(10));
+
+/// How long one click-to-focus attempt of [`SimUserDriver::send_key_chord`]
+/// waits for focus to land before it clicks again.
+const FOCUS_LAND_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(1));
+
+/// How long a key of [`SimUserDriver::send_key_chord`] waits for its editor to
+/// take window focus or consume it.
+const KEY_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(2));
 
 // ---------------------------------------------------------------------------
 // SimUserDriver — UserDriver over direct TestPlatform dispatch
@@ -347,15 +356,12 @@ impl SimUserDriver {
     fn dispatch_keystroke_until_handled(
         &self,
         ks_str: &str,
-        timeout: Duration,
+        deadline: HangDeadline,
         context: &str,
     ) -> Result<(), anyhow::Error> {
         let ks = Keystroke::parse(ks_str)
             .map_err(|e| anyhow::anyhow!("{context}: bad keystroke {ks_str:?}: {e}"))?;
-        assert!(
-            timeout <= HANG_DEADLINE,
-            "a keystroke deadline of {timeout:?} outlives the nextest cap; ask for at most {HANG_DEADLINE:?}"
-        );
+        let timeout = deadline.duration();
         let app = unsafe { &*self.app_ptr };
         let clock = app.clock();
         let start = clock.now();
@@ -373,7 +379,7 @@ impl SimUserDriver {
                     self.engine.ui_watermark(),
                     &mut || self.pump(),
                     &mut || self.focused_editor() != focus,
-                    left,
+                    deadline.at_most(left),
                 )
             {
                 anyhow::bail!("{context}: keystroke {ks_str:?} never consumed within {timeout:?}");
@@ -515,7 +521,7 @@ impl UserDriver for SimUserDriver {
                         .map(|u| u.as_str())
                         == Some(id)
                 },
-                Duration::from_secs(1),
+                FOCUS_LAND_DEADLINE,
             );
             if landed {
                 break;
@@ -549,7 +555,7 @@ impl UserDriver for SimUserDriver {
                         && info.focused == Some(true)
                 })
             },
-            Duration::from_secs(2),
+            KEY_DEADLINE,
         );
         if !window_focused {
             anyhow::bail!(
@@ -565,13 +571,13 @@ impl UserDriver for SimUserDriver {
             let target = (*target).max(0) as usize;
             self.dispatch_keystroke_until_handled(
                 "home",
-                Duration::from_secs(2),
+                KEY_DEADLINE,
                 "send_key_chord(position)",
             )?;
             for _ in 0..target {
                 self.dispatch_keystroke_until_handled(
                     "right",
-                    Duration::from_secs(2),
+                    KEY_DEADLINE,
                     "send_key_chord(position)",
                 )?;
             }
@@ -591,7 +597,7 @@ impl UserDriver for SimUserDriver {
             let ks_str = format!("{mod_prefix}{name}");
             self.dispatch_keystroke_until_handled(
                 &ks_str,
-                Duration::from_secs(2),
+                KEY_DEADLINE,
                 "send_key_chord",
             )?;
         }
@@ -915,7 +921,11 @@ impl UserDriver for SimUserDriver {
             .map(|m| format!("{m}-"))
             .collect::<String>()
             + keystroke;
-        self.dispatch_keystroke_until_handled(&ks_str, timeout, "send_raw_keystroke_until_handled")
+        self.dispatch_keystroke_until_handled(
+            &ks_str,
+            HANG_DEADLINE.at_most(timeout),
+            "send_raw_keystroke_until_handled",
+        )
     }
 
     /// `false`, mirroring `GpuiUserDriver` (which inherits the default):
