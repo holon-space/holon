@@ -5416,8 +5416,9 @@ impl FileSyncController {
     /// normal files off the parse path — it matches EITHER marker
     /// (`share-role` on the mount, `shared-tree-id` stamped on descendants),
     /// since a page share's mount drawer does not always round-trip while its
-    /// descendants' `shared-tree-id` always does. No registry (SqlOnly /
-    /// tests) ⇒ `Ordinary`.
+    /// descendants' `shared-tree-id` always does. A file with neither marker
+    /// is still asked for by its document id. No registry (SqlOnly / tests)
+    /// ⇒ `Ordinary`.
     async fn probe_share_file(&self, path: &Path, disk_content: &str) -> Result<ShareProbe> {
         // A shared-subtree projection file is one Holon RENDERED from a shared
         // Loro doc. A read-only-tier format is authoritative input Holon never
@@ -5430,7 +5431,19 @@ impl FileSyncController {
         }
         let lc = disk_content.to_ascii_lowercase();
         if !lc.contains("share-role") && !lc.contains("shared-tree-id") {
-            return Ok(ShareProbe::Ordinary);
+            // A page share with no stamped headline left carries no marker, so
+            // its document id decides. An id the format refuses never gets
+            // here from the ingest, which refuses that file by name first.
+            let (Some(reg), Ok(Some(id))) = (
+                &self.mount_registry,
+                self.adapter(path)?.doc_id_from_content(disk_content),
+            ) else {
+                return Ok(ShareProbe::Ordinary);
+            };
+            return Ok(match reg.registered_mount(&id).await? {
+                Some(kind) => ShareProbe::RegisteredMount(id, kind),
+                None => ShareProbe::Ordinary,
+            });
         }
         let parsed = self.adapter(path)?.parse(
             path,

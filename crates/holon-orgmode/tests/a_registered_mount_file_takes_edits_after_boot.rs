@@ -2087,6 +2087,29 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     proptest!(ProptestConfig::with_cases(16), |(case in any_case())| {
         check(&case).map_err(TestCaseError::fail)?;
     });
+    // Disabled in the trace cfg: Compare and Rename are the compare-then-rename
+    // write, which `WriteDesign = "swap"` turns off; Done is the stutter step
+    // no run emits.
+    let not_traced = ["Compare", "Rename", "Done"];
+    let counts = crate::share_file_base_trace::ACTION_COUNTS.lock().unwrap();
+    let table: Vec<(String, u64)> = SpecModel::share_file_base()
+        .actions()
+        .into_iter()
+        .map(|a| {
+            let n = counts.get(&a).copied().unwrap_or(0);
+            (a, n)
+        })
+        .collect();
+    println!("ACTION_COUNTS {table:?}");
+    let unreached: Vec<&String> = table
+        .iter()
+        .filter(|(a, n)| *n == 0 && !not_traced.contains(&a.as_str()))
+        .map(|(a, _)| a)
+        .collect();
+    assert!(
+        unreached.is_empty(),
+        "spec actions no replayed trace took: {unreached:?}"
+    );
 }
 
 /// A vault from before #1634: the mount file has no `file` row and no

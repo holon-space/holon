@@ -135,7 +135,11 @@ pub fn observe(root: &Path, path: &Path, held: bool) -> String {
     let row = EntityUri::file(&rel.to_string_lossy());
     let bases = root.join(".holon").join("bases");
     let base_path = bases.join(BaseSidecars::hash(&row.to_string()));
-    let read = |p: &Path| std::fs::read_to_string(p).ok();
+    let read = |p: &Path| match std::fs::read_to_string(p) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("observe: read {}: {e}", p.display()),
+    };
     let disk = read(path).unwrap_or_default();
     let base = read(&base_path);
     let intent = read(&base_path.with_extension("intent"));
