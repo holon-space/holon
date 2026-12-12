@@ -8547,6 +8547,122 @@ mod tests {
         .with_shared_trees(backend.manager.clone() as Arc<dyn SharedTreeStore>)
     }
 
+    /// A field write through the cell registry.
+    #[derive(Clone, Debug)]
+    enum FieldWrite {
+        Content(String),
+        Collapsed(bool),
+        /// A keystroke's route: the editor's content cell.
+        Typed(String),
+    }
+
+    /// A field write through the cell registry on a block that lives in a
+    /// page share's doc lands in that doc: the ingest of an outside edit and
+    /// an editor keystroke both write this way.
+    #[test]
+    fn a_field_write_on_a_shared_page_block_lands_in_the_share_doc() {
+        use holon_api::repository::CoreOperations;
+        use holon_core::cell_registry::EntityCellRegistry;
+        use holon_core::cell_registry::EntityCellRegistryExt;
+        use proptest::prelude::any;
+        use proptest::test_runner::Config;
+        use proptest::test_runner::TestCaseError;
+        use proptest::test_runner::TestRunner;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fixture = rt.block_on(PageShareFixture::shared());
+        let registry = rt.block_on(registry_of(&fixture.a));
+        let share_doc = fixture
+            .a
+            .manager
+            .get_doc(&fixture.shared_tree_id)
+            .expect("the owner holds its share's doc");
+        let share = crate::loro_backend::LoroBackend::from_document(
+            Arc::new(crate::LoroDocument::from_existing(
+                share_doc,
+                fixture.shared_tree_id.as_str(),
+            )),
+            Arc::new(holon_api::SystemClock),
+        );
+        let run = |block: &str, write: &FieldWrite| -> std::result::Result<(), String> {
+            rt.block_on(async {
+                let uri = EntityUri::block(block);
+                let (field, value) = match write {
+                    FieldWrite::Content(s) => ("content", Value::String(s.clone())),
+                    FieldWrite::Collapsed(b) => ("collapsed", Value::Boolean(*b)),
+                    FieldWrite::Typed(s) => ("content", Value::String(s.clone())),
+                };
+                if let FieldWrite::Typed(s) = write {
+                    let registry: &dyn EntityCellRegistry = &registry;
+                    registry
+                        .editable_field::<String>(&uri, field)
+                        .map_err(|e| format!("the editor cell of {uri}: {e:#}"))?
+                        .set(s.clone())
+                        .await
+                        .map_err(|e| format!("typing {s:?} into {uri}: {e:#}"))?;
+                } else {
+                    registry
+                        .write_field(&uri, field, value)
+                        .await
+                        .map_err(|e| format!("write_field({uri}, {write:?}): {e:#}"))?;
+                }
+                let held = share
+                    .get_block(uri.as_str())
+                    .await
+                    .map_err(|e| format!("the share doc does not hold {uri}: {e:?}"))?;
+                let matches = match write {
+                    FieldWrite::Content(s) | FieldWrite::Typed(s) => held.content == *s,
+                    FieldWrite::Collapsed(b) => held.collapsed == *b,
+                };
+                if matches {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "after {write:?} the share doc holds {uri} as content {:?}, collapsed {}",
+                        held.content, held.collapsed
+                    ))
+                }
+            })
+        };
+        let static_examples = [
+            ("p-child", FieldWrite::Content("outside edited".into())),
+            ("shared-page", FieldWrite::Collapsed(true)),
+            ("p-child", FieldWrite::Typed("typed in the app".into())),
+        ];
+        let failed: Vec<String> = static_examples
+            .iter()
+            .filter_map(|(block, write)| {
+                run(block, write)
+                    .err()
+                    .map(|e| format!("static example {block} {write:?}: {e}"))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        let mut runner = TestRunner::new(Config {
+            cases: 32,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let writes = (
+            prop_oneof![Just("shared-page"), Just("p-child")],
+            prop_oneof![
+                "\\PC{0,12}".prop_map(FieldWrite::Content),
+                any::<bool>().prop_map(FieldWrite::Collapsed),
+                "\\PC{0,12}".prop_map(FieldWrite::Typed),
+            ],
+        );
+        let result = runner.run(&writes, |(block, write)| {
+            run(block, &write).map_err(TestCaseError::fail)
+        });
+        rt.block_on(fixture.close());
+        if let Err(e) = result {
+            panic!("{e}");
+        }
+    }
+
     /// The stable id of the mount that places `shared_tree_id` on `backend`.
     async fn mount_id_on(backend: &LoroShareBackend, shared_tree_id: &str) -> EntityUri {
         backend

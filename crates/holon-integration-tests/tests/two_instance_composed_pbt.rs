@@ -112,7 +112,24 @@ fn outside_edits_of_a_shared_page(
 
 /// Fixed cases the property runs before its random draws.
 fn two_instance_static_examples() -> Vec<(&'static str, ReferenceState, Vec<E2ETransition>)> {
-    vec![outside_edit_of_a_shared_page_reaches_the_receiver()]
+    vec![
+        outside_edit_of_a_shared_page_reaches_the_receiver(),
+        (
+            "a-shared-container-converges-after-one-round",
+            wide_e2e_ref(),
+            vec![
+                E2ETransition::ShareContainer(
+                    holon_integration_tests::pbt::transitions::ShareContainer {
+                        selector: "holon_tree".to_string(),
+                        principal: "receiver".to_string(),
+                    },
+                ),
+                E2ETransition::SyncNow(SyncNow {
+                    owner_to_receiver: true,
+                }),
+            ],
+        ),
+    ]
 }
 
 /// The owner shares a page, an outside editor adds a headline to that page's

@@ -2741,6 +2741,19 @@ impl LoroBackend {
         Err(ApiError::BlockNotFound { id: id.to_string() })
     }
 
+    /// The doc and node that hold `id`, by the same route every write takes,
+    /// so a cell's container lives where the structural writes land.
+    pub(crate) fn resolve_node(
+        &self,
+        id: &str,
+    ) -> Result<(Arc<loro::LoroDoc>, loro::TreeID), ApiError> {
+        let target = self.resolve_write_target_sync(id)?;
+        let (doc, tree_id) = self.target_doc(&target);
+        // ALLOW(loro_doc_escape): the cell backings' retained container
+        // handles read single containers of already-born blocks.
+        Ok((doc.doc(), tree_id))
+    }
+
     /// One sibling level inside a non-global doc (a shared subtree, or the
     /// layout). A half-born child is withheld rather than erred, exactly as the
     /// global path does.

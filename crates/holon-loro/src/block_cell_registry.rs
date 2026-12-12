@@ -52,11 +52,6 @@ use crate::loro_text_cell_backing::LoroTextCellBacking;
 /// [`EntityCellRegistry`], and the composition root picks one.
 pub struct BlockCellRegistry {
     cache: CellCache,
-    doc: Arc<LoroDoc>,
-    /// The device-local layout doc. Cell resolution probes it alongside the
-    /// global doc: a layout block's `content` container lives there, and a
-    /// registry that only knew the global doc would report it missing.
-    layout_doc: Option<Arc<LoroDoc>>,
     backend: Arc<LoroBackend>,
     /// The dispatcher's write-tier authority.
     ///
@@ -94,17 +89,9 @@ impl BlockCellRegistry {
         write_tier: Arc<dyn WriteTierAuthority>,
         clock: Arc<dyn holon_api::Clock>,
     ) -> Self {
-        // ALLOW(loro_doc_escape): the cell backings' retained container handles
-        // read single containers of already-born blocks; the scoped-capability
-        // ruling keeps them outside the doc-boundary lock.
-        let doc = loro_doc.doc();
-        // ALLOW(loro_doc_escape): same scoped-capability ruling, layout doc.
-        let layout_doc = layout.doc();
         let backend = Arc::new(LoroBackend::from_document(loro_doc, clock).with_layout_doc(layout));
         Self {
             cache: CellCache::new(),
-            doc,
-            layout_doc: Some(layout_doc),
             backend,
             write_tier,
             text_undo_arm: None,
@@ -200,12 +187,10 @@ impl BlockCellRegistry {
         write_tier: Arc<dyn WriteTierAuthority>,
         clock: Arc<dyn holon_api::Clock>,
     ) -> Self {
-        let loro_doc = LoroDocument::from_existing(doc.clone(), "test");
+        let loro_doc = LoroDocument::from_existing(doc, "test");
         let backend = Arc::new(LoroBackend::from_document(Arc::new(loro_doc), clock));
         Self {
             cache: CellCache::new(),
-            doc,
-            layout_doc: None,
             backend,
             write_tier,
             text_undo_arm: None,
@@ -213,34 +198,28 @@ impl BlockCellRegistry {
         }
     }
 
-    /// The docs cell resolution walks, in probe order.
-    fn docs(&self) -> impl Iterator<Item = &Arc<LoroDoc>> {
-        std::iter::once(&self.doc).chain(self.layout_doc.iter())
-    }
-
-    /// The meta map of the canonical node carrying `block_id`, from the
-    /// stable-id index of each doc in probe order — the read/write root shared
-    /// by the content container and every scalar property. Errors loudly if the
-    /// block isn't in the tree (inbound consumer hasn't applied the create yet,
-    /// or it was never imported), never silently falling to SQL.
+    /// The meta map of the canonical node carrying `block_id`, in the doc the
+    /// backend routes its writes to (layout, global or a loaded share) — the
+    /// read/write root shared by the content container and every scalar
+    /// property. Errors loudly if the block isn't in the tree (inbound
+    /// consumer hasn't applied the create yet, or it was never imported),
+    /// never silently falling to SQL.
     fn resolve_node_meta(&self, block_id: &str) -> Result<(Arc<LoroDoc>, loro::LoroMap)> {
-        let bare_id = block_id.strip_prefix("block:").unwrap_or(block_id);
-        for doc in self.docs() {
-            let Some(node) = LoroDocument::from_existing(doc.clone(), "cell-registry")
-                .find_by_stable_id(bare_id)?
-            else {
-                continue;
-            };
-            let meta = doc
-                .get_tree(TREE_NAME)
-                .get_meta(node)
-                .map_err(|e| anyhow!("tree.get_meta({node:?}) for {block_id}: {e:#}"))?;
-            return Ok((doc.clone(), meta));
-        }
-        Err(anyhow!(
-            "Block {block_id} not found in Loro tree (inbound consumer hasn't applied the create \
-             event yet, or the block was never imported)"
-        ))
+        let (doc, node) = match self.backend.resolve_node(block_id) {
+            Ok(found) => found,
+            Err(holon_api::ApiError::BlockNotFound { .. }) => {
+                return Err(anyhow!(
+                    "Block {block_id} not found in Loro tree (inbound consumer hasn't applied \
+                     the create event yet, or the block was never imported)"
+                ));
+            }
+            Err(e) => return Err(anyhow!("resolve {block_id} in the Loro docs: {e:?}")),
+        };
+        let meta = doc
+            .get_tree(TREE_NAME)
+            .get_meta(node)
+            .map_err(|e| anyhow!("tree.get_meta({node:?}) for {block_id}: {e:#}"))?;
+        Ok((doc, meta))
     }
 
     fn resolve_loro_text_container(&self, block_id: &str) -> Result<(Arc<LoroDoc>, LoroText)> {
