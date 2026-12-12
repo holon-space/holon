@@ -1,14 +1,20 @@
-//! A finger held still on a block's editor opens the editor's context menu,
-//! and a tap on its items acts on that block, in a REAL window over a REAL
-//! booted session with the share backend.
+//! A press on any row opens that row's editor menu, and a tap on its items
+//! acts on that row, in a REAL window over a REAL booted session with the share
+//! backend.
 //!
-//! Drawn: the window shape, the seeded row, and the menu item. Each case taps
-//! the row to put the caret in it, long-presses the editor (`touch_long_press`,
-//! the gpui-mobile classifier), and taps the item where the window painted it
-//! (its `editor-menu-*` tracker). Then:
+//! Drawn: the window shape and a sequence of steps: taps on rows (the caret
+//! moves there), taps on no row, and presses (a held finger through the
+//! gpui-mobile classifier, or a mouse right click) on a row where the window
+//! paints it — its editor with the caret, its read-only text without — each
+//! followed by a tap on a menu item where the window painted it (its
+//! `editor-menu-*` tracker). After a press:
+//! - only the pressed row's menu items are painted;
 //! - Copy block ID: the clipboard holds the row's bare id;
 //! - Share subtree…: the ticket modal is open, no share error, and the row now
 //!   hangs under the ticket's mount block.
+//!
+//! After every step no editor menu is painted and no right click waits for an
+//! editor to mount.
 //!
 //! Run: `cargo test -p holon-gpui --features pbt --test main
 //! touch_context_menu_windowed:: -- --test-threads=1`
@@ -113,34 +119,146 @@ impl Item {
     }
 }
 
+/// How the row is pressed for its menu.
 #[derive(Debug, Clone, Copy)]
+enum Press {
+    /// A finger held still (`touch_long_press`): the phone.
+    Finger,
+    /// A plain right click of the mouse: the desktop.
+    Mouse,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// A tap on the row where it is painted: the caret moves there.
+    Tap(usize),
+    /// A tap below the last row, on no row.
+    TapElsewhere,
+    /// A press on the row where it is painted (its editor with the caret, its
+    /// read-only text without), then a tap on `item` in the menu.
+    Press {
+        row: usize,
+        press: Press,
+        item: Item,
+    },
+    /// A mouse right click on `row` and, before the window paints again, a
+    /// click on `then`: the caret moves to `then` before `row`'s editor
+    /// renders, so no menu opens. A drawn row with the caret gives way to a
+    /// third row.
+    RightClickThenClick { row: usize, then: usize },
+}
+
+#[derive(Debug, Clone)]
 struct Case {
     shape: Shape,
-    row: usize,
-    item: Item,
+    steps: Vec<Step>,
 }
 
+fn press_strategy() -> impl Strategy<Value = Press> {
+    prop_oneof![Just(Press::Finger), Just(Press::Mouse)]
+}
+
+/// Share subtree moves the row under a mount and refuses a second share, so
+/// only the last press of a case may draw it.
 fn case_strategy() -> impl Strategy<Value = Case> {
-    (
-        prop_oneof![Just(Shape::Phone), Just(Shape::Desktop)],
+    let step = prop_oneof![
+        (0..ROWS.len()).prop_map(Step::Tap),
+        Just(Step::TapElsewhere),
+        (0..ROWS.len(), 1..ROWS.len()).prop_map(|(row, offset)| {
+            Step::RightClickThenClick {
+                row,
+                then: (row + offset) % ROWS.len(),
+            }
+        }),
+        (0..ROWS.len(), press_strategy()).prop_map(|(row, press)| Step::Press {
+            row,
+            press,
+            item: Item::CopyBlockId,
+        }),
+    ];
+    let last = (
         0..ROWS.len(),
+        press_strategy(),
         prop_oneof![Just(Item::CopyBlockId), Just(Item::ShareSubtree)],
     )
-        .prop_map(|(shape, row, item)| Case { shape, row, item })
+        .prop_map(|(row, press, item)| Step::Press { row, press, item });
+    (
+        prop_oneof![Just(Shape::Phone), Just(Shape::Desktop)],
+        prop::collection::vec(step, 0..5),
+        last,
+    )
+        .prop_map(|(shape, mut steps, last)| {
+            steps.push(last);
+            Case { shape, steps }
+        })
 }
 
-fn static_examples() -> [Case; 2] {
-    [
-        // A row with a child: the shared subtree is more than one block.
+fn static_examples() -> Vec<Case> {
+    vec![
+        // A row with a child, pressed with its caret: the shared subtree is
+        // more than one block.
         Case {
             shape: Shape::Phone,
-            row: 0,
-            item: Item::ShareSubtree,
+            steps: vec![
+                Step::Tap(0),
+                Step::Press {
+                    row: 0,
+                    press: Press::Finger,
+                    item: Item::ShareSubtree,
+                },
+            ],
         },
+        // The caret in one row, a long press on another.
+        Case {
+            shape: Shape::Phone,
+            steps: vec![
+                Step::Tap(0),
+                Step::Press {
+                    row: 2,
+                    press: Press::Finger,
+                    item: Item::CopyBlockId,
+                },
+            ],
+        },
+        // A row whose editor is cached, pressed, and the caret moved to
+        // another row before that editor paints: no menu, no arm left; a
+        // later press on it still opens its menu.
+        Case {
+            shape: Shape::Phone,
+            steps: vec![
+                Step::Tap(1),
+                Step::Tap(3),
+                Step::RightClickThenClick { row: 1, then: 0 },
+                Step::Press {
+                    row: 1,
+                    press: Press::Finger,
+                    item: Item::CopyBlockId,
+                },
+            ],
+        },
+        // The desktop: a right click on a row while no row has the caret,
+        // then on another after a click on no row, then a share.
         Case {
             shape: Shape::Desktop,
-            row: 1,
-            item: Item::CopyBlockId,
+            steps: vec![
+                Step::Press {
+                    row: 1,
+                    press: Press::Mouse,
+                    item: Item::CopyBlockId,
+                },
+                Step::TapElsewhere,
+                Step::RightClickThenClick { row: 2, then: 0 },
+                Step::Press {
+                    row: 3,
+                    press: Press::Mouse,
+                    item: Item::CopyBlockId,
+                },
+                Step::Press {
+                    row: 1,
+                    press: Press::Finger,
+                    item: Item::ShareSubtree,
+                },
+            ],
         },
     ]
 }
@@ -223,6 +341,94 @@ impl Booted {
         parent
     }
 
+    /// The row `uri` where the window paints it: its editor with the caret,
+    /// its read-only text without.
+    fn painted_row(&self, uri: &str) -> Result<ElementInfo, String> {
+        self.row_widget(uri, "editable_text")
+            .or_else(|| self.row_widget(uri, "rendered_text"))
+            .ok_or_else(|| {
+                format!(
+                    "the outline paints no row {uri}; painted: {:?}",
+                    self.painted_ids()
+                )
+            })
+    }
+
+    /// A point below the last painted row, on no row.
+    fn below_the_rows(&self) -> Result<Point<Pixels>, String> {
+        let rows: Vec<ElementInfo> = ROWS
+            .iter()
+            .map(|r| self.painted_row(&EntityUri::block(r).to_string()))
+            .collect::<Result<_, _>>()?;
+        let bottom = rows.iter().map(|r| r.y + r.height).fold(f32::MIN, f32::max);
+        let last = &rows[rows.len() - 1];
+        let p = gpui::point(gpui::px(last.x + last.width / 2.0), gpui::px(bottom + 24.0));
+        if let Some((id, _)) = self.bounds.all_elements().into_iter().find(|(_, info)| {
+            matches!(info.widget_type.as_ref(), "editable_text" | "rendered_text")
+                && info.has_visible_area()
+                && f32::from(p.x) >= info.x
+                && f32::from(p.x) < info.x + info.width
+                && f32::from(p.y) >= info.y
+                && f32::from(p.y) < info.y + info.height
+        }) {
+            return Err(format!(
+                "the point {p:?} below the rows lies on the row widget {id}"
+            ));
+        }
+        Ok(p)
+    }
+
+    fn editor_menu_items(&self) -> Vec<String> {
+        self.bounds
+            .all_elements()
+            .into_iter()
+            .filter(|(id, info)| id.starts_with("editor-menu-") && info.has_visible_area())
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn pending_menu_row(&mut self) -> Option<EntityUri> {
+        self.app
+            .update(|cx| holon_gpui::editor_menu::pending_row(cx))
+    }
+
+    fn right_click(&mut self, at: Point<Pixels>) {
+        self.mouse_clicks(&[(gpui::MouseButton::Right, at)]);
+    }
+
+    /// Mouse clicks dispatched in one window update: the window does not paint
+    /// between them.
+    fn mouse_clicks(&mut self, clicks: &[(gpui::MouseButton, Point<Pixels>)]) {
+        let window = self.rebind.window();
+        self.app.update(|cx| {
+            window
+                .update(cx, |_, win, cx| {
+                    for &(button, position) in clicks {
+                        win.dispatch_event(
+                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                button,
+                                position,
+                                modifiers: gpui::Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        win.dispatch_event(
+                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                button,
+                                position,
+                                modifiers: gpui::Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                    }
+                })
+                .unwrap_or_else(|e| panic!("mouse click: the window is gone: {e}"));
+        });
+    }
+
     fn shutdown(self) {
         let Booted {
             mut app,
@@ -300,32 +506,12 @@ fn point(info: &ElementInfo) -> Point<Pixels> {
     gpui::point(gpui::px(x), gpui::px(y))
 }
 
-fn run(booted: &mut Booted, case: Case) -> Result<(), String> {
-    let row = ROWS[case.row];
-    let uri = EntityUri::block(row).to_string();
+fn press(booted: &mut Booted, row: usize, press: Press, item: Item) -> Result<(), String> {
+    let id = ROWS[row];
+    let uri = EntityUri::block(id).to_string();
     let window = booted.rebind.window();
-
-    // The focused row already shows its editor; any other row needs a tap
-    // first.
-    let editor = match booted.row_widget(&uri, "editable_text") {
-        Some(editor) => editor,
-        None => {
-            let text = booted.row_widget(&uri, "rendered_text").ok_or_else(|| {
-                format!(
-                    "the outline paints no row {uri}; painted: {:?}",
-                    booted.painted_ids()
-                )
-            })?;
-            touch_tap(&mut booted.app, window, point(&text));
-            booted.settle();
-            booted.row_widget(&uri, "editable_text").ok_or_else(|| {
-                format!(
-                    "a tap on row {uri} mounted no editor; painted: {:?}",
-                    booted.painted_ids()
-                )
-            })?
-        }
-    };
+    let target = booted.painted_row(&uri)?;
+    let had_caret = target.widget_type.as_ref() == "editable_text";
 
     booted.set_clipboard(CLIPBOARD_BEFORE);
     let (modal, _) = booted.share_state();
@@ -333,34 +519,38 @@ fn run(booted: &mut Booted, case: Case) -> Result<(), String> {
         return Err("the share modal is open before any share".into());
     }
 
-    touch_long_press(&mut booted.app, window, point(&editor));
+    match press {
+        Press::Finger => touch_long_press(&mut booted.app, window, point(&target)),
+        Press::Mouse => booted.right_click(point(&target)),
+    }
     booted.settle();
-    let tracker = case.item.tracker(&uri);
-    let item = booted
+    let menu = booted.editor_menu_items();
+    let tracker = item.tracker(&uri);
+    let painted = booted
         .bounds
         .element_info(&tracker)
         .filter(|i| i.has_visible_area())
         .ok_or_else(|| {
-            let menu: Vec<String> = booted
-                .painted_ids()
-                .into_iter()
-                .filter(|id| id.starts_with("editor-menu-"))
-                .collect();
             format!(
-                "a still finger held for LONG_PRESS on row {uri} opened no context menu: \
-                 {tracker} is not painted; editor menu items painted: {menu:?}"
+                "a {press:?} press on row {uri} (caret on it before: {had_caret}) opened no \
+                 context menu: {tracker} is not painted; editor menu items painted: {menu:?}"
             )
         })?;
-    touch_tap(&mut booted.app, window, point(&item));
+    if let Some(other) = menu.iter().find(|m| !m.ends_with(&format!("-{uri}"))) {
+        return Err(format!(
+            "a {press:?} press on row {uri} painted the menu item {other} of another row"
+        ));
+    }
+    touch_tap(&mut booted.app, window, point(&painted));
     booted.settle();
 
-    match case.item {
+    match item {
         Item::CopyBlockId => {
             let got = booted.clipboard();
-            if got.as_deref() != Some(row) {
+            if got.as_deref() != Some(id) {
                 return Err(format!(
                     "Copy block ID on row {uri} left {got:?} on the clipboard, not the bare id \
-                     {row:?}"
+                     {id:?}"
                 ));
             }
         }
@@ -378,7 +568,7 @@ fn run(booted: &mut Booted, case: Case) -> Result<(), String> {
             if parent != ticket.mount_block_id {
                 return Err(format!(
                     "Share subtree on row {uri} opened a ticket for mount {}, but the row hangs \
-                     under {parent}: the share is not of the long-pressed row",
+                     under {parent}: the share is not of the pressed row",
                     ticket.mount_block_id
                 ));
             }
@@ -387,9 +577,81 @@ fn run(booted: &mut Booted, case: Case) -> Result<(), String> {
     Ok(())
 }
 
+fn step(booted: &mut Booted, step: Step) -> Result<(), String> {
+    let window = booted.rebind.window();
+    match step {
+        Step::Tap(row) => {
+            let uri = EntityUri::block(ROWS[row]).to_string();
+            let at = point(&booted.painted_row(&uri)?);
+            touch_tap(&mut booted.app, window, at);
+            booted.settle();
+        }
+        Step::TapElsewhere => {
+            let at = booted.below_the_rows()?;
+            touch_tap(&mut booted.app, window, at);
+            booted.settle();
+        }
+        Step::Press {
+            row,
+            press: p,
+            item,
+        } => press(booted, row, p, item)?,
+        Step::RightClickThenClick { row, then } => {
+            // The step is about two rows without an editor: a press on the row
+            // with the caret opens its menu at once, and a click on it moves
+            // no focus. The row with the caret, if drawn, gives way to a third.
+            let has_caret = |r: usize| {
+                booted
+                    .row_widget(&EntityUri::block(ROWS[r]).to_string(), "editable_text")
+                    .is_some()
+            };
+            let third = (0..ROWS.len())
+                .find(|r| *r != row && *r != then)
+                .expect("four rows hold a third");
+            let row = if has_caret(row) { third } else { row };
+            let then = if has_caret(then) { third } else { then };
+            let uri = EntityUri::block(ROWS[row]).to_string();
+            let then_uri = EntityUri::block(ROWS[then]).to_string();
+            let pressed = point(&booted.painted_row(&uri)?);
+            let tapped = point(&booted.painted_row(&then_uri)?);
+            booted.mouse_clicks(&[
+                (gpui::MouseButton::Right, pressed),
+                (gpui::MouseButton::Left, tapped),
+            ]);
+            booted.settle();
+            if booted.row_widget(&then_uri, "editable_text").is_none() {
+                return Err(format!(
+                    "a tap on row {then_uri} right after a press on row {uri} left no caret \
+                     on {then_uri}; painted: {:?}",
+                    booted.painted_ids()
+                ));
+            }
+        }
+    }
+    let menu = booted.editor_menu_items();
+    if !menu.is_empty() {
+        return Err(format!(
+            "after the step an editor menu is still painted: {menu:?}"
+        ));
+    }
+    if let Some(row) = booted.pending_menu_row() {
+        return Err(format!(
+            "after the step a right click still waits for the editor of {row}"
+        ));
+    }
+    Ok(())
+}
+
+fn run(booted: &mut Booted, case: &Case) -> Result<(), String> {
+    for (n, s) in case.steps.iter().enumerate() {
+        step(booted, *s).map_err(|e| format!("step {n} {s:?}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Boots fresh: a share moves the row under a mount and refuses a second share
 /// of it, so no in-window reset gives the next case a clean row.
-fn case(case: Case) -> Result<(), String> {
+fn case(case: &Case) -> Result<(), String> {
     let mut booted = boot(case.shape);
     let verdict = run(&mut booted, case);
     booted.shutdown();
@@ -397,8 +659,8 @@ fn case(case: Case) -> Result<(), String> {
 }
 
 #[test]
-fn a_held_finger_opens_the_editor_menu_and_its_items_act_on_the_row() {
-    for (n, c) in static_examples().into_iter().enumerate() {
+fn a_press_on_any_row_opens_that_rows_editor_menu_and_its_items_act_on_it() {
+    for (n, c) in static_examples().iter().enumerate() {
         if let Err(e) = case(c) {
             panic!("static example {n} {c:?}: {e}");
         }
@@ -409,7 +671,7 @@ fn a_held_finger_opens_the_editor_menu_and_its_items_act_on_the_row() {
         failure_persistence: None,
         ..Config::default()
     });
-    if let Err(e) = runner.run(&case_strategy(), |c| case(c).map_err(TestCaseError::fail)) {
+    if let Err(e) = runner.run(&case_strategy(), |c| case(&c).map_err(TestCaseError::fail)) {
         panic!("{e}");
     }
 }

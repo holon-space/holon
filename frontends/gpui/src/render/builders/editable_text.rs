@@ -82,6 +82,7 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     });
     let entity: gpui::Entity<EditorView> =
         any.downcast().expect("editable_text cache type mismatch");
+    ctx.with_gpui(|window, cx| crate::editor_menu::replay_for(&row_uri, window, cx));
 
     // Snapshot the live `InputState` value so PBT invariants can detect UI
     // staleness, and reconcile a stale editor against the live row content.

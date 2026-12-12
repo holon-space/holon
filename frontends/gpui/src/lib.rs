@@ -37,6 +37,115 @@ pub mod user_driver;
 pub mod views;
 pub mod window_state;
 
+/// A right click on a row that paints no editor. The editor menu is opened by
+/// the editor's own right mouse down, so the click arms the menu, focuses the
+/// row, and the row's editor replays the click when it renders. The first focus
+/// value other than that row drops it.
+pub mod editor_menu {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use gpui::*;
+    use holon_api::EntityUri;
+    use holon_frontend::reactive::BuilderServices;
+
+    #[derive(Default)]
+    struct Pending(Option<Armed>);
+
+    struct Armed {
+        row: EntityUri,
+        at: Point<Pixels>,
+        arm: u64,
+    }
+
+    impl Global for Pending {}
+
+    static NEXT_ARM: AtomicU64 = AtomicU64::new(0);
+
+    /// The row whose right click waits for that row's editor to render.
+    pub fn pending_row(cx: &App) -> Option<EntityUri> {
+        cx.try_global::<Pending>()
+            .and_then(|p| p.0.as_ref().map(|m| m.row.clone()))
+    }
+
+    /// A right mouse down at `at` on `row`, which paints no editor.
+    pub(crate) fn arm(
+        row: EntityUri,
+        at: Point<Pixels>,
+        services: &dyn BuilderServices,
+        cx: &mut App,
+    ) {
+        let Some(focus) = services.focused_block_mutable() else {
+            tracing::error!(
+                target: "editor.menu",
+                %row,
+                "a right click on a row without an editor: no focus authority, so no editor \
+                 renders and no menu opens"
+            );
+            return;
+        };
+        services.set_focus(Some(row.clone()));
+        let arm = NEXT_ARM.fetch_add(1, Ordering::Relaxed);
+        cx.set_global(Pending(Some(Armed {
+            row: row.clone(),
+            at,
+            arm,
+        })));
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            use futures_signals::signal::SignalExt;
+            let mut focus = focus.signal_cloned().to_stream();
+            while let Some(f) = focus.next().await {
+                if f.as_ref() != Some(&row) {
+                    break;
+                }
+            }
+            cx.update(|cx| {
+                let pending = cx.default_global::<Pending>();
+                if pending.0.as_ref().is_some_and(|m| m.arm == arm) {
+                    pending.0 = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The render of `row`'s editor: replays the right click armed for `row`,
+    /// deferred past this draw so that the hit test finds the editor.
+    pub(crate) fn replay_for(row: &EntityUri, window: &mut Window, cx: &mut App) {
+        let pending = cx.default_global::<Pending>();
+        if !pending.0.as_ref().is_some_and(|m| &m.row == row) {
+            return;
+        }
+        let at = pending
+            .0
+            .take()
+            .expect("the armed row was checked above")
+            .at;
+        window.defer(cx, move |window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+    }
+}
+
 use std::sync::Arc;
 
 use entity_view_registry::LocalEntityScope;

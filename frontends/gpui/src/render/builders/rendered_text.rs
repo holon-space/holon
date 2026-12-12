@@ -55,6 +55,8 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     };
 
     let marks = marks_of(&node.entity());
+    let menu_row = block_uri.clone();
+    let menu_services = services.clone();
 
     // The read-mode styling fingerprint the widget ACTUALLY paints: only the
     // styled branch produces highlight runs (derived from the same
@@ -89,6 +91,19 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
         // dogfood bug for plain blocks.
         plain_caret_click(&el_id, &content, block_uri, services)
     };
+
+    // The menu belongs to the editor, which this row does not paint yet.
+    let inner = div()
+        .w_full()
+        .min_w(px(0.0))
+        .child(inner)
+        .on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, _window, cx| {
+                crate::editor_menu::arm(menu_row.clone(), ev.position, menu_services.as_ref(), cx);
+            },
+        )
+        .into_any_element();
 
     let mut tracker = crate::geometry::tracked(
         el_id,
