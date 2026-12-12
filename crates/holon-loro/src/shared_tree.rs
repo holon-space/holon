@@ -541,6 +541,14 @@ const SHARE_KIND_PAGE: &str = "page";
 const SHARE_KIND_BLOCK: &str = "block";
 const MOUNT_ROLE: &str = "mount_role";
 
+/// The mount meta keys a later write can change a mount's answer to "which
+/// document is this mount's file" with.
+pub(crate) const MOUNT_DOCUMENT_KEYS: [&str; 3] = [
+    crate::loro_backend::STABLE_ID,
+    SHARE_KIND_KEY,
+    SHARE_ROOT_KEY,
+];
+
 fn write_kind(map: &loro::LoroMap, kind: &ShareKind) -> Result<()> {
     match kind {
         ShareKind::Page { root } => {

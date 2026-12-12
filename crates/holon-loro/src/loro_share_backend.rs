@@ -443,6 +443,8 @@ pub struct LoroShareBackend {
     /// accept (ticket author's addr), on every inbound advertiser
     /// handshake, and at startup from the sidecar JSON.
     known_peers: Arc<RwLock<HashMap<String, Vec<EndpointAddr>>>>,
+    /// The global tree's mounts by document id, for [`Self::registered_mount`].
+    mount_index: crate::loro_backend::MountCache,
     /// Per-share save worker. Dropped when `unregister` is called or
     /// when the backend itself is dropped.
     save_workers: Arc<RwLock<HashMap<SharedTreeId, SaveWorker>>>,
@@ -1040,6 +1042,7 @@ impl LoroShareBackend {
             downstream_projection,
             write_tier,
             known_peers: Arc::new(RwLock::new(HashMap::new())),
+            mount_index: Default::default(),
             save_workers: Arc::new(RwLock::new(HashMap::new())),
             sync_workers: Arc::new(RwLock::new(HashMap::new())),
             projection_workers: Arc::new(RwLock::new(HashMap::new())),
@@ -1472,31 +1475,7 @@ impl LoroShareBackend {
         let bare = block_id.strip_prefix("block:").unwrap_or(block_id);
         let collab = self.global_doc().await?;
         Ok(collab.with_read(|doc| {
-            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-            for node in tree.get_nodes(false) {
-                if matches!(node.parent, TreeParentId::Deleted | TreeParentId::Unexist) {
-                    continue;
-                }
-                let Some(info) = shared_tree::scan_mount_info(&tree, node.id) else {
-                    continue;
-                };
-                if let Some(sid) = read_stable_id(&tree, node.id)
-                    && sid.strip_prefix("block:").unwrap_or(&sid) == bare
-                {
-                    return Ok(Some(match info.kind()? {
-                        ShareKind::Page { .. } => holon_filesystem::MountKind::PageShare,
-                        ShareKind::Block => holon_filesystem::MountKind::BlockShare,
-                    }));
-                }
-                // A page share's file is the page's own: its document id is
-                // the shared root's, placed by this mount.
-                if let shared_tree::KindRecord::Recorded(ShareKind::Page { root }) = &info.kind
-                    && root == bare
-                {
-                    return Ok(Some(holon_filesystem::MountKind::PageShare));
-                }
-            }
-            Ok(None)
+            crate::loro_backend::registered_mount_of(doc, &self.mount_index, bare)
         })?)
     }
 

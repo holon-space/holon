@@ -679,10 +679,13 @@ pub type MountCache = Arc<Mutex<MountIndex>>;
 ///
 /// A mount meta key edit asks for a full rescan: Holon writes those keys only
 /// beside the node's create, so a meta-only edit comes from a peer and is rare.
+/// An edit of a key that names a mount's document touches its node.
 pub struct MountIndex {
     watch: TreeWatch,
     built: bool,
     canonical: HashMap<String, loro::TreeID>,
+    /// Bare document id → the first live mount, by `TreeID`, whose file has it.
+    by_document: HashMap<String, loro::TreeID>,
     /// Every live mount, in canonical order, of the shared trees that have
     /// more than one.
     duplicated: HashMap<String, Vec<loro::TreeID>>,
@@ -692,9 +695,13 @@ pub struct MountIndex {
 impl Default for MountIndex {
     fn default() -> Self {
         Self {
-            watch: TreeWatch::new(&crate::shared_tree::MOUNT_META_KEYS, &[]),
+            watch: TreeWatch::new(
+                &crate::shared_tree::MOUNT_META_KEYS,
+                &crate::shared_tree::MOUNT_DOCUMENT_KEYS,
+            ),
             built: false,
             canonical: HashMap::new(),
+            by_document: HashMap::new(),
             duplicated: HashMap::new(),
             known: HashSet::new(),
         }
@@ -778,20 +785,34 @@ fn mount_node_of(
         }
         return Ok(Some(mount));
     }
+    rebuild_mounts(&mut index, &tree, report);
+    Ok(index.canonical.get(shared_tree_id).copied())
+}
+
+fn rebuild_mounts(
+    index: &mut MountIndex,
+    tree: &loro::LoroTree,
+    report: impl Fn(&str, MountReport<'_>),
+) {
     let mut found: HashMap<String, Vec<loro::TreeID>> = HashMap::new();
-    for node in tree.get_nodes(false) {
-        if matches!(
-            node.parent,
-            loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
-        ) {
+    let mut by_document: HashMap<String, loro::TreeID> = HashMap::new();
+    for node in live_nodes_by_id(tree) {
+        let Some(info) = scan_mount_info(tree, node) else {
             continue;
+        };
+        if let LiveNode::Settled(sid) = classify(tree, node) {
+            by_document.entry(bare_id(&sid).to_string()).or_insert(node);
         }
-        if let Some(info) = scan_mount_info(&tree, node.id) {
-            found
-                .entry(info.shared_tree_id.into())
-                .or_default()
-                .push(node.id);
+        if let crate::shared_tree::KindRecord::Recorded(crate::shared_tree::ShareKind::Page {
+            root,
+        }) = &info.kind
+        {
+            by_document.entry(root.clone()).or_insert(node);
         }
+        found
+            .entry(info.shared_tree_id.into())
+            .or_default()
+            .push(node);
     }
     let mut canonical = HashMap::with_capacity(found.len());
     let mut duplicated = HashMap::new();
@@ -820,12 +841,95 @@ fn mount_node_of(
         let live_mounts = usize::from(canonical.contains_key(id));
         report(id, MountReport::Resolved { live_mounts });
     }
-    let answer = canonical.get(shared_tree_id).copied();
     index.built = true;
     index.canonical = canonical;
+    index.by_document = by_document;
     index.duplicated = duplicated;
     index.known = known;
-    Ok(answer)
+}
+
+/// Every live node of `tree`, ascending by `TreeID`: the order in which the
+/// first of several mounts answering one document wins.
+pub(crate) fn live_nodes_by_id(tree: &loro::LoroTree) -> Vec<loro::TreeID> {
+    let mut nodes: Vec<loro::TreeID> = tree
+        .get_nodes(false)
+        .into_iter()
+        .filter(|n| {
+            !matches!(
+                n.parent,
+                loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
+            )
+        })
+        .map(|n| n.id)
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+fn bare_id(id: &str) -> &str {
+    id.strip_prefix("block:").unwrap_or(id)
+}
+
+/// The kind of the registered mount whose file has the document id `bare`, or
+/// `None` when no live mount of `doc`'s tree has that file. Answers from
+/// `mounts` without a tree scan until a change touches a mount.
+pub(crate) fn registered_mount_of(
+    doc: &loro::LoroDoc,
+    mounts: &MountCache,
+    bare: &str,
+) -> anyhow::Result<Option<holon_filesystem::MountKind>> {
+    anyhow::ensure!(
+        doc.get_pending_txn_len() == 0,
+        "registered mount lookup of {bare} while the global doc holds uncommitted ops: the mount \
+         index hears them only at their commit"
+    );
+    let tree = doc.get_tree(TREE_NAME);
+    let mut index = mounts.lock().unwrap();
+    index.watch(doc, &tree);
+    if !index.built || index.mounts_touched(&tree) {
+        // Duplicate mounts are disclosed by the block backend's own cache.
+        rebuild_mounts(&mut index, &tree, |_, _| {});
+    }
+    let Some(&node) = index.by_document.get(bare) else {
+        return Ok(None);
+    };
+    match document_mount_kind(&tree, node, bare)? {
+        Some(kind) => Ok(Some(kind)),
+        None => {
+            index.built = false;
+            anyhow::bail!(
+                "mount index names {node:?} for document {bare}, but that node no longer places \
+                 it: a change of the mount set did not invalidate the index"
+            )
+        }
+    }
+}
+
+/// The kind of mount `node` when its file has the document id `bare`: a mount
+/// carrying `bare` as its own id, or a page share whose page is `bare`.
+pub(crate) fn document_mount_kind(
+    tree: &loro::LoroTree,
+    node: loro::TreeID,
+    bare: &str,
+) -> anyhow::Result<Option<holon_filesystem::MountKind>> {
+    use crate::shared_tree::ShareKind;
+    let Some(info) = scan_mount_info(tree, node) else {
+        return Ok(None);
+    };
+    if let LiveNode::Settled(sid) = classify(tree, node)
+        && bare_id(&sid) == bare
+    {
+        return Ok(Some(match info.kind()? {
+            ShareKind::Page { .. } => holon_filesystem::MountKind::PageShare,
+            ShareKind::Block => holon_filesystem::MountKind::BlockShare,
+        }));
+    }
+    if let crate::shared_tree::KindRecord::Recorded(ShareKind::Page { root }) = &info.kind
+        && root == bare
+    {
+        return Ok(Some(holon_filesystem::MountKind::PageShare));
+    }
+    Ok(None)
 }
 
 /// The block at `node`, with its parent read from the same tree.
