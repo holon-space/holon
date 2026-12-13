@@ -117,6 +117,7 @@ PATH_RECIPES = {
     "crates/holon-integration-tests/src/pbt/composed/wide_e2e.rs": "keystone-tour",
     "crates/holon-integration-tests/tests/keystone_tour.rs": "keystone-tour",
     "crates/holon-integration-tests/hand-authored-regressions/keystone-tour.ndjson": "keystone-tour",
+    "frontends/blit/linuxfb/": "test-blit-linuxfb-armv7",
     "frontends/dioxus-web/Cargo.lock": "check-dioxus-web-wasm",
     "frontends/holon-worker/": "check-worker-wasm",
     "frontends/waterui/Cargo.lock": "deny",

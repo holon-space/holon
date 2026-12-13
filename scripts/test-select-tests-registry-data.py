@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Property check of the lane selection that scripts/select-tests.py prints for a diff of registry data.
+"""Property check of the lane selection that scripts/select-tests.py prints for a diff of registry data, and of
+the step lines its `PATH_RECIPES` rows add.
 
 Run from the workspace root: `python3 scripts/test-select-tests-registry-data.py` (SEED=<n>, CASES=<n>, default 40;
 SELECT_TESTS_BASE=<jj rev> also compares with the selector of that revision).
@@ -12,7 +13,10 @@ the oracle:
   switched off (P2) and, with SELECT_TESTS_BASE, the selection of that revision; for data without the registry,
   adding a data path keeps both equalities (P3);
 - the lines do not depend on the order of the changed paths;
-- the integrate gate keeps the tour and the hand-authored cases for registry data.
+- the integrate gate keeps the tour and the hand-authored cases for registry data;
+- a `PATH_RECIPES` row's line is printed when a changed path starts with its prefix and, for a recipe no
+  `OWNER_RECIPES` row names, only then (P4); a row for ARM_PREFIX names a justfile recipe. Mixed change sets also
+  draw a path under ARM_PREFIX beside other paths, and a path that only shares its prefix text; each must be drawn.
 Fixed cases run first. Each failing case is printed as its explicit path list.
 """
 import contextlib
@@ -52,6 +56,11 @@ NEAR_MISS = ["docs/Testing/WindowedKnownReds.md", "docs/Architecture/featuremap.
 ROWS_ONLY_DIFF = [REGISTRY, FEATUREMAP,
                   "docs/Testing/known-red-evidence/typechars-no-focused-block/keystone-smoke-gate.log.zst",
                   "docs/Testing/known-red-evidence/splitblock-caret-past-dense-projection-content/keystone-smoke-gate.log.zst"]
+# The crate whose `target_arch = "arm"` SIMD paths only an armv7 run reaches.
+ARM_PREFIX = "frontends/blit/linuxfb/"
+INERT, FULL, UNDER_ARM, ARM_SIBLING = ("registry + one inert non-data path", "mixed",
+                                       "a path under ARM_PREFIX beside others", "a path that only shares ARM_PREFIX's text")
+MIXED_SHAPES = (INERT, FULL, UNDER_ARM, ARM_SIBLING)
 REGISTRY_ONLY, REGISTRY_AND_DATA, DATA_NO_REGISTRY, MIXED = ("registry only", "registry + other data",
                                                             "data without registry", "mixed")
 CLASSES = (REGISTRY_ONLY, REGISTRY_AND_DATA, DATA_NO_REGISTRY, MIXED)
@@ -66,6 +75,9 @@ EXAMPLES = [
     (DATA_NO_REGISTRY, [GONE_EVIDENCE]),
     (DATA_NO_REGISTRY, []),
     *[(MIXED, [REGISTRY, p]) for p in NEAR_MISS],
+    (MIXED, [f"{ARM_PREFIX}src/simd_arm.rs", "docs/Testing/Testing.md"]),
+    (MIXED, [f"{ARM_PREFIX}kindle/cargo-armv7.sh"]),
+    (MIXED, ["frontends/blit/linuxfb-sibling/src/lib.rs", "frontends/blit/src/lib.rs"]),
 ]
 
 
@@ -99,6 +111,10 @@ def pools(meta):
         "crate src": crate_src,
         "crate tests": crate_tests,
         "root": [p for p in files if "/" not in p or p.startswith(".cargo/")],
+        "path rows": [p for p in files if any(p.startswith(prefix) for prefix in PATH_ROWS)],
+        "arm": [p for p in files if p.startswith(ARM_PREFIX)],
+        # Directory prefixes with a sibling name: the same text before the slash.
+        "prefix siblings": [f"{prefix[:-1]}-sibling/src/lib.rs" for prefix in PATH_ROWS if prefix.endswith("/")],
     }
     empty = [k for k, v in found.items() if not v]
     assert not empty, f"pools {empty} are empty"
@@ -109,18 +125,28 @@ def draw(rng, pool):
     return rng.sample(pool, rng.randint(0, min(3, len(pool))))
 
 
-def draw_case(rng, pools_, cls):
-    """(input class, sub-shape, change set) of input class `cls`; a mixed set holds a non-data path."""
-    shape = cls
+def others(rng, pools_, keep):
+    """One to three paths of the non-data pools for which `keep` holds."""
+    pool = [p for k in ("docs", "scripts", "crate src", "crate tests", "path rows") for p in pools_[k] if keep(p)]
+    return rng.sample(pool, rng.randint(1, 3))
+
+
+def draw_case(rng, pools_, cls, shape):
+    """(input class, sub-shape, change set) of input class `cls`; a mixed set holds a non-data path and has the
+    sub-shape `shape`."""
     if cls == REGISTRY_ONLY:
         changed = [REGISTRY]
     elif cls == REGISTRY_AND_DATA:
         changed = [REGISTRY] + rng.sample(pools_["data"], rng.randint(1, 3))
     elif cls == DATA_NO_REGISTRY:
         changed = draw(rng, pools_["data"])
-    elif rng.random() < 0.5:
-        shape = "registry + one inert non-data path"
+    elif shape == INERT:
         changed = [REGISTRY, rng.choice(pools_[rng.choice(["docs", "scripts", "near miss"])])]
+    elif shape == UNDER_ARM:
+        changed = [rng.choice(pools_["arm"])] + others(rng, pools_, lambda p: True)
+    elif shape == ARM_SIBLING:
+        sibling = [p for p in pools_["prefix siblings"] if p.startswith(ARM_PREFIX[:-1])]
+        changed = sibling + others(rng, pools_, lambda p: not p.startswith(ARM_PREFIX))
     else:
         changed = ([REGISTRY] if rng.random() < 0.5 else []) + draw(rng, pools_["data"])
         for k in (k for k in pools_ if k != "data"):
@@ -128,6 +154,8 @@ def draw_case(rng, pools_, cls):
             changed += draw(rng, pools_[k]) if k != "root" or rng.random() < 0.15 else []
         if all(is_data(p) for p in changed):
             changed.append(rng.choice(pools_[rng.choice(["docs", "near miss", "scripts", "crate src"])]))
+    if cls != MIXED:
+        shape = cls
     rng.shuffle(changed)
     return cls, shape, changed
 
@@ -163,12 +191,36 @@ def full_selection_problems(changed, lines):
     return found
 
 
+def path_row_problems(changed, lines):
+    """P4: a row's line is printed when a changed path starts with its prefix; a recipe no owner row names, only then."""
+    owned = set(st.owner_recipes(REPO).values())
+    found = []
+    for recipe in sorted(set(PATH_ROWS.values())):
+        line = st.recipe_line(f"just {recipe}")
+        covered = any(p.startswith(prefix) for p in changed for prefix, r in PATH_ROWS.items() if r == recipe)
+        if covered and line not in lines:
+            found.append(f"P4: no `{line}` line, a changed path starts with a prefix of its row: {lines}")
+        if not covered and f"just {recipe}" not in owned and line in lines:
+            found.append(f"P4: `{line}` printed, no changed path starts with a prefix of its row")
+    return found
+
+
+def arm_row_problems():
+    recipe = PATH_ROWS.get(ARM_PREFIX)
+    if recipe is None:
+        return [f"no PATH_RECIPES row for {ARM_PREFIX}: its arm-only SIMD paths run in no lane step"]
+    recipes = st.justfile_recipes((REPO / "justfile").read_text())
+    return [] if recipe in recipes else [f"the PATH_RECIPES row for {ARM_PREFIX} names `{recipe}`, no justfile recipe"]
+
+
 def problems(rng, cls, changed, pools_):
     assert classify(changed) == cls, (cls, changed)
     found = []
     lines, err = run(st, changed)
     if lines != run(st, list(reversed(changed)))[0]:
         found.append("the lines change with the order of the changed paths")
+    if isinstance(lines, list):
+        found += path_row_problems(changed, lines)
     if cls in (REGISTRY_ONLY, REGISTRY_AND_DATA):
         want = expected_registry_lines()
         if lines != want:
@@ -208,6 +260,7 @@ def base_selector(rev):
 
 
 META = st.load_metadata()
+PATH_ROWS = st.path_recipes(REPO)
 BASE = base_selector(os.environ.get("SELECT_TESTS_BASE"))
 
 
@@ -216,14 +269,19 @@ def main():
     rng = random.Random(seed)
     pools_ = pools(META)
     # Classes cycle so each holds a quarter of the draws; only the paths are random.
-    drawn = [draw_case(rng, pools_, CLASSES[i % len(CLASSES)]) for i in range(int(os.environ.get("CASES", "40")))]
+    # Mixed sets cycle through their sub-shapes the same way.
+    drawn = [draw_case(rng, pools_, CLASSES[i % len(CLASSES)], MIXED_SHAPES[i // len(CLASSES) % len(MIXED_SHAPES)])
+             for i in range(int(os.environ.get("CASES", "40")))]
     print(f"drawn with seed {seed}; pool sizes {({k: len(v) for k, v in pools_.items()})}")
     print(f"base selector: {os.environ.get('SELECT_TESTS_BASE') or 'none (SELECT_TESTS_BASE unset)'}")
-    failures = integrate_problems()
+    failures = integrate_problems() + arm_row_problems()
     for cls, changed in EXAMPLES + [(cls, changed) for cls, _, changed in drawn]:
         for f in problems(rng, cls, changed, pools_):
             failures.append(f"({cls!r}, {changed}): {f}")
     classes = Counter(cls for cls, _, _ in drawn)
+    shapes = Counter(s for _, s, _ in drawn)
+    failures += [f"no drawn change set of sub-shape {s!r}: P4 never ran on it" for s in (UNDER_ARM, ARM_SIBLING)
+                 if not shapes[s]]
     print(f"drawn cases per input class: {dict(classes)}; sub-shapes: {dict(Counter(s for _, s, _ in drawn))}")
     for f in failures:
         print(f"FAIL: {f}")

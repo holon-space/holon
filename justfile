@@ -1020,6 +1020,14 @@ check-worker-wasm:
         --lib --no-default-features \
         2>&1 | tee target/gate-logs/holon-worker-native-test.log
 
+# Needs the docker daemon (OrbStack) up and never starts it: a stopped daemon is a red step.
+# The blit-linuxfb tests on linux/arm/v7 with NEON on: the only run of its `target_arch = "arm"` SIMD paths.
+test-blit-linuxfb-armv7:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target/gate-logs
+    frontends/blit/linuxfb/kindle/test-armv7.sh 2>&1 | tee target/gate-logs/test-blit-linuxfb-armv7.log
+
 # Staleness guard for the tracked guest `.wasm` artifacts. They are build
 # OUTPUTS living in the tree: nothing else ties
 # `crates/holon-plugin-host/plugins/cooklang.wasm` to `guests/cooklang/src/`,
