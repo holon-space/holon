@@ -3,6 +3,15 @@
 mod pbt_harness;
 mod support;
 mod test_init;
+#[path = "support/watchdog.rs"]
+mod watchdog;
+mod watchdog_probe;
+
+/// Arms the hang watchdog before libtest runs this process's one test.
+#[ctor::ctor]
+fn arm_hang_watchdog() {
+    watchdog::arm();
+}
 
 mod accordion_bounded_pbt;
 mod accordion_hides_when_empty_windowed;

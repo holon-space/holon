@@ -31,6 +31,7 @@ fn feature_path() -> String {
 }
 
 fn main() {
+    watchdog::arm();
     if pbt_harness::handled_list_protocol("gpui_gherkin_replay") {
         return;
     }
@@ -68,3 +69,5 @@ fn main() {
 // Installs the windowed capturing tracing subscriber before this binary's
 // first line of test code (see tests/test_init/mod.rs).
 mod test_init;
+#[path = "support/watchdog.rs"]
+mod watchdog;

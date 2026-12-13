@@ -25,8 +25,9 @@ use holon_gpui::geometry::BoundsRegistry;
 
 /// The one place that builds a [`HangDeadline`]: its field and `new` are
 /// private to this module, so every deadline is one of these consts or shrunk
-/// from one by `at_most`. scripts/check-windowed-deadlines.py holds the module
-/// to these items and each const below the smallest nextest cap of holon-gpui.
+/// from one by `at_most`. scripts/check-windowed-deadlines.py holds each const
+/// below the default budget of the hang watchdog (support/watchdog.rs), so a
+/// wait fails with its own report before the watchdog aborts the test.
 mod hang_deadline {
     use std::time::Duration;
 
@@ -346,6 +347,10 @@ fn settle_window_poked(
     hang: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
     let deadline = hang.duration();
+    crate::watchdog::step(
+        "settle_window: a frame at the engine's target, window at rest",
+        deadline,
+    );
     let clock = app.clock();
     let until = clock.now() + deadline;
     let timeout = |before: RenderEpoch, forced_frame_changed_screen: bool, runnable: bool| {
@@ -436,6 +441,7 @@ pub fn settle_window_until(
 ) -> Result<RenderEpoch, SettleError> {
     let hang = deadline;
     let deadline = hang.duration();
+    crate::watchdog::step("settle_window_until: the change is delivered", deadline);
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -468,6 +474,7 @@ pub fn wait_until(
 ) -> bool {
     let hang = deadline;
     let deadline = hang.duration();
+    crate::watchdog::step("wait_until: ready holds", deadline);
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -496,6 +503,7 @@ pub fn pump_until_resolved<T>(
 ) -> Option<T> {
     let hang = deadline;
     let deadline = hang.duration();
+    crate::watchdog::step("pump_until_resolved: the reply resolves", deadline);
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     let clock = app.clock();
     let start = clock.now();
@@ -558,6 +566,7 @@ pub fn hold_tokio_workers_until_released(runtime: &tokio::runtime::Runtime) -> H
 /// window on its own thread. It yields between tries and never sleeps, so a
 /// try that pumps the executor runs again at once.
 pub fn poll_until(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bool {
+    crate::watchdog::step("poll_until: ready holds", deadline.duration());
     let start = std::time::Instant::now();
     loop {
         if ready() {
@@ -572,6 +581,7 @@ pub fn poll_until(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bo
 
 /// [`poll_until`] on a tokio task.
 pub async fn poll_until_async(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bool {
+    crate::watchdog::step("poll_until_async: ready holds", deadline.duration());
     let start = std::time::Instant::now();
     loop {
         if ready() {
@@ -586,6 +596,7 @@ pub async fn poll_until_async(deadline: HangDeadline, mut ready: impl FnMut() ->
 
 /// `future`'s output, or None when `deadline` passes first.
 pub async fn within<T>(deadline: HangDeadline, future: impl Future<Output = T>) -> Option<T> {
+    crate::watchdog::step("within: the future completes", deadline.duration());
     tokio::time::timeout(deadline.duration(), future).await.ok()
 }
 
@@ -594,16 +605,19 @@ pub fn recv_within<T>(
     rx: &std::sync::mpsc::Receiver<T>,
     deadline: HangDeadline,
 ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    crate::watchdog::step("recv_within: the next message", deadline.duration());
     rx.recv_timeout(deadline.duration())
 }
 
 /// Block this thread for `pause`: a scripted delay, never a wait for a change.
 pub fn pause(pause: HangDeadline) {
+    crate::watchdog::step("pause: a scripted delay", pause.duration());
     std::thread::sleep(pause.duration());
 }
 
 /// [`pause`] on a tokio task.
 pub async fn pause_async(pause: HangDeadline) {
+    crate::watchdog::step("pause_async: a scripted delay", pause.duration());
     tokio::time::sleep(pause.duration()).await;
 }
 

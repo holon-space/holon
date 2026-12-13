@@ -46,6 +46,7 @@ impl Render for OpaqueWrapper {
 }
 
 fn main() {
+    watchdog::arm();
     // QUARANTINE (pre-existing wedge, tracked separately): this `harness =
     // false` binary opens a REAL main-thread GPUI window. A test runner's
     // collection probe (`cargo nextest`'s `--list --format terse`) would
@@ -200,3 +201,5 @@ fn main() {
 // Installs the windowed capturing tracing subscriber before this binary's
 // first line of test code (see tests/test_init/mod.rs).
 mod test_init;
+#[path = "support/watchdog.rs"]
+mod watchdog;

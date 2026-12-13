@@ -77,6 +77,7 @@ fn interp() -> Arc<dyn Interpreter> {
 }
 
 fn main() {
+    watchdog::arm();
     eprintln!("\nrunning reactive_vm tests\n");
 
     // ── Mutable signal basics ──────────────────────────────────────────
@@ -1680,3 +1681,5 @@ fn main() {
 // Installs the windowed capturing tracing subscriber before this binary's
 // first line of test code (see tests/test_init/mod.rs).
 mod test_init;
+#[path = "support/watchdog.rs"]
+mod watchdog;

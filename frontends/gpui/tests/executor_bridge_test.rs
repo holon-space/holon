@@ -14,8 +14,15 @@ use pbt_harness::settle::HANG_DEADLINE;
 use pbt_harness::settle::pause_async;
 
 fn main() {
+    watchdog::arm();
     if holon_integration_tests::libtest_list::handled_list_protocol("executor_bridge_test") {
         return;
+    }
+    if std::env::var_os("HOLON_WATCHDOG_PROBE").is_some() {
+        // The watchdog's `harness = false` probe (tests/watchdog_probe.rs):
+        // gpui's app loop holds the main thread and never quits.
+        Application::with_platform(gpui_platform::current_platform(false)).run(|_| {});
+        panic!("the probe's app loop quit");
     }
     let app = Application::with_platform(gpui_platform::current_platform(false));
 
@@ -130,3 +137,5 @@ fn main() {
 // Installs the windowed capturing tracing subscriber before this binary's
 // first line of test code (see tests/test_init/mod.rs).
 mod test_init;
+#[path = "support/watchdog.rs"]
+mod watchdog;

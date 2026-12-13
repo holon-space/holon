@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -51,12 +50,11 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::touch::touch_long_press;
 use crate::pbt_harness::touch::touch_tap;
 use crate::pbt_harness::windowed_wide::real_text_system;
-
-const SETTLE: Duration = Duration::from_secs(60);
 
 const PAGE: &str = "touch-menu-page";
 const PAGE_ORG: &str = concat!(
@@ -280,7 +278,7 @@ impl Booted {
             &self.bounds,
             self.engine.ui_watermark(),
             &mut || {},
-            SETTLE,
+            HANG_DEADLINE,
         )
         .unwrap_or_else(|e| panic!("window settle: {e}"));
     }
