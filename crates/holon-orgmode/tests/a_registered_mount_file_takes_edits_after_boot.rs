@@ -888,6 +888,49 @@ fn static_cases() -> Vec<Case> {
                     Step::HolonRefused(Edit::Content { pick: 0 }),
                 ],
             }])
+            // Found by the generator: the mount's boot writes the render
+            // over a refused title, the ordinary file still owes its write,
+            // so the user appends a headline to two different files.
+            .chain([Case {
+                kind: MountKind::BlockShare,
+                registered,
+                start: Start::FileOnDisk,
+                steps: vec![
+                    outside(O::Title, Seen::Late),
+                    Step::HolonCrashed {
+                        edit: Edit::NewHeadline,
+                        at: CrashAt::BeforeWrite,
+                    },
+                    Step::HolonRaced {
+                        edit: Edit::Content { pick: 0 },
+                        save: O::IdlessHeadline,
+                        again: None,
+                    },
+                ],
+            }])
+            // After a save on two different files, a crash leaves a write
+            // owed: the store holds a block its file does not yet.
+            .chain([Case {
+                kind: MountKind::BlockShare,
+                registered,
+                start: Start::FileOnDisk,
+                steps: vec![
+                    outside(O::Title, Seen::Late),
+                    Step::HolonCrashed {
+                        edit: Edit::NewHeadline,
+                        at: CrashAt::BeforeWrite,
+                    },
+                    Step::HolonRaced {
+                        edit: Edit::Content { pick: 0 },
+                        save: O::IdlessHeadline,
+                        again: None,
+                    },
+                    Step::HolonCrashed {
+                        edit: Edit::NewHeadline,
+                        at: CrashAt::BeforeWrite,
+                    },
+                ],
+            }])
         })
         .collect()
 }
@@ -1269,6 +1312,9 @@ struct Run {
     /// ingests: the two stores are no longer compared, each run's own oracle
     /// stays.
     diverged: bool,
+    /// Blocks of a Holon write that died before it reached the file: the
+    /// store holds them, the file does not yet.
+    owed: HashSet<String>,
     /// The spec trace of a mount run.
     trace: Option<Sink>,
 }
@@ -1318,6 +1364,7 @@ impl Run {
             swap_refused_at: None,
             stalls_from: 0,
             diverged: false,
+            owed: HashSet::new(),
             trace,
         };
         run.boot_unless_booted();
@@ -1393,6 +1440,7 @@ impl Run {
             swap_refused_at: None,
             stalls_from: 0,
             diverged: false,
+            owed: HashSet::new(),
             trace,
         };
         run.boot_unless_booted();
@@ -1688,6 +1736,9 @@ impl Run {
                 },
                 Err(e) => return Err(e),
             };
+        if at == CrashAt::BeforeWrite {
+            self.owed.insert(id.as_str().to_string());
+        }
         self.stalls_from = self.v.disclosures.calls().len();
         let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
         self.unseen.retain(|e| e.block() != Some(&id));
@@ -1854,7 +1905,7 @@ impl Run {
                 ));
             }
         } else {
-            seen.map_err(|e| format!("the paste: {e:#}"))?;
+            let _ = seen.map_err(|e| format!("the paste: {e:#}"))?;
         }
         // An ordinary file keeps a pasted foreign id as a block in two files
         // (lead decision): holds are for share mount files only.
@@ -2044,21 +2095,105 @@ fn foreign_id(i: usize) -> EntityUri {
 /// The document's blocks in order, with the ids the store draws for id-less
 /// headlines masked: they differ between two vaults.
 fn blocks(v: &Vault) -> Vec<(String, String)> {
-    let known: HashSet<EntityUri> = HEADLINES
+    doc_children(v)
+        .into_iter()
+        .map(|b| (masked(&b.id), b.content))
+        .collect()
+}
+
+fn masked(id: &EntityUri) -> String {
+    let known = HEADLINES
         .iter()
         .map(|id| EntityUri::block(id))
         .chain((0..8).map(holon_headline_id))
-        .collect();
-    doc_children(v)
-        .into_iter()
-        .map(|b| {
-            let id = match known.contains(&b.id) {
-                true => b.id.as_str().to_string(),
-                false => "<drawn>".to_string(),
-            };
-            (id, b.content)
+        .any(|k| k == *id);
+    match known {
+        true => id.as_str().to_string(),
+        false => "<drawn>".to_string(),
+    }
+}
+
+/// The file's headlines in order, with the ids the store draws masked as in
+/// `blocks`, so two runs' files compare; the title line is left out.
+fn headlines_on_disk(v: &Vault) -> Result<Vec<(String, String)>, String> {
+    let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
+    Ok(headline_chunks(&disk)
+        .1
+        .iter()
+        .map(|chunk| {
+            let id = chunk_id(chunk).map_or("no id".to_string(), |id| masked(&id));
+            (id, chunk.lines().next().unwrap_or_default().to_string())
         })
-        .collect()
+        .collect())
+}
+
+/// The file's headlines in order, by id; a headline without one by its line.
+fn ids_on_disk(v: &Vault) -> Result<Vec<String>, String> {
+    let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
+    Ok(headline_chunks(&disk)
+        .1
+        .iter()
+        .map(|chunk| match chunk_id(chunk) {
+            Some(id) => id.as_str().to_string(),
+            None => format!("no id: {}", chunk.lines().next().unwrap_or_default()),
+        })
+        .collect())
+}
+
+/// The store holds its own file's blocks in the file's order, and besides
+/// them only blocks of a write Holon still owes.
+fn store_keeps_disk_order(r: &Run) -> Result<(), String> {
+    let disk = ids_on_disk(&r.v)?;
+    let store: Vec<String> = doc_children(&r.v)
+        .into_iter()
+        .map(|b| b.id.as_str().to_string())
+        .filter(|id| !(r.owed.contains(id) && !disk.contains(id)))
+        .collect();
+    match store == disk {
+        true => Ok(()),
+        false => Err(format!(
+            "{}: the store differs from its file.\n--- store\n{store:?}\n--- file\n{disk:?}\n\
+             --- owed\n{:?}",
+            r.name(),
+            r.owed
+        )),
+    }
+}
+
+/// Whether `step` is a user's save made on two files whose headlines differ:
+/// two different edits, so the two stores are not compared after it.
+fn saved_apart(step: &Step, runs: &[Run; 2]) -> Result<bool, String> {
+    let saves = matches!(
+        step,
+        Step::Outside { .. }
+            | Step::HolonRaced { .. }
+            | Step::HolonCrashed {
+                at: CrashAt::AfterExchangeOfASave | CrashAt::BeforeSwapBack,
+                ..
+            }
+    );
+    Ok(saves && headlines_on_disk(&runs[0].v)? != headlines_on_disk(&runs[1].v)?)
+}
+
+/// Once both runs have seen every outside edit: the two stores agree, or,
+/// after a save on two different files, each store keeps its own file's
+/// order.
+fn compare(runs: &[Run; 2], apart: bool, i: usize, step: &Step) -> Result<(), String> {
+    let [mount, ordinary] = runs;
+    if !mount.unseen.is_empty() || !ordinary.unseen.is_empty() || mount.diverged {
+        return Ok(());
+    }
+    if apart {
+        return runs.iter().try_for_each(store_keeps_disk_order);
+    }
+    let (m, o) = (blocks(&mount.v), blocks(&ordinary.v));
+    match m == o {
+        true => Ok(()),
+        false => Err(format!(
+            "after step {i} {step:?}: the mount's store differs from the ordinary \
+             file's.\n--- mount\n{m:?}\n--- ordinary file\n{o:?}"
+        )),
+    }
 }
 
 async fn run(case: &Case, trace: &Sink) -> Result<(), String> {
@@ -2074,7 +2209,9 @@ async fn run(case: &Case, trace: &Sink) -> Result<(), String> {
         Run::start(case.kind, case.registered, case.start, false, None).await?,
     ];
     runs[0].observe();
+    let mut apart = false;
     for (i, step) in case.steps.iter().enumerate() {
+        apart |= saved_apart(step, &runs)?;
         // Both runs step before a failure ends the case, so a red names
         // whether the ordinary file fails too.
         let mut failed = Vec::new();
@@ -2087,16 +2224,11 @@ async fn run(case: &Case, trace: &Sink) -> Result<(), String> {
         if !failed.is_empty() {
             return Err(failed.join("\n"));
         }
-        let [mount, ordinary] = &runs;
-        if mount.unseen.is_empty() && ordinary.unseen.is_empty() && !mount.diverged {
-            let (m, o) = (blocks(&mount.v), blocks(&ordinary.v));
-            if m != o {
-                return Err(format!(
-                    "after step {i} {step:?}: the mount's store differs from the ordinary \
-                     file's.\n--- mount\n{m:?}\n--- ordinary file\n{o:?}"
-                ));
-            }
+        for r in runs.iter_mut() {
+            let disk = ids_on_disk(&r.v)?;
+            r.owed.retain(|id| !disk.contains(id));
         }
+        compare(&runs, apart, i, step)?;
     }
     for r in runs.iter_mut() {
         r.watch().await?;
@@ -2176,6 +2308,76 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     );
 }
 
+/// The parity check still sees a wrong sibling order on the mount when the
+/// user's save was made on two equal files; the per-file check sees a block
+/// lost from the store.
+///
+/// Example-based: it checks the oracle itself on one fixed state, which a
+/// drawn case cannot set up.
+#[test]
+fn a_save_on_two_equal_files_keeps_the_parity_check() {
+    let step = Step::HolonRaced {
+        edit: Edit::Content { pick: 0 },
+        save: OutsideEdit::IdlessHeadline,
+        again: None,
+    };
+    let checked: Result<(), String> = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async {
+            let start = |is_mount| {
+                Run::start(
+                    MountKind::BlockShare,
+                    Registered::BeforeBoot,
+                    Start::FileOnDisk,
+                    is_mount,
+                    None,
+                )
+            };
+            let mut runs = [start(true).await?, start(false).await?];
+            let apart = saved_apart(&step, &runs)?;
+            assert!(!apart, "the two files differ before the save");
+            for r in runs.iter_mut() {
+                r.step(0, &step).await?;
+            }
+            compare(&runs, apart, 0, &step)?;
+            let doc = EntityUri::block(DOC_ID);
+            runs[0]
+                .v
+                .children
+                .lock()
+                .unwrap()
+                .get_mut(&doc)
+                .expect("the page has children")
+                .reverse();
+            match compare(&runs, apart, 0, &step) {
+                Err(e) if e.contains("the mount's store differs") => {}
+                other => {
+                    return Err(format!(
+                        "a reversed mount store passed the parity check: {other:?}"
+                    ));
+                }
+            }
+            // The check after a save on two different files: a block lost
+            // from the store, with no write owed, is a failure.
+            store_keeps_disk_order(&runs[1])?;
+            runs[1]
+                .v
+                .children
+                .lock()
+                .unwrap()
+                .get_mut(&doc)
+                .expect("the page has children")
+                .pop();
+            match store_keeps_disk_order(&runs[1]) {
+                Err(e) if e.contains("the store differs from its file") => Ok(()),
+                other => Err(format!("a lost block passed the per-file check: {other:?}")),
+            }
+        });
+    checked.unwrap();
+}
+
 /// A vault from before persisted Bases: the mount file has no `file` row and no
 /// persisted Base. Its boot adopts a file that equals the render as the Base
 /// and holds any other file: nothing of it is ingested, the
@@ -2242,7 +2444,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                     // The adopted Base takes the next outside edit.
                     let expect =
                         edit_outside(&v.path, 1, &OutsideEdit::Content { pick: 1 }).unwrap();
-                    controller.on_file_changed(&v.path).await.unwrap();
+                    let _ = controller.on_file_changed(&v.path).await.unwrap();
                     holds(&v, &expect).unwrap();
                     continue;
                 }
@@ -2326,7 +2528,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 );
                 // The file has a Base again: the next outside edit is read in.
                 let expect = edit_outside(&v.path, 3, &OutsideEdit::Content { pick: 2 }).unwrap();
-                controller.on_file_changed(&v.path).await.unwrap();
+                let _ = controller.on_file_changed(&v.path).await.unwrap();
                 holds(&v, &expect).unwrap_or_else(|e| panic!("{exit:?}: {e}"));
             }
         });
@@ -2367,6 +2569,7 @@ fn publish_here_copies_a_block_whose_source_has_no_file() {
                 swap_refused_at: None,
                 stalls_from: 0,
                 diverged: false,
+                owed: HashSet::new(),
                 trace: None,
             };
             boot_scan(&mut run.controller, &run.v).await.unwrap();

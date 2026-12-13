@@ -16,8 +16,8 @@
 //!   outside write on every block change.
 //! - `Refused{seen, authority}`: the file holds no content while the store
 //!   holds the document. A sink, left by new file content or a manual fire.
-//! - `Held{seen}`: a share mount file Holon neither ingests nor writes
-//!  . Left by new file content or a manual hold exit.
+//! - `Held{seen}`: a share mount file Holon neither ingests nor writes. Left by
+//!   new file content or a manual hold exit.
 //! - `Behind` (derived): the file or the store moved away from the base.
 //!   `CatchUpIngest` ingests a file that moved; `CatchUpWrite` writes the
 //!   render of a store that moved over a file at its base. Each keeps its own

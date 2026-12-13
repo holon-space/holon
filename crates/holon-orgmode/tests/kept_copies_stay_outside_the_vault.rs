@@ -70,7 +70,7 @@ async fn boot(v: &Vault) -> Result<(), String> {
         .map_err(|e| format!("initialize: {e:#}"))?;
     controller.begin_initial_scan();
     for path in walk_directory(root).files {
-        controller
+        let _ = controller
             .on_file_changed(&path)
             .await
             .map_err(|e| format!("scan {}: {e:#}", path.display()))?;
