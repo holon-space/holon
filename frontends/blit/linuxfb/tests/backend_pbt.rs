@@ -628,8 +628,8 @@ fn ink_slack(size: f32) -> f32 {
 
 /// Every glyph's ink lies inside the width of the box. Two layouts are exempt:
 /// `TextWrap::None` with `TextOverflow::Clip` lays a line out at full length
-/// and leaves the cut to the renderer, and a glyph wider than the whole width
-/// stands alone on its line.
+/// and leaves the cut to the renderer, and a glyph alone on its line whose ink
+/// is wider than the box.
 fn glyphs_stay_inside_the_width(layout: &Layout) -> Result<(), TestCaseError> {
     if layout.options.wrap == TextWrap::None && layout.options.overflow == TextOverflow::Clip {
         return Ok(());
@@ -654,7 +654,8 @@ fn glyphs_stay_inside_the_width(layout: &Layout) -> Result<(), TestCaseError> {
     let lo = layout.area.x - ink_slack(layout.size);
     let hi = layout.area.x + layout.area.width + ink_slack(layout.size);
     for &(baseline, left, right) in &inks {
-        let alone = inks.iter().filter(|ink| ink.0 == baseline).count() == 1;
+        let alone = inks.iter().filter(|ink| ink.0 == baseline).count() == 1
+            && right - left > layout.area.width;
         prop_assert!(
             alone || (lo <= left && right <= hi),
             "ink {}..{} on baseline {} outside {}..{}",

@@ -8,9 +8,8 @@
 //!   values within the min/max that `EVIOCGABS` gives.
 //! - The calibration maps raw units 1:1 onto a power-of-two screen, so expected
 //!   positions compare exactly; the mapping arithmetic is not under test here.
-//! - A slot goes up (tracking id -1) before it gets a new tracking id, and a
-//!   value equal to the axis's last value is not sent: the kernel's slot state
-//!   and its duplicate filter do this.
+//! - A value equal to the axis's last value is not sent: the kernel's duplicate
+//!   filter drops it.
 
 use blit::Point;
 use blit::input::Input;
@@ -55,12 +54,14 @@ fn config() -> ProptestConfig {
 }
 
 /// One drawn finger action: a slot that is up goes down at `(x, y)`; a slot
-/// that is down lifts when `lift`, else moves to `(x, y)`. `sync` ends the
-/// frame after the action.
+/// that is down lifts when `lift`, else with `retouch` gets a new contact at
+/// `(x, y)` by a direct tracking id change, else moves to `(x, y)`. `sync`
+/// ends the frame after the action.
 #[derive(Clone, Copy, Debug)]
 struct Action {
     slot: usize,
     lift: bool,
+    retouch: bool,
     x: i32,
     y: i32,
     sync: bool,
@@ -119,13 +120,15 @@ fn script() -> impl Strategy<Value = Script> {
         let action = (
             0..device.capacity(),
             prop::bool::weighted(0.3),
+            prop::bool::weighted(0.15),
             prop_oneof![Just(0), Just(MAX_X), 0..=MAX_X],
             prop_oneof![Just(0), Just(MAX_Y), 0..=MAX_Y],
             prop::bool::weighted(0.4),
         )
-            .prop_map(|(slot, lift, x, y, sync)| Action {
+            .prop_map(|(slot, lift, retouch, x, y, sync)| Action {
                 slot,
                 lift,
+                retouch,
                 x,
                 y,
                 sync,
@@ -147,6 +150,8 @@ enum Change {
     Down,
     Move,
     Up,
+    /// The contact ends and a new one starts by a direct tracking id change.
+    Restart,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,6 +159,15 @@ struct Finger {
     down: bool,
     x: i32,
     y: i32,
+}
+
+/// One change of a slot inside a frame, with the finger before and after it.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    slot: usize,
+    change: Change,
+    before: Finger,
+    after: Finger,
 }
 
 /// The finger model's touches and the stream a kernel sends for them. Each
@@ -173,18 +187,18 @@ fn abs(code: u16, value: i32) -> Event {
 
 fn render(script: &Script) -> Rendered {
     let mut fingers = vec![Finger::default(); script.device.capacity()];
-    let mut frame: Vec<(usize, Change)> = Vec::new();
+    let mut frame: Vec<Step> = Vec::new();
     let mut out = Rendered {
         events: Vec::new(),
         touches: Vec::new(),
     };
     let mut kernel = Kernel::new(script.device);
-    let mut close = |frame: &mut Vec<(usize, Change)>, fingers: &[Finger], out: &mut Rendered| {
+    let mut close = |frame: &mut Vec<Step>, fingers: &[Finger], out: &mut Rendered| {
         if frame.is_empty() {
             return;
         }
-        for &(slot, change) in frame.iter() {
-            kernel.send(slot, change, fingers[slot], &mut out.events);
+        for step in frame.iter() {
+            kernel.send(step.slot, step.change, step.after, &mut out.events);
         }
         kernel.emulate_pointer(fingers, &mut out.events);
         out.events.push(Event {
@@ -193,30 +207,52 @@ fn render(script: &Script) -> Rendered {
             value: 0,
         });
         let sync = out.events.len() - 1;
-        frame.sort_by_key(|&(slot, _)| slot);
-        for &(slot, change) in frame.iter() {
-            let finger = fingers[slot];
-            let phase = match change {
-                Change::Down => TouchPhase::Down,
-                Change::Move => TouchPhase::Move,
-                Change::Up => TouchPhase::Up,
+        frame.sort_by_key(|step| step.slot);
+        for (i, step) in frame.iter().enumerate() {
+            let ends_next = frame.get(i + 1).is_some_and(|next| {
+                next.slot == step.slot && matches!(next.change, Change::Up | Change::Restart)
+            });
+            let touches = match step.change {
+                Change::Down => vec![(step.after, TouchPhase::Down)],
+                Change::Move if ends_next => vec![],
+                Change::Move => vec![(step.after, TouchPhase::Move)],
+                Change::Up => vec![(step.after, TouchPhase::Up)],
+                Change::Restart => vec![
+                    (step.before, TouchPhase::Up),
+                    (step.after, TouchPhase::Down),
+                ],
             };
-            out.touches.push((
-                sync,
-                Input::Touch {
-                    id: slot as u64,
-                    position: Point::new(finger.x as f32, finger.y as f32),
-                    phase,
-                },
-            ));
+            for (finger, phase) in touches {
+                out.touches.push((
+                    sync,
+                    Input::Touch {
+                        id: step.slot as u64,
+                        position: Point::new(finger.x as f32, finger.y as f32),
+                        phase,
+                    },
+                ));
+            }
         }
         frame.clear();
     };
     for action in &script.actions {
-        if frame.iter().any(|&(slot, _)| slot == action.slot) {
+        // A slot changes once per frame, except that its contact may move and
+        // then end, and an ended contact may restart.
+        let last = frame
+            .iter()
+            .rev()
+            .find(|step| step.slot == action.slot)
+            .map(|step| step.change);
+        let stays = match last {
+            None | Some(Change::Up) => true,
+            Some(Change::Move) => action.lift || action.retouch,
+            Some(Change::Down | Change::Restart) => false,
+        };
+        if !stays {
             close(&mut frame, &fingers, &mut out);
         }
         let finger = &mut fingers[action.slot];
+        let before = *finger;
         let change = if !finger.down {
             finger.down = true;
             finger.x = action.x;
@@ -225,6 +261,10 @@ fn render(script: &Script) -> Rendered {
         } else if action.lift {
             finger.down = false;
             Some(Change::Up)
+        } else if action.retouch {
+            finger.x = action.x;
+            finger.y = action.y;
+            Some(Change::Restart)
         } else if (finger.x, finger.y) != (action.x, action.y) {
             finger.x = action.x;
             finger.y = action.y;
@@ -233,7 +273,12 @@ fn render(script: &Script) -> Rendered {
             None
         };
         if let Some(change) = change {
-            frame.push((action.slot, change));
+            frame.push(Step {
+                slot: action.slot,
+                change,
+                before,
+                after: *finger,
+            });
         }
         if action.sync {
             close(&mut frame, &fingers, &mut out);
@@ -288,6 +333,17 @@ impl Kernel {
                     events,
                 ),
                 Change::Up => events.push(key(touch::BTN_TOUCH, 0)),
+                Change::Restart => {
+                    events.push(key(touch::BTN_TOUCH, 0));
+                    send_changed(
+                        &mut self.pointer,
+                        touch::ABS_X,
+                        touch::ABS_Y,
+                        finger,
+                        events,
+                    );
+                    events.push(key(touch::BTN_TOUCH, 1));
+                }
             }
             return;
         }
@@ -296,7 +352,7 @@ impl Kernel {
             self.slot = slot;
         }
         match change {
-            Change::Down => {
+            Change::Down | Change::Restart => {
                 events.push(abs(touch::ABS_MT_TRACKING_ID, self.next_tracking_id));
                 self.tracking_ids[slot] = Some(self.next_tracking_id);
                 self.next_tracking_id += 1;
@@ -463,18 +519,56 @@ fn action(slot: usize, lift: bool, x: i32, y: i32, sync: bool) -> Action {
     Action {
         slot,
         lift,
+        retouch: false,
         x,
         y,
         sync,
     }
 }
 
-/// Fixed scripts: pointer emulation of an oldest finger in slot 1 while slot
-/// 0 moves; two fingers down, moving and lifting in shared frames; a lift and
-/// re-touch of slot 0 at its old spot; the highest slot; a single-touch finger
-/// moving in small reads.
+fn retouch(slot: usize, x: i32, y: i32, sync: bool) -> Action {
+    Action {
+        slot,
+        lift: false,
+        retouch: true,
+        x,
+        y,
+        sync,
+    }
+}
+
+/// Fixed scripts: a contact of slot 0 that moves and restarts in one frame by
+/// a direct tracking id change, and one that lifts and touches again in one
+/// frame; pointer emulation of an oldest finger in slot 1 while slot 0 moves;
+/// two fingers down, moving and lifting in shared frames; a lift and re-touch
+/// of slot 0 at its old spot; the highest slot; a single-touch finger moving in
+/// small reads.
 fn fixed_scripts() -> Vec<Script> {
     vec![
+        Script {
+            device: Device::Multitouch {
+                capacity: 2,
+                pointer_emulation: false,
+            },
+            actions: vec![
+                action(0, false, 10, 20, true),
+                action(0, false, 11, 21, false),
+                retouch(0, 900, 1900, true),
+            ],
+            reads: vec![],
+        },
+        Script {
+            device: Device::Multitouch {
+                capacity: 2,
+                pointer_emulation: false,
+            },
+            actions: vec![
+                action(0, false, 10, 20, true),
+                action(0, true, 0, 0, false),
+                action(0, false, 900, 1900, true),
+            ],
+            reads: vec![],
+        },
         Script {
             device: Device::Multitouch {
                 capacity: 2,
@@ -591,4 +685,47 @@ fn a_slot_outside_the_device_is_an_error() {
             |(capacity, slot)| check(capacity, slot),
         )
         .unwrap();
+}
+
+#[test]
+fn a_lift_and_touch_in_one_frame_is_a_new_contact() {
+    let ev = |code, value| Event {
+        kind: touch::EV_ABS,
+        code,
+        value,
+    };
+    let syn = Event {
+        kind: touch::EV_SYN,
+        code: touch::SYN_REPORT,
+        value: 0,
+    };
+    let events = [
+        ev(touch::ABS_MT_TRACKING_ID, 0),
+        ev(touch::ABS_MT_POSITION_X, 10),
+        ev(touch::ABS_MT_POSITION_Y, 20),
+        syn,
+        ev(touch::ABS_MT_TRACKING_ID, -1),
+        ev(touch::ABS_MT_TRACKING_ID, 1),
+        ev(touch::ABS_MT_POSITION_X, 900),
+        ev(touch::ABS_MT_POSITION_Y, 1900),
+        syn,
+    ];
+    let got = touch::decode(
+        &events,
+        Protocol::Multitouch,
+        &mut Slots::new(2),
+        &calibration(),
+    )
+    .unwrap();
+    let phases: Vec<_> = got
+        .iter()
+        .map(|t| match t {
+            Input::Touch { phase, .. } => *phase,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert!(
+        phases[1..].contains(&TouchPhase::Down),
+        "new tracking id in frame 2 decoded to {got:?}"
+    );
 }

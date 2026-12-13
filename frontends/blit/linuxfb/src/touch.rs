@@ -233,6 +233,18 @@ struct Contact {
     dirty: bool,
     raw_x: i32,
     raw_y: i32,
+    /// Where the contact that was down at the last frame ended in this frame.
+    ended_at: Option<(i32, i32)>,
+}
+
+impl Contact {
+    fn track(&mut self, tracking_id: i32) {
+        if self.down && self.ended_at.is_none() && tracking_id != self.tracking_id {
+            self.ended_at = Some((self.raw_x, self.raw_y));
+        }
+        self.tracking_id = tracking_id;
+        self.dirty = true;
+    }
 }
 
 impl Slots {
@@ -245,6 +257,7 @@ impl Slots {
             dirty: false,
             raw_x: 0,
             raw_y: 0,
+            ended_at: None,
         };
         Self {
             current: 0,
@@ -273,7 +286,8 @@ impl std::fmt::Display for SlotOutOfRange {
 impl std::error::Error for SlotOutOfRange {}
 
 /// The touches of `events` in kernel order: at each `SYN_REPORT` one
-/// `Input::Touch` per slot that changed in that frame.
+/// `Input::Touch` per slot that changed in that frame, except that a contact
+/// that ends and restarts in the frame gives `Up` then `Down`.
 pub fn decode(
     events: &[Event],
     protocol: Protocol,
@@ -295,11 +309,7 @@ pub fn decode(
                     }
                 };
             }
-            (EV_ABS, ABS_MT_TRACKING_ID) => {
-                let contact = &mut slots.contacts[slots.current];
-                contact.tracking_id = ev.value;
-                contact.dirty = true;
-            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => slots.contacts[slots.current].track(ev.value),
             (EV_ABS, ABS_MT_POSITION_X) => {
                 let contact = &mut slots.contacts[slots.current];
                 contact.raw_x = ev.value;
@@ -319,8 +329,7 @@ pub fn decode(
                 slots.contacts[0].dirty = true;
             }
             (EV_KEY, BTN_TOUCH) if protocol == Protocol::Single => {
-                slots.contacts[0].tracking_id = if ev.value == 0 { -1 } else { 0 };
-                slots.contacts[0].dirty = true;
+                slots.contacts[0].track(if ev.value == 0 { -1 } else { 0 });
             }
             (EV_SYN, SYN_REPORT) => {
                 for (id, contact) in slots.contacts.iter_mut().enumerate() {
@@ -328,6 +337,14 @@ pub fn decode(
                         continue;
                     }
                     contact.dirty = false;
+                    if let Some((raw_x, raw_y)) = contact.ended_at.take() {
+                        out.push(Input::Touch {
+                            id: id as u64,
+                            position: cal.map_point(raw_x, raw_y),
+                            phase: TouchPhase::Up,
+                        });
+                        contact.down = false;
+                    }
                     let position = cal.map_point(contact.raw_x, contact.raw_y);
                     let phase = match (contact.tracking_id >= 0, contact.down) {
                         (true, false) => TouchPhase::Down,
@@ -412,7 +429,7 @@ fn probe_abs_axes(fd: libc::c_int) -> Option<(InputAbsInfo, InputAbsInfo)> {
     None
 }
 
-/// The multi-touch slots of the device; one for a device without them.
+/// `Multitouch` when the device reports multi-touch axes, else `Single`.
 fn probe_protocol(fd: libc::c_int) -> std::io::Result<Protocol> {
     // EVIOCGBIT(EV_ABS, len) = _IOC(_IOC_READ, 'E', 0x20 + EV_ABS, len)
     let mut bits = [0u8; 8];
@@ -432,6 +449,7 @@ fn probe_protocol(fd: libc::c_int) -> std::io::Result<Protocol> {
     })
 }
 
+/// The multi-touch slots of the device; one for a device without them.
 fn slot_count(fd: libc::c_int) -> usize {
     read_abs(fd, ABS_MT_SLOT).map_or(1, |slot| slot.maximum as usize + 1)
 }
