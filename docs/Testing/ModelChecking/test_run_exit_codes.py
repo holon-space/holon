@@ -26,6 +26,14 @@ MODELLED = "crates/holon-orgmode/src/di.rs"
 SPEC_ANCHOR = "crates/holon-api/src/live_data/home_by.rs:home_diffs_with_progress"
 
 
+def stub_java(folder: Path, version: str = "27.0.1") -> Path:
+    """A `java` that only answers `-version`, for runs that start no TLC."""
+    java = folder / "java"
+    java.write_text(f'#!/bin/sh\necho \'openjdk version "{version}" 2026-10-24\' >&2\nexit 0\n')
+    java.chmod(0o755)
+    return java
+
+
 def load_run():
     spec = importlib.util.spec_from_file_location("run", RUN)
     module = importlib.util.module_from_spec(spec)
@@ -34,14 +42,11 @@ def load_run():
 
 
 def gate(root: Path, paths: str | None, env_extra=None, tree: Path = ROOT):
-    """run.py --if-touched of `tree` with a stub `java` on PATH and a missing TLC jar, from `tree`:
+    """run.py --if-touched of `tree` with a stub TLC_JAVA and a missing TLC jar, from `tree`:
     a run that starts TLC ends with exit 2 naming the jar, so it is told apart from a skip."""
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
-    java = bin_dir / "java"
-    java.write_text("#!/bin/sh\nexit 0\n")
-    java.chmod(0o755)
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", TLA2TOOLS_JAR=str(root / "no-jar"), **(env_extra or {}))
+    env = dict(os.environ, TLC_JAVA=str(stub_java(bin_dir)), TLA2TOOLS_JAR=str(root / "no-jar"), **(env_extra or {}))
     changed = root / "changed.txt"
     if paths is not None:
         changed.write_text(paths)
@@ -225,7 +230,6 @@ def test_a_stale_generator_inputs_file_fails_every_run_that_does_not_skip():
     os.chdir(ROOT)
     run = load_run()
     inputs = run.GENERATOR_INPUTS.read_text().split()
-    run.require_java = lambda: None
     run.tla_jar = lambda: Path("no-jar")
     argv = sys.argv
     wrong = []
@@ -235,6 +239,7 @@ def test_a_stale_generator_inputs_file_fails_every_run_that_does_not_skip():
             for changed in ("Cargo.lock", MODELLED):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
+                    os.environ["TLC_JAVA"] = str(stub_java(root))
                     run.GENERATOR_INPUTS = root / "generator-inputs.txt"
                     run.GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in checked_in))
                     (root / "changed.txt").write_text(f"{changed}\n")
@@ -251,6 +256,7 @@ def test_a_stale_generator_inputs_file_fails_every_run_that_does_not_skip():
                         wrong.append((changed, sorted(set(checked_in) ^ set(inputs)), code, out[-300:]))
     finally:
         sys.argv = argv
+        os.environ.pop("TLC_JAVA")
     assert not wrong, f"stale generator inputs that did not fail the run before the build: {wrong}"
 
 
@@ -271,14 +277,27 @@ def test_a_missing_or_unreadable_path_list_is_an_error_not_a_skip():
         assert done.returncode == 2 and "SKIP" not in done.stdout, (done.returncode, done.stdout, done.stderr)
 
 
-def test_missing_java_exits_2_naming_the_search_path():
+def test_a_missing_or_old_java_for_tlc_exits_2_naming_path_version_and_install():
+    """Examples, no PBT: the input space is three cases (missing, too old, no version), and none falls
+    back to the java on PATH."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "changed.txt").write_text(f"{MODELLED}\n")
-        env = dict(os.environ, PATH=str(root), TLA2TOOLS_JAR=str(root / "no-jar"))
-        done = subprocess.run([sys.executable, str(RUN), "--out", str(root / "out"), "--if-touched", str(root / "changed.txt")],
-                              capture_output=True, text=True, env=env, cwd=ROOT)
-        assert done.returncode == 2 and f"PATH={root}" in done.stderr, (done.returncode, done.stderr)
+        (root / "old").mkdir()
+        (root / "path").mkdir()
+        cases = (("missing", root / "no-java", "java 27 or newer", "not found"),
+                 ("java 21", stub_java(root / "old", "21.0.2"), "java 27 or newer", "found version 21.0.2"),
+                 ("no version", root / "path" / "no-version", "-version", "no version"))
+        (root / "path" / "no-version").write_text("#!/bin/sh\necho hello\n")
+        (root / "path" / "no-version").chmod(0o755)
+        for name, java, *texts in cases:
+            env = dict(os.environ, PATH=f"{stub_java(root / 'path').parent}:{os.environ['PATH']}", TLC_JAVA=str(java),
+                       TLA2TOOLS_JAR=str(root / "no-jar"))
+            done = subprocess.run([sys.executable, str(RUN), "--out", str(root / "out"), "--if-touched", str(root / "changed.txt")],
+                                  capture_output=True, text=True, env=env, cwd=ROOT)
+            want = [str(java), *texts] + (["brew install openjdk"] if name != "no version" else [])
+            assert done.returncode == 2 and all(w in done.stderr for w in want), (name, done.returncode, done.stderr)
+            assert "no-jar" not in done.stderr, (name, done.stderr)
 
 
 def test_the_anchors_of_the_repo_specs_resolve_and_cover_continuation_lines():
@@ -443,11 +462,9 @@ def test_a_drift_only_change_with_fresh_modules_runs_no_spec():
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "bin").mkdir()
-            (root / "bin/java").write_text("#!/bin/sh\nexit 0\n")
-            (root / "bin/java").chmod(0o755)
             (root / "tla2tools.jar").write_text("")
             (root / "changed.txt").write_text(f"{path}\n")
-            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", TLA2TOOLS_JAR=str(root / "tla2tools.jar"))
+            env = dict(os.environ, TLC_JAVA=str(stub_java(root / "bin")), TLA2TOOLS_JAR=str(root / "tla2tools.jar"))
             done = subprocess.run([sys.executable, str(RUN), "--out", str(root / "out"), "--if-touched", str(root / "changed.txt")],
                                   capture_output=True, text=True, env=env, cwd=ROOT)
             last = done.stdout.strip().splitlines()[-1:]
@@ -466,11 +483,11 @@ NOT_CARGO_NAMES = ("config.toml", "config", ".cargo/mutants.toml", ".cargo/confi
 
 
 def decision_tree(root: Path):
-    """A copy of what the --if-touched decision reads: this folder's specs and configs, run.py,
+    """A copy of what the --if-touched decision reads: this folder's specs and configs, run.py and tlc.py,
     generator-inputs.txt, and every file a `Models:` comment anchors."""
     os.chdir(ROOT)
     run = load_run()
-    for path in [*RUN.parent.glob("*.tla"), *RUN.parent.glob("*.cfg"), RUN, run.GENERATOR_INPUTS,
+    for path in [*RUN.parent.glob("*.tla"), *RUN.parent.glob("*.cfg"), RUN, RUN.with_name("tlc.py"), run.GENERATOR_INPUTS,
                  *(ROOT / a.path for a in run.modelled_files(RUN.parent))]:
         (root / path.relative_to(ROOT)).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, root / path.relative_to(ROOT))
@@ -555,7 +572,7 @@ class SpecTree:
         self.generated = set(generated)
         self.net = net
         self.generator_source = run.GENERATOR_SOURCES[0] + "x.rs"
-        self.runner = self.folder + "run.py"
+        self.runners = (self.folder + "run.py", self.folder + "tlc.py")
 
     @classmethod
     def drawn(cls, rng: random.Random, run):
@@ -625,7 +642,7 @@ class SpecTree:
         yield from (self.folder + f"{m}.tla" for m in self.modules)
         yield from sorted({p for ps in self.anchors.values() for p in ps})
         yield from (self.folder + f for fs in self.extra.values() for f in fs)
-        yield from (self.net, self.generator_source, self.runner, self.folder + "README.md", "Cargo.lock", "src/other.rs")
+        yield from (self.net, self.generator_source, *self.runners, self.folder + "README.md", "Cargo.lock", "src/other.rs")
 
     def expected(self, changed):
         """config -> whether a change to `changed` must run it."""
@@ -639,7 +656,7 @@ class SpecTree:
                 reach |= {self.net, self.generator_source}
             elif not any(self.anchors[n] for n in mods):
                 reach |= modelled
-            out[c] = self.runner in changed or bool(reach & set(changed))
+            out[c] = bool(set(self.runners) & set(changed)) or bool(reach & set(changed))
         return out
 
 
@@ -660,7 +677,7 @@ def spec_tree_cases(run):
 
 def test_a_change_runs_exactly_the_configs_it_reaches():
     """A config runs iff the change touches its cfg, a module it EXTENDS or INSTANCEs (transitively), a file
-    their `Models:` anchors name, the net file or generator of a generated module it uses, or the runner;
+    their `Models:` anchors name, the net file or generator of a generated module it uses, or a runner;
     a config whose modules anchor nothing runs on every modelled path."""
     os.chdir(ROOT)
     run = load_run()
@@ -824,6 +841,8 @@ def test_deleting_a_used_module_runs_every_config_that_uses_it():
 
 STUB_JAVA = """#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[1:] == ["-version"]:
+    sys.exit(print('openjdk version "27.0.1" 2026-10-24', file=sys.stderr))
 plan = json.loads(os.environ["STUB_PLAN"])
 cfg = open(sys.argv[sys.argv.index("-config") + 1]).read()
 seen = {n for line in cfg.splitlines() if line.startswith(("INVARIANT ", "PROPERTY ")) for n in line.split()[1:]}
@@ -895,8 +914,9 @@ def runner_cases():
 
 
 def stub_run(rows, plan):
-    """run.check_rows on `rows` with a stub `java` that follows `plan`: the results by row key (or
-    "ToolError"), the property set of the cfg of each TLC run, the printed report and the mismatches."""
+    """run.check_rows on `rows` with a stub TLC_JAVA that follows `plan` and a cache of its own (the plan is
+    no TLC input): the results by row key (or "ToolError"), the property set of the cfg of each TLC run, the
+    printed report and the mismatches."""
     run = load_run()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -907,15 +927,16 @@ def stub_run(rows, plan):
         (root / "specs/M.tla").write_text("---- MODULE M ----\n====\n")
         (root / "specs/M_x.cfg").write_text("INIT Init\n")
         (root / "out/states").mkdir(parents=True)
+        (root / "tla2tools.jar").write_text("")
         run.HERE = root / "specs"
-        stub = {"PATH": f"{root / 'bin'}:{os.environ['PATH']}", "STUB_PLAN": json.dumps(plan),
-                "STUB_CALLS": str(root / "calls")}
+        stub = {"TLC_JAVA": str(root / "bin/java"), "STUB_PLAN": json.dumps(plan),
+                "STUB_CALLS": str(root / "calls"), "TLC_CACHE_DIR": str(root / "cache")}
         saved = {k: os.environ.get(k) for k in stub}
         os.environ.update(stub)
         numbers, printed, mismatches = {}, io.StringIO(), None
         try:
             with contextlib.redirect_stdout(printed):
-                mismatches = run.check_rows(root / "no-jar", root / "out", numbers, rows)
+                mismatches = run.check_rows(root / "tla2tools.jar", root / "out", numbers, rows)
             got = {r.key: numbers[f"{r.key}.result"] for r in rows}
         except run.ToolError:
             got = "ToolError"
@@ -1037,11 +1058,15 @@ def test_every_java_start_of_the_mutant_and_teeth_checks_has_its_own_tmpdir():
 
     configs = {*run.NET_MUTANTS, *run.WORK_RUNTIME_TEETH}
     real = subprocess.run
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["TLC_JAVA"] = str(stub_java(Path(tmp)))
+        run.tlc_runner.java()
     subprocess.run = fake_run
     try:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             jar = out / "tla2tools.jar"
+            jar.write_text("")
             mismatches = run.check_net_mutants(jar, out / "binary", out, {}, configs)
             mismatches += run.check_work_runtime_teeth(jar, out, {}, configs)
             tmpdirs = [a.removeprefix("-Djava.io.tmpdir=") for c in starts for a in c if a.startswith("-Djava.io.tmpdir=")]
@@ -1051,6 +1076,7 @@ def test_every_java_start_of_the_mutant_and_teeth_checks_has_its_own_tmpdir():
             assert all(Path(d).is_dir() and Path(d).is_relative_to(out.resolve()) for d in tmpdirs), tmpdirs
     finally:
         subprocess.run = real
+        os.environ.pop("TLC_JAVA")
 
 
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
@@ -1058,6 +1084,8 @@ NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
 
 if __name__ == "__main__":
     assert sys.argv[1:] in ([], ["--cargo"]), f"usage: {sys.argv[0]} [--cargo]"
+    cache = tempfile.TemporaryDirectory(prefix="tlc-cache-test-")
+    os.environ["TLC_CACHE_DIR"] = cache.name
     cargo = sys.argv[1:] == ["--cargo"]
     if not cargo:
         test_a_crash_before_any_tool_exits_2()

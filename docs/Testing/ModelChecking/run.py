@@ -13,7 +13,7 @@ reaches run (`select`): a config runs when a path is its .cfg, a module it EXTEN
 or INSTANCEs (transitively) or a file of EXTRA_FILES of such a module, a file named
 by a `Models:` comment of such a module, or a net file or generator source when such
 a module is generated. A config whose modules name no `Models:` file runs on every
-modelled path. A change to run.py runs every config. When no config runs it prints
+modelled path. A change to run.py or tlc.py runs every config. When no config runs it prints
 `SKIP: no modelled file touched` and exits 0. A path that is another build input of
 the generator (GENERATOR_INPUTS: the lock file, manifests, toolchain and cargo
 config), or any file cargo or rustup reads by its name (CARGO_NAMED), runs only the
@@ -31,8 +31,12 @@ design that closes its race (RED_TEST_ORACLES): a violation there means the
 test cannot turn green after the fix, so it is no red-first test. Logs and `numbers.txt` (`key: value`
 lines, one result per row) go to DIR (default target/model-checking/logs).
 
+TLC starts only in tlc.py, which caches each complete verdict by the exact bytes TLC gets
+(README.md, "Result cache"); --fresh runs TLC also on a hit and fails when the verdict differs.
+
 Tools: TLA2TOOLS_JAR and QUINT name them; otherwise the jar is downloaded to
-target/model-checking/ (checksum pinned) and Quint is installed there by npm.
+target/model-checking/ (checksum pinned) and Quint is installed there by npm. TLC runs on
+java 27 or newer: TLC_JAVA, else the Homebrew openjdk; the generator PBT uses the java on PATH.
 
 Exit codes:
   0  every outcome is the expected one
@@ -40,7 +44,8 @@ Exit codes:
      or a generated module differs from its net file's, or GENERATOR_INPUTS
      differs from what the build reads
   2  no verdict: a tool failed (missing java or jar, download, checksum, TLC or
-     Quint error, unreadable log), a `Models:` anchor names a missing file or
+     Quint error, unreadable log, damaged cache entry, a --fresh verdict that
+     differs from the stored one), a `Models:` anchor names a missing file or
      function, the changed-paths file is unreadable or empty, the command line
      is wrong, the generator fails, a net file has no row, or this script crashed
 """
@@ -62,6 +67,8 @@ import traceback
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
+
+import tlc as tlc_runner
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -610,8 +617,8 @@ class Anchor(NamedTuple):
 
 MODELS_ANCHOR = re.compile(r"(?<![\w./-])([\w./-]+\.rs):(\w+(?:::\w+)*)")
 DEPENDS = re.compile(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)|\bINSTANCE\s+(\w+)")
-# a change to this file of the spec folder runs every config
-RUNNER = "run.py"
+# a change to these files of the spec folder runs every config
+RUNNERS = ("run.py", "tlc.py")
 # module -> the files of the spec folder besides its .tla that its checks read
 EXTRA_FILES = {"Writeback": ("Writeback.qnt", "windows.py")}
 SKIP_MESSAGE = "SKIP: no modelled file touched"
@@ -678,20 +685,13 @@ def spec_reach(specs_dir: Path, folder: str, anchors: set[Anchor]) -> dict[str, 
     INSTANCEs (transitively) with their EXTRA_FILES and `Models:` anchors, and the net files and generator
     sources of a generated module among them. A config whose modules anchor nothing is not `anchored`."""
     local = {tla.stem: tla.read_text() for tla in specs_dir.glob("*.tla")}
-    uses = {m: {n.strip() for e, i in DEPENDS.findall(text) for n in (e.split(",") if e else [i])}
-            for m, text in local.items()}
     generated = {m for row in GENERATED.values() for m in row}
     reach = {}
     for cfg in sorted(specs_dir.glob("*.cfg")):
         module = cfg.stem.split("_")[0]
         if module not in local:
             raise ToolError(f"{cfg.name}: no module {module}.tla in {specs_dir}")
-        mods, todo = set(), [module]
-        while todo:
-            if (m := todo.pop()) not in mods:
-                mods.add(m)
-                # a module not in the folder (a standard module, or one the change deletes) reaches only its path
-                todo += uses.get(m, ())
+        mods = module_closure(local, module)
         code = {a.path for a in anchors if a.spec[:-len(".tla")] in mods}
         prefixes = (NETS + "/", *GENERATOR_SOURCES) if mods & generated else ()
         files = {folder + cfg.name, *(f"{folder}{m}.tla" for m in mods),
@@ -700,8 +700,24 @@ def spec_reach(specs_dir: Path, folder: str, anchors: set[Anchor]) -> dict[str, 
     return reach
 
 
+def module_closure(local: dict[str, str], root: str) -> set[str]:
+    """`root` and every module it EXTENDS or INSTANCEs, transitively, given the texts of the folder's modules.
+    A module not in the folder (a standard module, or one a change deletes) is in the set but uses nothing."""
+    mods, todo = set(), [root]
+    while todo:
+        if (m := todo.pop()) not in mods:
+            mods.add(m)
+            todo += [n.strip() for e, i in DEPENDS.findall(local.get(m, "")) for n in (e.split(",") if e else [i])]
+    return mods
+
+
+def tlc_modules(local: dict[str, str], root: str) -> dict[str, str]:
+    """file name -> text of the modules of the folder that a TLC run of `root` reads."""
+    return {f"{m}.tla": local[m] for m in module_closure(local, root) if m in local}
+
+
 def select(changed: list[str], specs_dir: Path, folder: str) -> dict[str, str]:
-    """config -> the first changed path that runs it. RUNNER runs every config; a config that is not
+    """config -> the first changed path that runs it. RUNNERS run every config; a config that is not
     anchored runs on every modelled path (a `Models:` anchor of any spec, a net file, a generator source)."""
     anchors = modelled_files(specs_dir)
     reach = spec_reach(specs_dir, folder, anchors)
@@ -712,7 +728,7 @@ def select(changed: list[str], specs_dir: Path, folder: str) -> dict[str, str]:
         is_modelled = (path in modelled or path.startswith((NETS + "/", *GENERATOR_SOURCES))
                        or (path.endswith(".rs") and not Path(path).exists()))
         for config, r in reach.items():
-            if (path == folder + RUNNER or path in r.files or path.startswith(r.prefixes)
+            if (path in {folder + f for f in RUNNERS} or path in r.files or path.startswith(r.prefixes)
                     or (not r.anchored and is_modelled)):
                 picked.setdefault(config, path)
     return picked
@@ -748,6 +764,7 @@ def spec_folder() -> str:
 
 
 def require_java():
+    """The java on PATH, which the generator PBT starts for SANY."""
     if shutil.which("java") is None:
         raise ToolError(f"java not found on PATH={os.environ.get('PATH', '')}")
 
@@ -834,36 +851,13 @@ def tlc_runs(selected: list[Row]) -> list[tuple[str, list[Row]]]:
     return list(runs.items())
 
 
-def tlc_command(jar, out, name, *args):
-    """The java command of one TLC run. TLC unpacks its standard modules into java.io.tmpdir and deletes
-    them when it ends, so every run gets its own folder under `out`."""
-    tmp = out / "tmp" / name
-    tmp.mkdir(parents=True, exist_ok=True)
-    return ["nice", "java", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={tmp.resolve()}", "-cp", str(jar.resolve()),
-            "tlc2.TLC", *args]
-
-
-def tlc(jar, out, config, add, name, extra=()):
-    """One TLC run of `config` with `add` appended to its cfg. TLC 1.7.4 reads a config only from the
-    spec's own folder, so the specs are copied next to the generated config."""
-    specs = out / "specs"
-    specs.mkdir(exist_ok=True)
-    for tla in HERE.glob("*.tla"):
-        (specs / tla.name).write_text(tla.read_text())
-    (specs / f"{name}.cfg").write_text((HERE / f"{config}.cfg").read_text() + add)
-    log = out / f"{name}.log"
+def tlc(jar, out, config, add, name, extra=(), dump=None):
+    """(exit code, log, seconds, cached) of one TLC run of `config` with `add` appended to its cfg."""
+    local = {tla.stem: tla.read_text() for tla in HERE.glob("*.tla")}
+    root = config.split("_")[0]
     # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
-    cmd = tlc_command(
-        jar, out, name,
-        "-workers", "2", "-fp", "0", "-metadir", str((out / "states" / name).resolve()),
-        *extra, "-config", f"{name}.cfg", f"{config.split('_')[0]}.tla",
-    )
-    started = time.monotonic()
-    with open(log, "w") as f:
-        f.write(f"CMD: {' '.join(cmd)}\n")
-        f.flush()
-        code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
-    return code, log, time.monotonic() - started
+    return tlc_runner.run_tlc(jar, out, name, tlc_modules(local, root), (HERE / f"{config}.cfg").read_text() + add, root,
+                              ["-workers", "2", "-fp", "0", *extra], dump)
 
 
 VIOLATED_NAME = re.compile(r"Error: (?:Invariant|Action property|Property) (\w+) is violated")
@@ -876,7 +870,8 @@ def check_run(jar, out, name, rows):
     the other rows of a run that stopped at a violation and for every row of a run that stopped without
     naming a property (a deadlock that no row expects). TLC names no temporal property, so a temporal
     violation of a run with several temporal rows is named by a run of each alone. Liveness is checked
-    once on the whole graph (-lncheck final). A TLC exit without a verdict is a ToolError."""
+    once on the whole graph (-lncheck final). A TLC exit without a verdict is a ToolError. `cached`: the
+    result was read from the TLC cache."""
     config, case = rows[0].config, rows[0].case
     assert all((r.config, r.case) == (config, case) for r in rows), rows
     add = f'CONSTANT Case = "{case}"\n' if case else ""
@@ -884,10 +879,10 @@ def check_run(jar, out, name, rows):
         names = [n for r in rows if r.kind == kind for n in r.names]
         if names:
             add += f"{kind} {' '.join(names)}\n"
-    code, log, seconds = tlc(jar, out, config, add, name, ("-lncheck", "final"))
+    code, log, seconds, cached = tlc(jar, out, config, add, name, ("-lncheck", "final"))
     text = log.read_text()
     if code == TLC_HOLDS and "No error has been found" in text:
-        return {r: "holds" for r in rows}, log, seconds
+        return {r: "holds" for r in rows}, log, seconds, cached
     # TLC's own result lines: the CMD line and the file names also hold words such as "holds"
     verdict = "\n".join(line for line in text.splitlines() if line.startswith("Error:"))
     if code not in (TLC_DEADLOCK, TLC_SAFETY, TLC_LIVENESS) or not verdict:
@@ -902,19 +897,19 @@ def check_run(jar, out, name, rows):
         culprits = [r for r in rows if r.expected not in ("holds", "violated") and r.expected in verdict]
         if not culprits:
             print(f"{name}: TLC stopped without naming a property: {verdict.splitlines()[0]}, log {log}", flush=True)
-            return {r: "not checked" for r in rows}, log, seconds
+            return {r: "not checked" for r in rows}, log, seconds, cached
     if not culprits:
-        return {r: "violated other" for r in rows}, log, seconds
+        return {r: "violated other" for r in rows}, log, seconds, cached
     return {r: ("not checked" if r not in culprits
                 else "violated" if r.expected in ("holds", "violated") or r.expected in verdict else "violated other")
-            for r in rows}, log, seconds
+            for r in rows}, log, seconds, cached
 
 
 def check_rows(jar, out, numbers, selected: list[Row]):
     """One report line and one set of numbers per row."""
     mismatches = []
     for name, run_rows in tlc_runs(selected):
-        results, log, seconds = check_run(jar, out, name, run_rows)
+        results, log, seconds, cached = check_run(jar, out, name, run_rows)
         text = log.read_text()
         for r in run_rows:
             result = results[r]
@@ -924,10 +919,11 @@ def check_rows(jar, out, numbers, selected: list[Row]):
             numbers[f"{r.key}.distinct_states"] = 0 if at_init else number(r"([\d,]+) distinct states found", text, log)
             numbers[f"{r.key}.states_generated"] = 0 if at_init else number(r"([\d,]+) states generated", text, log)
             numbers[f"{r.key}.seconds"] = f"{seconds:.1f}"
+            numbers[f"{r.key}.cached"] = "true" if cached else "false"
             if result == "violated":
                 numbers[f"{r.key}.trace_states"] = 1 if at_init else number(r"\nState (\d+):", text, log)
             print(f"{r.key}: {result} ({r.why}), {numbers[f'{r.key}.distinct_states']} distinct states, "
-                  f"{seconds:.1f} s, log {log}", flush=True)
+                  f"{seconds:.1f} s{', cached' if cached else ''}, log {log}", flush=True)
             if result != ("holds" if r.expected == "holds" else "violated"):
                 mismatches.append(f"{r.key}: {result}, expected {r.expected}")
     return mismatches
@@ -1060,6 +1056,7 @@ def check_generated(binary, root, out):
 def check_generator_pbt(jar, out):
     """The drawn-net property of the generator: SANY parses every module or the
     generator names what it cannot express."""
+    require_java()
     log = out / "generator-pbt.log"
     cargo(["test", "--locked", "-j", "2", *canon(), "--test", "net_to_tla", "--", "--include-ignored",
            "--test-threads", "2", "--nocapture"], log, {"TLA2TOOLS_JAR": str(jar.resolve())})
@@ -1076,18 +1073,12 @@ def check_net_mutants(jar, binary, out, numbers, configs):
         assert text.count(old) == 1, f"{net}: the mutated text is not there once"
         (root / net).parent.mkdir(parents=True, exist_ok=True)
         (root / net).write_text(text.replace(old, new))
-        specs = root / "specs"
-        specs.mkdir(exist_ok=True)
-        for tla in HERE.glob("*.tla"):
-            (specs / tla.name).write_text(tla.read_text())
-        generate(binary, root, net, GENERATED[net], specs)
-        cfg = f"{spec}-{prop}.cfg"
-        (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"INVARIANT {prop}\n")
-        log = out / f"mutant-{spec}.{prop}.log"
-        cmd = tlc_command(jar, out, log.stem, "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
-                          "-config", cfg, "WorkRuntime.tla")
-        with open(log, "w") as f:
-            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
+        generate(binary, root, net, GENERATED[net], root / "generated")
+        local = {tla.stem: tla.read_text() for tla in HERE.glob("*.tla")}
+        local.update({tla.stem: tla.read_text() for tla in (root / "generated").glob("*.tla")})
+        code, log, _, _ = tlc_runner.run_tlc(
+            jar, out, f"mutant-{spec}.{prop}", tlc_modules(local, "WorkRuntime"),
+            (HERE / f"{spec}.cfg").read_text() + f"INVARIANT {prop}\n", "WorkRuntime", ["-workers", "2", "-fp", "0"])
         text = log.read_text()
         if code == TLC_HOLDS and "No error has been found" in text:
             verdict = "holds"
@@ -1125,18 +1116,12 @@ def check_work_runtime_teeth(jar, out, numbers, configs):
     for spec, (prop, promised, toothless) in WORK_RUNTIME_TEETH.items():
         if spec not in configs:
             continue
-        specs = out / f"teeth-{spec}"
-        specs.mkdir(parents=True, exist_ok=True)
-        for tla in HERE.glob("*.tla"):
-            (specs / tla.name).write_text(tla.read_text())
-        (specs / "WorkRuntimeNet.tla").write_text(toothless(net))
-        cfg = f"{spec}-{prop}.cfg"
-        (specs / cfg).write_text((HERE / f"{spec}.cfg").read_text() + f"PROPERTY {prop}\n")
-        log = out / f"teeth-{spec}.{prop}.log"
-        cmd = tlc_command(jar, out, log.stem, "-workers", "2", "-fp", "0", "-metadir", str((specs / "states").resolve()),
-                          "-lncheck", "final", "-config", cfg, "WorkRuntime.tla")
-        with open(log, "w") as f:
-            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=specs).returncode
+        local = {tla.stem: tla.read_text() for tla in HERE.glob("*.tla")}
+        local["WorkRuntimeNet"] = toothless(net)
+        code, log, _, _ = tlc_runner.run_tlc(
+            jar, out, f"teeth-{spec}.{prop}", tlc_modules(local, "WorkRuntime"),
+            (HERE / f"{spec}.cfg").read_text() + f"PROPERTY {prop}\n", "WorkRuntime",
+            ["-workers", "2", "-fp", "0", "-lncheck", "final"])
         text = log.read_text()
         if code == TLC_HOLDS and "No error has been found" in text:
             verdict = "holds"
@@ -1153,7 +1138,7 @@ def check_work_runtime_teeth(jar, out, numbers, configs):
 def check_windows(jar, out, numbers, configs):
     for spec in (s for s in WINDOWS if s in configs):
         graph = (out / f"{spec}.dot").resolve()
-        code, log, seconds = tlc(jar, out, spec, "", f"{spec}.graph", ("-dump", "dot,actionlabels", str(graph)))
+        code, log, seconds, _ = tlc(jar, out, spec, "", f"{spec}.graph", dump=graph)
         if code != TLC_HOLDS or "No error has been found" not in log.read_text():
             raise ToolError(f"{log}: TLC state graph dump exit {code}")
         numbers[f"{spec}.graph.seconds"] = f"{seconds:.1f}"
@@ -1199,7 +1184,9 @@ def main():
     which.add_argument("--if-touched", metavar="FILE", help="changed paths, one per line; run only when one is modelled")
     which.add_argument("--scheduled", action="store_true", help="check only the full models of SCHEDULED")
     parser.add_argument("--write-generator-inputs", action="store_true", help="rewrite GENERATOR_INPUTS from the build")
+    parser.add_argument("--fresh", action="store_true", help="run TLC also on a cache hit; a different verdict exits 2")
     args = parser.parse_args()
+    tlc_runner.FRESH = args.fresh
     if args.write_generator_inputs:
         GENERATOR_INPUTS.write_text("".join(f"{p}\n" for p in derive_generator_inputs()))
         return
@@ -1225,7 +1212,7 @@ def main():
     (out / "states").mkdir(parents=True, exist_ok=True)
     numbers = {}
     try:
-        require_java()
+        tlc_runner.java()
         jar = tla_jar()
         stale = check_generator_inputs()
         if stale:

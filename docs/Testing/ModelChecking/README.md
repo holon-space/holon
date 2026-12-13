@@ -23,6 +23,8 @@ How model checking, the Petri-net executor and the tests fit together:
 | `*.cfg` | One design of a spec each: constants only |
 | `Writeback_through_oracle.cfg` | The oracle of a red test, checked on the design that closes its race |
 | `run.py` | Checks the configs a change reaches, with one TLC run per config for the properties that must hold, and compares each property with its expected outcome |
+| `tlc.py` | The only place that starts TLC: the result cache and the java check |
+| `test_tlc_cache.py` | The cache gives what TLC gives on the same input and starts TLC once per input; `just cargo-free-checks` runs it |
 | `test_run_exit_codes.py` | Pins the exit codes of `run.py` and the run level its `--if-touched` trigger picks; `just cargo-free-checks` runs the tests that call no cargo; `python3 docs/Testing/ModelChecking/test_run_exit_codes.py --cargo` runs the others |
 | `windows.py` | Counts the violating settle returns by the stage that holds the newest edit |
 
@@ -50,9 +52,38 @@ differs, and 2 when it has no verdict: a tool fails, the command line is
 wrong, or the script crashes. It writes one log per run and
 numbers.txt into the `--out` folder.
 
+## Result cache
+
+TLC is a pure function of its input, so `tlc.py` keeps the result of every
+finished run and gives it again for the same input, in every workspace of
+the machine.
+
+- Key: the sha256 over exactly the bytes TLC gets (the modules of the run,
+  its config, the options, the root module), the jar and `tlc.py` itself.
+  Each run gets a new folder of exactly these modules, so a module that the
+  key misses is missing for TLC too, and TLC fails.
+- Stored: only a complete verdict (no error found, or a deadlock, safety or
+  liveness violation with its `Error:` line). Never a crash or a kill.
+- Hit: the log starts with `CACHED: <key> from <time>, <seconds> s`, the
+  report line says `cached`, and numbers.txt has `<row>.cached: true` with the
+  seconds of the original run. The expected rows are compared at every run,
+  so an edit of one model's expected rows starts no other model.
+- A damaged entry is a tool error (exit 2) that names the file. Delete the
+  file to run TLC again.
+- `--fresh` runs TLC also on a hit; when the verdict (exit code and `Error:`
+  lines) differs from the stored one, it exits 2 and names both.
+- The state graph dump for `windows.py` is never cached.
+- Folder: ~/.cache/holon-tlc, or `TLC_CACHE_DIR`. Tests and probes always
+  set `TLC_CACHE_DIR`. A probe that edits `tlc.py` gets keys of its own.
+
 ## Tools
 
-- Java 21 or newer on `PATH`.
+- Java 27 or newer for TLC: `TLC_JAVA`, else
+  `/opt/homebrew/opt/openjdk/bin/java` (`brew install openjdk`). A missing or
+  older java is a tool error (exit 2); there is no fallback to the java on
+  `PATH`. `_JAVA_OPTIONS`, `JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS` are
+  removed from the environment of TLC.
+- Java on `PATH` for the generator PBT (SANY in the Rust test).
 - TLC: `tla2tools.jar` of TLA+ release v1.7.4. `run.py` downloads it to
   `target/model-checking/` and checks its sha256, or takes the path in
   `TLA2TOOLS_JAR`.
