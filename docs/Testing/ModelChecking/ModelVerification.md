@@ -230,7 +230,12 @@ node (a carrier) per device. The designs and their configs:
   of the entry is not in its causal past, any device that holds both issues
   that user op again, as a system op. When that op put the entry under the
   page of a block id, the re-assert targets the page's canonical carrier.
-  Each system op carries its causal past (`seen`).
+  Each system op carries its causal past (`seen`). The drain repair: a
+  device drains an entry only when no re-assert is owed for it (re-assert
+  first, then drain). It also drains an entry whose winning op is a system
+  op under a carrier that was deleted by deletes that did not see that op,
+  while the page of the id is live.
+- Design `reassert_b`: as `reassert`, without the drain repair.
 - Design `reassert_any`: as `reassert`, but the rule is owed for any user
   move that the winning system op did not see, not only the newest user op.
 
@@ -247,8 +252,14 @@ The configs of the drain designs:
   re-assert rule is needed.
 - `BlockCarriers_drain_core.cfg` (`reassert`, 2 devices, one entry per
   device, no user entry ops): `AllEntriesUnderCanonical`, `NoEntryLost`,
-  `DeletedStaysDeleted`, `MergeFiringBound`, `ReimportEmptyDelta` and
-  `MergeStepTerminates` hold.
+  `DeletedStaysDeleted`, `MergeFiringBound`, `ReimportEmptyDelta`,
+  `MergeStepTerminates`, `NoEntryStrandedByDrain`, `NoEntryStrandedStrict`
+  and `ReassertTerminates` hold.
+- `BlockCarriers_reassert_b.cfg` (`reassert_b`, as `drain_core`): TLC
+  violates `NoEntryStrandedByDrain`. A device drains an entry into its
+  carrier; the other device deletes that carrier before it sees the drain.
+  The drain wins, so the entry is dead while the page is live. This row shows
+  why the drain repair is needed.
 - `BlockCarriers_reassert_any.cfg` (`reassert_any`, as `drain_user`): TLC
   violates `LogicalParentIsUsers`. A device moves the entry within its page,
   then drains it; the other device, offline, deletes it. The drain wins, and
@@ -257,12 +268,28 @@ The configs of the drain designs:
 - `BlockCarriers_drain_user.cfg` (`reassert`, 2 devices, one entry, one user
   op per device): `LogicalParentIsUsers`, `UserMoveKept`,
   `DeletedEntryStaysDeleted`, `AllEntriesUnderCanonical`, `NoEntryLost`,
-  `ReassertBound` and `ReassertTerminates` hold. Both devices re-assert one
-  entry in some behaviours, and no ping-pong follows.
+  `ReassertBound`, `ReassertTerminates`, `NoEntryStrandedByDrain` and
+  `NoEntryStrandedStrict` hold.
+  Both devices re-assert one entry in some behaviours, and no ping-pong
+  follows.
 - `BlockCarriers_drain_user3.cfg` (`reassert`, 3 devices, one entry, two user
   ops): two devices drain one entry. The exhaustive check does not finish,
-  so it is in `SCHEDULED`. TLC simulation found no violation; that is
-  partial evidence.
+  so it is in `SCHEDULED`. TLC simulation violates `NoEntryStrandedStrict`
+  (`SIMULATED` in run.py: one worker, seed 1670, depth 60, a time limit; a
+  simulation, not a complete search; no violation within the limit is a
+  mismatch):
+  two devices drain the entry into two different carriers, and the drain of
+  device 3 wins the tie. The user of device 3 deletes the page with the
+  carriers it knows, after it saw its own drain but not the concurrent one,
+  so the entry is dead while the page stays live through the unseen
+  carrier. The user saw the entry in the page they deleted, so no unseen
+  content is lost. `NoEntryStrandedByDrain` excludes exactly this case (a
+  delete of the winning carrier saw the winning op); the simulation finds no
+  violation of it, which is partial evidence.
+
+The spec has carriers without an ancestor; a delete of an ancestor of a
+carrier is covered by the static example
+`an_entry_drained_under_a_block_the_peer_deleted_unseen_is_rescued` only.
 
 `LogicalParentIsUsers` holds at quiescence: the page of every entry is the
 page the newest user op gave it. `UserMoveKept` and `DeletedEntryStaysDeleted`

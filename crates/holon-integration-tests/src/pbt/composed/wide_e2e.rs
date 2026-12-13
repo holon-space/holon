@@ -1114,6 +1114,11 @@ const WIDE_HEADLESS_ABSENT_CAPS: &[(&str, &str)] = &[
          no receiver, and reading the owner through this cap would pass vacuously",
     ),
     (
+        "SutPairSides",
+        "two-instance-only: per-side reads of the owner AND the receiver session; a \
+         single-instance compose_sut has no second side to judge",
+    ),
+    (
         "SutFrontendEmissions",
         "windowed-only: drain_vm_emissions / provider_stability_report need the live windowed \
          frontend engine; the headless ReactiveEngine returns honest-empty and deselects rather \

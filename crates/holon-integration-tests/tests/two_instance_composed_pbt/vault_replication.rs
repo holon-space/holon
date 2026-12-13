@@ -42,6 +42,7 @@ use holon_integration_tests::pbt::transitions::delete_page::deletable_pages;
 use holon_integration_tests::pbt::transitions::share_container::ROOT_SELECTOR;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::RefBlockTree;
+use holon_pbt_core::capabilities::RefLayout;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutBlockCreate;
 use holon_pbt_core::capabilities::SutEditorMirrorWrite;
@@ -286,7 +287,7 @@ fn twin_write(
         owner,
         key: twin_key_id(path),
         key_title: title.to_string(),
-        key_parent: parent,
+        key_parent: parent.into(),
         mint,
         entry: EntityUri::block(entry),
         entry_content: format!("written on the {}", side_name(owner)),
@@ -360,14 +361,6 @@ fn run_twin_case(
 ) -> TwinVerdicts {
     let mut ref_state = wide_e2e_ref();
     let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
-    let apply = |sut: Sut, ref_state: &mut ReferenceState, t: E2ETransition| -> Sut {
-        assert!(
-            TwoInstanceMachine::preconditions(ref_state, &t),
-            "{t:?} violates its precondition against the model"
-        );
-        *ref_state = TwoInstanceMachine::apply(ref_state.clone(), &t);
-        <Sut as StateMachineTest>::apply(sut, ref_state, t)
-    };
     for t in paired_prefix() {
         sut = apply(sut, &mut ref_state, t);
     }
@@ -470,6 +463,7 @@ async fn drain_and_reassert(
     let mut moved = 0;
     for owner in [true, false] {
         let side = side_name(owner);
+        handle.reassert_unseen(owner).await;
         let mut before = Vec::new();
         for key in twin_key_ids() {
             before.push(handle.carrier_children(owner, &key).await.len());
@@ -487,7 +481,6 @@ async fn drain_and_reassert(
                 "the {side} drain after step {step} took {key} from {before} to {after} carriers\nsteps: {drawn:?}"
             );
         }
-        handle.reassert_unseen(owner).await;
     }
     handle.settle_both().await;
     moved
@@ -603,6 +596,635 @@ fn fixed_id_twins_keep_every_child_reachable_under_the_drain() {
     );
 }
 
+/// One step on the model and the pair, its precondition checked first.
+fn apply(sut: Sut, ref_state: &mut ReferenceState, t: E2ETransition) -> Sut {
+    assert!(
+        TwoInstanceMachine::preconditions(ref_state, &t),
+        "{t:?} violates its precondition against the model"
+    );
+    *ref_state = TwoInstanceMachine::apply(ref_state.clone(), &t);
+    <Sut as StateMachineTest>::apply(sut, ref_state, t)
+}
+
+/// The rescued `entry` and its `child` on one side: the entry live under a
+/// carrier of the key in the tree, both in the stable-id index, both under
+/// their parent through the Loro-direct read, and both SQL rows with that
+/// parent.
+async fn rescued_in_place(
+    handle: &TwoInstanceHandle,
+    owner: bool,
+    key: &EntityUri,
+    entry: &EntityUri,
+    child: Option<&EntityUri>,
+) -> Vec<String> {
+    let side = side_name(owner);
+    let edges: Vec<(&EntityUri, &EntityUri)> = std::iter::once((key, entry))
+        .chain(child.map(|c| (entry, c)))
+        .collect();
+    let mut out = Vec::new();
+    if !handle
+        .carrier_children(owner, key)
+        .await
+        .iter()
+        .any(|children| children.contains(entry.as_str()))
+    {
+        out.push(format!(
+            "{side}: {entry} is not live under a carrier of {key} in the tree"
+        ));
+    }
+    for (_, id) in &edges {
+        if !handle.stable_id_indexed(owner, id).await {
+            out.push(format!("{side}: the stable-id index does not resolve {id}"));
+        }
+    }
+    for (parent, id) in &edges {
+        if !handle
+            .loro_direct_children(owner, parent)
+            .await
+            .contains(id.as_str())
+        {
+            out.push(format!(
+                "{side}: the Loro-direct read of {parent} misses {id}"
+            ));
+        }
+    }
+    let rows = handle.side_block_raw(owner).await;
+    for (parent, id) in &edges {
+        match rows.iter().find(|b| &b.id == *id) {
+            None => out.push(format!(
+                "{side}: {id} is stranded with no SQL row while {key} is live"
+            )),
+            Some(row) if &row.parent_id != *parent => out.push(format!(
+                "{side}: the SQL row of {id} sits under {}, not {parent}",
+                row.parent_id
+            )),
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// The positive control of the index check: an ordinary live block resolves
+/// on each of `sides`.
+async fn index_resolves_control(handle: &TwoInstanceHandle, sides: &[bool], control: &EntityUri) {
+    for &owner in sides {
+        assert!(
+            handle.stable_id_indexed(owner, control).await,
+            "{}: the stable-id index does not resolve the live {control}",
+            side_name(owner)
+        );
+    }
+}
+
+/// The blocks of a stranded entry: the twin key, the entry, its child and an
+/// ordinary block for the index control.
+struct Stranded {
+    key: EntityUri,
+    entry: EntityUri,
+    child: EntityUri,
+    control: EntityUri,
+}
+
+/// P1c, a carrier deleted before its delete saw the drain: the receiver
+/// drains its entry (with a child) into the owner's carrier while the owner,
+/// offline, deletes that carrier. After both rounds the id is live through
+/// the receiver's carrier and the entry is dead on both sides.
+fn strand_an_entry() -> (Sut, ReferenceState, Stranded) {
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    for t in paired_prefix() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let blocks = Stranded {
+        key: twin_key_id(TWIN_KEYS[0].0),
+        entry: EntityUri::block("strand-e"),
+        child: EntityUri::block("strand-e-child"),
+        control: EntityUri::block("strand-control"),
+    };
+    let mint = [
+        twin_write(&ref_state, false, 0, "strand-e", true),
+        twin_write(&ref_state, true, 0, "strand-o", true),
+    ];
+    let E2ETransition::CreateFixedIdOffline(first) = &mint[0] else {
+        unreachable!("twin_write yields a fixed-id create")
+    };
+    let page = EntityUri::clone(&first.key_parent);
+    for t in mint {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle
+            .peer_create_block(&blocks.entry, "under the entry", &blocks.child)
+            .await;
+        handle
+            .peer_create_block(&page, "an ordinary block", &blocks.control)
+            .await;
+    });
+    sut = apply(sut, &mut ref_state, sync_now(true));
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        index_resolves_control(handle, &[false], &blocks.control).await;
+        assert!(
+            handle.drain_twins(false).await > 0,
+            "the receiver drain moved nothing"
+        );
+        handle.delete_subtree_on(true, &blocks.key).await;
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    (sut, ref_state, blocks)
+}
+
+/// The A8 checks on both sides after the rescue, then a second re-assert and
+/// drain on each side that must write nothing.
+fn rescued_on_both_sides(
+    mut sut: Sut,
+    ref_state: &mut ReferenceState,
+    b: &Stranded,
+    mut out: Vec<String>,
+) -> Vec<String> {
+    for t in closing_rounds() {
+        sut = apply(sut, ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        index_resolves_control(handle, &[true, false], &b.control).await;
+        for owner in [true, false] {
+            out.extend(rescued_in_place(handle, owner, &b.key, &b.entry, Some(&b.child)).await);
+        }
+        for owner in [true, false] {
+            let again = handle.reassert_unseen(owner).await + handle.drain_twins(owner).await;
+            if again > 0 {
+                out.push(format!(
+                    "{}: a second re-assert and drain after the rescue wrote {again} op(s)",
+                    side_name(owner)
+                ));
+            }
+        }
+    });
+    out
+}
+
+/// The owner, which deleted the carrier, rescues on its live document.
+/// Returns the violations and the owner's drain moves.
+fn run_drain_into_a_deleted_carrier() -> (Vec<String>, usize) {
+    let (sut, mut ref_state, b) = strand_an_entry();
+    let (out, moved) = sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle.reassert_unseen(true).await;
+        let moved = handle.drain_twins(true).await;
+        handle.settle_both().await;
+        (
+            rescued_in_place(handle, true, &b.key, &b.entry, Some(&b.child)).await,
+            moved,
+        )
+    });
+    (rescued_on_both_sides(sut, &mut ref_state, &b, out), moved)
+}
+
+/// The receiver, which imported the delete, saves its document and rescues on
+/// the loaded copy; both live sides import that rescue. Limit: the rescuing
+/// side gets its own rescue as an import, so the local move path is the other
+/// examples' to cover. Returns the violations and the rescues.
+fn run_rescue_after_a_restart() -> (Vec<String>, usize) {
+    let (sut, mut ref_state, b) = strand_an_entry();
+    let rescued = sut.runtime().block_on(async {
+        let handle = sut.handle();
+        let rescued = handle.rescue_on_a_reloaded_doc(false).await;
+        handle.settle_both().await;
+        rescued
+    });
+    (
+        rescued_on_both_sides(sut, &mut ref_state, &b, Vec::new()),
+        rescued,
+    )
+}
+
+/// Moves `other` away from `key` and back on side `owner` until that side's
+/// lamport is `bump` past the other side's.
+async fn outrank(
+    handle: &TwoInstanceHandle,
+    owner: bool,
+    bump: u32,
+    other: &EntityUri,
+    page: &EntityUri,
+    key: &EntityUri,
+) {
+    let target = handle.lamport_height(!owner).await + bump;
+    for round in 0.. {
+        assert!(
+            round < 100,
+            "100 move pairs did not lift the lamport to {target}"
+        );
+        if handle.lamport_height(owner).await > target {
+            return;
+        }
+        handle.move_on(owner, other, page).await;
+        handle.move_on(owner, other, key).await;
+    }
+}
+
+/// The deleted `entry` and its `child` on one side: neither is live in the
+/// tree nor has an SQL row.
+async fn deleted_for_good(
+    handle: &TwoInstanceHandle,
+    owner: bool,
+    entry: &EntityUri,
+    child: &EntityUri,
+) -> Vec<String> {
+    let side = side_name(owner);
+    let live = handle.live_stable_ids(owner).await;
+    let rows = handle.side_block_raw(owner).await;
+    let mut out = Vec::new();
+    for id in [entry, child] {
+        if live.contains(id.as_str()) {
+            out.push(format!(
+                "{side}: {id}, deleted by the owner user, is live in the tree"
+            ));
+        }
+        if let Some(row) = rows.iter().find(|b| &b.id == id) {
+            out.push(format!(
+                "{side}: {id}, deleted by the owner user, is back under {}",
+                row.parent_id
+            ));
+        }
+    }
+    out
+}
+
+/// P1e, a delete raced by a drain into a deleted carrier: the owner deletes
+/// its carrier of the key, then the entry (with a child) under the receiver's
+/// carrier; the receiver, not yet seeing either, drains the entry into the
+/// owner's carrier with a higher lamport. The user's delete is owed, so the
+/// owner's drain must leave the entry to its re-assert instead of bringing it
+/// back, and the receiver must read the same after the next rounds. Without
+/// `drain`, the same deletes run with no drain and no re-assert.
+/// Returns the violations and the owner's re-asserts.
+fn run_delete_raced_by_a_drain_into_a_deleted_carrier(drain: bool) -> (Vec<String>, usize) {
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    for t in paired_prefix() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let mint = both_mint(&ref_state, 0, [&["raced-o"], &["raced-e"]]);
+    let E2ETransition::CreateFixedIdOffline(first) = &mint[0] else {
+        unreachable!("both_mint yields fixed-id creates")
+    };
+    let (key, page) = (first.key.clone(), EntityUri::clone(&first.key_parent));
+    let (entry, other) = (EntityUri::block("raced-e"), EntityUri::block("raced-o"));
+    let child = EntityUri::block("raced-e-child");
+    for t in mint {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(
+        sut.handle()
+            .peer_create_block(&entry, "under the entry", &child),
+    );
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle.delete_subtree_on(true, &key).await;
+        handle.delete_subtree_on(true, &entry).await;
+        outrank(handle, false, 1, &other, &page, &key).await;
+        if drain {
+            assert!(
+                handle.drain_twins(false).await > 0,
+                "the receiver drain moved nothing"
+            );
+        }
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let (reasserts, mut out) = sut.runtime().block_on(async {
+        let handle = sut.handle();
+        let mut issued = 0;
+        if drain {
+            issued = handle.reassert_unseen(true).await;
+            handle.drain_twins(true).await;
+        }
+        handle.settle_both().await;
+        (issued, deleted_for_good(handle, true, &entry, &child).await)
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        out.extend(deleted_for_good(handle, false, &entry, &child).await);
+        for owner in [true, false].into_iter().filter(|_| drain) {
+            let again = handle.reassert_unseen(owner).await + handle.drain_twins(owner).await;
+            if again > 0 {
+                out.push(format!(
+                    "{}: a second re-assert and drain after the re-assert wrote {again} op(s)",
+                    side_name(owner)
+                ));
+            }
+        }
+    });
+    (out, reasserts)
+}
+
+/// A carrier gone with a deleted ancestor: the owner drains the receiver's
+/// entry into its carrier, the canonical one, under a holder block; the
+/// receiver, not seeing the drain, deletes the holder. The key stays live
+/// through the receiver's carrier, so after both rounds and a rescue the entry
+/// is live under it on both sides.
+#[test]
+fn an_entry_drained_under_a_block_the_peer_deleted_unseen_is_rescued() {
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    for t in paired_prefix() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let (path, title) = TWIN_KEYS[0];
+    let key = twin_key_id(path);
+    let page = ref_state
+        .blocks_delivered_to_receiver()
+        .into_iter()
+        .find(|b| !twin_key_ids().contains(b))
+        .expect("the forward round delivers a block to hold the carriers");
+    let holder = EntityUri::block("ancestor-holder");
+    let entry = EntityUri::block("ancestor-e");
+    let mint = |owner: bool, key_parent: &EntityUri, entry: &str| {
+        E2ETransition::CreateFixedIdOffline(CreateFixedIdOffline {
+            owner,
+            key: key.clone(),
+            key_title: title.to_string(),
+            key_parent: key_parent.clone().into(),
+            mint: true,
+            entry: EntityUri::block(entry),
+            entry_content: format!("written on the {}", side_name(owner)),
+        })
+    };
+    let steps = [
+        E2ETransition::NavigateFocus(NavigateFocus {
+            region: Region::Main,
+            block_id: page.clone(),
+        }),
+        E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+            content: "holder of the canonical carrier".to_string(),
+            id: Some(holder.clone()),
+        }),
+        sync_now(true),
+        mint(true, &holder, "ancestor-o"),
+        mint(false, &page, "ancestor-e"),
+        sync_now(false),
+    ];
+    for t in steps {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        assert!(
+            handle.drain_twins(true).await > 0,
+            "the owner drain moved nothing"
+        );
+        handle.delete_subtree_on(false, &holder).await;
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        for owner in [true, false] {
+            handle.reassert_unseen(owner).await;
+            handle.drain_twins(owner).await;
+        }
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let stranded = sut.runtime().block_on(async {
+        let mut out = Vec::new();
+        for owner in [true, false] {
+            assert!(
+                !sut.handle().carrier_children(owner, &key).await.is_empty(),
+                "{}: {key} has no live carrier, so no rescue is due",
+                side_name(owner)
+            );
+            out.extend(rescued_in_place(sut.handle(), owner, &key, &entry, None).await);
+        }
+        out
+    });
+    assert!(
+        stranded.is_empty(),
+        "[ancestor rescue] {}",
+        stranded.join("\n")
+    );
+}
+
+/// P1c static example: the rescue of a device that reloaded its document
+/// after it imported the delete.
+#[test]
+fn an_entry_stranded_before_a_restart_is_rescued_after_it() {
+    let (stranded, rescued) = run_rescue_after_a_restart();
+    assert!(
+        stranded.is_empty(),
+        "[restart rescue] {}",
+        stranded.join("\n")
+    );
+    assert!(rescued > 0, "the reloaded document rescued nothing");
+}
+
+/// Without a drain: the owner moves an entry with a child out of a holder
+/// block while the receiver deletes the holder; after both rounds the entry
+/// and its child are live under the page on both sides, each with its SQL row.
+#[test]
+fn a_move_out_of_a_block_the_peer_deleted_keeps_the_childs_row() {
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    for t in paired_prefix() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let page = ref_state
+        .blocks_delivered_to_receiver()
+        .into_iter()
+        .find(|b| !twin_key_ids().contains(b))
+        .expect("the forward round delivers at least one block");
+    let (holder, entry, child) = (
+        EntityUri::block("moved-holder"),
+        EntityUri::block("moved-e"),
+        EntityUri::block("moved-e-child"),
+    );
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle.peer_create_block(&page, "the holder", &holder).await;
+        handle.peer_create_block(&holder, "the entry", &entry).await;
+        handle
+            .peer_create_block(&entry, "under the entry", &child)
+            .await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    sut.runtime().block_on(async {
+        let handle = sut.handle();
+        handle.move_on(true, &entry, &page).await;
+        handle.delete_subtree_on(false, &holder).await;
+        handle.settle_both().await;
+    });
+    for t in closing_rounds() {
+        sut = apply(sut, &mut ref_state, t);
+    }
+    let out = sut.runtime().block_on(async {
+        let handle = sut.handle();
+        let mut out = Vec::new();
+        for owner in [true, false] {
+            let side = side_name(owner);
+            let live = handle.live_stable_ids(owner).await;
+            let rows = handle.side_block_raw(owner).await;
+            for (parent, id) in [(&page, &entry), (&entry, &child)] {
+                if !live.contains(id.as_str()) {
+                    out.push(format!("{side}: {id} is not live in the tree"));
+                }
+                match rows.iter().find(|b| &b.id == id) {
+                    None => out.push(format!(
+                        "{side}: {id}, moved out of a block the peer deleted, has no SQL row"
+                    )),
+                    Some(row) if &row.parent_id != parent => out.push(format!(
+                        "{side}: the SQL row of {id} sits under {}, not {parent}",
+                        row.parent_id
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        out
+    });
+    assert!(
+        out.is_empty(),
+        "[move out of a deleted block] {}",
+        out.join("\n")
+    );
+}
+
+/// Loro alone: one document deletes a parent, the other deletes its child;
+/// the import of the child's delete into the first changes its oplog, and so
+/// does a local delete of a child under a deleted parent. Prints whether a
+/// root subscription hears each.
+#[test]
+fn a_delete_inside_a_deleted_subtree_reaches_the_oplog() {
+    let tree_of = |doc: &loro::LoroDoc| doc.get_tree("tree");
+    let first = loro::LoroDoc::new();
+    first.set_peer_id(1).expect("peer id 1");
+    let parent = tree_of(&first).create(None).expect("create the parent");
+    let child = tree_of(&first).create(parent).expect("create the child");
+    first.commit();
+    let second = loro::LoroDoc::new();
+    second.set_peer_id(2).expect("peer id 2");
+    second
+        .import(&first.export(loro::ExportMode::Snapshot).expect("snapshot"))
+        .expect("import the snapshot");
+    tree_of(&first).delete(parent).expect("delete the parent");
+    first.commit();
+    tree_of(&second).delete(child).expect("delete the child");
+    second.commit();
+
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink = heard.clone();
+    let _sub = first.subscribe_root(Arc::new(move |_| {
+        sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let (oplog_before, state_before) = (first.oplog_frontiers(), first.state_frontiers());
+    first
+        .import(
+            &second
+                .export(loro::ExportMode::updates(&first.oplog_vv()))
+                .expect("the child's delete"),
+        )
+        .expect("import the child's delete");
+    let heard = heard.load(std::sync::atomic::Ordering::SeqCst);
+    let (oplog_after, state_after) = (first.oplog_frontiers(), first.state_frontiers());
+    println!(
+        "[loro-event] root events heard: {heard}; oplog frontiers changed: {}; state frontiers changed: {}; state equals oplog: {}",
+        oplog_before != oplog_after,
+        state_before != state_after,
+        state_after == oplog_after
+    );
+    assert_ne!(
+        oplog_before, oplog_after,
+        "the import of the child's delete added no op"
+    );
+
+    let local = loro::LoroDoc::new();
+    local.set_peer_id(3).expect("peer id 3");
+    let parent = tree_of(&local).create(None).expect("create the parent");
+    let child = tree_of(&local).create(parent).expect("create the child");
+    local.commit();
+    tree_of(&local).delete(parent).expect("delete the parent");
+    local.commit();
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink = heard.clone();
+    let _sub = local.subscribe_root(Arc::new(move |_| {
+        sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let oplog_before = local.oplog_frontiers();
+    tree_of(&local)
+        .delete(child)
+        .expect("delete the child under the deleted parent");
+    local.commit();
+    let heard = heard.load(std::sync::atomic::Ordering::SeqCst);
+    println!(
+        "[loro-event local] root events heard: {heard}; oplog frontiers changed: {}; state equals oplog: {}",
+        oplog_before != local.oplog_frontiers(),
+        local.state_frontiers() == local.oplog_frontiers()
+    );
+    assert_ne!(
+        oplog_before,
+        local.oplog_frontiers(),
+        "the local delete of the child added no op"
+    );
+}
+
+/// P1c static example: an entry drained into a carrier that a delete removed
+/// without seeing the drain comes back under the live carrier, on both sides.
+#[test]
+fn an_entry_drained_into_a_carrier_deleted_unseen_is_rescued() {
+    let (stranded, rescued) = run_drain_into_a_deleted_carrier();
+    assert!(stranded.is_empty(), "[rescue] {}", stranded.join("\n"));
+    assert!(
+        rescued > 0,
+        "the drain into a deleted carrier rescued nothing"
+    );
+}
+
+/// P1e static example: a user's delete raced by a drain into a deleted
+/// carrier stays deleted, on both sides.
+#[test]
+fn a_delete_raced_by_a_drain_into_a_deleted_carrier_stays_deleted() {
+    let (violations, reasserts) = run_delete_raced_by_a_drain_into_a_deleted_carrier(true);
+    assert!(
+        violations.is_empty(),
+        "a delete raced by a drain into a deleted carrier:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        reasserts > 0,
+        "the delete raced by a drain into a deleted carrier issued no re-assert"
+    );
+}
+
+/// The deletes of the P1e static example without a drain: the entry and its
+/// child stay deleted on both sides.
+#[test]
+fn a_delete_inside_a_deleted_carrier_without_a_drain_stays_deleted() {
+    let (violations, _) = run_delete_raced_by_a_drain_into_a_deleted_carrier(false);
+    assert!(
+        violations.is_empty(),
+        "a delete inside a deleted carrier without a drain:\n{}",
+        violations.join("\n")
+    );
+}
+
 /// One P1e case: an entry under the non-canonical twin carrier. While
 /// offline, side `user_on_owner` drains, then deletes the entry or moves it
 /// under the key's parent; the other side moves another entry away and back
@@ -619,14 +1241,6 @@ struct RaceWithDrain {
 fn run_race_with_drain(case: &RaceWithDrain) -> (Vec<String>, usize) {
     let mut ref_state = wide_e2e_ref();
     let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
-    let apply = |sut: Sut, ref_state: &mut ReferenceState, t: E2ETransition| -> Sut {
-        assert!(
-            TwoInstanceMachine::preconditions(ref_state, &t),
-            "{t:?} violates its precondition against the model"
-        );
-        *ref_state = TwoInstanceMachine::apply(ref_state.clone(), &t);
-        <Sut as StateMachineTest>::apply(sut, ref_state, t)
-    };
     for t in paired_prefix() {
         sut = apply(sut, &mut ref_state, t);
     }
@@ -634,7 +1248,7 @@ fn run_race_with_drain(case: &RaceWithDrain) -> (Vec<String>, usize) {
     let E2ETransition::CreateFixedIdOffline(first) = &mint[0] else {
         unreachable!("both_mint yields fixed-id creates")
     };
-    let (key, page) = (first.key.clone(), first.key_parent.clone());
+    let (key, page) = (first.key.clone(), EntityUri::clone(&first.key_parent));
     for t in mint.into_iter().chain(closing_rounds()) {
         sut = apply(sut, &mut ref_state, t);
     }
@@ -668,18 +1282,7 @@ fn run_race_with_drain(case: &RaceWithDrain) -> (Vec<String>, usize) {
             handle.move_on(user, &entry, &page).await;
         }
         if case.bump > 0 {
-            let target = handle.lamport_height(user).await + case.bump as u32;
-            for round in 0.. {
-                assert!(
-                    round < 100,
-                    "100 move pairs did not lift the lamport to {target}"
-                );
-                if handle.lamport_height(!user).await > target {
-                    break;
-                }
-                handle.move_on(!user, &other, &page).await;
-                handle.move_on(!user, &other, &key).await;
-            }
+            outrank(handle, !user, case.bump as u32, &other, &page, &key).await;
         }
         assert!(
             handle.drain_twins(!user).await > 0,
@@ -976,13 +1579,127 @@ fn raced_writes(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, &'static s
     out
 }
 
+/// The view-engine stop on the global Loro feed: the feed changes rows with no
+/// commit outstanding. Accepted only when each sampled row is `block:journals`
+/// or a block of this case, and `n` fits the sample the engine cuts at 5.
+fn is_case_feed_stop(reason: &str, case_ids: &BTreeSet<String>) -> bool {
+    const SAMPLE: usize = 5;
+    let Some((n, sample)) = reason
+        .strip_prefix("LoroGlobal fed ")
+        .and_then(|r| r.split_once(" changed rows with no outstanding commit, such as "))
+    else {
+        return false;
+    };
+    let (Ok(n), Ok(sample)) = (
+        n.parse::<usize>(),
+        serde_json::from_str::<Vec<String>>(sample),
+    ) else {
+        return false;
+    };
+    let allowed = |id: &String| id == "block:journals" || case_ids.contains(id);
+    let fits = if n <= SAMPLE {
+        n == sample.len()
+    } else {
+        sample.len() == SAMPLE && n <= case_ids.len() + 1
+    };
+    fits && sample.iter().all(allowed)
+}
+
+/// The block ids the model holds, the peer's writes included.
+fn model_ids(state: &ReferenceState) -> BTreeSet<String> {
+    state
+        .all_block_ids()
+        .into_iter()
+        .chain(state.peer_writes_pending().into_keys())
+        .chain(state.peer_writes_delivered().into_keys())
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Fixed inputs of [`is_case_feed_stop`]: the stops of
+/// `target/1670/logs/pbt-final-lane.log` with the ids of their case, and
+/// refusals.
+fn case_feed_stop_examples() {
+    let ids = |list: &[&str]| -> BTreeSet<String> { list.iter().map(|s| s.to_string()).collect() };
+    let stop = |n: usize, sample: &[&str]| {
+        format!("LoroGlobal fed {n} changed rows with no outstanding commit, such as {sample:?}")
+    };
+    let case = |tag: &str, extra: &[&str]| {
+        let mut out = ids(&[
+            &format!("block:raced-0-{tag}"),
+            &format!("block:racepage-child-{tag}"),
+        ]);
+        out.extend(ids(extra));
+        out
+    };
+    let r1 = stop(
+        5,
+        &[
+            "block:journals",
+            "block:raced-0-r1",
+            "block:raced-1-r1",
+            "block:racepage-child-r1",
+            "block:seen-0-r1",
+        ],
+    );
+    let r1_ids = case("r1", &["block:raced-1-r1", "block:seen-0-r1"]);
+    let mut accepted = vec![(r1.clone(), r1_ids)];
+    for tag in ["x0", "r0", "r4", "r5"] {
+        accepted.push((
+            stop(
+                2,
+                &[
+                    &format!("block:raced-0-{tag}"),
+                    &format!("block:racepage-child-{tag}"),
+                ],
+            ),
+            case(tag, &[]),
+        ));
+    }
+    for tag in ["r3", "r7"] {
+        accepted.push((
+            stop(
+                3,
+                &[
+                    "block:journals",
+                    &format!("block:raced-0-{tag}"),
+                    &format!("block:racepage-child-{tag}"),
+                ],
+            ),
+            case(tag, &[]),
+        ));
+    }
+    for (reason, case_ids) in &accepted {
+        assert!(is_case_feed_stop(reason, case_ids), "refused: {reason}");
+    }
+    let refused = [
+        (
+            stop(2, &["block:raced-0-x0", "block:foreign"]),
+            case("x0", &[]),
+        ),
+        (
+            stop(2, &["block:raced-0-x0", "block:racepage-child-x0"])
+                .replace("LoroGlobal", "LoroLayout"),
+            case("x0", &[]),
+        ),
+        (
+            stop(3, &["block:raced-0-x0", "block:racepage-child-x0"]),
+            case("x0", &[]),
+        ),
+        (r1, case("r4", &[])),
+    ];
+    for (reason, case_ids) in &refused {
+        assert!(!is_case_feed_stop(reason, case_ids), "accepted: {reason}");
+    }
+}
+
 struct DeleteVerdict {
     drawn: Vec<E2ETransition>,
     raced: usize,
     lost: Vec<String>,
 }
 
-/// P2: every raced write is in each side's store, or a condition on that side
+/// Every raced write is in each side's store, or a condition on that side
 /// names it.
 fn run_delete_case(
     prefix: &[E2ETransition],
@@ -990,23 +1707,23 @@ fn run_delete_case(
 ) -> DeleteVerdict {
     let mut ref_state = wide_e2e_ref();
     let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
-    let apply = |sut: Sut, ref_state: &mut ReferenceState, t: E2ETransition| -> Sut {
-        assert!(
-            TwoInstanceMachine::preconditions(ref_state, &t),
-            "{t:?} violates its precondition against the model"
-        );
-        *ref_state = TwoInstanceMachine::apply(ref_state.clone(), &t);
-        <Sut as StateMachineTest>::apply(sut, ref_state, t)
-    };
-    for t in paired_prefix().into_iter().chain(prefix.iter().cloned()) {
+    for t in paired_prefix() {
         sut = apply(sut, &mut ref_state, t);
+    }
+    let before = model_ids(&ref_state);
+    let mut case_ids = BTreeSet::new();
+    for t in prefix.iter().cloned() {
+        sut = apply(sut, &mut ref_state, t);
+        case_ids.extend(model_ids(&ref_state));
     }
     let mut drawn = prefix.to_vec();
     let steps = window(&ref_state);
     drawn.extend(steps.iter().cloned());
     for t in steps.into_iter().chain(closing_rounds()) {
         sut = apply(sut, &mut ref_state, t);
+        case_ids.extend(model_ids(&ref_state));
     }
+    let case_ids: BTreeSet<String> = case_ids.difference(&before).cloned().collect();
     let raced = raced_writes(&ref_state);
     let lost = sut.runtime().block_on(async {
         let mut lost = Vec::new();
@@ -1014,6 +1731,13 @@ fn run_delete_case(
             let side = side_name(owner);
             let rows = sut.handle().side_block_raw(owner).await;
             let conditions = sut.handle().conditions(owner).await;
+            for reason in sut.handle().view_engine_stops(owner).await {
+                if is_case_feed_stop(&reason, &case_ids) {
+                    println!("[feed stop] {side}: the view engine stopped: {reason}");
+                } else {
+                    lost.push(format!("{side}: the view engine stopped: {reason}"));
+                }
+            }
             for (id, page, deleter) in &raced {
                 let live = rows.iter().any(|b| &b.id == id);
                 let named = conditions.iter().any(|c| c.contains(id.as_str()));
@@ -1039,6 +1763,7 @@ fn run_delete_case(
 /// a visible condition, on both sides. Expected red until the delete rule.
 #[test]
 fn an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed() {
+    case_feed_stop_examples();
     let examples = [
         DeleteWindow {
             deleter_is_owner: true,

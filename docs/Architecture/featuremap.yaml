@@ -693,6 +693,15 @@ areas:
         mode_axes: Transport
         entry: "`crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs`"
         open_reds: [twin-key-children-out-of-reach]
+      - feature: Drain of fixed-id twins
+        what: A test-side reference drain moves every child of an extra carrier under the canonical one, moves an entry back out of a carrier deleted without seeing the drain, and issues a user op it raced again
+        transitions: [CreateFixedIdOffline, UndoLastMutation]
+        invariants: [inv-twin-key-one-sql-row, inv-twin-key-fields-agree, inv-twin-children-reachable]
+        pin_note: "the drain PBTs `fixed_id_twins_keep_every_child_reachable_under_the_drain` and `a_users_move_or_delete_survives_a_drain_it_raced`, and the static examples `an_entry_drained_into_a_carrier_deleted_unseen_is_rescued`, `an_entry_stranded_before_a_restart_is_rescued_after_it`, `an_entry_drained_under_a_block_the_peer_deleted_unseen_is_rescued` and `a_delete_raced_by_a_drain_into_a_deleted_carrier_stays_deleted`, with their controls without a drain `a_move_out_of_a_block_the_peer_deleted_keeps_the_childs_row` and `a_delete_inside_a_deleted_carrier_without_a_drain_stays_deleted`; the drain is test-side until the production drain card"
+        ruled_by: "[BlockCarriers](../Testing/ModelChecking/BlockCarriers.tla)"
+        mode_axes: Transport
+        entry: "`crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs`"
+        open_reds: [drain-rescue-child-sql-row-missing, drain-reassert-delete-no-fixed-point]
       - feature: Page deleted while the peer writes under it
         what: A write under a page the other device deleted is kept or disclosed
         transitions: [DeletePage]

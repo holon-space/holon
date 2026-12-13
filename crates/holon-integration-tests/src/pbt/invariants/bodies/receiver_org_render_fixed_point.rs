@@ -33,7 +33,7 @@ impl<S: SutPairSides> SutOrgRender for ReceiverRender<'_, S> {
         &self,
         copies: &CopiesByFile,
     ) -> Vec<(String, String, String)> {
-        self.0.receiver_org_render_pairs(copies).await
+        self.0.org_render_pairs(false, copies).await
     }
 }
 

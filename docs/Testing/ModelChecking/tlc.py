@@ -120,10 +120,11 @@ def tlc_command(jar: Path, out: Path, name: str, options: list[str]) -> list[str
 
 
 def run_tlc(jar: Path, out: Path, name: str, modules: dict[str, str], cfg: str, root: str, options: list[str],
-            dump: Path | None = None) -> tuple[int, Path, float, bool]:
+            dump: Path | None = None, limit: float | None = None) -> tuple[int | None, Path, float, bool]:
     """(exit code, log, seconds, cached) of TLC checking `root` with `cfg` in a folder of exactly `modules`
     (file name -> text). Pre: `modules` holds every non-standard module that `root` uses. `seconds` of a
-    hit is the time of the original run. A run with `dump` writes a state graph there and is never cached."""
+    hit is the time of the original run. A run with `dump` writes a state graph there and is never cached.
+    The code is None when the run reached `limit` seconds and was killed."""
     assert f"{root}.tla" in modules, (root, sorted(modules))
     log = out / f"{name}.log"
     key = cache_key(jar, modules, cfg, root, options)
@@ -145,7 +146,11 @@ def run_tlc(jar: Path, out: Path, name: str, modules: dict[str, str], cfg: str, 
     with open(log, "w") as f:
         f.write(f"CMD: {' '.join(cmd)}\n")
         f.flush()
-        code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=folder, env=tlc_env()).returncode
+        try:
+            code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=folder, env=tlc_env(),
+                                  timeout=limit).returncode
+        except subprocess.TimeoutExpired:
+            return None, log, time.monotonic() - started, False
     seconds = time.monotonic() - started
     text = log.read_text()
     found = verdict(code, text)

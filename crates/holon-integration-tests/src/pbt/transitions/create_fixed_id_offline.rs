@@ -27,6 +27,7 @@ use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::RefSharedViewMut;
 use holon_pbt_core::capabilities::SutBlockCreate;
 use holon_pbt_core::capabilities::SutTwoInstance;
+use holon_pbt_core::step_vocabulary::StepField;
 use holon_pbt_core::validation::Reason;
 use holon_pbt_core::validation::check;
 use proptest::prelude::*;
@@ -38,6 +39,41 @@ pub const TWIN_KEYS: [(&str, &str); 2] = [
     ("journals/2026-12-13", "2026-12-13"),
     ("pages/inbox", "inbox"),
 ];
+
+/// An `EntityUri` on the heap, so the transition enum stays below the large
+/// variant limit.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct HeapUri(Box<EntityUri>);
+
+impl From<EntityUri> for HeapUri {
+    fn from(uri: EntityUri) -> Self {
+        Self(Box::new(uri))
+    }
+}
+
+impl std::ops::Deref for HeapUri {
+    type Target = EntityUri;
+    fn deref(&self) -> &EntityUri {
+        &self.0
+    }
+}
+
+impl StepField for HeapUri {
+    const QUOTED: bool = EntityUri::QUOTED;
+    fn render_step_field(&self) -> String {
+        self.0.render_step_field()
+    }
+    fn parse_step_field(raw: &str) -> Result<Self, String> {
+        EntityUri::parse_step_field(raw).map(Self::from)
+    }
+    fn step_field_examples() -> Vec<Self> {
+        EntityUri::step_field_examples()
+            .into_iter()
+            .map(Self::from)
+            .collect()
+    }
+}
 
 /// The key's id, through the production minting function.
 pub fn twin_key_id(path: &str) -> EntityUri {
@@ -60,7 +96,7 @@ pub struct CreateFixedIdOffline {
     pub key: EntityUri,
     pub key_title: String,
     /// Where a minting side puts the key: a block both sides hold.
-    pub key_parent: EntityUri,
+    pub key_parent: HeapUri,
     pub mint: bool,
     pub entry: EntityUri,
     pub entry_content: String,
@@ -123,7 +159,7 @@ impl<R: RefSharedView + RefSharedViewMut + RefBlockTree + RefLayoutMutate> Trans
                         owner,
                         key: twin_key_id(path),
                         key_title: title.to_string(),
-                        key_parent,
+                        key_parent: key_parent.into(),
                         mint,
                         entry: EntityUri::block(&format!("twin-entry-{n:08x}")),
                         entry_content,
@@ -179,7 +215,7 @@ impl<R: RefSharedView + RefSharedViewMut + RefBlockTree + RefLayoutMutate> Trans
                 state.note_peer_write(
                     self.key.clone(),
                     PeerWrite {
-                        parent: self.key_parent.clone(),
+                        parent: EntityUri::clone(&self.key_parent),
                         content: self.key_title.clone(),
                     },
                 );

@@ -17,11 +17,15 @@
 (*   "drain" - as "fixed", but CarrierMerge deletes nothing: it moves each *)
 (*             live child of an extra carrier under the smallest, with a   *)
 (*             drain origin                                                *)
-(*   "reassert" - as "drain", and when the winning op of an entry is a     *)
+(*   "reassert_b" - as "drain", and when the winning op of an entry is a   *)
 (*             system op (drain or re-assert) that did not see the newest  *)
 (*             user op of the entry, any device that holds both issues     *)
 (*             that user op again, as a system op; a page target is the    *)
 (*             canonical carrier of the page                               *)
+(*   "reassert" - as "reassert_b", and the drain repair: an entry with a   *)
+(*             re-assert owed is not drained; an entry a system op placed  *)
+(*             under a carrier that deletes removed without seeing that op *)
+(*             is drained too                                              *)
 (*   "reassert_any" - as "reassert", but owed for any user move the        *)
 (*             winning system op did not see, not only the newest user op  *)
 (*                                                                         *)
@@ -32,7 +36,7 @@
 (* moves an entry to another page ("away"), into or within the page of a   *)
 (* block id, or deletes it (a move to "trash").                            *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS TLC, Naturals, FiniteSets
 
 CONSTANTS
     N,           \* devices 1..N; a device number is the peer part of a TreeID
@@ -43,7 +47,10 @@ CONSTANTS
     MaxExports,  \* exported batches per device
     Design
 
-ASSUME Design \in {"today", "fixed", "drain", "reassert", "reassert_any"} /\ N >= 2
+ASSUME Design \in {"today", "fixed", "drain", "reassert", "reassert_b", "reassert_any"} /\ N >= 2
+
+\* The designs whose re-assert is owed for the newest user op only (rule B).
+RuleB == {"reassert", "reassert_b"}
 
 Devices == 1..N
 
@@ -97,10 +104,15 @@ IsUserMove(o) == o.t = "move" /\ o.origin = "user"
 \* The user moves of an entry that its winning system op did not see.
 Unseen(d, c) == {u \in UserMoves(d, c) :
                     /\ OpKey(u) \notin Top(d, c).seen
-                    /\ (Design = "reassert" => u = Newest(UserOps(d, c)))}
+                    /\ (Design \in RuleB => u = Newest(UserOps(d, c)))}
 Owed(d, c) == Top(d, c).origin \in {"drain", "reassert"} /\ Unseen(d, c) # {}
-ReassertOwed(d) == Design \in {"reassert", "reassert_any"} /\ \E c \in Entries(d) : Owed(d, c)
+ReassertOwed(d) == Design \in RuleB \cup {"reassert_any"} /\ \E c \in Entries(d) : Owed(d, c)
 EntryLive(d, c) == Top(d, c).parent # "trash" /\ (Top(d, c).parent = "away" \/ ~Dead(d, Top(d, c).parent))
+\* An entry a system op placed under a carrier that a delete removed, while no
+\* delete of that carrier saw the system op.
+Orphaned(d, c) == /\ Top(d, c).origin # "user" /\ Top(d, c).id \in Ids /\ ~EntryLive(d, c)
+                  /\ \E o \in applied[d] : o.t = "delete" /\ o.node = Top(d, c).parent
+                  /\ \A o \in applied[d] : (o.t = "delete" /\ o.node = Top(d, c).parent) => <<c, OpKey(Top(d, c))>> \notin o.saw
 Max(S) == CHOOSE m \in S : \A s \in S : s <= m
 NextLam(d) == 1 + Max({0} \cup {o.lam : o \in {o \in applied[d] : o.t \in {"child", "move"}}})
 
@@ -132,7 +144,7 @@ LocalCreate(d, x) ==
 LocalDelete(d, x) ==
     /\ Live(d, x)
     /\ LET gone == IF Design = "today" THEN {Smallest(Carriers(d, x))} ELSE Carriers(d, x)
-           ops == {DeleteOp(n, x, d) : n \in gone}
+           ops == {DeleteOp(n, x, d) @@ [saw |-> {<<o.node, OpKey(o)>> : o \in {o \in applied[d] : o.t \in {"child", "move"}}}] : n \in gone}
        IN /\ applied' = [applied EXCEPT ![d] = @ \cup ops]
           /\ deletes' = deletes \cup {[by |-> d, id |-> x, seen |-> Carriers(d, x), ops |-> ops]}
     /\ UNCHANGED <<outbox, pending, firings, clock, lastMerge>>
@@ -169,7 +181,10 @@ RemoteMerge(e, b) ==
 CarrierMerge(d, x) ==
     /\ x \in pending[d]
     /\ LET extra == Carriers(d, x) \ (IF Live(d, x) THEN {Smallest(Carriers(d, x))} ELSE {})
-           drained == {c \in Entries(d) : EntryLive(d, c) /\ Top(d, c).parent \in extra}
+           drained == IF Design = "reassert"
+                      THEN {c \in Entries(d) : ~Owed(d, c) /\ ((EntryLive(d, c) /\ Top(d, c).parent \in extra)
+                                                           \/ (Live(d, x) /\ Top(d, c).id = x /\ Orphaned(d, c)))}
+                      ELSE {c \in Entries(d) : EntryLive(d, c) /\ Top(d, c).parent \in extra}
        IN applied' = [applied EXCEPT ![d] = @ \cup
                         IF Design = "fixed" THEN {DeleteOp(n, x, d) : n \in extra}
                         ELSE {EntryOp("move", c, x, Smallest(Carriers(d, x)), NextLam(d), d, "drain", SeenOf(d, c)) :
@@ -182,7 +197,7 @@ CarrierMerge(d, x) ==
 \* goes under the carrier
 \* crates/holon-loro/src/stable_id_index.rs:lookup resolves, the smallest).
 LocalCreateChild(d, x) ==
-    /\ Design \in {"drain", "reassert", "reassert_any"}
+    /\ Design \in {"drain", "reassert_any"} \cup RuleB
     /\ d \in ChildMakers /\ Own(d, IsChild) = 0
     /\ Live(d, x)
     /\ applied' = [applied EXCEPT ![d] = @ \cup
@@ -193,7 +208,7 @@ LocalCreateChild(d, x) ==
 \* Models: crates/holon-loro/src/loro_backend.rs:move_block to another page or
 \* into the page of a block id (under its smallest carrier), and delete_block of an entry (a Loro delete is a move to the trash).
 LocalEntryOp(d, c, to) ==
-    /\ Design \in {"drain", "reassert", "reassert_any"}
+    /\ Design \in {"drain", "reassert_any"} \cup RuleB
     /\ d \in UserMovers /\ Own(d, IsUserMove) = 0
     /\ c \in Entries(d)
     /\ EntryLive(d, c)
@@ -205,12 +220,12 @@ LocalEntryOp(d, c, to) ==
 \* The re-assert rule: the newest owed user move is issued again, as a system op
 \* that saw every op of the entry; a page target goes to its canonical carrier.
 ReAssert(d, c) ==
-    /\ Design \in {"reassert", "reassert_any"}
+    /\ Design \in RuleB \cup {"reassert_any"}
     /\ c \in Entries(d)
     /\ Owed(d, c)
     /\ LET u == Newest(Unseen(d, c))
        IN applied' = [applied EXCEPT ![d] = @ \cup
-                        {EntryOp("move", c, u.id, IF Design = "reassert" /\ u.id \in Ids /\ Live(d, u.id) THEN Smallest(Carriers(d, u.id)) ELSE u.parent, NextLam(d), d, "reassert", SeenOf(d, c))}]
+                        {EntryOp("move", c, u.id, IF Design \in RuleB /\ u.id \in Ids /\ Live(d, u.id) THEN Smallest(Carriers(d, u.id)) ELSE u.parent, NextLam(d), d, "reassert", SeenOf(d, c))}]
     /\ UNCHANGED <<outbox, pending, firings, clock, lastMerge, deletes>>
 
 Next ==
@@ -283,6 +298,15 @@ ReassertBound ==
 
 ReassertTerminates == \A d \in Devices : ReassertOwed(d) ~> ~ReassertOwed(d)
 
+\* At quiescence no entry that a system op placed last is dead while its page
+\* is live, unless a delete of its carrier saw that op.
+NoEntryStrandedByDrain ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) : ~(Orphaned(d, c) /\ Live(d, Top(d, c).id))
+\* As NoEntryStrandedByDrain, also when a delete of the carrier saw the op.
+Stranded(d, c) == /\ Top(d, c).id \in Ids /\ Live(d, Top(d, c).id) /\ ~EntryLive(d, c)
+NoEntryStrandedStrict ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) : ~(Stranded(d, c) /\ Top(d, c).origin # "user")
+
 (***************************************************************************)
 (* Witnesses: each must be violated, so the property it names is checked   *)
 (* on states that reach its subject.                                       *)
@@ -332,4 +356,8 @@ NeverUserMoveAndDrain ==
 \* of DeletedEntryStaysDeleted: a user delete and a drain move of one entry
 NeverUserDeleteAndDrain ==
     \A d \in Devices : \A c \in Entries(d) : ~(UserOn(d, c, "trash") /\ \E o \in EntryOps(d, c) : o.origin = "drain")
+\* of NoEntryStrandedByDrain: quiescence after a drain rescued an entry from a deleted carrier
+NeverQuiescentAfterRescue == ~(Quiescent /\ \E d \in Devices : \E c \in Entries(d) :
+    /\ EntryLive(d, c) /\ Top(d, c).id \in Ids
+    /\ \E o \in SystemOps(d, c, "drain") : Dead(d, o.parent))
 =============================================================================

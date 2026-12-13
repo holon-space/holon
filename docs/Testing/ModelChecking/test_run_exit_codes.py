@@ -1079,6 +1079,57 @@ def test_every_java_start_of_the_mutant_and_teeth_checks_has_its_own_tmpdir():
         os.environ.pop("TLC_JAVA")
 
 
+def test_a_simulated_row_is_red_only_when_one_seeded_worker_reaches_the_violation_in_time():
+    """Example-based: the input space is TLC's two outcomes of a simulated row (violation, time limit).
+    Each SIMULATED row runs alone as a seeded simulation with one worker and its time limit; a run killed at the
+    limit is a mismatch, never a pass."""
+    os.chdir(ROOT)
+    run = load_run()
+    for outcome in ("violated", "time limit"):
+        starts = []
+
+        def fake_run(cmd, stdout=None, stderr=None, cwd=None, timeout=None, **_):
+            starts.append((cmd, timeout))
+            if outcome == "time limit":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            prop = (Path(cwd) / cmd[cmd.index("-config") + 1]).read_text().split()[-1]
+            stdout.write(f"Error: Invariant {prop} is violated.\nState 1: <Initial predicate>\n"
+                         "The number of states generated: 7\n")
+            return subprocess.CompletedProcess(cmd, run.TLC_SAFETY)
+
+        rows = [r for r in run.all_rows() if r.key in run.SIMULATED]
+        assert len(rows) == len(run.SIMULATED), (rows, run.SIMULATED)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "jar").write_text("")
+            java = os.environ.get("TLC_JAVA")
+            cache = os.environ["TLC_CACHE_DIR"]
+            os.environ.update(TLC_JAVA=str(stub_java(root)), TLC_CACHE_DIR=str(root / "cache"))
+            run.tlc_runner.java()
+            real = subprocess.run
+            subprocess.run = fake_run
+            try:
+                mismatches = run.check_rows(root / "jar", root, {}, rows)
+            finally:
+                subprocess.run = real
+                os.environ["TLC_CACHE_DIR"] = cache
+                if java is None:
+                    os.environ.pop("TLC_JAVA")
+                else:
+                    os.environ["TLC_JAVA"] = java
+        assert len(starts) == len(rows), starts
+        for cmd, timeout in starts:
+            name = Path(cmd[cmd.index("-metadir") + 1]).name
+            assert timeout == run.SIMULATED[name], (name, timeout)
+            assert cmd[cmd.index("-workers") + 1] == "1", cmd
+            assert " ".join(run.SIMULATION) in " ".join(cmd), cmd
+        if outcome == "violated":
+            assert not mismatches, mismatches
+        else:
+            assert sorted(mismatches) == sorted(f"{r.key}: expected violation not reached in {run.SIMULATED[r.key]} s"
+                                                for r in rows), mismatches
+
+
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
 NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
 

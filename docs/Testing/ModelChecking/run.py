@@ -4,6 +4,7 @@ First regenerate every generated module from its net file and fail on any
 difference from the checked-in module.
 
 Run from the repository root:  python3 docs/Testing/ModelChecking/run.py [--out DIR] [--if-touched FILE | --scheduled]
+[--row KEY]
 
 The full models of SCHEDULED never run on the gate: they run only with --scheduled, which
 checks them alone.
@@ -26,7 +27,8 @@ WORK_RUNTIME, INTEGRATION_SUPERVISOR, KEYSTROKE) is one property with its expect
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
-the whole state graph (-lncheck final). The oracle of a red test is checked on the
+the whole state graph (-lncheck final). A row of SIMULATED is checked by a TLC
+simulation with a fixed seed and a time limit, not a complete search. The oracle of a red test is checked on the
 design that closes its race (RED_TEST_ORACLES): a violation there means the
 test cannot turn green after the fix, so it is no red-first test. Logs and `numbers.txt` (`key: value`
 lines, one result per row) go to DIR (default target/model-checking/logs).
@@ -260,6 +262,16 @@ WORK_RUNTIME = {
         "NeverEntryGone": ("INVARIANT", True, "witness of NoEntryLost"),
         "NeverDeleteOfTwoCarriers": ("INVARIANT", True, "witness of DeletedStaysDeleted"),
         "NeverReimport": ("INVARIANT", True, "witness of ReimportEmptyDelta"),
+        "NoEntryStrandedByDrain": ("INVARIANT", False, "property"),
+        "NoEntryStrandedStrict": ("INVARIANT", False, "property"),
+        "ReassertTerminates": ("PROPERTY", False, "property"),
+        "NeverQuiescentAfterRescue": ("INVARIANT", True, "witness of NoEntryStrandedByDrain: a drain "
+                                      "rescues an entry from a deleted carrier"),
+    },
+    "BlockCarriers_reassert_b": {
+        "NoEntryStrandedByDrain": ("INVARIANT", True, "open defect of rule B without the drain repair: a "
+                                   "carrier delete that did not see a drain move strands the entry while "
+                                   "its page is live"),
     },
     "BlockCarriers_drain_user": {
         "LogicalParentIsUsers": ("INVARIANT", False, "property"),
@@ -269,6 +281,10 @@ WORK_RUNTIME = {
         "NoEntryLost": ("INVARIANT", False, "property"),
         "ReassertBound": ("INVARIANT", False, "property"),
         "ReassertTerminates": ("PROPERTY", False, "property"),
+        "NoEntryStrandedByDrain": ("INVARIANT", False, "property"),
+        "NoEntryStrandedStrict": ("INVARIANT", False, "property"),
+        "DeletedStaysDeleted": ("INVARIANT", False, "property"),
+        "MergeFiringBound": ("INVARIANT", False, "property"),
         "NeverUserMoveAndDrain": ("INVARIANT", True, "witness of UserMoveKept"),
         "NeverUserDeleteAndDrain": ("INVARIANT", True, "witness of DeletedEntryStaysDeleted"),
         "NeverTwoUserMoves": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
@@ -284,6 +300,9 @@ WORK_RUNTIME = {
         "UserMoveKept": ("INVARIANT", False, "property"),
         "DeletedEntryStaysDeleted": ("INVARIANT", False, "property"),
         "ReassertBound": ("INVARIANT", False, "property"),
+        "NoEntryStrandedByDrain": ("INVARIANT", False, "property"),
+        "NoEntryStrandedStrict": ("INVARIANT", True, "a delete that saw the winning drain of one device "
+                                  "removes its carrier while a concurrent drain keeps the page live"),
         "NeverTwoDrainers": ("INVARIANT", True, "witness of the drain_user3 rows: two devices drain one entry"),
         "NeverReasserts": ("INVARIANT", True, "witness of ReassertBound"),
         "NeverQuiescentAfterUserMoveAndDrain": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
@@ -520,6 +539,11 @@ INVARIANT_CHECKS = {
 }
 
 TLC_HOLDS, TLC_DEADLOCK, TLC_SAFETY, TLC_LIVENESS = 0, 11, 12, 13
+# row key -> time limit in seconds of a violated row whose complete search does not finish: TLC simulates
+# it instead, with one worker, because with more workers the seed does not fix the trace. A run that
+# reaches the limit before the violation is "not reached", a mismatch.
+SIMULATED = {"BlockCarriers_drain_user3.NoEntryStrandedStrict": 1800}
+SIMULATION = ("-simulate", "-depth", "60", "-seed", "1670")
 
 # Reader isolation during a take (ReaderIsolation*.tla). A row:
 # (label, cfg, Case or None, kind, names, expected), where expected is
@@ -906,13 +930,14 @@ def tlc_runs(selected: list[Row]) -> list[tuple[str, list[Row]]]:
     return list(runs.items())
 
 
-def tlc(jar, out, config, add, name, extra=(), dump=None):
-    """(exit code, log, seconds, cached) of one TLC run of `config` with `add` appended to its cfg."""
+def tlc(jar, out, config, add, name, extra=(), dump=None, workers=2, limit=None):
+    """(exit code, log, seconds, cached) of one TLC run of `config` with `add` appended to its cfg. The
+    code is None when the run reached `limit` seconds and was killed."""
     local = {tla.stem: tla.read_text() for tla in HERE.glob("*.tla")}
     root = config.split("_")[0]
     # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
     return tlc_runner.run_tlc(jar, out, name, tlc_modules(local, root), (HERE / f"{config}.cfg").read_text() + add, root,
-                              ["-workers", "2", "-fp", "0", *extra], dump)
+                              ["-workers", str(workers), "-fp", "0", *extra], dump, limit)
 
 
 VIOLATED_NAME = re.compile(r"Error: (?:Invariant|Action property|Property) (\w+) is violated")
@@ -934,7 +959,12 @@ def check_run(jar, out, name, rows):
         names = [n for r in rows if r.kind == kind for n in r.names]
         if names:
             add += f"{kind} {' '.join(names)}\n"
-    code, log, seconds, cached = tlc(jar, out, config, add, name, ("-lncheck", "final"))
+    if name in SIMULATED:
+        code, log, seconds, cached = tlc(jar, out, config, add, name, SIMULATION, workers=1, limit=SIMULATED[name])
+        if code is None:
+            return {r: "not reached" for r in rows}, log, seconds, cached
+    else:
+        code, log, seconds, cached = tlc(jar, out, config, add, name, ("-lncheck", "final"))
     text = log.read_text()
     if code == TLC_HOLDS and "No error has been found" in text:
         return {r: "holds" for r in rows}, log, seconds, cached
@@ -969,11 +999,20 @@ def check_rows(jar, out, numbers, selected: list[Row]):
         for r in run_rows:
             result = results[r]
             numbers[f"{r.key}.result"] = result
+            numbers[f"{r.key}.seconds"] = f"{seconds:.1f}"
+            if result == "not reached":
+                print(f"{r.key}: not reached: the simulation found no violation in {SIMULATED[r.key]} s, log {log}",
+                      flush=True)
+                mismatches.append(f"{r.key}: expected violation not reached in {SIMULATED[r.key]} s")
+                continue
             # TLC prints no state counts and no numbered trace when an initial state violates a property
             at_init = "is violated by the initial state" in text
-            numbers[f"{r.key}.distinct_states"] = 0 if at_init else number(r"([\d,]+) distinct states found", text, log)
-            numbers[f"{r.key}.states_generated"] = 0 if at_init else number(r"([\d,]+) states generated", text, log)
-            numbers[f"{r.key}.seconds"] = f"{seconds:.1f}"
+            # a simulation counts no distinct states
+            numbers[f"{r.key}.distinct_states"] = (
+                0 if at_init else "simulation" if r.key in SIMULATED else number(r"([\d,]+) distinct states found", text, log))
+            numbers[f"{r.key}.states_generated"] = 0 if at_init else number(
+                r"The number of states generated: ([\d,]+)" if r.key in SIMULATED else r"([\d,]+) states generated",
+                text, log)
             numbers[f"{r.key}.cached"] = "true" if cached else "false"
             if result == "violated":
                 numbers[f"{r.key}.trace_states"] = 1 if at_init else number(r"\nState (\d+):", text, log)
@@ -1238,6 +1277,7 @@ def main():
     which = parser.add_mutually_exclusive_group()
     which.add_argument("--if-touched", metavar="FILE", help="changed paths, one per line; run only when one is modelled")
     which.add_argument("--scheduled", action="store_true", help="check only the full models of SCHEDULED")
+    parser.add_argument("--row", metavar="KEY", help="check only this row of the chosen configs (a key that run prints)")
     parser.add_argument("--write-generator-inputs", action="store_true", help="rewrite GENERATOR_INPUTS from the build")
     parser.add_argument("--fresh", action="store_true", help="run TLC also on a cache hit; a different verdict exits 2")
     args = parser.parse_args()
@@ -1263,6 +1303,13 @@ def main():
         configs = set(picked)
         for config, path in picked.items():
             print(f"SELECTED: {config} by {path}")
+    rows = [r for r in all_rows() if r.config in configs]
+    if args.row:
+        rows = [r for r in rows if r.key == args.row]
+        if not rows:
+            print(f"TOOL ERROR: --row {args.row} is no row of the chosen configs", file=sys.stderr)
+            sys.exit(2)
+        configs = {rows[0].config}
     out = Path(args.out)
     (out / "states").mkdir(parents=True, exist_ok=True)
     numbers = {}
@@ -1288,7 +1335,7 @@ def main():
             check_generator_pbt(jar, out)
         mismatches = []
         mismatches += check_net_mutants(jar, binary, out, numbers, configs)
-        mismatches += check_rows(jar, out, numbers, [r for r in all_rows() if r.config in configs])
+        mismatches += check_rows(jar, out, numbers, rows)
         mismatches += check_work_runtime_teeth(jar, out, numbers, configs)
         check_windows(jar, out, numbers, configs)
         if any(config.startswith("Writeback_") for config in configs):

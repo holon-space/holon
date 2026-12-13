@@ -2,6 +2,7 @@
 //! `SutPairSides`: only the two-instance slice does.
 
 use holon_pbt_core::RunMode;
+use holon_pbt_core::capabilities::RefCopies;
 use holon_pbt_core::composition::Attribution;
 use holon_pbt_core::composition::BridgedInvariant;
 use holon_pbt_core::composition::CapId;
@@ -19,7 +20,7 @@ pub fn wire() -> Box<dyn CapInvariant> {
         Needs {
             sut_present: vec![CapId::of::<dyn SutPairSides>()],
             sut_absent: Vec::new(),
-            ref_present: Vec::new(),
+            ref_present: vec![CapId::of::<dyn RefCopies>()],
         },
         Attribution::at(Layer::StoreCrdt, file!()),
     ))

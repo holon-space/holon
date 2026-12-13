@@ -405,12 +405,12 @@ fn one_way_share_converges_over(transport: TransportChoice) {
     });
 }
 
-/// Non-vacuity guard for the slice: the two sharing invariants must actually be
-/// SELECTED and RUN by the composed catalog against a two-instance CapMap. A
-/// silently deselected invariant would let every case above pass while checking
-/// nothing.
+/// Non-vacuity guard for the slice: the sharing invariants and the per-side
+/// pair invariants must actually be SELECTED and RUN by the composed catalog
+/// against a two-instance CapMap. A silently deselected invariant would let
+/// every case above pass while checking nothing.
 #[test]
-fn both_sharing_invariants_are_selected_and_run() {
+fn the_slice_invariants_are_selected_and_run() {
     let rt = rt();
     let ref_state = wide_e2e_ref();
     let (caps, handle, scaffold, resolver) = rt.block_on(async {
@@ -432,7 +432,12 @@ fn both_sharing_invariants_are_selected_and_run() {
         ),
     );
     let ran = report.ran_ids();
-    for id in ["inv-two-instance-convergence", "inv-boundary-respected"] {
+    for id in [
+        "inv-two-instance-convergence",
+        "inv-boundary-respected",
+        "inv-pair-settle-writes-nothing",
+        "inv-receiver-org-render-fixed-point",
+    ] {
         assert!(
             ran.contains(&id),
             "`{id}` did not run against a two-instance CapMap — it deselected, so the slice \
@@ -3357,6 +3362,296 @@ proptest! {
         let rt = rt();
         let ref_state = wide_e2e_ref();
         rt.block_on(check_rebuilt_receiver(&ref_state, &case));
+    }
+}
+
+/// The property's own steps and checks over the explicit case it shrank to: a
+/// page share, then a create under focus, from the booted oracle.
+#[test]
+fn a_share_then_a_create_settles_without_a_write() {
+    use holon_integration_tests::pbt::transitions::CreateBlockUnderFocus;
+    use holon_integration_tests::pbt::transitions::SharePage;
+
+    let mut ref_state = wide_e2e_ref();
+    let mut sut = <Sut as StateMachineTest>::init_test(&ref_state);
+    for t in [
+        E2ETransition::SharePage(SharePage {
+            page: holon_api::EntityUri::block("decision-page"),
+        }),
+        E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+            content: "hkewh".to_string(),
+            id: Some(holon_api::EntityUri::block("gen-0")),
+        }),
+    ] {
+        assert!(
+            Machine::preconditions(&ref_state, &t),
+            "{t:?} violates its precondition against the booted oracle"
+        );
+        ref_state = Machine::apply(ref_state, &t);
+        sut = <Sut as StateMachineTest>::apply(sut, &ref_state, t);
+        <Sut as StateMachineTest>::check_invariants(&sut, &ref_state);
+    }
+}
+
+/// One write of a drawn settle: what it is meant to be, keyed by its own org
+/// file.
+#[derive(Debug, Clone, Copy)]
+enum SettleWrite {
+    Org,
+    RightBase,
+    WrongBytes,
+    UnknownBase,
+    RepeatedBase,
+    LoneFolder,
+}
+
+fn settle_write() -> impl Strategy<Value = SettleWrite> {
+    prop_oneof![
+        Just(SettleWrite::Org),
+        Just(SettleWrite::RightBase),
+        Just(SettleWrite::WrongBytes),
+        Just(SettleWrite::UnknownBase),
+        Just(SettleWrite::RepeatedBase),
+        Just(SettleWrite::LoneFolder),
+    ]
+}
+
+/// The settle's write targets and the disk after it, built the way the base
+/// sidecar names and fills a base (folder write, then base write).
+fn settle_vault(
+    writes: &[(SettleWrite, String)],
+) -> (
+    Vec<std::path::PathBuf>,
+    std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    use holon_filesystem::base_sidecar::BaseSidecars;
+    let root = std::path::PathBuf::from("/vault");
+    let folder = root.join(".holon").join("bases");
+    let base_of = |rel: &str| {
+        folder.join(BaseSidecars::hash(
+            &holon_api::EntityUri::file(rel).to_string(),
+        ))
+    };
+    let mut targets = Vec::new();
+    let mut disk = std::collections::BTreeMap::new();
+    for (j, (kind, text)) in writes.iter().enumerate() {
+        let rel = format!("f{j}.org");
+        disk.insert(root.join(&rel), text.clone().into_bytes());
+        match kind {
+            SettleWrite::Org => targets.push(root.join(&rel)),
+            SettleWrite::RightBase | SettleWrite::WrongBytes | SettleWrite::RepeatedBase => {
+                let base = base_of(&rel);
+                let bytes = match kind {
+                    SettleWrite::WrongBytes => format!("{text}x"),
+                    _ => text.clone(),
+                };
+                disk.insert(base.clone(), bytes.into_bytes());
+                let times = if matches!(kind, SettleWrite::RepeatedBase) {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..times {
+                    targets.push(folder.clone());
+                    targets.push(base.clone());
+                }
+            }
+            SettleWrite::UnknownBase => {
+                let base = base_of(&format!("gone-{j}.org"));
+                disk.insert(base.clone(), text.clone().into_bytes());
+                targets.push(folder.clone());
+                targets.push(base);
+            }
+            SettleWrite::LoneFolder => targets.push(folder.clone()),
+        }
+    }
+    (targets, disk)
+}
+
+fn assert_settle_writes_judged(writes: &[(SettleWrite, String)]) {
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::BYTES_DIFFER;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::NOT_THE_BASE_OF_AN_ORG_FILE;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::VaultWrite;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::WRITTEN_MORE_THAN_ONCE;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::judge_settle_writes;
+
+    let (targets, disk) = settle_vault(writes);
+    let judged = judge_settle_writes(&targets, &disk);
+    let count = |k: SettleWrite| {
+        writes
+            .iter()
+            .filter(|(w, _)| std::mem::discriminant(w) == std::mem::discriminant(&k))
+            .count()
+    };
+    let judged_as = |v: &VaultWrite| judged.iter().filter(|(_, k)| k == v).count();
+    let right = count(SettleWrite::RightBase);
+    let folders = targets
+        .iter()
+        .filter(|t| t.ends_with(".holon/bases"))
+        .count();
+    let expected = [
+        (VaultWrite::OrgFile, count(SettleWrite::Org)),
+        (VaultWrite::BaseStamp, right),
+        (VaultWrite::BaseFolder, right),
+        (VaultWrite::BaseFolderRefused, folders - right),
+        (
+            VaultWrite::BaseStampRefused(NOT_THE_BASE_OF_AN_ORG_FILE),
+            count(SettleWrite::UnknownBase),
+        ),
+        (
+            VaultWrite::BaseStampRefused(BYTES_DIFFER),
+            count(SettleWrite::WrongBytes),
+        ),
+        (
+            VaultWrite::BaseStampRefused(WRITTEN_MORE_THAN_ONCE),
+            2 * count(SettleWrite::RepeatedBase),
+        ),
+    ];
+    for (kind, n) in expected {
+        assert_eq!(judged_as(&kind), n, "{kind:?} in {judged:?} for {writes:?}");
+    }
+    assert_eq!(
+        judged.iter().all(|(_, k)| k.accepted()),
+        writes
+            .iter()
+            .all(|(w, _)| matches!(w, SettleWrite::RightBase)),
+        "accept-all verdict for {writes:?}: {judged:?}"
+    );
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        failure_persistence: None,
+        .. proptest::test_runner::Config::default()
+    })]
+
+    /// The idle base stamp the settle oracle accepts: exactly the base of an
+    /// org file on disk, with that file's bytes, written once, with its folder.
+    #[test]
+    fn the_settle_oracle_accepts_only_a_matching_base_stamp(
+        writes in proptest::collection::vec((settle_write(), "[a-z* \\n]{0,12}"), 0..6)
+    ) {
+        for fixed in [
+            vec![(SettleWrite::RightBase, "* a\n".to_string()), (SettleWrite::RightBase, "* b\n".to_string())],
+            vec![(SettleWrite::RightBase, String::new())],
+            vec![(SettleWrite::UnknownBase, String::new())],
+        ] {
+            assert_settle_writes_judged(&fixed);
+        }
+        assert_settle_writes_judged(&writes);
+    }
+}
+
+/// What follows a base folder write that the oracle's first read cut off.
+#[derive(Debug, Clone, Copy)]
+enum AfterCut {
+    MatchingBase,
+    OtherBytes,
+    Intent,
+    Nothing,
+}
+
+/// Runs the oracle's list reads on a settle whose first read ends on a base
+/// folder (`reads_before` more reads before the rest is called) and judges it.
+fn assert_cut_settle_judged(
+    writes: &[(SettleWrite, String)],
+    after: AfterCut,
+    reads_before: usize,
+) {
+    use holon_filesystem::base_sidecar::BaseSidecars;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::WRITE_NOT_FINISHED;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::finished_writes;
+    use holon_integration_tests::pbt::invariants::bodies::pair_settle_writes_nothing::judge_settle_writes;
+
+    let (mut cut, mut disk) = settle_vault(writes);
+    let root = std::path::PathBuf::from("/vault");
+    let folder = root.join(".holon").join("bases");
+    let rel = "cut.org";
+    let text = b"* cut\n".to_vec();
+    disk.insert(root.join(rel), text.clone());
+    let hash = BaseSidecars::hash(&holon_api::EntityUri::file(rel).to_string());
+    cut.push(folder.clone());
+    let mut full = cut.clone();
+    match after {
+        AfterCut::MatchingBase | AfterCut::OtherBytes => {
+            let base = folder.join(&hash);
+            let bytes = match after {
+                AfterCut::OtherBytes => b"* other\n".to_vec(),
+                _ => text,
+            };
+            disk.insert(base.clone(), bytes);
+            full.push(base);
+        }
+        AfterCut::Intent => {
+            let intent = folder.join(format!("{hash}.intent"));
+            disk.insert(intent.clone(), text);
+            full.push(intent);
+        }
+        AfterCut::Nothing => {}
+    }
+    let mut reads = 0;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a current-thread runtime builds");
+    let finished = runtime.block_on(finished_writes(
+        std::time::Duration::from_millis(50),
+        || {
+            reads += 1;
+            let list = if reads > reads_before {
+                full.clone()
+            } else {
+                cut.clone()
+            };
+            async move { list }
+        },
+    ));
+    let accepted = match finished {
+        Ok(targets) => judge_settle_writes(&targets, &disk)
+            .iter()
+            .all(|(_, kind)| kind.accepted()),
+        Err(unfinished) => {
+            assert!(
+                matches!(after, AfterCut::Nothing) && unfinished.starts_with(WRITE_NOT_FINISHED),
+                "{after:?} after {reads_before} read(s): {unfinished}"
+            );
+            false
+        }
+    };
+    assert_eq!(
+        accepted,
+        matches!(after, AfterCut::MatchingBase)
+            && writes
+                .iter()
+                .all(|(w, _)| matches!(w, SettleWrite::RightBase)),
+        "accept verdict for {writes:?} cut before {after:?} after {reads_before} read(s)"
+    );
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        failure_persistence: None,
+        .. proptest::test_runner::Config::default()
+    })]
+
+    /// A base write the oracle's first read cuts after its folder is read to
+    /// its end: only a matching base passes, and a write that never ends fails
+    /// as unfinished.
+    #[test]
+    fn the_settle_oracle_reads_a_cut_base_write_to_its_end(
+        writes in proptest::collection::vec((settle_write(), "[a-z* \\n]{0,12}"), 0..4),
+        after in prop_oneof![
+            Just(AfterCut::MatchingBase),
+            Just(AfterCut::OtherBytes),
+            Just(AfterCut::Intent),
+            Just(AfterCut::Nothing),
+        ],
+        reads_before in 1..4usize,
+    ) {
+        for (after, reads_before) in [(AfterCut::MatchingBase, 1), (AfterCut::Nothing, 1)] {
+            assert_cut_settle_judged(&[], after, reads_before);
+        }
+        assert_cut_settle_judged(&writes, after, reads_before);
     }
 }
 
