@@ -969,6 +969,11 @@ pub(crate) struct EngageTally {
     pub skipped: u32,
 }
 
+/// Parallel cases each own a runtime, so idle workers cost CPU; fewer than 4
+/// lets the sync `block_on` inside `ReactiveEngine::watch_query` hold every
+/// worker.
+const SUT_WORKER_THREADS: usize = 4;
+
 pub(crate) type SettleFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
 
 impl<S: ComposedSlice> ComposedSut<S> {
@@ -993,7 +998,9 @@ impl<S: ComposedSlice> ComposedSut<S> {
         let scope = crate::test_tracing::begin_test_scope();
         crate::test_tracing::SpanCollector::global().reset();
         let mut builder = if S::MULTI_THREAD {
-            tokio::runtime::Builder::new_multi_thread()
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(SUT_WORKER_THREADS);
+            b
         } else {
             tokio::runtime::Builder::new_current_thread()
         };
