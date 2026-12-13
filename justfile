@@ -1574,7 +1574,7 @@ cargo-free-checks:
     check timing-assertions target/gate-logs/gate-arch-timing-assertions.log ./scripts/check-timing-assertions.sh
     check timing-gate-verdict target/gate-logs/gate-arch-timing-gate-verdict.log ./scripts/check-timing-gate-verdict.sh
     check timeout-margins target/gate-logs/gate-arch-timeout-margins.log with_self_check ./scripts/check-timeout-margins.py
-    check windowed-deadlines target/gate-logs/gate-arch-windowed-deadlines.log with_self_check ./scripts/check-windowed-deadlines.py
+    check windowed-gate-proof target/gate-logs/gate-arch-windowed-gate-proof.log ./scripts/python311 scripts/test-windowed-gate-proof.py
     check known-red-evidence target/gate-logs/gate-arch-known-red-evidence.log with_self_check ./scripts/check-known-red-evidence.py
     check known-reds-fixture target/gate-logs/gate-arch-known-reds-fixture.log ./scripts/keystone-known-reds-fixture.sh
     check known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log known_reds_property_checks
@@ -1779,7 +1779,7 @@ windowed-gate:
     [ -n "$tree" ] || { echo "windowed-gate: jj gave no commit id for @" >&2; exit 1; }
     L=target/gate-logs/windowed-gate.log
     echo "HOLON_PBT_TIMING=$HOLON_PBT_TIMING" | tee "$L"
-    /usr/bin/python3 scripts/windowed-gate.py --features {{CANON_FEATURES}} \
+    ./scripts/python311 scripts/windowed-gate.py --features {{CANON_FEATURES}} \
         --log-dir target/gate-logs/windowed --tree "$tree" 2>&1 | tee -a "$L"
     # The per-binary logs hold the oracle output; the summary log does not.
     if [ "$HOLON_PBT_TIMING" = measure ]; then

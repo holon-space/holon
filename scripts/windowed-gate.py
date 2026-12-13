@@ -28,6 +28,15 @@ After the FAIL line of each RED or HUNG unit, one `unit-log: <unit> <log> sha256
 A run first deletes the unit logs and classifier files of earlier runs in its log dir, so the dir holds this run's only.
 Each unit log starts with the BASE:/TREE:/STARTED: header of scripts/flow-checks/run-step.sh; BASE is $BASE, else `(unset)`;
 TREE is the required `--tree` argument (the caller names the commit under test; the gate runs no VCS command for it).
+
+The hang-watchdog proof (frontends/gpui/tests/support/watchdog.rs), over the tests of the units that did not hang;
+a failing test makes its unit RED and is named:
+- W1: every test that ran has an arm record (binary id, test name, budget) in $HOLON_WATCHDOG_RECORD, which the
+  gate sets to `<log dir>/watchdog-records.tsv` and empties first.
+- W2: each recorded budget + MARGIN s is at or below the nextest cap of its test: `period x terminate-after` of the
+  first `[[profile.default.overrides]]` with a `slow-timeout` whose filter nextest matches to the test (one
+  `cargo nextest list` per such override), else of `[profile.default]`. A cap or filter it cannot read stops the gate.
+- TIMEOUT net: a nextest TIMEOUT of a holon-gpui test, registered known red or not.
 """
 import argparse
 import hashlib
@@ -38,6 +47,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -46,6 +56,104 @@ CLASSIFIER = REPO / "scripts" / "keystone-known-reds.sh"
 # The suite this gate runs; `timing-split.py resolve` reads it to check that
 # every one of these tests is in the `windowed` test group.
 INVENTORY = "package(holon-gpui)"
+NEXTEST_TOML = REPO / ".config" / "nextest.toml"
+# The watchdog must abort, and print its line, this long before nextest's cap kills the test.
+MARGIN = 10
+SLOW_KEYS = {"period", "terminate-after", "grace-period"}
+MILLIS = {"ms": 1, "msec": 1, "s": 1000, "sec": 1000, "secs": 1000, "second": 1000, "seconds": 1000,
+          "m": 60_000, "min": 60_000, "mins": 60_000, "minute": 60_000, "minutes": 60_000,
+          "h": 3_600_000, "hr": 3_600_000, "hrs": 3_600_000, "hour": 3_600_000, "hours": 3_600_000}
+PERIOD_PART = re.compile(r"\s*(\d+)\s*([a-z]+)")
+TIMEOUT_LINE = re.compile(r"\s*TIMEOUT \[[^\]]*\] (?:\(\s*\d+/\d+\) )?(holon-gpui\S*) (\S+)\s*")
+
+
+class ConfigError(Exception):
+    """A nextest cap or filter the gate cannot read: the gate stops rather than skip it."""
+
+
+def period_seconds(text: str) -> float:
+    """The seconds of a nextest `period` (humantime: `30s`, `1m`, `1m 30s`, `1min30s`)."""
+    pos, millis = 0, 0
+    while pos < len(text.rstrip()):
+        m = PERIOD_PART.match(text, pos)
+        if not m or m.group(2) not in MILLIS:
+            raise ValueError(f"cannot read the period {text!r} at {text[pos:]!r}")
+        millis += int(m.group(1)) * MILLIS[m.group(2)]
+        pos = m.end()
+    if pos == 0:
+        raise ValueError(f"empty period {text!r}")
+    return millis / 1000
+
+
+def cap_seconds(slow, where: str) -> float:
+    """`period x terminate-after` of one `slow-timeout` value."""
+    if not isinstance(slow, dict):
+        raise ConfigError(f"{where}: slow-timeout {slow!r} has no terminate-after, so it sets no cap")
+    if unknown := sorted(set(slow) - SLOW_KEYS):
+        raise ConfigError(f"{where}: slow-timeout has keys the gate cannot read: {unknown}")
+    after = slow.get("terminate-after")
+    if type(after) is not int or after < 1:
+        raise ConfigError(f"{where}: slow-timeout needs a positive integer terminate-after, got {after!r}")
+    if not isinstance(slow.get("period"), str):
+        raise ConfigError(f"{where}: slow-timeout needs a period string, got {slow.get('period')!r}")
+    try:
+        return period_seconds(slow["period"]) * after
+    except ValueError as e:
+        raise ConfigError(f"{where}: {e}") from e
+
+
+def cap_rules(config: dict):
+    """(the cap of [profile.default], [(where, filter, cap)] of its overrides that set one, in order)."""
+    profile = config.get("profile", {}).get("default")
+    if not isinstance(profile, dict) or "slow-timeout" not in profile:
+        raise ConfigError("[profile.default] sets no slow-timeout")
+    rules = []
+    for i, o in enumerate(profile.get("overrides", []), 1):
+        if "slow-timeout" not in o:
+            continue
+        where = f"[[profile.default.overrides]] #{i} (filter {o.get('filter')!r})"
+        if "platform" in o:
+            raise ConfigError(f"{where}: a platform key, which the gate cannot evaluate")
+        if not isinstance(o.get("filter"), str):
+            raise ConfigError(f"{where}: no filter")
+        rules.append((where, o["filter"], cap_seconds(o["slow-timeout"], where)))
+    return cap_seconds(profile["slow-timeout"], "[profile.default]"), rules
+
+
+def caps_of(tests, default_cap: float, rules, matches) -> dict:
+    """{test: cap} for each (binary id, name) of `tests`; `matches[i]` is the set nextest matches to `rules[i]`."""
+    caps = {}
+    for test in tests:
+        caps[test] = next((cap for (_, _, cap), m in zip(rules, matches, strict=True) if test in m), default_cap)
+    return caps
+
+
+def unarmed(tests, records: dict) -> list:
+    """W1: the tests that ran with no arm record."""
+    return sorted(t for t in tests if t not in records)
+
+
+def over_cap(records: dict, caps: dict) -> list:
+    """W2: (test, budget, cap) of each recorded test of `caps` whose budget + MARGIN exceeds its cap."""
+    return sorted((t, b, caps[t]) for t, b in records.items() if t in caps and b + MARGIN > caps[t])
+
+
+def timeouts(log_text: str) -> list:
+    """The net: (binary id, name) of each holon-gpui test nextest ended by TIMEOUT."""
+    return sorted({m.groups() for line in log_text.splitlines() if (m := TIMEOUT_LINE.fullmatch(line))})
+
+
+def read_records(text: str) -> dict:
+    """{(binary id, test): budget} of the arm records; a line that is not a record stops the gate."""
+    records = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3 or not parts[2].isdigit():
+            raise ConfigError(f"not an arm record: {line!r}")
+        key, budget = (parts[0], parts[1]), int(parts[2])
+        if records.setdefault(key, budget) != budget:
+            raise ConfigError(f"two budgets for {key}: {records[key]} and {budget}")
+    return records
 
 
 def default_jobs() -> int:
@@ -78,30 +186,52 @@ def nextest_args(reuse: list[str], filt: str) -> list[str]:
             "--test-threads", "1", "--color", "never"]
 
 
-def units(suites: dict) -> list[tuple[str, str, int]]:
-    """(unit, nextest filter, test count) per binary, or per top-level module of a
-    `main` binary."""
+def matching(suites: dict) -> set:
+    """(binary id, test name) of every test of nextest's list output that its filter matches."""
+    return {(binary_id, name) for binary_id, suite in suites.items()
+            for name, tc in suite["testcases"].items()
+            if not tc.get("ignored") and tc.get("filter-match", {}).get("status") == "matches"}
+
+
+def units(suites: dict) -> list[tuple[str, str, tuple]]:
+    """(unit, nextest filter, its tests as (binary id, name)) per binary, or per
+    top-level module of a `main` binary."""
     found: dict[str, list] = {}
-    for binary_id, suite in suites.items():
-        for name, tc in suite["testcases"].items():
-            if tc.get("ignored") or tc.get("filter-match", {}).get("status") != "matches":
-                continue
-            if suite["binary-name"] == "main":
-                module = name.split("::", 1)[0]
-                unit = f"{binary_id} {module}"
-                filt = f"binary_id(={binary_id}) & test(/^{module}::/)"
-            else:
-                unit, filt = binary_id, f"binary_id(={binary_id})"
-            found.setdefault(unit, [unit, filt, 0])[2] += 1
+    for binary_id, name in sorted(matching(suites)):
+        if suites[binary_id]["binary-name"] == "main":
+            module = name.split("::", 1)[0]
+            unit = f"{binary_id} {module}"
+            filt = f"binary_id(={binary_id}) & test(/^{module}::/)"
+        else:
+            unit, filt = binary_id, f"binary_id(={binary_id})"
+        found.setdefault(unit, [unit, filt, ()])[2] += ((binary_id, name),)
     return sorted(tuple(u) for u in found.values())
 
 
-def inventory(reuse: list[str]) -> list[tuple[str, str, int]]:
-    out = subprocess.run(
-        ["cargo", "nextest", "list", *reuse, "-E", INVENTORY,
-         "--message-format", "json"],
-        cwd=REPO, check=True, stdout=subprocess.PIPE, text=True).stdout
-    return units(json.loads(out)["rust-suites"])
+def nextest_list(reuse: list[str], filt: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["cargo", "nextest", "list", *reuse, "-E", filt, "--message-format", "json"],
+                          cwd=REPO, capture_output=True, text=True, check=False)
+
+
+def inventory(reuse: list[str]) -> list[tuple[str, str, tuple]]:
+    out = nextest_list(reuse, INVENTORY)
+    if out.returncode != 0:
+        raise ConfigError(f"nextest refused the inventory filter {INVENTORY!r}: {out.stderr.strip()}")
+    return units(json.loads(out.stdout)["rust-suites"])
+
+
+def test_caps(reuse: list[str], tests) -> dict:
+    """{test: cap} for `tests`, from .config/nextest.toml and one nextest list per override that sets a cap."""
+    default_cap, rules = cap_rules(tomllib.loads(NEXTEST_TOML.read_text()))
+    start, matches = time.monotonic(), []
+    for where, filt, _ in rules:
+        out = nextest_list(reuse, f"{INVENTORY} & ({filt})")
+        if out.returncode != 0:
+            raise ConfigError(f"{where}: nextest refused the filter: {out.stderr.strip()}")
+        matches.append(matching(json.loads(out.stdout)["rust-suites"]))
+    print(f"windowed-gate: caps: {len(rules)} overrides with a slow-timeout, {len(rules)} nextest list calls in "
+          f"{time.monotonic() - start:.1f}s", flush=True)
+    return caps_of(tests, default_cap, rules, matches)
 
 
 def descendants(root: int) -> list[int]:
@@ -254,9 +384,17 @@ def main() -> int:
         old.unlink()
     RUN["base"] = os.environ.get("BASE") or "(unset)"
     RUN["tree"] = args.tree
+    # Test processes start in their package dir, so a relative path would miss the file.
+    record_file = (args.log_dir / "watchdog-records.tsv").resolve()
+    record_file.write_text("")
+    os.environ["HOLON_WATCHDOG_RECORD"] = str(record_file)
 
     reuse = build(args.features, args.log_dir)
-    binaries = inventory(reuse)
+    try:
+        binaries = inventory(reuse)
+    except ConfigError as e:
+        print(f"windowed-gate: {e}", file=sys.stderr)
+        return 1
     if not binaries:
         print("windowed-gate: the holon-gpui inventory is empty — the filter is wrong", file=sys.stderr)
         return 1
@@ -265,14 +403,19 @@ def main() -> int:
             print(f"windowed-gate: no such unit: {', '.join(unknown)}", file=sys.stderr)
             return 2
         binaries = [u for u in binaries if u[0] in wanted]
-    print(f"windowed-gate: {len(binaries)} units, {sum(n for *_, n in binaries)} tests, "
+    try:
+        caps = test_caps(reuse, [t for *_, tests in binaries for t in tests])
+    except ConfigError as e:
+        print(f"windowed-gate: {e}", file=sys.stderr)
+        return 1
+    print(f"windowed-gate: {len(binaries)} units, {sum(len(t) for *_, t in binaries)} tests, "
           f"jobs={args.jobs}, per-unit timeout={args.timeout}s", flush=True)
 
     t0 = time.monotonic()
     results = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(run_one, b, f, n, reuse, args.log_dir, args.timeout)
-                   for b, f, n in binaries]
+        futures = [pool.submit(run_one, b, f, len(t), reuse, args.log_dir, args.timeout)
+                   for b, f, t in binaries]
         for fut in futures:
             r = fut.result()
             results.append(r)
@@ -291,6 +434,25 @@ def main() -> int:
         settled.append(r)
     results = settled
     wall = time.monotonic() - t0
+    try:
+        records = read_records(record_file.read_text())
+    except (ConfigError, OSError) as e:
+        print(f"windowed-gate: the arm records {record_file}: {e}", file=sys.stderr)
+        return 1
+    tests_of = {b: t for b, _, t in binaries}
+    checked = [r for r in results if r["verdict"] != "HUNG"]
+    for r in checked:
+        logs = [r["first"]["log"], r["log"]] if "first" in r else [r["log"]]
+        r["proof"] = ([f"W1 no arm record: {b} {n}" for b, n in unarmed(tests_of[r["binary"]], records)] +
+                      [f"W2 budget {budget} s + {MARGIN} s is over the nextest cap {cap:g} s: {b} {n}"
+                       for (b, n), budget, cap in over_cap(records, {t: caps[t] for t in tests_of[r["binary"]]})] +
+                      [f"TIMEOUT net: nextest killed {b} {n} at its cap"
+                       for b, n in sorted({t for log in logs for t in timeouts(log.read_text(errors="replace"))})])
+        if r["proof"]:
+            r["verdict"] = "RED"
+    proved = [t for r in checked for t in tests_of[r["binary"]]]
+    print(f"windowed-gate: watchdog proof: {len(proved)} tests, {sum(t in records for t in proved)} with a record, "
+          f"{len(proved)} caps checked, {sum(len(r['proof']) for r in checked)} failures", flush=True)
 
     serial = sum(r["wall"] for r in results)
     count = {v: sum(r["verdict"] == v for r in results)
@@ -312,8 +474,10 @@ def main() -> int:
     record_and_report(results)
     for r in bad:
         print(f"  FAIL: {r['verdict']} {r['binary']} (log {r['log']})", file=sys.stderr)
+        for why in r.get("proof", []):
+            print(f"    {why}", file=sys.stderr)
     for r in bad:
-        for log in [r["first"]["log"]] * ("first" in r) + [r["log"]]:
+        for log in ([r["first"]["log"]] if "first" in r else []) + [r["log"]]:
             print(f"  unit-log: {r['binary']} {log} sha256={hashlib.sha256(log.read_bytes()).hexdigest()}")
     if bad and os.environ.get("GATE_IDS_FILE") and all(r["verdict"] == "RED" for r in bad):
         with open(os.environ["GATE_IDS_FILE"], "a") as fh:

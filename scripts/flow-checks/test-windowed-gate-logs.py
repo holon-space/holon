@@ -2,8 +2,8 @@
 """Self-check of the per-unit logs that scripts/windowed-gate.py writes.
 
 Run: `python3 scripts/flow-checks/test-windowed-gate-logs.py` (CASES=<n>, SEED=<s>). Exits non-zero on the first violation.
-main() runs on one unit with the cargo calls replaced: its nextest command is a shell stub that fails on the
-first run and passes on the rerun, so the unit leaves a first-run log and a rerun log.
+main() runs on one unit with the cargo calls replaced: its nextest command is a shell stub that writes the arm record
+of its one test, fails on the first run and passes on the rerun, so the unit leaves a first-run log and a rerun log.
 The header is read with the lane check's own functions (`header`, `started`).
 Generators: the tree id (40 lowercase hex), BASE (unset or a hex id) and a malformed `--tree` value, drawn from SEED; the
 fixed examples run first through the same properties. The log layout and the seeded stale file are fixed.
@@ -29,7 +29,10 @@ CLASSIFIER = REPO / "scripts/keystone-known-reds.sh"
 LANE_CHECK = Path.home() / ".claude/skills/orchestrator/scripts/lane-check.py"
 BASE = "4f9afab597faeb1d0e31b3c382074c8aabb35002"
 UNIT = "holon-gpui"
-FAIL_ONCE = """if [ -e "$1/ran-once" ]; then echo 'test result: ok. 1 passed'; exit 0; fi
+# nextest starts each test binary in its package dir, and the justfile passes a relative --log-dir.
+JUSTFILE_SHAPE = (True, "frontends/gpui")
+FAIL_ONCE = """(cd "$2" && printf '%s\\t%s\\t105\\n' holon-gpui a::b >> "$HOLON_WATCHDOG_RECORD") || exit 2
+if [ -e "$1/ran-once" ]; then echo 'test result: ok. 1 passed'; exit 0; fi
 touch "$1/ran-once"
 echo "thread 'a::b' panicked at frontends/gpui/tests/a.rs:1:1:"
 echo 'a windowed self-check failure'
@@ -47,14 +50,17 @@ def load(path, name):
 lane_check = load(LANE_CHECK, "lane_check")
 
 
-def run_gate(log_dir, scratch, base, tree, gate_path=GATE):
+def run_gate(log_dir, scratch, base, tree, gate_path=GATE, shape=JUSTFILE_SHAPE):
+    relative, test_cwd = shape
     gate = load(gate_path, "windowed_gate")
     gate.CLASSIFIER = CLASSIFIER
     gate.build = lambda features, d: []
-    gate.inventory = lambda reuse: [(UNIT, f"binary_id(={UNIT})", 1)]
+    gate.inventory = lambda reuse: [(UNIT, f"binary_id(={UNIT})", ((UNIT, "a::b"),))]
+    gate.test_caps = lambda reuse, tests: {t: 120 for t in tests}
     gate.record_and_report = lambda results: None
-    gate.nextest_args = lambda reuse, filt: ["sh", "-c", FAIL_ONCE, "sh", str(scratch)]
-    sys.argv = ["windowed-gate.py", "--features", "x", "--log-dir", str(log_dir), "--unit", UNIT, "--tree", tree]
+    gate.nextest_args = lambda reuse, filt: ["sh", "-c", FAIL_ONCE, "sh", str(scratch), str(REPO / test_cwd)]
+    given = os.path.relpath(log_dir) if relative else str(log_dir)
+    sys.argv = ["windowed-gate.py", "--features", "x", "--log-dir", given, "--unit", UNIT, "--tree", tree]
     saved = os.environ.pop("BASE", None)
     if base is not None:
         os.environ["BASE"] = base
@@ -85,11 +91,11 @@ def classified(log):
     return r.returncode, [line for line in r.stdout.splitlines() if not line.startswith(("BASE: ", "TREE: "))]
 
 
-def every_log_has_the_run_header(base, want_base, tree, gate_path=GATE):
+def every_log_has_the_run_header(base, want_base, tree, gate_path=GATE, shape=JUSTFILE_SHAPE):
     with tempfile.TemporaryDirectory() as d:
         log_dir, scratch = Path(d) / "logs", Path(d) / "scratch"
         scratch.mkdir()
-        run_gate(log_dir, scratch, base, tree, gate_path)
+        run_gate(log_dir, scratch, base, tree, gate_path, shape)
         logs = sorted(log_dir.glob("*.log"))
         assert [p.name for p in logs] == [f"{UNIT}.log", f"{UNIT}.rerun.log"], logs
         for log in logs:
@@ -116,7 +122,8 @@ def only_this_runs_logs_stay(tree):
         (log_dir / "notes.txt").write_text("not a log of the gate\n")
         run_gate(log_dir, scratch, BASE, tree)
         names = sorted(p.name for p in log_dir.iterdir())
-        assert names == ["holon-gpui.classified", "holon-gpui.log", "holon-gpui.rerun.log", "notes.txt"], names
+        assert names == ["holon-gpui.classified", "holon-gpui.log", "holon-gpui.rerun.log", "notes.txt",
+                         "watchdog-records.tsv"], names
 
 
 def in_a_foreign_repo(base, want_base, tree):
@@ -166,11 +173,14 @@ def main():
     for _ in range(int(os.environ.get("CASES", 6))):
         base = rng.choice([None, hex40(rng)])
         draws.append((base, base or "(unset)", hex40(rng)))
-    for base, want_base, tree in draws:
-        every_log_has_the_run_header(base, want_base, tree)
+    shapes = [JUSTFILE_SHAPE, (False, ".")]
+    shapes += [(rng.random() < 0.5, rng.choice([".", "frontends/gpui", "scripts", "/"])) for _ in draws[2:]]
+    for (base, want_base, tree), shape in zip(draws, shapes):
+        every_log_has_the_run_header(base, want_base, tree, shape=shape)
         with_a_failing_jj(base, want_base, tree)
     print("[windowed-gate logs] every per-unit and rerun log starts with the BASE/TREE/STARTED header, TREE the --tree id, "
-          "BASE `(unset)` when unset, with a failing jj on PATH: PASS")
+          "BASE `(unset)` when unset, with a failing jj on PATH, and a test process appends its arm record from any "
+          "cwd under a relative or absolute --log-dir: PASS")
     for base, want_base, tree in draws[:3]:
         in_a_foreign_repo(base, want_base, tree)
     print("[windowed-gate logs] a gate copy inside a jj repo whose @ differs still names the --tree id: PASS")

@@ -1,12 +1,14 @@
-//! The hang watchdog of the holon-gpui test binaries. Nextest runs each test in
-//! its own process, so one arm per process bounds every test of the binary by
-//! the clock, whatever it waits on: a test that outlives its budget aborts with
-//! a `HANG WATCHDOG:` line that names it, before the nextest cap kills it with
-//! a bare TIMEOUT.
+//! The hang watchdog of the holon-gpui test processes. Nextest runs each test
+//! in its own process, so one arm per process bounds every test of the binary
+//! by the clock, whatever it waits on: a test that outlives its budget aborts
+//! with a `HANG WATCHDOG:` line that names it, before the nextest cap kills it
+//! with a bare TIMEOUT.
 //!
-//! `main.rs` arms it from a `#[ctor]`; each `harness = false` target arms it as
-//! the first statement of its own `main`. scripts/check-windowed-deadlines.py
-//! holds both, and holds every budget below the nextest cap of its tests.
+//! The lib tests (`src/lib.rs`, `#[cfg(test)]`) and `tests/main.rs` arm it from
+//! a `#[ctor]`; each `harness = false` target arms it as the first statement of
+//! its own `main`. Each arm appends a record to `$HOLON_WATCHDOG_RECORD`, and
+//! scripts/windowed-gate.py fails every test that ran without one, and every
+//! budget that is not below the cap nextest gives its test.
 
 #![allow(dead_code)] // each binary reads a different subset
 
@@ -17,12 +19,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+/// The budget of every test that no other row names.
+pub const DEFAULT_BUDGET: u64 = 105;
+
 /// `(nextest binary id or "*", test-name prefix or "*", budget s)`: the first
 /// row that matches a test sets its budget. The one place that sets a budget.
 pub const BUDGETS: &[(&str, &str, u64)] = &[
     ("holon-gpui::main", "watchdog_probe::", 5),
     ("holon-gpui::main", "gpui_composed_windowed_loop::", 570),
-    ("*", "*", 105),
+    ("*", "*", DEFAULT_BUDGET),
 ];
 
 /// What the last harness wait waited for. The watchdog only `try_lock`s it, so
@@ -73,6 +78,7 @@ pub fn arm() {
         .expect("nextest sets NEXTEST_BINARY_ID in every process-per-test process");
     let test = test_name();
     let budget = budget(&binary, &test);
+    let record = format!("{binary}\t{test}\t{budget}\n");
     let started = Instant::now();
     std::thread::Builder::new()
         .name("hang-watchdog".to_string())
@@ -96,4 +102,15 @@ pub fn arm() {
             std::process::abort();
         })
         .expect("spawn the hang watchdog thread");
+    if let Some(path) = std::env::var_os("HOLON_WATCHDOG_RECORD") {
+        // One append write per process: the gate runs several units at once.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(record.as_bytes()))
+            .unwrap_or_else(|e| {
+                panic!("HANG WATCHDOG: cannot append the arm record to {path:?}: {e}")
+            });
+    }
 }

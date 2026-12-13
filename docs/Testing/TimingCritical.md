@@ -95,15 +95,20 @@ state its write must reach instead:
   `pbt_harness/settle.rs` builds one (its `new` and field are private), as a
   const below the watchdog's default budget, and a test can only shorten it
   (`HANG_DEADLINE.at_most(..)`), so a hung wait fails with its own report.
+  The compiler refuses a const at or over the watchdog's default budget.
   Every other hang ends by the hang watchdog (`tests/support/watchdog.rs`):
-  each holon-gpui test process arms it (a `#[ctor]` in `main.rs`, the first
-  statement of each `harness = false` `main`), and past the budget of its row
-  in the `BUDGETS` table (binary id, test prefix, seconds; below the nextest cap
-  of that binary and prefix) it aborts the process with `HANG WATCHDOG: <test>
-  exceeded <budget> s` and the last harness step that the waits record. The
-  table is the only place that sets a budget; `scripts/check-windowed-deadlines.py`
-  holds every target armed and every row below its cap. Outside nextest's
-  process-per-test it does not arm and says so in one line.
+  each holon-gpui test process arms it (a `#[ctor]` in the lib under
+  `#[cfg(test)]` and in `tests/main.rs`, the first statement of each
+  `harness = false` `main`), and past the budget of its row in the `BUDGETS`
+  table (binary id, test prefix, seconds) it aborts the process with
+  `HANG WATCHDOG: <test> exceeded <budget> s` and the last harness step that the
+  waits record. The table is the only place that sets a budget. Each arm
+  appends a record (binary id, test, budget) to `$HOLON_WATCHDOG_RECORD`;
+  `scripts/windowed-gate.py` fails every test that ran without one, every
+  budget that is not 10 s below the cap nextest gives that test (it reads
+  .config/nextest.toml and asks `cargo nextest list` which tests each cap
+  filter matches), and every nextest TIMEOUT of a holon-gpui test. Outside
+  nextest's process-per-test the watchdog does not arm and says so in one line.
 - A deadline only detects a hang, and it fails loud with the last value it
   observed (`WaitHung`). A raised cap, more headroom or a longer sleep does not
   fix a red deadline: cut the work per case, or wait on the event that names

@@ -8,6 +8,17 @@
 
 #![recursion_limit = "1024"]
 
+#[cfg(test)]
+#[path = "../tests/support/watchdog.rs"]
+mod watchdog;
+
+/// Arms the hang watchdog before libtest runs this process's one test.
+#[cfg(test)]
+#[ctor::ctor]
+fn arm_hang_watchdog() {
+    watchdog::arm();
+}
+
 pub mod boot_error_view;
 pub mod breadcrumb;
 #[cfg(feature = "pbt")]

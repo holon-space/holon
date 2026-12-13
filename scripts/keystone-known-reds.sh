@@ -301,6 +301,8 @@ for log in "$@"; do
     # can read it beside that instance's panics. Otherwise its status line is the signature, under nextest's long label
     # (`TMT` reads as `TIMEOUT`), followed by the first `Error: ` line of its
     # output when it returned one, so two root causes stay two signatures.
+    # A signal-6 abort whose own output has `HANG WATCHDOG: <its test> exceeded <N> s`
+    # is `WATCHDOG: <binary id> <test>`: the watchdog ended it, not a crash.
     # Labels are nextest-runner's reporter/displayer/imp.rs `status_str` /
     # `short_status_str`; a label outside that set stops the run (exit 3).
     #
@@ -583,6 +585,11 @@ for log in "$@"; do
             else if (OWNER != "" && /^ *Error: / && !(OWNER in error_of)) {
                 error_of[OWNER] = $0; sub(/^ +/, "", error_of[OWNER])
             }
+            # The watchdog line of the test whose output this is: an abort it explains gets its own label.
+            if (OWNER != "" && match($0, /HANG WATCHDOG: [^ ]+ exceeded [0-9]+ s/)) {
+                watchdog = substr($0, RSTART + 15, RLENGTH - 15); sub(/ exceeded [0-9]+ s$/, "", watchdog)
+                watchdog_of[OWNER SUBSEP watchdog] = 1
+            }
             next
         }
         parse_status($0) {
@@ -594,6 +601,7 @@ for log in "$@"; do
             if ((inst in passed) && !(inst in flaky_failed)) next
             if (LABEL ~ /^TRY [0-9]+ / && try_of(LABEL) != last_try[inst]) next
             if (FAIL_LABEL == "TIMEOUT") emit(FAIL_LABEL ": " UNIT, inst)
+            else if (FAIL_LABEL ~ /^(SIGABRT|ABORT SIG 6)$/ && ((inst SUBSEP substr(UNIT, index(UNIT, " ") + 1)) in watchdog_of)) emit("WATCHDOG: " UNIT, inst)
             else if (FAIL_LABEL !~ /^(FAIL|FAIL \+ LEAK|FLKY-FL)$/) emit(FAIL_LABEL ": " UNIT)
             else if (!has_real_panic(inst)) emit(FAIL_LABEL ": " UNIT ((inst in error_of) ? ": " error_of[inst] : ""))
             next
@@ -933,6 +941,11 @@ for log in "$@"; do
                     if (SIG in timeout_novel) next
                     timeout_novel[SIG] = 1
                 }
+            }
+            # Carries its instance for the test scope of a row; one line per signature, as a novel TIMEOUT.
+            if (LOC == "nextest" && INST != "" && index(SIG, "WATCHDOG: ") == 1) {
+                if (SIG in watchdog_seen) next
+                watchdog_seen[SIG] = 1
             }
             if (!timeout_of) line_no++
             replay_case = ""; declared_row = ""

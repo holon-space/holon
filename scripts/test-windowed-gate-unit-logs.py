@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Properties of scripts/windowed-gate.py over drawn unit verdicts and `--unit` selections:
-- the `unit-log:` lines: one per log of every unit it leaves RED or HUNG (first run and rerun), each with the hash
+- the `unit-log:` lines: one per log of every unit it leaves RED or HUNG (first run and rerun, when there was one;
+  a unit whose test ran without its arm record is RED), each with the hash
   `shasum -a 256` gives for that file, and none for any other unit;
 - the failed ids in $GATE_IDS_FILE: one `failed <unit>` per unit left RED, and none at all when a unit is left HUNG;
 - `--unit` runs exactly the units it names;
@@ -8,7 +9,8 @@
   names it; a $FLOW_JOB_CORES that is not a positive integer stops it with the name and the value.
 
 Run: `python3 scripts/test-windowed-gate-unit-logs.py` (CASES=<n>, SEED=<s>). The fixed examples run first.
-main() runs with the cargo calls and the ledger replaced: each unit's run writes a log and returns its drawn verdict.
+main() runs with the cargo calls and the ledger replaced: each unit's run writes a log and, unless the plan draws it
+unarmed, the arm record of its one test, and returns its drawn verdict.
 """
 import contextlib
 import importlib.util
@@ -36,17 +38,21 @@ def load_gate():
 
 
 def run_gate(plan, log_dir, selected=(), ids_file=None, argv=(), tree=TREE):
-    """Runs main() over `plan` ({unit: (first verdict, rerun verdict)}) with `--unit` per unit of `selected`;
+    """Runs main() over `plan` ({unit: (first verdict, rerun verdict[, armed])}) with `--unit` per unit of `selected`;
     returns (exit, stdout, the units it ran)."""
     gate = load_gate()
     ran = set()
     gate.build = lambda features, d: []
-    gate.inventory = lambda reuse: [(unit, f"binary_id(={unit})", 1) for unit in sorted(plan)]
+    gate.inventory = lambda reuse: [(unit, f"binary_id(={unit})", ((unit, "t"),)) for unit in sorted(plan)]
+    gate.test_caps = lambda reuse, tests: {t: 120 for t in tests}
     gate.record_and_report = lambda results: None
 
     def run_one(unit, filt, tests, reuse, d, timeout, suffix=""):
         log = d / (unit.replace("::", "__").replace(" ", "__") + suffix + ".log")
         log.write_text(f"{unit}{suffix}: {random.random()}\n")
+        if armed(plan[unit]):
+            with open(os.environ["HOLON_WATCHDOG_RECORD"], "a") as fh:
+                fh.write(f"{unit}\tt\t105\n")
         verdict = plan[unit][1 if suffix else 0]
         ran.add(unit)
         return {"binary": unit, "filter": filt, "tests": tests, "wall": 0.0, "verdict": verdict, "log": log,
@@ -64,6 +70,20 @@ def run_gate(plan, log_dir, selected=(), ids_file=None, argv=(), tree=TREE):
     return code, out.getvalue() + err.getvalue(), ran
 
 
+def armed(entry):
+    return entry[2] if len(entry) > 2 else True
+
+
+def settled(entry):
+    """The unit's verdict after the gate's rerun and its watchdog proof, and whether it was re-run."""
+    first, rerun = entry[:2]
+    rerun_ran = first in ("RED", "HUNG")
+    verdict = rerun if rerun_ran else first
+    if verdict != "HUNG" and not armed(entry):
+        verdict = "RED"
+    return verdict, rerun_ran
+
+
 def shasum(path):
     return subprocess.run(["shasum", "-a", "256", str(path)], check=True, capture_output=True,
                           text=True).stdout.split()[0]
@@ -76,15 +96,15 @@ def check(name, plan, selected=()):
         code, out, ran = run_gate(plan, log_dir, selected, ids_file)
         assert ran == set(selected or plan), (name, selected, ran)
         plan = {u: v for u, v in plan.items() if u in ran}
-        bad = {u for u, (first, rerun) in plan.items() if first in ("RED", "HUNG") and rerun in ("RED", "HUNG")}
+        bad = {u for u, e in plan.items() if settled(e)[0] in ("RED", "HUNG")}
         stem = {u: str(log_dir / u.replace("::", "__").replace(" ", "__")) for u in plan}
-        want = {(u, f"{stem[u]}{suffix}.log") for u in bad for suffix in ("", ".rerun")}
+        want = {(u, f"{stem[u]}{suffix}.log") for u in bad for suffix in ("", ".rerun")[:1 + settled(plan[u])[1]]}
         lines = [m.groups() for line in out.splitlines() if (m := UNIT_LOG.fullmatch(line))]
         assert {(u, p) for u, p, _ in lines} == want and len(lines) == len(want), (name, plan, lines, want)
         for u, p, sha in lines:
             assert sha == shasum(p), (name, u, p, sha)
         assert code == (1 if bad else 0), (name, plan, code)
-        hung = any(plan[u][1] == "HUNG" for u in bad)
+        hung = any(settled(plan[u])[0] == "HUNG" for u in bad)
         want_ids = set() if hung else {f"failed {u}" for u in bad}
         got_ids = ids_file.read_text().splitlines()
         assert set(got_ids) == want_ids and len(got_ids) == len(want_ids), (name, plan, got_ids, want_ids)
@@ -144,6 +164,10 @@ FIXED = {
     "a green run": {"holon-gpui::main a_windowed": ("PASS", "PASS"), "holon-gpui::replay": ("KNOWN-RED", "PASS")},
     "a hung unit and a flaky one": {"holon-gpui::main a_windowed": ("HUNG", "HUNG"), "holon-gpui": ("RED", "PASS")},
     "a red unit beside a hung one": {"holon-gpui::main a_windowed": ("RED", "HUNG"), "holon-gpui": ("RED", "RED")},
+    # d5-mutation.log:552 (round 4): a passing unit whose test ran unarmed, never re-run, crashed the unit-log lines.
+    "a passing unit that ran unarmed": {"holon-gpui": ("PASS", "PASS", False),
+                                        "holon-gpui::main a_windowed": ("PASS", "PASS")},
+    "a hung unit that ran unarmed": {"holon-gpui": ("HUNG", "HUNG", False)},
 }
 
 
@@ -173,7 +197,7 @@ def main():
     for case in range(cases):
         units = rng.sample(["holon-gpui", "holon-gpui::replay", *(f"holon-gpui::main m{i}_windowed" for i in range(5))],
                            rng.randint(1, 6))
-        plan = {u: (rng.choice(FIRST), rng.choice(RERUN)) for u in units}
+        plan = {u: (rng.choice(FIRST), rng.choice(RERUN), rng.random() < 0.8) for u in units}
         selected = rng.sample(units, rng.randint(1, len(units))) if rng.random() < 0.5 else []
         reds += bool(check(f"case {case}", plan, selected))
     assert 0 < reds < cases, f"{reds} of {cases} drawn runs left a unit RED or HUNG"

@@ -59,6 +59,9 @@ FAIL_LABELS = {
 BODY_FAILED = {"FAIL", "FAIL + LEAK", "FL+LK"}
 BODY_OK = set(PASS_LABELS) | {"LKFAIL", "LEAK-FAIL"}
 SERIAL_MARKER = "warning: ignoring --test-threads because --no-capture is specified"
+# The labels of a signal-6 abort; with the aborted test's own watchdog line the classifier labels it WATCHDOG.
+SIGNAL_6 = {"SIGABRT", "ABORT SIG 6"}
+NOT_ARMED = "not armed"
 FOREIGN = [
     "Applying transition 4/4: ()",
     "",
@@ -112,6 +115,11 @@ class Test:
     status: str  # a nextest label, or libtest `ok` / `FAILED`
     should_panic: bool
     panics: list
+    # The test a `HANG WATCHDOG: <test> exceeded <N> s` line of its output names, NOT_ARMED for the line of an
+    # unarmed process, or "" for no watchdog line.
+    watchdog: str = ""
+    # Other output of the test between its panics and its watchdog line.
+    before_watchdog: list = field(default_factory=list)
 
 
 @dataclass
@@ -143,6 +151,8 @@ class Rendered:
     restated: list = field(default_factory=list)
     # How often each split of DRAWN was drawn.
     drawn: Counter = field(default_factory=Counter)
+    # (scope, the test it names, or NOT_ARMED) of each watchdog line.
+    watchdogs: list = field(default_factory=list)
 
     @property
     def text(self):
@@ -226,11 +236,17 @@ def draw_test(rng, used, shape, name=None):
             panics.insert(rng.randrange(len(panics) + 1), Panic("collateral", rng.choice([name, WORKER]), *rng.choice(COLLATERAL)))
     if status in ("TMT", "TIMEOUT") and rng.random() < 0.7:
         panics = draw_shrink(rng, used, name)
+    watchdog, before = "", []
+    if shape != "libtest" and rng.random() < 0.35:
+        watchdog = rng.choice([name, name, name, f"{name}_2", name.split("::")[0], NOT_ARMED])
+        before = rng.choice([[], [], ["[sync] retry 3"], ["Applying transition 4/4: ()", ""]])
+        if watchdog != NOT_ARMED and rng.random() < 0.6:
+            status = rng.choice(["SIGABRT", "ABORT SIG 6"])
     # shortcut: a libtest test fails here only by a novel panic of its own; a failure
     # without one reads as "no signature", which a printed known red masks. Draw it once the classifier attributes libtest failures.
     if status == "FAILED" and not any(p.kind == "novel" and p.thread == name for p in panics):
         panics.append(Panic("novel", name, f"crates/{word(rng, used)}/tests/{word(rng, used)}.rs:1:1", "novel defect " + word(rng, used)))
-    return Test(name, status, should_panic, panics)
+    return Test(name, status, should_panic, panics, watchdog, before)
 
 
 def draw(rng):
@@ -262,6 +278,10 @@ def draw(rng):
             tests[1] = draw_test(rng, used, shape, glued)
             for t in tests[:2]:
                 t.panics.append(draw_panic(rng, used, t.name))
+        for t in tests:
+            others = [o.name for o in tests if o is not t]
+            if t.watchdog not in ("", NOT_ARMED, t.name) and others and rng.random() < 0.5:
+                t.watchdog = rng.choice(others)
         runs.append(Run(shape, binary, tests))
     # Only a run with a later one may be cut: a log that ends cut off states no
     # outcome, which the classifier reports as no verdict (exit 3).
@@ -328,6 +348,9 @@ DRAWN = [
     "punctuation glued before a closed name", "two heads opened on one line", "a chunk between a head and its message",
     "a panic head right after a head", "a verdict line glued behind an open head", "a head opened after two heads were open",
     "a split head of a thread whose name starts with a test's name", "a split head of a thread whose name ends with a test's name",
+    "a signal-6 abort with its own watchdog line", "a signal-6 abort whose watchdog line names another test",
+    "a signal-6 abort without a watchdog line", "a signal-6 abort with a not-armed watchdog line", "a watchdog line in a test that passed",
+    "other output between a test's panics and its watchdog line",
 ]
 
 
@@ -532,6 +555,10 @@ def body(t, cut=False):
     """The libtest lines a nextest test prints: (line, or None for the lines of panic, panic or None, whether another thread may follow it)."""
     lines = [("", None, True), ("running 1 test", None, True)]
     lines += [(None, p, True) for p in t.panics]
+    if t.watchdog:
+        lines += [(line, None, True) for line in t.before_watchdog]
+        lines.append((watchdog_line(t.watchdog), None, True))
+        lines.append(("HANG WATCHDOG: no thread backtraces taken (std reads no other thread's stack)", None, True))
     if cut:
         pass
     elif t.status in BODY_OK:
@@ -541,6 +568,12 @@ def body(t, cut=False):
         lines.append((verdict_line(t, "FAILED"), None, False))
         lines += [(line, None, False) for line in ["", *result_lines(0, [t.name])]]
     return lines
+
+
+def watchdog_line(named):
+    if named == NOT_ARMED:
+        return "HANG WATCHDOG: not armed (not under nextest process-per-test)"
+    return f"HANG WATCHDOG: {named} exceeded 105 s (elapsed 105 s); last harness step: none recorded"
 
 
 def status_line(label, i, n, unit):
@@ -558,6 +591,8 @@ def render_body(t, scope, rng, interleave, out, indent="", cut=False, proven=Fal
             add_panic(out, scope, p.thread, p, t.name, not cut and t.status in BODY_OK, as_stated)
         else:
             out.lines.append(indent + line if line else "")
+            if line == watchdog_line(t.watchdog):
+                out.watchdogs.append((scope, t.watchdog))
         if interleave and not indent and open_ and rng.random() < 0.3:
             foreign(rng, out)
     if proven:
@@ -587,7 +622,7 @@ def render_nextest(run, index, rng, interleave, out):
                 return
         out.lines.append(status_line(t.status, i, n, unit))
         out.statuses.append((("inst", index, unit), t.status))
-        if run.shape == "captured" and (t.panics or t.should_panic):
+        if run.shape == "captured" and (t.panics or t.should_panic or t.watchdog):
             out.lines.append("  stderr ───")
             render_body(t, ("inst", index, unit), rng, interleave, out, indent="    ", proven=True)
     failing = [(i, t, unit) for i, (t, unit) in enumerate(zip(run.tests, units), 1) if t.status in FAIL_LABELS]
@@ -606,7 +641,27 @@ def render(runs, rng, interleave):
             render_libtest(run, index, rng, interleave, out)
         else:
             render_nextest(run, index, rng, interleave, out)
+            for t in run.tests:
+                out.drawn["a watchdog line in a test that passed"] += bool(t.watchdog) and t.status in PASS_LABELS
+                out.drawn["other output between a test's panics and its watchdog line"] += bool(t.watchdog and t.before_watchdog)
+    for inst, label in out.statuses:
+        if FAIL_LABELS.get(label) not in SIGNAL_6:
+            continue
+        named = [n for scope, n in out.watchdogs if scope == inst]
+        if own_watchdog(inst, out.watchdogs):
+            out.drawn["a signal-6 abort with its own watchdog line"] += 1
+        elif NOT_ARMED in named:
+            out.drawn["a signal-6 abort with a not-armed watchdog line"] += 1
+        elif named:
+            out.drawn["a signal-6 abort whose watchdog line names another test"] += 1
+        else:
+            out.drawn["a signal-6 abort without a watchdog line"] += 1
     return out
+
+
+def own_watchdog(inst, watchdogs):
+    """Whether the output of `inst` has a watchdog line that names its own test."""
+    return (inst, inst[2].split(" ", 1)[1]) in watchdogs
 
 
 def timeout_row(inst, proven):
@@ -631,7 +686,8 @@ def verdict(r):
     libtest run that completed. Every other panic is printed, except an
     injected one. A failing status is a signature
     unless its label is FAIL / FAIL + LEAK and its owner printed a panic or an
-    injected one, or TIMEOUT and `timeout_row` attributes it.
+    injected one, or TIMEOUT and `timeout_row` attributes it. A signal-6 abort
+    whose own output names its test in a watchdog line is labelled WATCHDOG.
 
     A collateral panic is collateral, not novel, only when the text proves its
     owner and that test instance printed a row panic and no novel one.
@@ -659,6 +715,8 @@ def verdict(r):
         if long == "TIMEOUT" and timeout_row(inst, [(scope, p, d) for (scope, p, proven), d in zip(kept_flags, demoted) if proven]):
             sites["nextest"] += 1
             continue
+        if long in SIGNAL_6 and own_watchdog(inst, r.watchdogs):
+            long = "WATCHDOG"
         if long and not (long in ("FAIL", "FAIL + LEAK") and inst in owners) and f"{long}: {inst[2]}" not in listed:
             listed[f"{long}: {inst[2]}"] = 1
             sites["nextest"] += 1
@@ -1318,6 +1376,33 @@ def timeout_log(unit, panics, *others):
     return render([run], random.Random(0), interleave=False).text
 
 
+PHONE_WIDTH = ("holon-gpui::main", "phone_width_outline_windowed::long_block_text_wraps_inside_the_row")
+
+
+def watchdog_log(status, watchdog):
+    """A captured run of the `phone-width-wrap-timeout-under-load` row's test ending `status` with watchdog line `watchdog`."""
+    binary, name = PHONE_WIDTH
+    run = Run("captured", binary, [Test(name, status, False, [], watchdog, ["[sync] retry 3"])])
+    return render([run], random.Random(0), interleave=False).text
+
+
+def watchdog_examples():
+    """The phone-width row on each shape of a watchdog abort that a windowed gate run wrote."""
+    unit = " ".join(PHONE_WIDTH)
+    known = r"^PRIMARY: \[known-red:phone-width-wrap-timeout-under-load\] .* @ nextest: WATCHDOG: " + re.escape(unit) + "$"
+    return [
+        ("watchdog-abort-of-a-row-test", watchdog_log("SIGABRT", PHONE_WIDTH[1]), 0, known),
+        ("watchdog-abort-sig-6-of-a-row-test", watchdog_log("ABORT SIG 6", PHONE_WIDTH[1]), 0, known),
+        ("watchdog-line-of-another-test", watchdog_log("SIGABRT", PHONE_WIDTH[1] + "_2"), 1,
+         r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
+        ("watchdog-not-armed", watchdog_log("SIGABRT", NOT_ARMED), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
+        ("abort-without-watchdog-line", watchdog_log("SIGABRT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
+        ("watchdog-line-under-a-segv", watchdog_log("SIGSEGV", PHONE_WIDTH[1]), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGSEGV: " + re.escape(unit) + "$"),
+        # A TIMEOUT of a holon-gpui test means the watchdog did not end it: the row no longer accepts it.
+        ("timeout-of-a-watchdog-row-test", watchdog_log("TIMEOUT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: TIMEOUT: " + re.escape(unit) + "$"),
+    ]
+
+
 def timeout_examples():
     cycle, shrink = (CYCLE_SITE, CYCLE_MSG), (SHRINK_SITE, SHRINK_MSG)
     row, known, novel = (ROW_SITE, ROW_MSG), (KNOWN_SITE, KNOWN_MSG), ("crates/x/tests/y.rs:1:1", "novel defect zzz")
@@ -1513,7 +1598,7 @@ error: test run failed
             "test a::case_b ... ok", status_line("PASS", 1, 1, "holon-x::main a::case_b"),
             "     Summary [   1.000s] 1 test run: 1 passed, 0 skipped",
         ]) + "\n", 1, r"^ *1 FAIL [+] LEAK: holon-x::main a::case_b$"),
-    ] + timeout_examples()
+    ] + timeout_examples() + watchdog_examples()
 
 
 TWIN_PATTERN = "^twin defect [a-z ]+$"

@@ -25,7 +25,7 @@ use holon_gpui::geometry::BoundsRegistry;
 
 /// The one place that builds a [`HangDeadline`]: its field and `new` are
 /// private to this module, so every deadline is one of these consts or shrunk
-/// from one by `at_most`. scripts/check-windowed-deadlines.py holds each const
+/// from one by `at_most`. `new` refuses at compile time a const that is not
 /// below the default budget of the hang watchdog (support/watchdog.rs), so a
 /// wait fails with its own report before the watchdog aborts the test.
 mod hang_deadline {
@@ -41,6 +41,10 @@ mod hang_deadline {
 
     impl HangDeadline {
         const fn new(duration: Duration) -> Self {
+            assert!(
+                duration.as_secs() < crate::watchdog::DEFAULT_BUDGET,
+                "a HangDeadline must end before the watchdog's default budget"
+            );
             Self { duration }
         }
 

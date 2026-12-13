@@ -259,6 +259,7 @@ frontends/mcp/src/tools.rs	liveness	std::time::Instant::now() < deadline,
 frontends/mcp/src/tools.rs	timing	holon_api::duration_budget::DurationBudget::small(
 frontends/gpui/tests/mcp_write_repaints_windowed.rs	lower-bound	elapsed >= CLICK_BOUNDS_TIMEOUT,
 frontends/gpui/tests/mcp_write_repaints_windowed.rs	harness	elapsed < CLICK_BOUNDS_TIMEOUT * 2,
+frontends/gpui/tests/pbt_harness/settle.rs	harness	duration.as_secs() < crate::watchdog::DEFAULT_BUDGET,
 frontends/mcp/tests/describe_ui_deferred.rs	timing	holon_api::duration_budget::DurationBudget::small(
 frontends/mcp/tests/http_bind_refuses_non_loopback.rs	liveness	if Instant::now() > deadline {
 frontends/mcp/tests/sigterm_shuts_the_session_down.rs	liveness	Instant::now() < deadline,
