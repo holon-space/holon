@@ -10,6 +10,7 @@ import os
 import json
 import random
 import shutil
+import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -321,7 +322,9 @@ def examples(m):
     repo_tracks = m.parse_tracks((SCRIPT.parent / "gate-integrate.sh").read_text())
     names = [s for t in repo_tracks for s in t]
     m.check_layout(repo_tracks, names)
-    assert len(repo_tracks) == 3 and len(names) == 17, repo_tracks
+    declared = subprocess.run(["bash", str(SCRIPT.parent / "gate-integrate.sh"), "--steps"], check=True,
+                              stdout=subprocess.PIPE, text=True).stdout.split()
+    assert len(repo_tracks) == 3 and declared == PRE + names, (repo_tracks, declared)
     runs = [m_run(True, list(w)) for w in FOURTEEN]
     v = m.measured_verdict(runs, m.BOUND_S, m.RUNS)
     assert v == {"verdict": "over", "p80": [1557, 1401, 709], "runs": 10}, v

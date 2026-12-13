@@ -1131,8 +1131,9 @@ def gate_full_problems(root, meta):
 
 
 def gate_crate_problems(root, meta):
-    """For a source change in each workspace crate: every gate step whose crates the change reaches is selected, the
-    extra nextest filter names exactly the crate and its dependents, and no step outside them runs."""
+    """For a source change in each workspace crate: every gate step whose crates the change reaches or whose path-table
+    prefix covers the change is selected, the extra nextest filter names exactly the crate and its dependents, and no
+    step outside them runs."""
     dirs, _ = workspace_graph(meta)
     dependents = dependents_oracle(meta)
     timing = timing_packages(root, meta)
@@ -1147,13 +1148,12 @@ def gate_crate_problems(root, meta):
         want |= {"windowed-gate"} if "holon-gpui" in reached else set()
         want |= {"check-frontend-wasm"} if "holon-frontend" in reached else set()
         want |= {step for step, d in NON_MEMBER_STEPS.items() if {dirs[n] for n in reached} & path_deps(root, d)}
+        path = f"{dirs[crate]}/src/gate_probe.rs"
+        want |= set(covering_recipes(path, path_recipes(root)))
         timed = bool(reached & timing)
         want = (want | (set(TIMING_STEPS) if timed else set())) & names
-        path = f"{dirs[crate]}/src/gate_probe.rs"
         got = {step: args for step, _, args in quiet_gate_selection(root, meta, "integrate", [path])}
-        # A path-table row adds a step for one crate's paths; the rows' own check is golden_problems.
-        extra = set(got) - want - {r for r in path_recipes(root).values() if r in got and str(dirs[crate]) in
-                                   " ".join(k for k, v in path_recipes(root).items() if v == r)}
+        extra = set(got) - want
         if want - set(got) or extra:
             found.append(f"{path}: integrate misses {sorted(want - set(got))}, adds {sorted(extra)}")
         filt = " | ".join(f"package({n})" for n in sorted(reached - excluded)) or None

@@ -50,7 +50,7 @@ set -euo pipefail
 TRACKS=(
   "13:hand-authored 17:timing-gate-build 7:gate-arch 14:projector-lag-lock 5:check-dioxus-web-wasm 6:check-worker-wasm 8:arch-validate 9:featuremap 18:guests-verify"
   "19:extra-nextest 15:windowed-gate"
-  "11:keystone-smoke 3:check-release-shape 4:check-frontend-wasm 12:loro-suite 10:analyze-arch 22:keystone-tour"
+  "11:keystone-smoke 3:check-release-shape 4:check-frontend-wasm 12:loro-suite 10:analyze-arch 22:keystone-tour 24:test-blit-linuxfb-armv7"
 )
 QUIET_TRACK=1
 read -ra STEPS <<<"${TRACKS[*]}"
