@@ -402,8 +402,8 @@ fn journals_multi_section_engages_all_three_invariants(cx: &mut TestAppContext) 
     let r_occl_list = rt.block_on(InvWheelOcclusionRouting.check(&(), &sut2));
 
     // Drive a real wheel over the FOOTER (occluded) — internal scroll only.
-    let ftop_now = footer_top(&post_list);
-    let footer_pos = gpui::point(px(220.0), px(ftop_now + 30.0));
+    let ftop_before = footer_top(&post_list);
+    let footer_pos = gpui::point(px(220.0), px(ftop_before + 30.0));
     let outer_before_footer = y_of(&post_list, outer_id);
     let footer_row_before = y_of(&post_list, "block:frow-0");
     support::simulate_wheel_at(vcx, footer_pos, px(60.0));
@@ -412,7 +412,7 @@ fn journals_multi_section_engages_all_three_invariants(cx: &mut TestAppContext) 
     let obs_footer = sa::WheelObservation {
         over_footer: true,
         delta_y: 60.0,
-        footer_top_before: ftop_now,
+        footer_top_before: ftop_before,
         footer_top_after: footer_top(&post_footer),
         outer_offset_before: outer_before_footer,
         outer_offset_after: y_of(&post_footer, outer_id),

@@ -316,7 +316,7 @@ impl Pump for ScriptedWindow {
     }
 
     /// Arrivals come one per pump, so the next pump is the next change.
-    fn park(&self, _: Duration) {}
+    fn park(&self, _: HangDeadline) {}
 
     fn run_until_parked(&self, go_on: &mut dyn FnMut() -> bool) -> bool {
         if !self.run_relay(go_on) {
@@ -1100,7 +1100,7 @@ mod driver_hop {
             Pump::force_frame(self.app, go_on)
         }
 
-        fn park(&self, deadline: Duration) {
+        fn park(&self, deadline: HangDeadline) {
             Pump::park(self.app, deadline)
         }
     }
@@ -1875,11 +1875,8 @@ mod waits_at_rest {
             true
         }
 
-        fn park(&self, deadline: Duration) {
-            assert!(
-                deadline <= Duration::from_secs(60),
-                "a park of {deadline:?} outlives the nextest cap"
-            );
+        fn park(&self, deadline: HangDeadline) {
+            let deadline = deadline.duration();
             self.parks.fetch_add(1, Ordering::Relaxed);
             let start = std::time::Instant::now();
             std::thread::park_timeout(deadline);

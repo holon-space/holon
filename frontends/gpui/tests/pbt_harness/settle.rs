@@ -13,6 +13,7 @@ use gpui::BackgroundExecutor;
 use gpui::EntityId;
 use gpui::HeadlessAppContext;
 use gpui::TestAppContext;
+pub use hang_deadline::*;
 use holon_api::Clock;
 use holon_api::EntityUri;
 use holon_api::SystemClock;
@@ -22,35 +23,60 @@ use holon_frontend::render_epoch::RenderEpoch;
 use holon_frontend::render_epoch::UiWatermark;
 use holon_gpui::geometry::BoundsRegistry;
 
-/// How long a harness wait may run before it fails with a report of what it
-/// still waits for. Only the harness builds one, as a const below the smallest
-/// nextest cap of holon-gpui (scripts/check-windowed-deadlines.py), so a hung
-/// windowed test ends with that report, never with a bare runner timeout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct HangDeadline {
-    duration: Duration,
-}
+/// The one place that builds a [`HangDeadline`]: its field and `new` are
+/// private to this module, so every deadline is one of these consts or shrunk
+/// from one by `at_most`. scripts/check-windowed-deadlines.py holds the module
+/// to these items and each const below the smallest nextest cap of holon-gpui.
+mod hang_deadline {
+    use std::time::Duration;
 
-impl HangDeadline {
-    pub(in crate::pbt_harness) const fn new(duration: Duration) -> Self {
-        Self { duration }
+    /// How long a harness wait may run before it fails with a report of what
+    /// it still waits for, so a hung windowed test ends with that report,
+    /// never with a bare runner timeout.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct HangDeadline {
+        duration: Duration,
     }
 
-    /// This deadline, or `duration` when that is shorter: a deadline only
-    /// shrinks, so it stays below the cap.
-    pub fn at_most(self, duration: Duration) -> Self {
-        Self {
-            duration: self.duration.min(duration),
+    impl HangDeadline {
+        const fn new(duration: Duration) -> Self {
+            Self { duration }
+        }
+
+        /// This deadline, or `duration` when that is shorter: a deadline only
+        /// shrinks, so it stays below the cap.
+        pub fn at_most(self, duration: Duration) -> Self {
+            Self {
+                duration: self.duration.min(duration),
+            }
+        }
+
+        pub fn duration(self) -> Duration {
+            self.duration
         }
     }
 
-    pub(in crate::pbt_harness) fn duration(self) -> Duration {
-        self.duration
-    }
-}
+    /// The longest settle a test may ask for.
+    pub const HANG_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(60));
 
-/// The longest settle a test may ask for.
-pub const HANG_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(60));
+    /// The hang deadline of the per-check window settle of `LivePanels`.
+    pub const SETTLE_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(30));
+
+    /// How long `SimUserDriver::scroll_to_entity` waits for the interaction
+    /// pump's reply: a hang guard below the nextest cap, not a pace.
+    pub(in crate::pbt_harness) const SCROLL_REPLY_DEADLINE: HangDeadline =
+        HangDeadline::new(Duration::from_secs(10));
+
+    /// How long one click-to-focus attempt of `SimUserDriver::send_key_chord`
+    /// waits for focus to land before it clicks again.
+    pub(in crate::pbt_harness) const FOCUS_LAND_DEADLINE: HangDeadline =
+        HangDeadline::new(Duration::from_secs(1));
+
+    /// How long a key of `SimUserDriver::send_key_chord` waits for its editor
+    /// to take window focus or consume it.
+    pub(in crate::pbt_harness) const KEY_DEADLINE: HangDeadline =
+        HangDeadline::new(Duration::from_secs(2));
+}
 
 /// The window was not at rest with a frame at the engine's target by the hang
 /// deadline.
@@ -146,10 +172,10 @@ pub trait Pump {
     /// Draw every window once more, dirty or not, then pump like
     /// [`Pump::run_until_parked`].
     fn force_frame(&self, go_on: &mut dyn FnMut() -> bool) -> bool;
-    /// Block the calling thread for at most `timeout`, or until it is
+    /// Block the calling thread for at most `deadline`, or until it is
     /// unparked: by a settle's change waker, or by a window task that became
     /// runnable.
-    fn park(&self, timeout: Duration);
+    fn park(&self, deadline: HangDeadline);
 }
 
 /// Unparks the thread that polled the change.
@@ -161,14 +187,18 @@ impl std::task::Wake for Unpark {
     }
 }
 
-/// Park until `change` resolves, a window task wakes, or `timeout` passes.
-fn await_change(app: &impl Pump, change: Pin<&mut impl Future<Output = ()>>, timeout: Duration) {
+/// Park until `change` resolves, a window task wakes, or `deadline` passes.
+fn await_change(
+    app: &impl Pump,
+    change: Pin<&mut impl Future<Output = ()>>,
+    deadline: HangDeadline,
+) {
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     if change
         .poll(&mut std::task::Context::from_waker(&waker))
         .is_pending()
     {
-        app.park(timeout);
+        app.park(deadline);
     }
 }
 
@@ -225,8 +255,8 @@ impl Pump for HeadlessAppContext {
         Pump::run_until_parked(self, go_on)
     }
 
-    fn park(&self, timeout: Duration) {
-        std::thread::park_timeout(timeout);
+    fn park(&self, deadline: HangDeadline) {
+        std::thread::park_timeout(deadline.duration());
     }
 }
 
@@ -248,8 +278,8 @@ impl Pump for TestAppContext {
         Pump::run_until_parked(self, go_on)
     }
 
-    fn park(&self, timeout: Duration) {
-        std::thread::park_timeout(timeout);
+    fn park(&self, deadline: HangDeadline) {
+        std::thread::park_timeout(deadline.duration());
     }
 }
 
@@ -303,7 +333,7 @@ pub fn settle_window(
     deadline: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
     watermark.poke();
-    settle_window_poked(app, bounds, watermark, settle_engine, deadline.duration)
+    settle_window_poked(app, bounds, watermark, settle_engine, deadline)
 }
 
 /// [`settle_window`] after its caller poked the watermark.
@@ -313,8 +343,9 @@ fn settle_window_poked(
     bounds: &BoundsRegistry,
     watermark: &UiWatermark,
     settle_engine: &mut dyn FnMut(),
-    deadline: Duration,
+    hang: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
+    let deadline = hang.duration();
     let clock = app.clock();
     let until = clock.now() + deadline;
     let timeout = |before: RenderEpoch, forced_frame_changed_screen: bool, runnable: bool| {
@@ -388,7 +419,7 @@ fn settle_window_poked(
             return timeout(before, forced_frame_changed_screen, false);
         }
         if !(frame_moved || forced_frame_changed_screen) {
-            await_change(app, change.as_mut(), until - now);
+            await_change(app, change.as_mut(), hang.at_most(until - now));
         }
     }
 }
@@ -403,7 +434,8 @@ pub fn settle_window_until(
     delivered: &dyn Fn(&BoundsRegistry) -> bool,
     deadline: HangDeadline,
 ) -> Result<RenderEpoch, SettleError> {
-    let deadline = deadline.duration;
+    let hang = deadline;
+    let deadline = hang.duration();
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -411,7 +443,7 @@ pub fn settle_window_until(
         watermark.poke();
         let mut change = std::pin::pin!(tokio::task::unconstrained(watermark.changed()));
         let left = deadline.saturating_sub(clock.now() - start);
-        let epoch = settle_window_poked(app, bounds, watermark, &mut || {}, left)?;
+        let epoch = settle_window_poked(app, bounds, watermark, &mut || {}, hang.at_most(left))?;
         if delivered(bounds) {
             return Ok(epoch);
         }
@@ -419,7 +451,7 @@ pub fn settle_window_until(
         if spent >= deadline {
             return Err(SettleError::Undelivered(epoch));
         }
-        await_change(app, change.as_mut(), deadline - spent);
+        await_change(app, change.as_mut(), hang.at_most(deadline - spent));
     }
 }
 
@@ -434,7 +466,8 @@ pub fn wait_until(
     ready: &mut dyn FnMut() -> bool,
     deadline: HangDeadline,
 ) -> bool {
-    let deadline = deadline.duration;
+    let hang = deadline;
+    let deadline = hang.duration();
     let clock = app.clock();
     let start = clock.now();
     loop {
@@ -448,7 +481,7 @@ pub fn wait_until(
         if spent >= deadline {
             return false;
         }
-        await_change(app, change.as_mut(), deadline - spent);
+        await_change(app, change.as_mut(), hang.at_most(deadline - spent));
     }
 }
 
@@ -461,7 +494,8 @@ pub fn pump_until_resolved<T>(
     mut reply: Pin<&mut impl Future<Output = T>>,
     deadline: HangDeadline,
 ) -> Option<T> {
-    let deadline = deadline.duration;
+    let hang = deadline;
+    let deadline = hang.duration();
     let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
     let clock = app.clock();
     let start = clock.now();
@@ -477,7 +511,7 @@ pub fn pump_until_resolved<T>(
         if spent >= deadline {
             return None;
         }
-        app.park(deadline - spent);
+        app.park(hang.at_most(deadline - spent));
     }
 }
 
@@ -485,7 +519,7 @@ pub fn pump_until_resolved<T>(
 /// runs only after it: a tokio hop then takes longer than a window settle, as
 /// it does on a loaded host.
 pub fn hold_tokio_workers(runtime: &tokio::runtime::Runtime, hold: HangDeadline) {
-    let hold = hold.duration;
+    let hold = hold.duration();
     for _ in 0..runtime.metrics().num_workers() {
         runtime.spawn(async move { std::thread::sleep(hold) });
     }
@@ -529,7 +563,7 @@ pub fn poll_until(deadline: HangDeadline, mut ready: impl FnMut() -> bool) -> bo
         if ready() {
             return true;
         }
-        if start.elapsed() >= deadline.duration {
+        if start.elapsed() >= deadline.duration() {
             return false;
         }
         std::thread::yield_now();
@@ -543,7 +577,7 @@ pub async fn poll_until_async(deadline: HangDeadline, mut ready: impl FnMut() ->
         if ready() {
             return true;
         }
-        if start.elapsed() >= deadline.duration {
+        if start.elapsed() >= deadline.duration() {
             return false;
         }
         tokio::task::yield_now().await;
@@ -552,7 +586,7 @@ pub async fn poll_until_async(deadline: HangDeadline, mut ready: impl FnMut() ->
 
 /// `future`'s output, or None when `deadline` passes first.
 pub async fn within<T>(deadline: HangDeadline, future: impl Future<Output = T>) -> Option<T> {
-    tokio::time::timeout(deadline.duration, future).await.ok()
+    tokio::time::timeout(deadline.duration(), future).await.ok()
 }
 
 /// The next message of `rx` within `deadline`.
@@ -560,17 +594,17 @@ pub fn recv_within<T>(
     rx: &std::sync::mpsc::Receiver<T>,
     deadline: HangDeadline,
 ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
-    rx.recv_timeout(deadline.duration)
+    rx.recv_timeout(deadline.duration())
 }
 
 /// Block this thread for `pause`: a scripted delay, never a wait for a change.
 pub fn pause(pause: HangDeadline) {
-    std::thread::sleep(pause.duration);
+    std::thread::sleep(pause.duration());
 }
 
 /// [`pause`] on a tokio task.
 pub async fn pause_async(pause: HangDeadline) {
-    tokio::time::sleep(pause.duration).await;
+    tokio::time::sleep(pause.duration()).await;
 }
 
 #[cfg(test)]

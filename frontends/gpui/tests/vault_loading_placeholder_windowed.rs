@@ -79,7 +79,11 @@ fn guarded<R>(what: &str, step: impl FnOnce() -> R) -> R {
     let (returned, watch) = mpsc::channel::<()>();
     let what = what.to_string();
     let watchdog = std::thread::spawn(move || {
-        if recv_within(&watch, HANG_DEADLINE) == Err(mpsc::RecvTimeoutError::Timeout) {
+        let returned = matches!(
+            recv_within(&watch, HANG_DEADLINE),
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        if !returned {
             eprintln!(
                 "step `{what}` did not return within {HANG_DEADLINE:?}; stacks of every thread:"
             );

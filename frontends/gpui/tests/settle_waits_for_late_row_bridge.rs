@@ -163,7 +163,7 @@ fn held_write(
                 let msg = panic_message(&p);
                 match (
                     msg.contains("window did not settle") && msg.contains(row.as_str()),
-                    live.take_settle_timeout(),
+                    live.take_settle_report(),
                 ) {
                     (true, Some(t)) if t.runnable => Some(format!(
                         "the held settle timed out on {row} saying a task is still runnable, \

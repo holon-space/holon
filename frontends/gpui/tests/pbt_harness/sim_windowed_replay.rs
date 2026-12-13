@@ -31,10 +31,13 @@ use holon_frontend::reactive::ReactiveEngine;
 use holon_frontend::user_driver::UserDriver;
 use holon_gpui::geometry::BoundsRegistry;
 
+use super::settle::FOCUS_LAND_DEADLINE;
 use super::settle::HANG_DEADLINE;
 use super::settle::HangDeadline;
+use super::settle::KEY_DEADLINE;
 use super::settle::PUMP_TICKS;
 use super::settle::Pump;
+use super::settle::SCROLL_REPLY_DEADLINE;
 use super::settle::SettleError;
 use super::settle::pump_parks;
 use super::settle::pump_until_resolved;
@@ -68,18 +71,6 @@ fn pump_until_parked(app: &HeadlessAppContext) {
 /// budget this replaced was written when the click point resolved instantly and
 /// had silently narrowed to a single attempt.
 const CHORD_FOCUS_CLICK_ATTEMPTS: usize = 3;
-
-/// How long [`SimUserDriver::scroll_to_entity`] waits for the interaction
-/// pump's reply: a hang guard below the nextest cap, not a pace.
-const SCROLL_REPLY_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(10));
-
-/// How long one click-to-focus attempt of [`SimUserDriver::send_key_chord`]
-/// waits for focus to land before it clicks again.
-const FOCUS_LAND_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(1));
-
-/// How long a key of [`SimUserDriver::send_key_chord`] waits for its editor to
-/// take window focus or consume it.
-const KEY_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(2));
 
 // ---------------------------------------------------------------------------
 // SimUserDriver — UserDriver over direct TestPlatform dispatch

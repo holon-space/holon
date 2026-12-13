@@ -10,7 +10,6 @@
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -151,8 +150,7 @@ pub struct LivePanels<'a> {
     last_timeout: Arc<std::sync::Mutex<Option<SettleTimeout>>>,
 }
 
-/// The hang deadline of the per-check window settle.
-pub const SETTLE_DEADLINE: HangDeadline = HangDeadline::new(Duration::from_secs(30));
+pub use super::settle::SETTLE_DEADLINE;
 
 impl LivePanels<'_> {
     /// Set the hang deadline of the per-check window settle.
@@ -162,7 +160,7 @@ impl LivePanels<'_> {
 
     /// The timeout of the last per-check settle that timed out; taking it
     /// clears it.
-    pub fn take_settle_timeout(&self) -> Option<SettleTimeout> {
+    pub fn take_settle_report(&self) -> Option<SettleTimeout> {
         self.last_timeout.lock().unwrap().take()
     }
 
