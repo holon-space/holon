@@ -36,6 +36,10 @@ pub struct Trace {
     users: usize,
     foreign: usize,
     peers: usize,
+    /// The steps of a save the file system port took inside its exchange.
+    /// The component reports the exchange only after the port returns, so
+    /// they follow its next `SwapWrite`.
+    in_exchange: Vec<TraceStep>,
 }
 
 pub type Sink = Arc<Mutex<Trace>>;
@@ -52,10 +56,18 @@ impl Trace {
     }
 
     fn push(&mut self, action: &str, cond: Option<String>) {
+        assert!(
+            action != "SwapBack" || self.in_exchange.is_empty(),
+            "a save inside an exchange would follow its swap back: {:?}",
+            self.in_exchange
+        );
         self.steps.push(TraceStep {
             action: action.to_string(),
             conds: cond.into_iter().collect(),
         });
+        if action == "SwapWrite" {
+            self.steps.append(&mut self.in_exchange);
+        }
     }
 
     /// An environment step with no choice of value: `Boot` of a mount the
@@ -75,6 +87,14 @@ impl Trace {
         } else {
             self.user_edit();
         }
+    }
+
+    /// A user's save of the mount file `path` between the port's exchange
+    /// and its swap back.
+    pub fn user_save_in_exchange(&mut self, root: &Path, path: &Path) {
+        self.user_save(root, path);
+        let save = self.steps.pop().expect("the save's step");
+        self.in_exchange.push(save);
     }
 
     /// A user's save of the file outside Holon.
@@ -129,6 +149,11 @@ impl Trace {
     /// The state after the steps since the last observation: the last of
     /// them must reach it. No new step: nothing to attach.
     pub fn observed(&mut self, state: String) {
+        assert!(
+            self.in_exchange.is_empty(),
+            "a save inside an exchange that the component never reported: {:?}",
+            self.in_exchange
+        );
         if self.steps.len() > self.observed {
             self.steps.last_mut().expect("a new step").conds.push(state);
             self.observed = self.steps.len();

@@ -770,6 +770,14 @@ fn static_cases() -> Vec<Case> {
                     outside(O::Move { pick: 0 }, Seen::Late),
                     outside(O::Move { pick: 0 }, Seen::Watch),
                 ],
+                // Found by the generator: the save inside the exchange
+                // deletes Holon's new headline, so the file is back at its
+                // Base bytes between the exchange and the swap back.
+                vec![Step::HolonRaced {
+                    edit: Edit::NewHeadline,
+                    save: O::Content { pick: 0 },
+                    again: Some(O::Delete { pick: 2 }),
+                }],
             ]
             .into_iter()
             .chain(
@@ -1532,7 +1540,12 @@ impl Run {
                 // Its own text: the older save's text may be on this block.
                 let text = edit_outside(&path, i + 100, &again)
                     .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
-                user_save(&trace, &path);
+                if let Some(trace) = &trace {
+                    trace
+                        .lock()
+                        .unwrap()
+                        .user_save_in_exchange(path.parent().expect("the vault root"), &path);
+                }
                 *slot.lock().unwrap() = Some(text);
             }));
         }
