@@ -36,7 +36,7 @@ The one-page answer to *"which features could this change impact?"*. Rows are us
 | **Ruled by** | An ADR under [`docs/adr/`](../adr/), or an invariant number from [Model.md](Model.md). |
 | **Mode axes** | Which of [Model.md](Model.md)'s four orthogonal axes the feature's behaviour varies on: **Storage** (Loro store on/off), **File adapter** (org/none), **Merge fidelity** (op-CRDT / base-3-way / LWW), **Transport** (iroh P2P on/off). `—` means the feature behaves the same everywhere. *Headless vs windowed* is a test-slice axis, not a product mode; it is called out in prose where it matters. |
 
-The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 129 transitions; the repo declares 102 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
+The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 107 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
 
 ---
 
@@ -180,6 +180,9 @@ Known hazards, not bugs to re-discover: `_`-prefixed property **keys** are erase
 |---|---|---|---|---|---|
 | Policy overlay | Sharing is a policy overlay over aligned containers | `ShareContainer`; `inv-audience-never-over-approximates` | [0028](../adr/0028-sharing-policy-overlay.md) | Transport | `crates/holon-sharing/src/policy.rs` |
 | Two-instance convergence | The receiver holds exactly what the owner's policy sanctions | `SyncNow`; `inv-two-instance-convergence`; *two-instance slice only* | [0028](../adr/0028-sharing-policy-overlay.md) | Transport | `crates/holon-integration-tests/tests/two_instance_composed_pbt.rs` |
+| Fixed-id twins across devices | A key both devices mint offline stays one block with every child of each carrier reachable | `CreateFixedIdOffline`; `inv-twin-key-one-sql-row`, `inv-twin-key-fields-agree`, `inv-twin-children-reachable`; the twin PBT `fixed_id_twins_keep_every_child_reachable_without_a_drain` covers all three, not the gate slice | [BlockCarriers](../Testing/ModelChecking/BlockCarriers.tla) | Transport | `crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs` |
+| Page deleted while the peer writes under it | A write under a page the other device deleted is kept or disclosed | `DeletePage`; the P2 PBT `an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed` | [BlockCarriers](../Testing/ModelChecking/BlockCarriers.tla) | Transport | `crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs` |
+| Settled pair is quiet | A settle of both devices writes no file and no op; the receiver's org render is a fixed point | `inv-pair-settle-writes-nothing`, `inv-receiver-org-render-fixed-point`; *two-instance slice only* | Model.md inv 11 | Transport; File adapter | `crates/holon-integration-tests/src/pbt/composed/two_instance.rs` |
 | Crossing log & arbitration | Owner-scoped totally-ordered log with deterministic conflict resolution | `tests/inc4_pbt.rs` (crate-local, not the keystone) | [0028](../adr/0028-sharing-policy-overlay.md) | — | `crates/holon-sharing/src/log.rs` |
 | Alias ledger | Owner-private old-id → new-id succession chains | `tests/inc56_pbt.rs` (crate-local) | [0028](../adr/0028-sharing-policy-overlay.md) | — | `crates/holon-sharing/src/alias_ledger.rs` |
 | Mount boundary | A writable shared page's org file takes outside edits; Holon writes it by swap against a persisted Base and holds it only at boot without a Base or for a foreign id | `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` (crate-local) | Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md) | Transport; File adapter | `crates/holon-filesystem/src/file_sync_controller.rs` |
@@ -377,6 +380,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `dense-patch-tags-content-property-missing-load`
 - `dogfood-replay-load-timeout`
 - `edited-copy-cut-paste-raises-unedited-two-files`
+- `entry-under-peer-deleted-page-lost`
 - `external-rewrite-drops-page-body`
 - `failed-slot-create-loro-dispatch-keystrokes-run-anyway`
 - `failed-slot-create-sqlonly-keystrokes-run-anyway`
@@ -455,6 +459,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `split-doc-root-setup-org-sync-under-load`
 - `split-overtakes-held-set-field`
 - `splitblock-caret-past-dense-projection-content`
+- `stale-editor-buffer-drops-synced-edit`
 - `structural-fileless-page-writeback-not-materialized-load`
 - `task-state-clear-lost-across-cut-paste`
 - `text-undo-manager-load`
@@ -464,6 +469,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `tui-inline-row-mount-unsettled-frame`
 - `tui-refused-write-back-missing-from-log`
 - `turso-block-query-source-round-trip`
+- `twin-key-children-out-of-reach`
 - `two-instance-loro-docs-no-common-state`
 - `two-instance-one-way-share-receiver-org-missing`
 - `two-instance-receiver-outside-sanctioned-audience`

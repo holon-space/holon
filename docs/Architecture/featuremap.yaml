@@ -684,6 +684,31 @@ areas:
         ruled_by: "[0028](../adr/0028-sharing-policy-overlay.md)"
         mode_axes: Transport
         entry: "`crates/holon-integration-tests/tests/two_instance_composed_pbt.rs`"
+      - feature: Fixed-id twins across devices
+        what: A key both devices mint offline stays one block with every child of each carrier reachable
+        transitions: [CreateFixedIdOffline]
+        invariants: [inv-twin-key-one-sql-row, inv-twin-key-fields-agree, inv-twin-children-reachable]
+        pin_note: "the twin PBT `fixed_id_twins_keep_every_child_reachable_without_a_drain` covers all three, not the gate slice"
+        ruled_by: "[BlockCarriers](../Testing/ModelChecking/BlockCarriers.tla)"
+        mode_axes: Transport
+        entry: "`crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs`"
+        open_reds: [twin-key-children-out-of-reach]
+      - feature: Page deleted while the peer writes under it
+        what: A write under a page the other device deleted is kept or disclosed
+        transitions: [DeletePage]
+        pin_note: "the P2 PBT `an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed`"
+        ruled_by: "[BlockCarriers](../Testing/ModelChecking/BlockCarriers.tla)"
+        mode_axes: Transport
+        entry: "`crates/holon-integration-tests/tests/two_instance_composed_pbt/vault_replication.rs`"
+        open_reds: [entry-under-peer-deleted-page-lost]
+      - feature: Settled pair is quiet
+        what: A settle of both devices writes no file and no op; the receiver's org render is a fixed point
+        invariants: [inv-pair-settle-writes-nothing, inv-receiver-org-render-fixed-point]
+        pin_note: "*two-instance slice only*"
+        ruled_by: "Model.md inv 11"
+        mode_axes: Transport; File adapter
+        entry: "`crates/holon-integration-tests/src/pbt/composed/two_instance.rs`"
+        open_reds: [stale-editor-buffer-drops-synced-edit]
       - feature: Crossing log & arbitration
         what: Owner-scoped totally-ordered log with deterministic conflict resolution
         pin_note: "`tests/inc4_pbt.rs` (crate-local, not the keystone)"

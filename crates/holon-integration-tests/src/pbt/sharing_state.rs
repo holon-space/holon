@@ -82,6 +82,20 @@ pub struct SharingRefState {
     /// pairing refuses a receiver that holds a mount (D73.a), so the model
     /// never draws both.
     pub page_shares: BTreeMap<EntityUri, PageShare>,
+
+    /// Page deletes, in draw order. The block tree keeps the page: what it
+    /// should hold after a delete that raced a write is the open delete rule.
+    pub page_deletes: Vec<PageDelete>,
+}
+
+/// One side deleted `page` with its subtree.
+#[derive(Debug, Clone)]
+pub struct PageDelete {
+    pub page: EntityUri,
+    pub by_owner: bool,
+    /// The other side's blocks the deleting side had received when it
+    /// deleted: a write outside this set raced the delete.
+    pub seen: BTreeSet<EntityUri>,
 }
 
 /// The principal the two-instance slice's receiver acts as. Fixed: the model
@@ -205,6 +219,15 @@ impl SharingRefState {
                             left: v.left,
                         },
                     )
+                })
+                .collect(),
+            page_deletes: self
+                .page_deletes
+                .iter()
+                .map(|d| PageDelete {
+                    page: resolve(&d.page),
+                    by_owner: d.by_owner,
+                    seen: d.seen.iter().map(resolve).collect(),
                 })
                 .collect(),
         }

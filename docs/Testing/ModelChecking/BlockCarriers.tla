@@ -14,20 +14,36 @@
 (*             touches; CarrierMerge is a separate step that folds the     *)
 (*             extra carriers of the id into the smallest; a delete        *)
 (*             removes every carrier of the id                             *)
+(*   "drain" - as "fixed", but CarrierMerge deletes nothing: it moves each *)
+(*             live child of an extra carrier under the smallest, with a   *)
+(*             drain origin                                                *)
+(*   "reassert" - as "drain", and when the winning op of an entry is a     *)
+(*             system op (drain or re-assert) that did not see the newest  *)
+(*             user op of the entry, any device that holds both issues     *)
+(*             that user op again, as a system op; a page target is the    *)
+(*             canonical carrier of the page                               *)
+(*   "reassert_any" - as "reassert", but owed for any user move the        *)
+(*             winning system op did not see, not only the newest user op  *)
 (*                                                                         *)
 (* A batch stays in its outbox after an import, so a device can import an  *)
-(* applied batch again. The children of a carrier are not modelled.        *)
+(* applied batch again. The children of a carrier (entries) are modelled   *)
+(* under "drain" and "reassert" only. An entry's place is the parent of its create or     *)
+(* move op with the largest (lamport, device), as in a Loro tree; a user   *)
+(* moves an entry to another page ("away"), into or within the page of a   *)
+(* block id, or deletes it (a move to "trash").                            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     N,           \* devices 1..N; a device number is the peer part of a TreeID
     Ids,         \* block ids
-    MaxCreates,  \* creates per device
+    MaxCreates,  \* carrier creates per device
+    ChildMakers, \* the devices that create one entry each
+    UserMovers,  \* the devices that move or delete an entry once each
     MaxExports,  \* exported batches per device
     Design
 
-ASSUME Design \in {"today", "fixed"} /\ N >= 2
+ASSUME Design \in {"today", "fixed", "drain", "reassert", "reassert_any"} /\ N >= 2
 
 Devices == 1..N
 
@@ -48,6 +64,10 @@ vars == <<applied, outbox, pending, firings, clock, lastMerge, deletes>>
 
 CreateOp(n, x) == [t |-> "create", node |-> n, id |-> x]
 DeleteOp(n, x, d) == [t |-> "delete", node |-> n, id |-> x, by |-> d]
+\* An entry op: its create ("child") or a move; id is the key of its parent.
+\* seen: the (lamport, device) of every op of the entry the device held.
+EntryOp(t, n, x, p, lam, d, origin, seen) ==
+    [t |-> t, node |-> n, id |-> x, parent |-> p, lam |-> lam, by |-> d, origin |-> origin, seen |-> seen]
 
 \* TreeID order: the peer first, then the counter.
 Less(a, b) == a[1] < b[1] \/ (a[1] = b[1] /\ a[2] < b[2])
@@ -58,6 +78,31 @@ Dead(d, n) == \E o \in applied[d] : o.t = "delete" /\ o.node = n
 Carriers(d, x) == {o.node : o \in {o \in applied[d] : o.t = "create" /\ o.id = x /\ ~Dead(d, o.node)}}
 Live(d, x) == Carriers(d, x) # {}
 IdsOf(ops) == {o.id : o \in ops}
+
+EntryOps(d, c) == {o \in applied[d] : o.t \in {"child", "move"} /\ o.node = c}
+Entries(d) == {o.node : o \in {o \in applied[d] : o.t = "child"}}
+\* Loro orders the ops of one tree node by (lamport, peer); the last one places it.
+Newest(S) == CHOOSE o \in S : \A p \in S : p = o \/ p.lam < o.lam \/ (p.lam = o.lam /\ p.by < o.by)
+Top(d, c) == Newest(EntryOps(d, c))
+OpKey(o) == <<o.lam, o.by>>
+SeenOf(d, c) == {OpKey(o) : o \in EntryOps(d, c)}
+UserOps(d, c) == {o \in EntryOps(d, c) : o.origin = "user"}
+UserMoves(d, c) == {o \in UserOps(d, c) : o.t = "move"}
+SystemOps(d, c, origin) == {o \in EntryOps(d, c) : o.origin = origin}
+\* The page the newest user op gave the entry.
+UsersPage(d, c) == Newest(UserOps(d, c)).id
+Own(d, P(_)) == Cardinality({o \in applied[d] : o.t \in {"child", "move"} /\ o.by = d /\ P(o)})
+IsChild(o) == o.t = "child"
+IsUserMove(o) == o.t = "move" /\ o.origin = "user"
+\* The user moves of an entry that its winning system op did not see.
+Unseen(d, c) == {u \in UserMoves(d, c) :
+                    /\ OpKey(u) \notin Top(d, c).seen
+                    /\ (Design = "reassert" => u = Newest(UserOps(d, c)))}
+Owed(d, c) == Top(d, c).origin \in {"drain", "reassert"} /\ Unseen(d, c) # {}
+ReassertOwed(d) == Design \in {"reassert", "reassert_any"} /\ \E c \in Entries(d) : Owed(d, c)
+EntryLive(d, c) == Top(d, c).parent # "trash" /\ (Top(d, c).parent = "away" \/ ~Dead(d, Top(d, c).parent))
+Max(S) == CHOOSE m \in S : \A s \in S : s <= m
+NextLam(d) == 1 + Max({0} \cup {o.lam : o \in {o \in applied[d] : o.t \in {"child", "move"}}})
 
 NoMerge == [reimport |-> FALSE, quiet |-> TRUE]
 
@@ -75,7 +120,7 @@ Init ==
 \* Modelling choice: a device creates an id only while it holds no live carrier
 \* of it, as a rule with a deterministic id does.
 LocalCreate(d, x) ==
-    /\ clock[d] < MaxCreates
+    /\ Cardinality({o \in applied[d] : o.t = "create" /\ o.node[1] = d}) < MaxCreates
     /\ ~Live(d, x)
     /\ applied' = [applied EXCEPT ![d] = @ \cup {CreateOp(<<d, clock[d]>>, x)}]
     /\ clock' = [clock EXCEPT ![d] = @ + 1]
@@ -108,34 +153,83 @@ Export(d) ==
 \* "today" the import is the notify path: no stamp, and nothing is enabled.
 RemoteMerge(e, b) ==
     LET delta == b \ applied[e]
-        enabled == IF Design = "fixed" THEN IdsOf(delta) ELSE {}
+        enabled == IF Design = "today" THEN {} ELSE IdsOf(delta) \cap Ids
     IN
     /\ applied' = [applied EXCEPT ![e] = @ \cup b]
     /\ lastMerge' = [reimport |-> b \subseteq applied[e], quiet |-> delta = {} /\ enabled = {}]
-    /\ IF Design = "fixed"
+    /\ IF Design # "today"
          THEN /\ pending' = [pending EXCEPT ![e] = @ \cup enabled]
               /\ firings' = [firings EXCEPT ![e] = 0]
          ELSE UNCHANGED <<pending, firings>>
     /\ UNCHANGED <<outbox, clock, deletes>>
 
-\* Modelling choice: the merge step of one id a delta touched deletes every
-\* carrier of it but the smallest; the children it moves are not modelled.
+\* Modelling choice: under "fixed" the merge step of one id a delta touched
+\* deletes every carrier of it but the smallest. Under "drain" it moves every
+\* live entry of an extra carrier under the smallest and deletes nothing.
 CarrierMerge(d, x) ==
     /\ x \in pending[d]
     /\ LET extra == Carriers(d, x) \ (IF Live(d, x) THEN {Smallest(Carriers(d, x))} ELSE {})
-       IN applied' = [applied EXCEPT ![d] = @ \cup {DeleteOp(n, x, d) : n \in extra}]
+           drained == {c \in Entries(d) : EntryLive(d, c) /\ Top(d, c).parent \in extra}
+       IN applied' = [applied EXCEPT ![d] = @ \cup
+                        IF Design = "fixed" THEN {DeleteOp(n, x, d) : n \in extra}
+                        ELSE {EntryOp("move", c, x, Smallest(Carriers(d, x)), NextLam(d), d, "drain", SeenOf(d, c)) :
+                              c \in drained}]
     /\ pending' = [pending EXCEPT ![d] = @ \ {x}]
     /\ firings' = [firings EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<outbox, clock, lastMerge, deletes>>
 
+\* Models: crates/holon-loro/src/loro_backend.rs:create_block (a child block
+\* goes under the carrier
+\* crates/holon-loro/src/stable_id_index.rs:lookup resolves, the smallest).
+LocalCreateChild(d, x) ==
+    /\ Design \in {"drain", "reassert", "reassert_any"}
+    /\ d \in ChildMakers /\ Own(d, IsChild) = 0
+    /\ Live(d, x)
+    /\ applied' = [applied EXCEPT ![d] = @ \cup
+                     {EntryOp("child", <<d, clock[d]>>, x, Smallest(Carriers(d, x)), NextLam(d), d, "user", {})}]
+    /\ clock' = [clock EXCEPT ![d] = @ + 1]
+    /\ UNCHANGED <<outbox, pending, firings, lastMerge, deletes>>
+
+\* Models: crates/holon-loro/src/loro_backend.rs:move_block to another page or
+\* into the page of a block id (under its smallest carrier), and delete_block of an entry (a Loro delete is a move to the trash).
+LocalEntryOp(d, c, to) ==
+    /\ Design \in {"drain", "reassert", "reassert_any"}
+    /\ d \in UserMovers /\ Own(d, IsUserMove) = 0
+    /\ c \in Entries(d)
+    /\ EntryLive(d, c)
+    /\ (Top(d, c).parent = "away" => to # "away")
+    /\ (to \in Ids => Live(d, to))
+    /\ applied' = [applied EXCEPT ![d] = @ \cup {EntryOp("move", c, to, IF to \in Ids THEN Smallest(Carriers(d, to)) ELSE to, NextLam(d), d, "user", {})}]
+    /\ UNCHANGED <<outbox, pending, firings, clock, lastMerge, deletes>>
+
+\* The re-assert rule: the newest owed user move is issued again, as a system op
+\* that saw every op of the entry; a page target goes to its canonical carrier.
+ReAssert(d, c) ==
+    /\ Design \in {"reassert", "reassert_any"}
+    /\ c \in Entries(d)
+    /\ Owed(d, c)
+    /\ LET u == Newest(Unseen(d, c))
+       IN applied' = [applied EXCEPT ![d] = @ \cup
+                        {EntryOp("move", c, u.id, IF Design = "reassert" /\ u.id \in Ids /\ Live(d, u.id) THEN Smallest(Carriers(d, u.id)) ELSE u.parent, NextLam(d), d, "reassert", SeenOf(d, c))}]
+    /\ UNCHANGED <<outbox, pending, firings, clock, lastMerge, deletes>>
+
 Next ==
-    \/ \E d \in Devices, x \in Ids : LocalCreate(d, x) \/ LocalDelete(d, x) \/ CarrierMerge(d, x)
+    \/ \E d \in Devices, x \in Ids : LocalCreate(d, x) \/ LocalDelete(d, x) \/ CarrierMerge(d, x) \/ LocalCreateChild(d, x)
+    \/ \E d \in Devices : \E c \in Entries(d), to \in ({"away", "trash"} \cup Ids) : LocalEntryOp(d, c, to)
+    \/ \E d \in Devices : \E c \in Entries(d) : ReAssert(d, c)
     \/ \E d \in Devices : Export(d)
     \/ \E e, d \in Devices : e # d /\ \E b \in outbox[d] : RemoteMerge(e, b)
 
-Spec == Init /\ [][Next]_vars /\ \A d \in Devices, x \in Ids : WF_vars(CarrierMerge(d, x))
+\* Every entry node a device can create; ReAssert ranges over them for fairness.
+AllNodes == {<<d, k>> : d \in Devices, k \in 0..MaxCreates}
 
-Quiescent == (\A d, e \in Devices : applied[d] = applied[e]) /\ \A d \in Devices : pending[d] = {}
+Spec == /\ Init /\ [][Next]_vars
+        /\ \A d \in Devices, x \in Ids : WF_vars(CarrierMerge(d, x))
+        /\ \A d \in Devices, c \in AllNodes : WF_vars(ReAssert(d, c))
+
+Quiescent ==
+    /\ \A d, e \in Devices : applied[d] = applied[e]
+    /\ \A d \in Devices : pending[d] = {} /\ ~ReassertOwed(d)
 
 (***************************************************************************)
 (* Properties                                                              *)
@@ -155,6 +249,39 @@ ReimportEmptyDelta ==
 MergeFiringBound == \A d \in Devices : firings[d] <= Cardinality(Ids)
 
 MergeStepTerminates == \A d \in Devices : pending[d] # {} ~> pending[d] = {}
+
+\* At quiescence every live entry of a block id is a child of its smallest carrier.
+AllEntriesUnderCanonical ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) :
+        (EntryLive(d, c) /\ Top(d, c).id \in Ids) => Top(d, c).parent = Smallest(Carriers(d, Top(d, c).id))
+
+\* An entry is gone only by a user delete of itself or of its block id.
+NoEntryLost ==
+    \A d \in Devices : \A c \in Entries(d) : ~EntryLive(d, c) =>
+        \/ Top(d, c).parent = "trash" /\ \E o \in UserMoves(d, c) : o.parent = "trash"
+        \/ \E r \in deletes : r.id = Top(d, c).id /\ \E o \in r.ops \cap applied[d] : o.node = Top(d, c).parent
+
+UserOn(d, c, to) == \E o \in UserMoves(d, c) : o.parent = to
+
+\* At quiescence the page of every entry is the one the newest user op gave it.
+LogicalParentIsUsers ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) : Top(d, c).id = UsersPage(d, c)
+
+\* At quiescence an entry the newest user op moved to another page is there.
+UserMoveKept ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) : UsersPage(d, c) = "away" => Top(d, c).id = "away"
+
+\* At quiescence an entry the newest user op deleted stays deleted.
+DeletedEntryStaysDeleted ==
+    Quiescent => \A d \in Devices : \A c \in Entries(d) : UsersPage(d, c) = "trash" => Top(d, c).id = "trash"
+
+\* No ping-pong: each device re-asserts an entry at most once per system op
+\* that beat a user move.
+ReassertBound ==
+    \A d \in Devices : \A c \in Entries(d) :
+        Cardinality(SystemOps(d, c, "reassert")) <= N * (Cardinality(SystemOps(d, c, "drain")) + Cardinality(UserMoves(d, c)))
+
+ReassertTerminates == \A d \in Devices : ReassertOwed(d) ~> ~ReassertOwed(d)
 
 (***************************************************************************)
 (* Witnesses: each must be violated, so the property it names is checked   *)
@@ -176,4 +303,33 @@ NeverRevivedByUnseenCreate ==
     \A r \in deletes : \A n \in Carriers(r.by, r.id) : n \in r.seen \/ n[1] = r.by
 \* of MergeStepTerminates and MergeFiringBound: a merge step that folds a carrier
 NeverMergeFolds == \A d \in Devices : \A o \in applied[d] : o.t = "delete" => \E r \in deletes : o \in r.ops
+\* of AllEntriesUnderCanonical and MergeFiringBound: a merge step that moves an entry
+NeverDrainMoves == \A d \in Devices : \A o \in applied[d] : o.t = "move" => o.origin = "user"
+\* of AllEntriesUnderCanonical: quiescence with two live carriers of an id and a live entry
+NeverQuiescentTwinWithEntry ==
+    ~(Quiescent /\ \E d \in Devices, x \in Ids :
+        Cardinality(Carriers(d, x)) >= 2 /\ \E c \in Entries(d) : EntryLive(d, c) /\ Top(d, c).id = x)
+\* of the re-assert rows: a re-assert happens
+NeverReasserts == \A d \in Devices : \A c \in Entries(d) : SystemOps(d, c, "reassert") = {}
+\* of ReassertBound: two devices re-assert one entry
+Reasserted(d, c) == \E o \in applied[d] : o.t = "move" /\ o.origin = "reassert" /\ o.by = d /\ o.node = c
+NeverTwoReasserters == \A d, e \in Devices : \A c \in Entries(d) : d # e => ~(Reasserted(d, c) /\ Reasserted(e, c))
+\* of the drain_user3 rows: two devices drain one entry
+NeverTwoDrainers ==
+    \A d \in Devices : \A c \in Entries(d) : Cardinality({o.by : o \in SystemOps(d, c, "drain")}) <= 1
+\* of LogicalParentIsUsers: two user ops on one entry
+NeverTwoUserMoves == \A d \in Devices : \A c \in Entries(d) : Cardinality(UserMoves(d, c)) <= 1
+\* of LogicalParentIsUsers: a user moves an entry into or within the page of a block id
+NeverUserMoveIntoPage == \A d \in Devices : \A c \in Entries(d) : \A u \in UserMoves(d, c) : u.id \notin Ids
+\* of LogicalParentIsUsers: quiescence after a drain and a user move of one entry
+NeverQuiescentAfterUserMoveAndDrain ==
+    ~(Quiescent /\ \E d \in Devices : \E c \in Entries(d) : UserMoves(d, c) # {} /\ SystemOps(d, c, "drain") # {})
+\* of NoEntryLost: an entry that is not live
+NeverEntryGone == \A d \in Devices : \A c \in Entries(d) : EntryLive(d, c)
+\* of UserMoveKept: a user move and a drain move of one entry
+NeverUserMoveAndDrain ==
+    \A d \in Devices : \A c \in Entries(d) : ~(UserOn(d, c, "away") /\ \E o \in EntryOps(d, c) : o.origin = "drain")
+\* of DeletedEntryStaysDeleted: a user delete and a drain move of one entry
+NeverUserDeleteAndDrain ==
+    \A d \in Devices : \A c \in Entries(d) : ~(UserOn(d, c, "trash") /\ \E o \in EntryOps(d, c) : o.origin = "drain")
 =============================================================================

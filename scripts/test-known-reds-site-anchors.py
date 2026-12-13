@@ -93,7 +93,8 @@ def main():
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
     rng = random.Random(seed)
     keys = covered_keys()
-    drawn = ["undo-prod-session-did-not-revert"] + shared_wording_keys() + rng.sample(keys, int(os.environ.get("CASES", 3)))
+    fixed = list(dict.fromkeys(["undo-prod-session-did-not-revert"] + shared_wording_keys()))
+    drawn = fixed + rng.sample([k for k in keys if k not in fixed], int(os.environ.get("CASES", 3)))
     failed = 0
     with tempfile.TemporaryDirectory() as tmp:
         for n, (out, code, passes) in enumerate(STUB_CASES):

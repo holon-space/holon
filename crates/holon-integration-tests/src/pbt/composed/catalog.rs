@@ -137,6 +137,13 @@ fn central_invariants() -> Vec<Box<dyn CapInvariant>> {
         // supplies those, so both deselect (disclosed) on the keystone.
         invariants::two_instance_convergence::wire(),
         invariants::two_writer_peer_writes_land::wire(),
+        // Per-side judgements of the pair: need `SutPairSides`, so
+        // two-instance only.
+        invariants::pair_settle_writes_nothing::wire(),
+        invariants::receiver_org_render_fixed_point::wire(),
+        invariants::twin_children_reachable::wire(),
+        invariants::twin_key_one_sql_row::wire(),
+        invariants::twin_key_fields_agree::wire(),
         invariants::share_mount_carries_page_identity::wire(),
         invariants::overlay_placement_local::wire(),
         invariants::boundary_respected::wire(),

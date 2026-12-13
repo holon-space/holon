@@ -86,6 +86,8 @@ use crate::pbt::composed::wide_e2e::wide_e2e_ref;
 use crate::pbt::op_write_cap::IdResolver;
 use crate::pbt::reference_state::ReferenceState;
 use crate::pbt::transitions::CreateBlockUnderFocus;
+use crate::pbt::transitions::CreateFixedIdOffline;
+use crate::pbt::transitions::DeletePage;
 use crate::pbt::transitions::DeletePlacedRoot;
 use crate::pbt::transitions::DeletePlacementParent;
 use crate::pbt::transitions::DeletePlacementRecord;
@@ -495,6 +497,15 @@ impl TwoInstanceHandle {
         out.join(" ")
     }
 
+    /// One side's whole `block_raw` table: the SQL projection the UI reads.
+    pub async fn block_raw(&self, owner: bool) -> Vec<holon_api::Block> {
+        if owner {
+            self.owner_backend.block_raw_snapshot().await
+        } else {
+            self.receiver_backend.block_raw_snapshot().await
+        }
+    }
+
     /// One side's `block_raw` rows for the given ids, rendered for a failure
     /// report: the SQL half of a Loro-vs-SQL comparison of a divergent block.
     pub async fn block_raw_rows(&self, owner: bool, ids: &[String]) -> Vec<String> {
@@ -886,19 +897,26 @@ impl TwoInstanceHandle {
     /// The receiver's Loro authority, following its mounts into every share
     /// it has loaded.
     async fn receiver_authority(&self) -> holon_loro::loro_backend::LoroBackend {
-        let frontend = self
-            .receiver
+        self.loro_authority(false).await
+    }
+
+    /// One side's Loro authority over its global doc, following its mounts
+    /// into every share it has loaded: the reader the SQL rows are built from.
+    pub async fn loro_authority(&self, owner: bool) -> holon_loro::loro_backend::LoroBackend {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let frontend = handle
             .frontend()
-            .expect("the receiver boots a frontend session");
+            .unwrap_or_else(|| panic!("the {side} boots a frontend session"));
         let global = frontend
             .loro_doc_store()
-            .expect("the receiver runs the Loro store")
+            .unwrap_or_else(|| panic!("the {side} runs the Loro store"))
             .get_doc(DocScope::Global)
             .await
-            .expect("the receiver's global doc");
+            .unwrap_or_else(|e| panic!("the {side}'s global doc: {e:#}"));
         let shared = frontend
             .shared_tree_store()
-            .expect("the receiver wires the share machinery");
+            .unwrap_or_else(|| panic!("the {side} wires the share machinery"));
         holon_loro::loro_backend::LoroBackend::from_document(
             global,
             std::sync::Arc::new(holon_api::SystemClock),
@@ -1275,6 +1293,7 @@ pub async fn boot_two_instances_seeded_on(
 
     owner_caps.insert(handle.clone() as Arc<dyn SutTwoInstance>);
     owner_caps.insert(handle.clone() as Arc<dyn SutReceiverBackend>);
+    owner_caps.insert(handle.clone() as Arc<dyn SutPairSides>);
     // The non-vacuity guard reads `two_instance_cap_ids` as this slice's cap
     // evidence; a claim this composition does not back would let a genuinely
     // dead sharing transition read as drawable.
@@ -1289,6 +1308,435 @@ pub async fn boot_two_instances_seeded_on(
     (owner_caps, receiver_caps, handle, scaffold)
 }
 
+/// The commit message of a drain move; a change with it is a system op.
+pub const DRAIN_MARK: &str = "holon.system:drain";
+/// The commit message of a re-asserted user op; a system op too.
+pub const REASSERT_MARK: &str = "holon.system:reassert";
+
+/// What the newest user op of an entry did; a move names its parent's id.
+enum UserOp {
+    Move(String),
+    Delete,
+}
+
+/// One tree op of a node, as the oplog holds it.
+enum TreeEdit {
+    Create,
+    Move(Option<loro::TreeID>),
+    Delete,
+}
+
+/// The stable id `node` carries in its meta, dead or alive.
+fn stable_id_of(tree: &loro::LoroTree, node: loro::TreeID) -> String {
+    let id = tree
+        .get_meta(node)
+        .unwrap_or_else(|e| panic!("meta of {node:?}: {e}"))
+        .get(holon_loro::STABLE_ID)
+        .unwrap_or_else(|| panic!("{node:?} carries no stable id"))
+        .into_value()
+        .unwrap_or_else(|c| panic!("the stable id of {node:?} is a container: {c:?}"));
+    match id {
+        loro::LoroValue::String(s) => EntityUri::block(&s).to_string(),
+        other => panic!("the stable id of {node:?} is not a string: {other:?}"),
+    }
+}
+
+/// Label every commit of `doc` with `mark` until the subscription drops. A
+/// commit message set beforehand does not survive the reads a backend op makes
+/// first.
+fn mark_commits(doc: &loro::LoroDoc, mark: &'static str) -> loro::Subscription {
+    doc.subscribe_pre_commit(Box::new(move |commit| {
+        commit.modifier.set_message(mark);
+        true
+    }))
+}
+
+/// The message of the change that last placed `node`.
+fn winner_message(doc: &loro::LoroDoc, node: loro::TreeID) -> Option<String> {
+    let tree = doc.get_tree(holon_loro::loro_backend::TREE_NAME);
+    let winner = tree
+        .get_last_move_id(&node)
+        .unwrap_or_else(|| panic!("{node:?} has no placing op"));
+    doc.get_change(winner)
+        .unwrap_or_else(|| panic!("the change of {winner:?} is not in the oplog"))
+        .message
+        .map(|m| m.to_string())
+}
+
+/// Spec rule B (BlockCarriers.tla `Unseen`, `ReAssert` under "reassert"):
+/// every entry whose winning op is a system op and whose newest user op, by
+/// (lamport, peer), is a move or delete outside the winner's causal past.
+fn owed_reasserts(doc: &loro::LoroDoc) -> Vec<(String, UserOp)> {
+    let tree = doc.get_tree(holon_loro::loro_backend::TREE_NAME);
+    let tree_cid = loro::ContainerTrait::id(&tree);
+    let json =
+        doc.export_json_updates_without_peer_compression(&Default::default(), &doc.oplog_vv());
+    // Per node: (lamport, peer, op id, is_system, edit) of every tree op.
+    let mut ops: BTreeMap<loro::TreeID, Vec<(u32, u64, loro::ID, bool, TreeEdit)>> =
+        BTreeMap::new();
+    for change in &json.changes {
+        let system = matches!(change.msg.as_deref(), Some(DRAIN_MARK | REASSERT_MARK));
+        for op in &change.ops {
+            if op.container != tree_cid {
+                continue;
+            }
+            let loro::JsonOpContent::Tree(tree_op) = &op.content else {
+                panic!("a non-tree op in the tree container: {:?}", op.content)
+            };
+            let id = loro::ID::new(change.id.peer, op.counter);
+            let lamport = change.lamport + (op.counter - change.id.counter) as u32;
+            let (target, what) = match tree_op {
+                loro::JsonTreeOp::Create { target, .. } => (*target, TreeEdit::Create),
+                loro::JsonTreeOp::Move { target, parent, .. } => (*target, TreeEdit::Move(*parent)),
+                loro::JsonTreeOp::Delete { target } => (*target, TreeEdit::Delete),
+            };
+            ops.entry(target)
+                .or_default()
+                .push((lamport, change.id.peer, id, system, what));
+        }
+    }
+    let mut owed = Vec::new();
+    for (node, mut node_ops) in ops {
+        let Some(winner) = tree.get_last_move_id(&node) else {
+            continue;
+        };
+        let winner = doc
+            .get_change(winner)
+            .unwrap_or_else(|| panic!("the change of {winner:?} is not in the oplog"));
+        if !matches!(winner.message.as_deref(), Some(DRAIN_MARK | REASSERT_MARK)) {
+            continue;
+        }
+        node_ops.retain(|o| !o.3);
+        let Some((_, _, newest, _, what)) = node_ops.into_iter().max_by_key(|o| (o.0, o.1)) else {
+            continue;
+        };
+        let past = doc
+            .frontiers_to_vv(&winner.deps)
+            .unwrap_or_else(|| panic!("the causal past of {:?} is trimmed", winner.id));
+        if past.includes_id(newest) {
+            continue;
+        }
+        let what = match what {
+            TreeEdit::Create => continue,
+            TreeEdit::Move(parent) => UserOp::Move(stable_id_of(
+                &tree,
+                parent.unwrap_or_else(|| panic!("an owed move of {node:?} to the root")),
+            )),
+            TreeEdit::Delete => UserOp::Delete,
+        };
+        owed.push((stable_id_of(&tree, node), what));
+    }
+    owed
+}
+
+/// Per-side reads of the two instances, for invariants that judge each side
+/// against itself: the carriers of a fixed id, and the org projection.
+#[holon_macros::capmap_adapter]
+pub trait SutPairSides {
+    /// One child set per live carrier of `key` in the side's global tree.
+    async fn carrier_children(&self, owner: bool, key: &EntityUri) -> Vec<BTreeSet<String>>;
+
+    /// The children of `key` through the Loro-direct child read, which
+    /// resolves a stable id to ONE tree node.
+    async fn loro_direct_children(&self, owner: bool, key: &EntityUri) -> BTreeSet<String>;
+
+    /// `key` as its row, read Loro-direct.
+    async fn loro_direct_block(&self, owner: bool, key: &EntityUri) -> holon_api::Block;
+
+    /// The side's `block_raw` rows.
+    async fn side_block_raw(&self, owner: bool) -> Vec<holon_api::Block>;
+
+    /// How many org file writes the side has made so far.
+    async fn org_write_count(&self, owner: bool) -> usize;
+
+    /// The side's oplog version vectors, rendered.
+    async fn oplog_vv(&self, owner: bool) -> String;
+
+    /// Settle both sides once more.
+    async fn settle_both(&self);
+
+    /// Delete `id` with its subtree through the side's production op.
+    async fn delete_subtree_on(&self, owner: bool, id: &EntityUri);
+
+    /// Move `id` under `parent` through the side's production op.
+    async fn move_on(&self, owner: bool, id: &EntityUri, parent: &EntityUri);
+
+    /// The side's global doc Lamport height.
+    async fn lamport_height(&self, owner: bool) -> u32;
+
+    /// The reference drain: every child of a carrier that is not the
+    /// canonical one of its id moves under the id with [`DRAIN_MARK`], through
+    /// the backend's move op. It deletes nothing; returns the moves.
+    async fn drain_twins(&self, owner: bool) -> usize;
+
+    /// The re-assert rule: an entry whose winning system op did not see its
+    /// newest user move gets that move again, with [`REASSERT_MARK`]. Returns
+    /// the ops issued.
+    async fn reassert_unseen(&self, owner: bool) -> usize;
+
+    /// The side's current conditions, rendered.
+    async fn conditions(&self, owner: bool) -> Vec<String>;
+
+    /// The receiver's org files as `(path, disk, rendered)`.
+    async fn receiver_org_render_pairs(
+        &self,
+        copies: &holon_pbt_core::capabilities::CopiesByFile,
+    ) -> Vec<(String, String, String)>;
+}
+
+#[async_trait::async_trait(?Send)]
+impl SutPairSides for TwoInstanceHandle {
+    async fn carrier_children(&self, owner: bool, key: &EntityUri) -> Vec<BTreeSet<String>> {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let doc = Self::registry(handle, side)
+            .store()
+            .get_doc(DocScope::Global)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} instance has no global Loro doc: {e:#}"));
+        doc.with_read(|d| {
+            let index = holon_loro::loro_backend::build_tid_index(d);
+            let mut carriers: BTreeMap<loro::TreeID, BTreeSet<String>> = index
+                .iter()
+                .filter(|(_, id)| id.as_str() == key.as_str())
+                .map(|(tid, _)| (*tid, BTreeSet::new()))
+                .collect();
+            for node in d
+                .get_tree(holon_loro::loro_backend::TREE_NAME)
+                .get_nodes(false)
+            {
+                if let loro::TreeParentId::Node(parent) = node.parent
+                    && let Some(children) = carriers.get_mut(&parent)
+                {
+                    // A child whose stable id has not landed is still a child.
+                    children.insert(
+                        index
+                            .get(&node.id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("half-born {:?}", node.id)),
+                    );
+                }
+            }
+            Ok(carriers.into_values().collect())
+        })
+        .unwrap_or_else(|e| panic!("reading the {side} instance's Loro doc failed: {e:#}"))
+    }
+
+    async fn loro_direct_children(&self, owner: bool, key: &EntityUri) -> BTreeSet<String> {
+        self.loro_authority(owner)
+            .await
+            .list_row_children(key.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("Loro-direct children of {key}: {e}"))
+            .into_iter()
+            .collect()
+    }
+
+    async fn loro_direct_block(&self, owner: bool, key: &EntityUri) -> holon_api::Block {
+        self.loro_authority(owner)
+            .await
+            .get_row_block(key.as_str())
+            .await
+            .unwrap_or_else(|e| panic!("Loro-direct read of {key}: {e}"))
+    }
+
+    async fn side_block_raw(&self, owner: bool) -> Vec<holon_api::Block> {
+        self.block_raw(owner).await
+    }
+
+    async fn org_write_count(&self, owner: bool) -> usize {
+        let handle = if owner { &self.owner } else { &self.receiver };
+        handle
+            .frontend()
+            .expect("both instances boot a frontend session")
+            .org_fs()
+            .write_targets()
+            .len()
+    }
+
+    async fn oplog_vv(&self, owner: bool) -> String {
+        self.oplog_vvs(owner).await
+    }
+
+    async fn delete_subtree_on(&self, owner: bool, id: &EntityUri) {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let id = self.resolve_owner_id(id);
+        let mut params = holon_api::StorageEntity::new();
+        params.insert("id".into(), holon_api::Value::String(id.to_string()));
+        dispatch_op(handle, side, "block", "delete_subtree", params)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} refused to delete {id}: {e:#}"));
+    }
+
+    async fn move_on(&self, owner: bool, id: &EntityUri, parent: &EntityUri) {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let id = self.resolve_owner_id(id);
+        let mut params = holon_api::StorageEntity::new();
+        params.insert("id".into(), holon_api::Value::String(id.to_string()));
+        params.insert(
+            "parent_id".into(),
+            holon_api::Value::String(parent.to_string()),
+        );
+        dispatch_op(handle, side, "block", "move_block", params)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} refused to move {id} under {parent}: {e:#}"));
+    }
+
+    async fn lamport_height(&self, owner: bool) -> u32 {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        Self::registry(handle, side)
+            .store()
+            .get_doc(DocScope::Global)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} instance has no global Loro doc: {e:#}"))
+            .with_read(|d| Ok(holon_loro::loro_backend::doc_lamport_height(d)))
+            .unwrap_or_else(|e| panic!("reading the {side} instance's Loro doc failed: {e:#}"))
+    }
+
+    async fn drain_twins(&self, owner: bool) -> usize {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let doc = Self::registry(handle, side)
+            .store()
+            .get_doc(DocScope::Global)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} instance has no global Loro doc: {e:#}"));
+        let moves: Vec<(EntityUri, EntityUri, loro::TreeID)> = doc
+            .with_read(|d| {
+                let tree = d.get_tree(holon_loro::loro_backend::TREE_NAME);
+                let index = holon_loro::loro_backend::build_tid_index(d);
+                let mut carriers: BTreeMap<&str, Vec<loro::TreeID>> = BTreeMap::new();
+                for (tid, id) in &index {
+                    carriers.entry(id.as_str()).or_default().push(*tid);
+                }
+                for tids in carriers.values_mut() {
+                    tids.sort();
+                }
+                let mut moves = Vec::new();
+                for (key, tids) in carriers.iter().filter(|(_, t)| t.len() > 1) {
+                    for extra in &tids[1..] {
+                        for node in tree.get_nodes(false) {
+                            if node.parent == loro::TreeParentId::Node(*extra) {
+                                let entry = index.get(&node.id).unwrap_or_else(|| {
+                                    panic!("a half-born child {:?} under {key}", node.id)
+                                });
+                                // A move by id moves the canonical carrier of
+                                // that id; this child is an extra carrier of
+                                // its own id, drained by that id's pass.
+                                if carriers[entry.as_str()][0] != node.id {
+                                    continue;
+                                }
+                                moves.push((
+                                    EntityUri::parse(entry).expect("an indexed id parses"),
+                                    EntityUri::parse(key).expect("an indexed id parses"),
+                                    node.id,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(moves)
+            })
+            .unwrap_or_else(|e| panic!("reading the {side} instance's Loro doc failed: {e:#}"));
+        let backend = self.loro_authority(owner).await;
+        for (entry, key, node) in &moves {
+            let _armed = mark_commits(&doc.doc(), DRAIN_MARK);
+            holon_api::repository::CoreOperations::move_block(&backend, entry, key.clone(), None)
+                .await
+                .unwrap_or_else(|e| panic!("the {side} drain of {entry} under {key}: {e}"));
+            let raw = doc.doc();
+            let tree = raw.get_tree(holon_loro::loro_backend::TREE_NAME);
+            assert_eq!(
+                winner_message(&raw, *node).as_deref(),
+                Some(DRAIN_MARK),
+                "the {side} drain move of {entry} does not carry the drain mark; node {node:?} \
+                 now under {:?}, winner {:?}, local peer {}",
+                tree.parent(*node),
+                tree.get_last_move_id(node),
+                raw.peer_id()
+            );
+        }
+        moves.len()
+    }
+
+    async fn reassert_unseen(&self, owner: bool) -> usize {
+        let side = if owner { "owner" } else { "receiver" };
+        let handle = if owner { &self.owner } else { &self.receiver };
+        let doc = Self::registry(handle, side)
+            .store()
+            .get_doc(DocScope::Global)
+            .await
+            .unwrap_or_else(|e| panic!("the {side} instance has no global Loro doc: {e:#}"));
+        let owed = doc
+            .with_read(|d| Ok(owed_reasserts(d)))
+            .unwrap_or_else(|e| panic!("reading the {side} instance's Loro doc failed: {e:#}"));
+        let backend = self.loro_authority(owner).await;
+        for (entry, what) in &owed {
+            let uri = EntityUri::parse(entry).expect("a stable id parses");
+            let armed = mark_commits(&doc.doc(), REASSERT_MARK);
+            match what {
+                UserOp::Move(parent) => holon_api::repository::CoreOperations::move_block(
+                    &backend,
+                    &uri,
+                    EntityUri::parse(parent).expect("a stable id parses"),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("the {side} re-assert of {entry} under {parent}: {e}")),
+                UserOp::Delete => {
+                    holon_api::repository::CoreOperations::delete_block(&backend, entry)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("the {side} re-assert of the delete of {entry}: {e}")
+                        })
+                }
+            }
+            drop(armed);
+            let again = doc
+                .with_read(|d| Ok(owed_reasserts(d)))
+                .expect("re-reading the doc");
+            assert!(
+                !again.iter().any(|(e, _)| e == entry),
+                "the {side} re-assert of {entry} did not land as a system op that saw the user op"
+            );
+        }
+        owed.len()
+    }
+
+    async fn conditions(&self, owner: bool) -> Vec<String> {
+        let handle = if owner { &self.owner } else { &self.receiver };
+        handle
+            .frontend()
+            .expect("both instances boot a frontend session")
+            .degraded_bus()
+            .expect("a Loro-backed session registers its condition bus")
+            .current()
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect()
+    }
+
+    async fn settle_both(&self) {
+        converge_handle(&self.owner, CONVERGE_BUDGET).await;
+        converge_handle(&self.receiver, CONVERGE_BUDGET).await;
+    }
+
+    async fn receiver_org_render_pairs(
+        &self,
+        copies: &holon_pbt_core::capabilities::CopiesByFile,
+    ) -> Vec<(String, String, String)> {
+        use holon_pbt_core::capabilities::SutOrgRender;
+        self.receiver
+            .frontend()
+            .expect("the receiver boots a frontend session")
+            .snapshot_org_render_pairs(copies)
+            .await
+    }
+}
+
 /// The caps this slice adds ON TOP of the wide owner map it boots through the
 /// same production builder. Read by the non-vacuity guard as cap evidence that
 /// the sharing transitions have a shipped home — the two-instance analog of
@@ -1299,6 +1747,7 @@ pub fn two_instance_cap_ids() -> Vec<holon_pbt_core::composition::CapId> {
     vec![
         CapId::of::<dyn SutTwoInstance>(),
         CapId::of::<dyn SutReceiverBackend>(),
+        CapId::of::<dyn SutPairSides>(),
     ]
 }
 
@@ -1337,6 +1786,13 @@ impl ReferenceStateMachine for TwoInstanceMachine {
         // The SECOND writer. Gated in its own generator on a delivered parent,
         // so it can only draw once the receiver provably holds something.
         offer!(ReceiverCreateBlock);
+        // Fixed-id twins: gated with the second writer, because a reverse round
+        // reds the open fixed-id boot collision
+        // (`two_writer_alphabet_enabled`).
+        if crate::pbt::sharing_state::two_writer_alphabet_enabled() {
+            offer!(CreateFixedIdOffline);
+            offer!(DeletePage);
+        }
         // The per-page share and the receiver's move of its placement (the
         // Overlay proposal's increment 1). Exclusive with `ShareContainer`.
         offer!(SharePage);

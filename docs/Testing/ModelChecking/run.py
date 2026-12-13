@@ -234,6 +234,60 @@ WORK_RUNTIME = {
         "NeverReimport": ("INVARIANT", True, "witness of ReimportEmptyDelta"),
         "NeverMergeFolds": ("INVARIANT", True, "witness of MergeStepTerminates and MergeFiringBound"),
     },
+    "BlockCarriers_drain": {
+        "LogicalParentIsUsers": ("INVARIANT", True, "open defect of the drain design without the re-assert "
+                                 "rule: a drain move on one device, concurrent with a user's move or delete "
+                                 "of the entry on the other, has the larger lamport and wins"),
+        "UserMoveKept": ("INVARIANT", True, "open defect of the drain design without the re-assert rule: "
+                         "the drain move overrides the user's move of the entry to another page"),
+        "DeletedEntryStaysDeleted": ("INVARIANT", True, "open defect of the drain design without the "
+                                     "re-assert rule: the drain move brings a deleted entry back"),
+    },
+    "BlockCarriers_reassert_any": {
+        "LogicalParentIsUsers": ("INVARIANT", True, "open defect of a re-assert rule owed for any unseen user "
+                                 "move: it re-asserts an older user delete when the newest user op of the "
+                                 "entry is a move the drain saw"),
+    },
+    "BlockCarriers_drain_core": {
+        "AllEntriesUnderCanonical": ("INVARIANT", False, "property"),
+        "NoEntryLost": ("INVARIANT", False, "property"),
+        "DeletedStaysDeleted": ("INVARIANT", False, "property"),
+        "MergeFiringBound": ("INVARIANT", False, "property"),
+        "ReimportEmptyDelta": ("INVARIANT", False, "property"),
+        "MergeStepTerminates": ("PROPERTY", False, "property"),
+        "NeverDrainMoves": ("INVARIANT", True, "witness of AllEntriesUnderCanonical and MergeFiringBound"),
+        "NeverQuiescentTwinWithEntry": ("INVARIANT", True, "witness of AllEntriesUnderCanonical"),
+        "NeverEntryGone": ("INVARIANT", True, "witness of NoEntryLost"),
+        "NeverDeleteOfTwoCarriers": ("INVARIANT", True, "witness of DeletedStaysDeleted"),
+        "NeverReimport": ("INVARIANT", True, "witness of ReimportEmptyDelta"),
+    },
+    "BlockCarriers_drain_user": {
+        "LogicalParentIsUsers": ("INVARIANT", False, "property"),
+        "UserMoveKept": ("INVARIANT", False, "property"),
+        "DeletedEntryStaysDeleted": ("INVARIANT", False, "property"),
+        "AllEntriesUnderCanonical": ("INVARIANT", False, "property"),
+        "NoEntryLost": ("INVARIANT", False, "property"),
+        "ReassertBound": ("INVARIANT", False, "property"),
+        "ReassertTerminates": ("PROPERTY", False, "property"),
+        "NeverUserMoveAndDrain": ("INVARIANT", True, "witness of UserMoveKept"),
+        "NeverUserDeleteAndDrain": ("INVARIANT", True, "witness of DeletedEntryStaysDeleted"),
+        "NeverTwoUserMoves": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
+        "NeverUserMoveIntoPage": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
+        "NeverQuiescentAfterUserMoveAndDrain": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
+        "NeverReasserts": ("INVARIANT", True, "witness of ReassertBound and ReassertTerminates"),
+        "NeverTwoReasserters": ("INVARIANT", True, "witness of ReassertBound"),
+        "NeverQuiescentTwinWithEntry": ("INVARIANT", True, "witness of AllEntriesUnderCanonical"),
+        "NeverEntryGone": ("INVARIANT", True, "witness of NoEntryLost"),
+    },
+    "BlockCarriers_drain_user3": {
+        "LogicalParentIsUsers": ("INVARIANT", False, "property"),
+        "UserMoveKept": ("INVARIANT", False, "property"),
+        "DeletedEntryStaysDeleted": ("INVARIANT", False, "property"),
+        "ReassertBound": ("INVARIANT", False, "property"),
+        "NeverTwoDrainers": ("INVARIANT", True, "witness of the drain_user3 rows: two devices drain one entry"),
+        "NeverReasserts": ("INVARIANT", True, "witness of ReassertBound"),
+        "NeverQuiescentAfterUserMoveAndDrain": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
+    },
     "ShareBootWriteback_block_sibling_holds": {
         "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
         "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
@@ -432,7 +486,8 @@ WORK_RUNTIME_TEETH = {
 # full model, which only --scheduled checks -> the config whose rows and teeth it has: TLC's run time grows
 # with the machine load, so the gate checks smaller models or none (WorkRuntimeSpike.md, "Gate and scheduled models").
 SCHEDULED = {"WorkRuntime_l0sched": "WorkRuntime_l0", "WorkRuntime_l0livesched": "WorkRuntime_l0live",
-             "WorkRuntime_l0person": "WorkRuntime_l0person"}
+             "WorkRuntime_l0person": "WorkRuntime_l0person",
+             "BlockCarriers_drain_user3": "BlockCarriers_drain_user3"}
 WORK_RUNTIME |= {full: WORK_RUNTIME[rows] for full, rows in SCHEDULED.items()}
 WORK_RUNTIME_TEETH |= {full: WORK_RUNTIME_TEETH[rows] for full, rows in SCHEDULED.items() if rows in WORK_RUNTIME_TEETH}
 # specs whose violating returns windows.py counts by pipeline stage

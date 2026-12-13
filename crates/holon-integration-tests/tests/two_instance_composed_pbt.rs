@@ -3359,3 +3359,5 @@ proptest! {
         rt.block_on(check_rebuilt_receiver(&ref_state, &case));
     }
 }
+
+mod vault_replication;

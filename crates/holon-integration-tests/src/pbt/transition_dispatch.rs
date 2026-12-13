@@ -272,7 +272,8 @@ macro_rules! declare_e2e_transitions {
             + ::holon_pbt_core::capabilities::SutCyclicPlaceAttempt
             + ::holon_pbt_core::capabilities::SutPrivateFieldWriteAttempt
             + $crate::pbt::transitions::apply_mutation::SutApplyMutation
-            + $crate::pbt::transitions::start_app::SutBootWatches>
+            + $crate::pbt::transitions::start_app::SutBootWatches
+            + $crate::pbt::composed::two_instance::SutPairSides>
             ::holon_pbt_core::TransitionImpl<
                 $crate::pbt::reference_state::ReferenceState,
                 S,

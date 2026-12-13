@@ -211,7 +211,7 @@ section 5, "Engines as substitution transitions").
 
 `BlockCarriers.tla` states what "one carrier per block id after sync" means.
 Two devices create the same block id offline, so the id gets one Loro tree
-node (a carrier) per device. The spec has two configs:
+node (a carrier) per device. The designs and their configs:
 
 - `BlockCarriers_today.cfg`: the import is the notify path, and a delete
   removes only the smallest carrier. TLC finds the deleted block live again
@@ -220,7 +220,58 @@ node (a carrier) per device. The spec has two configs:
   frontier, and enables `CarrierMerge(id)` for each id of its delta.
   `CarrierMerge` is a separate step that folds the extra carriers into the
   smallest; a delete removes every carrier. All properties hold.
+- Design `drain`: as `fixed`, but `CarrierMerge` deletes no carrier. It
+  moves each live child (entry) of an extra carrier under the smallest, as a
+  system op. An entry's place is its create or move op with the largest
+  (lamport, device), as in a Loro tree. A user creates an entry, moves it to
+  another page or deletes it (a move to the trash).
+- Design `reassert`: as `drain`, plus the re-assert rule. When the winning op
+  of an entry is a system op (a drain or a re-assert) and the newest user op
+  of the entry is not in its causal past, any device that holds both issues
+  that user op again, as a system op. When that op put the entry under the
+  page of a block id, the re-assert targets the page's canonical carrier.
+  Each system op carries its causal past (`seen`).
+- Design `reassert_any`: as `reassert`, but the rule is owed for any user
+  move that the winning system op did not see, not only the newest user op.
 
-The properties: `OneCarrierAtQuiescence`, `DeletedStaysDeleted`,
-`ReimportEmptyDelta`, `MergeFiringBound` and `MergeStepTerminates`. Each
-has a witness row in `run.py` that shows its subject is reached.
+A user op moves an entry to another page, into or within the page of a block
+id, or deletes it.
+
+The configs of the drain designs:
+
+- `BlockCarriers_drain.cfg` (`drain`, 2 devices, one entry, one user op per
+  device): TLC violates `LogicalParentIsUsers`, `UserMoveKept` and
+  `DeletedEntryStaysDeleted`. One device drains an entry while the other,
+  offline, moves or deletes it. The drain move can have the larger lamport,
+  so it wins, and a deleted entry comes back. These rows show why the
+  re-assert rule is needed.
+- `BlockCarriers_drain_core.cfg` (`reassert`, 2 devices, one entry per
+  device, no user entry ops): `AllEntriesUnderCanonical`, `NoEntryLost`,
+  `DeletedStaysDeleted`, `MergeFiringBound`, `ReimportEmptyDelta` and
+  `MergeStepTerminates` hold.
+- `BlockCarriers_reassert_any.cfg` (`reassert_any`, as `drain_user`): TLC
+  violates `LogicalParentIsUsers`. A device moves the entry within its page,
+  then drains it; the other device, offline, deletes it. The drain wins, and
+  the other device re-asserts its delete, though the newest user op is the
+  move. This row shows why the rule re-asserts only the newest user op.
+- `BlockCarriers_drain_user.cfg` (`reassert`, 2 devices, one entry, one user
+  op per device): `LogicalParentIsUsers`, `UserMoveKept`,
+  `DeletedEntryStaysDeleted`, `AllEntriesUnderCanonical`, `NoEntryLost`,
+  `ReassertBound` and `ReassertTerminates` hold. Both devices re-assert one
+  entry in some behaviours, and no ping-pong follows.
+- `BlockCarriers_drain_user3.cfg` (`reassert`, 3 devices, one entry, two user
+  ops): two devices drain one entry. The exhaustive check does not finish,
+  so it is in `SCHEDULED`. TLC simulation found no violation; that is
+  partial evidence.
+
+`LogicalParentIsUsers` holds at quiescence: the page of every entry is the
+page the newest user op gave it. `UserMoveKept` and `DeletedEntryStaysDeleted`
+are its two special cases. Between quiescent states an entry can be on an
+older user's page for a while (with 3 devices, in the trash) until the owed
+re-assert fires.
+
+The properties of `today` and `fixed`: `OneCarrierAtQuiescence`,
+`DeletedStaysDeleted`, `ReimportEmptyDelta`, `MergeFiringBound` and
+`MergeStepTerminates`. `OneCarrierAtQuiescence` does not apply to the drain
+designs. Each property that holds has a witness row in `run.py` that shows
+its subject is reached.

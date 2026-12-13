@@ -82,6 +82,14 @@ const NOT_TOURED: &[(&str, &str)] = &[
         "needs a second instance, which full_headless does not wire",
     ),
     (
+        "CreateFixedIdOffline",
+        "needs a second instance, which full_headless does not wire",
+    ),
+    (
+        "DeletePage",
+        "needs a second instance, which full_headless does not wire",
+    ),
+    (
         "MovePlacedRoot",
         "needs a second instance, which full_headless does not wire",
     ),

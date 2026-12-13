@@ -126,6 +126,7 @@ mod crash_restart;
 mod create_block_under_focus;
 mod create_directory;
 mod create_document;
+pub mod create_fixed_id_offline;
 pub(crate) mod create_page_at_freed_path;
 pub mod create_typed_entity;
 mod declare_typed_schema;
@@ -134,6 +135,7 @@ pub mod delete_backward;
 mod delete_document;
 mod delete_headline_while_off;
 mod delete_line_from_file;
+pub mod delete_page;
 pub mod delete_placed_root;
 pub mod delete_placement_parent;
 pub mod delete_placement_record;
@@ -254,6 +256,7 @@ pub use crash_restart::CrashRestart;
 pub use create_block_under_focus::CreateBlockUnderFocus;
 pub use create_directory::CreateDirectory;
 pub use create_document::CreateDocument;
+pub use create_fixed_id_offline::CreateFixedIdOffline;
 pub use create_page_at_freed_path::CreatePageAtFreedPath;
 pub use create_typed_entity::CreateTypedEntity;
 pub use declare_typed_schema::DeclareTypedSchema;
@@ -262,6 +265,7 @@ pub use delete_backward::DeleteBackward;
 pub use delete_document::DeleteDocument;
 pub use delete_headline_while_off::DeleteHeadlineWhileOff;
 pub use delete_line_from_file::DeleteLineFromFile;
+pub use delete_page::DeletePage;
 pub use delete_placed_root::DeletePlacedRoot;
 pub use delete_placement_parent::DeletePlacementParent;
 pub use delete_placement_record::DeletePlacementRecord;
@@ -492,6 +496,8 @@ crate::declare_e2e_transitions! {
         ShareContainer(ShareContainer),
         SyncNow(SyncNow),
         ReceiverCreateBlock(ReceiverCreateBlock),
+        CreateFixedIdOffline(CreateFixedIdOffline),
+        DeletePage(DeletePage),
         SharePage(SharePage),
         MovePlacedRoot(MovePlacedRoot),
         DeletePlacedRoot(DeletePlacedRoot),
