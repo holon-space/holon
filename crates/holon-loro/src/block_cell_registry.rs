@@ -139,14 +139,11 @@ impl BlockCellRegistry {
         let Some((store, runtime)) = self.text_undo_arm.as_ref() else {
             return;
         };
-        let store = store.clone();
-        // Own thread: this runs on a reactor worker, where a bare `block_on`
-        // panics.
-        let armed = std::thread::scope(|s| {
-            s.spawn(|| runtime.block_on(store.ensure_text_undo()))
-                .join()
-                .expect("the text-undo arming thread panicked")
-        });
+        let armed = holon_api::bridge_thread::block_on_runtime(
+            "BlockCellRegistry::arm_text_undo",
+            runtime,
+            store.ensure_text_undo(),
+        );
         if let Err(e) = armed {
             // Disclosed, not swallowed: typing still works, undo does not.
             tracing::error!(

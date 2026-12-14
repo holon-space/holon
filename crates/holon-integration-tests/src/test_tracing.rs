@@ -292,8 +292,8 @@ fn current_scope_opt() -> Option<TestScope> {
 /// shrinks the window that actually drove it.
 #[cfg(feature = "test-infra")]
 fn install_bridge_thread_adoption() {
-    holon_frontend::bridge_thread::install_bridge_thread_hook(
-        holon_frontend::bridge_thread::BridgeThreadHook {
+    holon_api::bridge_thread::install_bridge_thread_hook(
+        holon_api::bridge_thread::BridgeThreadHook {
             current: || current_scope_opt().map(|TestScope(id)| id),
             enter: |id| register_worker_thread(TestScope(id)),
             leave: unregister_worker_thread,

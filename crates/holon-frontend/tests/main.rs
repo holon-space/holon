@@ -1,6 +1,7 @@
 mod accordion;
 mod answer_form;
 mod authored_builder_input_draws_error;
+mod block_on_runtime_contract;
 mod bottom_dock;
 mod builder_panic_is_caught_and_disclosed;
 mod chat_view_render;
@@ -37,6 +38,7 @@ mod sidebar_creation_slot;
 mod slot_reconcile;
 mod state_toggle_bool_binding;
 mod stored_secret_row;
+mod sync_wait_frees_its_worker;
 mod text_color_token;
 mod text_style_kwarg;
 mod ui_watermark_schedule;

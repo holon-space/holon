@@ -21,6 +21,7 @@ pub mod block;
 pub mod block_mutation;
 pub mod block_read_model;
 pub mod block_write_field;
+pub mod bridge_thread;
 pub mod capability;
 pub mod caseless;
 pub mod change_set;
