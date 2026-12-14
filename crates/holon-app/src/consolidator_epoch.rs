@@ -23,7 +23,6 @@
 //! in their own crates.
 
 use std::path::Path;
-use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -31,11 +30,8 @@ use anyhow::bail;
 use holon_api::capability::ConsolidatorId;
 use holon_core::replica_state::DurableReplicaState;
 use holon_filesystem::RealFileSystem;
-use holon_filesystem::fs_port::FileSystem;
-use holon_filesystem::state_dir::EntryKind;
 use holon_filesystem::state_dir::StateDir;
 use holon_filesystem::state_dir::VAULT_STATE_DIR;
-use holon_filesystem::state_dir::not_real;
 
 /// Startup guard for Model.md invariant 10. Reads `HOLON_CONSOLIDATOR_MIGRATE`
 /// and delegates to [`guard_with_migrate`].
@@ -78,7 +74,7 @@ fn guard_with_migrate(
     };
     let marker_path = marker_dir.join("consolidator");
 
-    let Some(found) = find_marker(&marker_path)? else {
+    let Some(body) = find_marker(&marker_path)? else {
         write_marker(&marker_path, configured)?;
         tracing::info!(
             marker = %marker_path.display(),
@@ -88,7 +84,7 @@ fn guard_with_migrate(
         return Ok(());
     };
 
-    let persisted = read_marker(&found)?;
+    let persisted = parse_marker(&marker_path, &body)?;
     if &persisted == configured {
         return Ok(());
     }
@@ -135,9 +131,9 @@ fn marker_home(path: &Path) -> (&Path, &std::ffi::OsStr) {
     (root, path.file_name().expect("the marker has a name"))
 }
 
-/// The marker as a regular file in a real state folder; `None` when one of
-/// the two is absent.
-fn find_marker(path: &Path) -> Result<Option<PathBuf>> {
+/// The text of the marker, Holon's own file in a real state folder; `None`
+/// when one of the two is absent.
+fn find_marker(path: &Path) -> Result<Option<String>> {
     let (root, name) = marker_home(path);
     let Some(dir) = StateDir::find(&RealFileSystem, root, Path::new(""))
         .with_context(|| format!("the folder of the consolidator marker {}", path.display()))?
@@ -145,11 +141,8 @@ fn find_marker(path: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let path = dir.path().join(name);
-    match RealFileSystem.entry_at(&path)? {
-        None => Ok(None),
-        Some(EntryKind::File) => Ok(Some(path)),
-        Some(found) => Err(not_real(&path, found, EntryKind::File).into()),
-    }
+    holon_filesystem::fs_port::read_own_file_blocking(&path)
+        .with_context(|| format!("read consolidator marker {}", path.display()))
 }
 
 fn write_marker(path: &Path, id: &ConsolidatorId) -> Result<()> {
@@ -171,9 +164,7 @@ fn write_marker(path: &Path, id: &ConsolidatorId) -> Result<()> {
         .with_context(|| format!("write consolidator marker {}", path.display()))
 }
 
-fn read_marker(path: &Path) -> Result<ConsolidatorId> {
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("read consolidator marker {}", path.display()))?;
+fn parse_marker(path: &Path, body: &str) -> Result<ConsolidatorId> {
     let id_line = body
         .lines()
         .find_map(|l| l.strip_prefix("consolidator = "))

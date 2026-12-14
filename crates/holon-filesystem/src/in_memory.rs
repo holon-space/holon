@@ -820,6 +820,18 @@ impl FileSystem for InMemoryFileSystem {
         Ok(())
     }
 
+    async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+        match self.entry_at(path)? {
+            None => Ok(None),
+            Some(crate::state_dir::EntryKind::File) => self.read_to_string(path).await.map(Some),
+            Some(found) => Err(crate::state_dir::not_real(
+                path,
+                found,
+                crate::state_dir::EntryKind::File,
+            )),
+        }
+    }
+
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<crate::state_dir::EntryKind>> {
         let st = self.lock();
         let path = st.spelled(&normalize(path));

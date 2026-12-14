@@ -31,7 +31,7 @@ use crate::state_folder_support::Ground;
 use crate::state_folder_support::Kind;
 
 #[derive(Debug, Clone, Copy)]
-enum Write {
+enum Op {
     Put,
     PutIntent,
     KeepCopy,
@@ -39,12 +39,12 @@ enum Write {
     WriteSwapping,
 }
 
-const WRITES: [Write; 5] = [
-    Write::Put,
-    Write::PutIntent,
-    Write::KeepCopy,
-    Write::WriteNew,
-    Write::WriteSwapping,
+const WRITES: [Op; 5] = [
+    Op::Put,
+    Op::PutIntent,
+    Op::KeepCopy,
+    Op::WriteNew,
+    Op::WriteSwapping,
 ];
 const NAMES: [&str; 5] = [
     "put",
@@ -64,7 +64,7 @@ const SLOT_KINDS: [Kind; 5] = [
     Kind::HardLinkInsideTheVault,
 ];
 
-type Case = (Write, Kind, Kind, String);
+type Case = (Op, Kind, Kind, String);
 
 fn drawn(&(write, kind, _, _): &Case) -> Vec<(&'static str, Kind)> {
     vec![(NAMES[write as usize], kind)]
@@ -86,18 +86,18 @@ fn a_write_lands_and_changes_only_its_own_files(
     let source = root.join("sub/page.org");
     let new = root.join("new.org");
     let slot = match write {
-        Write::WriteNew => swap_temp_path(&new).unwrap(),
+        Op::WriteNew => swap_temp_path(&new).unwrap(),
         _ => swap_temp_path(&v.path).unwrap(),
     };
-    if matches!(write, Write::WriteNew | Write::WriteSwapping) {
+    if matches!(write, Op::WriteNew | Op::WriteSwapping) {
         ground.plant(&slot, at_slot, false, "left by a crash\n");
     }
     let target: PathBuf = match write {
-        Write::Put => base.clone(),
-        Write::PutIntent => base.with_extension("intent"),
-        Write::KeepCopy => kept.clone(),
-        Write::WriteNew => new.clone(),
-        Write::WriteSwapping => v.path.clone(),
+        Op::Put => base.clone(),
+        Op::PutIntent => base.with_extension("intent"),
+        Op::KeepCopy => kept.clone(),
+        Op::WriteNew => new.clone(),
+        Op::WriteSwapping => v.path.clone(),
     };
     let folders = [
         state.clone(),
@@ -107,8 +107,10 @@ fn a_write_lands_and_changes_only_its_own_files(
     ];
     let own = |path: &Path, entry: &Entry| match (write, entry) {
         (_, Entry::Folder) => folders.iter().any(|f| f == path),
-        (Write::KeepCopy, _) => path.parent() == Some(kept.as_path()),
-        (Write::WriteSwapping, _) => *path == target || *path == slot,
+        (Op::KeepCopy, _) => {
+            path.parent() == Some(kept.as_path()) && !path.to_string_lossy().contains(".holon-tmp-")
+        }
+        (Op::WriteSwapping, _) => *path == target || *path == slot,
         _ => *path == target,
     };
     let before = ground.others(own);
@@ -120,22 +122,22 @@ fn a_write_lands_and_changes_only_its_own_files(
         .unwrap();
     let landed: std::io::Result<PathBuf> = runtime.block_on(async {
         match write {
-            Write::Put => sidecars.put(&row, &text).await.map(|_| target.clone()),
-            Write::PutIntent => sidecars
+            Op::Put => sidecars.put(&row, &text).await.map(|_| target.clone()),
+            Op::PutIntent => sidecars
                 .put_intent(&row, &text)
                 .await
                 .map(|()| target.clone()),
-            Write::KeepCopy => v
+            Op::KeepCopy => v
                 .controller
                 .keep_copy(&source, &[&text], holon_conditions::KeptCopy::HeldText)
                 .await
                 .map(|copies| copies[0].clone())
                 .map_err(std::io::Error::other),
-            Write::WriteNew => RealFileSystem
+            Op::WriteNew => RealFileSystem
                 .write_new(&new, text.as_bytes())
                 .await
                 .map(|()| target.clone()),
-            Write::WriteSwapping => RealFileSystem
+            Op::WriteSwapping => RealFileSystem
                 .write_swapping(&v.path, text.as_bytes())
                 .await
                 .map(|_| target.clone()),
@@ -179,8 +181,7 @@ fn a_write_stages_only_where_nothing_is() {
         .into_iter()
         .flat_map(|kind| WRITES.map(|write| (write, kind, Kind::Absent, text())))
         .chain(SLOT_KINDS.into_iter().flat_map(|at_slot| {
-            [Write::WriteNew, Write::WriteSwapping]
-                .map(|write| (write, Kind::Absent, at_slot, text()))
+            [Op::WriteNew, Op::WriteSwapping].map(|write| (write, Kind::Absent, at_slot, text()))
         }))
         .collect();
     state_folder_support::check_each_of(

@@ -194,6 +194,9 @@ pub trait FileSystem: Send + Sync {
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()>;
     /// What `path` is, a link not followed; `None` when nothing is there.
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>>;
+    /// The text of the file Holon left at `path`, `None` when nothing is
+    /// there; see [`read_own_file_blocking`].
+    async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>>;
     /// Make the one folder `path` in a parent that exists. Anything already
     /// at `path`, a link too, is an `AlreadyExists` error and is not followed.
     fn create_dir(&self, path: &Path) -> std::io::Result<()>;
@@ -380,6 +383,13 @@ impl FileSystem for RealFileSystem {
         std::fs::create_dir(path)
     }
 
+    async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || read_own_file_blocking(&path))
+            .await
+            .map_err(|e| std::io::Error::other(format!("read join error: {e}")))?
+    }
+
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => Ok(Some(EntryKind::of(meta.file_type()))),
@@ -405,16 +415,21 @@ const ATOMIC_TEMP_INFIX: &str = ".holon-tmp-";
 /// yields it) and its extension is not `.org` (every org-relevance filter —
 /// `file_watcher::scan_directory`, `is_org_relevant`, the rename pairing's
 /// `is_org_ext` — tests the extension). Same directory as the target so the
-/// rename stays within one filesystem.
+/// rename stays within one filesystem. The number is a keyed hash of a
+/// counter, so another device that writes the vault cannot name it ahead.
 pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::hash::BuildHasher;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("atomic write target has no file name: {}", path.display()),
         )
     })?;
-    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unique = KEY
+        .get_or_init(std::hash::RandomState::new)
+        .hash_one(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mut temp = std::ffi::OsString::from(".");
     temp.push(name);
     temp.push(format!(
@@ -426,7 +441,9 @@ pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
 
 /// The temp path of the exchange that writes `path`. One per file, so the boot
 /// finds what a crash left there: the controller writes a file once at a
-/// time. Its pid field is 0, which no user process has.
+/// time. Its pid field is 0, which no user process has. Holon only renames
+/// onto it and reads it with [`read_own_file_blocking`]: anyone may put a
+/// file there.
 pub fn swap_temp_path(path: &Path) -> std::io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -583,16 +600,13 @@ fn replace_via_temp(
     barrier: Barrier,
     expected: Option<&FileStamp>,
 ) -> std::io::Result<WriteBack> {
-    let temp = atomic_temp_path(path)?;
-    let replace = || -> std::io::Result<WriteBack> {
-        #[cfg(feature = "crash-injection")]
-        crate::crash_injection::staging_name(&temp);
-        let mut file = std::fs::File::create(&temp)?;
+    let (temp, file) = create_staged(path).map_err(|e| at_path("atomically writing", path, e))?;
+    let replace = |mut file: std::fs::File| -> std::io::Result<WriteBack> {
         std::io::Write::write_all(&mut file, contents)?;
         // A replacement must not silently reset a file's mode; the target's
         // permissions are the user's, not ours.
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&temp, meta.permissions())?;
+            file.set_permissions(meta.permissions())?;
         }
         if barrier == Barrier::Durable {
             file.sync_all()?;
@@ -613,7 +627,7 @@ fn replace_via_temp(
         }
         Ok(WriteBack::Written)
     };
-    replace()
+    replace(file)
         .map_err(|e| drop_staged(&temp, e))
         // A bare `No such file or directory (os error 2)` names neither the
         // file nor the missing parent, so a write-back failure reaches the
@@ -631,18 +645,17 @@ fn replace_via_temp(
 fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>> {
     let temp = swap_temp_path(path)?;
     let held = temp.exists();
-    let staged = atomic_temp_path(path)?;
-    let stage = || -> std::io::Result<()> {
-        #[cfg(feature = "crash-injection")]
-        crate::crash_injection::staging_name(&staged);
-        let mut file = std::fs::File::create(&staged)?;
+    let (staged, file) =
+        create_staged(path).map_err(|e| at_path("staging the exchange for", path, e))?;
+    let stage = |mut file: std::fs::File| -> std::io::Result<()> {
         std::io::Write::write_all(&mut file, contents)?;
         if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&staged, meta.permissions())?;
+            file.set_permissions(meta.permissions())?;
         }
+        drop(file);
         std::fs::rename(&staged, &temp)
     };
-    stage().map_err(|e| drop_staged(&staged, at_path("staging the exchange for", path, e)))?;
+    stage(file).map_err(|e| drop_staged(&staged, at_path("staging the exchange for", path, e)))?;
     let exchanged = rename2(&temp, path, Rename::Exchange)
         .map_err(|e| refused_or_at(e, "an atomic exchange", "atomically exchanging", path));
     if let Err(e) = exchanged {
@@ -679,11 +692,11 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
 
 /// [`FileSystem::write_new`] on the real file system.
 fn create_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let temp = swap_temp_path(path)?;
-    #[cfg(feature = "crash-injection")]
-    crate::crash_injection::staging_name(&temp);
-    std::fs::write(&temp, contents)
+    let (temp, mut file) =
+        create_staged(path).map_err(|e| at_path("staging the new file", path, e))?;
+    std::io::Write::write_all(&mut file, contents)
         .map_err(|e| at_path("staging the new file", path, e))
+        .map(|()| drop(file))
         .and_then(|()| match rename2(&temp, path, Rename::NoReplace) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -703,6 +716,89 @@ fn create_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         .map_err(|e| drop_staged(&temp, e))?;
     record_durability_event(DurabilityEvent::Replaced(path.to_path_buf()));
     Ok(())
+}
+
+/// A new file at an [`atomic_temp_path`] of `path`, made only where nothing
+/// is, so a name another device took is passed over and never written
+/// through.
+fn create_staged(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    const TRIES: usize = 8;
+    for _ in 0..TRIES {
+        let temp = atomic_temp_path(path)?;
+        #[cfg(feature = "crash-injection")]
+        crate::crash_injection::staging_name(&temp);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "{TRIES} staging names beside {} were taken by files Holon did not make",
+            path.display()
+        ),
+    ))
+}
+
+/// The text of the file Holon left at `path`, `None` when nothing is there.
+/// The open follows no link and waits on no FIFO; what it opened is read
+/// only when it is a regular file with no second name, else the error names
+/// `path`. A check by path before the read would race, and a hard link to a
+/// file outside the vault passes it.
+///
+/// On Windows the open does not follow a link either; a hard link is not
+/// seen there, as std has no stable link count on that platform.
+pub fn read_own_file_blocking(path: &Path) -> std::io::Result<Option<String>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        0x0020_0000, // FILE_FLAG_OPEN_REPARSE_POINT
+    );
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(crate::state_dir::not_real(
+                path,
+                EntryKind::Link,
+                EntryKind::File,
+            ));
+        }
+        Err(e) => return Err(at_path("opening Holon's own file", path, e)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| at_path("looking at Holon's own file", path, e))?;
+    let found = EntryKind::of(meta.file_type());
+    if found != EntryKind::File {
+        return Err(crate::state_dir::not_real(path, found, EntryKind::File));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(crate::state_dir::not_real(
+            path,
+            EntryKind::HardLink,
+            EntryKind::File,
+        ));
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
+        .map_err(|e| at_path("reading Holon's own file", path, e))?;
+    Ok(Some(text))
 }
 
 /// `e` of a failed write, with the removal of its staged temp file: the temp
@@ -1121,7 +1217,12 @@ mod tests {
                     proptest::prop_assert_eq!(&disk, there);
                 }
             }
-            proptest::prop_assert!(!swap_temp_path(&target).unwrap().exists());
+            let left: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n.to_string_lossy().contains(".holon-tmp-"))
+                .collect();
+            proptest::prop_assert!(left.is_empty(), "staged files left: {left:?}");
         }
     }
 

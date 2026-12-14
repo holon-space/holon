@@ -164,7 +164,22 @@ fn open_lock_file(path: &Path) -> std::io::Result<File> {
     if !same_file(&checked, &opened) {
         return Err(not_real(path, EntryKind::Link, EntryKind::File));
     }
+    if has_second_name(&opened) {
+        return Err(not_real(path, EntryKind::HardLink, EntryKind::File));
+    }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn has_second_name(opened: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(opened) != 1
+}
+
+/// Windows has no stable std call for the link count; a hard link there is
+/// not seen.
+#[cfg(not(unix))]
+fn has_second_name(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]

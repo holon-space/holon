@@ -280,6 +280,9 @@ impl FileSystem for HarnessFs {
     fn exists(&self, path: &Path) -> bool {
         RealFileSystem.exists(path)
     }
+    async fn read_own_file(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
+        RealFileSystem.read_own_file(path).await
+    }
     fn entry_at(
         &self,
         path: &Path,

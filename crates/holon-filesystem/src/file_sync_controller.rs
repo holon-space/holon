@@ -5767,12 +5767,10 @@ impl FileSyncController {
             anyhow::bail!("{exit:?}: {} is no share mount file", path.display());
         };
         let tmp = crate::fs_port::swap_temp_path(path)?;
-        let left = match self.fs.exists(&tmp) {
-            true => Some(self.fs.read_to_string(&tmp).await.with_context(|| {
+        let left =
+            self.fs.read_own_file(&tmp).await.with_context(|| {
                 format!("{exit:?}: read the exchange temp file {}", tmp.display())
-            })?),
-            false => None,
-        };
+            })?;
         match exit {
             HoldExit::DiscardFileEdit => {}
             HoldExit::PublishHere => unreachable!("publish_here takes the PublishHere exit"),
@@ -8837,14 +8835,14 @@ impl FileSyncController {
             }
         };
         let tmp = crate::fs_port::swap_temp_path(&path)?;
-        if self.fs.exists(&tmp) {
+        let left = self
+            .fs
+            .read_own_file(&tmp)
+            .await
+            .with_context(|| format!("read the exchange temp file {}", tmp.display()))?;
+        if let Some(left) = left {
             self.trace_mount_step("BootTmp", &path, disk.as_deref().unwrap_or_default())
                 .await?;
-            let left = self
-                .fs
-                .read_to_string(&tmp)
-                .await
-                .with_context(|| format!("read the exchange temp file {}", tmp.display()))?;
             let swapped = disk.as_deref() == Some(intent.as_str());
             if left == intent
                 || (swapped && crate::base_sidecar::BaseSidecars::hash(&left) == base_hash)

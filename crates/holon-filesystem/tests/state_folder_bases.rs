@@ -273,6 +273,9 @@ impl FileSystem for Appearing<'_> {
     fn create_dir(&self, path: &Path) -> std::io::Result<()> {
         RealFileSystem.create_dir(path)
     }
+    async fn read_own_file(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
+        RealFileSystem.read_own_file(path).await
+    }
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
         let found = RealFileSystem.entry_at(path)?;
         if path == self.at && found.is_none() && !self.seen_absent.swap(true, Ordering::SeqCst) {

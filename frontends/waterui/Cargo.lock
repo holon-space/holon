@@ -3209,6 +3209,7 @@ dependencies = [
  "holon-net",
  "holon-net-shell",
  "ignore",
+ "libc",
  "notify",
  "percent-encoding",
  "serde",

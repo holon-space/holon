@@ -17,10 +17,8 @@ use std::sync::Arc;
 use holon_api::EntityUri;
 
 use crate::fs_port::FileSystem;
-use crate::state_dir::EntryKind;
 use crate::state_dir::StateDir;
 use crate::state_dir::VAULT_STATE_DIR;
-use crate::state_dir::not_real;
 
 pub struct BaseSidecars {
     vault_root: PathBuf,
@@ -73,17 +71,12 @@ impl BaseSidecars {
         StateDir::ensure(self.fs.as_ref(), &self.vault_root, Path::new(BASES))
     }
 
-    /// The text of the regular file `name` in the bases, `None` when absent.
+    /// The text of Holon's own file `name` in the bases, `None` when absent.
     async fn read(&self, name: &str) -> std::io::Result<Option<String>> {
         let Some(dir) = self.find()? else {
             return Ok(None);
         };
-        let path = dir.path().join(name);
-        match self.fs.entry_at(&path)? {
-            None => Ok(None),
-            Some(EntryKind::File) => self.fs.read_to_string(&path).await.map(Some),
-            Some(found) => Err(not_real(&path, found, EntryKind::File)),
-        }
+        self.fs.read_own_file(&dir.path().join(name)).await
     }
 
     /// Write `text` as `name` in the bases. The write replaces a link of the

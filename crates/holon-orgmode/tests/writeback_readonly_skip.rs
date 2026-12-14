@@ -255,6 +255,9 @@ impl FileSystem for ReadOnlyWriteFs {
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)
     }
+    async fn read_own_file(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
+        self.inner.read_own_file(path).await
+    }
     fn entry_at(
         &self,
         path: &Path,

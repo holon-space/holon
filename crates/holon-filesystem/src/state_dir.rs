@@ -21,6 +21,9 @@ pub enum EntryKind {
     Link,
     /// A FIFO, a socket or a device.
     Special,
+    /// A file with a second name, which may lie outside the vault. Only a
+    /// read through an open handle sees it.
+    HardLink,
 }
 
 impl EntryKind {
@@ -42,6 +45,7 @@ impl EntryKind {
             Self::Folder => "a folder",
             Self::Link => "a link",
             Self::Special => "a special file (FIFO, socket or device)",
+            Self::HardLink => "a file with a second name (a hard link)",
         }
     }
 }
