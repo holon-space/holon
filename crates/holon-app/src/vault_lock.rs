@@ -454,7 +454,12 @@ mod tests {
             [1, 0, 2, 3]
                 .into_iter()
                 .flat_map(|name| {
-                    state_folder_support::KINDS_LINKS_FIRST.map(|k| match name {
+                    let kinds = if name == 1 {
+                        state_folder_support::FILE_KINDS.to_vec()
+                    } else {
+                        state_folder_support::KINDS_LINKS_FIRST.to_vec()
+                    };
+                    kinds.into_iter().map(move |k| match name {
                         0 => Self { holon: k, ..real },
                         1 => Self { lock: k, ..real },
                         2 => Self { bases: k, ..real },
@@ -467,10 +472,11 @@ mod tests {
         fn any() -> impl proptest::strategy::Strategy<Value = Self> {
             use proptest::prelude::*;
             use state_folder_support::Kind::Real;
+            use state_folder_support::any_file_kind;
             use state_folder_support::any_kind;
             prop_oneof![
                 1 => any_kind().prop_map(|holon| Self { holon, lock: Real, bases: Real, kept: Real }),
-                3 => (any_kind(), any_kind(), any_kind())
+                3 => (any_file_kind(), any_kind(), any_kind())
                     .prop_map(|(lock, bases, kept)| Self { holon: Real, lock, bases, kept }),
             ]
         }
@@ -479,8 +485,8 @@ mod tests {
     /// Whatever another device put into the state folder, `acquire` changes
     /// no file but its own `writer.lock` in a real `.holon`, refuses the
     /// start exactly when `.holon`, `writer.lock`, `bases` or `kept` is a
-    /// link, the wrong type or a FIFO, names that path, and starts once the
-    /// bad names are gone.
+    /// link, the wrong type, a FIFO or a second name of another file, names
+    /// that path, and starts once the bad names are gone.
     #[cfg(unix)]
     #[test]
     fn acquire_changes_only_its_own_files_and_refuses_what_is_not_real() {
