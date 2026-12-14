@@ -2549,6 +2549,163 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
         });
 }
 
+/// A hold exit reads the exchange slot, where another device may have left
+/// `kind`: a real file there is read as the save a crashed exchange left; any
+/// other entry refuses the exit, naming the slot and the step that resolves
+/// it. No kept copy holds a text read through the slot, and no file but
+/// Holon's own changes.
+#[cfg(unix)]
+async fn a_hold_exit_reads_only_its_own_slot(
+    kind: crate::state_folder_support::Kind,
+    exit: HoldExit,
+) -> Result<(), String> {
+    use crate::state_folder_support::Entry;
+    use crate::state_folder_support::Ground;
+    use crate::state_folder_support::Kind;
+    const LEFT: &str = "* the save a crashed exchange left\n";
+    let v = vault();
+    std::fs::write(&v.path, shared_page_file()).map_err(|e| format!("write: {e}"))?;
+    let mount = PageMount::new(MountKind::PageShare);
+    let mut controller = v.restart().with_mount_registry(mount.clone());
+    boot_scan(&mut controller, &v).await?;
+    v.rows.lock().unwrap().clear();
+    let root = v.path.parent().expect("the vault root");
+    let bases = root.join(".holon").join("bases");
+    if bases.exists() {
+        std::fs::remove_dir_all(&bases).map_err(|e| format!("remove bases: {e}"))?;
+    }
+    mount.registered.store(true, Ordering::SeqCst);
+    edit_outside(&v.path, 0, &OutsideEdit::Content { pick: 0 })?;
+    let net = holon_net_shell::Shell::new(holon_filesystem::writeback_net::net())
+        .map_err(|e| format!("the write-back net loads: {e}"))?;
+    let mut controller = v
+        .restart()
+        .with_mount_registry(mount.clone())
+        .with_writeback_net(net.clone());
+    controller
+        .initialize()
+        .await
+        .map_err(|e| format!("initialize: {e:#}"))?;
+    controller.begin_initial_scan();
+    let scanned = controller.on_file_changed(&v.path).await;
+    controller
+        .finish_initial_scan(30_000)
+        .await
+        .map_err(|e| format!("finish the scan: {e:#}"))?;
+    if scanned.is_ok() {
+        return Err("a file that differs from the render is not held".to_string());
+    }
+    let outside = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let ground = Ground::lay(root, &outside.path().join("outside"));
+    let slot = holon_filesystem::fs_port::swap_temp_path(&v.path).map_err(|e| format!("{e}"))?;
+    ground.plant(&slot, kind, false, LEFT);
+    let not_own = [
+        ground.outside.join("notes.txt"),
+        ground.vault.join("inner/keep.txt"),
+    ]
+    .map(|p| std::fs::read_to_string(p).expect("a planted target"));
+    let holon = ground.state();
+    let own = |path: &Path, _: &Entry| {
+        path.starts_with(&holon) || *path == v.path || (kind == Kind::Real && *path == slot)
+    };
+    let before = ground.others(own);
+    let kept_dir = holon.join("kept");
+    let kept_before = kept_files(&kept_dir);
+    let calls = v.disclosures.calls().len();
+    let transition = match exit {
+        HoldExit::DiscardFileEdit => holon_filesystem::writeback_net::DISCARD_FILE_EDIT,
+        HoldExit::KeepCopy => holon_filesystem::writeback_net::KEEP_FILE_COPY,
+        HoldExit::PublishHere => unreachable!("not drawn for a hold without a Base"),
+    };
+    net.fire(
+        transition,
+        EntityUri::block(DOC_ID).as_str(),
+        holon_net::exec::OccurrenceId::caller(&format!("{exit:?}")),
+    )
+    .map_err(|e| format!("the hold remedy does not fire: {e}"))?;
+    controller
+        .drive_writeback_net()
+        .await
+        .map_err(|e| format!("drive the exit: {e:#}"))?;
+    let kept: Vec<String> = kept_files(&kept_dir)
+        .into_iter()
+        .filter(|k| !kept_before.contains(k))
+        .map(|k| std::fs::read_to_string(&k).map_err(|e| format!("read {k:?}: {e}")))
+        .collect::<Result<_, _>>()?;
+    if let Some(copy) = kept.iter().find(|k| not_own.iter().any(|t| k.contains(t))) {
+        return Err(format!(
+            "the exit kept a text it read through the slot: {copy:?}"
+        ));
+    }
+    if ground.others(own) != before {
+        return Err("the exit changed a file that is not Holon's own".to_string());
+    }
+    let after = &v.disclosures.calls()[calls..];
+    let cleared = format!(
+        "cleared {} {}",
+        v.path.display(),
+        holon_conditions::ConditionKind::SHARE_FILE_HELD
+    );
+    if kind.is_real_or_absent() {
+        if !after.contains(&cleared) {
+            return Err(format!("the exit did not lift the hold: {after:?}"));
+        }
+        if kind == Kind::Real && exit == HoldExit::KeepCopy && !kept.iter().any(|k| k == LEFT) {
+            return Err(format!("the save at the slot was not kept: {kept:?}"));
+        }
+        if crate::state_folder_support::entry_of(&slot).is_some() {
+            return Err("the exit left the slot behind".to_string());
+        }
+        return Ok(());
+    }
+    let held = format!("held {} ", v.path.display());
+    let refusal = after
+        .iter()
+        .find(|c| c.starts_with(&held) && c.contains(&format!("{exit:?} failed: ")))
+        .ok_or_else(|| format!("the exit was not refused: {after:?}"))?;
+    crate::state_folder_support::names_a_bad_path(refusal, std::slice::from_ref(&slot))
+        .map_err(|e| e.to_string())?;
+    if !refusal.contains("move it away") {
+        return Err(format!(
+            "the refusal names no step that resolves it: {refusal}"
+        ));
+    }
+    if after.contains(&cleared) {
+        return Err(format!("a refused exit lifted the hold: {after:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hold_exit_reads_the_exchange_slot_only_as_its_own_file() {
+    use crate::state_folder_support::FILE_KINDS;
+    use crate::state_folder_support::Kind;
+    const EXITS: [HoldExit; 2] = [HoldExit::KeepCopy, HoldExit::DiscardFileEdit];
+    crate::state_folder_support::check_each_of(
+        &FILE_KINDS,
+        &["slot"],
+        EXITS
+            .into_iter()
+            .flat_map(|exit| FILE_KINDS.map(|kind| (kind, exit)))
+            .collect(),
+        (
+            crate::state_folder_support::any_file_kind(),
+            proptest::sample::select(EXITS.to_vec()),
+        ),
+        16,
+        |&(kind, _): &(Kind, HoldExit)| vec![("slot", kind)],
+        |(kind, exit)| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(a_hold_exit_reads_only_its_own_slot(kind, exit))
+                .map_err(TestCaseError::fail)
+        },
+    );
+}
+
 /// "Publish it here", fired as the remedy of
 /// the hold, for a source page that has no file: the store is the source and
 /// still holds the block, so the paste is published as a copy under a fresh
@@ -2781,6 +2938,11 @@ fn an_ambiguous_boot_takes_the_base_per_block() {
         edit: Edit::Content { pick: 0 },
         history,
     })
+    // A red the generator once found, cause not traced.
+    .chain(std::iter::once(OpenIntent {
+        edit: Edit::NewHeadline,
+        history: History::Landed,
+    }))
     .filter_map(|c| check_open_intent(&c).err())
     .collect();
     assert!(
