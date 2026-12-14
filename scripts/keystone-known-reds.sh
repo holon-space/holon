@@ -301,13 +301,14 @@ for log in "$@"; do
     # can read it beside that instance's panics. Otherwise its status line is the signature, under nextest's long label
     # (`TMT` reads as `TIMEOUT`), followed by the first `Error: ` line of its
     # output when it returned one, so two root causes stay two signatures.
-    # A signal-6 abort whose own output has `HANG WATCHDOG: <its test> exceeded <N> s`
+    # A signal-6 abort whose own output has a line `HANG WATCHDOG: <its test> exceeded <N> s`
     # is `WATCHDOG: <binary id> <test>`: the watchdog ended it, not a crash.
     # Labels are nextest-runner's reporter/displayer/imp.rs `status_str` /
     # `short_status_str`; a label outside that set stops the run (exit 3).
     #
-    # A retried test's last failing `TRY n` line is its verdict. When a later
-    # try passes (`FLAKY n/m`), its failed tries and their panics are not
+    # A retried test's last failing `TRY n` line is its verdict, judged by that
+    # try's own output (the output after a status line is its try's). When a
+    # later try passes (`FLAKY n/m`), its failed tries and their panics are not
     # failures. The stress index `[i/n]` is dropped from the signature so a
     # pattern names the test once; nextest also repeats status lines in its
     # closing summary, hence the dedup.
@@ -473,10 +474,10 @@ for log in "$@"; do
         }
         # Whether the output of test instance `inst` holds a panic that is not
         # a passing test'"'"'s own.
-        function has_real_panic(inst,    k, parts) {
+        function has_real_panic(inst, t,    k, parts) {
             for (k in panics) {
                 split(k, parts, SUBSEP)
-                if (parts[1] == inst && !passing_name(parts[1] SUBSEP parts[2], named(parts[1] SUBSEP parts[2], parts[3]))) return 1
+                if (parts[1] == inst && ((k SUBSEP t) in panic_try) && !passing_name(parts[1] SUBSEP parts[2], named(parts[1] SUBSEP parts[2], parts[3]))) return 1
             }
             return 0
         }
@@ -494,6 +495,7 @@ for log in "$@"; do
             n = label; sub(/^TRY /, "", n); sub(/ .*$/, "", n)
             return n
         }
+        function try_no(label) { return label ~ /^TRY [0-9]+ / ? try_of(label) : 0 }
         # Judges the panic with message `msg`, by the head that the globals u,
         # owner, certain, name, at, opened and loc hold.
         function judge(msg) {
@@ -548,6 +550,7 @@ for log in "$@"; do
                 inst = run "/" STRESS UNIT
                 o = outcome(LABEL)
                 track_status(o, inst)
+                try_now[inst] = try_no(LABEL)
                 if (o == "pass" || o == "fail") { n_status[inst]++; status_line[inst, n_status[inst]] = FNR; status_is[inst, n_status[inst]] = o }
                 if (o == "pass" && (UNIT in pinned) && !(UNIT in stale)) { stale[UNIT] = 1; print pinned[UNIT] "\t" UNIT "\t" ENVIRON["SRC_LOG"] ":" FNR >>stale_out }
                 if (LABEL ~ /^FLAKY / || (LABEL ~ /^TRY / && o == "pass")) passed[inst] = 1
@@ -579,16 +582,17 @@ for log in "$@"; do
             }
             if (/panicked at /) {
                 panics[unit() SUBSEP thread_of($0)]++
+                panic_try[unit() SUBSEP thread_of($0) SUBSEP try_now[scope()]] = 1
                 cut_head = $0; sub(/^.*panicked at /, "", cut_head); sub(/\r$/, "", cut_head)
                 cut_at = cut_head !~ /:[0-9]+:[0-9]+:$/ && cut_head ~ /(\.rs|:|:[0-9]+|:[0-9]+:[0-9]*)$/ ? FNR : ""
             }
-            else if (OWNER != "" && /^ *Error: / && !(OWNER in error_of)) {
-                error_of[OWNER] = $0; sub(/^ +/, "", error_of[OWNER])
+            else if (OWNER != "" && /^ *Error: / && !((OWNER SUBSEP try_now[OWNER]) in error_of)) {
+                error_of[OWNER, try_now[OWNER]] = $0; sub(/^ +/, "", error_of[OWNER, try_now[OWNER]])
             }
             # The watchdog line of the test whose output this is: an abort it explains gets its own label.
-            if (OWNER != "" && match($0, /HANG WATCHDOG: [^ ]+ exceeded [0-9]+ s/)) {
-                watchdog = substr($0, RSTART + 15, RLENGTH - 15); sub(/ exceeded [0-9]+ s$/, "", watchdog)
-                watchdog_of[OWNER SUBSEP watchdog] = 1
+            if (OWNER != "" && match($0, /^ *HANG WATCHDOG: [^ ]+ exceeded [0-9]+ s/)) {
+                watchdog = substr($0, RSTART, RLENGTH); sub(/^ *HANG WATCHDOG: /, "", watchdog); sub(/ exceeded [0-9]+ s$/, "", watchdog)
+                watchdog_of[OWNER, try_now[OWNER], watchdog] = 1
             }
             next
         }
@@ -600,10 +604,11 @@ for log in "$@"; do
             if (LABEL ~ /^SETUP /) { emit(FAIL_LABEL ": " UNIT); next }
             if ((inst in passed) && !(inst in flaky_failed)) next
             if (LABEL ~ /^TRY [0-9]+ / && try_of(LABEL) != last_try[inst]) next
+            vtry = try_no(LABEL)
             if (FAIL_LABEL == "TIMEOUT") emit(FAIL_LABEL ": " UNIT, inst)
-            else if (FAIL_LABEL ~ /^(SIGABRT|ABORT SIG 6)$/ && ((inst SUBSEP substr(UNIT, index(UNIT, " ") + 1)) in watchdog_of)) emit("WATCHDOG: " UNIT, inst)
+            else if (FAIL_LABEL ~ /^(SIGABRT|ABORT SIG 6)$/ && ((inst SUBSEP vtry SUBSEP substr(UNIT, index(UNIT, " ") + 1)) in watchdog_of)) emit("WATCHDOG: " UNIT, inst)
             else if (FAIL_LABEL !~ /^(FAIL|FAIL \+ LEAK|FLKY-FL)$/) emit(FAIL_LABEL ": " UNIT)
-            else if (!has_real_panic(inst)) emit(FAIL_LABEL ": " UNIT ((inst in error_of) ? ": " error_of[inst] : ""))
+            else if (!has_real_panic(inst, vtry)) emit(FAIL_LABEL ": " UNIT (((inst SUBSEP vtry) in error_of) ? ": " error_of[inst, vtry] : ""))
             next
         }
         { track_line($0); track_head($0); track_unit($0) }

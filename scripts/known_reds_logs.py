@@ -1397,10 +1397,56 @@ def watchdog_examples():
          r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         ("watchdog-not-armed", watchdog_log("SIGABRT", NOT_ARMED), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         ("abort-without-watchdog-line", watchdog_log("SIGABRT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
+        # A watchdog line quoted inside another line is that line's text, not the watchdog's.
+        ("watchdog-line-quoted-mid-line", watchdog_log("SIGABRT", PHONE_WIDTH[1]).replace(
+            watchdog_line(PHONE_WIDTH[1]), f'expected the child to print "{watchdog_line(PHONE_WIDTH[1])}" but it did not'), 1,
+         r"^PRIMARY: \[novel\] .* @ nextest: SIGABRT: " + re.escape(unit) + "$"),
         ("watchdog-line-under-a-segv", watchdog_log("SIGSEGV", PHONE_WIDTH[1]), 1, r"^PRIMARY: \[novel\] .* @ nextest: SIGSEGV: " + re.escape(unit) + "$"),
         # A TIMEOUT of a holon-gpui test means the watchdog did not end it: the row no longer accepts it.
         ("timeout-of-a-watchdog-row-test", watchdog_log("TIMEOUT", ""), 1, r"^PRIMARY: \[novel\] .* @ nextest: TIMEOUT: " + re.escape(unit) + "$"),
     ]
+
+
+def retried_log(tries, short, body_of):
+    """A captured run of the phone-width row's test that fails every one of `tries` tries as `TRY t <short>`, try t printing `body_of(t)`."""
+    unit = " ".join(PHONE_WIDTH)
+    lines = ["    Starting 1 tests across 1 binary"]
+    for t in range(1, tries + 1):
+        if t > 1:
+            lines.append(f"{'TRY ' + str(t) + ' START':>12} [         ] (1/1) {unit}")
+        lines += [f"{'TRY ' + str(t) + ' ' + short:>12} [   3.010s] (1/1) {unit}", "  stderr ───", "", "    running 1 test"]
+        lines += ["    " + line for line in body_of(t)] + [""]
+    lines += ["     Summary [   9.000s] 1 tests run: 0 passed, 1 failed, 0 skipped",
+              f"{'TRY ' + str(tries) + ' ' + short:>12} [   3.010s] (1/1) {unit}", "error: test run failed", ""]
+    return "\n".join(lines)
+
+
+def retry_examples():
+    """Every retry shape where a fact of an earlier try (watchdog line, panic, `Error: ` line) would explain the last try: it does not."""
+    binary, name = PHONE_WIDTH
+    unit = " ".join(PHONE_WIDTH)
+
+    def novel(sig):
+        return r"\[novel\] .* @ nextest: " + re.escape(sig) + "$"
+
+    panic = [f"thread '{name}' (7) panicked at crates/x/tests/y.rs:1:1:", "novel defect zzz"]
+    cases = []
+    for tries in (2, 3):
+        for at in range(1, tries):
+            def on(fact, others=(), last=()):
+                return lambda t: fact if t == at else (list(last) if t == tries else list(others))
+            for short, long in (("SIGABRT", "SIGABRT"), ("SIG 6", "ABORT SIG 6")):
+                other = ["fatal runtime error: another abort"]
+                cases.append((f"watchdog-line-of-try-{at}-of-{tries}-{short.replace(' ', '-')}",
+                              retried_log(tries, short, on([watchdog_line(name)], other, other)), 1, novel(f"{long}: {unit}")))
+            cases += [
+                (f"panic-of-try-{at}-of-{tries}", retried_log(tries, "FAIL", on(panic)), 1, novel(f"FAIL: {unit}")),
+                (f"error-line-of-try-{at}-of-{tries}", retried_log(tries, "FAIL", on(["Error: first cause"])), 1, novel(f"FAIL: {unit}")),
+                (f"error-line-of-try-{at}-of-{tries}-beside-the-last-tries-own",
+                 retried_log(tries, "FAIL", on(["Error: first cause"], last=["Error: second cause"])), 1,
+                 novel(f"FAIL: {unit}: Error: second cause")),
+            ]
+    return cases
 
 
 def timeout_examples():
@@ -1598,7 +1644,7 @@ error: test run failed
             "test a::case_b ... ok", status_line("PASS", 1, 1, "holon-x::main a::case_b"),
             "     Summary [   1.000s] 1 test run: 1 passed, 0 skipped",
         ]) + "\n", 1, r"^ *1 FAIL [+] LEAK: holon-x::main a::case_b$"),
-    ] + timeout_examples() + watchdog_examples()
+    ] + timeout_examples() + watchdog_examples() + retry_examples()
 
 
 TWIN_PATTERN = "^twin defect [a-z ]+$"
