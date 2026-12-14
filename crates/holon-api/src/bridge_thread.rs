@@ -1,17 +1,46 @@
-//! Bridge threads: fresh OS threads that run one piece of their spawner's work
-//! to escape a runtime context (`Handle::block_on` is illegal on a thread that
-//! is already inside a runtime), then join back immediately.
+//! Synchronous waits on the runtime from code that may itself run on one of
+//! its workers.
 //!
-//! Such a thread is a CONTINUATION of its spawner, but the OS and every
-//! thread-keyed facility see an anonymous new thread. Observability tooling
-//! that attributes work per thread — the PBT harness charges SQL spans to the
-//! test scope owning the emitting thread — therefore loses everything a bridge
-//! does unless the relationship is made explicit. [`capture`] carries it
-//! across.
+//! A wait that blocks a worker takes that worker away from every task, timer
+//! and IO source the awaited future needs; with as many such waits as workers,
+//! nothing is left to drive them and the process hangs at 0 % CPU.
+//! [`block_on_runtime`] gives a worker's core to another thread for the time
+//! of the wait instead.
 //!
-//! Without an installed [`BridgeThreadHook`] this is two moves of an `Option`.
+//! Every other caller waits on a bridge thread: a fresh OS thread that runs the
+//! wait outside the caller's runtime context and joins back at once. The OS and
+//! every thread-keyed facility see an anonymous new thread, so observability
+//! tooling that attributes work per thread (the PBT harness charges SQL spans
+//! to the test scope owning the emitting thread) loses what a bridge does
+//! unless [`capture`] carries the spawner's context across.
 
 use std::sync::OnceLock;
+
+/// Wait for `fut` on `rt` from synchronous code. `site` names the caller in the
+/// panic of a bridge thread.
+///
+/// On a multi-thread runtime thread the worker's core moves to another thread
+/// while the wait runs (`block_in_place`), so the runtime keeps driving the
+/// future; this takes one thread of the blocking pool per concurrent wait.
+/// Every other caller waits on a bridge thread.
+pub fn block_on_runtime<F>(site: &'static str, rt: &tokio::runtime::Handle, fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|current| current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        return tokio::task::block_in_place(|| rt.block_on(fut));
+    }
+    let bridge = capture();
+    std::thread::scope(|s| {
+        s.spawn(|| bridge.run(|| rt.block_on(fut)))
+            .join()
+            .unwrap_or_else(|_| panic!("{site}: bridge thread panicked"))
+    })
+}
 
 /// How an observability system identifies the context a bridge must inherit.
 /// Opaque here on purpose: this module knows only that the value names the

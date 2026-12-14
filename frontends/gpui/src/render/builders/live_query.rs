@@ -59,8 +59,8 @@ pub(crate) fn cached_shell(
 /// silent-empty context (no `for_block` sentinel), because a
 /// fabricated-or-absent prefix is exactly the six-round chevron class (#27).
 ///
-/// Blocking, on a joined-immediately thread so `block_on` stays legal wherever
-/// the synchronous render pass runs. Only reached on an entity-cache MISS.
+/// Blocking, through `block_on_runtime` because the synchronous render pass may
+/// run on a runtime worker. Only reached on an entity-cache MISS.
 fn resolve_block_path(
     services: &std::sync::Arc<dyn holon_frontend::reactive::BuilderServices>,
     id: &holon_api::EntityUri,
@@ -75,12 +75,11 @@ fn resolve_block_path(
              descendants` under this block cannot be scoped"
         ));
     };
-    let rt = services.runtime_handle();
-    std::thread::scope(|s| {
-        s.spawn(|| rt.block_on(engine.lookup_block_path(id)))
-            .join()
-            .unwrap()
-    })
+    holon_api::bridge_thread::block_on_runtime(
+        "live_query::resolve_block_path",
+        &services.runtime_handle(),
+        engine.lookup_block_path(id),
+    )
     .map_err(|e| format!("live_query({id}): context path prefix lookup failed: {e:#}"))
 }
 

@@ -195,34 +195,25 @@ impl BuilderServices for HeadlessBuilderServices {
     /// `QueryEngine::execute_query` is the no-matview, no-CDC path, so a
     /// headless render costs one query and creates no view.
     ///
-    /// `block_on` is illegal on a thread already inside a runtime and this is
-    /// called from interpretation, so the wait happens on a bridge thread
-    /// carrying the spawner's observability context — without it the PBT
-    /// harness charges this query's SQL spans to no test scope.
+    /// Interpretation calls this from synchronous code that may run on a
+    /// runtime worker, so the wait goes through `block_on_runtime`.
     fn watch_query(
         &self,
         query: &str,
         lang: QueryLanguage,
         ctx: Option<QueryContext>,
     ) -> Result<holon_api::EnrichedChangeStream> {
-        let engine = self.engine.clone();
-        let rt = self.rt_handle.clone();
-        let bridge = holon_frontend::bridge_thread::capture();
-        let rows = std::thread::scope(|s| {
-            s.spawn(|| {
-                bridge.run(|| {
-                    rt.block_on(holon_api::QueryEngine::execute_query(
-                        engine.as_ref(),
-                        query,
-                        lang,
-                        HashMap::new(),
-                        ctx,
-                    ))
-                })
-            })
-            .join()
-            .expect("headless watch_query bridge thread panicked")
-        })?;
+        let rows = holon_api::bridge_thread::block_on_runtime(
+            "HeadlessBuilderServices::watch_query",
+            &self.rt_handle,
+            holon_api::QueryEngine::execute_query(
+                self.engine.as_ref(),
+                query,
+                lang,
+                HashMap::new(),
+                ctx,
+            ),
+        )?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let batch = holon_api::WithMetadata {

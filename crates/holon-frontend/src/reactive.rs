@@ -4207,23 +4207,17 @@ impl BuilderServices for ReactiveEngine {
             .session
             .query_engine()
             .ok_or_else(|| anyhow::anyhow!("no query engine in this (no-Turso) session"))?;
-        let rt = self.runtime_handle.clone();
-        let bridge = crate::bridge_thread::capture();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                bridge.run(|| {
-                    rt.block_on(engine.watch_query(
-                        query,
-                        lang,
-                        HashMap::new(),
-                        ctx,
-                        holon_api::render_requirements::RenderRequirements::none(),
-                    ))
-                })
-            })
-            .join()
-            .unwrap()
-        })
+        holon_api::bridge_thread::block_on_runtime(
+            "ReactiveEngine::watch_query",
+            &self.runtime_handle,
+            engine.watch_query(
+                query,
+                lang,
+                HashMap::new(),
+                ctx,
+                holon_api::render_requirements::RenderRequirements::none(),
+            ),
+        )
     }
 
     fn query_engine(&self) -> Option<Arc<dyn holon_api::QueryEngine>> {
@@ -4993,17 +4987,11 @@ impl BuilderServices for ReactiveEngine {
     }
 
     fn list_templates(&self) -> Vec<crate::template_placement::TemplateChoice> {
-        let session = self.session.clone();
-        let rt = self.runtime_handle.clone();
-        // Bridge the async snapshot from a fresh thread — same pattern as
-        // `watch_query` — so this stays callable from the GPUI main thread
-        // whether or not it is itself a tokio worker.
-        let bridge = crate::bridge_thread::capture();
-        let snapshot = std::thread::scope(|s| {
-            s.spawn(|| bridge.run(|| rt.block_on(session.block_query().snapshot())))
-                .join()
-                .unwrap()
-        });
+        let snapshot = holon_api::bridge_thread::block_on_runtime(
+            "ReactiveEngine::list_templates",
+            &self.runtime_handle,
+            self.session.block_query().snapshot(),
+        );
         let snapshot = match snapshot {
             Ok(snap) => snap,
             Err(e) => {
@@ -5021,15 +5009,11 @@ impl BuilderServices for ReactiveEngine {
     }
 
     fn resolve_block(&self, id: &str) -> Option<holon_api::block::Block> {
-        let session = self.session.clone();
-        let rt = self.runtime_handle.clone();
-        // Same fresh-thread snapshot bridge as `list_templates`.
-        let bridge = crate::bridge_thread::capture();
-        let snapshot = std::thread::scope(|s| {
-            s.spawn(|| bridge.run(|| rt.block_on(session.block_query().snapshot())))
-                .join()
-                .unwrap()
-        });
+        let snapshot = holon_api::bridge_thread::block_on_runtime(
+            "ReactiveEngine::resolve_block",
+            &self.runtime_handle,
+            self.session.block_query().snapshot(),
+        );
         let snapshot = match snapshot {
             Ok(snap) => snap,
             Err(e) => {
