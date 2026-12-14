@@ -585,6 +585,8 @@ fn replace_via_temp(
 ) -> std::io::Result<WriteBack> {
     let temp = atomic_temp_path(path)?;
     let replace = || -> std::io::Result<WriteBack> {
+        #[cfg(feature = "crash-injection")]
+        crate::crash_injection::staging_name(&temp);
         let mut file = std::fs::File::create(&temp)?;
         std::io::Write::write_all(&mut file, contents)?;
         // A replacement must not silently reset a file's mode; the target's
@@ -631,6 +633,8 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
     let held = temp.exists();
     let staged = atomic_temp_path(path)?;
     let stage = || -> std::io::Result<()> {
+        #[cfg(feature = "crash-injection")]
+        crate::crash_injection::staging_name(&staged);
         let mut file = std::fs::File::create(&staged)?;
         std::io::Write::write_all(&mut file, contents)?;
         if let Ok(meta) = std::fs::metadata(path) {
@@ -676,6 +680,8 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
 /// [`FileSystem::write_new`] on the real file system.
 fn create_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let temp = swap_temp_path(path)?;
+    #[cfg(feature = "crash-injection")]
+    crate::crash_injection::staging_name(&temp);
     std::fs::write(&temp, contents)
         .map_err(|e| at_path("staging the new file", path, e))
         .and_then(|()| match rename2(&temp, path, Rename::NoReplace) {

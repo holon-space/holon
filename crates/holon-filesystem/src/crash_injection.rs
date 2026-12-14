@@ -122,3 +122,37 @@ pub(crate) fn ingest_fails(path: &Path) -> bool {
         .iter()
         .any(|failing| failing == path)
 }
+
+type Plant = Arc<dyn Fn(&Path) + Send + Sync>;
+
+static STAGING_PLANTS: Mutex<Vec<(PathBuf, Plant)>> = Mutex::new(Vec::new());
+
+/// Before Holon makes a staging file below `dir`, `plant` gets its name: the
+/// moment another device may put an entry there. Keyed by folder because the
+/// tests of one binary share this process.
+pub fn plant_at_staging_names(dir: PathBuf, plant: Plant) {
+    STAGING_PLANTS
+        .lock()
+        .expect("staging-plants lock")
+        .push((dir, plant));
+}
+
+pub fn stop_planting_at_staging_names(dir: &Path) {
+    STAGING_PLANTS
+        .lock()
+        .expect("staging-plants lock")
+        .retain(|(below, _)| below != dir);
+}
+
+pub(crate) fn staging_name(path: &Path) {
+    let plants: Vec<Plant> = STAGING_PLANTS
+        .lock()
+        .expect("staging-plants lock")
+        .iter()
+        .filter(|(dir, _)| path.starts_with(dir))
+        .map(|(_, plant)| plant.clone())
+        .collect();
+    for plant in plants {
+        plant(path);
+    }
+}

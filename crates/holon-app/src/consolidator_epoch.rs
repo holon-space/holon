@@ -496,4 +496,71 @@ mod tests {
             },
         );
     }
+
+    /// The marker is staged in a new file beside it, in a state folder that
+    /// other devices write. Whatever another device puts at the staging name
+    /// between its naming and its making, the guard changes no file but its
+    /// own marker, and the marker lands.
+    #[cfg(all(unix, feature = "crash-injection"))]
+    #[test]
+    fn the_marker_is_staged_only_where_nothing_is() {
+        use std::path::Path;
+
+        use proptest::prelude::*;
+        use support::Entry;
+        use support::Ground;
+        use support::Kind;
+
+        use crate::vault_lock::state_folder_support as support;
+
+        support::check_each_of(
+            &support::STAGING_KINDS,
+            &["marker"],
+            support::STAGING_KINDS.to_vec(),
+            support::any_staging_kind(),
+            16,
+            |&kind| vec![("marker", kind)],
+            |kind| {
+                let temp = temp();
+                let ground = Ground::lay(&temp.path().join("vault"), &temp.path().join("outside"));
+                let loro_dir = ground.vault.join(".loro");
+                std::fs::create_dir(&loro_dir).unwrap();
+                let state = ground.state();
+                let marker = state.join("consolidator");
+                let own = |path: &Path, entry: &Entry| match entry {
+                    Entry::Folder => *path == state,
+                    _ => *path == marker,
+                };
+                let before = ground.others(own);
+                let staged = ground.plant_at_staging_names(temp.path(), kind);
+                let configured = projected();
+                let turso = TursoDurableState::new(":memory:");
+                let loro = LoroDurableState::new(&loro_dir, true);
+                let result = guard_with_migrate(Some(&state), &configured, &[&turso, &loro], false);
+                let planted = staged.planted.lock().unwrap().clone();
+                drop(staged);
+                prop_assert_eq!(
+                    planted.is_empty(),
+                    kind == Kind::Absent,
+                    "the marker was staged at no name"
+                );
+                let mut expected = before;
+                expected.extend(planted);
+                prop_assert_eq!(
+                    &ground.others(own),
+                    &expected,
+                    "the guard changed a file it does not own"
+                );
+                result.map_err(|e| {
+                    TestCaseError::fail(format!("the guard failed past {kind:?}: {e:#}"))
+                })?;
+                let body = std::fs::read_to_string(&marker).unwrap();
+                prop_assert_eq!(
+                    body.lines().next().unwrap(),
+                    format!("consolidator = {configured}")
+                );
+                Ok(())
+            },
+        );
+    }
 }

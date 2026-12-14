@@ -10,6 +10,9 @@
 //! @pbt covers state-folder-boot — the kinds of `.holon`, `bases` and an open
 //! Intent after a first boot: `initialize` refuses naming the path and changes
 //! nothing
+//! @pbt covers exchange-slot-boot — each staging kind at the exchange slot
+//! beside a file whose open Intent the file holds: the boot reads the slot
+//! only as a real file of its own, and refuses naming the slot otherwise
 //! @pbt gate nextest (holon-orgmode, test binary `main`)
 
 use std::path::Path;
@@ -27,7 +30,9 @@ use crate::state_folder_support::Entry;
 use crate::state_folder_support::FOLDER_KINDS_LINKS_FIRST;
 use crate::state_folder_support::Ground;
 use crate::state_folder_support::Kind;
+use crate::state_folder_support::STAGING_KINDS;
 use crate::state_folder_support::any_kind;
+use crate::state_folder_support::any_staging_kind;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -272,5 +277,74 @@ fn the_boot_reads_and_sweeps_only_real_folders_of_the_state_folder() {
         64,
         Boot::drawn,
         the_boot_reads_and_sweeps_only_real_folders,
+    );
+}
+
+/// After a crash in an exchange, the file holds its open Intent and the
+/// exchange slot beside it is `kind`. The boot reads the slot only when it is
+/// a real file of its own, and changes nothing but its own files; anything
+/// else at the slot stops the boot, naming the slot, and changes nothing.
+fn the_boot_reads_the_exchange_slot_only_as_its_own_file(kind: Kind) -> Result<(), TestCaseError> {
+    let v = vault();
+    let outside = tempfile::tempdir().unwrap();
+    let ground = ground(&v, &outside);
+    let rt = runtime();
+    rt.block_on(boot(&v)).map_err(TestCaseError::fail)?;
+    let rows: Vec<EntityUri> = v.rows.lock().unwrap().keys().cloned().collect();
+    prop_assert_eq!(rows.len(), 1, "the first boot records one file row");
+    let intent = std::fs::read_to_string(&v.path).unwrap() + "* the write a crash cut\n";
+    std::fs::write(&v.path, &intent).unwrap();
+    std::fs::write(
+        ground
+            .state()
+            .join("bases")
+            .join(BaseSidecars::hash(&rows[0].to_string()))
+            .with_extension("intent"),
+        &intent,
+    )
+    .unwrap();
+    let slot = holon_filesystem::fs_port::swap_temp_path(&v.path).unwrap();
+    ground.plant(&slot, kind, false, "* the save the exchange swapped out\n");
+    let holon = ground.state();
+    let own = |path: &Path, _: &Entry| {
+        path.starts_with(&holon) || (kind == Kind::Real && (*path == v.path || *path == slot))
+    };
+    let before = ground.others(own);
+    let started = rt.block_on(async { v.restart().initialize().await });
+    prop_assert_eq!(
+        &ground.others(own),
+        &before,
+        "the boot changed a file it does not own"
+    );
+    match started {
+        Ok(()) => prop_assert!(
+            kind.is_real_or_absent(),
+            "the boot read past a {:?} at the exchange slot",
+            kind
+        ),
+        Err(err) => {
+            let message = format!("{err:#}");
+            prop_assert!(
+                !kind.is_real_or_absent(),
+                "a {:?} exchange slot stopped the boot: {}",
+                kind,
+                message
+            );
+            state_folder_support::names_a_bad_path(&message, &[slot])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_boot_reads_the_exchange_slot_only_as_a_real_file() {
+    state_folder_support::check_each_of(
+        &STAGING_KINDS,
+        &["slot"],
+        STAGING_KINDS.to_vec(),
+        any_staging_kind(),
+        16,
+        |&kind| vec![("slot", kind)],
+        the_boot_reads_the_exchange_slot_only_as_its_own_file,
     );
 }

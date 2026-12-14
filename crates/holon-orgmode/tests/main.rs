@@ -3,6 +3,8 @@ mod a_lagging_page_registry_keeps_the_page_header;
 mod a_registered_mount_file_takes_edits_after_boot;
 mod a_retracted_page_root_keeps_the_page_header;
 mod a_vanished_file_asks_no_bulk_pass;
+#[cfg(all(unix, feature = "crash-injection"))]
+mod a_write_stages_only_where_nothing_is;
 mod asset_seed_header_pass_cost;
 mod delete_during_first_ingest;
 mod deleted_page_is_not_rewritten_from_a_stale_page_mirror;

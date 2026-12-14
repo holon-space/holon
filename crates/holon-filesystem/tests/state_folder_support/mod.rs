@@ -25,6 +25,10 @@ pub enum Kind {
     /// A file where a folder belongs, a folder where a file belongs.
     WrongType,
     Fifo,
+    /// Only at a file name: another name of a file outside the vault.
+    HardLinkToFile,
+    /// Only at a file name: another name of the user's file in the vault.
+    HardLinkInsideTheVault,
 }
 
 pub const KINDS: [Kind; 8] = [
@@ -62,6 +66,25 @@ pub const FOLDER_KINDS_LINKS_FIRST: [Kind; 8] = [
     Kind::Absent,
     Kind::Real,
 ];
+
+/// What another device can put at the name a write stages its file at; a
+/// red shows first a write that lands in a file not Holon's own.
+pub const STAGING_KINDS: [Kind; 10] = [
+    Kind::LinkToFile,
+    Kind::HardLinkToFile,
+    Kind::LinkInsideTheVault,
+    Kind::HardLinkInsideTheVault,
+    Kind::LinkToFolderWithFiles,
+    Kind::Dangling,
+    Kind::WrongType,
+    Kind::Fifo,
+    Kind::Real,
+    Kind::Absent,
+];
+
+pub fn any_staging_kind() -> impl Strategy<Value = Kind> + Clone {
+    proptest::sample::select(STAGING_KINDS.to_vec())
+}
 
 impl Kind {
     pub fn is_real_or_absent(self) -> bool {
@@ -128,6 +151,46 @@ impl Ground {
                     .unwrap();
                 assert!(made.success(), "mkfifo {}", path.display());
             }
+            Kind::HardLinkToFile => {
+                assert!(!folder, "a hard link stands only at a file name");
+                std::fs::hard_link(self.outside.join("notes.txt"), path).unwrap();
+            }
+            Kind::HardLinkInsideTheVault => {
+                assert!(!folder, "a hard link stands only at a file name");
+                std::fs::hard_link(self.vault.join("inner/keep.txt"), path).unwrap();
+            }
+        }
+    }
+
+    /// Puts a `kind` at the first name each file Holon writes below `below`
+    /// is staged at, as another device may between the naming and the
+    /// making. Stops when the returned value drops.
+    #[cfg(feature = "crash-injection")]
+    pub fn plant_at_staging_names(&self, below: &Path, kind: Kind) -> Staged {
+        let planted = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        let record = planted.clone();
+        let targets = Mutex::new(std::collections::BTreeSet::new());
+        let ground = Ground {
+            vault: self.vault.clone(),
+            outside: self.outside.clone(),
+        };
+        holon_filesystem::crash_injection::plant_at_staging_names(
+            below.to_path_buf(),
+            std::sync::Arc::new(move |name: &Path| {
+                let target = holon_filesystem::fs_port::atomic_temp_target(name)
+                    .unwrap_or_else(|| panic!("{} is no staging name", name.display()));
+                if !targets.lock().unwrap().insert(target) || entry_of(name).is_some() {
+                    return;
+                }
+                ground.plant(name, kind, false, "left by a crash\n");
+                if let Some(entry) = entry_of(name) {
+                    record.lock().unwrap().insert(name.to_path_buf(), entry);
+                }
+            }),
+        );
+        Staged {
+            below: below.to_path_buf(),
+            planted,
         }
     }
 
@@ -157,21 +220,42 @@ pub enum Entry {
     Special,
 }
 
+/// What `Ground::plant_at_staging_names` put, by staging name.
+#[cfg(feature = "crash-injection")]
+pub struct Staged {
+    below: PathBuf,
+    pub planted: std::sync::Arc<Mutex<BTreeMap<PathBuf, Entry>>>,
+}
+
+#[cfg(feature = "crash-injection")]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        holon_filesystem::crash_injection::stop_planting_at_staging_names(&self.below);
+    }
+}
+
+/// The entry at `path`, a link not followed and a FIFO not opened.
+pub fn entry_of(path: &Path) -> Option<Entry> {
+    let kind = std::fs::symlink_metadata(path).ok()?.file_type();
+    Some(if kind.is_symlink() {
+        Entry::Link(std::fs::read_link(path).unwrap())
+    } else if kind.is_dir() {
+        Entry::Folder
+    } else if kind.is_file() {
+        Entry::File(std::fs::read(path).unwrap())
+    } else {
+        Entry::Special
+    })
+}
+
 pub fn entries_under(dir: &Path) -> BTreeMap<PathBuf, Entry> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
-        let seen = if kind.is_symlink() {
-            Entry::Link(std::fs::read_link(&path).unwrap())
-        } else if kind.is_dir() {
+        let seen = entry_of(&path).unwrap();
+        if seen == Entry::Folder {
             found.extend(entries_under(&path));
-            Entry::Folder
-        } else if kind.is_file() {
-            Entry::File(std::fs::read(&path).unwrap())
-        } else {
-            Entry::Special
-        };
+        }
         found.insert(path, seen);
     }
     found
@@ -198,11 +282,27 @@ pub fn names_a_bad_path(message: &str, bad: &[PathBuf]) -> TestCaseResult {
     Ok(())
 }
 
+/// [`check_each_of`] over [`KINDS`].
+pub fn check_each<S>(
+    names: &[&'static str],
+    fixed: Vec<S::Value>,
+    strategy: S,
+    cases: u32,
+    drawn: fn(&S::Value) -> Vec<(&'static str, Kind)>,
+    property: fn(S::Value) -> TestCaseResult,
+) where
+    S: Strategy,
+    S::Value: Clone + Debug + Send + 'static,
+{
+    check_each_of(&KINDS, names, fixed, strategy, cases, drawn, property);
+}
+
 /// Runs `property` on each of `fixed`, then on `cases` draws of `strategy`,
 /// each case under its own time limit (a FIFO must not hang the run). Prints
-/// how often each of `names` was drawn as each kind, and fails when a pair
-/// was never drawn.
-pub fn check_each<S>(
+/// how often each of `names` was drawn as each of `kinds`, and fails when a
+/// pair was never drawn.
+pub fn check_each_of<S>(
+    kinds: &[Kind],
     names: &[&'static str],
     fixed: Vec<S::Value>,
     strategy: S,
@@ -239,7 +339,7 @@ pub fn check_each<S>(
         .unwrap_or_else(|e| panic!("{e}"));
     let counts = counts.into_inner().unwrap();
     for name in names {
-        for kind in KINDS {
+        for &kind in kinds {
             let count = counts.get(&(*name, kind)).copied().unwrap_or(0);
             eprintln!("drawn {name} as {kind:?}: {count}");
             assert!(count > 0, "{name} was never drawn as {kind:?}");
