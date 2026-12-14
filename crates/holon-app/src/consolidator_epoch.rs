@@ -390,14 +390,10 @@ mod tests {
         let linked_roots = REACHED[1..]
             .iter()
             .flat_map(|&via| [Kind::Real, Kind::Absent].map(|m| (Kind::Real, m, via)));
-        let fixed = [1, 0]
+        let fixed = support::FILE_KINDS
+            .map(|k| (Kind::Real, k, Reached::Direct))
             .into_iter()
-            .flat_map(|name| {
-                support::KINDS_LINKS_FIRST.map(|k| match name {
-                    0 => (k, Kind::Real, Reached::Direct),
-                    _ => (Kind::Real, k, Reached::Direct),
-                })
-            })
+            .chain(support::KINDS_LINKS_FIRST.map(|k| (k, Kind::Real, Reached::Direct)))
             .chain(linked_roots)
             .collect();
         support::check_each(
@@ -405,7 +401,7 @@ mod tests {
             fixed,
             (
                 support::any_kind(),
-                support::any_kind(),
+                support::any_file_kind(),
                 proptest::sample::select(REACHED.to_vec()),
             ),
             64,
@@ -514,10 +510,10 @@ mod tests {
         use crate::vault_lock::state_folder_support as support;
 
         support::check_each_of(
-            &support::STAGING_KINDS,
+            &support::FILE_KINDS,
             &["marker"],
-            support::STAGING_KINDS.to_vec(),
-            support::any_staging_kind(),
+            support::FILE_KINDS.to_vec(),
+            support::any_file_kind(),
             16,
             |&kind| vec![("marker", kind)],
             |kind| {

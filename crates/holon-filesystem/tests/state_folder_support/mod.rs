@@ -67,9 +67,9 @@ pub const FOLDER_KINDS_LINKS_FIRST: [Kind; 8] = [
     Kind::Real,
 ];
 
-/// What another device can put at the name a write stages its file at; a
-/// red shows first a write that lands in a file not Holon's own.
-pub const STAGING_KINDS: [Kind; 10] = [
+/// What another device can put at a file name Holon writes or reads; a red
+/// shows first a write or a read that reaches a file not Holon's own.
+pub const FILE_KINDS: [Kind; 10] = [
     Kind::LinkToFile,
     Kind::HardLinkToFile,
     Kind::LinkInsideTheVault,
@@ -82,8 +82,8 @@ pub const STAGING_KINDS: [Kind; 10] = [
     Kind::Absent,
 ];
 
-pub fn any_staging_kind() -> impl Strategy<Value = Kind> + Clone {
-    proptest::sample::select(STAGING_KINDS.to_vec())
+pub fn any_file_kind() -> impl Strategy<Value = Kind> + Clone {
+    proptest::sample::select(FILE_KINDS.to_vec())
 }
 
 impl Kind {

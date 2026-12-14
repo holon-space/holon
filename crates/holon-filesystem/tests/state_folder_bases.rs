@@ -1,9 +1,10 @@
 //! The merge bases live in `<vault>/.holon/bases`, inside a vault that other
 //! devices write. Whatever is there, the bases change no file but their own
 //! base-named files in a real `bases`, and each call fails, naming the path,
-//! when a folder on the way or the file it reads is a link, the wrong type
-//! or a FIFO. Each absent folder is checked before it is made, so a link
-//! that appears in between is refused, never followed.
+//! when a folder on the way or the file it reads is a link, the wrong type,
+//! a FIFO or a second name of another file. Each absent folder is checked
+//! before it is made, so a link that appears in between is refused, never
+//! followed.
 //!
 //! @pbt kind property
 //! @pbt gate nextest (holon-filesystem)
@@ -33,6 +34,7 @@ use proptest::prelude::*;
 use state_folder_support::Entry;
 use state_folder_support::Ground;
 use state_folder_support::Kind;
+use state_folder_support::any_file_kind;
 use state_folder_support::any_kind;
 
 const NAMES: [&str; 4] = [".holon", "bases", "base", "intent"];
@@ -83,11 +85,11 @@ impl Bases {
             .into_iter()
             .flat_map(|name| {
                 let kinds = if name < 2 {
-                    state_folder_support::FOLDER_KINDS_LINKS_FIRST
+                    state_folder_support::FOLDER_KINDS_LINKS_FIRST.to_vec()
                 } else {
-                    state_folder_support::KINDS_LINKS_FIRST
+                    state_folder_support::FILE_KINDS.to_vec()
                 };
-                kinds.map(|k| match name {
+                kinds.into_iter().map(move |k| match name {
                     0 => Self { holon: k, ..real },
                     1 => Self { bases: k, ..real },
                     2 => Self { base: k, ..real },
@@ -103,7 +105,7 @@ fn any_bases() -> impl Strategy<Value = Bases> {
     prop_oneof![
         1 => any_kind().prop_map(|holon| Bases { holon, bases: Real, base: Real, intent: Real }),
         1 => any_kind().prop_map(|bases| Bases { holon: Real, bases, base: Real, intent: Real }),
-        3 => (any_kind(), any_kind())
+        3 => (any_file_kind(), any_file_kind())
             .prop_map(|(base, intent)| Bases { holon: Real, bases: Real, base, intent }),
     ]
 }

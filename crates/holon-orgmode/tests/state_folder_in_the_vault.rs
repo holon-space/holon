@@ -27,12 +27,12 @@ use crate::org_vault_double::Vault;
 use crate::org_vault_double::vault;
 use crate::state_folder_support;
 use crate::state_folder_support::Entry;
+use crate::state_folder_support::FILE_KINDS;
 use crate::state_folder_support::FOLDER_KINDS_LINKS_FIRST;
 use crate::state_folder_support::Ground;
 use crate::state_folder_support::Kind;
-use crate::state_folder_support::STAGING_KINDS;
+use crate::state_folder_support::any_file_kind;
 use crate::state_folder_support::any_kind;
-use crate::state_folder_support::any_staging_kind;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -339,10 +339,10 @@ fn the_boot_reads_the_exchange_slot_only_as_its_own_file(kind: Kind) -> Result<(
 #[test]
 fn the_boot_reads_the_exchange_slot_only_as_a_real_file() {
     state_folder_support::check_each_of(
-        &STAGING_KINDS,
+        &FILE_KINDS,
         &["slot"],
-        STAGING_KINDS.to_vec(),
-        any_staging_kind(),
+        FILE_KINDS.to_vec(),
+        any_file_kind(),
         16,
         |&kind| vec![("slot", kind)],
         the_boot_reads_the_exchange_slot_only_as_its_own_file,

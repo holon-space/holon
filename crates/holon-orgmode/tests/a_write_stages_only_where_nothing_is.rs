@@ -26,9 +26,9 @@ use proptest::prelude::*;
 use crate::org_vault_double::vault;
 use crate::state_folder_support;
 use crate::state_folder_support::Entry;
+use crate::state_folder_support::FILE_KINDS;
 use crate::state_folder_support::Ground;
 use crate::state_folder_support::Kind;
-use crate::state_folder_support::STAGING_KINDS;
 
 #[derive(Debug, Clone, Copy)]
 enum Write {
@@ -175,7 +175,7 @@ fn a_write_lands_and_changes_only_its_own_files(
 #[test]
 fn a_write_stages_only_where_nothing_is() {
     let text = || "* text\n".to_string();
-    let fixed = STAGING_KINDS
+    let fixed = FILE_KINDS
         .into_iter()
         .flat_map(|kind| WRITES.map(|write| (write, kind, Kind::Absent, text())))
         .chain(SLOT_KINDS.into_iter().flat_map(|at_slot| {
@@ -184,12 +184,12 @@ fn a_write_stages_only_where_nothing_is() {
         }))
         .collect();
     state_folder_support::check_each_of(
-        &STAGING_KINDS,
+        &FILE_KINDS,
         &NAMES,
         fixed,
         (
             proptest::sample::select(WRITES.to_vec()),
-            state_folder_support::any_staging_kind(),
+            state_folder_support::any_file_kind(),
             proptest::sample::select(SLOT_KINDS.to_vec()),
             "[a-z* \n]{1,40}",
         ),
