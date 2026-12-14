@@ -11,6 +11,8 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use crate::state_dir::EntryKind;
+
 /// Filesystem entries found by scanning a directory.
 ///
 /// `files` contains *all* files (not filtered by extension) — format-specific
@@ -190,6 +192,11 @@ pub trait FileSystem: Send + Sync {
         self.remove(from).await
     }
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()>;
+    /// What `path` is, a link not followed; `None` when nothing is there.
+    fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>>;
+    /// Make the one folder `path` in a parent that exists. Anything already
+    /// at `path`, a link too, is an `AlreadyExists` error and is not followed.
+    fn create_dir(&self, path: &Path) -> std::io::Result<()>;
     /// Recursive walk respecting `.gitignore`, skipping hidden entries
     /// (`.git`, `.jj`, …). A missing `root` yields empty entries, not an
     /// error (matches the historical `scan_directory` contract).
@@ -367,6 +374,18 @@ impl FileSystem for RealFileSystem {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(EntryKind::of(meta.file_type()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(at_path("looking at", path, e)),
+        }
     }
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {

@@ -17,16 +17,30 @@ use std::sync::Arc;
 use holon_api::EntityUri;
 
 use crate::fs_port::FileSystem;
+use crate::state_dir::EntryKind;
+use crate::state_dir::StateDir;
+use crate::state_dir::VAULT_STATE_DIR;
+use crate::state_dir::not_real;
 
 pub struct BaseSidecars {
-    dir: PathBuf,
+    vault_root: PathBuf,
     fs: Arc<dyn FileSystem>,
+}
+
+/// The folder of the bases, below the state folder.
+const BASES: &str = "bases";
+
+/// The name form of a base: the 64 hex digits of [`BaseSidecars::hash`],
+/// also with `.intent`. The sweep removes nothing else.
+fn is_base_name(name: &str) -> bool {
+    let hex = name.strip_suffix(".intent").unwrap_or(name);
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl BaseSidecars {
     pub fn new(vault_root: &Path, fs: Arc<dyn FileSystem>) -> Self {
         Self {
-            dir: vault_root.join(".holon").join("bases"),
+            vault_root: vault_root.to_path_buf(),
             fs,
         }
     }
@@ -41,8 +55,42 @@ impl BaseSidecars {
         hex::encode(hasher.finalize())
     }
 
-    fn path_of(&self, row: &EntityUri) -> PathBuf {
-        self.dir.join(Self::hash(&row.to_string()))
+    fn name_of(row: &EntityUri) -> String {
+        Self::hash(&row.to_string())
+    }
+
+    fn intent_name_of(row: &EntityUri) -> String {
+        format!("{}.intent", Self::name_of(row))
+    }
+
+    /// The folder of the bases; checked at each call, because a sync can
+    /// change it while Holon runs.
+    fn find(&self) -> std::io::Result<Option<StateDir>> {
+        StateDir::find(self.fs.as_ref(), &self.vault_root, Path::new(BASES))
+    }
+
+    fn ensure(&self) -> std::io::Result<StateDir> {
+        StateDir::ensure(self.fs.as_ref(), &self.vault_root, Path::new(BASES))
+    }
+
+    /// The text of the regular file `name` in the bases, `None` when absent.
+    async fn read(&self, name: &str) -> std::io::Result<Option<String>> {
+        let Some(dir) = self.find()? else {
+            return Ok(None);
+        };
+        let path = dir.path().join(name);
+        match self.fs.entry_at(&path)? {
+            None => Ok(None),
+            Some(EntryKind::File) => self.fs.read_to_string(&path).await.map(Some),
+            Some(found) => Err(not_real(&path, found, EntryKind::File)),
+        }
+    }
+
+    /// Write `text` as `name` in the bases. The write replaces a link of the
+    /// file itself and never follows it.
+    async fn write(&self, name: &str, text: &str) -> std::io::Result<()> {
+        let path = self.ensure()?.path().join(name);
+        self.fs.write(&path, text.as_bytes()).await
     }
 
     /// Store `text` as the base of `row`, and return the hash `row` must
@@ -50,8 +98,7 @@ impl BaseSidecars {
     /// two leaves a base that fails its hash check instead of one the row
     /// wrongly vouches for.
     pub async fn put(&self, row: &EntityUri, text: &str) -> std::io::Result<String> {
-        self.fs.create_dir_all(&self.dir).await?;
-        self.fs.write(&self.path_of(row), text.as_bytes()).await?;
+        self.write(&Self::name_of(row), text).await?;
         Ok(Self::hash(text))
     }
 
@@ -62,16 +109,8 @@ impl BaseSidecars {
         row: &EntityUri,
         expected_hash: &str,
     ) -> std::io::Result<Option<String>> {
-        let text = match self.fs.read_to_string(&self.path_of(row)).await {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        Ok((Self::hash(&text) == expected_hash).then_some(text))
-    }
-
-    fn intent_path_of(&self, row: &EntityUri) -> PathBuf {
-        self.path_of(row).with_extension("intent")
+        let text = self.read(&Self::name_of(row)).await?;
+        Ok(text.filter(|text| Self::hash(text) == expected_hash))
     }
 
     /// Store `text` as the Intent of `row`: the bytes Holon is about to
@@ -79,33 +118,30 @@ impl BaseSidecars {
     /// to have landed, so a boot after a crash in between can tell Holon's own
     /// write from an outside edit.
     pub async fn put_intent(&self, row: &EntityUri, text: &str) -> std::io::Result<()> {
-        self.fs.create_dir_all(&self.dir).await?;
-        self.fs
-            .write(&self.intent_path_of(row), text.as_bytes())
-            .await
+        self.write(&Self::intent_name_of(row), text).await
     }
 
     pub async fn drop_intent(&self, row: &EntityUri) -> std::io::Result<()> {
-        self.fs.remove(&self.intent_path_of(row)).await
+        let dir = self.find()?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "no folder {} holds the Intent of {row}",
+                    self.vault_root.join(VAULT_STATE_DIR).join(BASES).display()
+                ),
+            )
+        })?;
+        self.fs
+            .remove(&dir.path().join(Self::intent_name_of(row)))
+            .await
     }
 
     /// The open Intent of each of `live` that has one.
     pub async fn intents(&self, live: &[EntityUri]) -> std::io::Result<Vec<(EntityUri, String)>> {
-        if !self.fs.exists(&self.dir) {
-            return Ok(Vec::new());
-        }
-        let present: HashSet<PathBuf> = self
-            .fs
-            .scan_directory(&self.dir)
-            .await?
-            .files
-            .into_iter()
-            .collect();
         let mut open = Vec::new();
         for row in live {
-            let path = self.intent_path_of(row);
-            if present.contains(&path) {
-                open.push((row.clone(), self.fs.read_to_string(&path).await?));
+            if let Some(text) = self.read(&Self::intent_name_of(row)).await? {
+                open.push((row.clone(), text));
             }
         }
         Ok(open)
@@ -113,18 +149,24 @@ impl BaseSidecars {
 
     /// Delete every base and Intent that no live `file` row claims. One pass
     /// at boot is enough: an orphan is never read, because reading goes
-    /// through a row.
+    /// through a row. Only files of the bases' own name form, directly in a
+    /// real folder, are removed.
     pub async fn sweep(&self, live: &[EntityUri]) -> std::io::Result<usize> {
-        if !self.fs.exists(&self.dir) {
+        let Some(dir) = self.find()? else {
             return Ok(0);
-        }
-        let claimed: HashSet<PathBuf> = live
+        };
+        let claimed: HashSet<String> = live
             .iter()
-            .flat_map(|row| [self.path_of(row), self.intent_path_of(row)])
+            .flat_map(|row| [Self::name_of(row), Self::intent_name_of(row)])
             .collect();
         let mut swept = 0;
-        for file in self.fs.scan_directory(&self.dir).await?.files {
-            if !claimed.contains(&file) {
+        for file in self.fs.scan_directory(dir.path()).await?.files {
+            let own = file.parent() == Some(dir.path())
+                && file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| is_base_name(name) && !claimed.contains(name));
+            if own {
                 self.fs.remove(&file).await?;
                 swept += 1;
             }

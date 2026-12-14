@@ -11,6 +11,8 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
+use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,9 +21,11 @@ use std::sync::Mutex;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
-
-/// Per-vault Holon state, relative to the vault root.
-pub const VAULT_STATE_DIR: &str = ".holon";
+use holon_filesystem::RealFileSystem;
+use holon_filesystem::state_dir::EntryKind;
+use holon_filesystem::state_dir::StateDir;
+pub use holon_filesystem::state_dir::VAULT_STATE_DIR;
+use holon_filesystem::state_dir::not_real;
 /// The writer lock, inside [`VAULT_STATE_DIR`].
 pub const WRITER_LOCK_FILE: &str = "writer.lock";
 
@@ -59,7 +63,10 @@ pub struct VaultLock {
 
 impl VaultLock {
     /// Take the writer lock of `vault_root`, or refuse because another
-    /// session holds it.
+    /// session holds it or because a name of the state folder is not the
+    /// real file or folder Holon keeps there. This is the one check that
+    /// stops the start; the bases and the kept copies check again at each
+    /// write.
     pub fn acquire(vault_root: &Path) -> Result<Self> {
         if !vault_root.is_dir() {
             return Err(anyhow!(
@@ -67,30 +74,20 @@ impl VaultLock {
                 vault_root.display()
             ));
         }
-        let dir = vault_root.join(VAULT_STATE_DIR);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("creating the vault state dir {}", dir.display()));
-            }
+        let refuse = |e: std::io::Error| anyhow!("refusing to start: {e}");
+        let dir = StateDir::ensure(&RealFileSystem, vault_root, Path::new("")).map_err(refuse)?;
+        for below in ["bases", "kept"] {
+            StateDir::find(&RealFileSystem, vault_root, Path::new(below)).map_err(refuse)?;
         }
-        let path = dir.join(WRITER_LOCK_FILE);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("opening the vault writer lock {}", path.display()))?;
+        let path = dir.path().join(WRITER_LOCK_FILE);
+        let mut file = open_lock_file(&path).map_err(refuse)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 return Err(anyhow!(
                     "refusing to start: vault {} is held by {}. Quit that instance first.",
                     vault_root.display(),
-                    describe_holder(&path)
+                    describe_holder(&mut file, &path)
                 ));
             }
             Err(TryLockError::Error(e)) => {
@@ -139,9 +136,57 @@ impl VaultLock {
     }
 }
 
-fn describe_holder(path: &Path) -> String {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
+/// `path` as the regular file it was when checked: made new, or opened
+/// without following a link and without cutting it.
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => return Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(at(e)),
+    }
+    let checked = std::fs::symlink_metadata(path).map_err(at)?;
+    let found = EntryKind::of(checked.file_type());
+    if found != EntryKind::File {
+        return Err(not_real(path, found, EntryKind::File));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(at)?;
+    let opened = file.metadata().map_err(at)?;
+    if !same_file(&checked, &opened) {
+        return Err(not_real(path, EntryKind::Link, EntryKind::File));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn same_file(checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (checked.dev(), checked.ino()) == (opened.dev(), opened.ino())
+}
+
+/// Windows has no stable std call to compare the two; the check before the
+/// open stands alone there.
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn describe_holder(file: &mut File, path: &Path) -> String {
+    let mut raw = String::new();
+    let read = file
+        .rewind()
+        .and_then(|()| file.read_to_string(&mut raw).map(drop));
+    let raw = match read {
+        Ok(()) => raw,
         Err(e) => {
             return format!(
                 "an instance whose record in {} cannot be read ({e})",

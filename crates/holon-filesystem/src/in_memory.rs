@@ -803,6 +803,35 @@ impl FileSystem for InMemoryFileSystem {
         st.files.contains_key(&path) || st.dirs.contains(&path)
     }
 
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        let mut st = self.lock();
+        let path = st.spelled(&normalize(path));
+        if st.files.contains_key(&path) || st.dirs.contains(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", path.display()),
+            ));
+        }
+        if !path.parent().is_some_and(|parent| st.dirs.contains(parent)) {
+            return Err(not_found(&path));
+        }
+        st.write_targets.push(path.clone());
+        st.insert_dir(path);
+        Ok(())
+    }
+
+    fn entry_at(&self, path: &Path) -> std::io::Result<Option<crate::state_dir::EntryKind>> {
+        let st = self.lock();
+        let path = st.spelled(&normalize(path));
+        Ok(if st.files.contains_key(&path) {
+            Some(crate::state_dir::EntryKind::File)
+        } else if st.dirs.contains(&path) {
+            Some(crate::state_dir::EntryKind::Folder)
+        } else {
+            None
+        })
+    }
+
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
         let path = self.lock().spelled(&normalize(path));
         if self.exists(&path) {

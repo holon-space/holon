@@ -2,7 +2,8 @@
 //! devices write. Whatever is there, the bases change no file but their own
 //! base-named files in a real `bases`, and each call fails, naming the path,
 //! when a folder on the way or the file it reads is a link, the wrong type
-//! or a FIFO.
+//! or a FIFO. Each absent folder is checked before it is made, so a link
+//! that appears in between is refused, never followed.
 //!
 //! @pbt kind property
 //! @pbt gate nextest (holon-filesystem)
@@ -13,10 +14,21 @@ mod state_folder_support;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use holon_api::EntityUri;
 use holon_filesystem::base_sidecar::BaseSidecars;
+use holon_filesystem::fs_port::FileMeta;
+use holon_filesystem::fs_port::FileStamp;
+use holon_filesystem::fs_port::FileSystem;
 use holon_filesystem::fs_port::RealFileSystem;
+use holon_filesystem::fs_port::ScannedEntries;
+use holon_filesystem::fs_port::StampedRead;
+use holon_filesystem::fs_port::WriteBack;
+use holon_filesystem::state_dir::EntryKind;
+use holon_filesystem::state_dir::StateDir;
 use proptest::prelude::*;
 use state_folder_support::Entry;
 use state_folder_support::Ground;
@@ -213,5 +225,147 @@ fn the_bases_change_only_their_own_files_in_a_real_folder() {
         128,
         Bases::drawn,
         property,
+    );
+}
+
+/// [`RealFileSystem`] where, right after Holon looked at `at` and found
+/// nothing there, another device puts a `kind` at `at`: the window between
+/// the check of a part and its making.
+struct Appearing<'a> {
+    ground: &'a Ground,
+    at: PathBuf,
+    kind: Kind,
+    seen_absent: AtomicBool,
+}
+
+#[async_trait]
+impl FileSystem for Appearing<'_> {
+    async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        RealFileSystem.read_to_string(path).await
+    }
+    async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        RealFileSystem.read(path).await
+    }
+    async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+        RealFileSystem.read_stamped(path).await
+    }
+    async fn write_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &FileStamp,
+        contents: &[u8],
+    ) -> std::io::Result<WriteBack> {
+        RealFileSystem
+            .write_if_unchanged(path, expected, contents)
+            .await
+    }
+    async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        RealFileSystem.write(path, contents).await
+    }
+    async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.remove(path).await
+    }
+    async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir_all(path).await
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir(path)
+    }
+    fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
+        let found = RealFileSystem.entry_at(path)?;
+        if path == self.at && found.is_none() && !self.seen_absent.swap(true, Ordering::SeqCst) {
+            self.ground.plant(&self.at, self.kind, true, "");
+        }
+        Ok(found)
+    }
+    async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
+        RealFileSystem.scan_directory(root).await
+    }
+    async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        RealFileSystem.metadata(path).await
+    }
+    fn exists(&self, path: &Path) -> bool {
+        RealFileSystem.exists(path)
+    }
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        RealFileSystem.canonicalize(path)
+    }
+}
+
+const LEVELS: [&str; 3] = [".holon", "kept", "sub"];
+
+fn appeared(&(level, kind): &(usize, Kind)) -> Vec<(&'static str, Kind)> {
+    vec![(LEVELS[level], kind)]
+}
+
+/// Holon makes the absent parts of `.holon/kept/sub` one at a time, each
+/// checked first. Whatever appears at a part between its check and its
+/// making, no name outside the vault and no file of the user changes, and
+/// the making fails naming that part unless a real folder appeared.
+fn each_part_is_checked_before_it_is_made(
+    (level, kind): (usize, Kind),
+) -> Result<(), TestCaseError> {
+    let temp = tempfile::tempdir().unwrap();
+    let ground = Ground::lay(&temp.path().join("vault"), &temp.path().join("outside"));
+    let parts: Vec<PathBuf> = (1..=3)
+        .map(|n| LEVELS[..n].iter().collect::<PathBuf>())
+        .map(|part| ground.vault.join(part))
+        .collect();
+    let own = |path: &Path, entry: &Entry| {
+        *path == parts[level] || (*entry == Entry::Folder && parts.iter().any(|p| p == path))
+    };
+    let before = ground.others(own);
+    let fs = Appearing {
+        ground: &ground,
+        at: parts[level].clone(),
+        kind,
+        seen_absent: AtomicBool::new(false),
+    };
+    let result = StateDir::ensure(&fs, &ground.vault, Path::new("kept/sub"));
+    prop_assert!(
+        fs.seen_absent.load(Ordering::SeqCst),
+        "{} was made without a check that found it absent",
+        parts[level].display()
+    );
+    prop_assert_eq!(
+        &ground.others(own),
+        &before,
+        "making the state folder changed a name it does not own"
+    );
+    match result {
+        Ok(dir) => {
+            prop_assert!(
+                kind.is_real_or_absent(),
+                "made past {:?} at {}",
+                kind,
+                parts[level].display()
+            );
+            prop_assert_eq!(dir.path(), parts[2].as_path());
+        }
+        Err(err) => {
+            prop_assert!(
+                !kind.is_real_or_absent(),
+                "a real part was refused: {}",
+                err
+            );
+            prop_assert!(err.to_string().contains("of Holon's own"), "{}", err);
+            state_folder_support::names_a_bad_path(&err.to_string(), &parts[level..=level])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_part_of_the_state_folder_is_checked_before_it_is_made() {
+    let fixed = (0..3)
+        .flat_map(|level| state_folder_support::KINDS_LINKS_FIRST.map(|kind| (level, kind)))
+        .collect();
+    state_folder_support::check_each(
+        &LEVELS,
+        fixed,
+        (0..3usize, any_kind()),
+        64,
+        appeared,
+        each_part_is_checked_before_it_is_made,
     );
 }

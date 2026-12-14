@@ -254,6 +254,15 @@ impl FileSystem for DeletesBeforeWriteBack {
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)
     }
+    fn entry_at(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<holon_filesystem::state_dir::EntryKind>> {
+        self.inner.entry_at(path)
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.create_dir(path)
+    }
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
         self.inner.canonicalize(path)
     }

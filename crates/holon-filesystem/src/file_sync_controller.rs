@@ -1950,11 +1950,15 @@ impl FileSyncController {
                 }
                 // A base no row claims can never be read, so one pass here is
                 // the whole lifecycle. A failed sweep leaves the bases alone
-                // and must not stop the boot.
+                // and must not stop the boot, unless the folder is not Holon's
+                // own: then the file sync does not start.
                 match self.base_sidecars.sweep(&live_rows).await {
                     Ok(0) => {}
                     Ok(swept) => {
                         info!("[FileSyncController] swept {swept} merge base(s) no file row claims")
+                    }
+                    Err(e) if crate::state_dir::is_not_real(&e) => {
+                        return Err(e).context("sweep the merge bases in .holon/bases");
                     }
                     Err(e) => tracing::warn!(
                         error = %e,
@@ -5839,12 +5843,16 @@ impl FileSyncController {
                 self.root_dir.display()
             )
         })?;
-        let at = self.root_dir.join(".holon").join("kept").join(rel_path);
-        let dir = at.parent().expect("a vault file has a parent directory");
-        self.fs
-            .create_dir_all(dir)
-            .await
-            .with_context(|| format!("create {} for a kept copy", dir.display()))?;
+        let below = Path::new("kept").join(rel_path);
+        let dir = crate::state_dir::StateDir::ensure(
+            self.fs.as_ref(),
+            &self.root_dir,
+            below.parent().expect("a vault file has a parent directory"),
+        )
+        .with_context(|| format!("make the folder of the kept copies of {}", path.display()))?;
+        let at = dir
+            .path()
+            .join(rel_path.file_name().expect("a vault file has a name"));
         let millis = self.clock.now_millis();
         let mut copies: Vec<PathBuf> = Vec::new();
         for text in texts {

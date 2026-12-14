@@ -280,6 +280,15 @@ impl FileSystem for HarnessFs {
     fn exists(&self, path: &Path) -> bool {
         RealFileSystem.exists(path)
     }
+    fn entry_at(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<holon_filesystem::state_dir::EntryKind>> {
+        RealFileSystem.entry_at(path)
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        RealFileSystem.create_dir(path)
+    }
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
         RealFileSystem.canonicalize(path)
     }

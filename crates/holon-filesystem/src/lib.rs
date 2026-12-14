@@ -34,6 +34,8 @@ pub mod identity_transfer;
 pub mod in_memory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ingest_progress;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod state_dir;
 pub mod sync_base_store;
 pub mod sync_conflict;
 pub mod sync_ports;

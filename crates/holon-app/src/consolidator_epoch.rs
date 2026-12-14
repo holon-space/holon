@@ -23,12 +23,19 @@
 //! in their own crates.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use holon_api::capability::ConsolidatorId;
 use holon_core::replica_state::DurableReplicaState;
+use holon_filesystem::RealFileSystem;
+use holon_filesystem::fs_port::FileSystem;
+use holon_filesystem::state_dir::EntryKind;
+use holon_filesystem::state_dir::StateDir;
+use holon_filesystem::state_dir::VAULT_STATE_DIR;
+use holon_filesystem::state_dir::not_real;
 
 /// Startup guard for Model.md invariant 10. Reads `HOLON_CONSOLIDATOR_MIGRATE`
 /// and delegates to [`guard_with_migrate`].
@@ -71,7 +78,7 @@ fn guard_with_migrate(
     };
     let marker_path = marker_dir.join("consolidator");
 
-    if !marker_path.exists() {
+    let Some(found) = find_marker(&marker_path)? else {
         write_marker(&marker_path, configured)?;
         tracing::info!(
             marker = %marker_path.display(),
@@ -79,9 +86,9 @@ fn guard_with_migrate(
             "[consolidator-epoch] first boot — recorded consolidator identity"
         );
         return Ok(());
-    }
+    };
 
-    let persisted = read_marker(&marker_path)?;
+    let persisted = read_marker(&found)?;
     if &persisted == configured {
         return Ok(());
     }
@@ -113,11 +120,45 @@ fn guard_with_migrate(
     )
 }
 
-fn write_marker(path: &Path, id: &ConsolidatorId) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("create consolidator marker dir {}", dir.display()))?;
+/// The state folder that holds the marker `path`, and the marker's name.
+/// The folder is `.holon`, which may lie inside a vault that other devices
+/// write.
+fn marker_home(path: &Path) -> (&Path, &std::ffi::OsStr) {
+    let dir = path.parent().expect("the marker lies in a folder");
+    assert_eq!(
+        dir.file_name(),
+        Some(std::ffi::OsStr::new(VAULT_STATE_DIR)),
+        "the consolidator marker {} lies outside a state folder",
+        path.display()
+    );
+    let root = dir.parent().expect("a state folder lies in a folder");
+    (root, path.file_name().expect("the marker has a name"))
+}
+
+/// The marker as a regular file in a real state folder; `None` when one of
+/// the two is absent.
+fn find_marker(path: &Path) -> Result<Option<PathBuf>> {
+    let (root, name) = marker_home(path);
+    let Some(dir) = StateDir::find(&RealFileSystem, root, Path::new(""))
+        .with_context(|| format!("the folder of the consolidator marker {}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let path = dir.path().join(name);
+    match RealFileSystem.entry_at(&path)? {
+        None => Ok(None),
+        Some(EntryKind::File) => Ok(Some(path)),
+        Some(found) => Err(not_real(&path, found, EntryKind::File).into()),
     }
+}
+
+fn write_marker(path: &Path, id: &ConsolidatorId) -> Result<()> {
+    let (root, name) = marker_home(path);
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create the folder {} of the state folder", root.display()))?;
+    let dir = StateDir::ensure(&RealFileSystem, root, Path::new(""))
+        .with_context(|| format!("the folder of the consolidator marker {}", path.display()))?;
+    let path = dir.path().join(name);
     let created_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before UNIX_EPOCH — cannot stamp consolidator marker")?
@@ -126,7 +167,7 @@ fn write_marker(path: &Path, id: &ConsolidatorId) -> Result<()> {
         "consolidator = {}\ncreated_at_unix = {}\n",
         id, created_at_unix
     );
-    std::fs::write(path, body)
+    holon_filesystem::fs_port::write_atomic_blocking(&path, body.as_bytes())
         .with_context(|| format!("write consolidator marker {}", path.display()))
 }
 
