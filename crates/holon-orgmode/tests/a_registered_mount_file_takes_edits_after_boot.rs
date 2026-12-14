@@ -24,6 +24,9 @@
 //! reaches the store as on an ordinary file
 //! @pbt covers share-mount-first-write — a page only the store holds: Holon's
 //! first write creates the mount file without replacing one
+//! @pbt covers state-folder-kept-copy-refused — the kinds of `.holon/kept`
+//! during a save over Holon's text: a refused copy names the path, and each
+//! save of the user is still on disk
 //! @pbt overlaps boot_suite::share_mount_boot_writeback — kept: that test runs
 //! one instance and cannot draw the receiver; this layer does not know the role
 //! @pbt gate nextest (holon-orgmode, test binary `main`)
@@ -2776,4 +2779,118 @@ fn an_ambiguous_boot_takes_the_base_per_block() {
     proptest!(ProptestConfig::with_cases(16), |(case in any_open_intent())| {
         check_open_intent(&case).map_err(TestCaseError::fail)?;
     });
+}
+
+/// The user saves before Holon's exchange and again over Holon's text, while
+/// `.holon/kept` is of `kept`, which another device may have put there. A
+/// real or absent `kept` takes the latest save in a disclosed copy; any other
+/// kind refuses the copy naming the path, after the earlier save is back in
+/// the file and while the latest save is in the exchange temp file, so each
+/// text of the user is still on disk and nothing outside the vault changed.
+#[cfg(unix)]
+async fn a_refused_kept_copy_keeps_each_save(
+    kept: crate::state_folder_support::Kind,
+) -> Result<(), String> {
+    use crate::state_folder_support::Ground;
+    let mut run = Run::start(
+        MountKind::PageShare,
+        Registered::BeforeBoot,
+        Start::FileOnDisk,
+        true,
+        None,
+    )
+    .await?;
+    let outside = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let ground = Ground::lay(
+        run.v.path.parent().expect("the vault root"),
+        &outside.path().join("outside"),
+    );
+    std::fs::create_dir_all(ground.state()).map_err(|e| format!("create .holon: {e}"))?;
+    let kept_dir = ground.state().join("kept");
+    assert!(
+        std::fs::symlink_metadata(&kept_dir).is_err(),
+        "no copy was kept before the race"
+    );
+    ground.plant(&kept_dir, kept, true, "");
+    let bad = match kept.is_real_or_absent() {
+        true => Vec::new(),
+        false => vec![kept_dir.clone()],
+    };
+    let outside_before = crate::state_folder_support::entries_under(&ground.outside);
+    let inner_before = crate::state_folder_support::entries_under(&ground.vault.join("inner"));
+    let earlier = Arc::new(Mutex::new(None));
+    let (path, slot) = (run.v.path.clone(), earlier.clone());
+    *run.fs.save_before_write.lock().unwrap() = Some(Box::new(move || {
+        let text = edit_outside(&path, 0, &OutsideEdit::Content { pick: 1 })
+            .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
+        *slot.lock().unwrap() = Some(text);
+    }));
+    let newer = Arc::new(Mutex::new(None));
+    let (path, slot) = (run.v.path.clone(), newer.clone());
+    *run.fs.save_after_exchange.lock().unwrap() = Some(Box::new(move || {
+        let text = edit_outside(&path, 100, &OutsideEdit::Content { pick: 2 })
+            .and_then(|_| std::fs::read_to_string(&path).map_err(|e| format!("read: {e}")));
+        *slot.lock().unwrap() = Some(text);
+    }));
+    let calls = run.v.disclosures.calls().len();
+    let applied = run.apply(0, &Edit::Content { pick: 0 }).await;
+    run.fs.save_before_write.lock().unwrap().take();
+    run.fs.save_after_exchange.lock().unwrap().take();
+    let earlier = earlier
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("the user's first save never happened")??;
+    let newer = newer
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("the user's save over Holon's text never happened")??;
+    if crate::state_folder_support::entries_under(&ground.outside) != outside_before
+        || crate::state_folder_support::entries_under(&ground.vault.join("inner")) != inner_before
+    {
+        return Err("a kept copy changed a file outside its real folder".to_string());
+    }
+    match applied {
+        Ok(_) if bad.is_empty() => run.kept_latest_save(&newer, calls),
+        Ok(_) => Err(format!("the copy was kept past {bad:?}")),
+        Err(e) if bad.is_empty() => Err(e),
+        Err(e) => {
+            crate::state_folder_support::names_a_bad_path(&e, &bad).map_err(|e| e.to_string())?;
+            let temp = holon_filesystem::fs_port::swap_temp_path(&run.v.path)
+                .map_err(|e| format!("{e}"))?;
+            let on_disk: Vec<String> = [run.v.path.clone(), temp]
+                .iter()
+                .filter_map(|p| std::fs::read_to_string(p).ok())
+                .collect();
+            match [&earlier, &newer].into_iter().all(|t| on_disk.contains(t)) {
+                true => Ok(()),
+                false => Err(format!(
+                    "a save of the user is gone after the refused copy: {e}\n--- earlier\n\
+                     {earlier}\n--- latest\n{newer}\n--- on disk\n{on_disk:?}"
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_kept_copy_keeps_each_save_of_the_user() {
+    use crate::state_folder_support::Kind;
+    crate::state_folder_support::check_each(
+        &["kept"],
+        crate::state_folder_support::KINDS_LINKS_FIRST.to_vec(),
+        crate::state_folder_support::any_kind(),
+        16,
+        |kind: &Kind| vec![("kept", *kind)],
+        |kind| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(a_refused_kept_copy_keeps_each_save(kind))
+                .map_err(TestCaseError::fail)
+        },
+    );
 }

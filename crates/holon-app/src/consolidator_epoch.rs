@@ -307,4 +307,152 @@ mod tests {
         guard_consolidator_epoch(Some(&s.marker_dir), &projected(), &[&turso, &loro])
             .expect("public guard first boot");
     }
+
+    /// With an in-memory database the marker lies in the state folder of the
+    /// vault, which other devices write. Whatever is at `.holon` and at the
+    /// marker, the guard changes no file but its own marker in a real
+    /// `.holon`, fails exactly when one of the two is not real and names
+    /// that path, and passes once those names are gone. The data folder and
+    /// the folders above it may be links.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_changes_only_its_own_marker_in_a_real_state_folder() {
+        use std::path::Path;
+        use std::path::PathBuf;
+
+        use proptest::prelude::*;
+        use support::Entry;
+        use support::Ground;
+        use support::Kind;
+
+        use crate::vault_lock::state_folder_support as support;
+
+        /// The path through which the guard reaches the data folder.
+        #[derive(Debug, Clone, Copy)]
+        enum Reached {
+            Direct,
+            DataFolderIsALink,
+            AFolderAboveIsALink,
+        }
+        const REACHED: [Reached; 3] = [
+            Reached::Direct,
+            Reached::DataFolderIsALink,
+            Reached::AFolderAboveIsALink,
+        ];
+
+        const NAMES: [&str; 2] = [".holon", "consolidator"];
+        /// The marker exists only in a real `.holon`.
+        fn drawn(&(holon, marker, _): &(Kind, Kind, Reached)) -> Vec<(&'static str, Kind)> {
+            let all = NAMES.into_iter().zip([holon, marker]);
+            all.take(if holon == Kind::Real { 2 } else { 1 }).collect()
+        }
+        let linked_roots = REACHED[1..]
+            .iter()
+            .flat_map(|&via| [Kind::Real, Kind::Absent].map(|m| (Kind::Real, m, via)));
+        let fixed = [1, 0]
+            .into_iter()
+            .flat_map(|name| {
+                support::KINDS_LINKS_FIRST.map(|k| match name {
+                    0 => (k, Kind::Real, Reached::Direct),
+                    _ => (Kind::Real, k, Reached::Direct),
+                })
+            })
+            .chain(linked_roots)
+            .collect();
+        support::check_each(
+            &NAMES,
+            fixed,
+            (
+                support::any_kind(),
+                support::any_kind(),
+                proptest::sample::select(REACHED.to_vec()),
+            ),
+            64,
+            drawn,
+            |(holon, marker, via)| {
+                let temp = temp();
+                let ground = Ground::lay(&temp.path().join("vault"), &temp.path().join("outside"));
+                let loro_dir = ground.vault.join(".loro");
+                std::fs::create_dir(&loro_dir).unwrap();
+                let link = |to: &Path, name: &str| {
+                    let at = temp.path().join(name);
+                    std::os::unix::fs::symlink(to, &at).unwrap();
+                    at
+                };
+                let data = match via {
+                    Reached::Direct => ground.vault.clone(),
+                    Reached::DataFolderIsALink => link(&ground.vault, "data"),
+                    Reached::AFolderAboveIsALink => link(temp.path(), "up").join("vault"),
+                };
+                let state = data.join(".holon");
+                let marker_path = state.join("consolidator");
+                let own_state = ground.state();
+                let own_marker = own_state.join("consolidator");
+                let configured = projected();
+                ground.plant(&state, holon, true, "");
+                if holon == Kind::Real {
+                    let text = format!("consolidator = {configured}\n");
+                    ground.plant(&marker_path, marker, false, &text);
+                }
+                let paths = [state.clone(), marker_path.clone()];
+                let bad: Vec<PathBuf> = drawn(&(holon, marker, via))
+                    .into_iter()
+                    .zip(&paths)
+                    .filter(|((_, kind), _)| !kind.is_real_or_absent())
+                    .map(|(_, path)| path.clone())
+                    .collect();
+                let own = |path: &Path, entry: &Entry| match entry {
+                    Entry::Folder => *path == own_state,
+                    Entry::File(_) => *path == own_marker,
+                    _ => false,
+                };
+                let before = ground.others(own);
+                let turso = TursoDurableState::new(":memory:");
+                let loro = LoroDurableState::new(&loro_dir, true);
+                let guard =
+                    || guard_with_migrate(Some(&state), &configured, &[&turso, &loro], false);
+                let result = guard();
+                prop_assert_eq!(
+                    &ground.others(own),
+                    &before,
+                    "the guard changed a file it does not own"
+                );
+                match result {
+                    Ok(()) => prop_assert!(bad.is_empty(), "the guard passed {:?}", bad),
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        prop_assert!(!bad.is_empty(), "a real marker was refused: {}", message);
+                        prop_assert!(
+                            message.contains("of Holon's own"),
+                            "refused for another reason: {}",
+                            message
+                        );
+                        support::names_a_bad_path(&message, &bad)?;
+                        let holon_is_a_link = matches!(
+                            holon,
+                            Kind::LinkToFile
+                                | Kind::LinkToFolderWithFiles
+                                | Kind::Dangling
+                                | Kind::LinkInsideTheVault
+                        );
+                        prop_assert!(
+                            !holon_is_a_link || message.contains("real folder"),
+                            "the refusal of a linked .holon does not say to put a real folder \
+                             in its place: {}",
+                            message
+                        );
+                        for path in &bad {
+                            ground.unplant(path);
+                        }
+                        guard().map_err(|e| {
+                            TestCaseError::fail(format!(
+                                "the guard after the bad names were removed: {e:#}"
+                            ))
+                        })?;
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
 }

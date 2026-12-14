@@ -37,6 +37,11 @@ mod round_trip_pbt;
 mod routing_applicability;
 mod share_file_base_trace;
 mod shared_projection_ingest_guard;
+#[cfg(unix)]
+mod state_folder_in_the_vault;
+#[cfg(unix)]
+#[path = "../../holon-filesystem/tests/state_folder_support/mod.rs"]
+mod state_folder_support;
 mod sync_controller_mutation_pbt;
 mod template_block_roundtrip;
 mod the_seed_keeps_a_users_file;

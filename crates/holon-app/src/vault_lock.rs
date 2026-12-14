@@ -202,6 +202,10 @@ impl SessionVault {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../holon-filesystem/tests/state_folder_support/mod.rs"]
+pub(crate) mod state_folder_support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +369,149 @@ mod tests {
             proptest::prop_assert_eq!(files_under(&vault), after);
             VaultLock::acquire(&vault).expect("an ensured vault can be locked");
         }
+    }
+
+    /// The kinds of `.holon` and of `writer.lock`, `bases` and `kept` in it;
+    /// the inner three exist only below a real `.holon`.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    struct StartState {
+        holon: state_folder_support::Kind,
+        lock: state_folder_support::Kind,
+        bases: state_folder_support::Kind,
+        kept: state_folder_support::Kind,
+    }
+
+    #[cfg(unix)]
+    impl StartState {
+        const NAMES: [&'static str; 4] = [".holon", WRITER_LOCK_FILE, "bases", "kept"];
+
+        fn drawn(&self) -> Vec<(&'static str, state_folder_support::Kind)> {
+            let all = [self.holon, self.lock, self.bases, self.kept];
+            let inner = if self.holon == state_folder_support::Kind::Real {
+                4
+            } else {
+                1
+            };
+            Self::NAMES.into_iter().zip(all).take(inner).collect()
+        }
+
+        /// Each name as each kind once, the other names real; `writer.lock`
+        /// first, whose link the open would follow.
+        fn each_pair() -> Vec<Self> {
+            use state_folder_support::Kind::Real;
+            let real = Self {
+                holon: Real,
+                lock: Real,
+                bases: Real,
+                kept: Real,
+            };
+            [1, 0, 2, 3]
+                .into_iter()
+                .flat_map(|name| {
+                    state_folder_support::KINDS_LINKS_FIRST.map(|k| match name {
+                        0 => Self { holon: k, ..real },
+                        1 => Self { lock: k, ..real },
+                        2 => Self { bases: k, ..real },
+                        _ => Self { kept: k, ..real },
+                    })
+                })
+                .collect()
+        }
+
+        fn any() -> impl proptest::strategy::Strategy<Value = Self> {
+            use proptest::prelude::*;
+            use state_folder_support::Kind::Real;
+            use state_folder_support::any_kind;
+            prop_oneof![
+                1 => any_kind().prop_map(|holon| Self { holon, lock: Real, bases: Real, kept: Real }),
+                3 => (any_kind(), any_kind(), any_kind())
+                    .prop_map(|(lock, bases, kept)| Self { holon: Real, lock, bases, kept }),
+            ]
+        }
+    }
+
+    /// Whatever another device put into the state folder, `acquire` changes
+    /// no file but its own `writer.lock` in a real `.holon`, refuses the
+    /// start exactly when `.holon`, `writer.lock`, `bases` or `kept` is a
+    /// link, the wrong type or a FIFO, names that path, and starts once the
+    /// bad names are gone.
+    #[cfg(unix)]
+    #[test]
+    fn acquire_changes_only_its_own_files_and_refuses_what_is_not_real() {
+        use state_folder_support::Entry;
+        use state_folder_support::Ground;
+        state_folder_support::check_each(
+            &StartState::NAMES,
+            StartState::each_pair(),
+            StartState::any(),
+            128,
+            StartState::drawn,
+            |state| {
+                let temp = tempfile::tempdir().unwrap();
+                let ground = Ground::lay(&temp.path().join("vault"), &temp.path().join("outside"));
+                let holon = ground.state();
+                ground.plant(&holon, state.holon, true, "");
+                let paths = [
+                    holon.clone(),
+                    holon.join(WRITER_LOCK_FILE),
+                    holon.join("bases"),
+                    holon.join("kept"),
+                ];
+                if state.holon == state_folder_support::Kind::Real {
+                    ground.plant(&paths[1], state.lock, false, "a stale holder record\n");
+                    ground.plant(&paths[2], state.bases, true, "");
+                    ground.plant(&paths[3], state.kept, true, "");
+                }
+                let bad: Vec<PathBuf> = state
+                    .drawn()
+                    .into_iter()
+                    .zip(&paths)
+                    .filter(|((_, kind), _)| !kind.is_real_or_absent())
+                    .map(|(_, path)| path.clone())
+                    .collect();
+                let own = |path: &Path, entry: &Entry| match entry {
+                    Entry::Folder => *path == holon,
+                    Entry::File(_) => *path == paths[1],
+                    _ => false,
+                };
+                let before = ground.others(own);
+                let result = VaultLock::acquire(&ground.vault);
+                proptest::prop_assert_eq!(
+                    &ground.others(own),
+                    &before,
+                    "acquire changed a file it does not own"
+                );
+                match result {
+                    Ok(lock) => {
+                        proptest::prop_assert!(bad.is_empty(), "acquire started past {:?}", bad);
+                        drop(lock);
+                    }
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        proptest::prop_assert!(
+                            !bad.is_empty(),
+                            "a real state folder was refused: {}",
+                            message
+                        );
+                        proptest::prop_assert!(
+                            message.contains("refusing to start"),
+                            "{}",
+                            message
+                        );
+                        state_folder_support::names_a_bad_path(&message, &bad)?;
+                        for path in &bad {
+                            ground.unplant(path);
+                        }
+                        VaultLock::acquire(&ground.vault).map_err(|e| {
+                            proptest::test_runner::TestCaseError::fail(format!(
+                                "the second start after the bad names were removed: {e:#}"
+                            ))
+                        })?;
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }
