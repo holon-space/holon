@@ -152,7 +152,7 @@ async fn vault() -> Vault {
     let mut controller = FileSyncController::with_formats(
         unused.clone(),
         unused.clone(),
-        dir.path().to_path_buf(),
+        crate::file_sync_controller::SyncFolders::of_org_folder(dir.path().to_path_buf()),
         Arc::new(FormatRegistry::new(Vec::new()).expect("no adapter claims an extension twice")),
         unused,
         Arc::new(RealFileSystem),

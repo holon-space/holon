@@ -14,10 +14,44 @@ use holon_secrets::DEVICE_KEY_SERVICE;
 use holon_secrets::KeychainStore;
 use iroh::SecretKey;
 
+/// A keychain account of a device key: `device/` and 16 lower-case hex
+/// digits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKeyAccount(String);
+
+impl DeviceKeyAccount {
+    const PREFIX: &'static str = "device/";
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let digits = text.strip_prefix(Self::PREFIX);
+        anyhow::ensure!(
+            digits.is_some_and(|d| {
+                d.len() == 16 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }),
+            "{text:?} is not a device key account: one is `device/` and 16 lower-case hex digits"
+        );
+        Ok(Self(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DeviceKeyAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The keychain account of the storage directory `canonical_storage_dir`.
-pub fn device_key_account(canonical_storage_dir: &Path) -> String {
+pub fn device_key_account(canonical_storage_dir: &Path) -> DeviceKeyAccount {
     let digest = blake3::hash(canonical_storage_dir.as_os_str().as_encoded_bytes());
-    format!("device/{}", &digest.to_hex()[..16])
+    DeviceKeyAccount(format!(
+        "{}{}",
+        DeviceKeyAccount::PREFIX,
+        &digest.to_hex()[..16]
+    ))
 }
 
 /// Why the device key could not be read or written. Every message names the
@@ -58,11 +92,11 @@ pub enum DeviceKeyError {
 /// No `Debug`: nothing about custody belongs in a log line.
 pub struct DeviceKeyCustody {
     keychain: Arc<dyn KeychainStore>,
-    account: String,
+    account: DeviceKeyAccount,
 }
 
 impl DeviceKeyCustody {
-    pub fn new(keychain: Arc<dyn KeychainStore>, account: String) -> Self {
+    pub fn new(keychain: Arc<dyn KeychainStore>, account: DeviceKeyAccount) -> Self {
         Self { keychain, account }
     }
 
@@ -86,12 +120,12 @@ impl DeviceKeyCustody {
     }
 
     pub fn account(&self) -> &str {
-        &self.account
+        self.account.as_str()
     }
 
     /// The stored key. `Ok(None)` iff the keychain holds no entry.
     pub fn load(&self) -> Result<Option<SecretKey>, DeviceKeyError> {
-        let Some(bytes) = self.load_raw(&self.account)? else {
+        let Some(bytes) = self.load_raw(self.account.as_str())? else {
             return Ok(None);
         };
         let seed: [u8; 32] =
@@ -99,7 +133,7 @@ impl DeviceKeyCustody {
                 .as_slice()
                 .try_into()
                 .map_err(|_| DeviceKeyError::WrongLength {
-                    account: self.account.clone(),
+                    account: self.account.to_string(),
                     len: bytes.len(),
                 })?;
         Ok(Some(SecretKey::from_bytes(&seed)))
@@ -107,13 +141,13 @@ impl DeviceKeyCustody {
 
     /// Mints and stores a new key into an account that holds none.
     pub fn create(&self) -> Result<SecretKey, DeviceKeyError> {
-        if self.load_raw(&self.account)?.is_some() {
+        if self.load_raw(self.account.as_str())?.is_some() {
             return Err(DeviceKeyError::AlreadyPresent {
-                account: self.account.clone(),
+                account: self.account.to_string(),
             });
         }
         let key = SecretKey::generate();
-        self.store_verified(&self.account, &key.to_bytes())?;
+        self.store_verified(self.account.as_str(), &key.to_bytes())?;
         Ok(key)
     }
 
@@ -121,24 +155,24 @@ impl DeviceKeyCustody {
     /// old bytes to the free account [`aside_account`](Self::aside_account)
     /// for `stamp`. Returns the new key and the aside account.
     pub fn replace_unreadable(&self, stamp: &str) -> Result<(SecretKey, String), DeviceKeyError> {
-        let old = match self.load_raw(&self.account)? {
+        let old = match self.load_raw(self.account.as_str())? {
             Some(bytes) if bytes.len() != 32 => bytes,
             _ => {
                 return Err(DeviceKeyError::NotUnreadable {
-                    account: self.account.clone(),
+                    account: self.account.to_string(),
                 });
             }
         };
         let aside = self.aside_account(stamp);
         if self.load_raw(&aside)?.is_some() {
             return Err(DeviceKeyError::AsideTaken {
-                account: self.account.clone(),
+                account: self.account.to_string(),
                 aside,
             });
         }
         self.store_verified(&aside, &old)?;
         let key = SecretKey::generate();
-        self.store_verified(&self.account, &key.to_bytes())?;
+        self.store_verified(self.account.as_str(), &key.to_bytes())?;
         Ok((key, aside))
     }
 
@@ -442,7 +476,7 @@ pub mod testing {
     pub fn stable_test_key(namespace: &Path) -> SecretKey {
         let custody = DeviceKeyCustody::new(
             shared_store(&namespace.to_string_lossy()),
-            "device/test".to_string(),
+            DeviceKeyAccount::parse("device/0000000000000000").expect("a device key account"),
         );
         match load_device_identity(&custody) {
             DeviceKeyLoad::Loaded(key) | DeviceKeyLoad::Created(key) => key,
@@ -463,7 +497,7 @@ mod tests {
     const ACCOUNT: &str = "device/0123456789abcdef";
 
     fn custody(store: &Arc<FaultKeychainStore>) -> DeviceKeyCustody {
-        DeviceKeyCustody::new(store.clone(), ACCOUNT.to_string())
+        DeviceKeyCustody::new(store.clone(), DeviceKeyAccount::parse(ACCOUNT).unwrap())
     }
 
     /// One boot's read, run off the test thread with the latch opened, so a

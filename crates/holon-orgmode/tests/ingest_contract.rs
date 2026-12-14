@@ -517,7 +517,7 @@ impl Vault {
         let controller = FileSyncController::with_formats(
             self.reader.clone(),
             self.docs.clone(),
-            self.root.clone(),
+            holon_filesystem::SyncFolders::of_org_folder(self.root.clone()),
             self.formats.clone(),
             Arc::new(RecordingOrdering {
                 reader: self.reader.clone(),
@@ -569,7 +569,7 @@ fn vault_with_projection(
     let controller = FileSyncController::with_formats(
         reader.clone(),
         docs.clone(),
-        root.clone(),
+        holon_filesystem::SyncFolders::of_org_folder(root.clone()),
         formats.clone(),
         Arc::new(RecordingOrdering {
             reader: reader.clone(),
@@ -1189,7 +1189,7 @@ async fn a_refusal_names_its_format_and_is_retracted_when_the_file_ingests() {
     let mut controller = FileSyncController::with_formats(
         reader.clone(),
         docs.clone(),
-        root.clone(),
+        holon_filesystem::SyncFolders::of_org_folder(root.clone()),
         refusing,
         Arc::new(RecordingOrdering {
             reader: reader.clone(),
@@ -1232,7 +1232,7 @@ async fn a_refusal_names_its_format_and_is_retracted_when_the_file_ingests() {
     let mut repaired = FileSyncController::with_formats(
         reader.clone(),
         docs.clone(),
-        root,
+        holon_filesystem::SyncFolders::of_org_folder(root.clone()),
         parsing,
         Arc::new(RecordingOrdering {
             reader: reader.clone(),
@@ -1283,7 +1283,7 @@ async fn a_refusal_is_keyed_by_the_file_not_by_its_format() {
     let mut controller = FileSyncController::with_formats(
         reader.clone(),
         docs.clone(),
-        root,
+        holon_filesystem::SyncFolders::of_org_folder(root.clone()),
         formats,
         Arc::new(RecordingOrdering {
             reader: reader.clone(),

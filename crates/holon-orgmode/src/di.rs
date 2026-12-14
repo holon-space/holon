@@ -1073,7 +1073,7 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                 let mut controller = FileSyncController::with_formats(
                     block_reader,
                     doc_manager,
-                    config.root_directory.clone(),
+                    holon_filesystem::SyncFolders::of_org_folder(config.root_directory.clone()),
                     formats,
                     ordering,
                     fs.clone(),

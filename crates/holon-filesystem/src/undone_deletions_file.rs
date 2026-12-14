@@ -1,5 +1,7 @@
-//! The undone deletions of the vault (D229.b R10.1), kept beside the Loro
-//! snapshot in `{vault}/.loro/undone-deletions.json`.
+//! The undone deletions of the vault, kept in
+//! `undone-deletions.json` in a folder that the caller gives: with every
+//! config of today, the vault's `.loro` folder ([`in_org_folder`]),
+//! which `SyncFolders::of_org_folder` gives.
 //!
 //! An undone deletion is a relation between vault files — the user deleted a
 //! block from its own file while other files held a copy of it — so it is
@@ -11,10 +13,11 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use holon_core::CanonicalPath;
 
 use crate::fs_port::FileSystem;
 
-/// The file's name inside the vault's `.loro` directory.
+/// The file's name inside the folder of the undone deletions.
 pub const FILE_NAME: &str = "undone-deletions.json";
 
 /// One undone deletion. Paths are relative to the vault root.
@@ -33,13 +36,19 @@ pub struct UndoneDeletionRecord {
     pub put_back: String,
 }
 
-pub fn path(vault_root: &Path) -> PathBuf {
-    vault_root.join(".loro").join(FILE_NAME)
+/// The folder of the undone deletions of a vault whose store is in its org
+/// folder: `<canonical org folder>/.loro`.
+pub fn in_org_folder(org_folder: &Path) -> PathBuf {
+    CanonicalPath::new(org_folder).into_path_buf().join(".loro")
 }
 
-/// The records of `vault_root`; none when the file does not exist.
-pub async fn load(fs: &dyn FileSystem, vault_root: &Path) -> Result<Vec<UndoneDeletionRecord>> {
-    let path = path(vault_root);
+pub fn path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
+
+/// The records in `dir`; none when the file does not exist.
+pub async fn load(fs: &dyn FileSystem, dir: &Path) -> Result<Vec<UndoneDeletionRecord>> {
+    let path = path(dir);
     if !fs.exists(&path) {
         return Ok(Vec::new());
     }
@@ -51,14 +60,9 @@ pub async fn load(fs: &dyn FileSystem, vault_root: &Path) -> Result<Vec<UndoneDe
         .with_context(|| format!("parse the undone deletions at {}", path.display()))
 }
 
-/// Replace the records of `vault_root` (an atomic write).
-pub async fn save(
-    fs: &dyn FileSystem,
-    vault_root: &Path,
-    records: &[UndoneDeletionRecord],
-) -> Result<()> {
-    let path = path(vault_root);
-    let dir = path.parent().expect("the file is inside .loro");
+/// Replace the records in `dir` (an atomic write).
+pub async fn save(fs: &dyn FileSystem, dir: &Path, records: &[UndoneDeletionRecord]) -> Result<()> {
+    let path = path(dir);
     fs.create_dir_all(dir)
         .await
         .with_context(|| format!("create {}", dir.display()))?;

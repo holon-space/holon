@@ -26,6 +26,7 @@ pub mod error;
 pub mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync_controller;
+pub mod folder_id;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fs_port;
 pub mod identity_transfer;
@@ -85,6 +86,8 @@ pub use file_sync_controller::IngestOutcome;
 pub use file_sync_controller::RENDERER_VERSION;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::ShareFileHeld;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file_sync_controller::SyncFolders;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_sync_controller::already_disclosed;
 #[cfg(not(target_arch = "wasm32"))]

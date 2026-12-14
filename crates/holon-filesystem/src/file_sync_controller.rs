@@ -885,6 +885,9 @@ pub struct FileSyncController {
     /// Root directory for org files.
     root_dir: PathBuf,
 
+    /// The folder of `undone-deletions.json`, as the caller gave it.
+    undone_deletions_dir: PathBuf,
+
     /// Callback to register doc_id → path aliases in the storage layer.
     /// Set by the DI wiring when Loro is available.
     alias_registrar: Option<Arc<dyn AliasRegistrar>>,
@@ -1256,6 +1259,24 @@ enum OnConflict {
     TakeStore,
 }
 
+/// The folders a controller works in, given by the caller.
+#[derive(Clone, Debug)]
+pub struct SyncFolders {
+    pub org: PathBuf,
+    /// The folder of `undone-deletions.json`.
+    pub undone_deletions: PathBuf,
+}
+
+impl SyncFolders {
+    /// Every config of today: the undone deletions in the org folder's `.loro`.
+    pub fn of_org_folder(org: PathBuf) -> Self {
+        Self {
+            undone_deletions: crate::undone_deletions_file::in_org_folder(&org),
+            org,
+        }
+    }
+}
+
 impl FileSyncController {
     /// Construct a controller over an explicit [`FormatRegistry`]. The
     /// format-default convenience ctors live with their format crates (e.g.
@@ -1264,12 +1285,16 @@ impl FileSyncController {
     pub fn with_formats(
         block_reader: Arc<dyn BlockReader>,
         doc_manager: Arc<dyn DocumentManager>,
-        root_dir: PathBuf,
+        folders: SyncFolders,
         formats: Arc<FormatRegistry>,
         ordering: Arc<dyn BlockOrdering>,
         fs: Arc<dyn FileSystem>,
         clock: Arc<dyn holon_api::Clock>,
     ) -> Self {
+        let SyncFolders {
+            org: root_dir,
+            undone_deletions: undone_deletions_dir,
+        } = folders;
         // Canonicalize root_dir so strip_prefix works with canonical file paths
         // (macOS: /var → /private/var symlink resolution).
         let root_dir = CanonicalPath::new(&root_dir).into_path_buf();
@@ -1296,6 +1321,7 @@ impl FileSyncController {
             block_reader,
             doc_manager,
             root_dir,
+            undone_deletions_dir,
             alias_registrar: None,
             doc_home: DocHomes::default(),
             read_only_docs: None,
@@ -1971,7 +1997,9 @@ impl FileSyncController {
         }
 
         let records =
-            match crate::undone_deletions_file::load(self.fs.as_ref(), &self.root_dir).await {
+            match crate::undone_deletions_file::load(self.fs.as_ref(), &self.undone_deletions_dir)
+                .await
+            {
                 Ok(records) => records,
                 Err(e) => {
                     self.set_aside_unreadable_undone_deletions(&format!("{e:#}"))
@@ -3674,7 +3702,7 @@ impl FileSyncController {
     /// The put-back lines it tracked are still in their files, so nothing is
     /// lost; only the pending deletions are no longer tracked.
     async fn set_aside_unreadable_undone_deletions(&self, reason: &str) -> Result<()> {
-        let path = crate::undone_deletions_file::path(&self.root_dir);
+        let path = crate::undone_deletions_file::path(&self.undone_deletions_dir);
         let kept_as = self.unreadable_undone_deletions_path();
         self.fs.rename(&path, &kept_as).await.with_context(|| {
             format!(
@@ -3700,7 +3728,7 @@ impl FileSyncController {
     /// file is copied aside as it is, the user is told, and Holon keeps the
     /// rest.
     async fn keep_refused_undone_deletions(&self, reason: &str) -> Result<()> {
-        let path = crate::undone_deletions_file::path(&self.root_dir);
+        let path = crate::undone_deletions_file::path(&self.undone_deletions_dir);
         let kept_as = self.unreadable_undone_deletions_path();
         let text = self
             .fs
@@ -3727,7 +3755,7 @@ impl FileSyncController {
     }
 
     fn unreadable_undone_deletions_path(&self) -> PathBuf {
-        crate::undone_deletions_file::path(&self.root_dir).with_file_name(format!(
+        crate::undone_deletions_file::path(&self.undone_deletions_dir).with_file_name(format!(
             "{}.unreadable-{}",
             crate::undone_deletions_file::FILE_NAME,
             self.clock.now_millis()
@@ -3836,7 +3864,8 @@ impl FileSyncController {
         }
         #[cfg(feature = "crash-injection")]
         crate::crash_injection::reached("before_undone_deletions_written");
-        crate::undone_deletions_file::save(self.fs.as_ref(), &self.root_dir, &records).await?;
+        crate::undone_deletions_file::save(self.fs.as_ref(), &self.undone_deletions_dir, &records)
+            .await?;
         self.persisted_undone = records;
         Ok(())
     }

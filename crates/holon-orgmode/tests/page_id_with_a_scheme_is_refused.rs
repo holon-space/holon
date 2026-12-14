@@ -263,7 +263,7 @@ fn logseq_vault() -> Vault {
         FileSyncController::with_formats(
             Arc::new(store.clone()),
             Arc::new(store.clone()),
-            root,
+            holon_filesystem::SyncFolders::of_org_folder(root.clone()),
             Arc::new(formats),
             Arc::new(NoopOrdering),
             Arc::new(RealFileSystem),

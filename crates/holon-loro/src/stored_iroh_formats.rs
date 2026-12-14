@@ -15,6 +15,7 @@ use iroh::TransportAddr;
 use proptest::prelude::*;
 use tempfile::TempDir;
 
+use crate::device_key_custody::DeviceKeyAccount;
 use crate::device_key_custody::DeviceKeyCustody;
 use crate::share_enrollment::CapabilitySecret;
 use crate::share_enrollment::ExpiryTime;
@@ -52,8 +53,9 @@ fn fixture_dial_addrs() -> BTreeSet<TransportAddr> {
 /// The key a keychain entry holding `bytes` loads as.
 fn stored_key(bytes: [u8; 32]) -> SecretKey {
     let keychain = Arc::new(holon_secrets::InMemoryKeychainStore::new());
-    holon_secrets::KeychainStore::store(&*keychain, "device/fixture", &bytes).unwrap();
-    DeviceKeyCustody::new(keychain, "device/fixture".to_string())
+    let account = DeviceKeyAccount::parse("device/0000000000000000").unwrap();
+    holon_secrets::KeychainStore::store(&*keychain, account.as_str(), &bytes).unwrap();
+    DeviceKeyCustody::new(keychain, account)
         .load()
         .unwrap()
         .unwrap()

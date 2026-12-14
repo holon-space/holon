@@ -25,7 +25,8 @@ pub fn org_only_format_registry() -> Arc<FormatRegistry> {
     )
 }
 
-/// Construct a `FileSyncController` over an org-only format registry.
+/// Construct a `FileSyncController` over an org-only format registry, with
+/// the undone deletions in the org folder.
 pub fn new_org_sync_controller(
     block_reader: Arc<dyn BlockReader>,
     doc_manager: Arc<dyn DocumentManager>,
@@ -37,7 +38,7 @@ pub fn new_org_sync_controller(
     FileSyncController::with_formats(
         block_reader,
         doc_manager,
-        root_dir,
+        holon_filesystem::SyncFolders::of_org_folder(root_dir),
         org_only_format_registry(),
         ordering,
         fs,

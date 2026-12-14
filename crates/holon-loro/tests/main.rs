@@ -3,6 +3,8 @@
 mod batch_rollback_guard;
 mod block_source_boundaries;
 mod compacted_peer_receives_concurrent_edits;
+#[cfg(unix)]
+mod device_key_account_pbt;
 mod field_write_cost;
 mod layout_create_idempotence;
 mod layout_migration;
