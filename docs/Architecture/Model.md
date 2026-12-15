@@ -167,21 +167,34 @@ worst case is not "LWW per field": create the container with its node
       `renameat2` `RENAME_EXCHANGE` on Linux and Android). Where the OS or
       the file system refuses the exchange, it raises the visible
       `mount-swap-refused` condition and does not write the file. No
-      compare-then-rename path exists for a mount file.
+      compare-then-rename path exists for a mount file. The swapped-out text
+      comes only from a regular file that has one name or is the page file
+      the component read; the `file` row keeps that file's identity until the
+      write ends, so a boot after a stop uses the same rule.
     - **Swap back.** When the swapped-out text is not the text the render
       read, the user saved in between: the component swaps the user's text
       back, keeps the old Base, and ingests the save against it. A second save
       during the swap back goes to a kept copy in `<vault>/.holon/kept/` with
-      a visible condition.
+      a visible condition. A write whose swap back, copy or removal of the
+      temp file fails stays open: a notice names the temp file, no new write
+      starts, and one rule ends the write at the next write, read or boot.
+      With no recorded exchange the text of the temp file never goes on the
+      page. A temp file that is not the recorded page file replaces Holon's
+      text only after that text is in a kept copy.
     - **Ingest = Base vs disk.** An outside edit is the delta Base → disk text,
       applied as id-keyed block operations. A watcher event while an Intent is
       open waits for the commit, then diffs against the new Base.
     - **Holds.** The file is held (nothing ingested, nothing written, a
-      `share-file-held` condition with exits) only at boot without a Base, or
-      when the file declares a block of another document. At boot, a file with
+      `share-file-held` condition with exits) only at boot without a Base, at
+      boot when the user edited a block that an open write changed, or when
+      the file declares a block of another document. At boot, a file with
       no Base whose bytes equal the render is adopted as its Base instead. The
       exits: discard my file edit, keep a copy in `<vault>/.holon/kept/`, and
-      for a foreign id publish it here as a new block.
+      for a foreign id publish it here as a new block. Discard is refused when
+      the page is no longer in Holon. An exit writes only the
+      held file, over the text that it read once and kept; a later save stops
+      it. Nothing else writes, moves or removes a held file: a new title moves
+      it after the hold.
     - **Block share container.** The title of the container page of a block
       share is not shared content: an edit of it is refused with a warning and
       the title is rendered again; the rest of the save is ingested.
@@ -189,7 +202,8 @@ worst case is not "LWW per field": create the container with its node
       a block equal to its Intent text landed, a block equal to its Base text
       did not; a block Holon changed and the user then edited is read against
       the old Base with a `crash-write-ambiguous` condition. A mount file in
-      that state is held.
+      that state is held: an edit of a shared page goes to all peers, so Holon
+      does not guess.
 
     Read-only shares are outside these rules (card #1703).
 
