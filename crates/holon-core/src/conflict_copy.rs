@@ -51,6 +51,16 @@ pub fn is_conflict_copy(path: &Path) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether `copy` is a conflict copy of `path`, at any time and sequence.
+pub fn is_copy_of(copy: &Path, path: &Path) -> bool {
+    let source = |p: &Path| {
+        let name = p.to_str().expect("a vault path is text").to_string();
+        let at = name.rfind(MARKER).expect("a conflict copy name");
+        (name[..at].to_string(), p.extension().map(|e| e.to_owned()))
+    };
+    is_conflict_copy(copy) && source(copy) == source(&path_for(path, 0, 0))
+}
+
 /// The conflict copy name for `path` at `millis` (Unix epoch, UTC) with
 /// sequence number `seq`, which tells apart copies made in one second.
 pub fn path_for(path: &Path, millis: i64, seq: u16) -> PathBuf {

@@ -30,7 +30,7 @@ use holon_conditions::KeptCopy;
 /// the sync is idle or stops. Its own text, so a per-interaction write budget
 /// can tell this deferred write from the interaction's own.
 pub const RECORD_FILE_HASH_SQL: &str =
-    "UPDATE file SET content_hash = ?, base_hash = ? WHERE id = ?";
+    "UPDATE file SET content_hash = ?, base_hash = ?, exchange_inode = NULL WHERE id = ?";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileProjection {
@@ -47,17 +47,24 @@ pub struct FileProjection {
     /// The blocks a read-only-format file declared at that ingest, document
     /// root included. Empty for every writable file.
     pub read_only_blocks: Vec<EntityUri>,
+    /// The inode of the page file an open write swaps out, so the next boot
+    /// knows that file at the exchange temp path also when it has a second
+    /// name. `None` once the write is committed.
+    pub exchange_inode: Option<u64>,
 }
 
 impl FileProjection {
     /// Take the page this row records away from each of `others`: an emptied
-    /// row names no page and vouches for no bytes.
+    /// row names no page and vouches for no bytes. A row with an open exchange
+    /// keeps its base, which tells Holon's text from another one at its end.
     pub fn take_page_from<'a>(&self, others: impl Iterator<Item = &'a mut FileProjection>) {
         for row in others {
             if row.document_id.is_some() && row.document_id == self.document_id {
                 row.document_id = None;
                 row.content_hash.clear();
-                row.base_hash.clear();
+                if row.exchange_inode.is_none() {
+                    row.base_hash.clear();
+                }
             }
         }
     }
@@ -242,8 +249,8 @@ pub trait BlockReader: Send + Sync {
     }
 
     /// Set the content hash and the merge-base hash of the
-    /// existing `file` row `file_id`, leaving its document and membership as
-    /// they are. A missing row is an error. Its
+    /// existing `file` row `file_id` and clear its `exchange_inode`, leaving
+    /// its document and membership as they are. A missing row is an error. Its
     /// statement is [`RECORD_FILE_HASH_SQL`], which no other write uses.
     /// The default records nothing and fails, so a backend that does not
     /// implement it discloses the written files as unrecorded.

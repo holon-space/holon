@@ -123,7 +123,8 @@ pub(crate) fn ingest_fails(path: &Path) -> bool {
         .any(|failing| failing == path)
 }
 
-type Plant = Arc<dyn Fn(&Path) + Send + Sync>;
+/// What another program does with a path Holon is about to use.
+pub type Plant = Arc<dyn Fn(&Path) + Send + Sync>;
 
 static STAGING_PLANTS: Mutex<Vec<(PathBuf, Plant)>> = Mutex::new(Vec::new());
 
@@ -154,5 +155,46 @@ pub(crate) fn staging_name(path: &Path) {
         .collect();
     for plant in plants {
         plant(path);
+    }
+}
+
+/// Where the exchange of a page with its slot stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeMoment {
+    /// The page is open and the new text is at the slot.
+    BeforeTheExchange,
+    /// The file that was the page is at the slot and not read yet.
+    BeforeTheRead,
+}
+
+static EXCHANGE_ACTS: Mutex<Vec<(PathBuf, ExchangeMoment, Plant)>> = Mutex::new(Vec::new());
+
+/// Each exchange of `page` runs `act` at `moment`, with the path of the page:
+/// another program gets in there. Keyed by path because the tests of one
+/// binary share this process.
+pub fn act_in_exchanges_of(page: PathBuf, moment: ExchangeMoment, act: Plant) {
+    EXCHANGE_ACTS
+        .lock()
+        .expect("exchange-acts lock")
+        .push((page, moment, act));
+}
+
+pub fn stop_acting_in_exchanges_of(page: &Path) {
+    EXCHANGE_ACTS
+        .lock()
+        .expect("exchange-acts lock")
+        .retain(|(of, _, _)| of != page);
+}
+
+pub(crate) fn exchange_reached(moment: ExchangeMoment, page: &Path) {
+    let acts: Vec<Plant> = EXCHANGE_ACTS
+        .lock()
+        .expect("exchange-acts lock")
+        .iter()
+        .filter(|(of, at, _)| of == page && *at == moment)
+        .map(|(_, _, act)| act.clone())
+        .collect();
+    for act in acts {
+        act(page);
     }
 }

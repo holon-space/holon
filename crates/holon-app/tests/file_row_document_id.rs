@@ -1,7 +1,8 @@
 //! `file.document_id` is restored at boot as the document the file was
 //! recorded against: the id written comes back as the same id, and text that
 //! names no document is refused by name instead of becoming another id. One
-//! document has one recorded file.
+//! document has one recorded file. `file.exchange_inode` comes back as the
+//! same number under the same rule.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,6 +52,7 @@ async fn a_recorded_document_is_restored_as_the_same_id() {
             base_hash: format!("base-hash-{n}"),
             document_id: Some(EntityUri::parse(raw).unwrap()),
             read_only_blocks: Vec::new(),
+            exchange_inode: None,
         };
         reader
             .persist_file_projection(
@@ -125,6 +127,7 @@ struct RowWrite {
     document: Option<usize>,
     hash: u8,
     read_only: bool,
+    exchange_inode: Option<u64>,
 }
 
 fn row_writes() -> impl Strategy<Value = Vec<RowWrite>> {
@@ -139,14 +142,18 @@ fn row_writes() -> impl Strategy<Value = Vec<RowWrite>> {
         proptest::option::weighted(0.9, 0..2usize),
         any::<u8>(),
         any::<bool>(),
+        proptest::option::weighted(0.3, any::<u64>()),
     )
-        .prop_map(|(how, file, document, hash, read_only)| RowWrite {
-            how,
-            file,
-            document,
-            hash,
-            read_only,
-        });
+        .prop_map(
+            |(how, file, document, hash, read_only, exchange_inode)| RowWrite {
+                how,
+                file,
+                document,
+                hash,
+                read_only,
+                exchange_inode,
+            },
+        );
     proptest::collection::vec(write, 1..8)
 }
 
@@ -169,6 +176,7 @@ async fn check_row_writes(
         base_hash: String::new(),
         document_id: None,
         read_only_blocks: Vec::new(),
+        exchange_inode: None,
     };
     reader
         .persist_file_projection(&uri(&taken), &taken, ".", &nothing)
@@ -188,6 +196,7 @@ async fn check_row_writes(
                     .read_only
                     .then(|| EntityUri::block(&format!("case-{case}-block"))),
             ),
+            exchange_inode: write.exchange_inode,
         };
         match write.how {
             How::Written => {
@@ -199,8 +208,11 @@ async fn check_row_writes(
                 expected.insert(uri(&name), row.clone());
             }
             How::ByOlderHolon => {
+                // An older Holon writes no inode, and its update keeps the one
+                // there.
                 let row = FileProjection {
                     read_only_blocks: Vec::new(),
+                    exchange_inode: expected.get(&uri(&name)).and_then(|row| row.exchange_inode),
                     ..row.clone()
                 };
                 let document = row
@@ -282,6 +294,7 @@ fn a_document_is_recorded_for_the_last_file_that_recorded_it() {
         document: Some(0),
         hash: 1,
         read_only: false,
+        exchange_inode: None,
     };
     check(&[
         write(How::ByOlderHolon, 0),
@@ -291,8 +304,93 @@ fn a_document_is_recorded_for_the_last_file_that_recorded_it() {
         write(How::Refused, 2),
     ])
     .unwrap_or_else(|e| panic!("two rows of one page: {e}"));
+    check(&[
+        RowWrite {
+            exchange_inode: Some(7),
+            ..write(How::Written, 0)
+        },
+        write(How::Written, 1),
+    ])
+    .unwrap_or_else(|e| panic!("a page taken from a row with an open exchange: {e}"));
     proptest!(
         ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() },
         |(writes in row_writes())| { check(&writes)?; }
     );
+}
+
+/// Inodes over the whole `u64` range: some filesystems set the top bit.
+fn an_inode() -> impl Strategy<Value = Option<u64>> {
+    prop_oneof![
+        Just(None),
+        prop::sample::select(vec![0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX])
+            .prop_map(Some),
+        any::<u64>().prop_map(Some),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// Each write of a row restores as its own inode, and a recorded hash
+    /// clears it.
+    #[test]
+    fn a_recorded_exchange_inode_is_restored_until_a_hash_is_recorded(
+        writes in prop::collection::vec(an_inode(), 1..5),
+    ) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let (reader, _db) = reader().await;
+            let file = EntityUri::file("f.org");
+            let restored = || async {
+                let rows = reader.load_file_projections().await.unwrap();
+                assert_eq!(rows.len(), 1);
+                rows[0].1.exchange_inode
+            };
+            for exchange_inode in writes {
+                let projection = FileProjection {
+                    content_hash: String::new(),
+                    base_hash: "base".to_string(),
+                    document_id: Some(EntityUri::parse("block:doc").unwrap()),
+                    read_only_blocks: Vec::new(),
+                    exchange_inode,
+                };
+                reader
+                    .persist_file_projection(&file, "f.org", ".", &projection)
+                    .await
+                    .unwrap();
+                assert_eq!(restored().await, exchange_inode);
+            }
+            reader.record_file_hash(&file, "hash", "base").await.unwrap();
+            assert_eq!(restored().await, None);
+        });
+    }
+
+    #[test]
+    fn stored_text_that_is_no_inode_is_refused_by_name(
+        text in prop_oneof![
+            Just(String::new()),
+            Just("-1".to_string()),
+            Just("18446744073709551616".to_string()),
+            Just(" 1".to_string()),
+            "[a-z]{1,4}[0-9]{0,3}",
+        ],
+    ) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let (reader, db) = reader().await;
+            db.query(
+                "INSERT INTO file (id, name, parent_id, content_hash, exchange_inode) VALUES \
+                 ('file:bad.org', 'bad.org', '.', 'h', $inode)",
+                HashMap::from([("inode".to_string(), Value::String(text.clone()))]),
+            )
+            .await
+            .unwrap();
+            let refused = match reader.load_file_projections().await {
+                Ok(rows) => panic!("{text:?} was restored as {:?}", rows[0].1.exchange_inode),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                refused.contains(&format!("{text:?}")) && refused.contains("file:bad.org"),
+                "the refusal names the text and the file: {refused}"
+            );
+        });
+    }
 }

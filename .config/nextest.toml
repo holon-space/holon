@@ -139,6 +139,12 @@ filter = "binary_id(holon-integration-tests::integration) & test(/^hand_authored
 slow-timeout = { period = "60s", terminate-after = 49 }  # 49 min hard cap
 
 
+# Each test boots a file controller per case and waits for its disk syncs: up to
+# 135s at load 80 (measured 2026-12-15), most of it no CPU time.
+[[profile.default.overrides]]
+filter = "binary_id(holon-orgmode::main) & test(/^a_registered_mount_file_takes_edits_after_boot::/)"
+slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
+
 # The round trips over deeply nested text are tens of seconds in a debug build
 # (the 10k-marker line and the nesting property, measured 2026-10-15). What was
 # minutes — the 100k-marker rung and the two wall-clock linearity budgets — is

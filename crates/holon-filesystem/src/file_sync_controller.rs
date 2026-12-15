@@ -58,6 +58,8 @@ use crate::BaseStore;
 use crate::FileSystem;
 use crate::SyncBaseStore;
 use crate::doc_homes::DocHomes;
+use crate::fs_port::SlotBefore;
+use crate::fs_port::SlotText;
 use crate::fs_port::StampedRead;
 use crate::fs_port::WriteBack;
 use crate::ingest_progress;
@@ -876,10 +878,12 @@ pub struct FileSyncController {
     /// The name chain each page had when its file last followed it. A page's
     /// file only takes another spelling when this chain changes.
     followed_chains: HashMap<EntityUri, Vec<String>>,
-    /// Files whose open Intent the boot could not resolve, with the Intent:
-    /// the file holds neither Holon's write nor the base. A share mount
-    /// trusts no base for them; an ordinary file takes the base per block.
-    unresolved_intent: HashMap<CanonicalPath, String>,
+    /// The writes that did not end, by file. The Intent, the `file` row and the
+    /// exchange temp path hold the same facts across a restart.
+    open_exchanges: HashMap<CanonicalPath, OpenExchange>,
+    /// The page and base of a file that moved onto a page whose exchange was
+    /// open: its row keeps the exchange until the exchange ends.
+    moved_homes_owed: HashMap<CanonicalPath, (EntityUri, String)>,
 
     /// The bytes Holon last wrote to each file, device-local beside the
     /// projection. Loaded lazily — a base is read only when a file's bytes no
@@ -1124,6 +1128,13 @@ pub struct FileSyncController {
     /// every write-back until its cause is disproven (see [`QuarantineCause`]).
     /// Keyed by the same `CanonicalPath` as `last_projection`.
     quarantined: HashMap<CanonicalPath, QuarantineCause>,
+    /// Refused files back at their Base that keep their refusal, with the
+    /// `OnDisk`, `Base` and `Authority` hashes of the look that said so.
+    refused_at_rest: HashMap<CanonicalPath, [Option<String>; 3]>,
+
+    /// Files whose hold ended and whose page may still owe the move to the
+    /// name of its title, which a held file does not make.
+    holds_ended: Vec<CanonicalPath>,
 
     /// Read-only-tier files already reported as non-candidates for the
     /// debounced re-render. The skip is a healthy steady state, not an event,
@@ -1397,7 +1408,8 @@ impl FileSyncController {
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
             followed_chains: HashMap::new(),
-            unresolved_intent: HashMap::new(),
+            open_exchanges: HashMap::new(),
+            moved_homes_owed: HashMap::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
             last_projection_doc: HashMap::new(),
@@ -1439,6 +1451,8 @@ impl FileSyncController {
             in_backlog_ingest: false,
             ingest_writer: Some(IngestWriter(())),
             quarantined: HashMap::new(),
+            refused_at_rest: HashMap::new(),
+            holds_ended: Vec::new(),
             readonly_rerender_skipped: HashSet::new(),
             gate_skips: HashMap::new(),
             fold_stalls: HashSet::new(),
@@ -1618,14 +1632,14 @@ impl FileSyncController {
     }
 
     /// Emits `action` of ShareFileBase.tla when `path` is a registered mount.
-    async fn trace_mount_step(&self, action: &'static str, path: &Path, disk: &str) -> Result<()> {
-        if tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE)
-            && matches!(
-                self.probe_share_file(path, disk).await?,
-                ShareProbe::RegisteredMount(..)
-            )
-        {
-            spec_step(action, path);
+    async fn trace_mount_step(&self, action: &'static str, path: &Path) -> Result<()> {
+        if !tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE) {
+            return Ok(());
+        }
+        if let Some(disk) = self.read_if_present(path).await? {
+            if let ShareProbe::RegisteredMount(..) = self.probe_share_file(path, &disk).await? {
+                spec_step(action, path);
+            }
         }
         Ok(())
     }
@@ -2034,6 +2048,14 @@ impl FileSyncController {
                     .filter_map(|(_, projection)| projection.document_id.clone())
                     .filter(|page| !recorded_pages.insert(page.clone()))
                     .collect();
+                let exchange_inodes: HashMap<EntityUri, u64> = rows
+                    .iter()
+                    .filter_map(|(uri, row)| Some((uri.clone(), row.exchange_inode?)))
+                    .collect();
+                let documents: HashMap<EntityUri, EntityUri> = rows
+                    .iter()
+                    .filter_map(|(uri, row)| Some((uri.clone(), row.document_id.clone()?)))
+                    .collect();
                 for (uri, projection) in rows {
                     // One unusable persisted row must not stop the boot: skip
                     // it (its file re-ingests) and disclose why.
@@ -2090,9 +2112,8 @@ impl FileSyncController {
                     .intents(&live_rows)
                     .await
                     .context("read the open Intents in .holon/bases")?;
-                for (row, intent) in intents {
-                    self.resolve_intent(&row, intent).await?;
-                }
+                self.end_exchanges_of_the_last_run(intents, exchange_inodes, &documents)
+                    .await?;
                 // A base no row claims can never be read, so one pass here is
                 // the whole lifecycle. A failed sweep leaves the bases alone
                 // and must not stop the boot, unless the folder is not Holon's
@@ -3679,6 +3700,7 @@ impl FileSyncController {
             registrar.forget_aliases_to(canonical.as_path_buf()).await;
         }
         self.last_projection_doc.remove(canonical);
+        self.moved_homes_owed.remove(canonical);
         self.page_claims.remove(canonical);
         self.refused_pages.remove(canonical);
         self.rival_rows.remove(canonical);
@@ -3758,9 +3780,13 @@ impl FileSyncController {
             .expect("quarantine_skip_logged poisoned")
             .remove(canonical);
         self.duplicate_id_disclosed.retain(|(p, _)| p != canonical);
-        // A file that is gone is neither refused nor empty any more.
+        // A file that is gone is neither refused, empty nor held any more.
         if let Some(disclosure) = &self.writeback_disclosure {
             disclosure.ingest_recovered(canonical);
+            disclosure.file_condition_cleared(
+                canonical,
+                holon_conditions::ConditionKind::SHARE_FILE_HELD,
+            );
         }
     }
 
@@ -3800,6 +3826,7 @@ impl FileSyncController {
         for path in [from, to] {
             self.booted_base_hash.remove(path);
             self.rival_rows.remove(path);
+            self.moved_homes_owed.remove(path);
         }
         self.last_projection_doc.remove(from);
         if let Some(v) = self.disk_signatures.remove(from) {
@@ -4030,6 +4057,7 @@ impl FileSyncController {
     /// and ingests it when its bytes left the base.
     pub async fn on_file_changed(&mut self, path: &Path) -> Result<IngestOutcome> {
         let canonical = CanonicalPath::new(path);
+        self.end_exchange_at_a_read(path).await;
         // Stamped before the read, as the poll does, so the next poll skips
         // bytes this ingest already read. A waiting file was stamped before
         // the read it is ingested from.
@@ -4367,7 +4395,9 @@ impl FileSyncController {
                 let held = e
                     .downcast_ref::<AdapterRefusal>()
                     .and_then(|r| r.reason.downcast_ref::<ShareFileHeld>());
-                if held.is_some() && already_ingest_caused && !self.in_initial_scan() {
+                let reads_the_page =
+                    held.is_some_and(|held| !matches!(held.cause, HeldCause::ExchangeOpen { .. }));
+                if reads_the_page && already_ingest_caused && !self.in_initial_scan() {
                     spec_step("Watcher", path);
                 }
                 // Raise the file's degraded condition, named by the format that
@@ -4379,13 +4409,36 @@ impl FileSyncController {
                     .expect("the ingest that just refused this file resolved an adapter for it")
                     .format_name();
                 let reason = format!("{e:#}");
+                let only_copy = match held {
+                    Some(held) => self
+                        .block_reader
+                        .get_block_authoritative(&held.page_id)
+                        .await
+                        .with_context(|| format!("read the page of the held {}", path.display()))?
+                        .is_none(),
+                    None => false,
+                };
                 if let Some(disclosure) = &self.writeback_disclosure {
                     match held {
                         Some(held) => disclosure.share_file_held(
                             path,
-                            &held.to_string(),
+                            &match only_copy {
+                                true => format!(
+                                    "{held}. The page is not in Holon, so this file has the \
+                                     only copy of its text: \"Keep a copy of my file\" ends the \
+                                     hold, a discard does not"
+                                ),
+                                false => format!(
+                                    "{held}. \"Discard my file edit\" drops the text that is in \
+                                     the file when you use it"
+                                ),
+                            },
                             match held.cause {
                                 HeldCause::NoBase => holon_conditions::HeldFor::NoBase,
+                                HeldCause::ExchangeOpen { .. }
+                                | HeldCause::CrashWriteAmbiguous { .. } => {
+                                    holon_conditions::HeldFor::OpenWrite
+                                }
                                 HeldCause::ForeignId { .. } => holon_conditions::HeldFor::ForeignId,
                             },
                         ),
@@ -4645,17 +4698,16 @@ impl FileSyncController {
             self.readable_again
                 .extend(self.last_projection_doc.get(&canonical).cloned());
         }
+        // A hold of an earlier session is known by its row only.
+        if self.is_held(path) || self.persisted_refusals.contains_key(&canonical) {
+            self.holds_ended.push(canonical.clone());
+        }
         self.clear_recorded_refusal(path).await?;
         if let Some(cause) = self.quarantined.remove(&canonical) {
             // The read that lifts a hold is the spec's watcher step on a held
             // file.
-            if cause == QuarantineCause::Refused
-                && !self.in_initial_scan()
-                && tracing::enabled!(target: SHARE_FILE_BASE, tracing::Level::TRACE)
-            {
-                if let Some(disk) = self.read_if_present(path).await? {
-                    self.trace_mount_step("Watcher", path, &disk).await?;
-                }
+            if cause == QuarantineCause::Refused && !self.in_initial_scan() {
+                self.trace_mount_step("Watcher", path).await?;
             }
             self.quarantine_skip_logged
                 .lock()
@@ -6210,6 +6262,23 @@ impl FileSyncController {
             }
             ShareProbe::RegisteredMount(page_id, kind) => (page_id, kind),
         };
+        let has_session_base = self
+            .last_projection
+            .get(canonical)
+            .is_some_and(|base| !base.is_empty());
+        if self.slot_in_use(canonical) && (self.is_held(path) || !has_session_base) {
+            return Err(AdapterRefusal {
+                path: path.to_path_buf(),
+                format: self.adapter(path)?.format_name(),
+                reason: anyhow::Error::new(ShareFileHeld {
+                    page_id,
+                    cause: HeldCause::ExchangeOpen {
+                        slot: crate::fs_port::swap_temp_path(path)?,
+                    },
+                }),
+            }
+            .into());
+        }
         if self.in_initial_scan() {
             spec_step("Boot", path);
         } else if !self.is_held(path)
@@ -6217,11 +6286,7 @@ impl FileSyncController {
         {
             spec_step("Watcher", path);
         }
-        if self
-            .last_projection
-            .get(canonical)
-            .is_some_and(|base| !base.is_empty())
-        {
+        if has_session_base {
             return self
                 .foreign_id_gate(path, page_id, kind, disk_content)
                 .await;
@@ -6233,11 +6298,7 @@ impl FileSyncController {
                 self.root_dir.display()
             )
         })?;
-        if let Some(expected) = self
-            .booted_base_hash
-            .get(canonical)
-            .filter(|_| !self.unresolved_intent.contains_key(canonical))
-        {
+        if let Some(expected) = self.booted_base_hash.get(canonical) {
             let row = EntityUri::file(&rel_path.to_string_lossy());
             let persisted = self
                 .base_sidecars
@@ -6246,7 +6307,19 @@ impl FileSyncController {
                 .with_context(|| format!("read the persisted Base of {}", path.display()))?;
             // The ingest reads this Base again as an ordinary file's, so
             // both take the same merge rule.
-            if persisted.is_some_and(|base| !base.is_empty()) {
+            if let Some(base) = persisted.filter(|base| !base.is_empty()) {
+                let ids = self.edited_by_both(path, canonical, &base, disk_content)?;
+                if !ids.is_empty() {
+                    return Err(AdapterRefusal {
+                        path: path.to_path_buf(),
+                        format: self.adapter(path)?.format_name(),
+                        reason: anyhow::Error::new(ShareFileHeld {
+                            page_id,
+                            cause: HeldCause::CrashWriteAmbiguous { ids },
+                        }),
+                    }
+                    .into());
+                }
                 return self
                     .foreign_id_gate(path, page_id, kind, disk_content)
                     .await;
@@ -6267,6 +6340,39 @@ impl FileSyncController {
             }),
         }
         .into())
+    }
+
+    /// The blocks that Holon's write of `path` in an earlier run changed and
+    /// the user edited since, so it is not known which of the two versions the
+    /// edit is based on.
+    fn edited_by_both(
+        &self,
+        path: &Path,
+        canonical: &CanonicalPath,
+        base: &str,
+        disk_content: &str,
+    ) -> Result<Vec<EntityUri>> {
+        let Some(intent) = self.undecided_intent(canonical) else {
+            return Ok(Vec::new());
+        };
+        let adapter = self.adapter(path)?;
+        let blocks = |what: &str, text: &str| -> Result<Vec<Block>> {
+            Ok(adapter
+                .parse(path, text, &EntityUri::no_parent(), &self.root_dir)
+                .with_context(|| format!("parse the {what} of {}", path.display()))?
+                .blocks)
+        };
+        let base = blocks("Base", base)?
+            .into_iter()
+            .map(|b| (b.id.clone(), b))
+            .collect();
+        let (_, edited) = base_per_block(
+            base,
+            blocks("open Intent", intent)?,
+            &blocks("text", disk_content)?,
+            adapter.as_ref(),
+        );
+        Ok(edited)
     }
 
     /// The foreign-id rule of a mount file with a Base: a block
@@ -6355,6 +6461,7 @@ impl FileSyncController {
             "PublishHere: {} is not held",
             path.display()
         );
+        self.free_the_slot(path).await?;
         let basis = read_basis(&self.fs, path).await?;
         let disk = basis
             .content
@@ -6393,13 +6500,48 @@ impl FileSyncController {
             "PublishHere: the copy of {} does not declare the fresh ids {fresh:?}",
             path.display()
         );
-        match self.swap_mount_file(path, &basis, &text).await? {
-            crate::fs_port::WriteBack::Written => {
-                self.remove_swap_temp(path).await?;
-                spec_step("PublishHere", path);
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is not under the vault root {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let exchange_inode = basis.stamp.inode();
+        self.record_write(&canonical, rel_path, &page_id, exchange_inode)
+            .await
+            .with_context(|| format!("PublishHere: did not write {}", path.display()))?;
+        let before = self.replaced_intent(&canonical);
+        self.open_exchanges.insert(
+            canonical.clone(),
+            OpenExchange {
+                write: OpenWrite::Publish,
+                exchange_inode,
+                page: PageNow::Unknown,
+                before,
+                staged_save: None,
+            },
+        );
+        spec_step("PublishHere", path);
+        let published = self.swap_mount_file(path, &basis, &text).await;
+        self.note_exchanged(&canonical, &published);
+        trace_exchange(path, &published);
+        match &published {
+            Ok(WriteBack::Written) => self
+                .empty_the_slot(path)
+                .await
+                .with_context(|| format!("PublishHere: wrote {}", path.display()))?,
+            Ok(WriteBack::Changed) => {}
+            Err(e) if is_definite_refusal(e) => {}
+            Err(_) => return published.map(drop),
+        }
+        self.finish_exchange(path).await?;
+        match published? {
+            WriteBack::Written => {
+                spec_step("PublishDone", path);
                 Ok(())
             }
-            crate::fs_port::WriteBack::Changed => anyhow::bail!(
+            WriteBack::Changed => anyhow::bail!(
                 "PublishHere: {} changed while Holon published it; nothing written",
                 path.display()
             ),
@@ -6432,10 +6574,15 @@ impl FileSyncController {
             .any(|b| b.id == *block))
     }
 
-    /// The user's exit from the hold of the share mount file `path`
-    ///: Holon writes the render over the file and drops a
-    /// temp file a crashed exchange left; the hash written. `KeepCopy` first
-    /// keeps both texts outside the vault.
+    /// The user's exit from the hold of the share mount file `path`: Holon
+    /// writes the render over the file and drops a temp file a crashed
+    /// exchange left. Returns the hash written. `KeepCopy` first keeps the
+    /// file's text outside the vault. Both exits keep the temp file's text,
+    /// which the user never saw.
+    ///
+    /// One read of the held file gives the text kept, the page and the basis
+    /// of the write, so a save after it stops the write and the page stays
+    /// held. The write goes to the held path, whatever the page's title names.
     pub(super) async fn exit_hold(&mut self, path: &Path, exit: HoldExit) -> Result<String> {
         let canonical = CanonicalPath::new(path);
         anyhow::ensure!(
@@ -6443,29 +6590,39 @@ impl FileSyncController {
             "{exit:?}: {} is not held",
             path.display()
         );
-        let disk = self
-            .fs
-            .read_to_string(path)
-            .await
-            .with_context(|| format!("{exit:?}: read the held {}", path.display()))?;
-        let ShareProbe::RegisteredMount(page_id, _) = self.probe_share_file(path, &disk).await?
+        let basis = read_basis(&self.fs, path).await?;
+        let disk = basis
+            .content
+            .as_deref()
+            .with_context(|| format!("{exit:?}: the held {} is gone", path.display()))?;
+        let ShareProbe::RegisteredMount(page_id, _) = self.probe_share_file(path, disk).await?
         else {
             anyhow::bail!("{exit:?}: {} is no share mount file", path.display());
         };
+        let recorded = self
+            .open_exchanges
+            .get(&canonical)
+            .and_then(|open| open.exchange_inode);
         let tmp = crate::fs_port::swap_temp_path(path)?;
-        let left =
-            self.fs.read_own_file(&tmp).await.with_context(|| {
-                format!("{exit:?}: read the exchange temp file {}", tmp.display())
-            })?;
-        match exit {
-            HoldExit::DiscardFileEdit => {}
+        let left = self
+            .fs
+            .read_exchange_slot(path, recorded)
+            .await
+            .with_context(|| format!("{exit:?}: read the exchange temp file {}", tmp.display()))?
+            .map(|left| left.text);
+        let (shown, action) = match exit {
+            HoldExit::DiscardFileEdit => (None, "DiscardFileEdit"),
+            HoldExit::KeepCopy => (Some(disk), "KeepCopy"),
             HoldExit::PublishHere => unreachable!("publish_here takes the PublishHere exit"),
-            HoldExit::KeepCopy => {
-                let texts: Vec<&str> = std::iter::once(disk.as_str())
-                    .chain(left.as_deref().filter(|left| *left != disk))
-                    .collect();
-                self.keep_copy(path, &texts, holon_conditions::KeptCopy::HeldText)
-                    .await?;
+        };
+        let texts: Vec<&str> = shown
+            .into_iter()
+            .chain(left.as_deref().filter(|left| *left != disk))
+            .collect();
+        if !texts.is_empty() {
+            let copies = self.copies_of(path, &texts).await?;
+            if let Some(disclosure) = &self.writeback_disclosure {
+                disclosure.file_copy_kept(path, &copies, holon_conditions::KeptCopy::HeldText);
             }
         }
         if left.is_some() {
@@ -6473,24 +6630,14 @@ impl FileSyncController {
                 format!("{exit:?}: remove the exchange temp file {}", tmp.display())
             })?;
         }
-        if self.unresolved_intent.remove(&canonical).is_some() {
-            let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
-                format!(
-                    "{} is outside the vault {}",
-                    path.display(),
-                    self.root_dir.display()
-                )
-            })?;
-            self.base_sidecars
-                .drop_intent(&EntityUri::file(&rel_path.to_string_lossy()))
-                .await
-                .with_context(|| format!("{exit:?}: drop the open Intent of {}", path.display()))?;
-        }
+        spec_step(action, path);
+        let vault_path = VaultPath::inside(&self.root_dir, path.to_path_buf())?;
         let hash = self
-            .rewrite_doc(&page_id)
+            .write_render(&page_id, &vault_path, &basis)
             .await
             .with_context(|| format!("{exit:?}: write the render over {}", path.display()))?;
         self.quarantined.remove(&canonical);
+        self.holds_ended.push(canonical.clone());
         self.quarantine_skip_logged
             .lock()
             .expect("quarantine_skip_logged poisoned")
@@ -6500,14 +6647,6 @@ impl FileSyncController {
             disclosure
                 .file_condition_cleared(path, holon_conditions::ConditionKind::SHARE_FILE_HELD);
         }
-        spec_step(
-            match exit {
-                HoldExit::DiscardFileEdit => "DiscardFileEdit",
-                HoldExit::KeepCopy => "KeepCopy",
-                HoldExit::PublishHere => unreachable!("publish_here takes the PublishHere exit"),
-            },
-            path,
-        );
         Ok(hash)
     }
 
@@ -6520,6 +6659,54 @@ impl FileSyncController {
         texts: &[&str],
         of: holon_conditions::KeptCopy,
     ) -> Result<Vec<PathBuf>> {
+        let copies = self.copies_of(path, texts).await?;
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.file_copy_kept(path, &copies, of);
+        }
+        Ok(copies)
+    }
+
+    /// The copies of `texts`, as [`keep_copy`](Self::keep_copy) makes them, not
+    /// disclosed yet. A text that has a copy gets no second one: a step that
+    /// was cut short runs again over the same texts.
+    async fn copies_of(&self, path: &Path, texts: &[&str]) -> Result<Vec<PathBuf>> {
+        let at = self.kept_copies_at(path)?;
+        let dir = at.parent().expect("a kept copy has a folder");
+        let there = self
+            .fs
+            .list_dir(dir)
+            .with_context(|| format!("list the kept copies in {}", dir.display()))?;
+        let mut kept: HashMap<String, PathBuf> = HashMap::new();
+        for copy in there {
+            if !holon_core::conflict_copy::is_copy_of(&copy, &at) {
+                continue;
+            }
+            match self.fs.read_own_file(&copy).await {
+                Ok(Some(text)) => {
+                    kept.insert(text, copy);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    copy = %copy.display(),
+                    "[FileSyncController] a kept copy is not readable, so its text is kept again \
+                     when the hold needs it: {e:#}"
+                ),
+            }
+        }
+        let mut copies: Vec<PathBuf> = Vec::new();
+        for text in texts {
+            if !kept.contains_key(*text) {
+                let copy = self.write_kept_copy(path, &at, text).await?;
+                kept.insert(text.to_string(), copy);
+            }
+            copies.push(kept[*text].clone());
+        }
+        Ok(copies)
+    }
+
+    /// The path in `.holon/kept/` that the names of the copies of `path` are
+    /// made from; its folder exists.
+    fn kept_copies_at(&self, path: &Path) -> Result<PathBuf> {
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
                 "{} is outside the vault {}",
@@ -6534,38 +6721,34 @@ impl FileSyncController {
             below.parent().expect("a vault file has a parent directory"),
         )
         .with_context(|| format!("make the folder of the kept copies of {}", path.display()))?;
-        let at = dir
+        Ok(dir
             .path()
-            .join(rel_path.file_name().expect("a vault file has a name"));
+            .join(rel_path.file_name().expect("a vault file has a name")))
+    }
+
+    async fn write_kept_copy(&self, path: &Path, at: &Path, text: &str) -> Result<PathBuf> {
         let millis = self.clock.now_millis();
-        let mut copies: Vec<PathBuf> = Vec::new();
-        for text in texts {
-            let copy = (0..holon_core::conflict_copy::SEQ_COUNT)
-                .map(|seq| holon_core::conflict_copy::path_for(&at, millis, seq))
-                .find(|c| !self.fs.exists(c) && !copies.contains(c))
-                .with_context(|| {
-                    format!(
-                        "every kept-copy name of {} for this second is taken, so Holon does not \
-                         replace its text",
-                        path.display()
-                    )
-                })?;
-            self.fs
-                .write(&copy, text.as_bytes())
-                .await
-                .with_context(|| {
-                    format!(
-                        "keep the text Holon replaces in {} at {}",
-                        path.display(),
-                        copy.display()
-                    )
-                })?;
-            copies.push(copy);
-        }
-        if let Some(disclosure) = &self.writeback_disclosure {
-            disclosure.file_copy_kept(path, &copies, of);
-        }
-        Ok(copies)
+        let copy = (0..holon_core::conflict_copy::SEQ_COUNT)
+            .map(|seq| holon_core::conflict_copy::path_for(at, millis, seq))
+            .find(|c| !self.fs.exists(c))
+            .with_context(|| {
+                format!(
+                    "every kept-copy name of {} for this second is taken, so Holon does not \
+                     replace its text",
+                    path.display()
+                )
+            })?;
+        self.fs
+            .write(&copy, text.as_bytes())
+            .await
+            .with_context(|| {
+                format!(
+                    "keep the text Holon replaces in {} at {}",
+                    path.display(),
+                    copy.display()
+                )
+            })?;
+        Ok(copy)
     }
 
     /// Echo suppression: if disk content matches last_projection, skip.
@@ -6819,7 +7002,7 @@ impl FileSyncController {
                         if let Some(ref registrar) = self.alias_registrar {
                             registrar.register_alias(root, path).await;
                         }
-                        self.trace_mount_step("Boot", path, &disk_content).await?;
+                        self.trace_mount_step("Boot", path).await?;
                         self.last_projection.insert(canonical.clone(), disk_content);
                         return Ok(IngestOutcome::Ingested);
                     }
@@ -7258,8 +7441,7 @@ impl FileSyncController {
                 }
             };
             let seed = match self
-                .unresolved_intent
-                .get(&canonical)
+                .undecided_intent(&canonical)
                 .filter(|_| !booted.is_empty())
             {
                 Some(intent) => {
@@ -9426,6 +9608,13 @@ impl FileSyncController {
             "the persisted projection of {} must be the bytes its hash names",
             canonical.as_path_buf().display()
         );
+        // The next boot puts the save at the exchange temp path back, and needs
+        // the base and the inode the row recorded for that exchange.
+        if self.slot_in_use(canonical) {
+            return Ok(());
+        }
+        // The row written here names the page the file holds now.
+        self.moved_homes_owed.remove(canonical);
         let hash = self.note_projection_hash(canonical, hash);
         // The base goes to disk BEFORE the row that vouches for its hash.
         let base_hash = self.store_base_or_disclose(rel_path, projection).await;
@@ -9436,8 +9625,26 @@ impl FileSyncController {
             &base_hash,
             document_id,
             read_only_members,
+            None,
         )
-        .await
+        .await?;
+        if !base_hash.is_empty() {
+            if let Some(open) = self.open_exchanges.get(canonical) {
+                if !matches!(
+                    open,
+                    OpenExchange {
+                        write: OpenWrite::Publish,
+                        before: None,
+                        ..
+                    }
+                ) {
+                    self.drop_open_intent(&EntityUri::file(&rel_path.to_string_lossy()))
+                        .await?;
+                }
+                self.open_exchanges.remove(canonical);
+            }
+        }
+        Ok(())
     }
 
     /// Record in the `file` row of `canonical` that the file moved there with
@@ -9450,6 +9657,13 @@ impl FileSyncController {
         canonical: &CanonicalPath,
         base: &str,
     ) -> Result<()> {
+        // As in `persist_disk_hash_for`: the row keeps the exchange, and
+        // `finish_exchange` records the moved home.
+        if self.slot_in_use(canonical) {
+            self.moved_homes_owed
+                .insert(canonical.clone(), (doc_id.clone(), base.to_string()));
+            return Ok(());
+        }
         let path = canonical.as_path_buf().clone();
         let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
             format!(
@@ -9476,8 +9690,10 @@ impl FileSyncController {
             Some(hash) if !members.is_empty() => hash.clone(),
             _ => String::new(),
         };
-        self.write_file_row(canonical, rel_path, &hash, &base_hash, doc_id, &members)
-            .await
+        self.write_file_row(
+            canonical, rel_path, &hash, &base_hash, doc_id, &members, None,
+        )
+        .await
     }
 
     /// Store `projection` as the merge base of `rel_path` and return the hash
@@ -9585,36 +9801,8 @@ impl FileSyncController {
             })
     }
 
-    /// The commit of a write that landed: `written` becomes the base of
-    /// `canonical`, and the Intent goes. Base before row before Intent, so a
-    /// crash at any point leaves a state the boot resolves
-    /// ([`resolve_intent`](Self::resolve_intent)).
-    async fn commit_base(
-        &mut self,
-        canonical: &CanonicalPath,
-        rel_path: &Path,
-        doc_id: &EntityUri,
-        written: &str,
-    ) -> Result<()> {
-        let row = EntityUri::file(&rel_path.to_string_lossy());
-        let base = self
-            .base_sidecars
-            .put(&row, written)
-            .await
-            .context("store the written bytes as the merge base in .holon/bases")?;
-        self.write_file_row(canonical, rel_path, "", &base, doc_id, &[])
-            .await
-            .context("record the new merge base in the file row")?;
-        self.remove_swap_temp(canonical.as_path_buf()).await?;
-        self.base_sidecars
-            .drop_intent(&row)
-            .await
-            .context("drop the committed Intent from .holon/bases")?;
-        Ok(())
-    }
-
-    /// Remove the text a committed exchange swapped out of `path`, before the
-    /// Intent goes: the boot reads a temp file beside an open Intent as a save.
+    /// Remove the text an exchange swapped out of `path`, before its commit:
+    /// beside the new base, the boot could not tell that text from a save.
     async fn remove_swap_temp(&self, path: &Path) -> Result<()> {
         let tmp = crate::fs_port::swap_temp_path(path)?;
         if self.fs.exists(&tmp) {
@@ -9626,95 +9814,447 @@ impl FileSyncController {
         Ok(())
     }
 
-    /// The boot's reading of an Intent a crash left open on `row`. The file
-    /// holds the Intent: Holon's own write landed, so it is committed, never
-    /// read in. The file hashes to the base: the write never landed. Anything
-    /// else may sit on either: a share mount holds, an ordinary file takes
-    /// the base per block (`base_per_block`). The Intent stays until the
-    /// ingest stores a new base or the next write replaces it.
-    async fn resolve_intent(&mut self, row: &EntityUri, intent: String) -> Result<()> {
-        let Some(canonical) = self.file_uri_to_canonical_path(row)? else {
-            return Ok(());
-        };
-        let intent_hash = crate::base_sidecar::BaseSidecars::hash(&intent);
-        let base_hash = self
-            .booted_base_hash
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let path = canonical.as_path_buf().clone();
-        if base_hash == intent_hash {
-            self.remove_swap_temp(&path).await?;
-            return Ok(self.base_sidecars.drop_intent(row).await?);
+    /// Whether a write of `canonical` is open and something is at its exchange
+    /// temp path, also when Holon cannot look there.
+    fn slot_in_use(&self, canonical: &CanonicalPath) -> bool {
+        self.open_exchanges.contains_key(canonical)
+            && !crate::fs_port::swap_temp_path(canonical.as_path_buf())
+                .and_then(|slot| self.fs.entry_at(&slot))
+                .is_ok_and(|found| found.is_none())
+    }
+
+    /// The Intent of an open write of `canonical` of which it is not known
+    /// whether it landed.
+    fn undecided_intent(&self, canonical: &CanonicalPath) -> Option<&str> {
+        match self.open_exchanges.get(canonical)? {
+            OpenExchange {
+                write: OpenWrite::Write { intent },
+                page: PageNow::Unknown,
+                ..
+            } => Some(intent),
+            _ => None,
         }
-        let disk = match self.fs.read_to_string(&path).await {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("read {} to resolve the Intent a crash left", path.display())
-                });
-            }
-        };
-        let tmp = crate::fs_port::swap_temp_path(&path)?;
-        let left = self
-            .fs
-            .read_own_file(&tmp)
-            .await
-            .with_context(|| format!("read the exchange temp file {}", tmp.display()))?;
-        if let Some(left) = left {
-            self.trace_mount_step("BootTmp", &path, disk.as_deref().unwrap_or_default())
-                .await?;
-            let swapped = disk.as_deref() == Some(intent.as_str());
-            if left == intent
-                || (swapped && crate::base_sidecar::BaseSidecars::hash(&left) == base_hash)
-            {
-                self.fs
-                    .remove(&tmp)
-                    .await
-                    .with_context(|| format!("remove the exchange temp file {}", tmp.display()))?;
-            } else if swapped {
-                // A save came back from the exchange: it goes back on disk,
-                // and the boot ingest reads it against the base.
-                // The temp file keeps what comes out, or `left` when the file
-                // is gone.
-                let out = self.fs.write_swapping(&path, left.as_bytes()).await?;
-                if out.as_deref() != Some(intent.as_str()) {
-                    anyhow::bail!(
-                        "{} changed while the boot put a save back on it; the text it held is \
-                         at {}",
-                        path.display(),
-                        tmp.display()
+    }
+
+    /// The Intent a new write of `canonical` has to put back when it does not
+    /// land: a page that Holon has no text of waits for it.
+    fn replaced_intent(&self, canonical: &CanonicalPath) -> Option<String> {
+        self.last_projection
+            .get(canonical)
+            .is_none_or(|known| known.is_empty())
+            .then(|| self.undecided_intent(canonical))?
+            .map(str::to_string)
+    }
+
+    /// The hash of the base that the `file` row of `canonical` records.
+    fn recorded_base_hash(&self, canonical: &CanonicalPath) -> String {
+        self.empty_hash_rows
+            .get(canonical)
+            .map(|row| &row.base_hash)
+            .or_else(|| self.booted_base_hash.get(canonical))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Bring each write that the last run left open to its end. A row that
+    /// records an exchange and has no Intent is of "publish it here". The read
+    /// of a page names a write that does not end; a page without a file is not
+    /// read, so its write is named here.
+    async fn end_exchanges_of_the_last_run(
+        &mut self,
+        intents: Vec<(EntityUri, String)>,
+        mut exchange_inodes: HashMap<EntityUri, u64>,
+        documents: &HashMap<EntityUri, EntityUri>,
+    ) -> Result<()> {
+        let mut open: Vec<(EntityUri, OpenWrite, Option<u64>)> = intents
+            .into_iter()
+            .map(|(row, intent)| {
+                let inode = exchange_inodes.remove(&row);
+                (row, OpenWrite::Write { intent }, inode)
+            })
+            .collect();
+        open.extend(
+            exchange_inodes
+                .into_iter()
+                .map(|(row, inode)| (row, OpenWrite::Publish, Some(inode))),
+        );
+        open.sort_by(|a, b| a.0.cmp(&b.0));
+        for (row, write, exchange_inode) in open {
+            let canonical = match self.file_uri_to_canonical_path(&row) {
+                Ok(Some(canonical)) => canonical,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::error!(
+                        file_uri = %row,
+                        "[FileSyncController] skipping an open write whose path leaves the vault \
+                         root: {e:#}"
+                    );
+                    continue;
+                }
+            };
+            let path = canonical.as_path_buf().clone();
+            self.open_exchanges.insert(
+                canonical,
+                OpenExchange {
+                    write,
+                    exchange_inode,
+                    page: PageNow::Unknown,
+                    before: None,
+                    staged_save: None,
+                },
+            );
+            if let Err(e) = self.end_exchange(&path).await {
+                tracing::error!(
+                    path = %path.display(),
+                    "[FileSyncController] the write that the last run left open does not end: {e:#}"
+                );
+                if !self.fs.exists(&path) {
+                    let slot = crate::fs_port::swap_temp_path(&path)?;
+                    self.disclose_stall(
+                        documents.get(&row).unwrap_or(&row),
+                        &path,
+                        &format!(
+                            "a write of the last run does not end, and {} may hold a text that \
+                             is in no other place: {e:#}",
+                            slot.display()
+                        ),
                     );
                 }
-                self.remove_swap_temp(&path).await?;
-                return Ok(self.base_sidecars.drop_intent(row).await?);
             }
         }
-        match disk {
-            Some(disk) if disk == intent => {
-                let base = self.base_sidecars.put(row, &intent).await?;
-                self.block_reader
-                    .record_file_hash(row, "", &base)
+        Ok(())
+    }
+
+    async fn read_slot(
+        &self,
+        path: &Path,
+        exchange_inode: Option<u64>,
+    ) -> Result<Option<SlotText>> {
+        let slot = crate::fs_port::swap_temp_path(path)?;
+        self.fs
+            .read_exchange_slot(path, exchange_inode)
+            .await
+            .with_context(|| format!("read the exchange temp file {}", slot.display()))
+    }
+
+    /// Empty the exchange temp path of the open write of `path`, then
+    /// [finish](Self::finish_exchange) the write. Whether a save went back on
+    /// the page.
+    ///
+    /// A text that Holon does not know goes back over Holon's own text when an
+    /// exchange is recorded, else it was never on the page and goes to a kept
+    /// copy, as it does beside any other page text, which is newer. A file that
+    /// is not the recorded one may be a save by rename or a file of another
+    /// program: before it goes back, Holon's text goes to a kept copy. Not for
+    /// a save that a put back of this run staged there. A file that is not the
+    /// recorded one and has a second name is an error and stays. Each error
+    /// leaves the write open.
+    async fn end_exchange(&mut self, path: &Path) -> Result<bool> {
+        let canonical = CanonicalPath::new(path);
+        let Some(open) = self.open_exchanges.get(&canonical).cloned() else {
+            return Ok(false);
+        };
+        let mut put_back = false;
+        if let Some(left) = self.read_slot(path, open.exchange_inode).await? {
+            let page = self.read_if_present(path).await?;
+            let base_hash = self.recorded_base_hash(&canonical);
+            let known = self.last_projection.get(&canonical);
+            let intent = match &open.write {
+                OpenWrite::Write { intent } => Some(intent),
+                OpenWrite::Publish => None,
+            };
+            let holons_text_on_page = page.as_ref().filter(|page| {
+                open.exchange_inode.is_some()
+                    && Some(*page) == intent
+                    && match open.page {
+                        PageNow::HolonsText => known == intent,
+                        PageNow::Save => false,
+                        PageNow::Unknown => true,
+                    }
+            });
+            let is_known = Some(&left.text) == intent
+                || Some(&left.text) == page.as_ref()
+                || crate::base_sidecar::BaseSidecars::hash(&left.text) == base_hash;
+            match holons_text_on_page {
+                _ if is_known => self.remove_swap_temp(path).await?,
+                Some(intent) => {
+                    let is_own = open.staged_save.as_ref() == Some(&left.text);
+                    if !left.is_recorded && !is_own {
+                        self.keep_copy(path, &[intent], holon_conditions::KeptCopy::OfAnOpenWrite)
+                            .await?;
+                    }
+                    self.put_save_back(path, &canonical, &left.text, intent, &base_hash)
+                        .await?;
+                    put_back = true;
+                }
+                None => {
+                    let copies = self.copies_of(path, &[&left.text]).await?;
+                    self.remove_swap_temp(path).await?;
+                    self.disclose_kept_copies(path, &copies);
+                }
+            }
+            self.trace_mount_step("EndExchange", path).await?;
+        }
+        self.finish_exchange(path).await?;
+        if open.page != PageNow::Unknown || matches!(open.write, OpenWrite::Publish) {
+            self.trace_mount_step("CloseExchange", path).await?;
+        }
+        Ok(put_back)
+    }
+
+    fn disclose_kept_copies(&self, path: &Path, copies: &[PathBuf]) {
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.file_copy_kept(path, copies, holon_conditions::KeptCopy::OfAnOpenWrite);
+        }
+    }
+
+    /// [`end_exchange`](Self::end_exchange) before a read of `path`, which goes
+    /// on beside a write that does not end: the stall or the hold of the page
+    /// names the cause.
+    pub(super) async fn end_exchange_at_a_read(&mut self, path: &Path) {
+        let canonical = CanonicalPath::new(path);
+        if !self.open_exchanges.contains_key(&canonical) {
+            return;
+        }
+        let slot_was_in_use = self.slot_in_use(&canonical);
+        if let Err(e) = self.end_exchange(path).await {
+            tracing::warn!(
+                path = %path.display(),
+                "[FileSyncController] the open write of this file does not end: {e:#}"
+            );
+            return;
+        }
+        let ended = !self.open_exchanges.contains_key(&canonical);
+        if ended {
+            self.lift_stall(path);
+        }
+        if ended || slot_was_in_use {
+            self.reread_if_held(&canonical);
+        }
+    }
+
+    /// [`swap_back`](Self::swap_back) of a write that stayed open. The text
+    /// that this session knows of the page is its base again.
+    async fn put_save_back(
+        &mut self,
+        path: &Path,
+        canonical: &CanonicalPath,
+        save: &str,
+        intent: &str,
+        base_hash: &str,
+    ) -> Result<()> {
+        let row = self.file_row_of(path)?;
+        let base = self.base_sidecars.get(&row, base_hash).await?;
+        let back = self.swap_back(path, save, intent).await;
+        if exchange_open(&back).is_some_and(|open| open.page == PageNow::HolonsText) {
+            return back;
+        }
+        if self.last_projection.remove(canonical).is_some() {
+            if let Some(base) = base {
+                self.last_projection.insert(canonical.clone(), base);
+            }
+        }
+        let open = self
+            .open_exchanges
+            .get_mut(canonical)
+            .expect("the open write is being ended");
+        // The save may be based on the text of an earlier run's write.
+        if open.page == PageNow::HolonsText {
+            open.page = PageNow::Save;
+        }
+        back
+    }
+
+    fn file_row_of(&self, path: &Path) -> Result<EntityUri> {
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is not under the vault root {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        Ok(EntityUri::file(&rel_path.to_string_lossy()))
+    }
+
+    /// The end of the open write of `path`, whose exchange temp path is empty.
+    /// The order is base, row, Intent, so a stop between two of them leaves a
+    /// state that the boot reads as the same write.
+    ///
+    /// A write of an earlier run whose page holds neither its Intent nor the
+    /// base stays open for the read of the page, which needs both texts
+    /// ([`base_per_block`]).
+    ///
+    /// A file that moved onto the page during the write has its home recorded
+    /// last.
+    async fn finish_exchange(&mut self, path: &Path) -> Result<()> {
+        self.end_open_write(path).await?;
+        let canonical = CanonicalPath::new(path);
+        match self.moved_homes_owed.remove(&canonical) {
+            Some((doc_id, base)) => self.record_moved_home(&doc_id, &canonical, &base).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn end_open_write(&mut self, path: &Path) -> Result<()> {
+        use crate::base_sidecar::BaseSidecars;
+        let canonical = CanonicalPath::new(path);
+        let Some(open) = self.open_exchanges.get(&canonical).cloned() else {
+            return Ok(());
+        };
+        let row = self.file_row_of(path)?;
+        let recorded = self.recorded_base_hash(&canonical);
+        let base = match (&open.write, open.page) {
+            (OpenWrite::Write { intent }, PageNow::Unknown) => {
+                let page = self.read_if_present(path).await?;
+                if page.as_ref() == Some(intent) {
+                    let base = self
+                        .base_sidecars
+                        .put(&row, intent)
+                        .await
+                        .context("store the written bytes as the merge base in .holon/bases")?;
+                    self.booted_base_hash
+                        .insert(canonical.clone(), base.clone());
+                    if let Some(known) = self.last_projection.get_mut(&canonical) {
+                        known.clone_from(intent);
+                    }
+                    base
+                } else if BaseSidecars::hash(intent) == recorded
+                    || page.is_some_and(|page| BaseSidecars::hash(&page) == recorded)
+                {
+                    recorded
+                } else {
+                    self.clear_exchange_record(&canonical, &row, &open, &recorded)
+                        .await?;
+                    return Ok(());
+                }
+            }
+            (OpenWrite::Publish, _) | (_, PageNow::Save) if open.before.is_some() => {
+                let before = open.before.clone().expect("the guard matched it");
+                self.last_projection.remove(&canonical);
+                self.clear_exchange_record(&canonical, &row, &open, &recorded)
+                    .await?;
+                self.base_sidecars
+                    .put_intent(&row, &before)
                     .await
-                    .with_context(|| format!("commit the Intent of {}", path.display()))?;
-                self.booted_base_hash.insert(canonical, base);
-                Ok(self.base_sidecars.drop_intent(row).await?)
+                    .with_context(|| format!("put back the open Intent of {}", path.display()))?;
+                self.open_exchanges.insert(
+                    canonical,
+                    OpenExchange {
+                        write: OpenWrite::Write { intent: before },
+                        exchange_inode: None,
+                        page: PageNow::Unknown,
+                        before: None,
+                        staged_save: None,
+                    },
+                );
+                return Ok(());
             }
-            Some(disk) if crate::base_sidecar::BaseSidecars::hash(&disk) == base_hash => {
-                Ok(self.base_sidecars.drop_intent(row).await?)
-            }
+            (OpenWrite::Write { intent }, PageNow::HolonsText) if intent.is_empty() => self
+                .base_sidecars
+                .put(&row, intent)
+                .await
+                .context("store the written bytes as the merge base in .holon/bases")?,
             _ => {
-                self.unresolved_intent.insert(canonical, intent);
-                Ok(())
+                let rel_path = path
+                    .strip_prefix(&self.root_dir)
+                    .expect("file_row_of stripped it");
+                self.store_base_for(&canonical, rel_path).await?
             }
+        };
+        self.clear_exchange_record(&canonical, &row, &open, &base)
+            .await?;
+        if let OpenWrite::Write { .. } = open.write {
+            self.drop_open_intent(&row).await?;
+        }
+        self.open_exchanges.remove(&canonical);
+        Ok(())
+    }
+
+    /// The `file` row of the write `open` records `base_hash` and no exchange.
+    async fn clear_exchange_record(
+        &mut self,
+        canonical: &CanonicalPath,
+        row: &EntityUri,
+        open: &OpenExchange,
+        base_hash: &str,
+    ) -> Result<()> {
+        if open.exchange_inode.is_none() && self.recorded_base_hash(canonical) == base_hash {
+            return Ok(());
+        }
+        match self.empty_hash_rows.get(canonical).cloned() {
+            None => self
+                .block_reader
+                .record_file_hash(row, "", base_hash)
+                .await
+                .with_context(|| format!("record the merge base in the file row {row}"))?,
+            Some(recorded) => {
+                let (rel_path, page_id) = (&recorded.rel_path, &recorded.document_id);
+                let written = self
+                    .write_file_row(canonical, rel_path, "", base_hash, page_id, &[], None)
+                    .await;
+                if written.is_err() {
+                    self.empty_hash_rows.insert(canonical.clone(), recorded);
+                }
+                written?;
+            }
+        }
+        self.open_exchanges
+            .get_mut(canonical)
+            .expect("the open write is being ended")
+            .exchange_inode = None;
+        Ok(())
+    }
+
+    async fn drop_open_intent(&self, row: &EntityUri) -> Result<()> {
+        match self.base_sidecars.drop_intent(row).await {
+            // Somebody emptied `.holon/bases`; the write has to end all the
+            // same.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            dropped => dropped.with_context(|| format!("drop the Intent of {row}")),
+        }
+    }
+
+    /// Record in the `file` row, before a write of `canonical`, the base it
+    /// starts from and the page that its exchange takes off. The empty hash
+    /// makes the next boot read the file.
+    async fn record_write(
+        &mut self,
+        canonical: &CanonicalPath,
+        rel_path: &Path,
+        page_id: &EntityUri,
+        exchange_inode: Option<u64>,
+    ) -> Result<()> {
+        let base = self.store_base_for(canonical, rel_path).await?;
+        self.write_file_row(canonical, rel_path, "", &base, page_id, &[], exchange_inode)
+            .await
+    }
+
+    /// Note in the open write of `canonical` what `outcome` left on the page.
+    /// Holon's own text is known from now on, so the watcher does not read it
+    /// in; a published text is not, because its fresh ids are new to the store.
+    fn note_exchanged(&mut self, canonical: &CanonicalPath, outcome: &Result<WriteBack>) {
+        let open = self
+            .open_exchanges
+            .get_mut(canonical)
+            .expect("the write was noted as open before it ran");
+        open.page = match (outcome, exchange_open(outcome)) {
+            (Ok(WriteBack::Written), _) => PageNow::HolonsText,
+            (Ok(WriteBack::Changed), _) => PageNow::Save,
+            (Err(_), Some(exchange)) => exchange.page,
+            (Err(e), None) if is_definite_refusal(e) => PageNow::Save,
+            (Err(_), None) => PageNow::Unknown,
+        };
+        if let (PageNow::HolonsText, OpenWrite::Write { intent }) = (open.page, &open.write) {
+            let written = intent.clone();
+            self.note_uncommitted_write(canonical, &written);
         }
     }
 
     /// Write the `file` row of `canonical`, which takes the page away from each
     /// other row that recorded it. A row this session already wrote with the
-    /// empty hash, the same document and base and no members is not written
-    /// again.
+    /// empty hash, the same document, base and `exchange_inode` and no members
+    /// is not written again.
+    #[allow(clippy::too_many_arguments)]
     async fn write_file_row(
         &mut self,
         canonical: &CanonicalPath,
@@ -9723,13 +10263,15 @@ impl FileSyncController {
         base_hash: &str,
         document_id: &EntityUri,
         read_only_members: &[EntityUri],
+        exchange_inode: Option<u64>,
     ) -> Result<()> {
         let empty_row = hash.is_empty() && read_only_members.is_empty();
         if empty_row
-            && self
-                .empty_hash_rows
-                .get(canonical)
-                .is_some_and(|row| row.document_id == *document_id && row.base_hash == base_hash)
+            && self.empty_hash_rows.get(canonical).is_some_and(|row| {
+                row.document_id == *document_id
+                    && row.base_hash == base_hash
+                    && row.exchange_inode == exchange_inode
+            })
         {
             return Ok(());
         }
@@ -9750,6 +10292,7 @@ impl FileSyncController {
             base_hash: base_hash.to_string(),
             document_id: Some(document_id.clone()),
             read_only_blocks: read_only_members.to_vec(),
+            exchange_inode,
         };
         self.block_reader
             .persist_file_projection(&file_uri, &name, &parent_dir, &projection)
@@ -9769,8 +10312,18 @@ impl FileSyncController {
         for file in emptied {
             self.last_projection_doc.remove(&file);
             self.last_projection_hash.remove(&file);
+            // As in `FileProjection::take_page_from`: the base of an open
+            // exchange stays.
+            let kept = self
+                .open_exchanges
+                .get(&file)
+                .is_some_and(|open| open.exchange_inode.is_some())
+                .then(|| self.recorded_base_hash(&file));
             self.booted_base_hash.remove(&file);
             self.empty_hash_rows.remove(&file);
+            if let Some(base) = kept.filter(|base| !base.is_empty()) {
+                self.booted_base_hash.insert(file, base);
+            }
         }
         if empty_row {
             self.empty_hash_rows.insert(
@@ -9779,6 +10332,7 @@ impl FileSyncController {
                     rel_path: rel_path.to_path_buf(),
                     document_id: document_id.clone(),
                     base_hash: base_hash.to_string(),
+                    exchange_inode,
                 },
             );
         }
@@ -9793,6 +10347,7 @@ impl FileSyncController {
     fn owed_hash_stamps(&self) -> Vec<(CanonicalPath, EmptyHashRow, String, Option<String>)> {
         self.empty_hash_rows
             .iter()
+            .filter(|(canonical, _)| !self.open_exchanges.contains_key(canonical))
             .filter_map(|(canonical, row)| {
                 let projection = self
                     .last_projection
@@ -9914,12 +10469,7 @@ impl FileSyncController {
             let read = rows.get(reader.as_ref(), &b.id, None).await;
             match read {
                 Ok(Some(auth)) if auth.is_page() => {
-                    // The mark is keyed on `auth.id` — the page whose identity
-                    // file failed — NOT on the routed `doc_id`: an untitled
-                    // page is typically routed to its PARENT, so keying on the
-                    // document would both collapse two failing pages into one
-                    // disclosure and re-arm on the parent's unrelated success.
-                    self.materialize_or_disclose(&auth.id).await;
+                    self.give_page_its_file(doc_id, &auth.id).await;
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -9931,6 +10481,52 @@ impl FileSyncController {
                          page identity-file pre-flight failed — continuing with this \
                          document's normal write-back path.",
                     );
+                }
+            }
+        }
+    }
+
+    /// [`materialize_page_identity_file`](Self::materialize_page_identity_file)
+    /// of `page`, for the work on `doc_id`, which goes on when it fails. False
+    /// when it failed.
+    ///
+    /// The mark is keyed on `page`, not on `doc_id`: an untitled page is
+    /// typically routed to its PARENT, so keying on the document would both
+    /// collapse two failing pages into one disclosure and re-arm on the
+    /// parent's unrelated success.
+    async fn give_page_its_file(&mut self, doc_id: &EntityUri, page: &EntityUri) -> bool {
+        let Err(e) = self.materialize_page_identity_file(page).await else {
+            self.clear_failure(page, IDENTITY_PREFLIGHT_SITE);
+            return true;
+        };
+        if self.first_failure_for_doc(page, IDENTITY_PREFLIGHT_SITE) {
+            tracing::error!(
+                doc_id = %doc_id,
+                block_id = %page,
+                error = %format!("{e:#}"),
+                "[FileSyncController] page identity-file pre-flight failed — continuing with this \
+                 document's normal write-back path. Repeats for this page log at DEBUG until it \
+                 succeeds.",
+            );
+        } else {
+            tracing::debug!(
+                doc_id = %doc_id,
+                block_id = %page,
+                error = %format!("{e:#}"),
+                "[FileSyncController] page identity-file pre-flight still failing (already \
+                 disclosed once at ERROR)",
+            );
+        }
+        false
+    }
+
+    /// The moves that held files did not make: each page whose hold ended gets
+    /// the file its title names. A failed one is owed until it succeeds.
+    async fn run_owed_moves(&mut self) {
+        for home in std::mem::take(&mut self.holds_ended) {
+            for page in self.doc_home.docs_at(&home) {
+                if self.home_is_writable(&page) && !self.give_page_its_file(&page, &page).await {
+                    self.holds_ended.push(home.clone());
                 }
             }
         }
@@ -11276,28 +11872,7 @@ impl FileSyncController {
     /// present name.
     async fn apply_waiting_renames(&mut self) {
         for page in std::mem::take(&mut self.readable_again) {
-            self.materialize_or_disclose(&page).await;
-        }
-    }
-
-    /// [`materialize_page_identity_file`](Self::materialize_page_identity_file),
-    /// its failure logged: ERROR the first time for this page, then DEBUG
-    /// until it succeeds.
-    async fn materialize_or_disclose(&mut self, page: &EntityUri) {
-        match self.materialize_page_identity_file(page).await {
-            Ok(()) => self.clear_failure(page, IDENTITY_PREFLIGHT_SITE),
-            Err(e) if self.first_failure_for_doc(page, IDENTITY_PREFLIGHT_SITE) => tracing::error!(
-                %page,
-                error = %format!("{e:#}"),
-                "[FileSyncController] the identity file of this page was not written or moved. \
-                 Repeats for this page log at DEBUG until it succeeds.",
-            ),
-            Err(e) => tracing::debug!(
-                %page,
-                error = %format!("{e:#}"),
-                "[FileSyncController] the identity file of this page is still not written or \
-                 moved (already disclosed once at ERROR)",
-            ),
+            self.give_page_its_file(&page, &page).await;
         }
     }
 
@@ -11459,6 +12034,7 @@ impl FileSyncController {
     /// the merge base the watcher event for our own write diffs against.
     pub async fn materialize_missing_page_files(&mut self) -> Result<()> {
         self.home_pages_at_refused_files().await?;
+        self.run_owed_moves().await;
         self.apply_waiting_renames().await;
         let docs = self.block_reader.iter_documents_with_blocks().await?;
         for (doc_id, blocks) in docs {
@@ -12317,20 +12893,34 @@ impl FileSyncController {
             path.display()
         );
         self.disk_signatures.remove(canonical);
+        // The text of a held file was never read in, so it is no base for the
+        // next ingest.
+        if !self.is_held(path) {
+            self.last_projection
+                .entry(canonical.clone())
+                .or_insert_with(|| basis.unwrap_or_default().to_string());
+        }
+    }
+
+    /// `canonical` holds `rendered`, Holon's own write, while its Intent is
+    /// open: the watcher must not read it in, and the next write stores it as
+    /// the base before it replaces that Intent. It keeps no hash, so no stamp
+    /// vouches for it before the commit.
+    fn note_uncommitted_write(&mut self, canonical: &CanonicalPath, rendered: &str) {
         self.last_projection
-            .entry(canonical.clone())
-            .or_insert_with(|| basis.unwrap_or_default().to_string());
+            .insert(canonical.clone(), rendered.to_string());
+        self.last_projection_hash.remove(canonical);
     }
 
     /// The write of a share mount file: one atomic exchange, never a
     /// compare-then-rename, whose window
     /// loses a save (docs/Testing/ModelChecking/ShareFileBase.tla). A save that
-    /// landed after `basis` was read comes back from the exchange; it is
-    /// swapped back once and the file is read in again (`Changed`). A newer
-    /// save over Holon's text comes out of that swap back and is kept in a copy
-    ///. A file absent at `basis` is created by a step that
+    /// landed after `basis` was read comes back from the exchange and is
+    /// [swapped back](Self::swap_back); the file is read in again (`Changed`).
+    /// A file absent at `basis` is created by a step that
     /// never replaces one. `Written` leaves the swapped-out text at the
-    /// exchange temp path for the caller's commit to remove.
+    /// exchange temp path for the caller's commit to remove. After any error
+    /// but an [`ExchangeOpen`] the page holds what it held before.
     async fn swap_mount_file(
         &mut self,
         path: &Path,
@@ -12349,41 +12939,126 @@ impl FileSyncController {
                 })?;
             return Ok(WriteBack::Written);
         }
-        let fs = &self.fs;
-        let swap = |text: String| async move {
-            fs.write_swapping(path, text.as_bytes())
-                .await
-                .with_context(|| {
+        let swapped = self
+            .fs
+            .write_swapping(path, rendered.as_bytes(), SlotBefore::Empty)
+            .await;
+        let user = match swapped {
+            Ok(Some(user)) => user,
+            Ok(None) => return Ok(WriteBack::Changed),
+            Err(e) if crate::fs_port::is_slot_refused(&e) => {
+                return Err(ExchangeOpen {
+                    slot: crate::fs_port::swap_temp_path(path)?,
+                    page: PageNow::HolonsText,
+                    why: e.into(),
+                }
+                .into());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
                     format!(
                         "Holon did not write the share mount file {}",
                         path.display()
                     )
-                })
-        };
-        let Some(user) = swap(rendered.to_string()).await? else {
-            return Ok(WriteBack::Changed);
+                });
+            }
         };
         if basis.content.as_deref() == Some(user.as_str()) {
             return Ok(WriteBack::Written);
         }
-        // A delete after the save is the user's newer act.
-        let Some(newer) = swap(user).await? else {
-            self.remove_swap_temp(path).await?;
-            return Ok(WriteBack::Changed);
-        };
-        if newer != rendered {
-            self.keep_copy(path, &[&newer], holon_conditions::KeptCopy::LatestSave)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Holon swapped the user's earlier save back into {}, but did not keep \
-                         the latest save",
-                        path.display()
-                    )
-                })?;
-        }
-        self.remove_swap_temp(path).await?;
+        self.swap_back(path, &user, rendered).await?;
         Ok(WriteBack::Changed)
+    }
+
+    /// Put `save`, which an exchange took off `path`, back over `rendered`,
+    /// Holon's own text, and empty the exchange temp path. A newer save over
+    /// Holon's text comes out of it and is kept in a copy. Each error is an
+    /// [`ExchangeOpen`].
+    async fn swap_back(&mut self, path: &Path, save: &str, rendered: &str) -> Result<()> {
+        let slot = crate::fs_port::swap_temp_path(path)?;
+        let open = |page: PageNow, why: anyhow::Error| ExchangeOpen {
+            slot: slot.clone(),
+            page,
+            why,
+        };
+        self.open_exchanges
+            .get_mut(&CanonicalPath::new(path))
+            .expect("a put back ends an open write")
+            .staged_save = Some(save.to_string());
+        let back = self
+            .fs
+            .write_swapping(path, save.as_bytes(), SlotBefore::Save)
+            .await;
+        let newer = match back {
+            Ok(newer) => newer,
+            Err(e) if crate::fs_port::is_slot_refused(&e) => {
+                return Err(open(PageNow::Save, e.into()).into());
+            }
+            Err(e) => return Err(open(PageNow::HolonsText, e.into()).into()),
+        };
+        // `None`: a delete after the save is the user's newer act.
+        let newer = newer.filter(|newer| newer != rendered);
+        let copies = match &newer {
+            Some(newer) => self
+                .copies_of(path, &[newer])
+                .await
+                .map_err(|e| open(PageNow::Save, e))?,
+            None => Vec::new(),
+        };
+        self.remove_swap_temp(path)
+            .await
+            .map_err(|e| open(PageNow::Save, e))?;
+        if let (Some(_), Some(disclosure)) = (&newer, &self.writeback_disclosure) {
+            disclosure.file_copy_kept(path, &copies, holon_conditions::KeptCopy::LatestSave);
+        }
+        Ok(())
+    }
+
+    /// [`remove_swap_temp`](Self::remove_swap_temp) after a write of the share
+    /// mount file `path` that landed.
+    async fn empty_the_slot(&self, path: &Path) -> Result<()> {
+        let emptied = self.remove_swap_temp(path).await;
+        spec_step(
+            match emptied {
+                Ok(()) => "EmptySlot",
+                Err(_) => "SwapBackFails",
+            },
+            path,
+        );
+        emptied
+    }
+
+    /// Bring the open write of `path`, if there is one, to its end, and look
+    /// that nothing is at the exchange temp path of the share mount file: an
+    /// exchange would replace it, and it may be a save that nobody has read.
+    /// Whether a save went back on the page.
+    async fn free_the_slot(&mut self, path: &Path) -> Result<bool> {
+        let ended = self.end_exchange(path).await;
+        let slot = crate::fs_port::swap_temp_path(path)?;
+        let found = self
+            .fs
+            .entry_at(&slot)
+            .with_context(|| format!("look at the exchange temp path {}", slot.display()))?;
+        if found.is_some() {
+            if let Err(e) = &ended {
+                tracing::warn!(
+                    path = %path.display(),
+                    "[FileSyncController] the open write of this file does not end: {e:#}"
+                );
+            }
+            anyhow::bail!(
+                "Holon did not write {}: {} is in the way and may hold a save of this page; move \
+                 it away",
+                path.display(),
+                slot.display()
+            );
+        }
+        ended.with_context(|| {
+            format!(
+                "Holon did not write {}: its earlier write does not end",
+                path.display()
+            )
+        })
     }
 
     /// Write `rendered` to `path` for `doc_id`, applying the read-only
@@ -12414,7 +13089,27 @@ impl FileSyncController {
     ///
     /// `store_edit` is false for an ingest's normalization: it writes back what
     /// the file already held, so a share inlined there is not disclosed.
+    ///
+    /// A page whose file is held is written by the exit of the hold only
+    /// ([`write_page_file`](Self::write_page_file)): not to that file, and not
+    /// to another name, which would give the page a second file.
     async fn write_back_or_skip_readonly(
+        &mut self,
+        doc_id: &EntityUri,
+        vault_path: &VaultPath,
+        basis: &StampedRead,
+        rendered: &str,
+        store_edit: bool,
+    ) -> Result<ProjectionWrite> {
+        let homes = self.prior_page_homes(doc_id).await?;
+        if homes.iter().any(|home| self.is_held(home.as_path())) {
+            return Ok(ProjectionWrite::Held);
+        }
+        self.write_page_file(doc_id, vault_path, basis, rendered, store_edit)
+            .await
+    }
+
+    async fn write_page_file(
         &mut self,
         doc_id: &EntityUri,
         vault_path: &VaultPath,
@@ -12460,29 +13155,25 @@ impl FileSyncController {
                 }
             }
         }
-        // The next boot skips a file whose bytes match the stored hash, so the
-        // row holds no hash from before this write until the stamp records
-        // the bytes written: a crash in between leaves a row that arms no skip.
-        // The merge BASE is kept, though — it still names the bytes the file
-        // holds, and clearing it would make a crash after a write that never
-        // landed diff the disk against the store again.
-        let base = self
-            .store_base_for(&canonical, rel_path)
-            .await
-            .with_context(|| format!("Holon did not write {}", path.display()))?;
-        self.write_file_row(&canonical, rel_path, "", &base, doc_id, &[])
-            .await
-            .with_context(|| {
-                format!(
-                    "Holon did not write {}: it cannot record in the file row which bytes it \
-                     would write",
-                    path.display()
-                )
-            })?;
         let mount = matches!(
             self.probe_share_file(path, rendered).await?,
             ShareProbe::RegisteredMount(..)
         );
+        let was_open = self.open_exchanges.contains_key(&canonical);
+        let put_back = match mount {
+            true => self.free_the_slot(path).await?,
+            false => self.end_exchange(path).await?,
+        };
+        if was_open && !self.is_held(path) {
+            let known = self.last_projection.get(&canonical);
+            let unread = known.map_or("", String::as_str) != basis.content.as_deref().unwrap_or("");
+            if put_back || unread {
+                // `None`: nobody has read the page text in, so it is not noted
+                // as known.
+                self.schedule_reingest(&canonical, path, None);
+                return Ok(ProjectionWrite::Changed);
+            }
+        }
         let row = EntityUri::file(&rel_path.to_string_lossy());
         match self.base_sidecars.put_intent(&row, rendered).await {
             Ok(()) => {}
@@ -12500,8 +13191,39 @@ impl FileSyncController {
                 });
             }
         }
-        let traced = mount && !self.is_held(path);
-        if traced {
+        let exchange_inode = mount.then(|| basis.stamp.inode()).flatten();
+        // A `file` row holds one Intent, so no order of the steps keeps the one
+        // a held page waits for: it is put back when this write does not land.
+        let before = self.replaced_intent(&canonical);
+        let recorded = self
+            .record_write(&canonical, rel_path, doc_id, exchange_inode)
+            .await;
+        if let Err(e) = recorded {
+            match &before {
+                Some(before) => self.base_sidecars.put_intent(&row, before).await?,
+                None => self.drop_open_intent(&row).await?,
+            }
+            return Err(e).with_context(|| {
+                format!(
+                    "Holon did not write {}: it cannot record in the file row which bytes it \
+                     would write",
+                    path.display()
+                )
+            });
+        }
+        self.open_exchanges.insert(
+            canonical.clone(),
+            OpenExchange {
+                write: OpenWrite::Write {
+                    intent: rendered.to_string(),
+                },
+                exchange_inode,
+                page: PageNow::Unknown,
+                before,
+                staged_save: None,
+            },
+        );
+        if mount {
             spec_step("StartRender", path);
         }
         let outcome = match mount {
@@ -12512,42 +13234,43 @@ impl FileSyncController {
                 .await
                 .map_err(anyhow::Error::from),
         };
-        let landed = matches!(outcome, Ok(WriteBack::Written));
-        let unknown = matches!(&outcome, Err(e) if !e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            e.kind() == std::io::ErrorKind::Unsupported || is_read_only_fs(e)
-        }));
-        // An error of unknown effect keeps the Intent: the next boot compares
-        // the file with it.
-        if !landed && !unknown {
-            self.base_sidecars
-                .drop_intent(&row)
-                .await
-                .with_context(|| {
-                    format!(
-                        "drop the Intent of the write of {} that did not land",
-                        path.display()
-                    )
-                })?;
+        self.note_exchanged(&canonical, &outcome);
+        if mount {
+            trace_exchange(path, &outcome);
+        }
+        let ended = match &outcome {
+            // The slot of a write that landed is emptied first.
+            Ok(WriteBack::Written) => false,
+            Ok(WriteBack::Changed) => true,
+            Err(e) => is_definite_refusal(e),
+        };
+        if ended {
+            self.finish_exchange(path).await.with_context(|| {
+                format!("end the write of {} that did not land", path.display())
+            })?;
         }
         match outcome {
             Ok(WriteBack::Changed) => {
-                if traced {
-                    spec_step("SwapWrite", path);
-                    spec_step("SwapBack", path);
-                }
                 self.schedule_reingest(&canonical, path, basis.content.as_deref());
                 Ok(ProjectionWrite::Changed)
             }
             Ok(WriteBack::Written) => {
                 #[cfg(feature = "crash-injection")]
                 crate::crash_injection::reached("after_write_back");
-                if traced {
-                    spec_step("SwapWrite", path);
+                // A write that exchanged nothing left nothing at the slot: a
+                // file there is not Holon's.
+                match mount && basis.content.is_some() {
+                    true => self
+                        .empty_the_slot(path)
+                        .await
+                        .with_context(|| format!("Holon wrote {}", path.display()))?,
+                    false if mount => spec_step("EmptySlot", path),
+                    false => {}
                 }
-                self.commit_base(&canonical, rel_path, doc_id, rendered)
+                self.finish_exchange(path)
                     .await
                     .with_context(|| format!("Holon wrote {}", path.display()))?;
-                if traced {
+                if mount {
                     spec_step("Commit", path);
                 }
                 if let (true, Some(disclosure)) = (mount, &self.writeback_disclosure) {
@@ -12585,16 +13308,9 @@ impl FileSyncController {
             }
             Err(e)
                 if mount
-                    && e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                        matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::AlreadyExists
-                        )
-                    }) =>
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(refuses_the_exchange) =>
             {
-                if traced {
-                    spec_step("SwapRefused", path);
-                }
                 let cause = format!("{e:#}");
                 tracing::error!(path = %path.display(), "[FileSyncController] {cause}");
                 if let Some(disclosure) = &self.writeback_disclosure {
@@ -12890,6 +13606,85 @@ struct EmptyHashRow {
     rel_path: PathBuf,
     document_id: EntityUri,
     base_hash: String,
+    exchange_inode: Option<u64>,
+}
+
+/// A write of a file that did not end.
+#[derive(Debug, Clone)]
+struct OpenExchange {
+    write: OpenWrite,
+    /// The page Holon read before it, as the `file` row records it.
+    exchange_inode: Option<u64>,
+    page: PageNow,
+    /// The Intent a held page waits for, which this write replaced: the end
+    /// puts it back when the hold goes on.
+    before: Option<String>,
+    /// What the last put back of this run staged at the exchange temp path: it
+    /// can stand there in a file of Holon.
+    staged_save: Option<String>,
+}
+
+/// What the `file` row and the Intent of an [`OpenExchange`] say of the write.
+#[derive(Debug, Clone)]
+enum OpenWrite {
+    /// A render of the store.
+    Write { intent: String },
+    /// "Publish it here": the row records the exchange and there is no Intent
+    /// of it, because the store does not know the text that it puts on the
+    /// page.
+    Publish,
+}
+
+/// What an [`OpenExchange`] left on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageNow {
+    HolonsText,
+    /// What the page held before the write, or a save of the user after it.
+    Save,
+    /// The write is of an earlier run, or its error does not tell.
+    Unknown,
+}
+
+/// An exchange that did not end: `slot` still holds a text that came off the
+/// page.
+#[derive(Debug)]
+struct ExchangeOpen {
+    slot: PathBuf,
+    page: PageNow,
+    why: anyhow::Error,
+}
+
+impl std::fmt::Display for ExchangeOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let page = match self.page {
+            PageNow::Save => "the user's earlier save is back on the page, and a later text",
+            PageNow::HolonsText | PageNow::Unknown => {
+                "Holon's text is on the page, and the text that was there"
+            }
+        };
+        write!(f, "{page} is at {}: {:#}", self.slot.display(), self.why)
+    }
+}
+
+impl std::error::Error for ExchangeOpen {}
+
+/// An error that comes before the exchange: the file system cannot exchange two
+/// files, or a file is at the exchange temp path.
+fn refuses_the_exchange(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::AlreadyExists
+    )
+}
+
+/// An error after which the file holds what it held before the write.
+fn is_definite_refusal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| is_read_only_fs(e) || refuses_the_exchange(e))
+}
+
+fn exchange_open<T>(outcome: &Result<T>) -> Option<&ExchangeOpen> {
+    outcome.as_ref().err()?.downcast_ref()
 }
 
 /// The `file` row of the vault file at `rel_path`: its id, and the path fields
@@ -12932,6 +13727,8 @@ enum ProjectionWrite {
     SkippedReadOnly,
     /// A share mount file was not written: no atomic exchange here.
     SwapRefused,
+    /// The page's file is held.
+    Held,
 }
 
 /// True when an IO error is a persistent read-only-filesystem condition
@@ -13019,6 +13816,29 @@ fn spec_step(action: &'static str, path: &Path) {
     tracing::trace!(target: SHARE_FILE_BASE, action, path = %path.display());
 }
 
+/// The ShareFileBase.tla steps of the exchange of `path` that gave `outcome`.
+fn trace_exchange(path: &Path, outcome: &Result<WriteBack>) {
+    let refused = |open: &ExchangeOpen| {
+        open.page == PageNow::HolonsText
+            && open
+                .why
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(crate::fs_port::is_slot_refused)
+    };
+    let steps: &[&'static str] = match (outcome, exchange_open(outcome)) {
+        (Ok(WriteBack::Written), _) => &["SwapWrite"],
+        (Ok(WriteBack::Changed), _) => &["SwapWrite", "SwapBack"],
+        (Err(_), Some(open)) if refused(open) => &["TakeRefused"],
+        (Err(_), Some(open)) if open.page == PageNow::Save => &["SwapWrite", "SwapBackLeavesSlot"],
+        (Err(_), Some(_)) => &["SwapWrite", "SwapBackFails"],
+        (Err(e), None) if is_definite_refusal(e) => &["SwapRefused"],
+        (Err(_), None) => &[],
+    };
+    for step in steps {
+        spec_step(step, path);
+    }
+}
+
 /// What [`FileSyncController::mount_base_gate`] lets the ingest do.
 #[derive(Debug, PartialEq, Eq)]
 enum MountBase {
@@ -13044,6 +13864,12 @@ pub enum HeldCause {
         ids: Vec<EntityUri>,
         cut: Vec<EntityUri>,
     },
+    /// A write of Holon did not end, and `slot` holds a text that nobody has
+    /// read yet.
+    ExchangeOpen { slot: PathBuf },
+    /// Holon stopped while it wrote the file, and the user edited the blocks
+    /// `ids`, which that write changed.
+    CrashWriteAmbiguous { ids: Vec<EntityUri> },
 }
 
 /// The user's exit from a [`ShareFileHeld`] hold.
@@ -13069,14 +13895,14 @@ pub struct ShareFileHeld {
 
 impl std::fmt::Display for ShareFileHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |ids: &[EntityUri]| {
+            ids.iter()
+                .map(EntityUri::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         match &self.cause {
             HeldCause::ForeignId { ids, cut } => {
-                let list = |ids: &[EntityUri]| {
-                    ids.iter()
-                        .map(EntityUri::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
                 write!(
                     f,
                     "the file of the shared page {} declares blocks of another document ({}); \
@@ -13102,6 +13928,25 @@ impl std::fmt::Display for ShareFileHeld {
                  holds no Base for it, so its edits cannot be told from the peers' operations. \
                  Held: edit the file, or rewrite it from Holon to drop the file's edits",
                 self.page_id
+            ),
+            HeldCause::ExchangeOpen { slot } => write!(
+                f,
+                "a write of the file of the shared page {} by Holon did not end: a text that \
+                 Holon could not keep or put back yet is at {}. Held: Holon tries again when the \
+                 file changes and when Holon starts, or rewrite the page from Holon, which keeps \
+                 that text in a copy",
+                self.page_id,
+                slot.display()
+            ),
+            HeldCause::CrashWriteAmbiguous { ids } => write!(
+                f,
+                "Holon stopped while it wrote the file of the shared page {}, and the file was \
+                 edited since in blocks that Holon's write also changed ({}). An edit of a \
+                 shared page goes to all peers, so Holon does not guess which version the edit \
+                 is based on. Held: edit the file, or rewrite it from Holon to drop the file's \
+                 edits",
+                self.page_id,
+                list(ids)
             ),
         }
     }

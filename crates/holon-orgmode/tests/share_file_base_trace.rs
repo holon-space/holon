@@ -40,6 +40,18 @@ pub struct Trace {
     /// The component reports the exchange only after the port returns, so
     /// they follow its next `SwapWrite`.
     in_exchange: Vec<TraceStep>,
+    /// The user's save right after a hold exit read the page. The component
+    /// reports that read only later.
+    after_exit_read: Vec<TraceStep>,
+    /// The boot stopped at an open Intent: the component's next read of the
+    /// file is the spec's `Boot`, not its `Watcher`.
+    boot_open: bool,
+    /// A hold exit read the page; its write is the spec's `WriteExit`, which
+    /// also ends an exchange that was open.
+    exit_read: bool,
+    /// Holon died inside the port: what the component reports until the next
+    /// start is no step.
+    dead: bool,
 }
 
 pub type Sink = Arc<Mutex<Trace>>;
@@ -51,61 +63,197 @@ const USERS: usize = 18;
 const PEERS: usize = 14;
 
 impl Trace {
+    pub fn action_names(&self) -> Vec<String> {
+        self.steps.iter().map(|s| s.action.clone()).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
 
     fn push(&mut self, action: &str, cond: Option<String>) {
-        assert!(
-            action != "SwapBack" || self.in_exchange.is_empty(),
-            "a save inside an exchange would follow its swap back: {:?}",
-            self.in_exchange
-        );
         self.steps.push(TraceStep {
             action: action.to_string(),
             conds: cond.into_iter().collect(),
         });
-        if action == "SwapWrite" {
-            self.steps.append(&mut self.in_exchange);
+    }
+
+    fn just_read(&self) -> bool {
+        self.steps
+            .last()
+            .is_some_and(|s| s.action == "Watcher" || s.action == "Boot")
+    }
+
+    /// Since its start Holon has not read the page: the spec's mode "boot"
+    /// before its first `Boot`. The component holds the page as long.
+    pub fn waits_for_the_boot(&self) -> bool {
+        self.last_of(&["Crash", "Boot"]) == Some("Crash")
+    }
+
+    fn last_of(&self, actions: &[&str]) -> Option<&str> {
+        let mut steps = self.steps.iter().rev().map(|s| s.action.as_str());
+        steps.find(|s| actions.contains(s))
+    }
+
+    /// The component reports an exchange once, after the port returns. The
+    /// spec's publish opens the page itself.
+    fn exchange(&mut self, end: &str) {
+        self.open_page();
+        self.push("Exchange", None);
+        self.steps.append(&mut self.in_exchange);
+        self.push(end, None);
+    }
+
+    fn open_page(&mut self) {
+        let write = self.last_of(&["StartRender", "WriteExit", "PublishHere"]);
+        if write != Some("PublishHere") {
+            self.push("OpenPage", None);
         }
+    }
+
+    /// The component reports one read. The spec first drops an Intent that the
+    /// Base holds already, then reads the page.
+    fn boot(&mut self) {
+        if self.last_of(&["CommitLeavesIntent", "CloseExchange", "Boot"])
+            == Some("CommitLeavesIntent")
+        {
+            self.push("Boot", None);
+        }
+        self.push("Boot", None);
+    }
+
+    /// The component's step "Boot" says that it read the page, not what came of
+    /// it: a write after it shows that the boot did not hold the page.
+    fn start_render(&mut self) {
+        let since_the_boot = self.steps.iter_mut().rev();
+        if let Some(boot) = since_the_boot
+            .skip_while(|s| ["PeerOp", "CloseExchange"].contains(&s.action.as_str()))
+            .next()
+            .filter(|s| s.action == "Boot")
+        {
+            boot.conds.push("mode' = \"run\"".to_string());
+        }
+        self.push("StartRender", None);
     }
 
     /// An environment step with no choice of value: `Boot` of a mount the
     /// component never booted (a live registration, no file), `Crash`,
     /// and the component steps that die inside the file system port.
     pub fn env(&mut self, action: &str) {
-        self.push(action, None);
+        if self.dead && action != "Crash" {
+            return;
+        }
+        match action {
+            "StartRender" if std::mem::take(&mut self.exit_read) => self.push("WriteExit", None),
+            "StartRender" => self.start_render(),
+            "OpenPage" => self.open_page(),
+            "SwapWrite" => self.exchange("TakeText"),
+            "TakeRefused" => self.exchange("TakeRefused"),
+            "DiscardFileEdit" | "KeepCopy" => {
+                self.push(action, None);
+                self.steps.append(&mut self.after_exit_read);
+                self.exit_read = true;
+            }
+            "CloseExchange" if self.exit_read => {}
+            "SwapBack" => {
+                assert!(
+                    self.in_exchange.is_empty(),
+                    "a save inside an exchange would follow its swap back: {:?}",
+                    self.in_exchange
+                );
+                self.push(action, None);
+            }
+            // With no step since the last read there is no event for the spec's
+            // `Watcher`: its `Boot` is the second read of a held file.
+            "Watcher" if self.boot_open || self.just_read() || self.waits_for_the_boot() => {
+                self.boot()
+            }
+            "Boot" => self.boot(),
+            _ => self.push(action, None),
+        }
+        match action {
+            "Crash" => {
+                self.boot_open = false;
+                self.exit_read = false;
+                self.dead = false;
+            }
+            "Commit" | "CommitLeavesIntent" => self.boot_open = false,
+            _ => {}
+        }
     }
 
-    /// A user's save of the mount file `path` outside Holon: an undo of the
-    /// edits since its Base when the bytes are the Base's again.
-    pub fn user_save(&mut self, root: &Path, path: &Path) {
+    pub fn died(&mut self) {
+        self.dead = true;
+    }
+
+    /// The boot holds the file at an open Intent.
+    pub fn boot_holds(&mut self) {
+        self.boot_open = true;
+    }
+
+    /// The boot died inside its swap back: the page holds the save and the
+    /// slot Holon's text, as after a crash before the exchange.
+    pub fn swap_back_died(&mut self) {
+        let open = self
+            .steps
+            .iter()
+            .rposition(|s| s.action == "OpenPage")
+            .expect("the write that the first crash cut");
+        let after = self.steps.split_off(open + 1);
+        self.steps
+            .extend(after.into_iter().filter(|s| s.action == "PeerOp"));
+    }
+
+    /// Another program puts its file at the slot in the next exchange.
+    pub fn plant_in_exchange(&mut self) {
+        self.in_exchange.push(TraceStep {
+            action: "Plant".to_string(),
+            conds: Vec::new(),
+        });
+    }
+
+    /// A user's save of the mount file `path` outside Holon, `by_rename` of a
+    /// new file over it: an undo of the edits since its Base when the bytes
+    /// are the Base's again. The spec undoes only in place, so an undo by
+    /// rename is a new file, then the undo.
+    pub fn user_save(&mut self, root: &Path, path: &Path, by_rename: bool) {
         let disk = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("user_save: read {}: {e}", path.display()));
-        if base_text(root, path).is_some_and(|base| base == disk) {
+        let undone = base_text(root, path).is_some_and(|base| base == disk);
+        if by_rename {
+            self.user_edit("UserReplace");
+        } else if !undone {
+            self.user_edit("UserEdit");
+        }
+        if undone {
             self.push("UserRevert", None);
-        } else {
-            self.user_edit();
         }
     }
 
     /// A user's save of the mount file `path` between the port's exchange
     /// and its swap back.
-    pub fn user_save_in_exchange(&mut self, root: &Path, path: &Path) {
-        self.user_save(root, path);
-        let save = self.steps.pop().expect("the save's step");
-        self.in_exchange.push(save);
+    pub fn user_save_in_exchange(&mut self, root: &Path, path: &Path, by_rename: bool) {
+        let before = self.steps.len();
+        self.user_save(root, path, by_rename);
+        self.in_exchange.extend(self.steps.drain(before..));
+    }
+
+    /// A user's save of the mount file `path` right after a hold exit read it.
+    pub fn user_save_after_exit_read(&mut self, root: &Path, path: &Path, by_rename: bool) {
+        let before = self.steps.len();
+        self.user_save(root, path, by_rename);
+        self.after_exit_read.extend(self.steps.drain(before..));
     }
 
     /// A user's save of the file outside Holon.
-    fn user_edit(&mut self) {
+    fn user_edit(&mut self, action: &str) {
         self.users += 1;
         assert!(
             FOREIGN + self.users <= USERS,
             "the trace cfg has {USERS} user values"
         );
         self.push(
-            "UserEdit",
+            action,
             Some(format!("made' = made \\cup {{u{}}}", FOREIGN + self.users)),
         );
     }
@@ -121,8 +269,12 @@ impl Trace {
     }
 
     /// The user pastes the foreign block `u` into the file.
-    pub fn paste(&mut self, u: &str) {
-        self.push("UserEdit", Some(format!("made' = made \\cup {{{u}}}")));
+    pub fn paste(&mut self, u: &str, by_rename: bool) {
+        let action = match by_rename {
+            true => "UserReplace",
+            false => "UserEdit",
+        };
+        self.push(action, Some(format!("made' = made \\cup {{{u}}}")));
     }
 
     pub fn peer_op(&mut self) {
@@ -148,16 +300,18 @@ impl Trace {
 
     /// The state after the steps since the last observation: the last of
     /// them must reach it. No new step: nothing to attach.
-    pub fn observed(&mut self, state: String) {
-        assert!(
-            self.in_exchange.is_empty(),
-            "a save inside an exchange that the component never reported: {:?}",
-            self.in_exchange
-        );
+    pub fn observed(&mut self, state: String) -> Result<(), String> {
+        if !self.in_exchange.is_empty() {
+            return Err(format!(
+                "steps inside an exchange that the component never reported: {:?}",
+                self.in_exchange
+            ));
+        }
         if self.steps.len() > self.observed {
             self.steps.last_mut().expect("a new step").conds.push(state);
             self.observed = self.steps.len();
         }
+        Ok(())
     }
 }
 
@@ -171,12 +325,14 @@ pub fn observe(root: &Path, path: &Path, held: bool) -> String {
     let disk = read(path).unwrap_or_default();
     let base = read(&base_path);
     let intent = read(&base_path.with_extension("intent"));
-    let tmp = read(&holon_filesystem::fs_port::swap_temp_path(path).expect("a swap temp path"));
+    let slot = holon_filesystem::fs_port::swap_temp_path(path).expect("a swap temp path");
+    let tmp = read(&slot);
     let flag = |b: bool| if b { "TRUE" } else { "FALSE" };
     let rel_of = |a: &str, b: &str| if a == b { "=" } else { "#" };
     let mut conds = vec![
         format!("intentOpen' = {}", flag(intent.is_some())),
-        format!("tmpPresent' = {}", flag(tmp.is_some())),
+        format!("slot' {} \"none\"", if tmp.is_some() { "#" } else { "=" }),
+        format!("pageTwo' = {}", flag(names(path) > 1)),
         format!("held' = {}", flag(held)),
         format!("hasBase' = {}", flag(base.is_some())),
     ];
@@ -187,6 +343,7 @@ pub fn observe(root: &Path, path: &Path, held: bool) -> String {
         conds.push(format!("disk' {} intent'", rel_of(&disk, intent)));
     }
     if let Some(tmp) = &tmp {
+        conds.push(format!("slotTwo' = {}", flag(names(&slot) > 1)));
         if let Some(base) = &base {
             conds.push(format!("tmp' {} base'", rel_of(tmp, base)));
         }
@@ -195,6 +352,18 @@ pub fn observe(root: &Path, path: &Path, held: bool) -> String {
         }
     }
     conds.join(" /\\ ")
+}
+
+/// How many names the file at `path` has; 0 without a file there.
+pub fn names(path: &Path) -> u64 {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) => std::os::unix::fs::MetadataExt::nlink(&meta),
+        #[cfg(not(unix))]
+        Ok(_) => 1,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("look at {}: {e}", path.display()),
+    }
 }
 
 fn base_path(root: &Path, path: &Path) -> PathBuf {
@@ -207,7 +376,7 @@ fn base_path(root: &Path, path: &Path) -> PathBuf {
         .join(BaseSidecars::hash(&row.to_string()))
 }
 
-fn base_text(root: &Path, path: &Path) -> Option<String> {
+pub fn base_text(root: &Path, path: &Path) -> Option<String> {
     read_if_present(&base_path(root, path))
 }
 
@@ -325,6 +494,7 @@ impl SpecModel {
         };
         let i = failure.step_index;
         let before: Vec<String> = trace.steps[..i].iter().map(line).collect();
+        let after: Vec<String> = trace.steps[i + 1..].iter().map(line).collect();
         let state = result
             .states
             .last()
@@ -332,11 +502,12 @@ impl SpecModel {
             .unwrap_or_default();
         Err(format!(
             "step {} is not a step of ShareFileBase: {}\n  step: {}\n  steps before:\n    {}\n  \
-             spec state before it: {state}\n  the spec allows: {:?}",
+             steps after:\n    {}\n  spec state before it: {state}\n  the spec allows: {:?}",
             i + 1,
             failure.message,
             line(&trace.steps[i]),
             before.join("\n    "),
+            after.join("\n    "),
             failure.available_actions
         ))
     }

@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS file (
     -- can read the file again, and only while mtime and size still match.
     -- Written and read by raw SQL only, like `read_only_blocks`.
     ingest_refusal TEXT,
+    -- The inode, as decimal text (it does not fit a signed integer), of the
+    -- page file an open write of a shared page swaps out. The next boot takes
+    -- that file from the exchange temp path also when it has a second name.
+    -- NULL when no such write is open. Written and read by raw SQL only, like
+    -- `read_only_blocks`.
+    exchange_inode TEXT,
     properties TEXT,
     property_kinds TEXT,
     _change_origin TEXT

@@ -117,7 +117,7 @@ async fn file_gains_read_only_blocks_under_a_stored_matview() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn file_gains_ingest_refusal_under_a_stored_matview() {
+async fn file_gains_ingest_refusal_and_exchange_inode_under_a_stored_matview() {
     let (_b, handle) = boot_over(
         &[
             "CREATE TABLE file (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, parent_id TEXT \
@@ -131,15 +131,16 @@ async fn file_gains_ingest_refusal_under_a_stored_matview() {
         &CoreSchemaModule,
     )
     .await;
-    let refusals = handle
+    let rows = handle
         .query(
-            "SELECT ingest_refusal FROM file WHERE id = 'f1'",
+            "SELECT ingest_refusal, exchange_inode FROM file WHERE id = 'f1'",
             HashMap::new(),
         )
         .await
-        .expect("the upgraded file table has the refusal column");
-    assert_eq!(refusals.len(), 1);
-    assert_eq!(refusals[0].get("ingest_refusal"), Some(&Value::Null));
+        .expect("the upgraded file table has both columns");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("ingest_refusal"), Some(&Value::Null));
+    assert_eq!(rows[0].get("exchange_inode"), Some(&Value::Null));
 }
 
 #[tokio::test(flavor = "multi_thread")]

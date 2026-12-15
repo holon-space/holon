@@ -32,7 +32,7 @@ fn any_keep() -> impl Strategy<Value = Keep> {
     let stem = "[a-z][a-z0-9 _-]{0,12}";
     let ext = prop::sample::select(vec!["org", "md", "txt"]);
     // An org text of a headline with an id: ingested, it would add a block.
-    let text = (0u32..1000)
+    let text = prop_oneof![0u32..3, 3u32..1000]
         .prop_map(|n| format!("* kept {n}\n:PROPERTIES:\n:ID: kept-{n}\n:END:\nbody {n}\n"));
     let calls = prop::collection::vec(prop::collection::vec(text, 1..4), 1..4);
     (dir, stem, ext, calls).prop_map(|(dir, stem, ext, calls)| {
@@ -103,8 +103,9 @@ async fn kept_copies_stay_outside(keep: &Keep) -> Result<(), String> {
     let kept_dir = root.join(".holon").join("kept");
     let stem = source.file_stem().unwrap().to_str().unwrap();
     let names: BTreeSet<&PathBuf> = copies.iter().map(|(c, _)| c).collect();
-    if names.len() != copies.len() {
-        return Err(format!("two copies share a name: {copies:?}"));
+    let kept: BTreeSet<&String> = copies.iter().map(|(_, text)| text).collect();
+    if names.len() != kept.len() {
+        return Err(format!("not one copy for each different text: {copies:?}"));
     }
     let filter = VaultFilter::for_root(&root);
     for (copy, text) in &copies {

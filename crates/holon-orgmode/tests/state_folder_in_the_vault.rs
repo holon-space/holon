@@ -31,7 +31,7 @@ use crate::state_folder_support::FILE_KINDS;
 use crate::state_folder_support::FOLDER_KINDS_LINKS_FIRST;
 use crate::state_folder_support::Ground;
 use crate::state_folder_support::Kind;
-use crate::state_folder_support::any_file_kind;
+use crate::state_folder_support::Recorded;
 use crate::state_folder_support::any_kind;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -282,9 +282,16 @@ fn the_boot_reads_and_sweeps_only_real_folders_of_the_state_folder() {
 
 /// After a crash in an exchange, the file holds its open Intent and the
 /// exchange slot beside it is `kind`. The boot reads the slot only when it is
-/// a real file of its own, and changes nothing but its own files; anything
-/// else at the slot stops the boot, naming the slot, and changes nothing.
-fn the_boot_reads_the_exchange_slot_only_as_its_own_file(kind: Kind) -> Result<(), TestCaseError> {
+/// a real file of its own or the `recorded` file under a second name, and
+/// changes nothing but its own files. Anything else at the slot stays as it
+/// is, with its target: the boot goes on, and after a read of the page one
+/// notice names the slot while the store has none of its text. A later pass
+/// of the write-back net and a later read change nothing foreign either. A
+/// planted text equal to the base is refused too.
+fn the_boot_reads_the_exchange_slot_only_as_its_own_file(
+    (kind, recorded): (Kind, Recorded),
+) -> Result<(), TestCaseError> {
+    let accepted = kind.is_real_or_absent() || recorded.is_at_the_slot_as(kind);
     let v = vault();
     let outside = tempfile::tempdir().unwrap();
     let ground = ground(&v, &outside);
@@ -292,7 +299,18 @@ fn the_boot_reads_the_exchange_slot_only_as_its_own_file(kind: Kind) -> Result<(
     rt.block_on(boot(&v)).map_err(TestCaseError::fail)?;
     let rows: Vec<EntityUri> = v.rows.lock().unwrap().keys().cloned().collect();
     prop_assert_eq!(rows.len(), 1, "the first boot records one file row");
-    let intent = std::fs::read_to_string(&v.path).unwrap() + "* the write a crash cut\n";
+    let base = std::fs::read_to_string(&v.path).unwrap();
+    if recorded == Recorded::ThePage {
+        std::fs::write(ground.outside.join("notes.txt"), &base).unwrap();
+        std::fs::write(ground.vault.join("inner/keep.txt"), &base).unwrap();
+    }
+    v.rows
+        .lock()
+        .unwrap()
+        .get_mut(&rows[0])
+        .unwrap()
+        .exchange_inode = recorded.inode(&ground, &v.path);
+    let intent = base + "* the write a crash cut\n";
     std::fs::write(&v.path, &intent).unwrap();
     std::fs::write(
         ground
@@ -307,32 +325,76 @@ fn the_boot_reads_the_exchange_slot_only_as_its_own_file(kind: Kind) -> Result<(
     ground.plant(&slot, kind, false, "* the save the exchange swapped out\n");
     let holon = ground.state();
     let own = |path: &Path, _: &Entry| {
-        path.starts_with(&holon) || (kind == Kind::Real && (*path == v.path || *path == slot))
+        path.starts_with(&holon) || (accepted && (*path == v.path || *path == slot))
     };
-    let before = ground.others(own);
-    let started = rt.block_on(async { v.restart().initialize().await });
+    // An accepted slot is Holon's own exchange, so its link count may drop.
+    let foreign = || {
+        let others = ground.others(own);
+        let metadata = (!accepted).then(|| state_folder_support::metadata_of(&others));
+        (others, metadata)
+    };
+    let before = foreign();
+    let mut controller = v.restart();
+    let started = rt.block_on(controller.initialize());
     prop_assert_eq!(
-        &ground.others(own),
+        &foreign(),
         &before,
         "the boot changed a file it does not own"
     );
-    match started {
-        Ok(()) => prop_assert!(
-            kind.is_real_or_absent(),
-            "the boot read past a {:?} at the exchange slot",
-            kind
-        ),
-        Err(err) => {
-            let message = format!("{err:#}");
-            prop_assert!(
-                !kind.is_real_or_absent(),
-                "a {:?} exchange slot stopped the boot: {}",
-                kind,
-                message
-            );
-            state_folder_support::names_a_bad_path(&message, &[slot])?;
-        }
+    if let Err(err) = started {
+        return Err(TestCaseError::fail(format!(
+            "a {kind:?} exchange slot stopped the boot: {err:#}"
+        )));
     }
+    if accepted {
+        return Ok(());
+    }
+    let calls = v.disclosures.calls().len();
+    let read = rt.block_on(controller.on_file_changed(&v.path));
+    prop_assert_eq!(
+        &foreign(),
+        &before,
+        "the read changed a file it does not own"
+    );
+    let notices = v.disclosures.calls().split_off(calls);
+    let names = [&slot, &v.path].map(|file| file.display().to_string());
+    let of_the_slot: Vec<&String> = notices.iter().filter(|c| c.contains(&names[0])).collect();
+    let stands = !notices.iter().any(|c| c.starts_with("cleared "));
+    let took = v
+        .store
+        .lock()
+        .unwrap()
+        .values()
+        .any(|b| b.content == "the save the exchange swapped out");
+    prop_assert!(
+        stands
+            && !took
+            && matches!(of_the_slot.as_slice(), [one]
+                if (one.starts_with("stalled ") || one.starts_with("held "))
+                    && one.contains(&names[1])),
+        "a read past a {:?} at the exchange slot gives {:?}; the store took its text: {}; \
+         notices {:?}",
+        kind,
+        read,
+        took,
+        notices
+    );
+    // A restarted controller of this vault has no net to fire a remedy in.
+    prop_assert!(
+        !of_the_slot[0].contains("Discard my file edit"),
+        "the notice of a {:?} at the slot offers a discard that this test does not fire: {}",
+        kind,
+        of_the_slot[0]
+    );
+    rt.block_on(controller.drive_writeback_net())
+        .map_err(|e| TestCaseError::fail(format!("drive the net: {e:#}")))?;
+    let again = rt.block_on(controller.on_file_changed(&v.path));
+    prop_assert_eq!(
+        &foreign(),
+        &before,
+        "a later pass of the net or read ({:?}) changed a file it does not own",
+        again
+    );
     Ok(())
 }
 
@@ -341,10 +403,10 @@ fn the_boot_reads_the_exchange_slot_only_as_a_real_file() {
     state_folder_support::check_each_of(
         &FILE_KINDS,
         &["slot"],
-        FILE_KINDS.to_vec(),
-        any_file_kind(),
+        state_folder_support::each_slot(),
+        state_folder_support::any_slot(),
         16,
-        |&kind| vec![("slot", kind)],
+        |&(kind, _)| vec![("slot", kind)],
         the_boot_reads_the_exchange_slot_only_as_its_own_file,
     );
 }

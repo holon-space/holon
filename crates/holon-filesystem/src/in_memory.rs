@@ -34,6 +34,7 @@ use crate::fs_port::FileMeta;
 use crate::fs_port::FileStamp;
 use crate::fs_port::FileSystem;
 use crate::fs_port::ScannedEntries;
+use crate::fs_port::SlotBefore;
 use crate::fs_port::StampedRead;
 use crate::fs_port::WriteBack;
 
@@ -714,6 +715,7 @@ impl FileSystem for InMemoryFileSystem {
         &self,
         path: &Path,
         contents: &[u8],
+        slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
         let (path, out, tick) = {
             let mut st = self.lock();
@@ -725,6 +727,13 @@ impl FileSystem for InMemoryFileSystem {
             };
             let out = String::from_utf8(entry.bytes.clone())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let temp = crate::fs_port::swap_temp_path(&path)?;
+            if slot == SlotBefore::Empty && st.files.contains_key(&temp) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("a file is at {} (in-memory)", temp.display()),
+                ));
+            }
             st.clock += 1;
             let tick = st.clock;
             st.insert_file(
@@ -735,7 +744,7 @@ impl FileSystem for InMemoryFileSystem {
                 },
             );
             st.insert_file(
-                crate::fs_port::swap_temp_path(&path)?,
+                temp,
                 FileEntry {
                     bytes: out.clone().into_bytes(),
                     mtime_tick: tick,
@@ -867,6 +876,21 @@ impl FileSystem for InMemoryFileSystem {
         }
     }
 
+    /// There is no inode here, so no file is the recorded one.
+    async fn read_exchange_slot(
+        &self,
+        page: &Path,
+        _: Option<u64>,
+    ) -> std::io::Result<Option<crate::fs_port::SlotText>> {
+        let text = self
+            .read_own_file(&crate::fs_port::swap_temp_path(page)?)
+            .await?;
+        Ok(text.map(|text| crate::fs_port::SlotText {
+            text,
+            is_recorded: false,
+        }))
+    }
+
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<crate::state_dir::EntryKind>> {
         let st = self.lock();
         let path = st.spelled(&normalize(path));
@@ -877,6 +901,19 @@ impl FileSystem for InMemoryFileSystem {
         } else {
             None
         })
+    }
+
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let st = self.lock();
+        let dir = st.spelled(&normalize(dir));
+        if !st.dirs.contains(&dir) {
+            return Err(not_found(&dir));
+        }
+        let entries = st.files.keys().chain(st.dirs.iter());
+        Ok(entries
+            .filter(|p| p.parent() == Some(dir.as_path()))
+            .cloned()
+            .collect())
     }
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {

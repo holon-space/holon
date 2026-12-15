@@ -1215,7 +1215,7 @@ impl ConditionKind {
             Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
             Self::ContainerTitleRefused { .. } => CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld {
-                of: crate::HeldFor::NoBase,
+                of: crate::HeldFor::NoBase | crate::HeldFor::OpenWrite,
                 ..
             } => SHARE_FILE_HELD,
             Self::ShareFileHeld {

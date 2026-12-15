@@ -34,6 +34,9 @@ pub enum KeptCopy {
     /// The user's save that landed over Holon's text while Holon swapped an
     /// older save back into the file.
     LatestSave,
+    /// What was in the file or beside it when Holon ended a write that had
+    /// stayed open: a save of the user, or Holon's own text.
+    OfAnOpenWrite,
 }
 
 /// Why a shared page file is held; it decides the exits the user is offered.
@@ -43,6 +46,8 @@ pub enum HeldFor {
     NoBase,
     /// The file declares blocks of another document.
     ForeignId,
+    /// A write of the file was cut or has not ended.
+    OpenWrite,
 }
 
 /// Whether another process still holds a database file.

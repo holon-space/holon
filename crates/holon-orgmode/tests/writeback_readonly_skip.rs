@@ -258,6 +258,16 @@ impl FileSystem for ReadOnlyWriteFs {
     async fn read_own_file(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
         self.inner.read_own_file(path).await
     }
+    async fn read_exchange_slot(
+        &self,
+        page: &std::path::Path,
+        recorded: Option<u64>,
+    ) -> std::io::Result<Option<holon_filesystem::fs_port::SlotText>> {
+        self.inner.read_exchange_slot(page, recorded).await
+    }
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+        self.inner.list_dir(dir)
+    }
     fn entry_at(
         &self,
         path: &Path,

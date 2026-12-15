@@ -403,7 +403,8 @@ impl BlockReader for CacheBlockReader {
             .cache
             .db_handle()
             .query(
-                "SELECT id, content_hash, document_id, read_only_blocks, base_hash FROM file",
+                "SELECT id, content_hash, document_id, read_only_blocks, base_hash, \
+                 exchange_inode FROM file",
                 std::collections::HashMap::new(),
             )
             .await
@@ -452,6 +453,18 @@ impl BlockReader for CacheBlockReader {
                 }
                 _ => Vec::new(),
             };
+            let exchange_inode = match row.get("exchange_inode") {
+                Some(holon_api::Value::String(s)) => Some(s.parse().map_err(|e| {
+                    anyhow::anyhow!(
+                        "[CacheBlockReader] file.exchange_inode of {id} is not an inode ({e}): \
+                         {s:?}"
+                    )
+                })?),
+                None | Some(holon_api::Value::Null) => None,
+                Some(other) => anyhow::bail!(
+                    "[CacheBlockReader] file.exchange_inode of {id} is not text: {other:?}"
+                ),
+            };
             out.push((
                 uri,
                 holon_filesystem::FileProjection {
@@ -462,6 +475,7 @@ impl BlockReader for CacheBlockReader {
                     },
                     document_id,
                     read_only_blocks,
+                    exchange_inode,
                 },
             ));
         }
@@ -519,7 +533,8 @@ impl BlockReader for CacheBlockReader {
         let mut statements = Vec::new();
         if let Some(document_id) = &document_id {
             statements.push((
-                "UPDATE file SET document_id = NULL, content_hash = '', base_hash = '' \
+                "UPDATE file SET document_id = NULL, content_hash = '', \
+                 base_hash = CASE WHEN exchange_inode IS NULL THEN '' ELSE base_hash END \
                  WHERE document_id = ? AND id <> ?"
                     .to_string(),
                 vec![document_id.as_str().into(), file_id.as_str().into()],
@@ -534,11 +549,13 @@ impl BlockReader for CacheBlockReader {
             // — and owns them TOGETHER, because a hash written without its
             // membership is the silent edits-accepted hole.
             "INSERT INTO file (id, name, parent_id, content_hash, document_id, \
-                 read_only_blocks, base_hash) VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 read_only_blocks, base_hash, exchange_inode) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET content_hash = excluded.content_hash, \
                  document_id = excluded.document_id, \
                  read_only_blocks = excluded.read_only_blocks, \
-                 base_hash = excluded.base_hash"
+                 base_hash = excluded.base_hash, \
+                 exchange_inode = excluded.exchange_inode"
                 .to_string(),
             vec![
                 file_id.as_str().into(),
@@ -548,6 +565,10 @@ impl BlockReader for CacheBlockReader {
                 document_id.into(),
                 members.into(),
                 projection.base_hash.as_str().into(),
+                projection
+                    .exchange_inode
+                    .map(|inode| inode.to_string())
+                    .into(),
             ],
         ));
         self.cache

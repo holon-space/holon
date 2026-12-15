@@ -92,6 +92,63 @@ impl Kind {
     }
 }
 
+/// The file that the `file` row names as the page an exchange took off its
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    Nothing,
+    /// The file now at the page's path.
+    ThePage,
+    /// The target of the `Kind`s that name a file outside the vault.
+    TheFileOutside,
+    /// The target of the `Kind`s that name a file in the vault.
+    TheFileInside,
+}
+
+impl Recorded {
+    pub const ALL: [Recorded; 4] = [
+        Recorded::ThePage,
+        Recorded::TheFileOutside,
+        Recorded::TheFileInside,
+        Recorded::Nothing,
+    ];
+
+    pub fn inode(self, ground: &Ground, page: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let file = match self {
+            Recorded::Nothing => return None,
+            Recorded::ThePage => page.to_path_buf(),
+            Recorded::TheFileOutside => ground.outside.join("notes.txt"),
+            Recorded::TheFileInside => ground.vault.join("inner/keep.txt"),
+        };
+        Some(std::fs::metadata(file).unwrap().ino())
+    }
+
+    /// A `kind` at the exchange slot is the recorded file under another name.
+    pub fn is_at_the_slot_as(self, kind: Kind) -> bool {
+        matches!(
+            (self, kind),
+            (Recorded::TheFileOutside, Kind::HardLinkToFile)
+                | (Recorded::TheFileInside, Kind::HardLinkInsideTheVault)
+        )
+    }
+}
+
+pub fn any_slot() -> impl Strategy<Value = (Kind, Recorded)> + Clone {
+    (
+        any_file_kind(),
+        proptest::sample::select(Recorded::ALL.to_vec()),
+    )
+}
+
+/// Each kind at the exchange slot beside each recorded file.
+pub fn each_slot() -> Vec<(Kind, Recorded)> {
+    Recorded::ALL
+        .into_iter()
+        .flat_map(|recorded| FILE_KINDS.map(|kind| (kind, recorded)))
+        .collect()
+}
+
 pub fn any_kind() -> impl Strategy<Value = Kind> + Clone {
     proptest::sample::select(KINDS.to_vec())
 }
@@ -232,6 +289,28 @@ impl Drop for Staged {
     fn drop(&mut self) {
         holon_filesystem::crash_injection::stop_planting_at_staging_names(&self.below);
     }
+}
+
+/// Mode, size, inode, link count, modification and change time.
+pub type Metadata = (u32, u64, u64, u64, (i64, i64), (i64, i64));
+
+/// The `Metadata` of each entry that is no folder: what a write through
+/// another name of a file would change.
+pub fn metadata_of(entries: &BTreeMap<PathBuf, Entry>) -> BTreeMap<PathBuf, Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    entries
+        .iter()
+        .filter(|(_, entry)| !matches!(entry, Entry::Folder))
+        .map(|(path, _)| {
+            let m = std::fs::symlink_metadata(path)
+                .unwrap_or_else(|e| panic!("metadata of {}: {e}", path.display()));
+            let times = ((m.mtime(), m.mtime_nsec()), (m.ctime(), m.ctime_nsec()));
+            (
+                path.clone(),
+                (m.mode(), m.size(), m.ino(), m.nlink(), times.0, times.1),
+            )
+        })
+        .collect()
 }
 
 /// The entry at `path`, a link not followed and a FIFO not opened.

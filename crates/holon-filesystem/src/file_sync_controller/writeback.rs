@@ -9,7 +9,6 @@
 //! `Behind` again, so the next `CatchUpWrite` writes it.
 
 use std::path::Path;
-use std::path::PathBuf;
 
 use anyhow::Result;
 use holon_api::EntityUri;
@@ -34,6 +33,8 @@ use crate::base_sidecar::BaseSidecars;
 use crate::writeback_net as wn;
 use crate::writeback_net::field;
 use crate::writeback_net::output;
+
+const BACK_AT_BASE: &str = "the file is back at its Base";
 
 /// A render of the store the next `CatchUpWrite` writes to `home` instead of
 /// rendering again.
@@ -97,7 +98,8 @@ impl FileSyncController {
 
     /// Records the text Holon holds for `canonical` as the `Base` of `doc`.
     /// A document the net has not seen yet also gets a disk read, which is
-    /// what makes a boot read every file once.
+    /// what makes a boot read every file once. So does a file that Holon holds
+    /// no text of: only a read by the net puts a hold where its exits are.
     pub(super) fn record_base(&mut self, doc: &EntityUri, canonical: &CanonicalPath) {
         let hash = hash_of(self.last_projection.get(canonical).map(String::as_str));
         let held = self.net_token(wn::BASE, doc, "authority");
@@ -127,7 +129,7 @@ impl FileSyncController {
         );
         self.net
             .write(wn::ON_DISK, subject, wn::content([("hash", &hash)]));
-        if held.is_none() {
+        if held.is_none() || hash == wn::ABSENT {
             let change = self.disk_generations.changed(subject);
             self.net.write(wn::DISK_CHANGED, subject, change);
         }
@@ -178,6 +180,39 @@ impl FileSyncController {
         }
     }
 
+    /// The open exchange that held the file at `home` ended, so the next read
+    /// decides anew whether it is held, also over the text the hold has seen.
+    pub(super) fn reread_if_held(&mut self, home: &CanonicalPath) {
+        let Some(doc) = self.net_owns(home) else {
+            return;
+        };
+        if self.net_token(wn::HELD, &doc, "seen").is_none() {
+            return;
+        }
+        let change = self.disk_generations.changed(doc.as_str());
+        self.net.write(wn::DISK_CHANGED, doc.as_str(), change);
+        self.net
+            .apply(|exec, now| {
+                exec.retract(wn::HELD, doc.as_str(), now)
+                    .map(|q| q.requests)
+            })
+            .expect("the Held token was just read");
+    }
+
+    /// The outputs of a hold exit that did not land: the file is read again.
+    /// Beside an open exchange it holds Holon's own text, which may be at its
+    /// Base, so the Base leaves with the hold.
+    fn exit_not_landed(&mut self, subject: &Subject, doc: &EntityUri, home: &Path) -> EffectResult {
+        let mut outputs = vec![self.disk_changed(subject)];
+        if self.open_exchanges.contains_key(&CanonicalPath::new(home)) {
+            let authority = self
+                .net_token(wn::BASE, doc, "authority")
+                .expect("a held document has a Base");
+            outputs.push(base(subject, wn::ABSENT, &authority));
+        }
+        EffectResult::Done(outputs)
+    }
+
     /// The net owns the file of the document homed at `canonical`.
     pub(super) fn net_owns(&self, canonical: &CanonicalPath) -> Option<EntityUri> {
         let doc = self.last_projection_doc.get(canonical)?;
@@ -221,12 +256,25 @@ impl FileSyncController {
     /// Runs the net's effects until it is quiescent, then brings the empty
     /// file conditions in step with the `Refused` place.
     pub async fn drive_writeback_net(&mut self) -> Result<()> {
+        self.run_net().await?;
+        if !self.in_initial_scan() && !self.holds_ended.is_empty() {
+            self.run_owed_moves().await;
+            self.run_net().await?;
+        }
+        self.persist_undone_deletions().await?;
+        self.reconcile_refused();
+        self.reconcile_stalls();
+        Ok(())
+    }
+
+    async fn run_net(&mut self) -> Result<()> {
         let stopped = |e| anyhow::anyhow!("the write-back net stopped: {e}");
         loop {
             let requests = self.net.step().map_err(stopped)?;
             if requests.is_empty() {
+                self.lift_refusals_back_at_base().await?;
                 if self.readable_again.is_empty() || self.in_initial_scan() {
-                    break;
+                    return Ok(());
                 }
                 self.apply_waiting_renames().await;
                 continue;
@@ -236,10 +284,75 @@ impl FileSyncController {
                 self.net.complete(&request, result).map_err(stopped)?;
             }
         }
-        self.persist_undone_deletions().await?;
-        self.reconcile_refused();
-        self.reconcile_stalls();
+    }
+
+    /// The refused bytes of a file are gone when it is back at its Base. If the
+    /// store holds that text too, neither a read nor a write follows that would
+    /// lift the refusal. A refused read's Base is the refused bytes, and a held
+    /// file still has its token. The poll comes here all the time, so the same
+    /// hashes get one look.
+    async fn lift_refusals_back_at_base(&mut self) -> Result<()> {
+        let refused: Vec<CanonicalPath> = self
+            .quarantined
+            .iter()
+            .filter(|(_, cause)| **cause == QuarantineCause::Refused)
+            .map(|(path, _)| path.clone())
+            .collect();
+        let mut looked = std::mem::take(&mut self.refused_at_rest);
+        for home in refused {
+            let Some(doc) = self.net_owns(&home) else {
+                continue;
+            };
+            let back = self.net.read(|exec| {
+                let tokens = exec.tokens();
+                let text = |place, of| {
+                    tokens
+                        .token(place, doc.as_str())
+                        .map(|t| field(t.record(), of).to_string())
+                };
+                tokens.token(wn::HELD, doc.as_str()).is_none()
+                    && tokens.token(wn::DISK_CHANGED, doc.as_str()).is_none()
+                    && text(wn::BASE, "authority").as_deref() != Some(wn::REFUSED_READ)
+                    && text(wn::ON_DISK, "hash") == text(wn::BASE, "hash")
+            });
+            if !back {
+                continue;
+            }
+            let input = [wn::ON_DISK, wn::BASE, wn::AUTHORITY]
+                .map(|place| self.net_token(place, &doc, "hash"));
+            let same = looked.remove(&home).as_ref() == Some(&input);
+            self.refused_at_rest.insert(home.clone(), input);
+            if same {
+                continue;
+            }
+            match self.store_holds_the_file(&doc, &home).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        file = %home.as_path_buf().display(),
+                        error = %format!("{e:#}"),
+                        "[FileSyncController] a refused file stays refused",
+                    );
+                    continue;
+                }
+            }
+            self.refused_at_rest.remove(&home);
+            self.lift_quarantine(home.as_path_buf(), BACK_AT_BASE)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Whether the store's text of the page `doc` is the text in its file at
+    /// `home`. The `OnDisk` token does not tell: it can be older than the file.
+    async fn store_holds_the_file(&self, doc: &EntityUri, home: &CanonicalPath) -> Result<bool> {
+        let path = home.as_path_buf();
+        let Some(disk) = self.read_if_present(path).await? else {
+            return Ok(false);
+        };
+        let rendered = self.render_file_by_doc_id(doc, path).await?;
+        Ok(self.keep_copies(path, home, rendered, &disk)? == disk)
     }
 
     /// The failure of `doc`'s catch-up on its current input as an error:
@@ -289,10 +402,7 @@ impl FileSyncController {
                     .await
             }
             wn::REWRITE_FROM_STORE => self.rewrite_from_store(&request.subject, &doc).await,
-            wn::DISCARD_FILE_EDIT => {
-                self.exit_hold_effect(&request.subject, &doc, super::HoldExit::DiscardFileEdit)
-                    .await
-            }
+            wn::DISCARD_FILE_EDIT => self.discard_effect(&request.subject, &doc).await,
             wn::KEEP_FILE_COPY => {
                 self.exit_hold_effect(&request.subject, &doc, super::HoldExit::KeepCopy)
                     .await
@@ -335,6 +445,7 @@ impl FileSyncController {
             Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
         };
         let path = home.as_path_buf().clone();
+        self.end_exchange_at_a_read(&path).await;
         let outcome = self.on_file_changed_unpersisted(&path).await;
         let result = match &outcome {
             Ok(IngestOutcome::Ingested) => {
@@ -493,13 +604,10 @@ impl FileSyncController {
         }
         let sanctioned = self.pending_removals.get(doc).cloned().unwrap_or_default();
         match self.quarantined.get(&canonical).copied() {
-            // The refused bytes are gone: the file is back at its Base, which
-            // the store already holds.
+            // The refused bytes are gone: the file is back at its Base. A
+            // change made in Holon since is what this writes.
             Some(QuarantineCause::Refused) if at_home && disk == base_hash => {
-                if let Err(e) = self
-                    .lift_quarantine(&path, "the file is back at its Base")
-                    .await
-                {
+                if let Err(e) = self.lift_quarantine(&path, BACK_AT_BASE).await {
                     return EffectResult::Failed(Cause::definite(format!("{e:#}")));
                 }
             }
@@ -556,7 +664,11 @@ impl FileSyncController {
                 self.disclose_stall(doc, &path, &cause);
                 EffectResult::Failed(Cause::retryable(cause))
             }
-            Ok(ProjectionWrite::SkippedReadOnly | ProjectionWrite::SwapRefused) => {
+            Ok(
+                ProjectionWrite::SkippedReadOnly
+                | ProjectionWrite::SwapRefused
+                | ProjectionWrite::Held,
+            ) => {
                 self.owed.remove(doc);
                 unchanged()
             }
@@ -710,7 +822,11 @@ impl FileSyncController {
         ])
     }
 
-    fn disclose_stall(&mut self, doc: &EntityUri, path: &Path, cause: &str) {
+    pub(super) fn disclose_stall(&mut self, doc: &EntityUri, path: &Path, cause: &str) {
+        let shown = (path.to_path_buf(), cause.to_string());
+        if self.stall_disclosed.get(doc) == Some(&shown) {
+            return;
+        }
         warn!(path = %path.display(), "[FileSyncController] write-back not landed: {cause}");
         let Some(disclosure) = &self.writeback_disclosure else {
             return;
@@ -719,12 +835,26 @@ impl FileSyncController {
             disclosure.writeback_resumed(old);
         }
         disclosure.writeback_stalled(path, cause);
+        self.stall_disclosed.insert(doc.clone(), shown);
+    }
+
+    /// The open write that stalled `path` ended. A catch-up that still fails
+    /// discloses its own cause at its next try.
+    pub(super) fn lift_stall(&mut self, path: &Path) {
+        let shown = self.stall_disclosed.len();
         self.stall_disclosed
-            .insert(doc.clone(), (path.to_path_buf(), cause.to_string()));
+            .retain(|_, (stalled, _)| stalled != path);
+        if let (true, Some(disclosure)) = (
+            self.stall_disclosed.len() < shown,
+            &self.writeback_disclosure,
+        ) {
+            disclosure.writeback_resumed(path);
+        }
     }
 
     /// A stall whose catch-up no longer carries a retryable mark landed or
-    /// was superseded, so its condition is lifted.
+    /// was superseded, so its condition is lifted, unless a save of the user
+    /// still waits at the exchange temp path.
     fn reconcile_stalls(&mut self) {
         let failing: Vec<String> = self.net.read(|exec| {
             exec.marks()
@@ -734,9 +864,12 @@ impl FileSyncController {
         });
         let over: Vec<EntityUri> = self
             .stall_disclosed
-            .keys()
-            .filter(|doc| !failing.iter().any(|f| f == doc.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(doc, (path, _))| {
+                !failing.iter().any(|f| f == doc.as_str())
+                    && !self.slot_in_use(&CanonicalPath::new(path))
+            })
+            .map(|(doc, _)| doc.clone())
             .collect();
         for doc in over {
             let (path, _) = self.stall_disclosed.remove(&doc).expect("listed above");
@@ -866,6 +999,23 @@ impl FileSyncController {
         }
     }
 
+    /// "Discard my file edit". The file of a page that the store does not hold
+    /// has the only copy of its text, so it stays held.
+    /// The read that follows says so in the notice.
+    async fn discard_effect(&mut self, subject: &Subject, doc: &EntityUri) -> EffectResult {
+        match self.block_reader.get_block_authoritative(doc).await {
+            Ok(Some(_)) => {
+                self.exit_hold_effect(subject, doc, super::HoldExit::DiscardFileEdit)
+                    .await
+            }
+            Ok(None) => {
+                let home = self.doc_home.get(doc).expect("a held document has a file");
+                self.exit_not_landed(subject, doc, &home.as_path_buf().clone())
+            }
+            Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+        }
+    }
+
     async fn exit_hold_effect(
         &mut self,
         subject: &Subject,
@@ -882,6 +1032,22 @@ impl FileSyncController {
                 let authority = self
                     .net_token(wn::AUTHORITY, doc, "hash")
                     .expect("a held document has an Authority");
+                if self.last_projection[&CanonicalPath::new(&home)]
+                    .trim()
+                    .is_empty()
+                {
+                    match self.block_reader.get_block_authoritative(doc).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let path = super::VaultPath::inside(&self.root_dir, home)
+                                .expect("a document's home lies inside the vault");
+                            return self
+                                .remove_deleted_page_file(subject, doc, &path, &hash, &authority)
+                                .await;
+                        }
+                        Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+                    }
+                }
                 EffectResult::Done(vec![
                     base(subject, &hash, &authority),
                     on_disk(subject, &hash),
@@ -897,7 +1063,7 @@ impl FileSyncController {
                         holon_conditions::HeldFor::NoBase,
                     );
                 }
-                EffectResult::Done(vec![self.disk_changed(subject)])
+                self.exit_not_landed(subject, doc, &home)
             }
         }
     }
@@ -919,7 +1085,7 @@ impl FileSyncController {
                 );
             }
         }
-        EffectResult::Done(vec![self.disk_changed(subject)])
+        self.exit_not_landed(subject, doc, &home)
     }
 
     /// Writes the store's render of `doc` over its file; the hash written.
@@ -928,22 +1094,33 @@ impl FileSyncController {
             .doc_id_to_path(doc, PathIntent::WriteOwnFile)
             .await?
             .ok_or_else(|| anyhow::anyhow!("{doc} names no file to rewrite"))?;
-        let path: PathBuf = vault_path.as_path().to_path_buf();
-        let canonical = CanonicalPath::new(&path);
-        let basis = read_basis(&self.fs, &path).await?;
-        let rendered = self.render_file_by_doc_id(doc, &path).await?;
+        let basis = read_basis(&self.fs, vault_path.as_path()).await?;
+        self.write_render(doc, &vault_path, &basis).await
+    }
+
+    /// Writes the store's render of `doc` over the file at `vault_path` while
+    /// it still holds `basis`; the hash written.
+    pub(super) async fn write_render(
+        &mut self,
+        doc: &EntityUri,
+        vault_path: &super::VaultPath,
+        basis: &super::StampedRead,
+    ) -> Result<String> {
+        let path = vault_path.as_path();
+        let canonical = CanonicalPath::new(path);
+        let rendered = self.render_file_by_doc_id(doc, path).await?;
         let rendered = self.keep_copies(
-            &path,
+            path,
             &canonical,
             rendered,
             basis.content.as_deref().unwrap_or(""),
         )?;
         match self
-            .write_back_or_skip_readonly(doc, &vault_path, &basis, &rendered, true)
+            .write_page_file(doc, vault_path, basis, &rendered, true)
             .await?
         {
             ProjectionWrite::Written => {
-                self.run_post_write_hook(&path);
+                self.run_post_write_hook(path);
                 self.owed.remove(doc);
                 let hash = BaseSidecars::hash(&rendered);
                 self.last_projection.insert(canonical, rendered);

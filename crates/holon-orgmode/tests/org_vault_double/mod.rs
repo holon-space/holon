@@ -8,6 +8,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use holon_api::block::Block;
@@ -33,12 +36,17 @@ pub type Children = Arc<Mutex<HashMap<EntityUri, Vec<EntityUri>>>>;
 /// keeps it across a restart.
 pub type Rows = Arc<Mutex<HashMap<EntityUri, holon_filesystem::FileProjection>>>;
 
+/// The ingest refusals the `file` rows hold, kept across a restart as `Rows`.
+pub type Refusals = Arc<Mutex<HashMap<EntityUri, holon_filesystem::sync_ports::IngestRefusal>>>;
+
 /// Applies creates, updates AND deletes. The delete leg is the point: it is the
 /// operation a 0-byte parse emits for every block of the document.
 #[derive(Clone, Default)]
 struct ApplyingOrdering {
     store: Store,
     children: Children,
+    refuses_ingests: Arc<AtomicBool>,
+    refuses_after_the_page: Arc<AtomicBool>,
 }
 
 fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
@@ -108,6 +116,10 @@ impl BlockOrdering for ApplyingOrdering {
         properties: &HashMap<String, holon_api::Value>,
         edges: &holon_api::BlockEdges,
     ) -> OrderingResult<bool> {
+        self.takes_ingests()?;
+        if !self.store.lock().unwrap().contains_key(id) {
+            self.takes_after_the_page()?;
+        }
         let mut block = Block::new_text(
             id.clone(),
             parent_id.clone(),
@@ -127,6 +139,8 @@ impl BlockOrdering for ApplyingOrdering {
         Ok(false)
     }
     async fn update_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.takes_ingests()?;
+        self.takes_after_the_page()?;
         let id = params_id(&params);
         let mut store = self.store.lock().unwrap();
         if let Some(existing) = store.get_mut(&id) {
@@ -137,6 +151,8 @@ impl BlockOrdering for ApplyingOrdering {
         Ok(())
     }
     async fn delete_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.takes_ingests()?;
+        self.takes_after_the_page()?;
         let removed = self.store.lock().unwrap().remove(&params_id(&params));
         if let Some(old) = removed {
             self.unlink(&old);
@@ -146,6 +162,20 @@ impl BlockOrdering for ApplyingOrdering {
 }
 
 impl ApplyingOrdering {
+    fn takes_ingests(&self) -> OrderingResult<()> {
+        match self.refuses_ingests.load(Ordering::SeqCst) {
+            true => Err("[double] the store refuses the write".into()),
+            false => Ok(()),
+        }
+    }
+
+    fn takes_after_the_page(&self) -> OrderingResult<()> {
+        match self.refuses_after_the_page.load(Ordering::SeqCst) {
+            true => Err("[double] the store refuses the write after the page".into()),
+            false => Ok(()),
+        }
+    }
+
     fn unlink(&self, block: &Block) {
         if let Some(siblings) = self.children.lock().unwrap().get_mut(&block.parent_id) {
             siblings.retain(|id| *id != block.id);
@@ -153,7 +183,21 @@ impl ApplyingOrdering {
     }
 }
 
-struct StoreReader(Store, Children, Rows);
+struct StoreReader(Store, Children, Rows, Refusals, Arc<AtomicBool>);
+
+impl StoreReader {
+    /// Fails while [`Vault::keeps_records`] is set.
+    fn clears_record_of(
+        &self,
+        row: Option<&holon_filesystem::FileProjection>,
+    ) -> anyhow::Result<()> {
+        let recorded = row.is_some_and(|row| row.exchange_inode.is_some());
+        match recorded && self.4.load(Ordering::SeqCst) {
+            true => anyhow::bail!("[double] the store does not clear the record"),
+            false => Ok(()),
+        }
+    }
+}
 
 #[async_trait]
 impl BlockReader for StoreReader {
@@ -185,7 +229,17 @@ impl BlockReader for StoreReader {
         Ok(self.0.lock().unwrap().get(id).cloned())
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
-        Ok(Vec::new())
+        let pages: Vec<EntityUri> = {
+            let store = self.0.lock().unwrap();
+            let pages = store.values().filter(|b| b.is_page());
+            pages.map(|b| b.id.clone()).collect()
+        };
+        let mut docs = Vec::new();
+        for page in pages {
+            let blocks = self.get_blocks(&page).await?;
+            docs.push((page, blocks));
+        }
+        Ok(docs)
     }
     async fn load_file_projections(
         &self,
@@ -206,6 +260,9 @@ impl BlockReader for StoreReader {
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
         let mut rows = self.2.lock().unwrap();
+        if projection.exchange_inode.is_none() {
+            self.clears_record_of(rows.get(file))?;
+        }
         projection.take_page_from(rows.values_mut());
         rows.insert(file.clone(), projection.clone());
         Ok(())
@@ -217,11 +274,32 @@ impl BlockReader for StoreReader {
         base_hash: &str,
     ) -> anyhow::Result<()> {
         let mut rows = self.2.lock().unwrap();
+        self.clears_record_of(rows.get(file))?;
         let row = rows
             .get_mut(file)
             .ok_or_else(|| anyhow::anyhow!("no file row {file}"))?;
         row.content_hash = hash.to_string();
         row.base_hash = base_hash.to_string();
+        row.exchange_inode = None;
+        Ok(())
+    }
+    async fn load_ingest_refusals(
+        &self,
+    ) -> anyhow::Result<Vec<(EntityUri, holon_filesystem::sync_ports::IngestRefusal)>> {
+        Ok(self.3.lock().unwrap().clone().into_iter().collect())
+    }
+    async fn record_ingest_refusal(
+        &self,
+        file: &EntityUri,
+        _: &str,
+        _: &str,
+        refusal: &holon_filesystem::sync_ports::IngestRefusal,
+    ) -> anyhow::Result<()> {
+        self.3.lock().unwrap().insert(file.clone(), refusal.clone());
+        Ok(())
+    }
+    async fn clear_ingest_refusal(&self, file: &EntityUri) -> anyhow::Result<()> {
+        self.3.lock().unwrap().remove(file);
         Ok(())
     }
 }
@@ -298,7 +376,12 @@ pub fn full_content() -> String {
 /// Records the disclosure seam's calls, so a test asserts on the signal the
 /// frontend's banner is built from rather than on a log line.
 #[derive(Default)]
-pub struct Disclosures(Mutex<Vec<String>>, Mutex<Vec<String>>);
+pub struct Disclosures(
+    Mutex<Vec<String>>,
+    Mutex<Vec<String>>,
+    Mutex<Option<(std::path::PathBuf, String)>>,
+    AtomicUsize,
+);
 
 impl Disclosures {
     pub fn calls(&self) -> Vec<String> {
@@ -308,6 +391,17 @@ impl Disclosures {
     /// Each ambiguous-crash-write condition as `<path>: <block ids>`.
     pub fn ambiguous(&self) -> Vec<String> {
         self.1.lock().unwrap().clone()
+    }
+
+    /// How many renders of a file left no stored value out.
+    pub fn faithful_renders(&self) -> usize {
+        self.3.load(Ordering::SeqCst)
+    }
+
+    /// When the refusal of `path` ends next, an outside save puts `text` into
+    /// it.
+    pub fn save_at_recovery(&self, path: &std::path::Path, text: &str) {
+        *self.2.lock().unwrap() = Some((path.to_path_buf(), text.to_string()));
     }
 }
 
@@ -325,7 +419,12 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("stalled {}: {detail}", path.display()));
     }
-    fn writeback_resumed(&self, _: &std::path::Path) {}
+    fn writeback_resumed(&self, path: &std::path::Path) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("resumed {}", path.display()));
+    }
     fn ingest_refused(&self, path: &std::path::Path, _: &str, reason: &str) {
         self.0
             .lock()
@@ -337,6 +436,10 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .lock()
             .unwrap()
             .push(format!("recovered {}", path.display()));
+        let mut save = self.2.lock().unwrap();
+        if let Some((_, text)) = save.take_if(|(file, _)| file == path) {
+            std::fs::write(path, text).unwrap();
+        }
     }
     fn vault_file_emptied(&self, path: &std::path::Path, _: &str) {
         self.0
@@ -385,7 +488,9 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
             .unwrap()
             .push(format!("lossy {}: {detail}", path.display()));
     }
-    fn writeback_faithful(&self, _: &std::path::Path) {}
+    fn writeback_faithful(&self, _: &std::path::Path) {
+        self.3.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn block_in_two_files(
         &self,
@@ -463,10 +568,20 @@ pub struct Vault {
     pub store: Store,
     pub children: Children,
     pub rows: Rows,
+    refusals: Refusals,
     pub docs: PageStore,
     pub path: std::path::PathBuf,
     pub disclosures: Arc<Disclosures>,
     pub net: holon_net_shell::Shell,
+    /// The store refuses each write of a controller from
+    /// [`restart_over`](Self::restart_over) and stays as it is.
+    pub refuses_ingests: Arc<AtomicBool>,
+    /// As `refuses_ingests`, but the store takes the page block, which each
+    /// ingest names first.
+    pub refuses_after_the_page: Arc<AtomicBool>,
+    /// While it is set, the store fails each write that would clear the
+    /// exchange record of a `file` row.
+    pub keeps_records: Arc<AtomicBool>,
     _tmp: tempfile::TempDir,
 }
 
@@ -529,6 +644,8 @@ impl Vault {
         let ordering = ApplyingOrdering {
             store: self.store.clone(),
             children: self.children.clone(),
+            refuses_ingests: self.refuses_ingests.clone(),
+            refuses_after_the_page: self.refuses_after_the_page.clone(),
         };
         let root = self
             .path
@@ -540,6 +657,8 @@ impl Vault {
             &self.docs,
             ordering,
             self.rows.clone(),
+            self.refusals.clone(),
+            self.keeps_records.clone(),
             self.disclosures.clone(),
             fs,
         )
@@ -562,22 +681,28 @@ pub fn vault() -> Vault {
     let mut page = Block::new_text(uri.clone(), EntityUri::no_parent(), "Notes");
     page.set_page(true);
     let docs = PageStore::default();
-    docs.by_id.lock().unwrap().insert(uri, page);
+    docs.by_id.lock().unwrap().insert(uri.clone(), page.clone());
 
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let path = root.join("Notes.org");
     std::fs::write(&path, full_content()).unwrap();
-    let (controller, store, children, rows, disclosures, net) = parts_at(root, &docs);
+    let (controller, store, children, rows, refusals, keeps_records, disclosures, net) =
+        parts_at(root, &docs);
+    store.lock().unwrap().insert(uri, page);
     Vault {
         controller,
         store,
         children,
         rows,
+        refusals,
         docs,
         path,
         disclosures,
         net,
+        refuses_ingests: Arc::default(),
+        refuses_after_the_page: Arc::default(),
+        keeps_records,
         _tmp: tmp,
     }
 }
@@ -592,7 +717,7 @@ pub fn controller_at(
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
-    let (controller, store, _, _, disclosures, net) = parts_at(root, docs);
+    let (controller, store, _, _, _, _, disclosures, net) = parts_at(root, docs);
     (controller, store, disclosures, net)
 }
 
@@ -604,6 +729,8 @@ fn parts_at(
     Store,
     Children,
     Rows,
+    Refusals,
+    Arc<AtomicBool>,
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
@@ -611,16 +738,29 @@ fn parts_at(
     let store = ordering.store.clone();
     let children = ordering.children.clone();
     let rows = Rows::default();
+    let refusals = Refusals::default();
+    let keeps_records = Arc::<AtomicBool>::default();
     let disclosures = Arc::new(Disclosures::default());
     let (controller, net) = controller_over(
         root,
         docs,
         ordering,
         rows.clone(),
+        refusals.clone(),
+        keeps_records.clone(),
         disclosures.clone(),
         Arc::new(RealFileSystem),
     );
-    (controller, store, children, rows, disclosures, net)
+    (
+        controller,
+        store,
+        children,
+        rows,
+        refusals,
+        keeps_records,
+        disclosures,
+        net,
+    )
 }
 
 fn controller_over(
@@ -628,6 +768,8 @@ fn controller_over(
     docs: &PageStore,
     ordering: ApplyingOrdering,
     rows: Rows,
+    refusals: Refusals,
+    keeps_records: Arc<AtomicBool>,
     disclosures: Arc<Disclosures>,
     fs: Arc<dyn FileSystem>,
 ) -> (holon_filesystem::FileSyncController, holon_net_shell::Shell) {
@@ -638,6 +780,8 @@ fn controller_over(
             ordering.store.clone(),
             ordering.children.clone(),
             rows,
+            refusals,
+            keeps_records,
         )),
         Arc::new(docs.clone()),
         root,

@@ -62,11 +62,15 @@ impl FileStamp {
     }
 
     fn of_metadata(meta: &std::fs::Metadata) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        let inode = Some(std::os::unix::fs::MetadataExt::ino(meta));
-        #[cfg(not(unix))]
-        let inode = None;
-        Ok(Self::present(inode, meta.len(), meta.modified()?))
+        Ok(Self::present(inode_of(meta), meta.len(), meta.modified()?))
+    }
+
+    /// The inode of the file that was read, where the platform has one.
+    pub(crate) fn inode(&self) -> Option<u64> {
+        match self.0 {
+            Basis::Absent => None,
+            Basis::Present { inode, .. } => inode,
+        }
     }
 
     /// The stamp of whatever `path` is now.
@@ -77,6 +81,13 @@ impl FileStamp {
             Err(e) => Err(e),
         }
     }
+}
+
+fn inode_of(meta: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::MetadataExt::ino(meta));
+    #[cfg(not(unix))]
+    return None;
 }
 
 /// A file's text and the stamp of the file it came from. `content` is `None`
@@ -94,6 +105,26 @@ pub enum WriteBack {
     Written,
     /// The file no longer matched the stamp; nothing was written.
     Changed,
+}
+
+/// What [`FileSystem::read_exchange_slot`] found.
+#[derive(Debug, Clone)]
+pub struct SlotText {
+    pub text: String,
+    /// Whether it is the file that the exchange took off the page, not a save
+    /// by rename or a file of another program.
+    pub is_recorded: bool,
+}
+
+/// What the caller of [`FileSystem::write_swapping`] knows to be at
+/// [`swap_temp_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotBefore {
+    /// Nothing. A file that is there after all stays, and nothing is written:
+    /// the error has `ErrorKind::AlreadyExists`.
+    Empty,
+    /// The save that this exchange puts back.
+    Save,
 }
 
 /// "Where the bytes live" — see ADR 0011.
@@ -138,13 +169,22 @@ pub trait FileSystem: Send + Sync {
     /// absent and nothing was written.
     ///
     /// The returned text stays at [`swap_temp_path`] until the caller removes
-    /// it, so a crash before the caller acts on it loses no save. A text
-    /// already there is replaced only by the exchange's own staging, and
-    /// kept when the exchange fails.
+    /// it, so a crash before the caller acts on it loses no save. `slot` says
+    /// what the caller knows to be there now: no file that it does not know of
+    /// is replaced, and a save stays there when the exchange fails.
+    ///
+    /// The text comes only from the file the exchange took off `path`, or from
+    /// a file with one name. Any other file there is an error
+    /// ([`is_slot_refused`]): `path` holds `contents`, and the file stays.
     ///
     /// Errs with `ErrorKind::Unsupported` where the OS or the file system has
     /// no exchange; the caller then does not write the file at all.
-    async fn write_swapping(&self, path: &Path, _: &[u8]) -> std::io::Result<Option<String>> {
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        _: &[u8],
+        _: SlotBefore,
+    ) -> std::io::Result<Option<String>> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!(
@@ -194,9 +234,21 @@ pub trait FileSystem: Send + Sync {
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()>;
     /// What `path` is, a link not followed; `None` when nothing is there.
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>>;
+    /// The paths of the entries of the folder `dir`, in no order.
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>>;
     /// The text of the file Holon left at `path`, `None` when nothing is
     /// there; see [`read_own_file_blocking`].
     async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>>;
+    /// The text a [`write_swapping`](Self::write_swapping) of `page` left at
+    /// [`swap_temp_path`], `None` when nothing is there. Read as
+    /// [`read_own_file`](Self::read_own_file) reads, but a file with a second
+    /// name is read too when its inode is `recorded`, that of the page before
+    /// the exchange: the page of a user may have a second name.
+    async fn read_exchange_slot(
+        &self,
+        page: &Path,
+        recorded: Option<u64>,
+    ) -> std::io::Result<Option<SlotText>>;
     /// Make the one folder `path` in a parent that exists. Anything already
     /// at `path`, a link too, is an `AlreadyExists` error and is not followed.
     fn create_dir(&self, path: &Path) -> std::io::Result<()>;
@@ -316,10 +368,11 @@ impl FileSystem for RealFileSystem {
         &self,
         path: &Path,
         contents: &[u8],
+        slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
         let path = path.to_path_buf();
         let contents = contents.to_vec();
-        tokio::task::spawn_blocking(move || swap_via_temp(&path, &contents))
+        tokio::task::spawn_blocking(move || swap_via_temp(&path, &contents, slot))
             .await
             .map_err(|e| std::io::Error::other(format!("write join error: {e}")))?
     }
@@ -390,12 +443,34 @@ impl FileSystem for RealFileSystem {
             .map_err(|e| std::io::Error::other(format!("read join error: {e}")))?
     }
 
+    async fn read_exchange_slot(
+        &self,
+        page: &Path,
+        recorded: Option<u64>,
+    ) -> std::io::Result<Option<SlotText>> {
+        let slot = swap_temp_path(page)?;
+        tokio::task::spawn_blocking(move || {
+            let mut is_recorded = false;
+            let text = read_entry(&slot, |meta| {
+                is_recorded = recorded.is_some() && inode_of(meta) == recorded;
+                is_recorded
+            })?;
+            Ok(text.map(|text| SlotText { text, is_recorded }))
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("read join error: {e}")))?
+    }
+
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => Ok(Some(EntryKind::of(meta.file_type()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(at_path("looking at", path, e)),
         }
+    }
+
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect()
     }
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
@@ -441,9 +516,8 @@ pub fn atomic_temp_path(path: &Path) -> std::io::Result<PathBuf> {
 
 /// The temp path of the exchange that writes `path`. One per file, so the boot
 /// finds what a crash left there: the controller writes a file once at a
-/// time. Its pid field is 0, which no user process has. Holon only renames
-/// onto it and reads it with [`read_own_file_blocking`]: anyone may put a
-/// file there.
+/// time. Its pid field is 0, which no user process has. Anyone may put a file
+/// there, so it is read only with [`FileSystem::read_exchange_slot`].
 pub fn swap_temp_path(path: &Path) -> std::io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -640,11 +714,25 @@ fn replace_via_temp(
 
 /// [`FileSystem::write_swapping`] on the real file system. Once the exchange
 /// happened the temp path holds the user's text, which stays there for the
-/// caller. A temp file a swap back finds holds the save it puts back, so the
-/// staging replaces it in one rename and a failed exchange keeps it.
-fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>> {
+/// caller. A swap back replaces the save at the temp path in one rename, and a
+/// failed exchange keeps it.
+///
+/// `page` stays open to the end, so no new file can get its inode; it only
+/// names the file. The text comes from the temp path, as a save in place may
+/// land up to the exchange.
+fn swap_via_temp(
+    path: &Path,
+    contents: &[u8],
+    slot: SlotBefore,
+) -> std::io::Result<Option<String>> {
     let temp = swap_temp_path(path)?;
-    let held = temp.exists();
+    let page = open_entry(path)?;
+    if let Opened::Other(found @ (EntryKind::Folder | EntryKind::Special)) = page {
+        return Err(std::io::Error::other(format!(
+            "Holon did not write {}: it is no file but a {found:?}",
+            path.display()
+        )));
+    }
     let (staged, file) =
         create_staged(path).map_err(|e| at_path("staging the exchange for", path, e))?;
     let stage = |mut file: std::fs::File| -> std::io::Result<()> {
@@ -653,14 +741,23 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
             file.set_permissions(meta.permissions())?;
         }
         drop(file);
-        std::fs::rename(&staged, &temp)
+        match slot {
+            SlotBefore::Save => std::fs::rename(&staged, &temp),
+            SlotBefore::Empty => rename2(&staged, &temp, Rename::NoReplace)
+                .map_err(|e| at_path("putting the text to write at", &temp, e)),
+        }
     };
     stage(file).map_err(|e| drop_staged(&staged, at_path("staging the exchange for", path, e)))?;
+    #[cfg(feature = "crash-injection")]
+    crate::crash_injection::exchange_reached(
+        crate::crash_injection::ExchangeMoment::BeforeTheExchange,
+        path,
+    );
     let exchanged = rename2(&temp, path, Rename::Exchange)
         .map_err(|e| refused_or_at(e, "an atomic exchange", "atomically exchanging", path));
     if let Err(e) = exchanged {
-        let e = match held {
-            true => std::io::Error::new(
+        let e = match slot {
+            SlotBefore::Save => std::io::Error::new(
                 e.kind(),
                 format!(
                     "{e}; the text Holon was putting back stays at {}",
@@ -668,7 +765,7 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
                 ),
             ),
             // The temp file holds only our own render.
-            false => drop_staged(&temp, e),
+            SlotBefore::Empty => drop_staged(&temp, e),
         };
         return match e.kind() {
             std::io::ErrorKind::NotFound if !path.exists() => Ok(None),
@@ -676,18 +773,62 @@ fn swap_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<Option<String>
         };
     }
     record_durability_event(DurabilityEvent::Replaced(path.to_path_buf()));
-    let swapped_out = std::fs::read_to_string(&temp).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!(
-                "{} was replaced, and the text it held is kept at {}, which Holon cannot \
-                 read: {e}",
-                path.display(),
-                temp.display()
-            ),
+    #[cfg(feature = "crash-injection")]
+    crate::crash_injection::exchange_reached(
+        crate::crash_injection::ExchangeMoment::BeforeTheRead,
+        path,
+    );
+    let swapped_out = match &page {
+        // shortcut: a page that is a link is read through it, until a shared
+        // page must be a real file.
+        Opened::Other(_) => std::fs::read_to_string(&temp).map(Some),
+        Opened::File(_, page) => read_entry(&temp, |slot| is_same_file(page, slot)),
+        Opened::Nothing => read_entry(&temp, |_| false),
+    };
+    let refused = |why: std::io::Error| {
+        std::io::Error::other(SlotRefused {
+            page: path.to_path_buf(),
+            slot: temp.clone(),
+            why,
+        })
+    };
+    match swapped_out {
+        Ok(Some(text)) => Ok(Some(text)),
+        Ok(None) => Err(refused(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "nothing is there",
+        ))),
+        Err(e) => Err(refused(e)),
+    }
+}
+
+/// The exchange put Holon's text at `page`, and Holon takes no text from what
+/// is at `slot` now.
+#[derive(Debug)]
+struct SlotRefused {
+    page: PathBuf,
+    slot: PathBuf,
+    why: std::io::Error,
+}
+
+impl std::fmt::Display for SlotRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was replaced, and the text it held is kept at {}, which Holon cannot read: {}",
+            self.page.display(),
+            self.slot.display(),
+            self.why
         )
-    })?;
-    Ok(Some(swapped_out))
+    }
+}
+
+impl std::error::Error for SlotRefused {}
+
+/// Whether `e` is of a [`FileSystem::write_swapping`] that put its text at the
+/// path and then could not take the old text from the temp path.
+pub fn is_slot_refused(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<SlotRefused>())
 }
 
 /// [`FileSystem::write_new`] on the real file system.
@@ -746,15 +887,15 @@ fn create_staged(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     ))
 }
 
-/// The text of the file Holon left at `path`, `None` when nothing is there.
-/// The open follows no link and waits on no FIFO; what it opened is read
-/// only when it is a regular file with no second name, else the error names
-/// `path`. A check by path before the read would race, and a hard link to a
-/// file outside the vault passes it.
-///
-/// On Windows the open does not follow a link either; a hard link is not
-/// seen there, as std has no stable link count on that platform.
-pub fn read_own_file_blocking(path: &Path) -> std::io::Result<Option<String>> {
+/// What [`open_entry`] found.
+enum Opened {
+    Nothing,
+    File(std::fs::File, std::fs::Metadata),
+    Other(EntryKind),
+}
+
+/// Open what is at `path`, following no link and waiting on no FIFO.
+fn open_entry(path: &Path) -> std::io::Result<Opened> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -767,28 +908,46 @@ pub fn read_own_file_blocking(path: &Path) -> std::io::Result<Option<String>> {
         &mut options,
         0x0020_0000, // FILE_FLAG_OPEN_REPARSE_POINT
     );
-    let mut file = match options.open(path) {
+    let file = match options.open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::Nothing),
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(crate::state_dir::not_real(
-                path,
-                EntryKind::Link,
-                EntryKind::File,
-            ));
+            return Ok(Opened::Other(EntryKind::Link));
         }
-        Err(e) => return Err(at_path("opening Holon's own file", path, e)),
+        Err(e) => return Err(at_path("opening", path, e)),
     };
     let meta = file
         .metadata()
-        .map_err(|e| at_path("looking at Holon's own file", path, e))?;
-    let found = EntryKind::of(meta.file_type());
-    if found != EntryKind::File {
-        return Err(crate::state_dir::not_real(path, found, EntryKind::File));
-    }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        .map_err(|e| at_path("looking at", path, e))?;
+    Ok(match EntryKind::of(meta.file_type()) {
+        EntryKind::File => Opened::File(file, meta),
+        found => Opened::Other(found),
+    })
+}
+
+/// The text of the file Holon left at `path`, `None` when nothing is there:
+/// [`read_entry`] with no other file that may have a second name.
+pub fn read_own_file_blocking(path: &Path) -> std::io::Result<Option<String>> {
+    read_entry(path, |_| false)
+}
+
+/// The text of the file at `path`, `None` when nothing is there. What
+/// [`open_entry`] opened is read only when it is a regular file that has no
+/// second name or is `known`, else the error names `path`. The check is on
+/// the opened file, as a check by path before the read would race.
+fn read_entry(
+    path: &Path,
+    known: impl FnOnce(&std::fs::Metadata) -> bool,
+) -> std::io::Result<Option<String>> {
+    let (mut file, meta) = match open_entry(path)? {
+        Opened::Nothing => return Ok(None),
+        Opened::File(file, meta) => (file, meta),
+        Opened::Other(found) => {
+            return Err(crate::state_dir::not_real(path, found, EntryKind::File));
+        }
+    };
+    if !known(&meta) && has_second_name(&meta) {
         return Err(crate::state_dir::not_real(
             path,
             EntryKind::HardLink,
@@ -796,9 +955,27 @@ pub fn read_own_file_blocking(path: &Path) -> std::io::Result<Option<String>> {
         ));
     }
     let mut text = String::new();
-    std::io::Read::read_to_string(&mut file, &mut text)
-        .map_err(|e| at_path("reading Holon's own file", path, e))?;
+    std::io::Read::read_to_string(&mut file, &mut text).map_err(|e| at_path("reading", path, e))?;
     Ok(Some(text))
+}
+
+#[cfg(unix)]
+fn has_second_name(meta: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) != 1
+}
+#[cfg(not(unix))]
+fn has_second_name(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+#[cfg(not(unix))]
+fn is_same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// `e` of a failed write, with the removal of its staged temp file: the temp
@@ -1242,7 +1419,7 @@ mod tests {
             if let Some(there) = &there {
                 std::fs::write(&target, there).unwrap();
             }
-            let out = swap_via_temp(&target, ours.as_bytes()).unwrap();
+            let out = swap_via_temp(&target, ours.as_bytes(), SlotBefore::Empty).unwrap();
             proptest::prop_assert_eq!(&out, &there);
             let Some(there) = there else {
                 proptest::prop_assert!(!target.exists() && !temp.exists());
@@ -1250,7 +1427,7 @@ mod tests {
             };
             proptest::prop_assert_eq!(std::fs::read_to_string(&target).unwrap(), ours.clone());
             proptest::prop_assert_eq!(std::fs::read_to_string(&temp).unwrap(), there.clone());
-            let back = swap_via_temp(&target, there.as_bytes()).unwrap();
+            let back = swap_via_temp(&target, there.as_bytes(), SlotBefore::Save).unwrap();
             proptest::prop_assert_eq!(back, Some(ours.clone()));
             proptest::prop_assert_eq!(std::fs::read_to_string(&target).unwrap(), there);
             proptest::prop_assert_eq!(std::fs::read_to_string(&temp).unwrap(), ours);

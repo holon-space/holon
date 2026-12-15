@@ -128,6 +128,15 @@ impl ConditionKind {
                  discard the file's edits or keep a copy of them"
             )),
 
+            Self::ShareFileHeld {
+                reason,
+                of: HeldFor::OpenWrite,
+            } => ConditionDetail::prose(format!(
+                "Holon holds the shared page file {subject}: {reason}. While it is held, \
+                 nothing of it reaches your peers and Holon does not write it. Discard the \
+                 file's edits or keep a copy of them to end this"
+            )),
+
             Self::FileCopyKept {
                 copies,
                 of: KeptCopy::HeldText,
@@ -143,6 +152,16 @@ impl ConditionKind {
                 "You saved {subject} twice while Holon wrote it. Holon put your earlier save \
                  back in the file and read it in. The copy at {} holds your latest save: \
                  apply it again from there",
+                copies.join(", ")
+            )),
+
+            Self::FileCopyKept {
+                copies,
+                of: KeptCopy::OfAnOpenWrite,
+            } => ConditionDetail::prose(format!(
+                "A write of {subject} by Holon had stayed open. The copy at {} holds a text \
+                 that was in the file or beside it: a save of yours, or Holon's own text. \
+                 Compare it with the file and take from it what is missing",
                 copies.join(", ")
             )),
 
