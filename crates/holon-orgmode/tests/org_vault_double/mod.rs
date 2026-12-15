@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use holon_api::block::Block;
+use holon_api::capability::Consolidator;
 use holon_api::entity_uri::EntityUri;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::traits::Result as OrderingResult;
@@ -204,10 +205,9 @@ impl BlockReader for StoreReader {
         _: &str,
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
-        self.2
-            .lock()
-            .unwrap()
-            .insert(file.clone(), projection.clone());
+        let mut rows = self.2.lock().unwrap();
+        projection.take_page_from(rows.values_mut());
+        rows.insert(file.clone(), projection.clone());
         Ok(())
     }
     async fn record_file_hash(
@@ -432,11 +432,16 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
     fn holon_edit_overruled(
         &self,
         _: &holon_api::EntityUri,
-        _: &std::path::Path,
+        file: &std::path::Path,
         _: &str,
-        _: &[String],
-        _: &std::path::Path,
+        conflicts: &[String],
+        copy: &std::path::Path,
     ) {
+        self.0.lock().unwrap().push(format!(
+            "{} overrules {conflicts:?}, kept in {}",
+            file.display(),
+            copy.display()
+        ));
     }
     fn vault_sync_not_started(&self, _: &std::path::Path, _: &str) {}
     fn vault_state_unreadable(&self, _: &std::path::Path, _: &std::path::Path, _: &str) {}
@@ -506,6 +511,11 @@ impl Vault {
                 .insert(block.id.clone(), block.clone());
         }
         self.store.lock().unwrap().insert(block.id.clone(), block);
+    }
+
+    /// Who merges the edits of this vault's store: `Store` keeps no history.
+    pub fn consolidator(&self) -> Consolidator {
+        ApplyingOrdering::default().consolidator()
     }
 
     /// A new controller over the same files and store, as after a restart: the

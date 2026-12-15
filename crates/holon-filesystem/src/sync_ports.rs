@@ -49,6 +49,20 @@ pub struct FileProjection {
     pub read_only_blocks: Vec<EntityUri>,
 }
 
+impl FileProjection {
+    /// Take the page this row records away from each of `others`: an emptied
+    /// row names no page and vouches for no bytes.
+    pub fn take_page_from<'a>(&self, others: impl Iterator<Item = &'a mut FileProjection>) {
+        for row in others {
+            if row.document_id.is_some() && row.document_id == self.document_id {
+                row.document_id = None;
+                row.content_hash.clear();
+                row.base_hash.clear();
+            }
+        }
+    }
+}
+
 /// A format's refusal of a file at its last ingest, as the `file` row keeps
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +197,9 @@ pub trait BlockReader: Send + Sync {
     /// match no row — the file would re-parse on every boot forever.
     /// `name`/`parent_dir` are the row's own path fields, needed only when
     /// this call is the one that creates it.
+    ///
+    /// One page has one recorded home: the same write takes the page away from
+    /// each other row ([`FileProjection::take_page_from`]).
     ///
     /// Hash and membership travel together because the fast path keys on the
     /// hash and then requires the membership: a stored hash without one is a
@@ -828,11 +845,12 @@ pub trait WritebackDisclosure: Send + Sync {
         conflict_copy: &Path,
     );
 
-    /// Signal that `file` adopted its copy of `block_id`, edited apart from
-    /// Holon's version, because the user deleted that version: Holon's
-    /// version, `holon_text` in file terms, is replaced where they differ
-    /// (`conflicts`). `conflict_copy` holds `holon_text`. Sticky for the rest
-    /// of the process.
+    /// Signal that `file` replaces Holon's version of `block_id`, a block or a
+    /// page, because the user chose `file`: by the deletion of the other copy
+    /// of the block, or by the rename of the other file of the page's name.
+    /// Holon's version, `holon_text` in file terms, is replaced where they
+    /// differ (`conflicts`). `conflict_copy` holds `holon_text`. Sticky for
+    /// the rest of the process.
     fn holon_edit_overruled(
         &self,
         block_id: &EntityUri,

@@ -1668,11 +1668,11 @@ fn a_cook_file_records_its_document_on_the_file_row() {
 
 /// Red 5b — a recorded document must SURVIVE the next scan of the vault.
 ///
-/// `file.document_id` has two writers: the controller's ingest, and the org
-/// sync provider's scan (whose `File` changes reach the same row through
-/// `QueryableCache<File>`). The second one knows the file's bytes but not the
-/// document they name, so a scan that writes what it does not know erases what
-/// the first one recorded — and the cold-boot skip then re-parses a recipe
+/// The org sync provider's scan reaches the same rows as the
+/// controller's ingest, through `QueryableCache<File>`. It knows the
+/// file's bytes but not the document they name, so a scan that writes
+/// what it does not know erases what the ingest recorded — and the
+/// cold-boot skip then re-parses a recipe
 /// through the wasm interpreter because a row about a DIFFERENT file was
 /// rewritten. `a_cook_file_records_its_document_on_the_file_row` cannot see
 /// this: it stops at the first moment both rows are non-null.

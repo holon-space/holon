@@ -386,8 +386,12 @@ impl FileSyncController {
                 "{} was not ingested: {other:?}",
                 path.display()
             ))),
-            // A read that failed partway may land on the next try.
-            Err(e) if self.quarantined.get(&home) == Some(&super::QuarantineCause::Ingest) => {
+            // A read that failed partway may land on the next try, but not
+            // while its file system takes no write.
+            Err(e)
+                if self.quarantined.get(&home) == Some(&super::QuarantineCause::Ingest)
+                    && !super::is_read_only_failure(e) =>
+            {
                 EffectResult::Failed(Cause::retryable(format!("{e:#}")))
             }
             Err(e) if is_held(e) => EffectResult::Done(vec![output(

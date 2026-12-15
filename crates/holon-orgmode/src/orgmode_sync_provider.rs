@@ -9,10 +9,11 @@
 //! Every sync is a FULL walk of the local tree (listing is cheap; there is no
 //! remote resume cursor). The provider keeps its own durable base -- the
 //! `SyncState` JSON persisted in the `SyncTokenStore` -- solely to compute the
-//! delta against the previous walk: which entries are `Created` vs `Updated`,
-//! and which vanished and must be emitted as `Deleted`. The `position`
-//! argument of `sync()` is therefore ignored; the base is always loaded from
-//! the token store and saved back by the provider itself after emitting.
+//! delta against the previous walk: which entries are new or changed and are
+//! emitted as `Created`, and which vanished and must be emitted as `Deleted`.
+//! The `position` argument of `sync()` is therefore ignored; the base is always
+//! loaded from the token store and saved back by the provider itself after
+//! emitting.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,7 +44,6 @@ use tokio::sync::broadcast;
 
 use crate::parser::compute_content_hash;
 use crate::parser::generate_file_id;
-use crate::parser::parse_doc_uri_any_carrier;
 
 /// `File::parent_id` value for a file sitting directly in the vault root.
 /// A plain relative path, not an entity id — see `File::parent_id`.
@@ -216,40 +216,14 @@ impl OrgModeSyncProvider {
                     _ => ROOT_PARENT.to_string(),
                 };
 
-                // `QueryableCache<File>` UPSERTs EVERY column of the change, so
-                // `document_id` is written, not left alone — emitting `None`
-                // here erases the document the ingest recorded for this file.
-                // An org file names its document in its own content, which is
-                // the same carrier the ingest resolves identity from.
-                let document = match parse_doc_uri_any_carrier(&content) {
-                    Ok(document) => document,
-                    // The ingest refuses this file by name; its row names no
-                    // document.
-                    Err(e) => {
-                        tracing::debug!(path = %path.display(), error = %format!("{e:#}"), "[OrgModeSyncProvider] file declares an unusable document id");
-                        None
-                    }
-                };
-                let file = File::new(
-                    file_id.clone(),
-                    file_name.clone(),
-                    parent_id.clone(),
-                    document.as_ref(),
-                )
-                .map_err(|e| format!("{}: {e:#}", path.display()))?;
-                let is_new = !old_state.file_hashes.contains_key(&file_id);
-                if is_new {
-                    file_changes.push(Change::Created {
-                        data: file,
-                        origin: origin.clone(),
-                    });
-                } else {
-                    file_changes.push(Change::Updated {
-                        id: file_id.clone(),
-                        data: file,
-                        origin: origin.clone(),
-                    });
-                }
+                let file = File::new(file_id.clone(), file_name.clone(), parent_id.clone());
+                // Only `Created` leaves a row that is there alone. An update
+                // writes every column, also the document, which only the
+                // ingest knows.
+                file_changes.push(Change::Created {
+                    data: file,
+                    origin: origin.clone(),
+                });
             }
 
             new_state.file_hashes.insert(file_id, content_hash);
@@ -741,9 +715,10 @@ mod tests {
         assert!(file_rx.try_recv().unwrap().inner.is_empty());
     }
 
-    /// Modifying an already-known file must emit `Updated`, not `Created`.
+    /// A changed file never emits `Updated`: that writes the whole row, also
+    /// the document that only the ingest knows.
     #[tokio::test]
-    async fn test_modified_file_emits_updated() {
+    async fn a_changed_file_leaves_its_row_alone() {
         let dir = tempdir().unwrap();
         let org_file = dir.path().join("live.org");
         std::fs::write(&org_file, "* v1\n").unwrap();
@@ -763,61 +738,9 @@ mod tests {
         let batch = file_rx.try_recv().unwrap();
         assert_eq!(batch.inner.len(), 1);
         assert!(
-            matches!(&batch.inner[0], Change::Updated { .. }),
-            "expected Updated, got {:?}",
+            matches!(&batch.inner[0], Change::Created { .. }),
+            "expected Created, got {:?}",
             batch.inner[0]
         );
-    }
-
-    /// Every `File` this provider emits reaches the `file` table through
-    /// `QueryableCache<File>`, whose UPSERT writes EVERY column from the
-    /// change — `document_id = excluded.document_id` included. So a scan that
-    /// emits `None` does not leave the column alone, it clears it, erasing the
-    /// document the ingest recorded. The column is the only place a plugin
-    /// format's document survives a boot, so the provider must emit the
-    /// document its content names rather than the absence of an opinion.
-    #[tokio::test]
-    async fn a_scanned_org_file_carries_the_document_its_content_names() {
-        let dir = tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("notes.org"),
-            "#+ID: notes-doc\n* Notes Root\n:PROPERTIES:\n:ID: notes-root\n:END:\n",
-        )
-        .unwrap();
-
-        let provider = provider_for(dir.path());
-        let mut file_rx = provider.subscribe_files();
-        provider.sync(StreamPosition::Beginning).await.unwrap();
-
-        let change = file_rx.try_recv().unwrap().inner.remove(0);
-        let Change::Created { data, .. } = change else {
-            panic!("a first scan emits Created, got {change:?}");
-        };
-        assert_eq!(
-            data.document_id.as_deref(),
-            Some("notes-doc"),
-            "the scan emitted document_id {:?} for a file whose content names `notes-doc`",
-            data.document_id
-        );
-    }
-
-    /// The row records only a document id the ingest can take: text the org
-    /// id contract refuses is never stored for a later boot to restore.
-    #[tokio::test]
-    async fn a_scanned_org_file_whose_id_is_refused_records_no_document() {
-        for id in ["block:abc", ":x", "a b", "café", "a%zz", "a#b"] {
-            let dir = tempdir().unwrap();
-            std::fs::write(dir.path().join("notes.org"), format!("#+ID: {id}\n* A\n")).unwrap();
-
-            let provider = provider_for(dir.path());
-            let mut file_rx = provider.subscribe_files();
-            provider.sync(StreamPosition::Beginning).await.unwrap();
-
-            let change = file_rx.try_recv().unwrap().inner.remove(0);
-            let Change::Created { data, .. } = change else {
-                panic!("a first scan emits Created, got {change:?}");
-            };
-            assert_eq!(data.document_id, None, "`#+ID: {id}` was recorded");
-        }
     }
 }

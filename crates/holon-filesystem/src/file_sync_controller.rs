@@ -340,6 +340,7 @@ const BATCH_READ_SITE: &str = "batch-pass-read";
 /// Identity-refusal disclosure conditions, kept apart so one does not mute
 /// the other for the same file.
 const DUPLICATE_ID_SITE: &str = "duplicate-doc-id";
+const DUPLICATE_ID_COPY_SITE: &str = "duplicate-doc-id-copy";
 const UNSETTLED_IDENTITY_SITE: &str = "unsettled-doc-identity";
 const DUPLICATE_BLOCK_SLUG_SITE: &str = "duplicate-block-slug";
 const SHARED_NAME_CHAIN_SITE: &str = "shared-name-chain";
@@ -361,12 +362,59 @@ pub enum ClaimedId {
     /// declare, a same-stem file is on disk, and no file this session recorded
     /// which of the two homes the page.
     UnrecordedHome(EntityUri),
+    /// The file carries no id and its name chain names a page that another
+    /// file on disk claims.
+    NamedPage(EntityUri),
 }
 
 impl ClaimedId {
     pub fn id(&self) -> &EntityUri {
         match self {
-            Self::Document(id) | Self::BlockSlug(id) | Self::UnrecordedHome(id) => id,
+            Self::Document(id)
+            | Self::BlockSlug(id)
+            | Self::UnrecordedHome(id)
+            | Self::NamedPage(id) => id,
+        }
+    }
+}
+
+/// What the text of a file, as last read, says about the page it is the file
+/// of. Kept for a refused file too, whose page has no recorded home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageClaim {
+    /// Its `#+ID:`.
+    Declares(EntityUri),
+    /// It carries no id and is not read in: the page of its name.
+    ByName,
+    /// It could not be read, or its id was refused.
+    Unknown,
+}
+
+/// Whether a file still holds the bytes its own `file` row recorded. Judged by
+/// the first read of the session: an edit made while two files wait for the
+/// user's choice does not make the choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RivalRow {
+    /// The file is not read yet. Holds the row's content hash.
+    Unread(String),
+    Unchanged,
+    Changed,
+}
+
+/// What keeps a file without an id from the page that its name names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageRival {
+    /// The page's file.
+    Home(PathBuf),
+    /// Other files that can be the page's file, at least one, by path.
+    Undecided(Vec<PathBuf>),
+}
+
+impl PageRival {
+    fn files(&self) -> &[PathBuf] {
+        match self {
+            Self::Home(home) => std::slice::from_ref(home),
+            Self::Undecided(files) => files,
         }
     }
 }
@@ -427,6 +475,12 @@ pub enum IngestOutcome {
     /// failed). Disclosed at the refusal site; the poller re-attempts on its
     /// next tick.
     UnsettledIdentity,
+    /// Nothing of the file was read into the store yet: it carries no id and
+    /// its name names a stored page, and a file the initial scan has not read
+    /// may claim that page. [`take_waiting_files`] hands it out again.
+    ///
+    /// [`take_waiting_files`]: FileSyncController::take_waiting_files
+    WaitsForScan,
 }
 
 /// A format adapter refused a file's bytes, so nothing of the file was
@@ -439,6 +493,17 @@ pub struct AdapterRefusal {
     pub path: PathBuf,
     pub format: &'static str,
     pub reason: anyhow::Error,
+}
+
+/// The stored text that a file overrules could not be saved as a conflict copy,
+/// so the file is not read in.
+#[derive(Debug)]
+struct CopyNotWritten(String);
+
+impl std::fmt::Display for CopyNotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl std::fmt::Display for AdapterRefusal {
@@ -808,6 +873,9 @@ pub struct FileSyncController {
     /// removal of the store's own unwritten edit. Each entry is superseded by
     /// `last_projection` as soon as this session writes or reads that file.
     booted_base_hash: HashMap<CanonicalPath, String>,
+    /// The name chain each page had when its file last followed it. A page's
+    /// file only takes another spelling when this chain changes.
+    followed_chains: HashMap<EntityUri, Vec<String>>,
     /// Files whose open Intent the boot could not resolve, with the Intent:
     /// the file holds neither Holon's write nor the base. A share mount
     /// trusts no base for them; an ordinary file takes the base per block.
@@ -826,13 +894,10 @@ pub struct FileSyncController {
     empty_hash_rows: HashMap<CanonicalPath, EmptyHashRow>,
 
     /// The document each file projected to, as the last ingest recorded it.
-    /// Loaded from the same `file` rows as the hashes above. Read for a format
-    /// whose content embeds no id
-    /// ([`holon_core::DocumentIdentity::ByRecordedHome`]) — for those the
-    /// cold-boot skip has no other way to name the document it must prove
-    /// present, so without this the skip is unreachable and every such file is
-    /// re-parsed on every boot — and for a refused file, whose bytes name no
-    /// page.
+    /// Loaded from the same `file` rows as the hashes above. For a format whose
+    /// content embeds no id ([`holon_core::DocumentIdentity::ByRecordedHome`])
+    /// it is the only name the cold-boot skip has for the document; for a
+    /// refused file or a file without an id it is a claim on the page.
     last_projection_doc: HashMap<CanonicalPath, EntityUri>,
 
     /// The read-only block membership persisted beside each
@@ -1093,6 +1158,10 @@ pub struct FileSyncController {
     /// success must not mute another site's still-failing diagnosis.
     failure_disclosed: std::sync::Mutex<HashSet<(EntityUri, &'static str)>>,
 
+    /// The pages that a notice says have no file, each with the path that is
+    /// another page's file.
+    without_file: std::sync::Mutex<HashMap<EntityUri, PathBuf>>,
+
     /// Copy-on-write seed docs (`holon_api::is_seed_layout_doc`, e.g.
     /// `block:__default__`) stay VIRTUAL through boot: the boot seed/re-seed
     /// writes them into Loro from the current asset, and those writes must NOT
@@ -1218,12 +1287,28 @@ pub struct FileSyncController {
     ending_undone: HashMap<EntityUri, EndingUndone>,
     /// The undone deletions as last written beside the Loro snapshot.
     persisted_undone: Vec<crate::undone_deletions_file::UndoneDeletionRecord>,
+    /// The pages Holon ships, as file name and text.
+    seed_assets: Vec<(PathBuf, String)>,
     /// The conflict copies this controller saved, by the file they copy.
     conflict_copies: HashMap<CanonicalPath, Vec<PathBuf>>,
 
     /// During the initial scan: the vault files by each block id their text
     /// carries, read once when an ingest first releases blocks.
     scan_id_index: Option<HashMap<String, Vec<CanonicalPath>>>,
+
+    /// What each file says about its page. A file that carries no id and was
+    /// not refused has no entry.
+    page_claims: HashMap<CanonicalPath, PageClaim>,
+    /// The files refused because another file claims the page of their name,
+    /// with that page.
+    refused_pages: HashMap<CanonicalPath, EntityUri>,
+    /// The files whose rows recorded one page at startup, when more than one
+    /// row did.
+    rival_rows: HashMap<CanonicalPath, RivalRow>,
+    /// The files that returned [`IngestOutcome::WaitsForScan`].
+    name_waits: HashMap<CanonicalPath, StampedRead>,
+    /// The initial scan read every file, so `page_claims` is complete.
+    scan_read_out: bool,
 }
 
 /// The files other than its owner's that hold a block on disk.
@@ -1311,6 +1396,7 @@ impl FileSyncController {
             last_projection: HashMap::new(),
             last_projection_hash: HashMap::new(),
             booted_base_hash: HashMap::new(),
+            followed_chains: HashMap::new(),
             unresolved_intent: HashMap::new(),
             base_sidecars: crate::base_sidecar::BaseSidecars::new(&root_dir, fs.clone()),
             empty_hash_rows: HashMap::new(),
@@ -1359,6 +1445,7 @@ impl FileSyncController {
             writeback_disclosure: None,
             quarantine_skip_logged: std::sync::Mutex::new(HashSet::new()),
             failure_disclosed: std::sync::Mutex::new(HashSet::new()),
+            without_file: std::sync::Mutex::new(HashMap::new()),
             boot_seeding: true,
             seed_pristine: HashMap::new(),
             writeback_readonly: HashSet::new(),
@@ -1383,8 +1470,14 @@ impl FileSyncController {
             undone_deletions: HashMap::new(),
             ending_undone: HashMap::new(),
             persisted_undone: Vec::new(),
+            seed_assets: Vec::new(),
             conflict_copies: HashMap::new(),
             scan_id_index: None,
+            page_claims: HashMap::new(),
+            refused_pages: HashMap::new(),
+            rival_rows: HashMap::new(),
+            name_waits: HashMap::new(),
+            scan_read_out: false,
         }
     }
 
@@ -1395,6 +1488,18 @@ impl FileSyncController {
     /// the buffer with one convergence wait. Boot ingest latency, Option 1.
     pub fn begin_initial_scan(&mut self) {
         self.scan_feed_ids = Some(Vec::new());
+    }
+
+    /// The files that wait for the rest of the initial scan, for the caller to
+    /// pass to [`on_file_changed`](Self::on_file_changed) again. Call it when
+    /// the scan has read every file, before
+    /// [`finish_initial_scan`](Self::finish_initial_scan).
+    pub fn take_waiting_files(&mut self) -> Vec<PathBuf> {
+        self.scan_read_out = true;
+        self.name_waits
+            .keys()
+            .map(|file| file.as_path_buf().clone())
+            .collect()
     }
 
     /// End the boot seed/re-seed phase. Called once by the boot ingest after
@@ -1536,7 +1641,14 @@ impl FileSyncController {
     /// Called before `signal_ready` so a genuine stall becomes a scan failure.
     pub async fn finish_initial_scan(&mut self, stall_ms: u64) -> Result<()> {
         self.scan_id_index = None;
+        self.scan_read_out = false;
         let mut ids = self.scan_feed_ids.take().unwrap_or_default();
+        let unasked: Vec<CanonicalPath> = self.name_waits.drain().map(|(file, _)| file).collect();
+        anyhow::ensure!(
+            unasked.is_empty(),
+            "[finish_initial_scan] {unasked:?} wait for the rest of the scan and were not read \
+             in: pass the files of take_waiting_files to on_file_changed first"
+        );
         ids.sort();
         ids.dedup();
         let t = std::time::Instant::now();
@@ -1853,6 +1965,16 @@ impl FileSyncController {
         self
     }
 
+    /// The pages Holon ships, as file name and text. Their text in the store is
+    /// not the user's.
+    pub fn with_seed_assets(mut self, assets: &[(String, String)]) -> Self {
+        self.seed_assets = assets
+            .iter()
+            .map(|(name, text)| (PathBuf::from(name), text.clone()))
+            .collect();
+        self
+    }
+
     pub fn with_post_write_hook(mut self, cmd: String) -> Self {
         self.post_write_hook = Some(cmd);
         self
@@ -1906,6 +2028,12 @@ impl FileSyncController {
         match loaded {
             Ok(rows) => {
                 let live_rows: Vec<EntityUri> = rows.iter().map(|(uri, _)| uri.clone()).collect();
+                let mut recorded_pages: HashSet<EntityUri> = HashSet::new();
+                let contested_pages: HashSet<EntityUri> = rows
+                    .iter()
+                    .filter_map(|(_, projection)| projection.document_id.clone())
+                    .filter(|page| !recorded_pages.insert(page.clone()))
+                    .collect();
                 for (uri, projection) in rows {
                     // One unusable persisted row must not stop the boot: skip
                     // it (its file re-ingests) and disclose why.
@@ -1915,12 +2043,25 @@ impl FileSyncController {
                                 self.booted_base_hash
                                     .insert(canonical.clone(), projection.base_hash);
                             }
-                            if let Some(document) = projection.document_id {
+                            let behind_store = projection.content_hash.is_empty();
+                            // A read-only row without its hash is damaged and
+                            // claims no page.
+                            let damaged =
+                                behind_store && self.is_read_only_path(canonical.as_path_buf());
+                            if let (Some(document), false) = (projection.document_id, damaged) {
+                                if contested_pages.contains(&document) {
+                                    let row = if behind_store {
+                                        RivalRow::Changed
+                                    } else {
+                                        RivalRow::Unread(projection.content_hash.clone())
+                                    };
+                                    self.rival_rows.insert(canonical.clone(), row);
+                                }
                                 self.last_projection_doc.insert(canonical.clone(), document);
                             }
                             // A file behind its store holds the empty hash:
                             // nothing a boot may skip on.
-                            if projection.content_hash.is_empty() {
+                            if behind_store {
                                 continue;
                             }
                             if !projection.read_only_blocks.is_empty() {
@@ -2078,7 +2219,7 @@ impl FileSyncController {
     /// (the 2026-06-10 live bug). The forced re-ingest runs the diff loop's
     /// re-seed pass; the hash is then re-stamped under the new tag, so only
     /// the first boot after a flip pays the full parse.
-    fn projection_hash(&self, disk_bytes: &str) -> String {
+    pub fn projection_hash(&self, disk_bytes: &str) -> String {
         use sha2::Digest;
         use sha2::Sha256;
         let mut hasher = Sha256::new();
@@ -2372,8 +2513,16 @@ impl FileSyncController {
     /// the diff-ingestion delete pass uses.
     #[tracing::instrument(skip(self, canonical), name = "org.on_file_deleted", fields(path = %path.display()))]
     async fn on_file_deleted(&mut self, path: &Path, canonical: &CanonicalPath) -> Result<()> {
+        let named = self.refused_pages.get(canonical).cloned();
         self.on_file_deleted_unsettled(path, canonical).await?;
-        self.apply_standing_deletions().await
+        self.apply_standing_deletions().await?;
+        // The user deleted the last file that waited to be the page's.
+        if named.is_some_and(|page| {
+            !self.doc_home.contains_key(&page) && !self.waits_for_its_file(&page)
+        }) {
+            self.materialize_missing_page_files().await?;
+        }
+        Ok(())
     }
 
     /// A deleted file drops the copies it held; an undone deletion that no
@@ -2422,19 +2571,7 @@ impl FileSyncController {
             .flatten();
         let document = match &rooted_here {
             Some(id) => self.doc_manager.get_by_id(id).await?,
-            None => {
-                let rel_path = path.strip_prefix(&self.root_dir).map_err(|e| {
-                    anyhow::anyhow!(
-                        "Deleted file {} not under root {}: {}",
-                        path.display(),
-                        self.root_dir.display(),
-                        e
-                    )
-                })?;
-                let segments = path_to_name_chain(rel_path);
-                let segment_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-                self.doc_manager.find_by_name_chain(&segment_refs).await?
-            }
+            None => self.page_held_by_name(path, canonical, None).await?,
         };
         let Some(document) = document else {
             // A file we never ingested vanished — nothing in the store to
@@ -2704,6 +2841,152 @@ impl FileSyncController {
         }
     }
 
+    /// What keeps `candidate`, a file without an id whose name names `page`,
+    /// from that page. The page's file is the file this session recorded as its
+    /// home, then a file that declares the page, then the one an earlier
+    /// session recorded; of several recorded files the only one that still
+    /// holds its recorded bytes. When none of these tells, no file that names
+    /// the page gets it, unless `candidate` is the only one.
+    async fn rival_for_named_page(
+        &self,
+        page: &EntityUri,
+        candidate: &CanonicalPath,
+    ) -> Result<Option<PageRival>> {
+        if self.doc_home.get(page) == Some(candidate) {
+            return Ok(None);
+        }
+        if let Some(home) = self.live_claimant_of(page, candidate).await? {
+            return Ok(Some(PageRival::Home(home)));
+        }
+        let claiming = |claim: PageClaim| {
+            self.page_claims
+                .iter()
+                .filter(move |(file, c)| *file != candidate && **c == claim)
+                .map(|(file, _)| file)
+        };
+        let declaring = claiming(PageClaim::Declares(page.clone())).collect();
+        if let Some(file) = self.on_disk(declaring).await?.first() {
+            return Ok(Some(PageRival::Home(file.as_path_buf().clone())));
+        }
+        let recorded = self
+            .last_projection_doc
+            .iter()
+            .filter(|(file, doc)| {
+                *doc == page
+                    && *file != candidate
+                    && !matches!(self.page_claims.get(*file), Some(PageClaim::Declares(_)))
+            })
+            .map(|(file, _)| file)
+            .collect();
+        let others = self.on_disk(recorded).await?;
+        let mut recorded = others.clone();
+        if self.last_projection_doc.get(candidate) == Some(page) {
+            recorded.push(candidate);
+        }
+        let home = recorded.iter().find(|file| {
+            self.rival_rows.get(**file) == Some(&RivalRow::Unchanged)
+                && recorded.iter().filter(|other| other != file).all(|other| {
+                    self.rival_rows.get(*other) == Some(&RivalRow::Changed)
+                        && self.page_claims.get(*other) != Some(&PageClaim::Unknown)
+                })
+        });
+        match (home, recorded.as_slice()) {
+            (Some(file), _) | (None, [file]) if *file == candidate => return Ok(None),
+            (Some(file), _) | (None, [file]) => {
+                return Ok(Some(PageRival::Home(file.as_path_buf().clone())));
+            }
+            (None, _) => {}
+        }
+        let mut undecided = others;
+        for file in claiming(PageClaim::ByName) {
+            let segments = path_to_name_chain(file.as_path_buf().strip_prefix(&self.root_dir)?);
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let named = self.doc_manager.find_by_name_chain(&segments).await?;
+            if named.is_some_and(|doc| doc.id == *page) && !undecided.contains(&file) {
+                undecided.push(file);
+            }
+        }
+        let undecided = self.on_disk(undecided).await?;
+        if !undecided.is_empty() {
+            let files = undecided.into_iter().map(|file| file.as_path_buf().clone());
+            return Ok(Some(PageRival::Undecided(files.collect())));
+        }
+        let unknown = claiming(PageClaim::Unknown).collect();
+        if let Some(file) = self.on_disk(unknown).await?.first() {
+            anyhow::bail!(
+                "{} can be the file of {page}: Holon cannot read which page it declares",
+                file.as_path_buf().display()
+            );
+        }
+        Ok(None)
+    }
+
+    /// Whether files that name `page` wait for the user to say which of them is
+    /// its file. Until then Holon writes the page to no file.
+    fn waits_for_its_file(&self, page: &EntityUri) -> bool {
+        !self.doc_home.contains_key(page) && self.refused_pages.values().any(|named| named == page)
+    }
+
+    /// Those of `files` that are on disk, by path.
+    async fn on_disk<'a>(
+        &self,
+        mut files: Vec<&'a CanonicalPath>,
+    ) -> Result<Vec<&'a CanonicalPath>> {
+        files.sort_by(|a, b| a.as_path_buf().cmp(b.as_path_buf()));
+        let mut found = Vec::new();
+        for file in files {
+            let path = file.as_path_buf();
+            match self.fs.metadata(path).await {
+                Ok(_) => found.push(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("stat the page claimant {}", path.display()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The page that the file which left `path` held, found by its name. None
+    /// when another file than `moved_to` claims that page, or may claim it:
+    /// then the vanished file was refused, and what happens to it does not
+    /// concern the page.
+    async fn page_held_by_name(
+        &self,
+        path: &Path,
+        canonical: &CanonicalPath,
+        moved_to: Option<&Path>,
+    ) -> Result<Option<Block>> {
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let segments = path_to_name_chain(rel_path);
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        let Some(page) = self.doc_manager.find_by_name_chain(&segments).await? else {
+            return Ok(None);
+        };
+        match self.rival_for_named_page(&page.id, canonical).await {
+            Ok(Some(rival)) if rival.files().iter().any(|f| Some(f.as_path()) != moved_to) => {
+                Ok(None)
+            }
+            Ok(_) => Ok(Some(page)),
+            Err(e) => {
+                warn!(
+                    "[FileSyncController] {} is gone, and page {} has its name. The page stays as \
+                     it is, because Holon cannot tell whose it is: {e:#}",
+                    path.display(),
+                    page.id
+                );
+                Ok(None)
+            }
+        }
+    }
+
     /// Whether the refusal recorded against `candidate` still holds: is the
     /// file recorded as `doc_id`'s home still on disk? (It answers the claim
     /// question only as far as [`live_claimant_of`] does — a home that kept its
@@ -2732,6 +3015,10 @@ impl FileSyncController {
                 self.live_claimant_of(doc_id, candidate).await
             }
             ClaimedId::BlockSlug(slug) => self.live_block_claimant_of(slug, candidate).await,
+            ClaimedId::NamedPage(page) => self
+                .rival_for_named_page(page, candidate)
+                .await
+                .map(|rival| rival.map(|rival| rival.files()[0].clone())),
         };
         match found {
             Ok(claimant) => claimant.is_some(),
@@ -2904,17 +3191,35 @@ impl FileSyncController {
     }
 
     /// Disclose a refused duplicate-`#+ID:` file: ERROR + a sticky degraded
-    /// banner the first time this path collides, DEBUG on every repeat.
+    /// banner the first time this path collides and each time `is_copy`
+    /// changes, DEBUG on every repeat. Only a file with the bytes of
+    /// `claimed_by` may be deleted without a look at its text.
     fn disclose_duplicate_doc_id(
         &mut self,
         doc_id: &EntityUri,
         claimed_by: &Path,
         refused: &Path,
         canonical: &CanonicalPath,
+        is_copy: bool,
     ) {
+        let (site, other_site, advice) = match is_copy {
+            true => (
+                DUPLICATE_ID_COPY_SITE,
+                DUPLICATE_ID_SITE,
+                "The two files had the same text when Holon read them, so you can delete this one",
+            ),
+            false => (
+                DUPLICATE_ID_SITE,
+                DUPLICATE_ID_COPY_SITE,
+                "This file can have text that is not in Holon: compare the two files before you \
+                 delete it",
+            ),
+        };
+        self.duplicate_id_disclosed
+            .remove(&(canonical.clone(), other_site));
         if !self
             .duplicate_id_disclosed
-            .insert((canonical.clone(), DUPLICATE_ID_SITE))
+            .insert((canonical.clone(), site))
         {
             tracing::debug!(
                 doc_id = %doc_id,
@@ -2928,9 +3233,9 @@ impl FileSyncController {
         let detail = format!(
             "DUPLICATE DOCUMENT ID: '{doc_id}' is carried by BOTH {} and {}, so {} is NOT \
              ingested — its blocks would merge into that document and collapse two vault files \
-             into one. Give this file a fresh `#+ID:`, or delete it if it is a stray copy. The \
-             claimant is whichever file this session ingested FIRST, and the vault scan order is \
-             arbitrary, so which of the two wins can differ between runs.",
+             into one. {advice}. To keep both, give this file a fresh `#+ID:` and remove the `:ID:` \
+             lines of its blocks. The claimant is whichever file this session ingested FIRST, \
+             and the vault scan order is arbitrary, so which of the two wins can differ between runs.",
             claimed_by.display(),
             refused.display(),
             refused.display(),
@@ -2944,13 +3249,13 @@ impl FileSyncController {
         self.raise_ingest_refused_banner(refused, &detail);
     }
 
-    /// Disclose a refused file whose name chain names a document another file
-    /// on disk already holds: ERROR + a sticky degraded banner the first time,
-    /// DEBUG on every repeat.
+    /// Disclose a refused file whose name chain names `page`, which `rival`
+    /// keeps it from: ERROR + a sticky degraded banner the first time, DEBUG on
+    /// every repeat.
     fn disclose_shared_name_chain(
         &mut self,
-        doc_id: &EntityUri,
-        claimed_by: &Path,
+        page: &Block,
+        rival: &PageRival,
         refused: &Path,
         canonical: &CanonicalPath,
     ) {
@@ -2959,26 +3264,49 @@ impl FileSyncController {
             .insert((canonical.clone(), SHARED_NAME_CHAIN_SITE))
         {
             tracing::debug!(
-                doc_id = %doc_id,
-                claimed_by = %claimed_by.display(),
+                doc_id = %page.id,
+                ?rival,
                 refused = %refused.display(),
                 "[FileSyncController] shared name chain still refused (already disclosed once \
                  at ERROR)",
             );
             return;
         }
-        let detail = format!(
-            "SHARED PAGE NAME: {}. Both name the page '{doc_id}', and {} is NOT ingested — \
-             its blocks would merge into that page and the write-back of one file would carry \
-             the other's content. Rename one of the two files. The claimant is the file that \
-             held the page first: a recipe an earlier run recorded, else whichever file this \
-             session ingested first.",
-            why_two_files_name_one_page(claimed_by, refused),
-            refused.display(),
-        );
+        let detail = match rival {
+            PageRival::Home(home) => format!(
+                "SHARED PAGE NAME: {}. Both name the page {:?} ({}), and {} is NOT ingested — \
+                 its blocks would merge into that page and the write-back of one file would \
+                 carry the other's content. Rename the file that is not the page's. The page \
+                 belongs to the file that holds it in this session, else to the file whose \
+                 `#+ID:` names it, else to the file an earlier session recorded.",
+                why_two_files_name_one_page(home, refused),
+                page.title(),
+                page.id,
+                refused.display(),
+            ),
+            PageRival::Undecided(others) => {
+                let mut files: Vec<String> = others
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain([refused])
+                    .map(|file| file.display().to_string())
+                    .collect();
+                files.sort();
+                format!(
+                    "SHARED PAGE NAME: {} files have the name of the page {:?}, and Holon cannot \
+                     tell which one is its file: {}. Holon reads none of them, writes the page \
+                     to no file, and keeps the page as it is. Put the line `#+ID: {}` at the top \
+                     of the page's file, or rename the others.",
+                    files.len(),
+                    page.title(),
+                    files.join(", "),
+                    page.id.id(),
+                )
+            }
+        };
         tracing::error!(
-            doc_id = %doc_id,
-            claimed_by = %claimed_by.display(),
+            doc_id = %page.id,
+            ?rival,
             refused = %refused.display(),
             "[FileSyncController] {detail} Repeats for this path log at DEBUG.",
         );
@@ -3103,8 +3431,8 @@ impl FileSyncController {
 
     /// Disclose a refused duplicate block-`:ID:` file: ERROR + a sticky
     /// degraded banner the first time this path collides, DEBUG on every
-    /// repeat. The banner names BOTH files and the slug — the three things a
-    /// user needs to decide which copy to keep.
+    /// repeat. The banner names BOTH files and the slug, so the user can
+    /// compare the two.
     fn disclose_duplicate_block_slug(
         &mut self,
         slug: &EntityUri,
@@ -3129,9 +3457,10 @@ impl FileSyncController {
             "DUPLICATE BLOCK ID: '{slug}' is declared by BOTH {} and {}, so {} is NOT ingested — \
              QUARANTINING this file from write-back, because ingesting it would merge its \
              headlines into the other file's document and rewrite one file with the other's \
-             content. Give the duplicated headline a fresh `:ID:` in one of the two files, or \
-             delete the stray copy. The claimant is whichever file was ingested FIRST, and the \
-             vault walk order is arbitrary, so which of the two wins can differ between runs.",
+             content. Give the duplicated headline a fresh `:ID:` in one of the two files; \
+             compare the two before you delete one. The claimant is whichever file was ingested \
+             FIRST, and the vault walk order is arbitrary, so which of the two wins can differ \
+             between runs.",
             claimed_by.display(),
             refused.display(),
             refused.display(),
@@ -3350,6 +3679,9 @@ impl FileSyncController {
             registrar.forget_aliases_to(canonical.as_path_buf()).await;
         }
         self.last_projection_doc.remove(canonical);
+        self.page_claims.remove(canonical);
+        self.refused_pages.remove(canonical);
+        self.rival_rows.remove(canonical);
         self.unstamped.remove(canonical);
         let gone = self.doc_home.remove_at(canonical);
         for doc in &gone {
@@ -3463,8 +3795,13 @@ impl FileSyncController {
         if let Some(v) = self.last_projection_hash.remove(from) {
             self.last_projection_hash.insert(to.clone(), v);
         }
-        // The row of `to` is another row: it holds what it held before.
+        // What the rows of the two paths hold is not of the moved file.
         self.empty_hash_rows.remove(from);
+        for path in [from, to] {
+            self.booted_base_hash.remove(path);
+            self.rival_rows.remove(path);
+        }
+        self.last_projection_doc.remove(from);
         if let Some(v) = self.disk_signatures.remove(from) {
             self.disk_signatures.insert(to.clone(), v);
         }
@@ -3473,6 +3810,12 @@ impl FileSyncController {
         }
         if let Some(v) = self.unstamped.remove(from) {
             self.unstamped.insert(to.clone(), v);
+        }
+        if let Some(v) = self.page_claims.remove(from) {
+            self.page_claims.insert(to.clone(), v);
+        }
+        if let Some(v) = self.refused_pages.remove(from) {
+            self.refused_pages.insert(to.clone(), v);
         }
         if let Some(v) = self.ingest_quarantine.remove(from) {
             self.ingest_quarantine.insert(to.clone(), v);
@@ -3542,14 +3885,10 @@ impl FileSyncController {
             .flatten()
         {
             Some(id) => self.doc_manager.get_by_id(&id).await?,
-            None => match from.strip_prefix(&self.root_dir) {
-                Ok(rel) => {
-                    let segments = path_to_name_chain(rel);
-                    let segment_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-                    self.doc_manager.find_by_name_chain(&segment_refs).await?
-                }
-                Err(_) => None,
-            },
+            None if from.starts_with(&self.root_dir) => {
+                self.page_held_by_name(from, &from_canon, Some(to)).await?
+            }
+            None => None,
         };
 
         let Some(document) = document else {
@@ -3574,6 +3913,28 @@ impl FileSyncController {
             document_uri,
         );
 
+        // The texts and hashes of the file this one replaced are no base of
+        // the moved page.
+        if self
+            .last_projection_doc
+            .get(&to_canon)
+            .is_some_and(|page| *page != document_uri)
+        {
+            self.last_projection.remove(&to_canon);
+            self.last_projection_hash.remove(&to_canon);
+            self.base_source.remove(&to_canon);
+            self.disk_signatures.remove(&to_canon);
+        }
+        // A file not read since the start has its base only under the hash of
+        // its old row, which the migration drops.
+        let base = match last {
+            Some(last) if !last.is_empty() => last,
+            _ => match from.strip_prefix(&self.root_dir) {
+                Ok(from_rel) => self.booted_base_for(&from_canon, from_rel).await,
+                Err(_) => String::new(),
+            },
+        };
+
         // Migrate per-file tracking state (merge base text, hashes, base
         // source, quarantine) from the old path to the new one.
         self.migrate_file_state(&from_canon, &to_canon)?;
@@ -3585,6 +3946,8 @@ impl FileSyncController {
         if let Some(ref registrar) = self.alias_registrar {
             registrar.register_alias(&document_uri, to).await;
         }
+        self.record_moved_home(&document_uri, &to_canon, &base)
+            .await?;
         self.reread_if_refused(&document_uri, &to_canon);
 
         // Reconcile the destination bytes into the store (children edits,
@@ -3668,16 +4031,21 @@ impl FileSyncController {
     pub async fn on_file_changed(&mut self, path: &Path) -> Result<IngestOutcome> {
         let canonical = CanonicalPath::new(path);
         // Stamped before the read, as the poll does, so the next poll skips
-        // bytes this ingest already read.
-        match self.fs.metadata(path).await {
-            Ok(meta) => {
-                self.disk_signatures
-                    .insert(canonical.clone(), (meta.modified, meta.len));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("[on_file_changed] Cannot stat {}", path.display()));
+        // bytes this ingest already read. A waiting file was stamped before
+        // the read it is ingested from.
+        if !self.name_waits.contains_key(&canonical) {
+            match self.fs.metadata(path).await {
+                Ok(meta) => {
+                    self.disk_signatures
+                        .insert(canonical.clone(), (meta.modified, meta.len));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.page_claims.insert(canonical, PageClaim::Unknown);
+                    return Err(e).with_context(|| {
+                        format!("[on_file_changed] Cannot stat {}", path.display())
+                    });
+                }
             }
         }
         if let Some(doc) = self.net_owns(&canonical) {
@@ -4024,10 +4392,14 @@ impl FileSyncController {
                         None => disclosure.ingest_refused(path, format, &reason),
                     }
                 }
-                if let Err(record) = self.record_refusal(path, format, reason).await {
-                    return Err(
-                        record.context(format!("record the refusal of {}: {e:#}", path.display()))
-                    );
+                // Nothing is stored before the copy is written, so the next
+                // start needs no account of the failure, and no rename waits
+                // for the file.
+                if !e.is::<CopyNotWritten>() {
+                    if let Err(record) = self.record_refusal(path, format, reason).await {
+                        return Err(record
+                            .context(format!("record the refusal of {}: {e:#}", path.display())));
+                    }
                 }
                 // The held page is homed at its file, so the write-back net
                 // takes the file and holds it: every exit of the hold can fire.
@@ -4036,27 +4408,16 @@ impl FileSyncController {
                 }
                 // A boot read no page id from the refused bytes, but the row
                 // names the page: it is homed here, so it gets no second file.
-                // A file with two page ids can have a row that names another
-                // page: one with its own file, or one that does not exist.
+                // A file that declares another page now is not the home of the
+                // row's page, so a file without an id can get that page. A
+                // shared page waits.
                 if cause == QuarantineCause::Refused {
                     if let Some(page) = self.last_projection_doc.get(&canonical).cloned() {
-                        let homed_elsewhere = self.doc_home.contains_key(&page)
-                            || self.last_projection_doc.iter().any(|(file, doc)| {
-                                *doc == page
-                                    && *file != canonical
-                                    && self.fs.exists(file.as_path_buf())
-                            });
-                        if !homed_elsewhere
-                            && self
-                                .block_reader
-                                .get_block_authoritative(&page)
-                                .await
-                                .with_context(|| {
-                                    format!("point-read {page}, the page of {}", path.display())
-                                })?
-                                .is_some()
+                        let declared = self.declared_page(&canonical);
+                        if declared.is_none_or(|declared| *declared == page)
+                            || self.is_shared(&page).await
                         {
-                            self.note_doc_home(&page, path, HomeMembership::Untouched)?;
+                            self.home_at_refused_file(&page, &canonical).await?;
                         }
                     }
                 }
@@ -4089,6 +4450,115 @@ impl FileSyncController {
                 Err(e)
             }
         }
+    }
+
+    /// The page that the read text of `file` declares, by the id the format
+    /// adapter reads first. `None` for a text without an id.
+    fn declared_page(&self, file: &CanonicalPath) -> Option<&EntityUri> {
+        match self.page_claims.get(file) {
+            Some(PageClaim::Declares(page)) => Some(page),
+            _ => None,
+        }
+    }
+
+    /// Whether `page`, a page around it or a page below it is shared. A share
+    /// state that cannot be read counts as shared.
+    async fn is_shared(&self, page: &EntityUri) -> bool {
+        let Some(registry) = &self.mount_registry else {
+            return false;
+        };
+        match self.touches_a_share(registry.as_ref(), page).await {
+            Ok(shared) => shared,
+            Err(e) => {
+                tracing::warn!(
+                    %page,
+                    "[FileSyncController] this page counts as shared, its share state cannot be read: {e:#}",
+                );
+                true
+            }
+        }
+    }
+
+    async fn touches_a_share(
+        &self,
+        registry: &dyn MountRegistry,
+        page: &EntityUri,
+    ) -> Result<bool> {
+        for around in self.with_ancestors(page).await? {
+            if registry.registered_mount(&around).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        // A shared block has a page of its own, which `get_blocks(page)` leaves
+        // out.
+        for (other, _) in self.block_reader.iter_documents_with_blocks().await? {
+            if registry.registered_mount(&other).await?.is_some()
+                && self.with_ancestors(&other).await?.contains(page)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `id` and every block above it, up to the root.
+    async fn with_ancestors(&self, id: &EntityUri) -> Result<Vec<EntityUri>> {
+        let mut chain = Vec::new();
+        let mut next = id.clone();
+        while next != EntityUri::no_parent() && !next.is_sentinel() {
+            anyhow::ensure!(
+                !chain.contains(&next),
+                "{id} is below itself, through {next}"
+            );
+            let block = self
+                .block_reader
+                .get_block_authoritative(&next)
+                .await?
+                .with_context(|| format!("{next}, above {id}, is not in the block store"))?;
+            chain.push(next);
+            next = block.parent_id;
+        }
+        Ok(chain)
+    }
+
+    /// Homes `page` at the refused `file`, unless the page has another file or
+    /// does not exist.
+    async fn home_at_refused_file(&mut self, page: &EntityUri, file: &CanonicalPath) -> Result<()> {
+        let homed_elsewhere = self.doc_home.contains_key(page)
+            || self.last_projection_doc.iter().any(|(other, doc)| {
+                doc == page && other != file && self.fs.exists(other.as_path_buf())
+            });
+        let path = file.as_path_buf();
+        if !homed_elsewhere
+            && self
+                .block_reader
+                .get_block_authoritative(page)
+                .await
+                .with_context(|| format!("point-read {page}, the page of {}", path.display()))?
+                .is_some()
+        {
+            self.note_doc_home(page, path, HomeMembership::Untouched)?;
+        }
+        Ok(())
+    }
+
+    /// Homes each page that no read file took at the one refused file that
+    /// declares it, so it gets no second file. Only after the scan: a refused
+    /// file never takes the page from a file that reads. Of several refused
+    /// files none is the page's: only the user can tell.
+    async fn home_pages_at_refused_files(&mut self) -> Result<()> {
+        let mut declared: HashMap<EntityUri, Vec<CanonicalPath>> = HashMap::new();
+        for (file, cause) in &self.quarantined {
+            if let (QuarantineCause::Refused, Some(page)) = (cause, self.declared_page(file)) {
+                declared.entry(page.clone()).or_default().push(file.clone());
+            }
+        }
+        for (page, files) in declared {
+            if let [file] = files.as_slice() {
+                self.home_at_refused_file(&page, file).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Disclose one write-back skip of an already-quarantined file: loud the
@@ -4153,7 +4623,9 @@ impl FileSyncController {
                 self.quarantined
                     .insert(CanonicalPath::new(path), QuarantineCause::Refused);
             }
-            IngestOutcome::RefusedEmptyFile | IngestOutcome::UnsettledIdentity => {}
+            IngestOutcome::RefusedEmptyFile
+            | IngestOutcome::UnsettledIdentity
+            | IngestOutcome::WaitsForScan => {}
         }
         Ok(())
     }
@@ -5441,6 +5913,161 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// Save the version of `page` in the store as a conflict copy, and
+    /// disclose it, when `known`, the blocks that `path` holds or held, lack a
+    /// text of `stored`.
+    async fn keep_unheld_texts(
+        &mut self,
+        path: &Path,
+        page: &Block,
+        stored: &[Block],
+        known: &[Block],
+    ) -> Result<()> {
+        let text_of = |block: &Block| self.text_without_id(path, &page.id, block);
+        let held = known
+            .iter()
+            .map(text_of)
+            .collect::<Result<HashSet<String>>>()?;
+        let mut unheld: HashMap<EntityUri, (String, String)> = HashMap::new();
+        for block in stored.iter().filter(|block| block.id != page.id) {
+            let text = text_of(&self.in_file_terms(path, &page.id, block)?)?;
+            if !held.contains(&text) {
+                unheld.insert(block.id.clone(), (text, format!("{:?}", block.content)));
+            }
+        }
+        // The text that Holon ships is not the user's.
+        for (asset, text) in &self.seed_assets {
+            let seed = self
+                .adapter(asset)?
+                .parse(
+                    &self.root_dir.join(asset),
+                    text,
+                    &EntityUri::no_parent(),
+                    &self.root_dir,
+                )
+                .with_context(|| format!("parse the bundled asset {}", asset.display()))?;
+            if seed.document.id == page.id {
+                for block in &seed.blocks {
+                    let shipped = text_of(block)?;
+                    unheld.retain(|_, (text, _)| *text != shipped);
+                }
+            }
+        }
+        if unheld.is_empty() {
+            return Ok(());
+        }
+        let Rendered { text, losses } = self
+            .renderer
+            .render_document(&page.id, path)
+            .await
+            .with_context(|| {
+                format!(
+                    "render the version of page {} that {} overrules",
+                    page.id,
+                    path.display()
+                )
+            })?;
+        let lines: Vec<String> = stored
+            .iter()
+            .filter_map(|block| unheld.get(&block.id).map(|(_, line)| line.clone()))
+            .collect();
+        let mut conflicts = vec![format!("page {:?}: {}", page.title(), lines.join(", "))];
+        conflicts.extend(
+            losses
+                .iter()
+                .map(|loss| format!("the saved copy leaves out a stored value: {loss}")),
+        );
+        let texts: Vec<&String> = unheld.values().map(|(text, _)| text).collect();
+        let mut saved = self.conflict_copy_holding(path, page, &texts).await?;
+        let copy = match self.save_conflict_copy(path, &text, &mut saved).await {
+            Ok(copy) => copy,
+            Err(e) => {
+                let cause = if is_read_only_failure(&e) {
+                    ", which is on a read-only file system,"
+                } else {
+                    ""
+                };
+                return Err(e.context(CopyNotWritten(format!(
+                    "the change in {}{cause} is not read in yet; it is safe in the file. Save the \
+                     file again or restart Holon to try again",
+                    path.display()
+                ))));
+            }
+        };
+        tracing::warn!(
+            page = %page.id,
+            file = %path.display(),
+            ?conflicts,
+            conflict_copy = %copy.display(),
+            "[FileSyncController] the file is read into the page without stored texts that it never \
+             had; the copy holds them"
+        );
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.holon_edit_overruled(&page.id, path, &text, &conflicts, &copy);
+        }
+        Ok(())
+    }
+
+    /// A conflict copy beside `path` that holds each of `texts`. A start that
+    /// stopped before the store changed has left one.
+    async fn conflict_copy_holding(
+        &self,
+        path: &Path,
+        page: &Block,
+        texts: &[&String],
+    ) -> Result<Option<PathBuf>> {
+        let folder = path.parent().expect("a vault file has a folder");
+        let scanned = self
+            .fs
+            .scan_directory(folder)
+            .await
+            .with_context(|| format!("list {}", folder.display()))?;
+        for copy in scanned.files {
+            if copy.parent() != Some(folder)
+                || copy.extension() != path.extension()
+                || !holon_core::conflict_copy::is_conflict_copy(&copy)
+            {
+                continue;
+            }
+            let text = self
+                .fs
+                .read_to_string(&copy)
+                .await
+                .with_context(|| format!("read the conflict copy {}", copy.display()))?;
+            let parsed =
+                self.adapter(path)?
+                    .parse(path, &text, &EntityUri::no_parent(), &self.root_dir);
+            let parsed = match parsed {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    tracing::warn!(
+                        conflict_copy = %copy.display(),
+                        error = %format!("{e:#}"),
+                        "[FileSyncController] a conflict copy cannot be read; a new one is made"
+                    );
+                    continue;
+                }
+            };
+            let held = parsed
+                .blocks
+                .iter()
+                .map(|block| self.text_without_id(path, &page.id, block))
+                .collect::<Result<HashSet<String>>>()?;
+            if texts.iter().all(|text| held.contains(*text)) {
+                return Ok(Some(copy));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `block` alone as the format writes it, without its id: a headline that
+    /// has none gets a new one at each parse.
+    fn text_without_id(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
+        let mut block = block.clone();
+        block.id = EntityUri::block("any");
+        self.block_file_text(path, doc, &block)
+    }
+
     /// `block` alone, as the format writes it into `path`.
     fn block_file_text(&self, path: &Path, doc: &EntityUri, block: &Block) -> Result<String> {
         let mut alone = block.clone();
@@ -5960,11 +6587,18 @@ impl FileSyncController {
             return Ok(IngestOutcome::Ingested);
         }
         let canonical = CanonicalPath::new(path);
-        let basis = self
-            .fs
-            .read_stamped(path)
-            .await
-            .with_context(|| format!("[FileSyncController] Cannot read {}", path.display()))?;
+        let basis = match self.name_waits.remove(&canonical) {
+            Some(basis) => basis,
+            None => match self.fs.read_stamped(path).await {
+                Ok(basis) => basis,
+                Err(e) => {
+                    self.page_claims.insert(canonical, PageClaim::Unknown);
+                    return Err(e).with_context(|| {
+                        format!("[FileSyncController] Cannot read {}", path.display())
+                    });
+                }
+            },
+        };
         let Some(disk_content) = basis.content.clone() else {
             // The file is gone. Usually the user removed it outside Holon and
             // its document's blocks cascade — but a page rename's retire also
@@ -6024,6 +6658,15 @@ impl FileSyncController {
         // parse + render every file on every boot to confirm "skip" — a
         // guaranteed cost per boot we don't pay here.
         let disk_hash = self.projection_hash(&disk_content);
+        if let Some(row) = self.rival_rows.get_mut(&canonical) {
+            if let RivalRow::Unread(recorded) = row {
+                *row = if *recorded == disk_hash {
+                    RivalRow::Unchanged
+                } else {
+                    RivalRow::Changed
+                };
+            }
+        }
         // Both of the fast path's obligations — proving the content is present
         // in every active store, and recording where the document lives — need
         // the document's identity, so it is resolved ONCE here and its absence
@@ -6039,13 +6682,22 @@ impl FileSyncController {
         // re-parsed through the interpreter on every boot.
         let adapter = self.adapter(path)?;
         let disk_root = match adapter.document_identity() {
-            holon_core::DocumentIdentity::Embedded => adapter
-                .doc_id_from_content(&disk_content)
-                .map_err(|reason| AdapterRefusal {
+            holon_core::DocumentIdentity::Embedded => {
+                let declared = adapter.doc_id_from_content(&disk_content);
+                let claim = match &declared {
+                    Ok(id) => id.clone().map(PageClaim::Declares),
+                    Err(_) => Some(PageClaim::Unknown),
+                };
+                match claim {
+                    Some(claim) => self.page_claims.insert(canonical.clone(), claim),
+                    None => self.page_claims.remove(&canonical),
+                };
+                declared.map_err(|reason| AdapterRefusal {
                     path: path.to_path_buf(),
                     format: adapter.format_name(),
                     reason,
-                })?,
+                })?
+            }
             holon_core::DocumentIdentity::ByRecordedHome => {
                 self.last_projection_doc.get(&canonical).cloned()
             }
@@ -6059,7 +6711,9 @@ impl FileSyncController {
         if let Some(root) = &disk_root {
             match self.live_claimant_of(root, &canonical).await {
                 Ok(Some(claimant)) => {
-                    self.disclose_duplicate_doc_id(root, &claimant, path, &canonical);
+                    let is_copy = self.last_projection.get(&CanonicalPath::new(&claimant))
+                        == Some(&disk_content);
+                    self.disclose_duplicate_doc_id(root, &claimant, path, &canonical, is_copy);
                     return Ok(IngestOutcome::RefusedWhileClaimed(ClaimedId::Document(
                         root.clone(),
                     )));
@@ -6212,12 +6866,20 @@ impl FileSyncController {
         // block behind at all. It depends on nothing the resolution below
         // produces — the parse's parent is `no_parent()` and the controller
         // reparents afterwards.
+        let embeds_id =
+            ingest_adapter.document_identity() == holon_core::DocumentIdentity::Embedded;
         let new_parse = ingest_adapter
             .parse(path, &disk_content, &EntityUri::no_parent(), &self.root_dir)
-            .map_err(|reason| AdapterRefusal {
-                path: path.to_path_buf(),
-                format: ingest_adapter.format_name(),
-                reason,
+            .map_err(|reason| {
+                if embeds_id && disk_root.is_none() {
+                    self.page_claims
+                        .insert(canonical.clone(), PageClaim::ByName);
+                }
+                AdapterRefusal {
+                    path: path.to_path_buf(),
+                    format: ingest_adapter.format_name(),
+                    reason,
+                }
             })?;
         let id_in_file = ingest_adapter
             .doc_id_from_content(&disk_content)
@@ -6302,12 +6964,33 @@ impl FileSyncController {
                 // `Pasta.cook` in one folder name the same document. The
                 // second file would take the first one's home.
                 if let Some(doc) = &existing {
-                    match self.live_claimant_of(&doc.id, &canonical).await {
-                        Ok(Some(claimant)) => {
-                            self.disclose_shared_name_chain(&doc.id, &claimant, path, &canonical);
-                            return Ok(IngestOutcome::RefusedWhileClaimed(ClaimedId::Document(
-                                doc.id.clone(),
-                            )));
+                    if embeds_id && self.in_initial_scan() && !self.scan_read_out {
+                        self.page_claims
+                            .insert(canonical.clone(), PageClaim::ByName);
+                        self.name_waits.insert(canonical, basis);
+                        return Ok(IngestOutcome::WaitsForScan);
+                    }
+                    let (rival, claimed) = if embeds_id {
+                        (
+                            self.rival_for_named_page(&doc.id, &canonical).await,
+                            ClaimedId::NamedPage(doc.id.clone()),
+                        )
+                    } else {
+                        let home = self.live_claimant_of(&doc.id, &canonical).await;
+                        (
+                            home.map(|home| home.map(PageRival::Home)),
+                            ClaimedId::Document(doc.id.clone()),
+                        )
+                    };
+                    match rival {
+                        Ok(Some(rival)) => {
+                            self.disclose_shared_name_chain(doc, &rival, path, &canonical);
+                            if embeds_id {
+                                self.page_claims
+                                    .insert(canonical.clone(), PageClaim::ByName);
+                                self.refused_pages.insert(canonical, doc.id.clone());
+                            }
+                            return Ok(IngestOutcome::RefusedWhileClaimed(claimed));
                         }
                         // A page this session recorded a home for is judged
                         // by that home, gone or not.
@@ -6453,7 +7136,18 @@ impl FileSyncController {
             HomeMembership::Declared(m) => m.as_slice().to_vec(),
             HomeMembership::Untouched => Vec::new(),
         };
+        // The `file` row is of this path, and another page's file may have
+        // taken the path since: then its base and hash say nothing here.
+        let recorded = self.last_projection_doc.get(&canonical).cloned();
+        let row_of_other_page = recorded.as_ref().is_some_and(|doc| *doc != document_uri);
+        let recorded_file_of_page = recorded.as_ref() == Some(&document_uri);
         self.note_doc_home(&document_uri, path, membership)?;
+        // Until the stored texts are safe this is not the page's recorded
+        // file: the next try would overrule them without a copy.
+        match recorded {
+            Some(doc) => self.last_projection_doc.insert(canonical.clone(), doc),
+            None => self.last_projection_doc.remove(&canonical),
+        };
         self.note_block_homes(&new_parse.blocks, &canonical);
         if let Some(ref registrar) = self.alias_registrar {
             registrar.register_alias(&document_uri, path).await;
@@ -6489,13 +7183,15 @@ impl FileSyncController {
         let last = self
             .last_projection
             .get(&canonical)
-            .map(String::as_str)
-            .unwrap_or("");
+            .cloned()
+            .unwrap_or_default();
         // A boot row with a real hash says the store was at these bytes, so a
         // block the store lacks was lost, not deleted.
-        let store_may_be_ahead =
-            !last.is_empty() || !self.last_projection_hash.contains_key(&canonical);
-        let base_fresh = self.base_source.get(&canonical).map(String::as_str) == Some(last);
+        let store_may_be_ahead = !last.is_empty()
+            || row_of_other_page
+            || !self.last_projection_hash.contains_key(&canonical);
+        let base_fresh =
+            self.base_source.get(&canonical).map(String::as_str) == Some(last.as_str());
         let old_blocks: HashMap<EntityUri, Block> = if base_fresh
             && self.base_store.is_base_seeded(&base_key)
         {
@@ -6509,7 +7205,7 @@ impl FileSyncController {
             // consolidated store may already hold blocks (e.g. from
             // seed_default_layout); querying it ensures they are treated as
             // updates. Otherwise parse the last projected content.
-            let booted = if last.is_empty() {
+            let booted = if last.is_empty() && !row_of_other_page {
                 self.booted_base_for(&canonical, rel_path).await
             } else {
                 String::new()
@@ -6517,7 +7213,7 @@ impl FileSyncController {
             let base_text = if last.is_empty() {
                 booted.as_str()
             } else {
-                last
+                last.as_str()
             };
             let seed: HashMap<EntityUri, Block> = if base_text.is_empty() {
                 if last.is_empty() {
@@ -6532,7 +7228,8 @@ impl FileSyncController {
                          diff base comes from the store",
                     );
                 }
-                self.block_reader
+                let stored = self
+                    .block_reader
                     .get_blocks(&document_uri)
                     .await
                     .with_context(|| {
@@ -6540,10 +7237,15 @@ impl FileSyncController {
                             "seed the diff base from the store (doc {document_uri}, file {})",
                             path.display()
                         )
-                    })?
-                    .into_iter()
-                    .map(|b| (b.id.clone(), b))
-                    .collect()
+                    })?;
+                // Without a base no one can tell whether the user wrote a text
+                // in Holon or took it out of the file. A read-only file has no
+                // renderer to keep it with.
+                if !recorded_file_of_page && !self.is_read_only_path(path) {
+                    self.keep_unheld_texts(path, &document, &stored, &new_parse.blocks)
+                        .await?;
+                }
+                stored.into_iter().map(|b| (b.id.clone(), b)).collect()
             } else {
                 match ingest_adapter.parse(path, base_text, &EntityUri::no_parent(), &self.root_dir)
                 {
@@ -6596,9 +7298,11 @@ impl FileSyncController {
                 })
                 .collect();
             self.base_store.put_base(&base_key, snapshot);
-            self.base_source.insert(canonical.clone(), last.to_string());
+            self.base_source.insert(canonical.clone(), last);
             seed
         };
+        self.last_projection_doc
+            .insert(canonical.clone(), document_uri.clone());
         // A copy this file holds never became this document's block, so the
         // diff meets it as new once the copy resolves.
         let old_blocks = without_subtrees(old_blocks, &self.copies_held_by(&canonical));
@@ -7827,18 +8531,14 @@ impl FileSyncController {
         let mut puts_back = false;
         let mut put_back: Vec<(EntityUri, EntityUri, HashSet<CanonicalPath>)> = Vec::new();
         let mut deleted_here: HashSet<EntityUri> = HashSet::new();
-        for id in old_blocks.keys() {
+        let mut edited_in_holon: Vec<Block> = Vec::new();
+        for (id, base) in &old_blocks {
             if !new_blocks.contains_key(id) {
                 // The file that adopted it already deleted it as its copy's
                 // choice.
-                if self
-                    .block_reader
-                    .get_block_authoritative(id)
-                    .await?
-                    .is_none()
-                {
+                let Some(stored) = self.block_reader.get_block_authoritative(id).await? else {
                     continue;
-                }
+                };
                 // Never delete a foreign page doc-root. If a companion file
                 // stops inlining a page's heading, that page still lives in its
                 // own page-file — its deletion is that file's concern, not
@@ -7884,6 +8584,12 @@ impl FileSyncController {
                         continue;
                     }
                 }
+                if !self.is_read_only_path(path)
+                    && self.text_without_id(path, &document_uri, &stored)?
+                        != self.text_without_id(path, &document_uri, base)?
+                {
+                    edited_in_holon.push(stored);
+                }
                 has_structural_changes = true;
                 deleted_here.insert(id.clone());
                 let mut params: holon_api::StorageEntity = HashMap::new();
@@ -7897,6 +8603,16 @@ impl FileSyncController {
                 );
                 operations.push(("delete".to_string(), params));
             }
+        }
+        // The user deleted the text that the file had, not a later one.
+        if !edited_in_holon.is_empty() {
+            let known: Vec<Block> = new_blocks_vec
+                .iter()
+                .chain(old_blocks.values())
+                .cloned()
+                .collect();
+            self.keep_unheld_texts(path, &doc, &edited_in_holon, &known)
+                .await?;
         }
         // A deletion from this file that another file's copy undid is said, not
         // silent. A refused adoption says so on its own heading.
@@ -8712,11 +9428,67 @@ impl FileSyncController {
         );
         let hash = self.note_projection_hash(canonical, hash);
         // The base goes to disk BEFORE the row that vouches for its hash.
+        let base_hash = self.store_base_or_disclose(rel_path, projection).await;
+        self.write_file_row(
+            canonical,
+            rel_path,
+            &hash,
+            &base_hash,
+            document_id,
+            read_only_members,
+        )
+        .await
+    }
+
+    /// Record in the `file` row of `canonical` that the file moved there with
+    /// `doc_id` and `base`: the ingest of unchanged bytes writes no row. The
+    /// hash is owed as after a write-back, except beside read-only members,
+    /// whose row is damaged without one.
+    async fn record_moved_home(
+        &mut self,
+        doc_id: &EntityUri,
+        canonical: &CanonicalPath,
+        base: &str,
+    ) -> Result<()> {
+        let path = canonical.as_path_buf().clone();
+        let rel_path = path.strip_prefix(&self.root_dir).with_context(|| {
+            format!(
+                "{} is outside the vault {}",
+                path.display(),
+                self.root_dir.display()
+            )
+        })?;
+        let base_hash = if base.is_empty() {
+            String::new()
+        } else {
+            self.store_base_or_disclose(rel_path, base).await
+        };
+        if !base_hash.is_empty() {
+            self.booted_base_hash
+                .insert(canonical.clone(), base_hash.clone());
+        }
+        let members = self
+            .persisted_read_only_blocks
+            .get(canonical)
+            .cloned()
+            .unwrap_or_default();
+        let hash = match self.last_projection_hash.get(canonical) {
+            Some(hash) if !members.is_empty() => hash.clone(),
+            _ => String::new(),
+        };
+        self.write_file_row(canonical, rel_path, &hash, &base_hash, doc_id, &members)
+            .await
+    }
+
+    /// Store `projection` as the merge base of `rel_path` and return the hash
+    /// its row may record: the empty one when the store failed, which is
+    /// disclosed.
+    async fn store_base_or_disclose(&self, rel_path: &Path, projection: &str) -> String {
         let stored = self
             .base_sidecars
             .put(&EntityUri::file(&rel_path.to_string_lossy()), projection)
             .await;
-        let base_hash = match stored {
+        match stored {
             Ok(base_hash) => base_hash,
             // A vault Holon may read but not write still ingests (the
             // boot-always directive): the row records NO base, which the
@@ -8731,16 +9503,7 @@ impl FileSyncController {
                 }
                 String::new()
             }
-        };
-        self.write_file_row(
-            canonical,
-            rel_path,
-            &hash,
-            &base_hash,
-            document_id,
-            read_only_members,
-        )
-        .await
+        }
     }
 
     /// Record `hash` in memory as the bytes of `canonical`, and return the
@@ -8948,9 +9711,10 @@ impl FileSyncController {
         }
     }
 
-    /// Write the `file` row of `canonical`. A row this session already wrote
-    /// with the empty hash, the same document and base and no members is not
-    /// written again.
+    /// Write the `file` row of `canonical`, which takes the page away from each
+    /// other row that recorded it. A row this session already wrote with the
+    /// empty hash, the same document and base and no members is not written
+    /// again.
     async fn write_file_row(
         &mut self,
         canonical: &CanonicalPath,
@@ -8996,6 +9760,18 @@ impl FileSyncController {
                     canonical.as_path_buf().display()
                 )
             })?;
+        let emptied: Vec<CanonicalPath> = self
+            .last_projection_doc
+            .iter()
+            .filter(|(file, page)| *page == document_id && *file != canonical)
+            .map(|(file, _)| file.clone())
+            .collect();
+        for file in emptied {
+            self.last_projection_doc.remove(&file);
+            self.last_projection_hash.remove(&file);
+            self.booted_base_hash.remove(&file);
+            self.empty_hash_rows.remove(&file);
+        }
         if empty_row {
             self.empty_hash_rows.insert(
                 canonical.clone(),
@@ -9011,21 +9787,22 @@ impl FileSyncController {
 
     /// The files whose row holds the empty hash while Holon knows the hash of
     /// the bytes it wrote last, each with those bytes (the merge base the next
-    /// boot needs). A file holding a copy keeps the empty hash and is owed
-    /// only the base of bytes written after its row was.
-    fn owed_hash_stamps(&self) -> Vec<(CanonicalPath, EmptyHashRow, String, String)> {
+    /// boot needs), or with none when only the row knows the base. A file
+    /// holding a copy keeps the empty hash and is owed only the base of bytes
+    /// written after its row was.
+    fn owed_hash_stamps(&self) -> Vec<(CanonicalPath, EmptyHashRow, String, Option<String>)> {
         self.empty_hash_rows
             .iter()
             .filter_map(|(canonical, row)| {
                 let projection = self
                     .last_projection
                     .get(canonical)
-                    .cloned()
-                    .unwrap_or_default();
+                    .filter(|last| !last.is_empty())
+                    .cloned();
                 let hash = if self.holds_copy(canonical) {
-                    if projection.is_empty()
-                        || crate::base_sidecar::BaseSidecars::hash(&projection) == row.base_hash
-                    {
+                    if projection.as_deref().is_none_or(|last| {
+                        crate::base_sidecar::BaseSidecars::hash(last) == row.base_hash
+                    }) {
                         return None;
                     }
                     String::new()
@@ -9065,7 +9842,11 @@ impl FileSyncController {
         let owed = self.owed_hash_stamps();
         for (i, (canonical, row, hash, projection)) in owed.iter().enumerate() {
             let file_uri = EntityUri::file(&row.rel_path.to_string_lossy());
-            let recorded = match self.base_sidecars.put(&file_uri, projection).await {
+            let stored = match projection {
+                Some(projection) => self.base_sidecars.put(&file_uri, projection).await,
+                None => Ok(row.base_hash.clone()),
+            };
+            let recorded = match stored {
                 // The base goes to disk BEFORE the row that vouches for its
                 // hash: a crash in between leaves a base the row refuses, not
                 // one it wrongly accepts.
@@ -9430,6 +10211,10 @@ impl FileSyncController {
         };
         let path = vault_path.as_path().to_path_buf();
         let canonical = CanonicalPath::new(&path);
+        if self.waits_for_its_file(doc_id) {
+            info!("[FileSyncController] {doc_id} is written when the user said which file is its");
+            return Ok(BlockChangeVerdict::Handled);
+        }
         if self.backlog_holds_a_twin_of(doc_id, &path) {
             info!(
                 "[FileSyncController] {} waits for the read-only backlog before {} is written: a \
@@ -9488,6 +10273,11 @@ impl FileSyncController {
         self.owe_render(doc_id, &canonical, rendered, images);
         self.drive_writeback_net().await?;
         self.catch_up_failure(doc_id)?;
+        if matches!(self.ingest_results.get(doc_id), Some(Err(e)) if is_read_only_failure(e)) {
+            let failed = self.ingest_results.remove(doc_id).expect("matched above");
+            let disclosed = AlreadyDisclosed(format!("write-back of {doc_id} not landed"));
+            return Err(failed.expect_err("matched above").context(disclosed));
+        }
         Ok(BlockChangeVerdict::Handled)
     }
 
@@ -9994,6 +10784,9 @@ impl FileSyncController {
                 }
                 // No entry: the stat that failed is the next tick's question.
                 Ok(IngestOutcome::UnsettledIdentity) => {}
+                Ok(IngestOutcome::WaitsForScan) => {
+                    unreachable!("a file waits only during the initial scan")
+                }
                 Err(e) => {
                     self.ingest_quarantine.insert(
                         canonical.clone(),
@@ -10357,6 +11150,16 @@ impl FileSyncController {
             return Ok(());
         }
         let canonical = CanonicalPath::new(&path);
+        let retitled = self
+            .followed_chains
+            .get(page_id)
+            .is_some_and(|followed| *followed != chain);
+        if !retitled {
+            self.followed_chains.insert(page_id.clone(), chain.clone());
+            if self.home_spells_title_differently(page_id, &chain, &canonical) {
+                return Ok(());
+            }
+        }
         // D3 / identity plan §5: a page RENAME changes its authoritative title,
         // so its file moves from `<old-title>.org` to this `<new-title>.org`.
         // Capture the page's PREVIOUS on-disk home (the alias registry is
@@ -10458,6 +11261,7 @@ impl FileSyncController {
                 }
             }
         }
+        self.followed_chains.insert(page_id.clone(), chain);
         self.last_projection.insert(canonical.clone(), rendered);
         self.sync_base_at(&canonical);
         tracing::info!(
@@ -10583,6 +11387,33 @@ impl FileSyncController {
         ))
     }
 
+    /// Whether the recorded file of `page_id` is on disk and only spells the
+    /// page's title in another way than `derived`. It keeps the user's
+    /// spelling.
+    fn home_spells_title_differently(
+        &self,
+        page_id: &EntityUri,
+        chain: &[String],
+        derived: &CanonicalPath,
+    ) -> bool {
+        let Some(home) = self.doc_home.get(page_id) else {
+            return false;
+        };
+        let home = home.as_path_buf();
+        let keys = |names: &[String]| -> Vec<holon_api::PageTitleKey> {
+            names
+                .iter()
+                .map(|name| holon_api::PageTitleKey::of(name))
+                .collect()
+        };
+        home != derived.as_path_buf()
+            && home.extension() == derived.as_path_buf().extension()
+            && self.fs.exists(home)
+            && home
+                .strip_prefix(&self.root_dir)
+                .is_ok_and(|rel| keys(&path_to_name_chain(rel)) == keys(chain))
+    }
+
     /// Every file that currently claims to home `page_id`, deduplicated and
     /// PROVEN inside the vault (each one may feed an `fs.remove`).
     ///
@@ -10627,9 +11458,26 @@ impl FileSyncController {
     /// present on disk) is skipped. New-file writes seed `last_projection`,
     /// the merge base the watcher event for our own write diffs against.
     pub async fn materialize_missing_page_files(&mut self) -> Result<()> {
+        self.home_pages_at_refused_files().await?;
         self.apply_waiting_renames().await;
         let docs = self.block_reader.iter_documents_with_blocks().await?;
         for (doc_id, blocks) in docs {
+            if self.doc_home.contains_key(&doc_id) && !self.followed_chains.contains_key(&doc_id) {
+                match self.authoritative_name_chain(&doc_id).await {
+                    Ok(chain) => {
+                        self.followed_chains.insert(doc_id.clone(), chain);
+                    }
+                    Err(e) => {
+                        self.disclose_derivation_failure(
+                            &doc_id,
+                            &e,
+                            "materialize_missing_page_files: this page's file may not follow its \
+                             next title; sweep continues",
+                        );
+                        continue;
+                    }
+                }
+            }
             if blocks.is_empty() {
                 continue;
             }
@@ -10659,6 +11507,9 @@ impl FileSyncController {
             let path = vault_path.as_path().to_path_buf();
             let canonical = CanonicalPath::new(&path);
             if self.last_projection.contains_key(&canonical) {
+                continue;
+            }
+            if self.waits_for_its_file(&doc_id) {
                 continue;
             }
             // Written by the sweep that runs when the backlog drains, unless
@@ -11298,7 +12149,8 @@ impl FileSyncController {
         }
     }
 
-    /// Resolve a doc_id to a filesystem path via DocumentManager.
+    /// The file of a document: its recorded home, else the path of its name
+    /// chain.
     ///
     /// Return-type contract (Fork B B1 / §3.1 Finding A — do NOT collapse the
     /// two `None`-like cases into one):
@@ -11319,6 +12171,12 @@ impl FileSyncController {
         doc_id: &EntityUri,
         intent: PathIntent,
     ) -> Result<Option<VaultPath>> {
+        // A file that has become the file of another page is no home of this
+        // page, whichever record still says so.
+        let holds_other_page = |path: &CanonicalPath| {
+            let held = self.last_projection_doc.get(path);
+            held.is_some_and(|held| held != doc_id)
+        };
         // Try alias registrar first (fastest path). An alias records where a
         // document's file actually is (ingested or written), where the name
         // chain below only says where a page of that title would go, so a doc
@@ -11327,10 +12185,12 @@ impl FileSyncController {
         // hold — assert it here rather than trust it, so NO path this function
         // yields can name a file outside the vault.
         if let Some(ref registrar) = self.alias_registrar {
-            if let Some(path) = registrar.resolve_alias_to_path(doc_id).await {
+            let alias = registrar.resolve_alias_to_path(doc_id).await;
+            if let Some(path) = alias.filter(|path| !holds_other_page(&CanonicalPath::new(path))) {
                 let path = VaultPath::inside(&self.root_dir, path)
                     .with_context(|| format!("doc_id_to_path({doc_id}): alias-registrar path"))?;
                 self.clear_failure(doc_id, PATH_DERIVATION_SITE);
+                self.has_its_path(doc_id);
                 return Ok(Some(path));
             }
         }
@@ -11345,7 +12205,18 @@ impl FileSyncController {
         // before the home record is consulted for a path.
         let chain = self.doc_manager.name_chain(doc_id).await?;
         if chain.is_empty() {
+            self.has_its_path(doc_id);
             return Ok(None);
+        }
+        // A page's file need not carry the page's title, so the title decides
+        // only for a page that has no file yet.
+        let home = self.doc_home.get(doc_id);
+        if let Some(home) = home.filter(|home| !holds_other_page(home)) {
+            let path = VaultPath::inside(&self.root_dir, home.as_path_buf().clone())
+                .with_context(|| format!("doc_id_to_path({doc_id}): recorded home"))?;
+            self.clear_failure(doc_id, PATH_DERIVATION_SITE);
+            self.has_its_path(doc_id);
+            return Ok(Some(path));
         }
         let path = VaultPath::page_file_from_name_chain(&self.root_dir, &chain)
             .with_context(|| format!("doc_id_to_path({doc_id})"))?;
@@ -11361,6 +12232,7 @@ impl FileSyncController {
                 }
             }
             self.refuse_contested_path(doc_id, &path)?;
+            self.has_its_path(doc_id);
         }
         self.clear_failure(doc_id, PATH_DERIVATION_SITE);
         Ok(Some(path))
@@ -11385,6 +12257,21 @@ impl FileSyncController {
     fn refuse_contested_path(&self, doc_id: &EntityUri, path: &VaultPath) -> Result<()> {
         let key = PathCollisionKey::of(CanonicalPath::new(path.as_path()).as_path_buf());
         if let Some((owner, home)) = self.doc_home.other_at_key(doc_id, &key) {
+            if let Some(disclosure) = &self.writeback_disclosure {
+                let file = path.as_path();
+                let title = file.file_stem().expect("a page file has a name");
+                disclosure.writeback_stalled(
+                    file,
+                    &format!(
+                        "the page {title:?} has no file, so its edits are only in Holon: {} is \
+                         the file of another page. Give the page {title:?} another title in \
+                         Holon, and it gets a file of its own.",
+                        file.display()
+                    ),
+                );
+                let mut pages = self.without_file.lock().expect("without_file poisoned");
+                pages.insert(doc_id.clone(), file.to_path_buf());
+            }
             anyhow::bail!(
                 "AMBIGUOUS PAGE-FILE PATH: {doc_id} derives {} from its name chain, but \
                  {owner} already homes {}, the same file on a case- and \
@@ -11397,6 +12284,14 @@ impl FileSyncController {
             );
         }
         Ok(())
+    }
+
+    /// Lift the notice that `doc_id` has no file.
+    fn has_its_path(&self, doc_id: &EntityUri) {
+        let mut pages = self.without_file.lock().expect("without_file poisoned");
+        if let (Some(path), Some(disclosure)) = (pages.remove(doc_id), &self.writeback_disclosure) {
+            disclosure.writeback_resumed(&path);
+        }
     }
 
     /// Re-arm the loud disclosure for ONE `(doc, site)` after that site's
@@ -12045,6 +12940,13 @@ enum ProjectionWrite {
 /// error by kind without an errno, and for platforms whose mapping lags).
 fn is_read_only_fs(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::ReadOnlyFilesystem || e.raw_os_error() == Some(30)
+}
+
+/// A read that a read-only file system stopped: no retry helps.
+fn is_read_only_failure(e: &anyhow::Error) -> bool {
+    e.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(is_read_only_fs)
 }
 
 /// Read a file's content, treating a missing file as empty content (a

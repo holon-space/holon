@@ -340,6 +340,7 @@ impl BlockReader for FakeStore {
         }
         let mut hashes = self.hashes.lock().unwrap();
         hashes.retain(|(u, _)| u != uri);
+        projection.take_page_from(hashes.iter_mut().map(|(_, row)| row));
         hashes.push((uri.clone(), projection.clone()));
         Ok(())
     }

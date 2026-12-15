@@ -3068,3 +3068,95 @@ fn a_refused_kept_copy_keeps_each_save_of_the_user() {
         },
     );
 }
+
+/// A block changes in Holon, and before the file has the change the user
+/// deletes the block in the file. The deletion is of the
+/// text that the file had: the changed text stays in exactly one copy, which a
+/// notice names. Without a change the block goes and no copy is made.
+///
+/// Runs every case of its input space, so there is nothing to draw.
+#[test]
+fn a_block_deleted_in_the_file_keeps_the_change_the_file_never_had() {
+    let mut broken = Vec::new();
+    for kind in [
+        None,
+        Some(MountKind::PageShare),
+        Some(MountKind::BlockShare),
+    ] {
+        for closed in [false, true] {
+            for changed in [false, true] {
+                for pick in 0..HEADLINES.len() {
+                    let case = format!(
+                        "file {kind:?}, deleted while Holon is closed {closed}, \
+                         changed {changed}, block {pick}"
+                    );
+                    let found = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("tokio runtime")
+                        .block_on(delete_beside_a_change(kind, closed, changed, pick));
+                    println!("[case] {case}: {found:?}");
+                    broken.extend(found.err().map(|e| format!("{case}: {e}")));
+                }
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+async fn delete_beside_a_change(
+    kind: Option<MountKind>,
+    closed: bool,
+    changed: bool,
+    pick: usize,
+) -> Result<(), String> {
+    const CHANGE: &str = "changed in Holon";
+    let mut run = Run::start(
+        kind.unwrap_or(MountKind::PageShare),
+        Registered::BeforeBoot,
+        Start::FileOnDisk,
+        kind.is_some(),
+        None,
+    )
+    .await?;
+    // Holon's write gives the file a merge base.
+    run.apply(0, &Edit::Content { pick: 0 }).await?;
+    let (_, chunks) = headline_chunks(&render(&run.v)?);
+    let id = chunk_id(&chunks[pick]).expect("each headline has an id");
+    if changed {
+        let mut store = run.v.store.lock().unwrap();
+        store.get_mut(&id).expect("a stored block").content = CHANGE.to_string();
+    }
+    let calls = run.v.disclosures.calls().len();
+    let pick = pick_of(&run.v.path, &id)?;
+    edit_outside(&run.v.path, 1, &OutsideEdit::Delete { pick })?;
+    match closed {
+        true => run.restart(true).await?,
+        false => run.watch().await?,
+    }
+    if run.v.store.lock().unwrap().contains_key(&id) {
+        return Err(format!("{id} is still stored"));
+    }
+    let root = run.v.path.parent().expect("the vault root");
+    let copies: Vec<PathBuf> = std::fs::read_dir(root)
+        .expect("read the vault")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| holon_core::conflict_copy::is_conflict_copy(path))
+        .collect();
+    let mut notices = run.v.disclosures.calls().split_off(calls);
+    // Each read of a file that succeeds is reported too.
+    notices.retain(|notice| !notice.starts_with("recovered "));
+    match (changed, copies.as_slice()) {
+        (false, []) if notices.is_empty() => Ok(()),
+        (true, [copy])
+            if std::fs::read_to_string(copy)
+                .expect("read the copy")
+                .contains(CHANGE)
+                && notices.len() == 1
+                && notices[0].contains(&copy.display().to_string()) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!("copies {copies:?}, notices {notices:?}")),
+    }
+}

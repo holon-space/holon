@@ -1078,7 +1078,8 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     ordering,
                     fs.clone(),
                     clock,
-                );
+                )
+                .with_seed_assets(&config.seed_assets);
                 if let Some(hook_cmd) = config.post_write_hook.clone() {
                     controller = controller.with_post_write_hook(hook_cmd);
                 }
@@ -1979,6 +1980,9 @@ async fn run_file_sync_controller(
             panic!("[crash-injection] the file-sync controller dies during the initial scan");
         }
         for (file_path, _content) in preloaded {
+            ingest_at_boot(&mut controller, file_path, &mut failures).await;
+        }
+        for file_path in controller.take_waiting_files() {
             ingest_at_boot(&mut controller, file_path, &mut failures).await;
         }
         // ONE end-of-scan convergence wait (30s loud ceiling). A stall becomes

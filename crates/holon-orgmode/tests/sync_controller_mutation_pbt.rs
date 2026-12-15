@@ -2404,10 +2404,9 @@ mod fast_path_loro_presence_tests {
             _: &str,
             projection: &holon_filesystem::FileProjection,
         ) -> Result<()> {
-            self.hashes
-                .lock()
-                .unwrap()
-                .insert(uri.as_str().to_string(), projection.clone());
+            let mut rows = self.hashes.lock().unwrap();
+            projection.take_page_from(rows.values_mut());
+            rows.insert(uri.as_str().to_string(), projection.clone());
             Ok(())
         }
     }
@@ -4735,6 +4734,14 @@ mod duplicate_block_slug_tests {
                 raised[0]
             );
         }
+        assert!(
+            raised[0].contains("compare the two before you delete one")
+                && !["copy", "stray"]
+                    .iter()
+                    .any(|word| raised[0].contains(word)),
+            "the two files have different texts, so neither is a copy to delete: {}",
+            raised[0]
+        );
     }
 
     /// `FIRST`'s `#+ID:` — the doc root `dupblk-shared` is stored under.
@@ -5606,4 +5613,1960 @@ fn a_refused_file_waits() {
         edited.get() > 0,
         "no case changed the store while the file was refused"
     );
+}
+
+/// A refused file keeps its bytes whichever way the store's later text is
+/// rendered, also the second time. Not a random draw: the two callers of the
+/// write-back are the whole input space; `a_refused_file_waits` draws the
+/// edits.
+#[tokio::test]
+async fn a_refused_file_waits_for_each_caller_of_the_write_back() {
+    let mut written = Vec::new();
+    for re_render in [false, true] {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut fixture = TestFixture::new(temp_dir.path());
+        let doc = fixture.doc_id.clone();
+        let path = fixture.file_path();
+        let baseline =
+            stabilize_blocks(&generate_baseline_blocks(&doc, 0), &doc, &fixture.root_dir);
+        fixture.seed_blocks(&baseline);
+        fixture.controller.initialize().await.expect("initialize");
+        let org = OrgRenderer::render_entitys(&baseline, &path, &doc)
+            .expect("org render")
+            .text;
+        std::fs::write(&path, format!("#+ID: {}\n{org}", doc.id())).unwrap();
+        let _ = fixture.controller.on_file_changed(&path).await.unwrap();
+        fixture
+            .controller
+            .seed_holder_from_authority(&doc)
+            .await
+            .unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        let refused = format!("{good}* [#A] File line\n:PROPERTIES:\n:priority: B\n:END:\n");
+        std::fs::write(&path, &refused).unwrap();
+        let read = fixture.controller.on_file_changed(&path).await;
+        assert!(
+            read.is_err_and(|e| e.is::<holon_filesystem::AdapterRefusal>()),
+            "premise: the adapter refuses\n{refused}"
+        );
+        for title in ["Edited", "Edited again"] {
+            let mut block = fixture.store.get_all_blocks(doc.as_str())[0].clone();
+            apply_block_mutation(&mut block, &BlockMutation::SetTitle(title.to_string()));
+            fixture.store.apply_update(block.clone());
+            if re_render {
+                fixture
+                    .controller
+                    .re_render_all_tracked(&std::collections::HashSet::new())
+                    .await
+                    .expect("re-render");
+            } else {
+                write_back(&mut fixture, &doc, &block)
+                    .await
+                    .expect("an edit");
+            }
+            let disk = std::fs::read_to_string(&path).unwrap();
+            let caller = if re_render {
+                "re_render_all_tracked"
+            } else {
+                "on_block_changed"
+            };
+            println!("[case] {caller} after {title:?}: kept {}", disk == refused);
+            if disk != refused {
+                written.push(format!("{caller} after {title:?}"));
+            }
+        }
+    }
+    assert!(
+        written.is_empty(),
+        "the refused file was written by {written:?}"
+    );
+}
+
+/// A page and the files that take its name while Holon is closed, or while it
+/// runs: which file is the page's, and what every other file gets.
+mod a_file_without_an_id_takes_no_claimed_page {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use holon_api::capability::Consolidator;
+    use holon_filesystem::BlockDelta;
+    use holon_filesystem::IngestOutcome;
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+    use crate::org_vault_double::DOC_ID;
+    use crate::org_vault_double::MapAliasRegistrar;
+    use crate::org_vault_double::Vault;
+    use crate::org_vault_double::vault;
+
+    const PAGE: &str = "page-p";
+    const OTHER_PAGE: &str = "page-q";
+    /// No page in Holon has this id.
+    const UNKNOWN_PAGE: &str = "page-x";
+    const PAGE_FILE: &str = "My notes.org";
+    const RESPELLED_FILE: &str = "My  notes.org";
+    const OTHER_FILE: &str = "Other page.org";
+
+    /// What became of the page's file. Two files that exchange a part of their
+    /// blocks are not drawn: that start overflows the stack.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PageFile {
+        Stays,
+        Renamed,
+        MovedToFolder,
+        /// It and the file of another page exchanged their names.
+        Exchanged,
+        Deleted,
+        /// The file of another page took its name.
+        Replaced,
+        /// So did a file that Holon refuses, of a page that is not in Holon.
+        /// One that Holon reads adds a page of this name, as `NewId::Own` does.
+        ReplacedByAnUnknownPage,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PageText {
+        Unchanged,
+        Edited,
+        /// The text does not parse; the page id in it does.
+        Broken,
+        /// As `Broken`, and none of the page's lines is left in it.
+        BrokenAnew,
+        /// The page id in it is refused.
+        BadId,
+    }
+
+    /// The recorded state of the page's file at the next start.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Row {
+        Recorded,
+        /// Holon stopped before it recorded what it wrote.
+        EmptyHash,
+        /// The store is kept, the recorded file state is not.
+        Lost,
+    }
+
+    /// How the page's file got another spelling of the title as its name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Respelled {
+        No,
+        WhileClosed,
+        WhileRunning,
+    }
+
+    /// The row of the old name of a respelled file, as a database holds it
+    /// that an older Holon wrote.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OldRow {
+        /// It records no page.
+        Emptied,
+        /// It records the page. A new file there has a text of its own.
+        Recorded,
+        /// It records the page. A new file there is a copy of the old text.
+        RecordedCopy,
+    }
+
+    /// What the user does to the page in Holon.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HolonEdit {
+        Nothing,
+        ChangeLine,
+        AddBlock,
+        DeleteBlock,
+    }
+
+    /// How the user says which of several files is the page's.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Choice {
+        /// The other files get other names.
+        Rename,
+        /// As `Rename`, and Holon sees a deletion and a new file.
+        DeleteAndCreate,
+        /// The page's file gets the page's id line.
+        IdLine,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum NewId {
+        No,
+        OfPage,
+        Own,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Case {
+        in_folder: bool,
+        /// Whether the page's file declares the page's id. A file without one
+        /// is the page's by its name and its recorded state.
+        declares: bool,
+        respelled: Respelled,
+        old_row: OldRow,
+        /// Whether the rows of vanished files stay, as after a stop before the
+        /// app's own sync pass dropped them.
+        keeps_old_rows: bool,
+        page_file: PageFile,
+        /// The text of the page's file, or of the file that took its name.
+        text: PageText,
+        row: Row,
+        /// Whether the files change while Holon runs.
+        running: bool,
+        /// The files of the Loro store: without them Holon finds a page's file
+        /// by its title.
+        aliases: bool,
+        new_files: Vec<NewId>,
+        /// Turns the list of free names before `new_files` take them.
+        first_name: usize,
+        /// The sort keys of the files in the first read order.
+        order: Vec<u8>,
+        choice: Choice,
+        /// The edit while no file is the page's.
+        while_waiting: HolonEdit,
+        /// Whether Holon starts again between that edit and the choice.
+        restart_while_waiting: bool,
+    }
+
+    fn drawer(id: &str) -> String {
+        format!(":PROPERTIES:\n:ID: {id}\n:END:\n")
+    }
+
+    const BROKEN: &str = "* [#A] Broken\n:PROPERTIES:\n:ID: p-c\n:priority: B\n:END:\n";
+
+    fn page_text(declares: bool, text: PageText) -> String {
+        let id = match (text, declares) {
+            (PageText::BadId, _) => format!("#+ID: block:{PAGE}\n"),
+            (_, true) => format!("#+ID: {PAGE}\n"),
+            (_, false) => String::new(),
+        };
+        let first = match text {
+            PageText::Edited => "Buy bread",
+            _ => "Buy milk",
+        };
+        let mut org = match text {
+            PageText::BrokenAnew => id,
+            _ => format!(
+                "{id}* {first}\n{}* Call the dentist\n{}",
+                drawer("p-a"),
+                drawer("p-b")
+            ),
+        };
+        match text {
+            PageText::Edited => org.push_str(&format!("* Added\n{}", drawer("p-c"))),
+            PageText::Broken | PageText::BrokenAnew => org.push_str(BROKEN),
+            PageText::Unchanged | PageText::BadId => {}
+        }
+        org
+    }
+
+    fn new_line(i: usize) -> String {
+        format!("The line of new file {i}")
+    }
+
+    fn new_text(i: usize, id: NewId) -> String {
+        let id = match id {
+            NewId::No => String::new(),
+            NewId::OfPage => format!("#+ID: {PAGE}\n"),
+            NewId::Own => format!("#+ID: new-{i}\n"),
+        };
+        format!("{id}* {}\n", new_line(i))
+    }
+
+    impl Case {
+        /// A store without history cannot tell a deleted block from a lost one
+        /// (`store_may_be_ahead` in `ingest_file`), so a file that the user
+        /// changed, also only by the id line, brings the block back.
+        fn deleted_block_comes_back(&self) -> bool {
+            self.row == Row::Recorded
+                && self.while_waiting == HolonEdit::DeleteBlock
+                && (self.text == PageText::Edited || self.choice == Choice::IdLine)
+        }
+
+        /// The hash of the page's row is cleared, Holon refuses the file at the
+        /// page's own place, and no new file has an id of its own.
+        fn no_hash_and_page_file_refused(&self) -> bool {
+            self.row == Row::EmptyHash
+                && !self.running
+                && self.page_file == PageFile::Replaced
+                && !matches!(self.text, PageText::Unchanged | PageText::Edited)
+                && !self.new_files.contains(&NewId::Own)
+        }
+
+        /// The free names that name the page, the page's own title first.
+        fn names(&self) -> Vec<&'static str> {
+            let mut names = match self.page_file {
+                PageFile::Renamed | PageFile::MovedToFolder | PageFile::Deleted => vec![PAGE_FILE],
+                PageFile::Stays
+                | PageFile::Exchanged
+                | PageFile::Replaced
+                | PageFile::ReplacedByAnUnknownPage => vec![],
+            };
+            names.push(match self.respelled {
+                Respelled::No => RESPELLED_FILE,
+                Respelled::WhileClosed | Respelled::WhileRunning => PAGE_FILE,
+            });
+            names.push("My   notes.org");
+            let turn = self.first_name % names.len();
+            names.rotate_left(turn);
+            names
+        }
+    }
+
+    type Outcomes = HashMap<PathBuf, Result<IngestOutcome>>;
+
+    async fn read_files(
+        controller: &mut FileSyncController,
+        files: &[PathBuf],
+        outcomes: &mut Outcomes,
+    ) {
+        for file in files {
+            let outcome = controller.on_file_changed(file).await;
+            outcomes.insert(file.clone(), outcome);
+        }
+    }
+
+    /// One start over `files`, all the files on disk.
+    async fn boot(controller: &mut FileSyncController, files: &[PathBuf]) -> Outcomes {
+        let mut outcomes = HashMap::new();
+        controller.initialize().await.expect("initialize");
+        controller.begin_initial_scan();
+        read_files(controller, files, &mut outcomes).await;
+        let waiting = controller.take_waiting_files();
+        read_files(controller, &waiting, &mut outcomes).await;
+        controller
+            .finish_initial_scan(30_000)
+            .await
+            .expect("finish the scan");
+        outcomes
+    }
+
+    /// What a running session does after a change that names no page.
+    async fn re_render(controller: &mut FileSyncController) {
+        controller
+            .re_render_all_tracked(&std::collections::HashSet::new())
+            .await
+            .expect("re-render the files that Holon read in");
+    }
+
+    fn row_key(v: &Vault, file: &Path) -> EntityUri {
+        let root = v.path.parent().unwrap();
+        EntityUri::file(file.strip_prefix(root).unwrap().to_str().unwrap())
+    }
+
+    /// `OrgModeSyncProvider::sync` drops the rows of vanished files in a task
+    /// beside the scan. The scan of the same start can still load them.
+    fn drop_old_rows(v: &Vault, files: &[PathBuf]) {
+        let on_disk: Vec<EntityUri> = files.iter().map(|file| row_key(v, file)).collect();
+        v.rows
+            .lock()
+            .unwrap()
+            .retain(|file, _| on_disk.contains(file));
+    }
+
+    /// Which file a start must find to be the file of the page.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Home {
+        /// A file says which page it is of, or tries to.
+        Declared,
+        File(PathBuf),
+        Nobody,
+    }
+
+    fn expected_home(
+        v: &Vault,
+        controller: &FileSyncController,
+        page_id: &EntityUri,
+        files: &Files,
+    ) -> Home {
+        let text = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let id_line = |path: &PathBuf| {
+            let text = text(path);
+            let line = text.lines().find(|line| line.starts_with("#+ID:"));
+            line.map(str::to_string)
+        };
+        let of_page = [format!("#+ID: {PAGE}"), format!("#+ID: block:{PAGE}")];
+        if files
+            .all
+            .iter()
+            .any(|path| id_line(path).is_some_and(|line| of_page.contains(&line)))
+        {
+            return Home::Declared;
+        }
+        let of_others = [OTHER_PAGE, UNKNOWN_PAGE].map(|page| format!("#+ID: {page}"));
+        let rows = v.rows.lock().unwrap();
+        let recorded: Vec<&PathBuf> = files
+            .all
+            .iter()
+            .filter(|path| {
+                !id_line(path).is_some_and(|line| of_others.contains(&line))
+                    && rows
+                        .get(&row_key(v, path))
+                        .is_some_and(|row| row.document_id.as_ref() == Some(page_id))
+            })
+            .collect();
+        let candidates = match recorded.len() {
+            0 => files
+                .all
+                .iter()
+                .filter(|path| !id_line(path).is_some_and(|line| !line.contains("block:")))
+                .collect(),
+            1 => recorded,
+            _ => recorded
+                .into_iter()
+                .filter(|path| {
+                    rows[&row_key(v, path)].content_hash == controller.projection_hash(&text(path))
+                })
+                .collect(),
+        };
+        match candidates.as_slice() {
+            [home] => Home::File((*home).clone()),
+            _ => Home::Nobody,
+        }
+    }
+
+    fn rows_of(v: &Vault, page_id: &EntityUri) -> usize {
+        let rows = v.rows.lock().unwrap();
+        rows.values()
+            .filter(|row| row.document_id.as_ref() == Some(page_id))
+            .count()
+    }
+
+    fn with_aliases(
+        controller: FileSyncController,
+        aliases: &Option<Arc<MapAliasRegistrar>>,
+    ) -> FileSyncController {
+        match aliases {
+            Some(aliases) => controller.with_alias_registrar(aliases.clone()),
+            None => controller,
+        }
+    }
+
+    /// Restarts with a recorded hash to load, restarts with only the page's
+    /// row and its empty hash, and restarts of cases that lost their rows.
+    static RESTARTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+    /// The next start of a case. It has rows of the last one to load, except
+    /// in a case that lost them.
+    fn restarted(
+        v: &Vault,
+        row: Row,
+        aliases: &Option<Arc<MapAliasRegistrar>>,
+    ) -> FileSyncController {
+        if row == Row::Lost {
+            RESTARTS[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let recorded = |row: &holon_filesystem::FileProjection| !row.content_hash.is_empty();
+            assert!(
+                v.rows.lock().unwrap().values().any(recorded),
+                "the last start recorded the hash of a file"
+            );
+            RESTARTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        with_aliases(v.restart(), aliases)
+    }
+
+    fn stored(v: &Vault, line: &str) -> bool {
+        v.store
+            .lock()
+            .unwrap()
+            .values()
+            .any(|b| b.content.trim() == line)
+    }
+
+    /// The files of one case on disk, after the user's changes.
+    struct Files {
+        start: PathBuf,
+        page: Option<PathBuf>,
+        page_text: Option<String>,
+        new: Vec<(PathBuf, NewId, String)>,
+        all: Vec<PathBuf>,
+    }
+
+    fn change_files(case: &Case, dir: &Path) -> Files {
+        let start = dir.join(match case.respelled {
+            Respelled::No => PAGE_FILE,
+            Respelled::WhileClosed | Respelled::WhileRunning => RESPELLED_FILE,
+        });
+        let other = dir.join(OTHER_FILE);
+        // The first start wrote the page's id into its file.
+        if case.text != PageText::Unchanged || !case.declares {
+            std::fs::write(&start, page_text(case.declares, case.text)).unwrap();
+        }
+        let page = match case.page_file {
+            PageFile::Stays => Some(start.clone()),
+            PageFile::Renamed => Some(dir.join("Page.org")),
+            PageFile::MovedToFolder => Some(dir.join("Old").join(PAGE_FILE)),
+            PageFile::Exchanged => {
+                let aside = dir.join("aside");
+                std::fs::rename(&other, &aside).unwrap();
+                std::fs::rename(&start, &other).unwrap();
+                std::fs::rename(&aside, &start).unwrap();
+                Some(other.clone())
+            }
+            PageFile::Deleted => {
+                std::fs::remove_file(&start).unwrap();
+                None
+            }
+            PageFile::Replaced => {
+                let text = match case.text {
+                    PageText::Broken | PageText::BrokenAnew => {
+                        format!("#+ID: {OTHER_PAGE}\n{BROKEN}")
+                    }
+                    PageText::BadId => format!("#+ID: block:{OTHER_PAGE}\n"),
+                    PageText::Unchanged | PageText::Edited => {
+                        std::fs::read_to_string(&other).unwrap()
+                    }
+                };
+                std::fs::write(&other, text).unwrap();
+                std::fs::rename(&other, &start).unwrap();
+                None
+            }
+            PageFile::ReplacedByAnUnknownPage => {
+                let text = match case.text {
+                    PageText::Broken | PageText::BrokenAnew => {
+                        format!("#+ID: {UNKNOWN_PAGE}\n{BROKEN}")
+                    }
+                    PageText::BadId => format!("#+ID: block:{UNKNOWN_PAGE}\n"),
+                    PageText::Unchanged | PageText::Edited => unreachable!("Holon reads it"),
+                };
+                std::fs::write(&start, text).unwrap();
+                None
+            }
+        };
+        if let (PageFile::Renamed | PageFile::MovedToFolder, Some(to)) = (case.page_file, &page) {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(dir.join(PAGE_FILE), to).unwrap();
+        }
+        let new: Vec<_> = case
+            .new_files
+            .iter()
+            .zip(case.names())
+            .enumerate()
+            .map(|(i, (id, name))| {
+                let text = match case.old_row {
+                    OldRow::RecordedCopy if name == PAGE_FILE => {
+                        page_text(false, PageText::Unchanged)
+                    }
+                    _ => new_text(i, *id),
+                };
+                let path = dir.join(name);
+                std::fs::write(&path, &text).unwrap();
+                (path, *id, text)
+            })
+            .collect();
+        let mut all: Vec<PathBuf> = page.iter().cloned().collect();
+        all.extend(new.iter().map(|(path, ..)| path.clone()));
+        all.extend([start.clone(), other.clone()]);
+        all.retain(|path| path.exists());
+        all.sort();
+        all.dedup();
+        Files {
+            start,
+            page_text: page
+                .as_ref()
+                .map(|page| std::fs::read_to_string(page).unwrap()),
+            page,
+            new,
+            all,
+        }
+    }
+
+    /// How often the new files wait for a file at the page's recorded path that
+    /// says no usable page, and how often one that declares the page is read
+    /// in.
+    static UNKNOWN_FILE_ENDS: (AtomicUsize, AtomicUsize) =
+        (AtomicUsize::new(0), AtomicUsize::new(0));
+
+    const OLD_LINES: [(&str, &str); 2] = [("p-a", "Buy milk"), ("p-b", "Call the dentist")];
+
+    fn block_holds(v: &Vault, id: &str, line: &str) -> bool {
+        let store = v.store.lock().unwrap();
+        store
+            .get(&EntityUri::block(id))
+            .is_some_and(|block| block.content.trim() == line)
+    }
+
+    /// Each line that the page had is the text of its block, or in a conflict
+    /// copy that a notice names.
+    fn check_old_text_is_kept(v: &Vault) -> Result<(), TestCaseError> {
+        let calls = v.disclosures.calls();
+        let copies: Vec<&str> = calls
+            .iter()
+            .filter_map(|call| call.split_once(" overrules ")?.1.split_once(", kept in "))
+            .map(|(_, copy)| copy)
+            .collect();
+        for (id, line) in OLD_LINES {
+            let in_copy = copies
+                .iter()
+                .any(|copy| std::fs::read_to_string(copy).unwrap().contains(line));
+            prop_assert!(
+                block_holds(v, id, line) || in_copy,
+                "{line:?} is not stored, and no notice names a copy with it: {copies:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn unknown_file_ends() -> (usize, usize) {
+        let (waited, read_in) = (
+            UNKNOWN_FILE_ENDS.0.load(Ordering::Relaxed),
+            UNKNOWN_FILE_ENDS.1.load(Ordering::Relaxed),
+        );
+        println!(
+            "an unusable id at the page's place: the files waited {waited} times, \
+             one was read in {read_in} times"
+        );
+        (waited, read_in)
+    }
+
+    /// The state of the store, the files and the notices that every read order
+    /// must end in.
+    fn check_end_state(
+        case: &Case,
+        v: &Vault,
+        page_id: &EntityUri,
+        files: &Files,
+        outcomes: &Outcomes,
+        notices: &[String],
+        home: &Home,
+    ) -> Result<(), TestCaseError> {
+        let ingested = |path: &PathBuf| matches!(outcomes[path], Ok(IngestOutcome::Ingested));
+        let copies: Vec<&PathBuf> = files
+            .new
+            .iter()
+            .filter(|(.., text)| text.starts_with(&format!("#+ID: {PAGE}\n")))
+            .map(|(path, ..)| path)
+            .collect();
+        // A new file with its own id makes a second page with the page's name,
+        // so a name names no single page.
+        let ambiguous = files.new.iter().any(|(_, id, _)| *id == NewId::Own);
+
+        let claimants: Vec<&PathBuf> = match home {
+            _ if ambiguous => files.page.iter().chain(copies.iter().copied()).collect(),
+            Home::Declared => files.page.iter().chain(copies.iter().copied()).collect(),
+            Home::File(home) => vec![home],
+            Home::Nobody => vec![],
+        };
+        if let (Home::File(home), false) = (home, ambiguous) {
+            let new = files.new.iter().any(|(path, ..)| path == home);
+            prop_assert!(!new || ingested(home), "{} gets the page", home.display());
+        }
+
+        let other_page_there = matches!(
+            case.page_file,
+            PageFile::Exchanged | PageFile::Replaced | PageFile::ReplacedByAnUnknownPage
+        );
+        // No one can tell whose file it is, so it counts as the page's.
+        let unknown_at_recorded_path = case.text == PageText::BadId
+            && matches!(
+                case.page_file,
+                PageFile::Replaced | PageFile::ReplacedByAnUnknownPage
+            )
+            && case.row != Row::Lost;
+        let mut waits_for_recorded_path = false;
+
+        // Files that declare one page: which one wins is the read order's.
+        let mut declaring = copies.clone();
+        declaring.extend(files.page.iter().filter(|_| {
+            case.declares && matches!(case.text, PageText::Unchanged | PageText::Edited)
+        }));
+        if !declaring.is_empty() {
+            let homes = declaring.iter().filter(|path| ingested(path)).count();
+            // A refused file that is the page's home, or still holds its
+            // blocks, keeps every other file from taking the page.
+            let refused = files.page.is_some()
+                && !matches!(case.text, PageText::Unchanged | PageText::Edited);
+            if (refused || unknown_at_recorded_path) && homes == 0 {
+                waits_for_recorded_path = unknown_at_recorded_path;
+                UNKNOWN_FILE_ENDS
+                    .0
+                    .fetch_add(usize::from(unknown_at_recorded_path), Ordering::Relaxed);
+                for (id, line) in OLD_LINES {
+                    prop_assert!(block_holds(v, id, line), "{id} keeps {line:?}");
+                }
+            } else {
+                prop_assert_eq!(homes, 1, "one of {:?} is the page's file", declaring);
+                if unknown_at_recorded_path {
+                    UNKNOWN_FILE_ENDS.1.fetch_add(1, Ordering::Relaxed);
+                    check_old_text_is_kept(v)?;
+                }
+            }
+        }
+
+        // While no one can tell which page the page's file declares, the file
+        // at its recorded path has the best known claim.
+        let readable = matches!(case.text, PageText::Unchanged | PageText::Edited);
+        let undecided = *home == Home::Nobody && !ambiguous && readable;
+        let mut named = match home {
+            Home::Nobody => files.all.iter().collect(),
+            Home::Declared | Home::File(_) => claimants.clone(),
+        };
+        if case.text == PageText::BadId
+            && (!other_page_there || waits_for_recorded_path)
+            && files.start.exists()
+        {
+            named.push(&files.start);
+        }
+        // Two new files of the page's name are in each other's way too.
+        if case.text == PageText::BadId {
+            named.extend(files.new.iter().map(|(path, ..)| path));
+        }
+        for (i, (path, id, text)) in files.new.iter().enumerate() {
+            let line = new_line(i);
+            if ingested(path) {
+                prop_assert!(
+                    stored(v, &line) || !text.contains(&line),
+                    "{} was read in",
+                    path.display()
+                );
+                prop_assert!(
+                    *id != NewId::No || claimants == [path],
+                    "{} took the page of {claimants:?}",
+                    path.display()
+                );
+                continue;
+            }
+            prop_assert!(*id != NewId::Own, "{} has its own page", path.display());
+            // A copy that an earlier start read in keeps its line stored.
+            prop_assert!(
+                *id == NewId::OfPage || !stored(v, &line),
+                "{} was refused",
+                path.display()
+            );
+            prop_assert_eq!(&std::fs::read_to_string(path).unwrap(), text);
+            let refused = format!("refused {}: ", path.display());
+            let notice = notices.iter().rev().find(|n| n.starts_with(&refused));
+            prop_assert!(notice.is_some(), "no notice for {}", path.display());
+            if notice.unwrap().contains("DUPLICATE DOCUMENT ID") {
+                prop_assert!(
+                    notice.unwrap().contains("text that is not in Holon"),
+                    "the notice calls a file with a text of its own a copy: {}",
+                    notice.unwrap()
+                );
+            }
+            if undecided {
+                check_choice_notice(notice.unwrap(), page_id, files)?;
+            }
+            if !ambiguous {
+                prop_assert!(
+                    named
+                        .iter()
+                        .any(|c| *c != path && notice.unwrap().contains(&*c.display().to_string())),
+                    "the notice names none of {named:?}: {}",
+                    notice.unwrap()
+                );
+            }
+        }
+
+        if let (Some(page), true) = (&files.page, copies.is_empty()) {
+            let blocks: BTreeSet<String> = v.children.lock().unwrap()[page_id]
+                .iter()
+                .map(|id| id.id().to_string())
+                .collect();
+            let others = match home {
+                Home::Nobody => true,
+                Home::File(home) => home != page,
+                Home::Declared => false,
+            };
+            // The page's own file has no id to tell the two pages apart by.
+            let read_in = case.declares || ingested(page) || !(ambiguous || others);
+            if others && !ambiguous {
+                prop_assert!(!ingested(page), "{} and another file", page.display());
+                prop_assert_eq!(
+                    std::fs::read_to_string(page).ok(),
+                    files.page_text.clone(),
+                    "the bytes of the refused file"
+                );
+                if matches!(case.text, PageText::Unchanged | PageText::Edited) {
+                    let refused = format!("refused {}: ", page.display());
+                    let notice = notices.iter().rev().find(|n| n.starts_with(&refused));
+                    prop_assert!(notice.is_some(), "no notice for {}", page.display());
+                    if undecided {
+                        check_choice_notice(notice.unwrap(), page_id, files)?;
+                    }
+                    prop_assert!(
+                        named
+                            .iter()
+                            .any(|c| *c != page
+                                && notice.unwrap().contains(&*c.display().to_string())),
+                        "the notice names none of {named:?}: {}",
+                        notice.unwrap()
+                    );
+                }
+            }
+            let mut expected = BTreeSet::from(["p-a".to_string(), "p-b".to_string()]);
+            if case.text == PageText::Edited && (read_in || blocks.contains("p-c")) {
+                expected.insert("p-c".to_string());
+            }
+            prop_assert_eq!(blocks, expected, "the blocks of the page");
+            if case.text == PageText::Edited && read_in && !ambiguous {
+                prop_assert!(stored(v, "Buy bread"), "the user's edit of the page's file");
+            }
+        }
+        if *home == Home::Nobody && !ambiguous {
+            let store = v.store.lock().unwrap();
+            for id in ["p-a", "p-b"] {
+                prop_assert!(store.contains_key(&EntityUri::block(id)), "{id} is kept");
+            }
+            check_no_more_files(files)?;
+        }
+        Ok(())
+    }
+
+    /// The user reads in the notice which files wait, for which page, and what
+    /// ends the wait.
+    fn check_choice_notice(
+        notice: &str,
+        page_id: &EntityUri,
+        files: &Files,
+    ) -> Result<(), TestCaseError> {
+        let (_, reason) = notice.split_once(": ").unwrap();
+        let waiting = files.page.iter().chain(files.new.iter().map(|(p, ..)| p));
+        for path in waiting {
+            prop_assert!(
+                reason.contains(&path.display().to_string()),
+                "{} is not in: {reason}",
+                path.display()
+            );
+        }
+        let id_line = format!("#+ID: {}", page_id.id());
+        for part in ["\"My notes\"", id_line.as_str(), "rename the others"] {
+            prop_assert!(reason.contains(part), "{part} is not in: {reason}");
+        }
+        Ok(())
+    }
+
+    /// Holon made no file beside those of the user.
+    fn check_no_more_files(files: &Files) -> Result<(), TestCaseError> {
+        let dir = files.start.parent().unwrap();
+        let mut there: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "org"))
+            .collect();
+        there.sort();
+        let of_user: Vec<PathBuf> = files
+            .all
+            .iter()
+            .filter(|path| path.parent() == Some(dir))
+            .cloned()
+            .collect();
+        prop_assert_eq!(there, of_user, "the files of the vault");
+        Ok(())
+    }
+
+    const HOLON_EDIT: &str = "Edited in Holon";
+
+    fn page_blocks(v: &Vault, page_id: &EntityUri) -> Vec<String> {
+        let store = v.store.lock().unwrap();
+        v.children.lock().unwrap()[page_id]
+            .iter()
+            .map(|id| store[id].content.clone())
+            .collect()
+    }
+
+    fn change_store(v: &Vault, page_id: &EntityUri, edit: HolonEdit, text: &str) -> BlockDelta {
+        let mut store = v.store.lock().unwrap();
+        let mut children = v.children.lock().unwrap();
+        let siblings = children.get_mut(page_id).expect("the page has blocks");
+        let dentist = EntityUri::block("p-b");
+        let id = match edit {
+            HolonEdit::Nothing => unreachable!("no edit"),
+            HolonEdit::DeleteBlock => {
+                store.remove(&dentist).expect("the block is stored");
+                siblings.retain(|id| *id != dentist);
+                return BlockDelta::Remove(dentist);
+            }
+            // A copy of the page that got its own page can have the block.
+            HolonEdit::ChangeLine if siblings.contains(&dentist) => dentist,
+            HolonEdit::ChangeLine => EntityUri::block("p-a"),
+            HolonEdit::AddBlock => {
+                let id = EntityUri::block("p-d");
+                let block = Block::new_text(id.clone(), page_id.clone(), text);
+                store.insert(id.clone(), block);
+                siblings.push(id.clone());
+                id
+            }
+        };
+        let block = store.get_mut(&id).expect("the block is stored");
+        block.content = text.to_string();
+        let at = siblings
+            .iter()
+            .position(|s| *s == id)
+            .expect("the page still has one of its lines");
+        BlockDelta::Upsert {
+            block: block.clone(),
+            prev: at.checked_sub(1).map(|prev| siblings[prev].clone()),
+        }
+    }
+
+    /// A Holon edit of the page goes to `home`, and to no other file.
+    async fn check_edit(
+        controller: &mut FileSyncController,
+        v: &Vault,
+        page_id: &EntityUri,
+        files: &Files,
+        home: Option<&PathBuf>,
+        edit: HolonEdit,
+        line: &str,
+    ) -> Result<(), TestCaseError> {
+        if edit == HolonEdit::Nothing {
+            return Ok(());
+        }
+        let delta = change_store(v, page_id, edit, line);
+        let texts: HashMap<&PathBuf, String> = files
+            .all
+            .iter()
+            .filter(|path| path.exists() && Some(*path) != home)
+            .map(|path| (path, std::fs::read_to_string(path).unwrap()))
+            .collect();
+        controller
+            .seed_holder_from_authority(page_id)
+            .await
+            .unwrap();
+        let written = controller.on_block_changed(page_id, &delta).await;
+        if let Some(home) = home {
+            written.expect("the edit is written");
+            prop_assert!(
+                std::fs::read_to_string(home).unwrap().contains(line),
+                "{} holds the edit",
+                home.display()
+            );
+        }
+        for (path, text) in texts {
+            prop_assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+        if home.is_none() {
+            check_no_more_files(files)?;
+        }
+        Ok(())
+    }
+
+    /// The user says which file is the page's. Holon then reads it in the same
+    /// session.
+    async fn check_choice(
+        case: &Case,
+        controller: &mut FileSyncController,
+        v: &Vault,
+        page_id: &EntityUri,
+        files: &Files,
+    ) -> Result<(), TestCaseError> {
+        let page = files.page.as_ref().expect("the page has a file");
+        controller.poll_new_files().await.unwrap();
+        let seen = v.disclosures.calls().len();
+        let in_holon = page_blocks(v, page_id);
+        let in_file = std::fs::read_to_string(page).unwrap();
+        if case.choice == Choice::IdLine {
+            std::fs::write(page, format!("#+ID: {}\n{in_file}", page_id.id())).unwrap();
+            let read = controller.on_file_changed(page).await.unwrap();
+            prop_assert_eq!(read, IngestOutcome::Ingested, "the file with the id line");
+        } else {
+            for (i, (path, ..)) in files.new.iter().enumerate() {
+                let to = path.with_file_name(format!("Elsewhere {i}.org"));
+                std::fs::rename(path, &to).unwrap();
+                if case.choice == Choice::Rename {
+                    controller.on_file_renamed(path, &to).await.unwrap();
+                } else {
+                    let _ = controller.on_file_changed(path).await.unwrap();
+                    let _ = controller.on_file_changed(&to).await.unwrap();
+                }
+            }
+        }
+        controller.poll_new_files().await.unwrap();
+        let dir = page.parent().unwrap();
+        let mut copies: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        copies.retain(|path| holon_core::conflict_copy::is_conflict_copy(path));
+        let copied: String = copies
+            .iter()
+            .map(|copy| std::fs::read_to_string(copy).unwrap())
+            .collect();
+        let now = std::fs::read_to_string(page).unwrap();
+        let based = case.row != Row::Lost;
+        for line in &in_holon {
+            // The recorded base shows that the user changed this line.
+            let replaced = based && case.text == PageText::Edited && line == "Buy milk";
+            prop_assert!(
+                replaced || stored(v, line) || now.contains(line) || copied.contains(line),
+                "{line:?} of the page in Holon is neither stored nor in a file"
+            );
+        }
+        let overruled: Vec<String> = v.disclosures.calls()[seen..]
+            .iter()
+            .filter(|call| call.contains(" overrules "))
+            .cloned()
+            .collect();
+        // With a recorded base the two versions are merged.
+        let unheld = !based && in_holon.iter().any(|line| !in_file.contains(line));
+        prop_assert_eq!(copies.len(), usize::from(unheld), "copies: {:?}", copies);
+        prop_assert_eq!(overruled.len(), usize::from(unheld), "{:?}", overruled);
+        for notice in overruled {
+            let about = notice.split(" overrules ").nth(1).unwrap();
+            let (about, copy) = about.split_once(", kept in ").unwrap();
+            prop_assert!(about.contains("My notes"), "{about} names the page");
+            prop_assert_eq!(Path::new(copy), &copies[0]);
+        }
+
+        let mut lines = vec![match case.text {
+            PageText::Edited => "Buy bread".to_string(),
+            _ => "Buy milk".to_string(),
+        }];
+        let edited = matches!(
+            case.while_waiting,
+            HolonEdit::ChangeLine | HolonEdit::AddBlock
+        );
+        if edited && based {
+            lines.push(HOLON_EDIT.to_string());
+        }
+        for (i, (path, _, text)) in files.new.iter().enumerate() {
+            if case.choice == Choice::IdLine {
+                prop_assert_eq!(&std::fs::read_to_string(path).unwrap(), text);
+                prop_assert!(!stored(v, &new_line(i)), "{} waits", path.display());
+            } else {
+                lines.extend(Some(new_line(i)).filter(|line| text.contains(line)));
+            }
+        }
+        for line in lines {
+            prop_assert!(stored(v, &line), "{line:?} is stored after the choice");
+        }
+        // Without a recorded base Holon cannot know of the deletion.
+        if case.while_waiting == HolonEdit::DeleteBlock && based {
+            let blocks = page_blocks(v, page_id);
+            let deleted = blocks.iter().filter(|line| *line == "Call the dentist");
+            prop_assert_eq!(
+                deleted.count(),
+                usize::from(case.deleted_block_comes_back()),
+                "how often the page has the deleted block: {:?}",
+                blocks
+            );
+        }
+        let title = v.docs.by_id.lock().unwrap()[page_id].title();
+        prop_assert_eq!(title, "My notes", "the page keeps its title");
+        prop_assert_eq!(rows_of(v, page_id), 1, "one row records the page");
+        let edit = HolonEdit::ChangeLine;
+        check_edit(
+            controller,
+            v,
+            page_id,
+            files,
+            Some(page),
+            edit,
+            "Edited again",
+        )
+        .await
+    }
+
+    /// Whether the case came to the user's choice between files.
+    async fn check(case: Case) -> Result<bool, TestCaseError> {
+        let v = vault();
+        assert_eq!(v.consolidator(), Consolidator::Store, "no history");
+        v.forget(&EntityUri::block(DOC_ID));
+        std::fs::remove_file(&v.path).unwrap();
+        let root = v.path.parent().unwrap().to_path_buf();
+        let dir = if case.in_folder {
+            root.join("Area")
+        } else {
+            root
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = dir.join(PAGE_FILE);
+        let other = dir.join(OTHER_FILE);
+        std::fs::write(&start, page_text(case.declares, PageText::Unchanged)).unwrap();
+        std::fs::write(
+            &other,
+            format!("#+ID: {OTHER_PAGE}\n* Other line\n{}", drawer("q-a")),
+        )
+        .unwrap();
+
+        let aliases = case.aliases.then(|| Arc::new(MapAliasRegistrar::default()));
+        let mut controller = with_aliases(v.restart(), &aliases);
+        for (file, outcome) in boot(&mut controller, &[start.clone(), other.clone()]).await {
+            assert_eq!(outcome.unwrap(), IngestOutcome::Ingested, "{file:?}");
+        }
+        let page_id = {
+            let docs = v.docs.by_id.lock().unwrap();
+            let page = docs.values().find(|b| b.title() == "My notes");
+            page.expect("the page's title is its file's name")
+                .id
+                .clone()
+        };
+
+        let respelled = dir.join(RESPELLED_FILE);
+        match case.respelled {
+            Respelled::No => {}
+            Respelled::WhileClosed => {
+                std::fs::rename(&start, &respelled).unwrap();
+                controller = restarted(&v, case.row, &aliases);
+                let files = [respelled, other];
+                for (file, outcome) in boot(&mut controller, &files).await {
+                    assert_eq!(outcome.unwrap(), IngestOutcome::Ingested, "{file:?}");
+                }
+                if !case.keeps_old_rows {
+                    drop_old_rows(&v, &files);
+                }
+            }
+            Respelled::WhileRunning => {
+                std::fs::rename(&start, &respelled).unwrap();
+                controller
+                    .on_file_renamed(&start, &respelled)
+                    .await
+                    .expect("the rename is followed");
+            }
+        }
+
+        prop_assert_eq!(rows_of(&v, &page_id), 1, "one row records the page");
+        let mut seen = v.disclosures.calls().len();
+        let mut files = change_files(&case, &dir);
+        let mut order: Vec<(u8, PathBuf)> = files
+            .all
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (case.order[i], path.clone()))
+            .collect();
+        order.sort();
+        let mut order: Vec<PathBuf> = order.into_iter().map(|(_, path)| path).collect();
+
+        let mut home_at_first_start = match &files.page {
+            Some(page) if !case.declares => Home::File(page.clone()),
+            _ => Home::Declared,
+        };
+        let outcomes = if case.running {
+            let mut outcomes = HashMap::new();
+            read_files(&mut controller, &order, &mut outcomes).await;
+            outcomes
+        } else {
+            {
+                let mut rows = v.rows.lock().unwrap();
+                match case.row {
+                    Row::Recorded => {}
+                    Row::EmptyHash => rows
+                        .values_mut()
+                        .filter(|row| row.document_id.as_ref() == Some(&page_id))
+                        .for_each(|row| row.content_hash.clear()),
+                    Row::Lost => rows.clear(),
+                }
+                let old_hash =
+                    controller.projection_hash(&page_text(case.declares, PageText::Unchanged));
+                if !case.declares && case.row == Row::Recorded {
+                    // A vault that Holon could not write to records the text
+                    // without an id.
+                    let row = rows.get_mut(&row_key(&v, &files.start));
+                    row.expect("the page's file has a row").content_hash = old_hash.clone();
+                }
+                if case.old_row != OldRow::Emptied {
+                    let old_row = holon_filesystem::FileProjection {
+                        content_hash: old_hash,
+                        ..rows[&row_key(&v, &files.start)].clone()
+                    };
+                    rows.insert(row_key(&v, &start), old_row);
+                }
+            }
+            home_at_first_start = expected_home(&v, &controller, &page_id, &files);
+            controller = restarted(&v, case.row, &aliases);
+            boot(&mut controller, &order).await
+        };
+        re_render(&mut controller).await;
+        let notices = v.disclosures.calls()[seen..].to_vec();
+        check_end_state(
+            &case,
+            &v,
+            &page_id,
+            &files,
+            &outcomes,
+            &notices,
+            &home_at_first_start,
+        )?;
+        if !case.keeps_old_rows {
+            drop_old_rows(&v, &order);
+        }
+        let row_at =
+            |file: &Path| -> Option<_> { v.rows.lock().unwrap().get(&row_key(&v, file)).cloned() };
+        let recorded = |row: &holon_filesystem::FileProjection| !row.content_hash.is_empty();
+        let mut every_file_refused = false;
+        if case.no_hash_and_page_file_refused() {
+            match &home_at_first_start {
+                Home::Nobody => every_file_refused = true,
+                Home::File(refused) if *refused == files.start => every_file_refused = true,
+                Home::File(new) => prop_assert!(
+                    row_at(new).is_some_and(
+                        |row| row.document_id.as_ref() == Some(&page_id) && recorded(&row)
+                    ),
+                    "{} has the page's row and a hash",
+                    new.display()
+                ),
+                // The unreadable id can be the page's, so the file that
+                // declares the page can wait.
+                Home::Declared => every_file_refused = case.text == PageText::BadId,
+            }
+        }
+
+        // The next start reads the files the other way round.
+        order.reverse();
+        for (path, _, text) in &mut files.new {
+            *text = std::fs::read_to_string(path).unwrap();
+        }
+        files.page_text = files
+            .page
+            .as_ref()
+            .map(|page| std::fs::read_to_string(page).unwrap());
+        seen = v.disclosures.calls().len();
+        let home = expected_home(&v, &controller, &page_id, &files);
+        let no_hash = !v.rows.lock().unwrap().values().any(recorded);
+        controller = if no_hash && every_file_refused {
+            prop_assert_eq!(
+                row_at(&files.start).and_then(|row| row.document_id),
+                Some(page_id.clone()),
+                "the row of {} still records the page",
+                files.start.display()
+            );
+            for (new, ..) in &files.new {
+                prop_assert!(row_at(new).is_none(), "{} has no row", new.display());
+            }
+            RESTARTS[1].fetch_add(1, Ordering::Relaxed);
+            with_aliases(v.restart(), &aliases)
+        } else {
+            restarted(&v, case.row, &aliases)
+        };
+        let outcomes = boot(&mut controller, &order).await;
+        re_render(&mut controller).await;
+        let notices = v.disclosures.calls()[seen..].to_vec();
+        check_end_state(&case, &v, &page_id, &files, &outcomes, &notices, &home)?;
+
+        if files.page.is_some()
+            && matches!(case.text, PageText::Unchanged | PageText::Edited)
+            && case.new_files.iter().all(|id| *id == NewId::No)
+        {
+            let home = match &home {
+                Home::Declared => files.page.as_ref(),
+                Home::File(home) => Some(home),
+                Home::Nobody => None,
+            };
+            let edit = match home {
+                Some(_) => HolonEdit::ChangeLine,
+                None => case.while_waiting,
+            };
+            check_edit(
+                &mut controller,
+                &v,
+                &page_id,
+                &files,
+                home,
+                edit,
+                HOLON_EDIT,
+            )
+            .await?;
+            if home.is_none() {
+                if case.restart_while_waiting {
+                    controller = restarted(&v, case.row, &aliases);
+                    let outcomes = boot(&mut controller, &order).await;
+                    for path in files.page.iter().chain(files.new.iter().map(|(p, ..)| p)) {
+                        let waits = !matches!(outcomes[path], Ok(IngestOutcome::Ingested));
+                        prop_assert!(waits, "{} still waits", path.display());
+                    }
+                }
+                check_choice(&case, &mut controller, &v, &page_id, &files).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn renamed() -> Case {
+        Case {
+            in_folder: false,
+            declares: true,
+            respelled: Respelled::No,
+            old_row: OldRow::Emptied,
+            keeps_old_rows: false,
+            page_file: PageFile::Renamed,
+            text: PageText::Unchanged,
+            row: Row::Recorded,
+            running: false,
+            aliases: true,
+            new_files: vec![NewId::No],
+            first_name: 0,
+            order: vec![0, 1, 2, 3, 4, 5],
+            choice: Choice::Rename,
+            while_waiting: HolonEdit::ChangeLine,
+            restart_while_waiting: false,
+        }
+    }
+
+    fn fixed_cases() -> Vec<Case> {
+        let spacing = Case {
+            page_file: PageFile::Stays,
+            ..renamed()
+        };
+        let named_only = Case {
+            declares: false,
+            ..spacing.clone()
+        };
+        let respelled = Case {
+            respelled: Respelled::WhileClosed,
+            keeps_old_rows: true,
+            ..named_only.clone()
+        };
+        let renamed_in_holon = Case {
+            respelled: Respelled::WhileRunning,
+            ..respelled.clone()
+        };
+        let two_rows = Case {
+            old_row: OldRow::Recorded,
+            ..respelled.clone()
+        };
+        let nothing_recorded = Case {
+            row: Row::Lost,
+            ..named_only.clone()
+        };
+        vec![
+            renamed(),
+            // `My  notes.org` sorts before `My notes.org`.
+            spacing.clone(),
+            Case {
+                order: vec![1, 0, 2, 3, 4, 5],
+                ..spacing.clone()
+            },
+            // Only the page's file says it is the page's: it was moved, and
+            // its text is refused.
+            Case {
+                text: PageText::Broken,
+                ..renamed()
+            },
+            Case {
+                text: PageText::BadId,
+                ..renamed()
+            },
+            // Only the row says which file is the page's.
+            named_only.clone(),
+            respelled.clone(),
+            Case {
+                row: Row::EmptyHash,
+                ..respelled.clone()
+            },
+            // A rename in a running session, and at once a new file under the
+            // old name: read before the restart, or after it in both orders.
+            renamed_in_holon.clone(),
+            Case {
+                order: vec![1, 0, 2, 3, 4, 5],
+                ..renamed_in_holon.clone()
+            },
+            Case {
+                running: true,
+                ..renamed_in_holon.clone()
+            },
+            Case {
+                text: PageText::Edited,
+                ..renamed_in_holon
+            },
+            // Two rows record the page: that of its file, and that of the
+            // file's old name, where the new file is. The page's file holds
+            // its recorded bytes.
+            two_rows.clone(),
+            // Both files hold them.
+            Case {
+                old_row: OldRow::RecordedCopy,
+                ..two_rows.clone()
+            },
+            Case {
+                old_row: OldRow::RecordedCopy,
+                while_waiting: HolonEdit::DeleteBlock,
+                choice: Choice::DeleteAndCreate,
+                ..two_rows.clone()
+            },
+            Case {
+                old_row: OldRow::RecordedCopy,
+                while_waiting: HolonEdit::DeleteBlock,
+                choice: Choice::IdLine,
+                ..two_rows.clone()
+            },
+            // A third file learns which of the two recorded files is the
+            // page's.
+            Case {
+                text: PageText::Edited,
+                old_row: OldRow::RecordedCopy,
+                row: Row::EmptyHash,
+                new_files: vec![NewId::No, NewId::No],
+                order: vec![3, 2, 0, 1, 4, 5],
+                ..two_rows.clone()
+            },
+            // None does.
+            Case {
+                text: PageText::Edited,
+                ..two_rows.clone()
+            },
+            Case {
+                text: PageText::Edited,
+                choice: Choice::DeleteAndCreate,
+                ..two_rows.clone()
+            },
+            Case {
+                text: PageText::Edited,
+                choice: Choice::IdLine,
+                ..two_rows.clone()
+            },
+            Case {
+                row: Row::EmptyHash,
+                ..two_rows.clone()
+            },
+            // Only the copy of the old text does.
+            Case {
+                text: PageText::Edited,
+                old_row: OldRow::RecordedCopy,
+                ..two_rows.clone()
+            },
+            // Only it does, but the page's file tries to say which page it is
+            // of.
+            Case {
+                text: PageText::BadId,
+                old_row: OldRow::RecordedCopy,
+                ..two_rows
+            },
+            // Nothing recorded: no file gets the page.
+            nothing_recorded.clone(),
+            Case {
+                restart_while_waiting: true,
+                ..nothing_recorded.clone()
+            },
+            Case {
+                while_waiting: HolonEdit::AddBlock,
+                ..nothing_recorded.clone()
+            },
+            Case {
+                while_waiting: HolonEdit::Nothing,
+                ..nothing_recorded.clone()
+            },
+            Case {
+                new_files: vec![NewId::No, NewId::No],
+                ..nothing_recorded.clone()
+            },
+            Case {
+                choice: Choice::IdLine,
+                ..nothing_recorded
+            },
+            Case {
+                row: Row::Lost,
+                ..respelled.clone()
+            },
+            // No file has the page's title as its name.
+            Case {
+                row: Row::Lost,
+                first_name: 1,
+                ..respelled.clone()
+            },
+            Case {
+                row: Row::Lost,
+                first_name: 1,
+                aliases: false,
+                ..respelled
+            },
+            // Nothing recorded, and the page's file is refused.
+            Case {
+                row: Row::Lost,
+                text: PageText::Broken,
+                ..named_only.clone()
+            },
+            Case {
+                row: Row::Lost,
+                text: PageText::BrokenAnew,
+                ..named_only
+            },
+            // The row's file declares another page now.
+            Case {
+                page_file: PageFile::Exchanged,
+                ..renamed()
+            },
+            // A file tries to say which page it is of, and no row tells.
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::BadId,
+                row: Row::Lost,
+                aliases: false,
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::Replaced,
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::Broken,
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::ReplacedByAnUnknownPage,
+                text: PageText::Broken,
+                ..renamed()
+            },
+            // A file says no usable page at the recorded path, and a new file
+            // declares the page.
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::BadId,
+                aliases: false,
+                new_files: vec![NewId::No, NewId::OfPage],
+                first_name: 1,
+                order: vec![0, 143, 0, 0, 0, 0],
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::ReplacedByAnUnknownPage,
+                text: PageText::BadId,
+                aliases: false,
+                new_files: vec![NewId::No, NewId::OfPage],
+                first_name: 1,
+                order: vec![0, 143, 0, 0, 0, 0],
+                ..renamed()
+            },
+            // The refused page file keeps the recorded path's old base alive.
+            Case {
+                text: PageText::Broken,
+                row: Row::EmptyHash,
+                aliases: false,
+                new_files: vec![NewId::Own],
+                ..renamed()
+            },
+            // Each file is refused, so no start records a hash.
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::Broken,
+                row: Row::EmptyHash,
+                aliases: false,
+                new_files: vec![NewId::No, NewId::No],
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::BadId,
+                row: Row::EmptyHash,
+                aliases: false,
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::BadId,
+                row: Row::EmptyHash,
+                aliases: false,
+                new_files: vec![NewId::OfPage],
+                ..renamed()
+            },
+            // As the first, and the one new file takes the page.
+            Case {
+                page_file: PageFile::Replaced,
+                text: PageText::Broken,
+                row: Row::EmptyHash,
+                aliases: false,
+                ..renamed()
+            },
+            Case {
+                page_file: PageFile::Deleted,
+                new_files: vec![NewId::No, NewId::No],
+                ..renamed()
+            },
+            Case {
+                running: true,
+                ..spacing
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_file_without_an_id_takes_no_claimed_page_fixed_cases() {
+        let mut broken = Vec::new();
+        for case in fixed_cases() {
+            let case_text = format!("{case:?}");
+            if let Err(e) = check(case).await {
+                broken.push(format!("{case_text}\n    {e}"));
+            }
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+        let (waited, read_in) = unknown_file_ends();
+        assert!(waited > 0 && read_in > 0, "both ends of an unusable id");
+        let no_hash = RESTARTS[1].load(Ordering::Relaxed);
+        println!("{no_hash} restarts had only the page's row, with an empty hash");
+        assert!(no_hash > 0, "a restart with no recorded hash");
+    }
+
+    /// A state that few free draws reach.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Rare {
+        /// No file is the page's: no row tells.
+        NothingRecorded,
+        /// No file is the page's: two rows tell.
+        TwoRows,
+        /// Nothing recorded, and the text of the page's file is refused.
+        RefusedFile,
+        /// Nothing recorded, and the one file with the page's name has an id
+        /// that is refused.
+        UnreadFile,
+        /// The id in the page's file is refused, and a copy of its old text
+        /// has a row of its own.
+        UnreadRival,
+    }
+
+    fn case_strategy() -> impl Strategy<Value = Case> {
+        let page_file = prop_oneof![
+            3 => Just(PageFile::Stays),
+            3 => Just(PageFile::Renamed),
+            1 => Just(PageFile::MovedToFolder),
+            1 => Just(PageFile::Exchanged),
+            1 => Just(PageFile::Deleted),
+            1 => Just(PageFile::Replaced),
+            1 => Just(PageFile::ReplacedByAnUnknownPage),
+        ];
+        let text = prop_oneof![
+            Just(PageText::Unchanged),
+            Just(PageText::Edited),
+            Just(PageText::Broken),
+            Just(PageText::BrokenAnew),
+            Just(PageText::BadId),
+        ];
+        let row = prop_oneof![Just(Row::Recorded), Just(Row::EmptyHash), Just(Row::Lost)];
+        let new_id = prop_oneof![
+            6 => Just(NewId::No),
+            1 => Just(NewId::OfPage),
+            1 => Just(NewId::Own),
+        ];
+        let respelled = prop_oneof![
+            Just(Respelled::No),
+            Just(Respelled::WhileClosed),
+            Just(Respelled::WhileRunning),
+        ];
+        let old_row = prop_oneof![
+            Just(OldRow::Emptied),
+            Just(OldRow::Recorded),
+            Just(OldRow::RecordedCopy),
+        ];
+        let rare = prop_oneof![
+            8 => Just(None),
+            1 => Just(Some(Rare::NothingRecorded)),
+            1 => Just(Some(Rare::TwoRows)),
+            1 => Just(Some(Rare::RefusedFile)),
+            1 => Just(Some(Rare::UnreadFile)),
+            1 => Just(Some(Rare::UnreadRival)),
+        ];
+        let choice = prop_oneof![
+            Just(Choice::Rename),
+            Just(Choice::DeleteAndCreate),
+            Just(Choice::IdLine),
+        ];
+        let while_waiting = prop_oneof![
+            Just(HolonEdit::Nothing),
+            Just(HolonEdit::ChangeLine),
+            Just(HolonEdit::AddBlock),
+            Just(HolonEdit::DeleteBlock),
+        ];
+        (
+            (
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                any::<bool>(),
+                choice,
+            ),
+            (respelled, old_row, rare, while_waiting, any::<bool>()),
+            page_file,
+            text,
+            row,
+            proptest::collection::vec(new_id, 1..=2),
+            0..3usize,
+            proptest::collection::vec(any::<u8>(), 6),
+        )
+            .prop_map(
+                |(
+                    (in_folder, declares, keeps_old_rows, running, aliases, choice),
+                    (respelled, old_row, rare, while_waiting, restart_while_waiting),
+                    page_file,
+                    text,
+                    row,
+                    new_files,
+                    first_name,
+                    order,
+                )| {
+                    let (declares, running, aliases, keeps_old_rows) = match rare {
+                        Some(Rare::RefusedFile) => (false, false, true, keeps_old_rows),
+                        Some(Rare::UnreadRival) => (false, false, true, true),
+                        _ => (declares, running, aliases, keeps_old_rows),
+                    };
+                    let (page_file, text, row, respelled, old_row) = match rare {
+                        Some(Rare::RefusedFile) => (
+                            PageFile::Stays,
+                            PageText::BrokenAnew,
+                            Row::Lost,
+                            Respelled::No,
+                            old_row,
+                        ),
+                        Some(Rare::UnreadFile) => (
+                            PageFile::Replaced,
+                            PageText::BadId,
+                            Row::Lost,
+                            respelled,
+                            old_row,
+                        ),
+                        Some(Rare::UnreadRival) => (
+                            PageFile::Stays,
+                            PageText::BadId,
+                            Row::Recorded,
+                            Respelled::WhileClosed,
+                            OldRow::RecordedCopy,
+                        ),
+                        _ => (page_file, text, row, respelled, old_row),
+                    };
+                    let free = !matches!(rare, Some(Rare::NothingRecorded | Rare::TwoRows));
+                    let (declares, running) = (free && declares, free && running);
+                    let page_file = if free { page_file } else { PageFile::Stays };
+                    let text = match text {
+                        PageText::Unchanged | PageText::Edited => text,
+                        _ if free => text,
+                        PageText::Broken => PageText::Unchanged,
+                        PageText::BrokenAnew | PageText::BadId => PageText::Edited,
+                    };
+                    let page_file = match (page_file, text) {
+                        (
+                            PageFile::ReplacedByAnUnknownPage,
+                            PageText::Unchanged | PageText::Edited,
+                        ) => PageFile::Replaced,
+                        (page_file, _) => page_file,
+                    };
+                    let row = match (rare, row) {
+                        (Some(Rare::NothingRecorded), _) => Row::Lost,
+                        (Some(Rare::TwoRows), Row::Lost) => Row::Recorded,
+                        (_, row) => row,
+                    };
+                    let (respelled, old_row, first_name) = match rare {
+                        Some(Rare::TwoRows) => (
+                            match respelled {
+                                Respelled::No => Respelled::WhileClosed,
+                                respelled => respelled,
+                            },
+                            match old_row {
+                                OldRow::Emptied => OldRow::Recorded,
+                                old_row => old_row,
+                            },
+                            0,
+                        ),
+                        _ => (respelled, old_row, first_name),
+                    };
+                    // A file that moved without an id is a new file.
+                    let declares = declares || page_file != PageFile::Stays;
+                    let respelled = match page_file {
+                        PageFile::Stays => respelled,
+                        _ => Respelled::No,
+                    };
+                    let running = running && page_file == PageFile::Stays;
+                    // The running session has one row for the page, and rows
+                    // are lost together.
+                    let old_row = match old_row {
+                        _ if respelled == Respelled::No || running || row == Row::Lost => {
+                            OldRow::Emptied
+                        }
+                        // A copy of a text with the page's id declares it.
+                        OldRow::RecordedCopy if declares => OldRow::Recorded,
+                        old_row => old_row,
+                    };
+                    let copies = |id| match id {
+                        // Two rows: a copy of the old text has no id.
+                        _ if !free || old_row == OldRow::RecordedCopy => NewId::No,
+                        NewId::OfPage if !declares => NewId::Own,
+                        id => id,
+                    };
+                    let new_files = new_files.into_iter().map(copies).collect();
+                    Case {
+                        in_folder,
+                        declares,
+                        respelled,
+                        old_row,
+                        keeps_old_rows,
+                        page_file,
+                        text,
+                        row,
+                        // A page that Holon sees renamed takes its file's new
+                        // name, and then nothing shares its name.
+                        running,
+                        aliases,
+                        new_files,
+                        first_name,
+                        order,
+                        choice,
+                        while_waiting,
+                        restart_while_waiting,
+                    }
+                },
+            )
+    }
+
+    #[test]
+    fn a_file_without_an_id_takes_no_claimed_page() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (lost, two_rows, left_out) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 200,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        runner
+            .run(&case_strategy(), |case| {
+                let (row, old_row) = (case.row, case.old_row);
+                let comes_back = case.deleted_block_comes_back();
+                if rt.block_on(check(case))? {
+                    let lost_row = usize::from(row == Row::Lost);
+                    lost.set(lost.get() + lost_row);
+                    two_rows.set(two_rows.get() + usize::from(old_row != OldRow::Emptied));
+                    left_out.set(left_out.get() + usize::from(comes_back));
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        println!(
+            "the user chose between files: {} cases with no row, {} with two rows; \
+             in {} of them a deleted block came back",
+            lost.get(),
+            two_rows.get(),
+            left_out.get()
+        );
+        let [loaded, empty_hash, exempt] =
+            [0, 1, 2].map(|kind| RESTARTS[kind].load(Ordering::Relaxed));
+        println!(
+            "{loaded} restarts had rows to load, {empty_hash} had only the page's row with an empty hash, \
+             {exempt} are of cases that lost them"
+        );
+        assert!(loaded > 0, "no restart had rows to load");
+        unknown_file_ends();
+        assert!(
+            lost.get() > 0 && two_rows.get() > 0,
+            "the run reached neither choice or only one: no row {}, two rows {}",
+            lost.get(),
+            two_rows.get()
+        );
+    }
+    /// When a file with the page's id that Holon can read is first read.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Readable {
+        Never,
+        BeforeTheRefused,
+        AfterTheRefused,
+        /// After the scan, before the pages without a file get one.
+        AfterTheScan,
+        Later,
+    }
+
+    /// The page's file got another name while Holon was closed, and Holon
+    /// refuses it, as it does a copy of it. A Holon edit goes to the file that
+    /// reads, waits for the one refused file, or makes the page's file when
+    /// two refused files declare the page.
+    async fn check_refused_home(
+        refused: usize,
+        readable: Readable,
+        aliases: bool,
+    ) -> Result<(), TestCaseError> {
+        let v = vault();
+        v.forget(&EntityUri::block(DOC_ID));
+        std::fs::remove_file(&v.path).unwrap();
+        let dir = v.path.parent().unwrap().to_path_buf();
+        let start = dir.join(PAGE_FILE);
+        std::fs::write(&start, page_text(true, PageText::Unchanged)).unwrap();
+        let aliases = aliases.then(|| Arc::new(MapAliasRegistrar::default()));
+        let mut controller = with_aliases(v.restart(), &aliases);
+        for (file, outcome) in boot(&mut controller, std::slice::from_ref(&start)).await {
+            assert_eq!(outcome.unwrap(), IngestOutcome::Ingested, "{file:?}");
+        }
+        let page = EntityUri::block(PAGE);
+        // The double keeps the page's own block out of the store.
+        let block = v.docs.by_id.lock().unwrap()[&page].clone();
+        v.put(block);
+
+        std::fs::remove_file(&start).unwrap();
+        let bad = page_text(true, PageText::Broken);
+        let refused: Vec<PathBuf> = ["Page.org", "Page copy.org"][..refused]
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        for file in &refused {
+            std::fs::write(file, &bad).unwrap();
+        }
+        let good = dir.join("Good page.org");
+        let write_good = || std::fs::write(&good, page_text(true, PageText::Edited)).unwrap();
+        let mut order = refused.clone();
+        match readable {
+            Readable::BeforeTheRefused => order.insert(0, good.clone()),
+            Readable::AfterTheRefused => order.push(good.clone()),
+            Readable::Never | Readable::AfterTheScan | Readable::Later => {}
+        }
+        if order.contains(&good) {
+            write_good();
+        }
+        drop_old_rows(&v, &order);
+        let seen = v.disclosures.calls().len();
+        controller = with_aliases(v.restart(), &aliases);
+        let mut outcomes = boot(&mut controller, &order).await;
+        if readable == Readable::AfterTheScan {
+            write_good();
+            read_files(&mut controller, std::slice::from_ref(&good), &mut outcomes).await;
+        }
+        controller.materialize_missing_page_files().await.unwrap();
+        if readable == Readable::Later {
+            write_good();
+            read_files(&mut controller, std::slice::from_ref(&good), &mut outcomes).await;
+        }
+        for file in &refused {
+            prop_assert!(
+                !matches!(outcomes[file], Ok(IngestOutcome::Ingested)),
+                "premise: {} is refused",
+                file.display()
+            );
+        }
+        let notices = v.disclosures.calls()[seen..].to_vec();
+
+        let line = "Edited in Holon";
+        let delta = change_store(&v, &page, HolonEdit::ChangeLine, line);
+        controller.seed_holder_from_authority(&page).await.unwrap();
+        controller.on_block_changed(&page, &delta).await.unwrap();
+
+        let the_home_is_refused =
+            refused.len() == 1 && matches!(readable, Readable::Never | Readable::Later);
+        let holds_edit =
+            |file: &PathBuf| std::fs::read_to_string(file).is_ok_and(|text| text.contains(line));
+        prop_assert!(stored(&v, line), "the edit is stored");
+        for file in &refused {
+            prop_assert_eq!(&std::fs::read_to_string(file).unwrap(), &bad);
+            let name = file.display().to_string();
+            prop_assert!(
+                notices.iter().any(|n| n.contains(&name)),
+                "{name}: {notices:?}"
+            );
+        }
+        let reads = outcomes
+            .get(&good)
+            .is_some_and(|outcome| matches!(outcome, Ok(IngestOutcome::Ingested)));
+        prop_assert_eq!(reads, readable != Readable::Never && !the_home_is_refused);
+        prop_assert_eq!(holds_edit(&good), reads, "the edit in the file that reads");
+        let makes_a_file = !reads && !the_home_is_refused;
+        prop_assert_eq!(start.exists(), makes_a_file, "a second file of the page");
+        prop_assert_eq!(holds_edit(&start), makes_a_file);
+        Ok(())
+    }
+
+    /// Not a random draw: the loops are the whole input space.
+    #[tokio::test]
+    async fn a_page_without_a_file_gets_the_one_refused_file_that_declares_it() {
+        let mut broken = Vec::new();
+        for refused in [1, 2] {
+            for readable in [
+                Readable::Never,
+                Readable::BeforeTheRefused,
+                Readable::AfterTheRefused,
+                Readable::AfterTheScan,
+                Readable::Later,
+            ] {
+                for aliases in [false, true] {
+                    if let Err(e) = check_refused_home(refused, readable, aliases).await {
+                        broken.push(format!("{refused} {readable:?} aliases {aliases}: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
 }

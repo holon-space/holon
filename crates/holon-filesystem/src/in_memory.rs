@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -62,8 +63,11 @@ struct State {
     /// currently exists: a containment check must see the target of a write
     /// that was later removed or overwritten.
     write_targets: Vec<PathBuf>,
-    /// Armed by [`InMemoryFileSystem::fail_next_write_commit`].
-    fail_next_write_commit: bool,
+    /// Armed by [`InMemoryFileSystem::fail_write_commits`]: which of the next
+    /// write commits fail.
+    failing_commits: Range<usize>,
+    /// Set by [`InMemoryFileSystem::set_read_only`].
+    read_only: bool,
     /// Armed by [`InMemoryFileSystem::arm_write_churn`].
     churning: BTreeSet<PathBuf>,
     /// Armed by [`InMemoryFileSystem::arm_write_failure`]: every write to
@@ -177,7 +181,8 @@ impl InMemoryFileSystem {
                 dirs: BTreeSet::new(),
                 clock: 0,
                 write_targets: Vec::new(),
-                fail_next_write_commit: false,
+                failing_commits: 0..0,
+                read_only: false,
                 churning: BTreeSet::new(),
                 failing: BTreeSet::new(),
                 losing: BTreeSet::new(),
@@ -215,7 +220,26 @@ impl InMemoryFileSystem {
     /// replaces the target — the crash window an in-place write would tear in.
     /// The target must come out of it holding its complete previous bytes.
     pub fn fail_next_write_commit(&self) {
-        self.lock().fail_next_write_commit = true;
+        self.fail_write_commits(0..1);
+    }
+
+    /// As [`Self::fail_next_write_commit`], for the writes of `which`; 0 is
+    /// the next one.
+    pub fn fail_write_commits(&self, which: Range<usize>) {
+        self.lock().failing_commits = which;
+    }
+
+    /// End the faults of [`Self::fail_write_commits`], and say whether the
+    /// first of them was reached.
+    pub fn clear_failing_write_commits(&self) -> bool {
+        let left = std::mem::replace(&mut self.lock().failing_commits, 0..0);
+        left.start == 0
+    }
+
+    /// Every write fails as on a read-only mount, until this is called with
+    /// `false`.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.lock().read_only = read_only;
     }
 
     /// Park every `scan_directory` until [`Self::release_scans`], so a test
@@ -371,15 +395,17 @@ impl InMemoryFileSystem {
     pub fn copy_rebased(&self, from: &Path, to: &Path) -> Self {
         let st = self.lock();
         assert!(
-            !st.fail_next_write_commit
+            st.failing_commits.is_empty()
+                && !st.read_only
                 && st.churning.is_empty()
                 && st.failing.is_empty()
                 && st.losing.is_empty()
                 && !*self.scans_held.borrow()
                 && self.reads_held.borrow().is_empty(),
-            "copy_rebased: a fault is armed (fail_next_write_commit {}, churning {:?}, failing \
+            "copy_rebased: a fault is armed (failing commits {:?}, read-only {}, churning {:?}, failing \
              {:?}, losing {:?}, scans held {}, reads held {:?})",
-            st.fail_next_write_commit,
+            st.failing_commits,
+            st.read_only,
             st.churning,
             st.failing,
             st.losing,
@@ -577,10 +603,19 @@ impl InMemoryFileSystem {
                     mtime_tick: tick,
                 },
             );
+            if st.read_only {
+                st.remove_file_entry(&temp);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ReadOnlyFilesystem,
+                    format!("read-only file system (in-memory): {}", path.display()),
+                ));
+            }
             // Only a write-BACK fails: the fault stands for a refused
             // write-back, not for a disk the external editor cannot write.
-            if st.fail_next_write_commit || (write_back && st.failing.contains(&path)) {
-                st.fail_next_write_commit = false;
+            let left = st.failing_commits.clone();
+            st.failing_commits = left.start.saturating_sub(1)..left.end.saturating_sub(1);
+            let fails = left.start == 0 && !left.is_empty();
+            if fails || (write_back && st.failing.contains(&path)) {
                 st.remove_file_entry(&temp);
                 return Err(std::io::Error::other(format!(
                     "injected failure between temp write and rename (in-memory): {}",

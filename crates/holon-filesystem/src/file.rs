@@ -52,20 +52,16 @@ pub struct File {
 }
 
 impl File {
-    pub fn new(
-        id: String,
-        name: String,
-        parent_id: String,
-        document: Option<&EntityUri>,
-    ) -> anyhow::Result<Self> {
-        Ok(Self {
+    /// A file that no document is recorded for.
+    pub fn new(id: String, name: String, parent_id: String) -> Self {
+        Self {
             id,
             name,
             parent_id,
-            document_id: document.map(Self::document_id_text).transpose()?,
+            document_id: None,
             properties: None,
             property_kinds: None,
-        })
+        }
     }
 
     /// `document` as the `document_id` column holds it: a `block:` id whose

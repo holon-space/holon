@@ -577,9 +577,9 @@ pub enum ConditionKind {
     TypeProfileRefused(holon_api::entity::MalformedTypeProfile),
     /// One block id is on disk in two or more org files. `subject` is the
     /// block id; `owner_file` belongs to the page that owns the block and stays
-    /// authoritative, `copy_files` hold the other copies. Holon deletes none:
-    /// a copy is half of a move whose source is not saved yet, or a stale copy
-    /// only the user can judge.
+    /// authoritative, `copy_files` hold the block too. Holon deletes none: it
+    /// is half of a move whose source is not saved yet, or a text of its own
+    /// that only the user can judge.
     ///
     /// All-clear: [`BlockInOneFile`](crate::condition_profile::AllClear).
     BlockInTwoFiles {
@@ -640,10 +640,11 @@ pub enum ConditionKind {
         change: HolonChange,
         conflict_copy: String,
     },
-    /// `subject`, a block id that `file` held a copy of, was edited apart in
-    /// that copy and in Holon, and the user's deletion of the other version
-    /// chose the copy: `file` adopts it, and Holon's version, `holon_text` (as
-    /// the file would hold it), is replaced where they differ (`conflicts`).
+    /// `subject`, a block or a page, has one version in `file` and another in
+    /// Holon, and the user chose `file`: by the deletion of the other copy of
+    /// the block, or by the rename of the other file of the page's name.
+    /// Holon's version, `holon_text` (as the file would hold it), is replaced
+    /// where they differ (`conflicts`).
     /// `conflict_copy` is a file beside `file` that holds `holon_text`.
     ///
     /// All-clear: none in this process.

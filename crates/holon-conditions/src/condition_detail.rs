@@ -540,15 +540,15 @@ impl ConditionKind {
                     .collect(),
             ),
 
-            // The paths are BODY lines: the user opens one of them to delete a
-            // copy, so they must survive the headline cap.
+            // The paths are BODY lines: the user opens them to compare and
+            // delete one, so they must survive the headline cap.
             Self::BlockInTwoFiles {
                 owner_file,
                 copy_files,
             } => ConditionDetail::with_body(
                 format!(
-                    "{subject} is in {} files. The first stays authoritative; delete the copy \
-                     you do not want:",
+                    "{subject} is in {} files. The first stays authoritative; compare the two \
+                     before you delete one:",
                     1 + copy_files.len()
                 ),
                 std::iter::once(owner_file.clone())
@@ -561,8 +561,8 @@ impl ConditionKind {
                 copy_files,
             } => ConditionDetail::with_body(
                 format!(
-                    "{subject} was edited in Holon and in a copy in another file. Both are kept; \
-                     delete the one you do not want:",
+                    "{subject} was edited in Holon and in another file. Both are kept; compare \
+                     the two before you delete one:",
                 ),
                 std::iter::once(owner_file.clone())
                     .chain(copy_files.iter().cloned())
@@ -634,10 +634,9 @@ impl ConditionKind {
                 conflict_copy,
             } => ConditionDetail::with_body(
                 format!(
-                    "{subject} was edited apart in {file}, which held a copy of it, and in \
-                     Holon; then its other version was deleted, so {file} keeps its copy. \
-                     Holon's version was replaced where the two differed ({}). It is kept in \
-                     {conflict_copy}. Holon's version was:",
+                    "{file} and Holon held different versions of {subject}, and you kept \
+                     {file}. Holon's version was replaced where the two differed ({}). It is \
+                     kept in {conflict_copy}. Holon's version was:",
                     conflicts.join("; "),
                 ),
                 vec![holon_text.clone()],

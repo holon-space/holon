@@ -500,52 +500,64 @@ impl BlockReader for CacheBlockReader {
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
         let document_id = match &projection.document_id {
-            Some(uri) => holon_api::Value::String(File::document_id_text(uri)?),
-            None => holon_api::Value::Null,
+            Some(uri) => Some(File::document_id_text(uri)?),
+            None => None,
         };
         // One statement for hash AND membership: the next boot's fast path
         // arms on the hash and then REQUIRES the membership, so a row carrying
         // one without the other is a file whose blocks silently turn editable.
         let members = if projection.read_only_blocks.is_empty() {
-            holon_api::Value::Null
+            None
         } else {
             let ids: Vec<String> = projection
                 .read_only_blocks
                 .iter()
                 .map(|b| b.to_string())
                 .collect();
-            holon_api::Value::String(serde_json::to_string(&ids)?)
+            Some(serde_json::to_string(&ids)?)
         };
-        let params = vec![
-            holon_api::Value::String(file_id.to_string()),
-            holon_api::Value::String(name.to_string()),
-            holon_api::Value::String(parent_dir.to_string()),
-            holon_api::Value::String(projection.content_hash.clone()),
-            document_id,
-            members,
-            holon_api::Value::String(projection.base_hash.clone()),
-        ];
-        self.cache
-            .db_handle()
-            .execute_values(
-                // `name`/`parent_id` are deliberately absent from the update
-                // list: `file.id` already encodes the path they spell, so they
-                // cannot legitimately differ on a conflict, and leaving them
-                // out keeps `OrgmodeSyncProvider` the sole authority for the
-                // row's identity fields. This leg owns the projection columns
-                // — and owns them TOGETHER, because a hash written without its
-                // membership is the silent edits-accepted hole.
-                "INSERT INTO file (id, name, parent_id, content_hash, document_id, \
+        let mut statements = Vec::new();
+        if let Some(document_id) = &document_id {
+            statements.push((
+                "UPDATE file SET document_id = NULL, content_hash = '', base_hash = '' \
+                 WHERE document_id = ? AND id <> ?"
+                    .to_string(),
+                vec![document_id.as_str().into(), file_id.as_str().into()],
+            ));
+        }
+        statements.push((
+            // `name`/`parent_id` are deliberately absent from the update
+            // list: `file.id` already encodes the path they spell, so they
+            // cannot legitimately differ on a conflict, and leaving them
+            // out keeps `OrgmodeSyncProvider` the sole authority for the
+            // row's identity fields. This leg owns the projection columns
+            // — and owns them TOGETHER, because a hash written without its
+            // membership is the silent edits-accepted hole.
+            "INSERT INTO file (id, name, parent_id, content_hash, document_id, \
                  read_only_blocks, base_hash) VALUES (?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET content_hash = excluded.content_hash, \
                  document_id = excluded.document_id, \
                  read_only_blocks = excluded.read_only_blocks, \
-                 base_hash = excluded.base_hash",
-                params,
-            )
+                 base_hash = excluded.base_hash"
+                .to_string(),
+            vec![
+                file_id.as_str().into(),
+                name.into(),
+                parent_dir.into(),
+                projection.content_hash.as_str().into(),
+                document_id.into(),
+                members.into(),
+                projection.base_hash.as_str().into(),
+            ],
+        ));
+        self.cache
+            .db_handle()
+            .transaction(statements)
             .await
             .map_err(|e| {
-                anyhow::anyhow!("[CacheBlockReader] persist_file_projection UPSERT failed: {e}")
+                anyhow::anyhow!(
+                    "[CacheBlockReader] persist_file_projection of {file_id} failed: {e}"
+                )
             })?;
         Ok(())
     }

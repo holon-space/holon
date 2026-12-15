@@ -1,6 +1,7 @@
 //! `file.document_id` is restored at boot as the document the file was
 //! recorded against: the id written comes back as the same id, and text that
-//! names no document is refused by name instead of becoming another id.
+//! names no document is refused by name instead of becoming another id. One
+//! document has one recorded file.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use holon_api::Value;
 use holon_api::block::Block;
 use holon_app::turso_seams::CacheBlockReader;
 use holon_filesystem::BlockReader;
+use holon_filesystem::File;
 use holon_filesystem::FileProjection;
+use proptest::prelude::*;
 
 async fn reader() -> (CacheBlockReader, DbHandle) {
     let engine = create_test_engine_with_setup(":memory:".into(), |_| Ok(()))
@@ -103,4 +106,193 @@ async fn stored_text_that_names_no_document_is_refused_by_name() {
             }
         }
     }
+}
+
+/// How a row of the `file` table gets its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    Written,
+    /// As an older Holon wrote it: the other rows of the page stay.
+    ByOlderHolon,
+    /// The database refuses the row of the file.
+    Refused,
+}
+
+#[derive(Debug, Clone)]
+struct RowWrite {
+    how: How,
+    file: usize,
+    document: Option<usize>,
+    hash: u8,
+    read_only: bool,
+}
+
+fn row_writes() -> impl Strategy<Value = Vec<RowWrite>> {
+    let how = prop_oneof![
+        3 => Just(How::Written),
+        2 => Just(How::ByOlderHolon),
+        2 => Just(How::Refused),
+    ];
+    let write = (
+        how,
+        0..3usize,
+        proptest::option::weighted(0.9, 0..2usize),
+        any::<u8>(),
+        any::<bool>(),
+    )
+        .prop_map(|(how, file, document, hash, read_only)| RowWrite {
+            how,
+            file,
+            document,
+            hash,
+            read_only,
+        });
+    proptest::collection::vec(write, 1..8)
+}
+
+type Rows = HashMap<EntityUri, FileProjection>;
+
+/// `taken.org` is the name of a row in each case, and names are unique in the
+/// database of this test. So the row of a file of that name is refused after
+/// the statement before it ran.
+async fn check_row_writes(
+    reader: &CacheBlockReader,
+    db: &DbHandle,
+    case: usize,
+    writes: &[RowWrite],
+) -> Result<(), TestCaseError> {
+    let taken = format!("case-{case}-taken.org");
+    let uri = |name: &str| EntityUri::file(name);
+    let mut expected = Rows::new();
+    let nothing = FileProjection {
+        content_hash: "taken".into(),
+        base_hash: String::new(),
+        document_id: None,
+        read_only_blocks: Vec::new(),
+    };
+    reader
+        .persist_file_projection(&uri(&taken), &taken, ".", &nothing)
+        .await
+        .unwrap();
+    expected.insert(uri(&taken), nothing);
+    for write in writes {
+        let name = format!("case-{case}-file-{}.org", write.file);
+        let row = FileProjection {
+            content_hash: format!("hash-{}", write.hash),
+            base_hash: format!("base-{}", write.hash),
+            document_id: write
+                .document
+                .map(|d| EntityUri::block(&format!("case-{case}-page-{d}"))),
+            read_only_blocks: Vec::from_iter(
+                write
+                    .read_only
+                    .then(|| EntityUri::block(&format!("case-{case}-block"))),
+            ),
+        };
+        match write.how {
+            How::Written => {
+                reader
+                    .persist_file_projection(&uri(&name), &name, ".", &row)
+                    .await
+                    .unwrap_or_else(|e| panic!("write {name}: {e:#}"));
+                row.take_page_from(expected.values_mut());
+                expected.insert(uri(&name), row.clone());
+            }
+            How::ByOlderHolon => {
+                let row = FileProjection {
+                    read_only_blocks: Vec::new(),
+                    ..row.clone()
+                };
+                let document = row
+                    .document_id
+                    .as_ref()
+                    .map_or(String::new(), |d| File::document_id_text(d).unwrap());
+                let sql = [
+                    ("id", uri(&name).to_string()),
+                    ("name", name.clone()),
+                    ("hash", row.content_hash.clone()),
+                    ("base", row.base_hash.clone()),
+                    ("doc", document),
+                ];
+                let params = sql.map(|(k, v)| (k.to_string(), Value::String(v)));
+                db.query(
+                    "INSERT INTO file (id, name, parent_id, content_hash, document_id, base_hash) \
+                     VALUES ($id, $name, '.', $hash, NULLIF($doc, ''), $base) \
+                     ON CONFLICT(id) DO UPDATE SET content_hash = excluded.content_hash, \
+                     document_id = excluded.document_id, read_only_blocks = NULL, \
+                     base_hash = excluded.base_hash",
+                    HashMap::from(params),
+                )
+                .await
+                .unwrap();
+                expected.insert(uri(&name), row);
+            }
+            How::Refused => {
+                let refused = format!("case-{case}-refused.org");
+                let written = reader
+                    .persist_file_projection(&uri(&refused), &taken, ".", &row)
+                    .await;
+                prop_assert!(written.is_err(), "the database refuses {refused}");
+            }
+        }
+        let stored: Rows = reader
+            .load_file_projections()
+            .await
+            .unwrap_or_else(|e| panic!("{e:#}"))
+            .into_iter()
+            .filter(|(file, _)| file.as_str().contains(&format!("case-{case}-")))
+            .collect();
+        prop_assert_eq!(&stored, &expected, "after {:?}", write);
+        if let (How::Written, Some(page)) = (write.how, &row.document_id) {
+            let files = stored
+                .values()
+                .filter(|row| row.document_id.as_ref() == Some(page));
+            prop_assert_eq!(files.count(), 1, "the files recorded for {}", page);
+        }
+    }
+    Ok(())
+}
+
+/// The `file` table holds what `FileProjection::take_page_from` says, which is
+/// the rule that the store doubles of the file-sync tests apply. A refused
+/// write changes no row, so a page never loses its last one.
+#[test]
+fn a_document_is_recorded_for_the_last_file_that_recorded_it() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (reader, db) = rt.block_on(reader());
+    rt.block_on(db.query(
+        "CREATE UNIQUE INDEX one_row_per_name ON file (name)",
+        HashMap::new(),
+    ))
+    .unwrap();
+    // The cases share one database, so each has its own names.
+    let cases = std::cell::Cell::new(0);
+    let check = |writes: &[RowWrite]| {
+        let case = cases.replace(cases.get() + 1);
+        rt.block_on(check_row_writes(&reader, &db, case, writes))
+    };
+
+    let write = |how, file| RowWrite {
+        how,
+        file,
+        document: Some(0),
+        hash: 1,
+        read_only: false,
+    };
+    check(&[
+        write(How::ByOlderHolon, 0),
+        write(How::ByOlderHolon, 1),
+        write(How::Refused, 2),
+        write(How::Written, 1),
+        write(How::Refused, 2),
+    ])
+    .unwrap_or_else(|e| panic!("two rows of one page: {e}"));
+    proptest!(
+        ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() },
+        |(writes in row_writes())| { check(&writes)?; }
+    );
 }

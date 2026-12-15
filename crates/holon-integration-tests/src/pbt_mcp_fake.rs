@@ -110,12 +110,13 @@ impl ServerHandler for TestMcpServer {
 
 // ── In-memory SyncTokenStore ──────────────────────────────────────
 
-struct InMemorySyncTokenStore {
+#[derive(Default)]
+pub struct InMemorySyncTokenStore {
     tokens: tokio::sync::Mutex<HashMap<String, holon_api::StreamPosition>>,
 }
 
 impl InMemorySyncTokenStore {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             tokens: tokio::sync::Mutex::new(HashMap::new()),
         }

@@ -461,6 +461,36 @@ A page's identity — and the on-disk file it materializes to — is its
 (`Projects > Optimize RAG` → `Projects/Optimize RAG.org`). The chain is built
 by walking parent links and taking each ancestor's title as a path segment.
 
+**A name is a guess about identity, an id is a statement.** A file without
+`#+ID:` takes the page that its name-chain names only when no other file on
+disk claims that page: as its home in this session, by its `#+ID:`, or by its
+recorded `file` row. Else it is refused (SHARED PAGE NAME). At boot such a file
+waits until every other file is read, so the read order decides nothing. The
+file on the page's recorded path is the page's file, also without its id line,
+unless another file declares the page.
+
+**One page has one recorded home.** The write that records a page for a file
+takes the page away from each other `file` row, in one transaction. When a boot
+still finds two such rows, the page is the one file that holds the bytes of its
+own row. When no file or more than one does, or when files without any record
+share the name, Holon reads none of them, writes the page to no file, and keeps
+the page in the store. The notice names all these files. The user ends this with
+the page's `#+ID:` line in the right file, with other names for the others, or
+by deleting all of them. Then Holon writes the page to its own file again.
+
+**Holon writes a page to its recorded home.** The title decides the path only
+for a page that has no home yet, so a page whose file has another name than its
+title never gets a second file. A refused file stays the home of its page, so
+the page waits and gets no second file. One exception: the refused file declares
+another page, and the page that its row records is not shared. Then that page has
+no file, and a file without an id can get it.
+
+**No file takes away a text that only Holon has.** Two reads can do that: a file
+other than the recorded one becomes the page's text, or a file lost a block that
+was edited in Holon since the file's Base. Holon then writes the page as it has
+it to a conflict copy first, with a notice. The store changes only when the copy
+is on disk. If that write fails, the file waits and the notice names the write.
+
 **Pages nest only under pages. A `:Page:`-tagged heading under a non-page
 (plain) heading is refused at ingest** — a non-page ancestor contributes no
 name-chain segment, so the page's identity and file path cannot be derived

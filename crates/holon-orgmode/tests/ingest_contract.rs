@@ -325,7 +325,7 @@ impl BlockReader for RecordingReader {
             .lock()
             .unwrap()
             .iter()
-            .filter(|b| b.parent_id == *doc_id)
+            .filter(|b| b.parent_id == *doc_id && !b.is_page())
             .cloned()
             .collect())
     }
@@ -470,7 +470,7 @@ impl BlockOrdering for RecordingOrdering {
         id: &EntityUri,
         content: holon_api::BlockContent,
         properties: &HashMap<String, holon_api::Value>,
-        _: &holon_api::BlockEdges,
+        edges: &holon_api::BlockEdges,
     ) -> OrderingResult<bool> {
         let mut block = Block::new_text(
             id.clone(),
@@ -478,6 +478,7 @@ impl BlockOrdering for RecordingOrdering {
             content.as_text().unwrap_or_default().to_string(),
         );
         block.properties = properties.clone();
+        block.tags = edges.tags.clone();
         let mut blocks = self.reader.blocks.lock().unwrap();
         match blocks.iter_mut().find(|b| b.id == *id) {
             Some(existing) => *existing = block,

@@ -1,18 +1,31 @@
 use super::*;
 
-/// The user deletes a copy by hand, so every file stays in the body.
+/// The texts of the files can differ, so the user compares the files before
+/// they delete one by hand. The two notices are the whole input space.
 #[test]
-fn a_block_in_two_files_names_every_file() {
-    let detail = ConditionKind::BlockInTwoFiles {
-        owner_file: "/vault/DayPage.org".into(),
-        copy_files: vec!["/vault/Overview.org".into()],
+fn a_block_in_two_files_is_compared_before_one_is_deleted() {
+    let owner_file = "/vault/DayPage.org".to_string();
+    let copy_files = vec!["/vault/Overview.org".to_string()];
+    for notice in [
+        ConditionKind::BlockInTwoFiles {
+            owner_file: owner_file.clone(),
+            copy_files: copy_files.clone(),
+        },
+        ConditionKind::BlockEditedInTwoFiles {
+            owner_file: owner_file.clone(),
+            copy_files: copy_files.clone(),
+        },
+    ] {
+        let detail = notice.detail("block:bulk-0-0");
+        assert!(
+            detail
+                .headline
+                .contains("compare the two before you delete one"),
+            "{detail:?}"
+        );
+        assert!(!detail.headline.contains("do not want"), "{detail:?}");
+        assert_eq!(detail.body, [&*owner_file, &*copy_files[0]], "{detail:?}");
     }
-    .detail("block:bulk-0-0");
-    assert!(
-        detail.body.iter().any(|l| l.ends_with("Overview.org"))
-            && detail.body.iter().any(|l| l.ends_with("DayPage.org")),
-        "every file stays in the body: {detail:?}"
-    );
 }
 
 fn previous_run(message: &str) -> ConditionDetail {

@@ -177,6 +177,7 @@ impl BlockReader for Fixtures {
     ) -> anyhow::Result<()> {
         let mut store = self.0.lock().unwrap();
         store.file_hashes.retain(|(u, _)| u != uri);
+        projection.take_page_from(store.file_hashes.iter_mut().map(|(_, row)| row));
         store.file_hashes.push((uri.clone(), projection.clone()));
         Ok(())
     }
