@@ -613,6 +613,15 @@ impl ConditionKind {
                 vec![file.clone()],
             ),
 
+            Self::DeletedBlockChangedInHolon { file } => ConditionDetail::with_body(
+                format!(
+                    "{subject} was deleted from the file below. Before that, it or a block \
+                     below it was changed in Holon, and that change was not in the file yet, so \
+                     Holon put it back. Delete it again to remove it."
+                ),
+                vec![file.clone()],
+            ),
+
             // Both ids are BODY lines: the user compares them against the
             // `#+ID` line they wrote, so neither may be cut.
             Self::CompanionPageIdOverruled {
@@ -632,19 +641,27 @@ impl ConditionKind {
                 file_text,
                 change,
                 conflict_copy,
-            } => ConditionDetail::with_body(
-                format!(
-                    "{subject} was {change} in Holon, and {file} was edited before Holon wrote \
-                     that back.{too_large} Holon's change stands; the file's text was not \
-                     applied and is replaced on the next write. The whole file as you saved it \
-                     is kept in {conflict_copy}. The text was:",
-                    too_large = match change {
-                        HolonChange::Edited => " The two edits are too large to merge.",
-                        HolonChange::Deleted | HolonChange::Moved => "",
-                    },
-                ),
-                vec![file_text.clone()],
-            ),
+            } => {
+                let overruled = match change {
+                    HolonChange::Edited { fields } => format!(
+                        "{file} and Holon changed {subject} in different ways. Holon's version \
+                         stands for: {}. Every other change of the file was applied.",
+                        fields.join(", "),
+                    ),
+                    HolonChange::Deleted | HolonChange::Moved => format!(
+                        "{subject} was {change} in Holon, and {file} was edited before Holon \
+                         wrote that back. Holon's change stands; the file's text was not applied \
+                         and is replaced on the next write."
+                    ),
+                };
+                ConditionDetail::with_body(
+                    format!(
+                        "{overruled} The whole file as you saved it is kept in {conflict_copy}. \
+                         The block in the file was:"
+                    ),
+                    vec![file_text.clone()],
+                )
+            }
 
             Self::HolonEditOverruled {
                 file,

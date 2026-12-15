@@ -259,6 +259,23 @@ impl MarkSpan {
     }
 }
 
+/// A block's text with its marks. The spans index `text`, so the two are read,
+/// merged and written as one value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkedText {
+    pub text: String,
+    pub marks: Vec<MarkSpan>,
+}
+
+impl From<&str> for MarkedText {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            marks: Vec::new(),
+        }
+    }
+}
+
 /// The wire shape, deserialized structurally before `start <= end` is checked.
 /// Deriving `Deserialize` on `MarkSpan` itself would reconstruct the struct
 /// field-by-field and bypass every constructor.

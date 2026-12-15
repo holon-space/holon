@@ -51,6 +51,7 @@ use holon_core::WriteAuthorityReads;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::block_ordering::MintedPosition;
 use holon_core::block_ordering::OrderKeyMinting;
+use holon_core::cell_registry::ContentMerge;
 use holon_core::cell_registry::EntityCellRegistry;
 use holon_core::fractional_index::default_sort_key;
 use holon_core::fractional_index::gen_key_between;
@@ -983,6 +984,17 @@ impl BlockOrdering for SqlBlockOperations {
             .execute_operation_with_origin(&entity, "delete", params, EventOrigin::Org)
             .await?;
         Ok(())
+    }
+
+    async fn merge_content(
+        &self,
+        block_id: &EntityUri,
+        merge: &mut ContentMerge<'_>,
+    ) -> Result<()> {
+        self.cell_registry
+            .merge_content(block_id, merge)
+            .await
+            .map_err(registry_error)
     }
 
     async fn reseed_content(&self, blocks: &[(EntityUri, String)]) -> Result<usize> {

@@ -997,9 +997,8 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     >(&resolver, "[OrgModeModule] read-only document authority")
                     .await;
 
-                // 3-way text merger for the no-store conflict path (spec 0008
-                // §3.1). Present in both containers; the controller consults it
-                // only in `Consolidator::Store` (SqlOnly) mode.
+                // 3-way text merger for an outside edit of a block that Holon
+                // changed too (spec 0008 §3.1). Present in both containers.
                 let text_merge = resolver
                     .optional_resolve_async::<dyn holon_filesystem::ThreeWayTextMerge>()
                     .await;
@@ -1138,7 +1137,7 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                 }
 
                 let (rerender_tx, rerender_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<RerenderMsg>();
+                    tokio::sync::mpsc::unbounded_channel::<Vec<RerenderMsg>>();
                 let (seal_tx, seal_rx) = tokio::sync::mpsc::unbounded_channel();
                 idle_signal.attach_backlog_seal(seal_tx);
                 if let Some(feed) = block_feed.clone() {
@@ -1176,8 +1175,15 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                     let mut supervised = holon_api::live_data::supervision::spawn_supervised(
                         "org-writeback",
                         move || {
-                            feed_for_stream
-                                .home_by_with_progress(authority.clone(), fold_progress.clone())
+                            feed_for_stream.home_by_with_progress(
+                                authority.clone(),
+                                |block| holon_api::live_data::home_by::Stated {
+                                    parent: (block.parent_id != holon_api::EntityUri::no_parent())
+                                        .then(|| block.parent_id.as_str().to_string()),
+                                    is_page: block.is_page(),
+                                },
+                                fold_progress.clone(),
+                            )
                         },
                         move |component, restarts, err| {
                             disclose_writeback_down(
@@ -1220,67 +1226,73 @@ pub fn register_org_file_sync_core(injector: &Injector) -> std::result::Result<(
                                 () = writeback_cancel.cancelled() => None,
                                 item = supervised.recv() => item,
                             } {
-                                // The interaction that wrote this block, taken
-                                // from the feed rather than from the ambient
-                                // span: this task is spawned at container
-                                // construction, so its span is the process
-                                // boot.
-                                let item = match item {
+                                let requests = match item {
                                     Supervised::Diff(Homed::Through(seq)) => {
                                         // Everything before it is queued.
                                         idle_signal_for_feed.writeback_feed().applied_through(seq);
                                         continue;
                                     }
-                                    Supervised::Diff(Homed::Diff(diff)) => Supervised::Diff(diff),
-                                    Supervised::Reset => Supervised::Reset,
-                                };
-                                let origins = match &item {
-                                    Supervised::Diff(HomedDiff::Upsert { key, .. })
-                                    | Supervised::Diff(HomedDiff::Remove { key, .. }) => {
-                                        feed.take_provenance(key)
-                                    }
-                                    Supervised::Reset => Vec::new(),
-                                };
-                                // `None` routes nothing at all — see
-                                // [`route_homed_block`].
-                                let msg: Option<OrgRerender> = match item {
                                     Supervised::Reset => {
                                         snapshot_pending = feed.read().keys().cloned().collect();
                                         // Drop the dead incarnation's derived
                                         // state, then cover the incoming seed
                                         // with one bulk render off the
                                         // authority.
-                                        queued.queued(&OrgRerender::Reset);
-                                        let _ =
-                                            tx.send(RerenderMsg::unattributed(OrgRerender::Reset));
-                                        Some(OrgRerender::All)
+                                        vec![
+                                            RerenderMsg::unattributed(OrgRerender::Reset),
+                                            RerenderMsg::unattributed(OrgRerender::All),
+                                        ]
                                     }
-                                    Supervised::Diff(HomedDiff::Upsert {
-                                        doc,
-                                        key,
-                                        prev,
-                                        value,
-                                    }) => {
-                                        let seeding = snapshot_pending.remove(&key);
-                                        route_upsert(&doc, &value, prev.as_deref(), seeding)
-                                    }
-                                    Supervised::Diff(HomedDiff::Remove { doc, key }) => {
-                                        // The DEPARTURE. A retraction always
-                                        // lands before the matching `Upsert` at
-                                        // the new document, so the source
-                                        // document re-renders WITHOUT the block
-                                        // whether it was deleted or merely
-                                        // re-homed — one uniform path, and no
-                                        // authoritative presence-check that
-                                        // would short-circuit a move.
-                                        snapshot_pending.remove(&key);
-                                        route_remove(&doc, &key)
-                                    }
+                                    Supervised::Diff(Homed::Burst(diffs)) => diffs
+                                        .into_iter()
+                                        .filter_map(|diff| {
+                                            let (HomedDiff::Upsert { key, .. }
+                                            | HomedDiff::Remove { key, .. }) = &diff;
+                                            // The interaction that wrote this
+                                            // block, taken from the feed rather
+                                            // than from the ambient span: this
+                                            // task is spawned at container
+                                            // construction, so its span is the
+                                            // process boot.
+                                            let origins = feed.take_provenance(key);
+                                            let seeding = snapshot_pending.remove(key);
+                                            // `None` routes nothing at all —
+                                            // see [`route_homed_block`].
+                                            let rerender = match diff {
+                                                HomedDiff::Upsert {
+                                                    doc, prev, value, ..
+                                                } => route_upsert(
+                                                    &doc,
+                                                    &value,
+                                                    prev.as_deref(),
+                                                    seeding,
+                                                ),
+                                                // The DEPARTURE. A retraction
+                                                // always lands before the
+                                                // matching `Upsert` at the new
+                                                // document, so the source
+                                                // document re-renders WITHOUT
+                                                // the block whether it was
+                                                // deleted or merely re-homed —
+                                                // one uniform path, and no
+                                                // authoritative presence-check
+                                                // that would short-circuit a
+                                                // move.
+                                                HomedDiff::Remove { doc, key } => {
+                                                    route_remove(&doc, &key)
+                                                }
+                                            }?;
+                                            Some(RerenderMsg { rerender, origins })
+                                        })
+                                        .collect(),
                                 };
-                                if let Some(rerender) = msg {
-                                    queued.queued(&rerender);
-                                    let _ = tx.send(RerenderMsg { rerender, origins });
+                                if requests.is_empty() {
+                                    continue;
                                 }
+                                for request in &requests {
+                                    queued.queued(&request.rerender);
+                                }
+                                let _ = tx.send(requests);
                             }
                         },
                     );
@@ -1854,7 +1866,7 @@ async fn run_file_sync_controller(
     mut controller: FileSyncController,
     root_directory: PathBuf,
     idle_signal_weak: std::sync::Weak<OrgSyncIdleSignal>,
-    mut rerender_rx: tokio::sync::mpsc::UnboundedReceiver<RerenderMsg>,
+    mut rerender_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<RerenderMsg>>,
     mut seal_rx: tokio::sync::mpsc::UnboundedReceiver<BacklogSealRequest>,
     (ready_sender, drained_sender): (FileWatcherReadySender, FileWatcherReadySender),
     mut seed_handover: Option<SeedHandover>,
@@ -2344,21 +2356,15 @@ async fn run_file_sync_controller(
                 }
                 tick_at_last_discovery = Some(idle_signal_for_task.current_tick());
             }
-            Some(first) = rerender_rx.recv() => {
-                // Drain everything the channel already holds before doing any
-                // I/O. The feed fans one message per member, so a single page
-                // toggle or re-home arrives as a burst that is fully queued by
-                // the time the first message wakes this loop. Rendering per
-                // message made that burst cost one render per member; draining
-                // first lets `on_block_changed_coalesced` spend one render per
-                // DOCUMENT. Pure latency win — nothing waits for a timer, and a
-                // lone message drains to a batch of one.
+            Some(mut drained) = rerender_rx.recv() => {
+                // One message holds one whole burst of the feed, so no render
+                // sees an order between two of its diffs. Draining the bursts
+                // behind it spends one render per DOCUMENT on all of them.
                 // Held for the whole pass, not just bumped at the end: a
                 // waiter must see the pass busy through its renders.
                 let _pass = idle_signal_for_task.enter_pass();
-                let mut drained = vec![first];
                 while let Ok(next) = rerender_rx.try_recv() {
-                    drained.push(next);
+                    drained.extend(next);
                 }
                 let processed: Vec<String> =
                     drained.iter().map(|m| QueuedRenders::key(&m.rerender)).collect();
@@ -2555,6 +2561,7 @@ mod writeback_panic_tests {
         }
         fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
         fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
+        fn deleted_block_changed_in_holon(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
         fn companion_page_id_overruled(
             &self,
             _: &str,

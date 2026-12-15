@@ -20,6 +20,7 @@ use holon_api::entity_uri::EntityUri;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::consolidator::Seen;
 use holon_core::traits::Result as OrderingResult;
+use holon_filesystem::BlockDelta;
 use holon_filesystem::BlockReader;
 use holon_filesystem::DocumentManager;
 use holon_filesystem::FileSystem;
@@ -103,7 +104,10 @@ impl BlockOrdering for StoreTree {
     }
 }
 
-struct StoreReader(Store);
+/// The `file` rows, which a restart reads back.
+type Rows = Arc<Mutex<HashMap<EntityUri, holon_filesystem::FileProjection>>>;
+
+struct StoreReader(Store, Rows);
 
 #[async_trait]
 impl BlockReader for StoreReader {
@@ -133,6 +137,37 @@ impl BlockReader for StoreReader {
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
         Ok(Vec::new())
+    }
+    async fn load_file_projections(
+        &self,
+    ) -> anyhow::Result<Vec<(EntityUri, holon_filesystem::FileProjection)>> {
+        let rows = self.1.lock().unwrap();
+        Ok(rows.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+    async fn persist_file_projection(
+        &self,
+        file: &EntityUri,
+        _: &str,
+        _: &str,
+        projection: &holon_filesystem::FileProjection,
+    ) -> anyhow::Result<()> {
+        let mut rows = self.1.lock().unwrap();
+        rows.insert(file.clone(), projection.clone());
+        Ok(())
+    }
+    async fn record_file_hash(
+        &self,
+        file: &EntityUri,
+        hash: &str,
+        base_hash: &str,
+    ) -> anyhow::Result<()> {
+        let mut rows = self.1.lock().unwrap();
+        let row = rows
+            .get_mut(file)
+            .ok_or_else(|| anyhow::anyhow!("no file row {file}"))?;
+        row.content_hash = hash.to_string();
+        row.base_hash = base_hash.to_string();
+        Ok(())
     }
 }
 
@@ -208,7 +243,7 @@ async fn a_file_edit_does_not_bring_back_text_the_app_deleted() {
     std::fs::write(&path, org_file("abcdef")).unwrap();
 
     let mut controller = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone())),
+        Arc::new(StoreReader(store.clone(), Rows::default())),
         Arc::new(docs),
         root,
         Arc::new(StoreTree {
@@ -307,7 +342,7 @@ async fn edits_too_large_to_merge_keep_both_texts_and_disclose_the_files() {
 
     let bus = Arc::new(holon_conditions::ConditionBus::new());
     let mut controller = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone())),
+        Arc::new(StoreReader(store.clone(), Rows::default())),
         Arc::new(docs.clone()),
         root.clone(),
         Arc::new(StoreTree {
@@ -336,7 +371,12 @@ async fn edits_too_large_to_merge_keep_both_texts_and_disclose_the_files() {
     );
     let (disclosed, change) =
         overruled_text(&bus).expect("the file's edit is disclosed as overruled");
-    assert_eq!(change, holon_conditions::HolonChange::Edited);
+    assert_eq!(
+        change,
+        holon_conditions::HolonChange::Edited {
+            fields: vec!["text (the two edits are too large to merge)".to_string()]
+        }
+    );
     assert!(
         disclosed.contains(&theirs),
         "the disclosure must hold the file's text whole"
@@ -362,7 +402,7 @@ async fn edits_too_large_to_merge_keep_both_texts_and_disclose_the_files() {
 
     drop(controller);
     let mut restarted = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone())),
+        Arc::new(StoreReader(store.clone(), Rows::default())),
         Arc::new(docs.clone()),
         root.clone(),
         Arc::new(StoreTree {
@@ -496,7 +536,7 @@ async fn an_unwritable_conflict_copy_blocks_the_overruling_write_back_and_is_dis
 
     let bus = Arc::new(holon_conditions::ConditionBus::new());
     let mut controller = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone())),
+        Arc::new(StoreReader(store.clone(), Rows::default())),
         Arc::new(docs),
         root.clone(),
         Arc::new(StoreTree {
@@ -656,7 +696,7 @@ async fn edited_too_far_apart(
 
     let bus = Arc::new(holon_conditions::ConditionBus::new());
     let mut controller = new_org_sync_controller(
-        Arc::new(StoreReader(store.clone())),
+        Arc::new(StoreReader(store.clone(), Rows::default())),
         Arc::new(docs),
         root,
         Arc::new(StoreTree {
@@ -751,4 +791,194 @@ async fn the_same_overruled_text_is_saved_once() {
         "the overruled-edit condition must name the conflict copy {}: {named:?}",
         copy.display()
     );
+}
+
+/// Registers every page as a shared page, from the moment that it is shared.
+#[derive(Clone, Default)]
+struct EachPageIsShared(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl holon_filesystem::MountRegistry for EachPageIsShared {
+    async fn registered_mount(
+        &self,
+        _: &EntityUri,
+    ) -> anyhow::Result<Option<holon_filesystem::MountKind>> {
+        let shared = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(shared.then_some(holon_filesystem::MountKind::PageShare))
+    }
+}
+
+/// The headlines of each Base that Holon keeps below `root`.
+fn bases(root: &Path) -> Vec<Vec<String>> {
+    std::fs::read_dir(root.join(".holon/bases"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_none_or(|e| e != "intent"))
+        .map(|path| headlines(&std::fs::read_to_string(&path).unwrap()))
+        .collect()
+}
+
+fn headlines(text: &str) -> Vec<String> {
+    let lines = text.lines().filter_map(|l| l.strip_prefix("* "));
+    lines.map(str::to_string).collect()
+}
+
+/// The Base, Holon's edit, and the merge when the edits are of two words. The
+/// user saves "Saved 0".
+const FORMS: [(&str, &str, Option<&str>); 2] = [
+    ("Headline 0", "edit 0", None),
+    ("Block 0", "Block 7", Some("Saved 7")),
+];
+
+/// Holon's edit of a shared page is in no file, because the file system has no
+/// atomic exchange. Then the user saves other words over the same headline:
+/// against the last text that is in the file, each side's words stay readable.
+/// Fixed cases, no draw: the save comes as an event or before a start.
+#[tokio::test]
+async fn a_save_after_a_refused_exchange_keeps_both_edits() {
+    let mut wrong = Vec::new();
+    for restarts in [false, true] {
+        for (base, in_holon, merge) in FORMS {
+            let case = save_after_a_refused_exchange(restarts, base, in_holon, merge);
+            if let Err(e) = tokio::spawn(case).await {
+                wrong.push(format!("restarts={restarts} {in_holon:?}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn save_after_a_refused_exchange(
+    restarts: bool,
+    base: &'static str,
+    in_holon: &'static str,
+    merge: Option<&'static str>,
+) {
+    let doc = EntityUri::block(DOC_ID);
+    let alpha = EntityUri::block(ALPHA);
+    let mut page = Block::new_text(doc.clone(), EntityUri::no_parent(), "Notes");
+    page.set_page(true);
+    let docs = PageStore::default();
+    docs.by_id.lock().unwrap().insert(doc.clone(), page);
+    let store: Store = Arc::default();
+    let rows = Rows::default();
+    let block = Block::new_text(alpha.clone(), doc.clone(), base);
+    store.lock().unwrap().insert(alpha.clone(), block.clone());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let path = root.join("Notes.org");
+    std::fs::write(&path, org_file(base)).unwrap();
+    let pages = EachPageIsShared::default();
+    let bus = Arc::new(holon_conditions::ConditionBus::new());
+    // `FirstWriteBackFails` has no atomic exchange, as a volume without
+    // one.
+    let start = |fs: Arc<dyn FileSystem>| {
+        new_org_sync_controller(
+            Arc::new(StoreReader(store.clone(), rows.clone())),
+            Arc::new(docs.clone()),
+            root.clone(),
+            Arc::new(StoreTree {
+                store: store.clone(),
+            }),
+            fs,
+            std::sync::Arc::new(holon_api::SystemClock),
+        )
+        .with_mount_registry(Arc::new(pages.clone()))
+        .with_text_merge(Arc::new(TransientLoroTextMerge::default()))
+        .with_writeback_disclosure(Arc::new(
+            holon_app::loro_seams::WritebackDegradedDisclosure { bus: bus.clone() },
+        ))
+    };
+    let told = || -> Vec<String> { bus.current().iter().map(|c| format!("{c:?}")).collect() };
+    let show = |step: &str| {
+        println!(
+            "restarts={restarts} {in_holon:?} | {step} | Base {:?} | file {:?} | store {:?}",
+            bases(&root),
+            headlines(&std::fs::read_to_string(&path).unwrap()),
+            store.lock().unwrap()[&alpha].content
+        );
+    };
+
+    let mut controller = start(Arc::new(FirstWriteBackFails::default()));
+    let first = controller.on_file_changed(&path).await;
+    assert_eq!(first.expect("first ingest"), IngestOutcome::Ingested);
+    pages.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    show("shared");
+
+    let edited = Block {
+        content: in_holon.to_string(),
+        ..block
+    };
+    store.lock().unwrap().insert(alpha.clone(), edited.clone());
+    controller
+        .seed_holder_from_authority(&doc)
+        .await
+        .expect("seed the holder");
+    let delta = BlockDelta::Upsert {
+        block: edited,
+        prev: None,
+    };
+    controller
+        .on_block_changed(&doc, &delta)
+        .await
+        .expect("a refused exchange is disclosed, no error");
+    show("Holon's edit");
+    let refused = told();
+    assert!(
+        refused.iter().any(|c| c.contains("SwapRefused")),
+        "premise: the exchange is refused: {refused:?}"
+    );
+    assert_eq!(
+        (bases(&root), std::fs::read_to_string(&path).unwrap()),
+        (vec![vec![base.to_string()]], org_file(base)),
+        "a refused write changes neither the file nor the Base"
+    );
+
+    std::fs::write(&path, org_file("Saved 0")).unwrap();
+    show("the user's save");
+    if restarts {
+        drop(controller);
+        controller = start(Arc::new(RealFileSystem));
+        controller.initialize().await.expect("the start");
+        controller.poll_new_files().await.expect("the start's scan");
+    } else {
+        let read = controller
+            .on_file_changed(&path)
+            .await
+            .expect("the save is read");
+        println!("restarts={restarts} {in_holon:?} | the save is read: {read:?}");
+    }
+    show("the save is read");
+    let merged = store.lock().unwrap()[&alpha].content.clone();
+    let copies = conflict_copies(&root);
+    let named = told();
+    let in_copy = |word: &str| {
+        copies.iter().any(|(_, text)| text.contains(word))
+            && named.iter().any(|c| {
+                c.contains("Overruled") && c.contains(&format!("subject: {:?}", alpha.as_str()))
+            })
+    };
+    match merge {
+        Some(merge) => assert_eq!(
+            (merged.as_str(), copies.len()),
+            (merge, 0),
+            "restarts={restarts}: the edits of two words merge"
+        ),
+        None => {
+            for word in ["edit", "Saved"] {
+                assert!(
+                    merged.contains(word) || in_copy(word),
+                    "restarts={restarts}: {word:?} is neither in the block {merged:?} nor in a copy that a notice names: {copies:?} {named:?}"
+                );
+            }
+        }
+    }
+    if restarts {
+        assert_eq!(
+            headlines(&std::fs::read_to_string(&path).unwrap()),
+            [merged],
+            "with an exchange the merge reaches the file"
+        );
+    }
 }

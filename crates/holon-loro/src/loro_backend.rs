@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use holon_api::ApiError;
 use holon_api::Block;
@@ -220,6 +221,44 @@ pub fn read_marks_from_text(text: &loro::LoroText) -> Vec<holon_api::MarkSpan> {
     // result compares equal to the SQL-stored mark set for the same block.
     holon_api::canonicalize_marks(&mut marks);
     marks
+}
+
+/// Make `marks` the marks of `text`, with an op only for each range whose mark
+/// differs: an op over an unchanged range would win over a concurrent change
+/// of that mark.
+pub fn set_marks(text: &loro::LoroText, marks: &[holon_api::MarkSpan]) -> anyhow::Result<()> {
+    let len = text.len_unicode();
+    let current = read_marks_from_text(text);
+    for key in holon_api::InlineMark::all_loro_keys() {
+        let per_char =
+            |spans: &[holon_api::MarkSpan]| -> anyhow::Result<Vec<Option<holon_api::InlineMark>>> {
+                let mut row = vec![None; len];
+                for span in spans.iter().filter(|span| span.mark.loro_key() == *key) {
+                    row.get_mut(span.start..span.end)
+                        .with_context(|| {
+                            format!("{span:?} reaches past the {len} chars of the text")
+                        })?
+                        .fill(Some(span.mark.clone()));
+                }
+                Ok(row)
+            };
+        let (now, want) = (per_char(&current)?, per_char(marks)?);
+        let mut at = 0;
+        while at < len {
+            let end = (at..len)
+                .find(|i| (&now[*i], &want[*i]) != (&now[at], &want[at]))
+                .unwrap_or(len);
+            if now[at] != want[at] {
+                match &want[at] {
+                    Some(mark) => text.mark(at..end, key, mark_to_loro_value(mark)),
+                    None => text.unmark(at..end, key),
+                }
+                .map_err(|e| anyhow::anyhow!("set mark {key} on {at}..{end}: {e:?}"))?;
+            }
+            at = end;
+        }
+    }
+    Ok(())
 }
 
 /// Convert an `InlineMark` to the `LoroValue` we store in the Peritext mark.
@@ -3645,6 +3684,63 @@ impl LoroBackend {
             data: block,
             origin: ChangeOrigin::local_with_current_span(),
         });
+        Ok(())
+    }
+
+    /// Replace a block's text and marks by what `merge` makes of the current
+    /// ones; `None` leaves the block as it is. The read, the merge and the
+    /// write happen under one hold of the write lock, so no key press lands
+    /// between them.
+    ///
+    /// Only the difference from the current text becomes Loro ops, so a
+    /// concurrent edit of another device merges with it at import.
+    pub async fn merge_block_text(
+        &self,
+        id: &str,
+        merge: &mut holon_core::cell_registry::ContentMerge<'_>,
+    ) -> Result<(), ApiError> {
+        let target = self.resolve_write_target_checked(id).await?;
+        let (write_doc, tree_id) = self.target_doc(&target);
+
+        let changed = write_doc
+            .with_write(WriteOrigin::BlockOps, |doc| {
+                let meta = doc.get_tree(TREE_NAME).get_meta(tree_id)?;
+                let is_source = meta.get_typed(CONTENT_TYPE, |val| {
+                    val.as_string().map(|s| s.as_str() == "source")
+                });
+                let key = if is_source == Some(true) {
+                    SOURCE_CODE
+                } else {
+                    CONTENT_RAW
+                };
+                let text = crate::mergeable_child::ensure_text(&meta, key)?;
+                let current = holon_api::MarkedText {
+                    text: text.to_string(),
+                    marks: read_marks_from_text(&text),
+                };
+                let Some(merged) = merge(&current)?.filter(|merged| *merged != current) else {
+                    return Ok(false);
+                };
+                update_text_field(doc, &meta, key, &merged.text)?;
+                crate::doc_lock::mutate_guarded(doc, "a block mark merge", || {
+                    set_marks(&text, &merged.marks)
+                })?;
+                meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
+                doc.commit();
+                Ok(true)
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to merge the text of block {id}: {e:#}"),
+            })?;
+
+        if changed {
+            let block = self.get_block(id).await?;
+            self.emit_change(Change::Updated {
+                id: id.to_string(),
+                data: block,
+                origin: ChangeOrigin::local_with_current_span(),
+            });
+        }
         Ok(())
     }
 

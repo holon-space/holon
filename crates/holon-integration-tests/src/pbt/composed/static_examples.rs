@@ -195,7 +195,8 @@ fn outside_edit_of_another_line_of_an_unsaved_block() -> Vec<StaticExample> {
     .map(|t| serde_json::to_string(&t).expect("a transition serializes"));
     let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
     // shortcut: Loro mode only; SqlOnly lacks `SutLoro`, so `ApplyMutation`
-    // cannot seed the two-line block there. The fix lane draws both modes.
+    // cannot seed the two-line block there. Add SqlOnly when it can;
+    // `outside_edit_keeps_unsaved_edit` draws both modes.
     [r#"{"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": ["UI"]}"#]
         .iter()
         .map(|manifest| {

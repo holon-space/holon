@@ -916,6 +916,15 @@ impl holon_filesystem::WritebackDisclosure for WritebackDegradedDisclosure {
         });
     }
 
+    fn deleted_block_changed_in_holon(&self, block_id: &EntityUri, file: &Path) {
+        self.bus.emit(holon_conditions::Condition {
+            subject: block_id.as_str().to_string(),
+            reason: holon_conditions::ConditionKind::DeletedBlockChangedInHolon {
+                file: file.display().to_string(),
+            },
+        });
+    }
+
     fn companion_page_id_overruled(
         &self,
         folder: &str,

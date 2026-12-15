@@ -15,6 +15,7 @@ mod multiline_serializer_test;
 mod nested_vault_copy_dup_slug;
 mod org_roundtrip_pbt;
 mod org_serializer_prod_content_parity;
+mod outside_edit_keeps_unsaved_edit;
 mod probe_link_marks_roundtrip;
 mod reparent_clears_removed_values;
 mod settle_reaches_write_targets;

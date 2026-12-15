@@ -593,17 +593,14 @@ pub trait AliasRegistrar: Send + Sync {
     async fn forget_aliases_to(&self, path: &Path);
 }
 
-/// 3-way text-content merge for the no-store conflict path (SqlOnly /
-/// `Consolidator::Store` mode).
+/// 3-way merge of one block's text for an outside edit that races an edit in
+/// Holon, in both consolidator modes.
 ///
-/// When an org-file edit races a UI edit to the SAME block's text content, the
-/// store-owner mode has no live CRDT to merge them, so a naive ingest resolves
-/// by whole-value last-writer-wins — one side's characters are lost. The
-/// merge-fidelity ladder (`docs/Architecture/Model.md`) says this mode must
-/// instead degrade to a base-3-way TEXT merge: the org reconciler already holds
-/// the common ancestor (the last-projected snapshot, read through the
-/// [`BaseStore`](crate::BaseStore) seam), so it feeds `(base, theirs, mine)`
-/// through this seam and ingests the merged text.
+/// An org file says what its text is, not what its user changed, so writing it
+/// over the current text loses Holon's edit, also in a live CRDT. The org
+/// reconciler holds the common ancestor (the last-projected snapshot, read
+/// through the [`BaseStore`](crate::BaseStore) seam), so it feeds
+/// `(base, theirs, mine)` through this seam and ingests the merged text.
 ///
 /// The merge is performed by a **transient** CRDT text — a throwaway document
 /// spun up per conflict and dropped afterwards (Model.md: *transient = merge
@@ -612,10 +609,10 @@ pub trait AliasRegistrar: Send + Sync {
 /// Loro (holon-loro already depends on holon-filesystem — the reverse would be
 /// a cycle).
 pub trait ThreeWayTextMerge: Send + Sync {
-    /// Merge concurrent edits of one block's text content. `base` is the common
-    /// ancestor (last-projected snapshot from the BaseStore), `theirs` the
-    /// on-disk edit, `mine` the current store content. The outcome depends on
-    /// the three texts alone.
+    /// Merge concurrent edits of one block's unmarked text. `base` is the
+    /// common ancestor (last-projected snapshot from the BaseStore), `theirs`
+    /// the on-disk edit, `mine` the current text in Holon. The outcome depends
+    /// on the three texts alone.
     /// Callers invoke this only when BOTH `theirs` and `mine` differ from
     /// `base` (a genuine concurrent edit); the non-conflict cases never reach
     /// here.
@@ -630,6 +627,10 @@ pub enum TextMergeOutcome {
     /// nothing was merged. The caller keeps one side, and must disclose the
     /// other to the user.
     TooLarge,
+    /// Both sides put text into one word of the base, so a merge would mix
+    /// their words, and nothing was merged. The caller keeps one side, and
+    /// must disclose the other to the user.
+    Conflict,
 }
 
 /// Disclosure seam for shared-subtree write-back gaps.
@@ -838,6 +839,11 @@ pub trait WritebackDisclosure: Send + Sync {
         existing_id: &EntityUri,
         companion_id: &EntityUri,
     );
+
+    /// Signal that `file` deleted `block_id` while a change Holon had made to
+    /// it, or to a block below it, was not in the file yet: the block stays and
+    /// goes back into the file. Sticky for the rest of the process.
+    fn deleted_block_changed_in_holon(&self, block_id: &EntityUri, file: &Path);
 
     /// Signal that `block_id` in `file` was edited after Holon `change`d the
     /// block: Holon's change stands and `file_text`, the block as the file

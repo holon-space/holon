@@ -115,9 +115,7 @@ impl TextMergeProvider for TransientTextMergeProvider {
     }
 }
 
-/// [`ThreeWayTextMerge`] for the no-store conflict path (SqlOnly / `Direct`).
-///
-/// Performs a base-3-way merge of one block's text content via a **transient**
+/// Base-3-way merge of one block's text content via a **transient**
 /// `LoroText`: a throwaway `LoroDoc` seeded with `base`, forked into two peers
 /// that each apply one edit (`theirs`, `mine`), then merged. This is the merge
 /// *function* only — nothing is stored, cached, or committed to any durable
@@ -129,31 +127,42 @@ impl TextMergeProvider for TransientTextMergeProvider {
 ///   base char a side kept keeps its identity, and a delete of it by the other
 ///   side holds;
 /// - a char either side inserted survives, in that side's order;
-/// - inserts of both sides into the same gap of `base` come out `mine` first,
-///   then `theirs`. A replacement's inserted text sits in the gap before the
-///   chars it replaces.
+/// - with [`Self::without_conflicts`], inserts of both sides into the same gap
+///   of `base` come out `mine` first, then `theirs`. A replacement's inserted
+///   text sits in the gap before the chars it replaces.
 ///
 /// When either side's diff costs more than `work_limit`, the outcome is
-/// [`TextMergeOutcome::TooLarge`] and nothing is merged.
-///
-/// Wired into `FileSyncController` in Direct mode via
-/// `FileSyncController::with_text_merge`. In Full (Loro-the-store) mode this is
-/// never invoked — the live CRDT already merges concurrent edits.
+/// [`TextMergeOutcome::TooLarge`]. When both sides insert text into one word
+/// of `base`, it is [`TextMergeOutcome::Conflict`], as their words would mix.
+/// Both merge nothing.
 pub struct TransientLoroTextMerge {
     work_limit: u64,
+    conflicts: bool,
 }
 
 impl Default for TransientLoroTextMerge {
     fn default() -> Self {
         Self {
             work_limit: WORK_LIMIT,
+            conflicts: true,
         }
     }
 }
 
 impl TransientLoroTextMerge {
     pub fn with_work_limit(work_limit: u64) -> Self {
-        Self { work_limit }
+        Self {
+            work_limit,
+            ..Self::default()
+        }
+    }
+
+    /// The merge without the rule for edits of one word.
+    pub fn without_conflicts(self) -> Self {
+        Self {
+            conflicts: false,
+            ..self
+        }
     }
 }
 
@@ -174,6 +183,9 @@ impl ThreeWayTextMerge for TransientLoroTextMerge {
         ) else {
             return Ok(TextMergeOutcome::TooLarge);
         };
+        if self.conflicts && into_one_word(base, &theirs_runs, &mine_runs) {
+            return Ok(TextMergeOutcome::Conflict);
+        }
 
         let ancestor = LoroDoc::new();
         ancestor
@@ -225,6 +237,55 @@ impl ThreeWayTextMerge for TransientLoroTextMerge {
 enum Run<'a> {
     Keep(usize),
     Change { deleted: usize, inserted: &'a str },
+}
+
+/// The base chars that `runs` delete.
+fn deleted(runs: &[Run], len: usize) -> Vec<bool> {
+    let mut out = vec![false; len];
+    let mut at = 0;
+    for run in runs {
+        match run {
+            Run::Keep(n) => at += n,
+            Run::Change { deleted, .. } => {
+                out[at..at + deleted].fill(true);
+                at += deleted;
+            }
+        }
+    }
+    out
+}
+
+/// The words of `base` that `runs` insert text into, by index. A word ends at
+/// whitespace that both sides keep, so a side that deletes a space joins two
+/// words for both sides.
+fn words_inserted_into(runs: &[Run], separators: &[usize]) -> Vec<usize> {
+    let mut at = 0;
+    let mut out = Vec::new();
+    for run in runs {
+        match run {
+            Run::Keep(n) => at += n,
+            Run::Change { deleted, inserted } => {
+                if !inserted.is_empty() {
+                    out.push(separators.partition_point(|&sep| sep < at));
+                }
+                at += deleted;
+            }
+        }
+    }
+    out
+}
+
+/// Whether both sides insert text into one word of `base`.
+fn into_one_word(base: &str, theirs: &[Run], mine: &[Run]) -> bool {
+    let chars: Vec<char> = base.chars().collect();
+    let (theirs_deleted, mine_deleted) = (deleted(theirs, chars.len()), deleted(mine, chars.len()));
+    let separators: Vec<usize> = (0..chars.len())
+        .filter(|&i| chars[i].is_whitespace() && !theirs_deleted[i] && !mine_deleted[i])
+        .collect();
+    let theirs_words = words_inserted_into(theirs, &separators);
+    words_inserted_into(mine, &separators)
+        .iter()
+        .any(|word| theirs_words.contains(word))
 }
 
 /// The runs of the minimal diff of grapheme clusters that edits `base` into
@@ -401,10 +462,10 @@ mod tests {
 
     #[test]
     fn transient_3way_merges_disjoint_edits() {
-        // base "abc"; disk prepends "X", store appends "Y" → both survive.
+        // disk prepends "X" to the first word, store appends "Y" to the last.
         let merger = TransientLoroTextMerge::default();
-        let outcome = merger.merge_text("abc", "Xabc", "abcY").unwrap();
-        assert_eq!(outcome, merged("XabcY"));
+        let outcome = merger.merge_text("ab cd", "Xab cd", "ab cdY").unwrap();
+        assert_eq!(outcome, merged("Xab cdY"));
     }
 
     #[test]

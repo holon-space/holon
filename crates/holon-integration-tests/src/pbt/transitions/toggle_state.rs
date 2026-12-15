@@ -281,7 +281,7 @@ crate::cap_transition! {
         // A state toggle re-renders the document, and the write-back re-resolves
         // home authority per affected block — 30 of the 107 queries in the
         // worst sample are `home.locate` (+ `home.resolve_doc`), alongside
-        // `org.on_block_feed ▸ org.on_block_changed`, `home.prev_sibling` and
+        // `org.on_block_feed ▸ org.on_block_changed`, `home.children_of` and
         // `backend.execute_operation ▸ dispatcher.execute_operation`.
         //
         // Dedup reads 14-52 over 15 samples, ANTI-correlated with vault size:

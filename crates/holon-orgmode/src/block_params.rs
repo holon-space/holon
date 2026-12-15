@@ -91,6 +91,7 @@ pub fn build_block_params(
         }
         let header_args = block.get_source_header_args();
         if !header_args.is_empty() {
+            let header_args: std::collections::BTreeMap<_, _> = header_args.into_iter().collect();
             if let Ok(json) = serde_json::to_string(&header_args) {
                 params.insert("source_header_args".into(), Value::String(json));
             }

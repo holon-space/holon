@@ -364,7 +364,7 @@ crate::cap_transition! {
         // pays a full parse + home-resolution + CDC pass. Dedup reads 9-25
         // over 9 samples (9 ×6, 16, 18, 25; all d=4), composed of
         // `org.ingest_file`, `home.locate` (+ `home.resolve_doc`),
-        // `home.prev_sibling`, `org.on_block_feed ▸ org.on_block_changed` and
+        // `home.children_of`, `org.on_block_feed ▸ org.on_block_changed` and
         // `query_and_watch ▸ query_view ▸ query_view_ordered`.
         ExpectedSql {
             reads: holon_pbt_core::budget::cdc_drain_floor(state.document_count()) + 22,

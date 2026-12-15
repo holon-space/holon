@@ -7,6 +7,7 @@
 mod a_copy_only_for_text_that_only_holon_has;
 mod a_file_moved_outside_loses_no_text;
 mod a_file_on_the_recorded_path_is_the_pages;
+mod a_held_page_merges_like_a_free_one;
 mod a_page_keeps_its_blocks_and_its_own_lines;
 mod a_page_keeps_its_file_without_its_id_line;
 mod a_pages_file_follows_its_page;

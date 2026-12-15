@@ -6,20 +6,36 @@
 //! Loro side of that contract is checked by the boot suite's
 //! share_mount_row_tree). This PBT draws block shares of every page shape and
 //! checks the authority's answers against the rows.
+//!
+//! One burst asks for the same row and the same sibling group many times. A
+//! read that goes below the burst memo is paid once per sibling, so the PBT
+//! also checks that no row and no order is read twice.
+//!
+//! A move re-homes the whole subtree, so what it reads must grow only with the
+//! subtree: one row and one order for each block in it and above it. A page is
+//! the document of the blocks below it wherever it stands, so the move of a
+//! page reads nothing below it. Nor does an event that moves nothing.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
+use futures::FutureExt as _;
+use futures::StreamExt as _;
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
+use holon_api::live_data::LiveData;
 use holon_api::live_data::home_by::HomeAuthority;
+use holon_api::live_data::home_by::Stated;
 use holon_api::share_props::SHARE_ROLE_MOUNT;
 use holon_api::share_props::SHARE_ROLE_PROPERTY;
 use holon_api::share_props::SHARED_TREE_ID_PROPERTY;
 use holon_core::block_ordering::BlockOrdering;
 use holon_core::traits::Result as OrderingResult;
 use holon_filesystem::BlockReader;
+use holon_filesystem::MemoSeam;
 use holon_orgmode::home_authority::BlockHomeAuthority;
 use holon_orgmode::home_authority::HomeBurstMemo;
 use proptest::prelude::*;
@@ -46,7 +62,7 @@ fn any_case() -> impl Strategy<Value = Case> {
         0..=2usize,
         any::<bool>(),
         any::<bool>(),
-        0..=2usize,
+        0..=4usize,
         1..=2usize,
     )
         .prop_map(|(before, after, under_block, shared, depth, fan)| Case {
@@ -81,7 +97,8 @@ struct Vault {
     /// Every parent's children as the rows name them, in document order.
     row_children: BTreeMap<EntityUri, Vec<EntityUri>>,
     page: EntityUri,
-    root: EntityUri,
+    /// Every read of the two seams, in order.
+    reads: Mutex<Vec<String>>,
 }
 
 impl Vault {
@@ -94,7 +111,7 @@ impl Vault {
             rows: BTreeMap::new(),
             row_children: BTreeMap::new(),
             page: page.clone(),
-            root: root.clone(),
+            reads: Mutex::default(),
         };
         v.rows.insert(
             sentinel.clone(),
@@ -170,6 +187,7 @@ impl BlockReader for Reader {
     }
 
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.0.reads.lock().unwrap().push(format!("row of {id}"));
         Ok(self.0.rows.get(id).cloned())
     }
 
@@ -183,6 +201,8 @@ impl BlockReader for Reader {
 struct Ordering {
     vault: Arc<Vault>,
     unloaded: bool,
+    /// A write turned the order of this parent's children around.
+    turned: Arc<Mutex<Option<EntityUri>>>,
 }
 
 #[async_trait]
@@ -197,7 +217,7 @@ impl BlockOrdering for Ordering {
     }
 
     async fn prev_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
-        unimplemented!("the authority derives prev from children")
+        unimplemented!("not read by the authority")
     }
 
     async fn next_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
@@ -219,12 +239,18 @@ impl BlockOrdering for Ordering {
             )
             .into());
         }
-        Ok(self
+        let order = format!("order below {parent_id}");
+        self.vault.reads.lock().unwrap().push(order);
+        let mut children = self
             .vault
             .row_children
             .get(parent_id)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if self.turned.lock().unwrap().as_ref() == Some(parent_id) {
+            children.reverse();
+        }
+        Ok(children)
     }
 
     async fn update_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
@@ -242,6 +268,7 @@ fn authority(vault: &Arc<Vault>, unloaded: bool) -> BlockHomeAuthority {
         Arc::new(Ordering {
             vault: vault.clone(),
             unloaded,
+            turned: Arc::default(),
         }),
     )
 }
@@ -257,7 +284,7 @@ async fn run(case: &Case) -> Result<(), String> {
         }
         let want = vault.row_children.get(id).cloned().unwrap_or_default();
         let got = auth
-            .children_of(Some(id.as_str()), &mut memo)
+            .children_of(id.as_str(), &mut memo)
             .await
             .map_err(|e| format!("children_of({id}): {e:#}"))?;
         let want: Vec<String> = want.iter().map(|u| u.as_str().to_string()).collect();
@@ -293,17 +320,135 @@ async fn run(case: &Case) -> Result<(), String> {
         return Err(format!("subtree_of(page) = {subtree:?}, rows {rows:?}"));
     }
 
-    let prev = auth
-        .prev_sibling(vault.root.as_str(), &mut memo)
+    let mut reads = vault.reads.lock().unwrap().clone();
+    reads.sort();
+    if let Some(twice) = reads.windows(2).find(|two| two[0] == two[1]) {
+        return Err(format!("one burst read the {} twice", twice[0]));
+    }
+    if let Some(placed) = auth
+        .locate("block:unknown", &mut memo)
         .await
-        .map_err(|e| format!("prev_sibling(root): {e:#}"))?;
-    let want_prev = if case.shared || case.before == 0 {
-        None
-    } else {
-        Some(format!("block:before-{}", case.before - 1))
+        .map_err(|e| format!("locate(unknown): {e:#}"))?
+    {
+        return Err(format!("a block without a row is placed at {placed:?}"));
+    }
+    stale_order_is_an_error(&vault).await?;
+    an_event_reads_only_what_it_moves(&vault)
+}
+
+fn an_event_reads_only_what_it_moves(vault: &Arc<Vault>) -> Result<(), String> {
+    let feed = LiveData::<Block>::new(vec![], |_| unreachable!(), |_| unreachable!());
+    let mut homed = Box::pin(
+        feed.home_by(Arc::new(authority(vault, false)), |block: &Block| Stated {
+            parent: Some(block.parent_id.to_string()),
+            is_page: block.is_page(),
+        }),
+    );
+    let mut reads_of = |id: &EntityUri, value: &Block| -> Result<BTreeSet<String>, String> {
+        vault.reads.lock().unwrap().clear();
+        feed.insert(id.to_string(), Arc::new(value.clone()));
+        while let Some(Some(diff)) = homed.next().now_or_never() {
+            diff.map_err(|e| format!("{id}: {e:#}"))?;
+        }
+        let read = std::mem::take(&mut *vault.reads.lock().unwrap());
+        let once: BTreeSet<String> = read.iter().cloned().collect();
+        if once.len() != read.len() {
+            return Err(format!("the event of {id} read twice: {read:?}"));
+        }
+        Ok(once)
     };
-    if prev != want_prev {
-        return Err(format!("prev_sibling(root) = {prev:?}, want {want_prev:?}"));
+    let blocks = || vault.rows.iter().filter(|(id, _)| !id.is_no_parent());
+    for (id, row) in blocks() {
+        reads_of(id, row)?;
+    }
+    for (id, row) in blocks() {
+        let mut above = vec![id.clone()];
+        while !above.last().expect("starts with the block").is_no_parent() {
+            above.push(vault.rows[above.last().unwrap()].parent_id.clone());
+        }
+        let mut below = vec![id.clone()];
+        let mut next = 0;
+        while let Some(parent) = below.get(next).cloned() {
+            below.extend(
+                vault
+                    .row_children
+                    .get(&parent)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            next += 1;
+        }
+        let both = |ids: &[EntityUri]| -> BTreeSet<String> {
+            ids.iter()
+                .flat_map(|id| [format!("row of {id}"), format!("order below {id}")])
+                .collect()
+        };
+
+        let mut edited = row.clone();
+        edited.content = "edited".into();
+        let rest = reads_of(id, &edited)?;
+        if !rest.is_subset(&both(&above)) {
+            return Err(format!(
+                "an edit of {id} read outside its ancestors: {rest:?}"
+            ));
+        }
+
+        let mut elsewhere = row.clone();
+        elsewhere.parent_id = EntityUri::block("elsewhere");
+        let moved = reads_of(id, &elsewhere)?;
+        let allowed = &both(&above) | &both(&below);
+        if !moved.is_subset(&allowed) {
+            return Err(format!(
+                "a move of {id} read outside its subtree: {moved:?}"
+            ));
+        }
+        if row.is_page() {
+            let mut under = both(&below);
+            under.remove(&format!("row of {id}"));
+            if !moved.is_disjoint(&under) {
+                return Err(format!("a move of the page {id} read below it: {moved:?}"));
+            }
+        } else if !both(&below[1..]).is_subset(&moved) {
+            return Err(format!(
+                "a move of {id} left blocks below it unread: {moved:?}"
+            ));
+        }
+        reads_of(id, row)?;
+    }
+    Ok(())
+}
+
+/// A write between two reads of one burst is not permitted. The dual read is
+/// the one independent check of a sibling list, so it must find it.
+async fn stale_order_is_an_error(vault: &Arc<Vault>) -> Result<(), String> {
+    for (parent, children) in &vault.row_children {
+        let turned = Arc::new(Mutex::new(None));
+        let auth = BlockHomeAuthority::new(
+            Arc::new(Reader(vault.clone())),
+            Arc::new(Ordering {
+                vault: vault.clone(),
+                unloaded: false,
+                turned: turned.clone(),
+            }),
+        );
+        let mut memo = HomeBurstMemo::with_seam(MemoSeam::auditing());
+        for _ in 0..2 {
+            auth.children_of(parent.as_str(), &mut memo)
+                .await
+                .map_err(|e| format!("{parent} did not move: {e:#}"))?;
+        }
+        *turned.lock().unwrap() = Some(parent.clone());
+        match auth.children_of(parent.as_str(), &mut memo).await {
+            Ok(_) if children.len() < 2 => {}
+            Ok(old) => return Err(format!("the old order {old:?} of {parent} was served")),
+            Err(e) => {
+                let text = format!("{e:#}");
+                if !text.contains("stale") || !text.contains(parent.as_str()) {
+                    return Err(format!("the error does not name {parent}: {text}"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -342,7 +487,7 @@ fn an_unloaded_share_names_the_mount_and_its_file() {
     let err = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("tokio runtime")
-        .block_on(auth.children_of(Some("block:mount"), &mut HomeBurstMemo::default()))
+        .block_on(auth.children_of("block:mount", &mut HomeBurstMemo::default()))
         .expect_err("an unloaded share must fail loud");
     let msg = format!("{err:#}");
     assert!(msg.contains("block:mount"), "{msg}");

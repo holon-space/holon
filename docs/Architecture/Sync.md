@@ -119,7 +119,19 @@ When Loro is enabled (the production configuration), all writes — from OrgMode
 3. By routing through Loro, the CRDT diffs the incoming content against known state and applies character-level operations (RGA), preserving concurrent remote edits
 4. The `BlockCellRegistry` returns `LoroTextCellBacking` for `content`, ensuring chord-op text writes (split, join, embed) preserve op-level merge fidelity
 
-When Loro is disabled (SqlOnly mode), `LwwTextCellBacking` substitutes the Loro-backed text cell with last-write-wins semantics for direct cell writes. There is no P2P sync in this mode; conflicts can only arise from OrgMode file changes racing with UI operations. For that specific race, the org reconciler no longer resolves by whole-value LWW: when a file edit and a UI edit concurrently change the **same block's text content** (both diverge from the diff base held in the `BaseStore`), the file-sync controller performs a base-3-way TEXT merge via a **transient** `LoroText` — `(base, disk, current-store)` → merged text — and ingests the merged result (spec 0008 §3.1, Model.md merge-fidelity ladder). The transient doc is the merge *function* only: nothing is stored or cached, and Full (Loro-store) mode is untouched because the live CRDT already merges there. Every such merge is disclosed with a `tracing::info!` naming the block. Non-conflict cases (only disk changed, or both sides converged to the same text) are unchanged — no merge, disk content ingested as before. Structural conflicts (parent/order) are out of scope: content only.
+When Loro is disabled (SqlOnly mode), `LwwTextCellBacking` substitutes the Loro-backed text cell with last-write-wins semantics for direct cell writes. There is no P2P sync in this mode; conflicts can only arise from OrgMode file changes racing with UI operations.
+
+### An outside edit of a file against a change in Holon
+
+One rule holds with and without Loro. The ingest of an org file compares the file with its Base (the content both sides last agreed on, held in the `BaseStore`), never with the store, and merges per field:
+
+- A field only one side changed takes that side's value. A field the file removed is a change.
+- Text without formatting that both sides changed is merged base-3-way through a transient `LoroText` (the merge *function* only; nothing of it is stored). With Loro, the current text is read, merged and written under one hold of the document's write lock, and only the difference from the current text becomes ops.
+- Tags and other fields without an order take the adds and removes of both sides.
+- Where both sides changed one field apart (a task state, a property, formatted text, the place), Holon's value stays, the `FileEditOverruled` condition names the field and the file's value, and a conflict copy keeps the whole file. A move that the other side's move makes impossible is such a conflict.
+- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names it.
+
+Without Loro, a block that the store lacks after a restart comes back from the file: SqlOnly keeps no record of a delete.
 
 **Loro Data Model in Holon**
 

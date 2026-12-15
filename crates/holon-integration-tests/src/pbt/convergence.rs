@@ -941,13 +941,9 @@ mod tests {
             self.gate().await;
             Ok(Some(Self::placement()))
         }
-        async fn children_of(&self, _: Option<&str>, _: &mut ()) -> anyhow::Result<Vec<String>> {
+        async fn children_of(&self, _: &str, _: &mut ()) -> anyhow::Result<Vec<String>> {
             self.gate().await;
             Ok(Vec::new())
-        }
-        async fn prev_sibling(&self, _: &str, _: &mut ()) -> anyhow::Result<Option<String>> {
-            self.gate().await;
-            Ok(None)
         }
         async fn subtree_of(&self, _: &str, _: &mut ()) -> anyhow::Result<Vec<String>> {
             self.gate().await;
@@ -1005,8 +1001,12 @@ mod tests {
                     entered: entered.clone(),
                     open: gate,
                 });
+                let stated = |_: &String| holon_api::live_data::home_by::Stated {
+                    parent: None,
+                    is_page: false,
+                };
                 let mut homed =
-                    Box::pin(feed.home_by_with_progress::<String, _>(authority, progress));
+                    Box::pin(feed.home_by_with_progress::<String, _>(authority, stated, progress));
                 // Polling on is what ends the burst.
                 tokio::spawn(async move {
                     while let Some(item) = futures::StreamExt::next(&mut homed).await {

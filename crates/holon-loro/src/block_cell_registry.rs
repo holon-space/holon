@@ -28,6 +28,7 @@ use holon_core::WriteTierAuthority;
 use holon_core::block_ordering::BlockCreateRequest;
 use holon_core::cell::CellBacking;
 use holon_core::cell_registry::CellCache;
+use holon_core::cell_registry::ContentMerge;
 use holon_core::cell_registry::EntityCellRegistry;
 use holon_core::cell_registry::EntityCellRegistryExt;
 use holon_core::cell_registry::TreeDelete;
@@ -869,6 +870,16 @@ impl EntityCellRegistry for BlockCellRegistry {
             }
         }
         Ok(refreshed)
+    }
+
+    async fn merge_content(&self, uri: &EntityUri, merge: &mut ContentMerge<'_>) -> Result<()> {
+        if !self.backend.is_live_anywhere(uri.id()).await {
+            return Err(not_held(uri));
+        }
+        self.backend
+            .merge_block_text(uri.as_str(), merge)
+            .await
+            .map_err(|e| anyhow!("merge_block_text({uri}): {e:#}"))
     }
 
     /// Write a single block field through the Loro authority. Returns

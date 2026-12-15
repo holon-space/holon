@@ -54,7 +54,8 @@ const DOC_ID: &str = "20261005T120000";
 /// file back.
 const CONTENT: &str = ":PROPERTIES:\n:ID: 20261005T120000\n:END:\n#+TITLE: Notes\n* Buy milk\n";
 
-type Store = Arc<Mutex<HashMap<EntityUri, Block>>>;
+/// Siblings stand in the order of the list.
+pub(crate) type Store = Arc<Mutex<Vec<Block>>>;
 
 fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
     let id = params
@@ -64,11 +65,11 @@ fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
     EntityUri::parse(id).expect("the ingest names blocks by uri")
 }
 
-/// The block store: pages and their blocks in one map. Applies creates,
+/// The block store: pages and their blocks in one list. Applies creates,
 /// updates and deletes, so a re-ingest and a cascade are observable.
 #[derive(Clone, Default)]
-struct World {
-    store: Store,
+pub(crate) struct World {
+    pub(crate) store: Store,
 }
 
 impl World {
@@ -81,18 +82,27 @@ impl World {
     }
 
     fn put(&self, block: Block) {
-        self.store.lock().unwrap().insert(block.id.clone(), block);
+        let mut store = self.store.lock().unwrap();
+        match store.iter_mut().find(|b| b.id == block.id) {
+            Some(held) => *held = block,
+            None => store.push(block),
+        }
+    }
+
+    pub(crate) fn block(&self, id: &EntityUri) -> Option<Block> {
+        let store = self.store.lock().unwrap();
+        store.iter().find(|b| b.id == *id).cloned()
     }
 
     fn page(&self) -> Block {
-        self.store.lock().unwrap()[&EntityUri::block(DOC_ID)].clone()
+        self.block(&EntityUri::block(DOC_ID)).expect("the page")
     }
 
     fn block_with_text(&self, text: &str) -> Option<Block> {
         self.store
             .lock()
             .unwrap()
-            .values()
+            .iter()
             .find(|b| !b.is_page() && b.content == text)
             .cloned()
     }
@@ -101,7 +111,7 @@ impl World {
         self.store
             .lock()
             .unwrap()
-            .values()
+            .iter()
             .filter(|b| !b.is_page())
             .map(|b| b.content.clone())
             .collect()
@@ -112,7 +122,7 @@ impl World {
         let mut out = Vec::new();
         let mut frontier = vec![root.clone()];
         while let Some(parent) = frontier.pop() {
-            for block in store.values().filter(|b| b.parent_id == parent) {
+            for block in store.iter().filter(|b| b.parent_id == parent) {
                 frontier.push(block.id.clone());
                 out.push(block.clone());
             }
@@ -125,10 +135,19 @@ impl World {
 impl BlockOrdering for World {
     async fn place(
         &self,
-        _: &EntityUri,
-        _: &EntityUri,
-        _: Option<&EntityUri>,
+        id: &EntityUri,
+        parent: &EntityUri,
+        after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        let mut store = self.store.lock().unwrap();
+        let slot = |store: &[Block], id: &EntityUri| store.iter().position(|b| b.id == *id);
+        let at = slot(&store, id).expect("the block to place");
+        let mut block = store.remove(at);
+        block.parent_id = parent.clone();
+        let at = after.map_or(0, |after| {
+            slot(&store, after).expect("the block before") + 1
+        });
+        store.insert(at, block);
         Ok(())
     }
     async fn prev_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
@@ -148,7 +167,7 @@ impl BlockOrdering for World {
             .store
             .lock()
             .unwrap()
-            .values()
+            .iter()
             .filter(|b| b.parent_id == *parent)
             .map(|b| b.id.clone())
             .collect())
@@ -175,7 +194,7 @@ impl BlockOrdering for World {
     async fn update_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
         let id = params_id(&params);
         let mut store = self.store.lock().unwrap();
-        if let Some(existing) = store.get_mut(&id) {
+        if let Some(existing) = store.iter_mut().find(|b| b.id == id) {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
                 existing.content = text.to_string();
             }
@@ -183,7 +202,8 @@ impl BlockOrdering for World {
         Ok(())
     }
     async fn delete_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
-        self.store.lock().unwrap().remove(&params_id(&params));
+        let id = params_id(&params);
+        self.store.lock().unwrap().retain(|b| b.id != id);
         Ok(())
     }
 }
@@ -204,14 +224,14 @@ impl BlockReader for World {
             .collect())
     }
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
-        Ok(self.store.lock().unwrap().get(id).cloned())
+        Ok(self.block(id))
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
         let pages: Vec<EntityUri> = self
             .store
             .lock()
             .unwrap()
-            .values()
+            .iter()
             .filter(|b| b.is_page())
             .map(|b| b.id.clone())
             .collect();
@@ -232,20 +252,14 @@ impl DocumentManager for World {
         parent_id: &EntityUri,
         title: &str,
     ) -> anyhow::Result<Option<Block>> {
-        holon_filesystem::page_at_position(self.store.lock().unwrap().values(), parent_id, title)
+        holon_filesystem::page_at_position(self.store.lock().unwrap().iter(), parent_id, title)
     }
     async fn create(&self, doc: Block) -> anyhow::Result<Block> {
         self.put(doc.clone());
         Ok(doc)
     }
     async fn get_by_id(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
-        Ok(self
-            .store
-            .lock()
-            .unwrap()
-            .get(id)
-            .filter(|b| b.is_page())
-            .cloned())
+        Ok(self.block(id).filter(Block::is_page))
     }
     async fn update_metadata(&self, doc: &Block) -> anyhow::Result<()> {
         self.put(doc.clone());
@@ -405,6 +419,17 @@ impl Disclosures {
             .push(format!("{signal} {}", path.display()));
     }
 
+    /// Every path `signal` named.
+    fn paths(&self, signal: &str) -> Vec<PathBuf> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.strip_prefix(signal)?.strip_prefix(' '))
+            .map(PathBuf::from)
+            .collect()
+    }
+
     fn of(&self, signal: &str, path: &Path) -> usize {
         let wanted = format!("{signal} {}", path.display());
         self.0
@@ -444,15 +469,20 @@ impl WritebackDisclosure for Disclosures {
     fn deletion_undone(&self, _: &EntityUri, _: &Path, _: &[&Path]) {}
     fn undone_deletion_resolved(&self, _: &EntityUri) {}
     fn deletion_ended_by_edit(&self, _: &EntityUri, _: &Path) {}
+    fn deleted_block_changed_in_holon(&self, _: &EntityUri, path: &Path) {
+        self.record("deleted_block_changed_in_holon", path);
+    }
     fn companion_page_id_overruled(&self, _: &str, _: &EntityUri, _: &EntityUri) {}
     fn file_edit_overruled(
         &self,
         _: &EntityUri,
-        _: &Path,
+        path: &Path,
         _: &str,
         _: holon_conditions::HolonChange,
-        _: &Path,
+        conflict_copy: &Path,
     ) {
+        self.record("file_edit_overruled", path);
+        self.record("conflict_copy", conflict_copy);
     }
     fn holon_edit_overruled(
         &self,
@@ -1193,26 +1223,153 @@ async fn an_edit_on_disk_during_an_ingest_stall_ingests_over_the_parsed_base() {
     );
 }
 
-/// Without a stall, a line the user deletes on disk leaves the store.
-#[tokio::test]
-async fn a_line_deleted_on_disk_after_the_first_ingest_stays_deleted() {
-    let mut h = Harness::new(World::with_page("Notes"));
-    ingest_of(&mut h, TWO).await;
-    let disk = h.disk();
-    // The render may put either headline first.
+fn headlines(h: &Harness) -> Vec<String> {
+    h.disk()
+        .lines()
+        .filter_map(|line| line.strip_prefix("* ").map(str::to_string))
+        .collect()
+}
+
+/// The store texts and the file's headlines, when the two differ or hold
+/// other lines than `want`, or a notice says that Holon changed a line.
+fn wrong_lines(h: &Harness, want: &[&str]) -> Option<String> {
+    let on_disk = headlines(h);
+    let told = h.disclosed.paths("deleted_block_changed_in_holon").len();
+    (h.world.texts() != want || on_disk != want || told != 0).then(|| {
+        format!(
+            "want {want:?}, the store holds {:?}, the file {on_disk:?}, {told} notices",
+            h.world.texts()
+        )
+    })
+}
+
+/// The file without the headline `text` and its drawer.
+fn without_line(disk: &str, text: &str) -> String {
     let start = disk
-        .find("* Call mom")
-        .expect("the normalized file holds Call mom");
+        .find(&format!("* {text}"))
+        .expect("the line is on disk");
     let end = disk[start + 1..]
         .find("\n* ")
         .map_or(disk.len(), |i| start + 2 + i);
-    std::fs::write(&h.path, format!("{}{}", &disk[..start], &disk[end..])).unwrap();
+    format!("{}{}", &disk[..start], &disk[end..])
+}
 
-    h.poll().await;
-    assert_eq!(h.sorted_texts(), ["Buy milk"]);
-    let block = h.world.block_with_text("Buy milk").unwrap();
-    h.block_changed(&block).await;
-    assert!(!h.disk().contains("Call mom"), "{:?}", h.disk());
+/// Without a stall, a line the user deletes on disk leaves the store,
+/// whichever line it is and in whichever order the lines stand.
+#[tokio::test]
+async fn a_line_deleted_on_disk_after_the_first_ingest_stays_deleted() {
+    for lines in [["Buy milk", "Call mom"], ["Call mom", "Buy milk"]] {
+        for (deleted, stays) in [(lines[0], lines[1]), (lines[1], lines[0])] {
+            let mut h = Harness::new(World::with_page("Notes"));
+            let content = CONTENT.replace("* Buy milk\n", "")
+                + lines.map(|line| format!("* {line}\n")).concat().as_str();
+            ingest_of(&mut h, &content).await;
+            std::fs::write(&h.path, without_line(&h.disk(), deleted)).unwrap();
+
+            h.poll().await;
+            assert_eq!(wrong_lines(&h, &[stays]), None, "{lines:?} - {deleted}");
+            let block = h.world.block_with_text(stays).unwrap();
+            h.block_changed(&block).await;
+            assert_eq!(wrong_lines(&h, &[stays]), None, "{lines:?} - {deleted}");
+        }
+    }
+}
+
+/// Every order of `ids`.
+fn orders(ids: &[&'static str]) -> Vec<Vec<&'static str>> {
+    let Some((first, rest)) = ids.split_first() else {
+        return vec![Vec::new()];
+    };
+    orders(rest)
+        .into_iter()
+        .flat_map(|order| {
+            (0..=order.len()).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, first);
+                order
+            })
+        })
+        .collect()
+}
+
+/// Holon adds a line, and the feed states it with one message per line whose
+/// predecessor changed. A line the user deletes on disk after any number of
+/// these messages stays deleted, without a notice, and after each message the
+/// file holds the lines before or after the insert, in that order. All orders
+/// of the ids, all places of the new line, each deleted line: the space is
+/// small enough to walk whole.
+#[tokio::test]
+async fn a_line_deleted_on_disk_while_holon_adds_another_stays_deleted() {
+    let doc = EntityUri::block(DOC_ID);
+    let mut wrong = Vec::new();
+    let mut invented = Vec::new();
+    for ids in orders(&["a", "b", "c", "d"]) {
+        for (at, arrived, deleted) in
+            (0..4).flat_map(|at| (1..=2).flat_map(move |n| (0..3).map(move |del| (at, n, del))))
+        {
+            let mut h = Harness::new(World::with_page("Notes"));
+            let (new, old) = ids.split_first().expect("four ids");
+            let content = CONTENT.replace("* Buy milk\n", "")
+                + old
+                    .iter()
+                    .map(|id| format!("* {id}\n:PROPERTIES:\n:ID: {id}\n:END:\n"))
+                    .collect::<String>()
+                    .as_str();
+            std::fs::write(&h.path, &content).unwrap();
+            let _ = h.controller.on_file_changed(&h.path).await.unwrap();
+            h.controller.seed_holder_from_authority(&doc).await.unwrap();
+
+            let mut lines = old.to_vec();
+            lines.insert(at, new);
+            let added = EntityUri::block(new);
+            let before = at.checked_sub(1).map(|i| EntityUri::block(lines[i]));
+            h.world
+                .put(Block::new_text(added.clone(), doc.clone(), *new));
+            h.world.place(&added, &doc, before.as_ref()).await.unwrap();
+            let messages: Vec<BlockDelta> = (at..lines.len().min(at + 2))
+                .map(|i| BlockDelta::Upsert {
+                    block: h.world.block(&EntityUri::block(lines[i])).unwrap(),
+                    prev: i.checked_sub(1).map(|i| EntityUri::block(lines[i])),
+                })
+                .collect();
+            let (first, late) = messages.split_at(arrived.min(messages.len()));
+            for message in first {
+                let _ = h.controller.on_block_changed(&doc, message).await.unwrap();
+                let on_disk = headlines(&h);
+                if on_disk != old && on_disk != lines {
+                    invented.push(format!("{old:?} and {lines:?} became {on_disk:?}"));
+                }
+            }
+
+            let deleted = old[deleted];
+            std::fs::write(&h.path, without_line(&h.disk(), deleted)).unwrap();
+            h.poll().await;
+            for message in late {
+                if *message.block_id() != EntityUri::block(deleted) {
+                    let _ = h.controller.on_block_changed(&doc, message).await.unwrap();
+                }
+            }
+            lines.retain(|line| *line != deleted);
+            h.controller.seed_holder_from_authority(&doc).await.unwrap();
+            let at_end = lines.iter().position(|line| line == new).unwrap();
+            let last = BlockDelta::Upsert {
+                block: h.world.block(&added).expect("the added line"),
+                prev: at_end.checked_sub(1).map(|i| EntityUri::block(lines[i])),
+            };
+            let _ = h.controller.on_block_changed(&doc, &last).await.unwrap();
+            wrong.extend(wrong_lines(&h, &lines).map(|why| {
+                format!(
+                    "{old:?}, {new} added at {at}, {arrived} messages, {deleted} deleted: {why}"
+                )
+            }));
+        }
+    }
+    assert!(
+        wrong.is_empty() && invented.is_empty(),
+        "{} orders on disk that nobody made: {invented:#?}\n{} wrong ends: {wrong:#?}",
+        invented.len(),
+        wrong.len()
+    );
 }
 
 #[tokio::test]
@@ -1241,8 +1398,27 @@ async fn a_line_deleted_on_disk_during_an_ingest_stall_stays_deleted() {
     );
 }
 
-/// Without a stall, one line edited in the store and on disk stays one block
-/// under its id.
+/// The line edited in the store and on disk is one block with its id. This
+/// controller has no text merger, so the store's line stands, and a condition
+/// and a conflict copy keep the file's line visible.
+fn assert_the_stores_line_stands(h: &Harness, id: EntityUri) {
+    assert_eq!(
+        h.sorted_texts(),
+        ["Buy oat milk"],
+        "the line edited in two places split into two blocks"
+    );
+    assert_eq!(
+        h.world.block_with_text("Buy oat milk").map(|b| b.id),
+        Some(id),
+        "the edited line lost its id"
+    );
+    assert_eq!(h.disclosed.of("file_edit_overruled", &h.path), 1);
+    let copies = h.disclosed.paths("conflict_copy");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy = std::fs::read_to_string(&copies[0]).expect("the conflict copy is on disk");
+    assert!(copy.contains("* Buy soy milk"), "{copy:?}");
+}
+
 #[tokio::test]
 async fn a_line_edited_in_the_store_and_on_disk_after_the_first_ingest_stays_one_block() {
     let mut h = Harness::new(World::with_page("Notes"));
@@ -1251,10 +1427,12 @@ async fn a_line_edited_in_the_store_and_on_disk_after_the_first_ingest_stays_one
     std::fs::write(&h.path, h.disk().replace("Buy milk", "Buy soy milk")).unwrap();
 
     h.poll().await;
-    assert_eq!(h.sorted_texts(), ["Buy soy milk"]);
-    assert_eq!(
-        h.world.block_with_text("Buy soy milk").map(|b| b.id),
-        Some(id)
+    h.settle().await;
+    assert_the_stores_line_stands(&h, id);
+    let disk = h.disk();
+    assert!(
+        disk.contains("* Buy oat milk") && !disk.contains("Buy soy milk"),
+        "the write-back did not put the store's line into the file: {disk:?}"
     );
 }
 
@@ -1269,18 +1447,9 @@ async fn a_line_edited_in_the_store_and_on_disk_during_an_ingest_stall_stays_one
     h.poll().await;
     h.fs.disarm();
     h.poll().await;
-    assert_eq!(
-        h.sorted_texts(),
-        ["Buy soy milk"],
-        "the line edited in two places split into two blocks"
-    );
-    assert_eq!(
-        h.world.block_with_text("Buy soy milk").map(|b| b.id),
-        Some(id),
-        "the edited line lost its id"
-    );
+    assert_the_stores_line_stands(&h, id);
 
-    let block = h.world.block_with_text("Buy soy milk").unwrap();
+    let block = h.world.block_with_text("Buy oat milk").unwrap();
     h.block_changed(&block).await;
     assert_eq!(h.disk().matches("\n* ").count(), 1, "{:?}", h.disk());
 }

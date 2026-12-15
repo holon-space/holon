@@ -29,6 +29,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use anyhow::Result;
 use holon_api::EntityUri;
+use holon_api::MarkedText;
 use holon_api::POSITION_AFTER_BLOCK_ID_PARAM;
 use holon_api::ROUTING_DOC_URI_KEY;
 use holon_api::Rendered;
@@ -524,6 +525,27 @@ impl std::error::Error for AdapterRefusal {
         Some(self.reason.as_ref())
     }
 }
+
+/// The store's render of a file and the copies that the file holds do not go
+/// into one text. Nothing is written until the file or the store changes.
+#[derive(Debug)]
+struct CopiesNotKept {
+    path: PathBuf,
+    reason: anyhow::Error,
+}
+
+impl std::fmt::Display for CopiesNotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is not written: {:#}",
+            self.path.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for CopiesNotKept {}
 
 /// Context on an error the controller has already disclosed (WARN plus a
 /// condition). Its `Display` is the context message.
@@ -1043,15 +1065,8 @@ pub struct FileSyncController {
     /// yet, while they still hold the bytes that ingest parsed.
     unstamped: HashMap<CanonicalPath, UnstampedFile>,
 
-    /// 3-way text-content merger for the no-store conflict path. Present only
-    /// when wired (production, via a transient LoroText impl). Consulted only
-    /// in `Consolidator::Store` (SqlOnly) mode: when an org-file edit and a
-    /// UI edit concurrently changed the SAME block's text content (both
-    /// diverged from the BaseStore base), the disk edit is 3-way merged
-    /// with the current store content instead of clobbering it (whole-value
-    /// LWW). In `Upstream` (Loro) mode this is left unused — the live CRDT
-    /// already merges concurrent edits, so adding a second merge here would
-    /// be wrong.
+    /// Merges a block's text that both the file and Holon changed since the
+    /// base. Without it such an ingest fails.
     text_merge: Option<Arc<dyn ThreeWayTextMerge>>,
 
     /// Inc 3: authoritative "is this a registered shared-subtree mount?" seam.
@@ -1349,7 +1364,7 @@ struct Release {
     on_conflict: OnConflict,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnConflict {
     /// Keep both, the owner keeps the block, and disclose.
     Refuse,
@@ -1891,11 +1906,7 @@ impl FileSyncController {
         self
     }
 
-    /// Wire the 3-way text-content merger (the no-store conflict path). Without
-    /// it, a concurrent file-vs-UI edit in SqlOnly mode resolves by whole-value
-    /// last-writer-wins; with it, the disk edit is merged against the current
-    /// store content through a transient CRDT text (Model.md merge-fidelity
-    /// ladder). No-op in `Upstream` (Loro) mode — the live CRDT merges there.
+    /// Wire the 3-way text merger (Model.md merge-fidelity ladder).
     pub fn with_text_merge(mut self, merger: Arc<dyn ThreeWayTextMerge>) -> Self {
         self.text_merge = Some(merger);
         self
@@ -5459,6 +5470,8 @@ impl FileSyncController {
                 .collect()
         };
         let base_list: Option<Vec<&Block>> = base.map(|b| b.iter().collect());
+        let base_holds: HashSet<EntityUri> =
+            base_list.iter().flatten().map(|b| b.id.clone()).collect();
         let mut tree: Vec<Block> = Vec::new();
         let mut stack: Vec<EntityUri> = vec![root.clone()];
         while let Some(id) = stack.pop() {
@@ -5486,8 +5499,19 @@ impl FileSyncController {
                 .filter(|c| in_store.contains(c))
                 .collect();
             let base_order = base_list.as_ref().map(|b| children_in(b, &id));
-            let order =
-                plan.merge_order(&id, base_order.as_deref(), &disk_order, &store_order, &mine);
+            // The Base of a copy holds only the copied subtree, so a block from
+            // outside it cannot be told from a new one: none counts as new.
+            let holds: HashSet<EntityUri> = base_holds
+                .iter()
+                .chain(&disk_order)
+                .chain(&store_order)
+                .cloned()
+                .collect();
+            let base_order = base_order.as_deref().map(|siblings| BaseOrder {
+                siblings,
+                holds: &holds,
+            });
+            let order = plan.merge_order(&id, base_order, &disk_order, &store_order, &mine);
             tree.push(block);
             for child in order.into_iter().rev() {
                 stack.push(child);
@@ -5812,35 +5836,26 @@ impl FileSyncController {
         &self,
         path: &Path,
         canonical: &CanonicalPath,
-        rendered: String,
+        rendered: &str,
         disk: &str,
-    ) -> Result<String> {
+    ) -> Result<String, CopiesNotKept> {
         let held = self.copies_held_by(canonical);
         if held.is_empty() {
-            return Ok(rendered);
+            return Ok(rendered.to_string());
         }
-        let adapter = self.adapter(path)?;
-        let rendered_ids: HashSet<EntityUri> = adapter
-            .parse(path, &rendered, &EntityUri::no_parent(), &self.root_dir)
-            .with_context(|| format!("re-read the render of {}", path.display()))?
-            .blocks
-            .into_iter()
-            .map(|b| b.id)
-            .collect();
-        let doubled: Vec<&EntityUri> = held
-            .iter()
-            .filter(|id| rendered_ids.contains(*id))
-            .collect();
-        anyhow::ensure!(
-            doubled.is_empty(),
-            "{} holds copies of {doubled:?}, and the store renders them into it as well; \
-             writing both would put one id twice in the file",
-            path.display(),
-        );
         let bare: Vec<String> = held.iter().map(|id| id.id().to_string()).collect();
-        adapter
-            .keep_subtrees(disk, &rendered, &bare)
-            .with_context(|| format!("keep the copies {held:?} in {}", path.display()))
+        let keep = || {
+            let adapter = self.adapter(path)?;
+            let kept = adapter.keep_subtrees(disk, rendered, &bare)?;
+            adapter
+                .parse(path, &kept, &EntityUri::no_parent(), &self.root_dir)
+                .context("Holon's text with the copies that the file holds cannot be read back")?;
+            Ok(kept)
+        };
+        keep().map_err(|reason| CopiesNotKept {
+            path: path.to_path_buf(),
+            reason,
+        })
     }
 
     /// Save `text`, which an overruling change replaces in `path`, as a
@@ -6129,6 +6144,159 @@ impl FileSyncController {
             .render_blocks(&[alone], path, doc)
             .with_context(|| format!("render block {} as {} writes it", block.id, path.display()))?
             .text)
+    }
+
+    /// Whether the store's version of a block holds a change the file can carry
+    /// and `base` does not. Its place is not compared.
+    fn changed_in_holon(
+        &self,
+        path: &Path,
+        doc: &EntityUri,
+        base: &Block,
+        store: &Block,
+    ) -> Result<bool> {
+        let positional = self.adapter(path)?.positional_property_keys();
+        Ok(fields_differ(base, store, positional)
+            && fields_differ(
+                &self.in_file_terms(path, doc, base)?,
+                &self.in_file_terms(path, doc, store)?,
+                positional,
+            ))
+    }
+
+    /// The text blocks of the base of `path` under each parent, in the order of
+    /// its text. Empty when the base is the store itself, which no block can
+    /// have moved against.
+    async fn base_sibling_order(
+        &self,
+        path: &Path,
+        rel_path: &Path,
+        doc: &EntityUri,
+        parsed_doc: &EntityUri,
+        old: &HashMap<EntityUri, Block>,
+    ) -> Result<HashMap<EntityUri, Vec<EntityUri>>> {
+        let canonical = CanonicalPath::new(path);
+        let base_text = match self.last_projection.get(&canonical) {
+            Some(last) if !last.is_empty() => last.clone(),
+            _ => self.booted_base_for(&canonical, rel_path).await,
+        };
+        let mut order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
+        if base_text.is_empty() {
+            return Ok(order);
+        }
+        for block in self
+            .adapter(path)?
+            .parse(path, &base_text, &EntityUri::no_parent(), &self.root_dir)
+            .with_context(|| format!("parse the merge base of {}", path.display()))?
+            .blocks
+        {
+            if matches!(block.content_type, holon_api::ContentType::Text) {
+                order
+                    .entry(base_parent(old, parsed_doc, doc, &block))
+                    .or_default()
+                    .push(block.id);
+            }
+        }
+        Ok(order)
+    }
+
+    /// Which of the blocks `path` deleted stay. `old` is the base, `new` the
+    /// parse, `store` the document's current blocks.
+    #[allow(clippy::too_many_arguments)]
+    async fn kept_from_outside_delete(
+        &self,
+        path: &Path,
+        rel_path: &Path,
+        doc: &EntityUri,
+        parsed_doc: &EntityUri,
+        old: &HashMap<EntityUri, Block>,
+        new: &HashMap<EntityUri, Block>,
+        store: &HashMap<EntityUri, Block>,
+    ) -> Result<KeptFromDelete> {
+        let mut kept = KeptFromDelete::default();
+        let gone: HashSet<&EntityUri> = old
+            .keys()
+            .filter(|id| *id != doc && !new.contains_key(*id) && store.contains_key(*id))
+            .collect();
+        if gone.is_empty() {
+            return Ok(kept);
+        }
+        let base_order = self
+            .base_sibling_order(path, rel_path, doc, parsed_doc, old)
+            .await?;
+        let mut moved: HashSet<EntityUri> = HashSet::new();
+        let parents: HashSet<&EntityUri> = gone.iter().map(|id| &store[*id].parent_id).collect();
+        for parent in parents {
+            if let Some(before) = base_order.get(parent) {
+                let now = self
+                    .ordering
+                    .children(parent)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?;
+                moved.extend(moved_siblings(before, &now));
+            }
+        }
+        for block in store.values().filter(|block| block.id != *doc) {
+            let above: Vec<&EntityUri> =
+                std::iter::successors(Some(block), |block| store.get(&block.parent_id))
+                    .map(|block| &block.id)
+                    .filter(|id| gone.contains(*id))
+                    .collect();
+            let Some(nearest) = above.first() else {
+                continue;
+            };
+            let changed = match old.get(&block.id) {
+                None => !new.contains_key(&block.id),
+                Some(base) if base_parent(old, parsed_doc, doc, base) != block.parent_id => true,
+                // A block the file still holds reaches the store as an update.
+                Some(_) if new.contains_key(&block.id) => false,
+                Some(base) => {
+                    moved.contains(&block.id) || self.changed_in_holon(path, doc, base, block)?
+                }
+            };
+            if changed {
+                kept.changed.insert((*nearest).clone());
+                kept.ids.extend(above.into_iter().cloned());
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Both the file and Holon changed `fields` of `block` apart: Holon's
+    /// values stand, and the file goes to a conflict copy. `block` is as the
+    /// file holds it.
+    async fn disclose_fields_overruled(
+        &mut self,
+        path: &Path,
+        doc: &EntityUri,
+        block: &Block,
+        fields: Vec<String>,
+        disk_content: &str,
+        conflict_copy: &mut Option<PathBuf>,
+    ) -> Result<()> {
+        let file_text = self.block_file_text(path, doc, block)?;
+        let copy = self
+            .save_conflict_copy(path, disk_content, conflict_copy)
+            .await?;
+        tracing::warn!(
+            block_id = %block.id,
+            file = %path.display(),
+            ?fields,
+            %file_text,
+            conflict_copy = %copy.display(),
+            "[FileSyncController] the file and Holon changed the same fields of a block in \
+             different ways; Holon's values stand and the file's are not ingested"
+        );
+        if let Some(disclosure) = &self.writeback_disclosure {
+            disclosure.file_edit_overruled(
+                &block.id,
+                path,
+                &file_text,
+                HolonChange::Edited { fields },
+                &copy,
+            );
+        }
+        Ok(())
     }
 
     /// `block` as the format writes and re-reads it, so a field the file
@@ -8125,18 +8293,18 @@ impl FileSyncController {
         let store_blocks: Vec<Block> = if old_blocks.is_empty() {
             Vec::new()
         } else {
+            // The reader serves the sink, which lags the upstream store.
+            self.flush_downstream("before an outside edit is compared with the store")
+                .await?;
             self.block_reader
                 .get_blocks(&document_uri)
                 .await
                 .with_context(|| format!("read current store blocks (doc {document_uri})"))?
         };
-        // Without upstream history, a base block the store no longer holds
-        // under this document is one Holon deleted or moved since the base.
-        let in_store: HashSet<EntityUri> = if upstream {
-            HashSet::new()
-        } else {
-            store_blocks.iter().map(|b| b.id.clone()).collect()
-        };
+        let store_by_id: HashMap<EntityUri, Block> = store_blocks
+            .into_iter()
+            .map(|b| (b.id.clone(), b))
+            .collect();
         {
             let mut base_children: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
             for block in &new_blocks_vec {
@@ -8147,77 +8315,83 @@ impl FileSyncController {
                     continue;
                 }
                 let old_block = old_blocks.get(&block.id);
-                let change = if overruled.get(&block.parent_id) == Some(&HolonChange::Deleted) {
-                    HolonChange::Deleted
-                } else if !upstream {
-                    if old_block.is_none() || in_store.contains(&block.id) {
-                        continue;
-                    }
-                    let owner = self.resolve_authoritative_doc(&block.id).await?;
-                    if !store_may_be_ahead {
-                        if owner.is_none() {
-                            tracing::warn!(
-                                block_id = %block.id,
-                                file = %path.display(),
-                                "[FileSyncController] the store lost a block the file still \
-                                 holds; it is re-created from the file"
-                            );
-                            lost.insert(block.id.clone());
-                        }
-                        continue;
-                    }
-                    match owner {
-                        None => HolonChange::Deleted,
-                        Some(doc) if doc != document_uri => HolonChange::Moved,
-                        Some(_) => continue,
-                    }
-                } else if let Some(old_block) = old_block {
-                    match self
-                        .ordering
-                        .ever_seen(&block.id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ever_seen({}): {e:#}", block.id))?
-                    {
-                        Seen::Never => {
-                            reseed.insert(block.id.clone());
+                // A block that stayed in this document keeps its edits; the
+                // merge of the places settles a move. Without upstream history,
+                // one the store no longer holds here is one Holon deleted or
+                // moved since the base.
+                let stayed = old_block.is_some() && store_by_id.contains_key(&block.id);
+                let change =
+                    if !stayed && overruled.get(&block.parent_id) == Some(&HolonChange::Deleted) {
+                        HolonChange::Deleted
+                    } else if !upstream {
+                        if old_block.is_none() || stayed {
                             continue;
                         }
-                        Seen::Deleted(_) => HolonChange::Deleted,
-                        Seen::Live => {
-                            let base_parent = if old_blocks.contains_key(&old_block.parent_id)
-                                && old_block.parent_id != new_parse.document.id
-                                && old_block.parent_id != document_uri
-                            {
-                                old_block.parent_id.clone()
-                            } else {
-                                document_uri.clone()
-                            };
-                            #[allow(clippy::map_entry)]
-                            // async fetch between check + insert, entry API doesn't fit
-                            if !base_children.contains_key(&base_parent) {
-                                ingest_progress::record_children_read();
-                                let kids =
-                                    self.ordering.children(&base_parent).await.map_err(|e| {
-                                        anyhow::anyhow!("ordering.children failed: {e}")
-                                    })?;
-                                base_children.insert(base_parent.clone(), kids);
+                        let owner = self.resolve_authoritative_doc(&block.id).await?;
+                        if !store_may_be_ahead {
+                            if owner.is_none() {
+                                tracing::warn!(
+                                    block_id = %block.id,
+                                    file = %path.display(),
+                                    "[FileSyncController] the store lost a block the file still \
+                                     holds; it is re-created from the file"
+                                );
+                                lost.insert(block.id.clone());
                             }
-                            if base_children[&base_parent].contains(&block.id) {
+                            continue;
+                        }
+                        match owner {
+                            None => HolonChange::Deleted,
+                            Some(doc) if doc != document_uri => HolonChange::Moved,
+                            Some(_) => continue,
+                        }
+                    } else if let Some(old_block) = old_block {
+                        match self
+                            .ordering
+                            .ever_seen(&block.id)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("ever_seen({}): {e:#}", block.id))?
+                        {
+                            Seen::Never => {
+                                reseed.insert(block.id.clone());
                                 continue;
                             }
-                            HolonChange::Moved
-                        }
-                        Seen::NoHistory => anyhow::bail!(
-                            "[on_file_changed] {} of {}: the upstream consolidator keeps no \
+                            Seen::Deleted(_) => HolonChange::Deleted,
+                            Seen::Live if stayed => continue,
+                            Seen::Live => {
+                                let base_parent = if old_blocks.contains_key(&old_block.parent_id)
+                                    && old_block.parent_id != new_parse.document.id
+                                    && old_block.parent_id != document_uri
+                                {
+                                    old_block.parent_id.clone()
+                                } else {
+                                    document_uri.clone()
+                                };
+                                #[allow(clippy::map_entry)]
+                                // async fetch between check + insert, entry API doesn't fit
+                                if !base_children.contains_key(&base_parent) {
+                                    ingest_progress::record_children_read();
+                                    let kids = self.ordering.children(&base_parent).await.map_err(
+                                        |e| anyhow::anyhow!("ordering.children failed: {e}"),
+                                    )?;
+                                    base_children.insert(base_parent.clone(), kids);
+                                }
+                                if base_children[&base_parent].contains(&block.id) {
+                                    continue;
+                                }
+                                HolonChange::Moved
+                            }
+                            Seen::NoHistory => anyhow::bail!(
+                                "[on_file_changed] {} of {}: the upstream consolidator keeps no \
                              history, so this ingest cannot tell a block Holon deleted from one \
                              it never held",
-                            block.id,
-                            path.display()
-                        ),
-                    }
-                } else {
-                    continue;
-                };
+                                block.id,
+                                path.display()
+                            ),
+                        }
+                    } else {
+                        continue;
+                    };
                 let positional = self.adapter(path)?.positional_property_keys();
                 let edited = match old_block {
                     Some(old) => fields_differ(
@@ -8242,7 +8416,13 @@ impl FileSyncController {
                          last sync; Holon's change stands and the file's text is not ingested"
                     );
                     if let Some(disclosure) = &self.writeback_disclosure {
-                        disclosure.file_edit_overruled(&block.id, path, &file_text, change, &copy);
+                        disclosure.file_edit_overruled(
+                            &block.id,
+                            path,
+                            &file_text,
+                            change.clone(),
+                            &copy,
+                        );
                     }
                 } else {
                     tracing::warn!(
@@ -8283,32 +8463,36 @@ impl FileSyncController {
         let mut operations: Vec<(String, holon_api::StorageEntity)> = Vec::new();
         let mut has_structural_changes = false;
 
-        // Set when the updates pass 3-way merged a concurrent file-vs-UI
-        // content edit. A pure content update is not "structural", so the
-        // early-return below would skip the disk write-back — but a merge
-        // produces content that is on NEITHER disk nor in `last_projection`, so
-        // we must force the re-render/write-back so disk converges to the
-        // merged text.
-        let mut did_text_merge = false;
+        // Set when the store keeps a change made in Holon that this file does
+        // not hold, so the file must be written even when nothing structural
+        // changed.
+        let mut keeps_holon_change = false;
         let mut created_ids: Vec<String> = Vec::new();
         let mut updated_via_conflict_ids: Vec<String> = Vec::new();
 
-        // Current store content, keyed by id: the text an update keeps where
-        // the file did not change it since the base, and the "mine" side of
-        // the 3-way text merge. The merge runs only when a merger is wired
-        // AND this session's consolidator owns the store directly (SqlOnly /
-        // `Store`); in Loro (`Upstream`) mode the live CRDT already merges.
-        // Per Replication invariant 1 the merge BASE comes from the BaseStore
-        // (`old_blocks`), never from this read.
-        let text_merge_active = self.text_merge.is_some()
-            && matches!(self.ordering.consolidator(), Consolidator::Store);
-        let store_content: HashMap<EntityUri, String> = if !old_blocks.is_empty() {
-            store_blocks
-                .into_iter()
-                .map(|b| (b.id, b.content))
-                .collect()
+        // A field the file did not change since the base keeps what the store
+        // holds, and a field both changed is merged, in both modes: the CRDT
+        // merges the writes of peers, not the edit of a file against its base.
+        // The merge base is `old_blocks`, never this read of the store.
+        let writes_back = ingest_adapter.write_tier() != WriteTier::ReadOnly;
+        // The texts the file changed, for the merge into the live upstream
+        // text.
+        let mut text_merges: Vec<(&Block, MarkedText, MarkedText)> = Vec::new();
+        // The fields both sides changed apart, per block of the file.
+        let mut field_conflicts: HashMap<EntityUri, Vec<String>> = HashMap::new();
+        let kept = if writes_back {
+            self.kept_from_outside_delete(
+                path,
+                rel_path,
+                &document_uri,
+                &new_parse.document.id,
+                &old_blocks,
+                &new_blocks,
+                &store_by_id,
+            )
+            .await?
         } else {
-            HashMap::new()
+            KeptFromDelete::default()
         };
 
         // Creates (in document order so parents before children).
@@ -8341,28 +8525,135 @@ impl FileSyncController {
         // child") in `predecessors`; both the creates pass below and the
         // updates pass further down look it up to attach the typed
         // `after_block_id` param.
-        let mut last_block_per_parent: HashMap<EntityUri, EntityUri> = HashMap::new();
-        let mut predecessors: HashMap<EntityUri, Option<EntityUri>> = HashMap::new();
-        for block in &new_blocks_vec {
-            // A foreign page subtree or an overruled block is not placed in
-            // THIS file's tree, so it must not anchor a later sibling's
-            // `after_block_id` — skip it so the cursor stays on the previous
-            // real sibling.
-            if foreign_subtree_ids.contains(&block.id) || overruled.contains_key(&block.id) {
-                continue;
-            }
-            let parent_id = if block.parent_id == new_parse.document.id {
-                &document_uri
+        let file_parent = |block: &Block| -> EntityUri {
+            if block.parent_id == new_parse.document.id {
+                document_uri.clone()
             } else {
-                &block.parent_id
+                block.parent_id.clone()
+            }
+        };
+        // A foreign page subtree or an overruled block is not placed in THIS
+        // file's tree, so it must not anchor a later sibling either.
+        let placed_here: Vec<&Block> = new_blocks_vec
+            .iter()
+            .filter(|b| !foreign_subtree_ids.contains(&b.id) && !overruled.contains_key(&b.id))
+            .collect();
+        let is_text = |b: &Block| matches!(b.content_type, holon_api::ContentType::Text);
+        let mut file_order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
+        for block in placed_here.iter().filter(|b| is_text(b)) {
+            file_order
+                .entry(file_parent(block))
+                .or_default()
+                .push(block.id.clone());
+        }
+        let mut base_order: Option<HashMap<EntityUri, Vec<EntityUri>>> = None;
+        let (parents, moves_overruled, reorders_overruled) = {
+            let in_file: Vec<(EntityUri, EntityUri)> = placed_here
+                .iter()
+                .map(|b| (b.id.clone(), file_parent(b)))
+                .collect();
+            let in_base: HashMap<EntityUri, EntityUri> = old_blocks
+                .values()
+                .map(|b| {
+                    let parent = base_parent(&old_blocks, &new_parse.document.id, &document_uri, b);
+                    (b.id.clone(), parent)
+                })
+                .collect();
+            let in_store: HashMap<EntityUri, EntityUri> = store_by_id
+                .values()
+                .filter(|b| writes_back && b.id != document_uri && !reseed.contains(&b.id))
+                .map(|b| (b.id.clone(), b.parent_id.clone()))
+                .collect();
+            // A block that one side gave another parent, and the other side
+            // another place among its siblings, was moved by both.
+            let mut reordered_in_holon: HashSet<EntityUri> = HashSet::new();
+            let mut reorders_overruled: Vec<EntityUri> = Vec::new();
+            for (id, parent) in &in_file {
+                let (Some(before), Some(holon)) = (in_base.get(id), in_store.get(id)) else {
+                    continue;
+                };
+                if (parent == before) == (holon == before) {
+                    continue;
+                }
+                if base_order.is_none() {
+                    base_order = Some(
+                        self.base_sibling_order(
+                            path,
+                            rel_path,
+                            &document_uri,
+                            &new_parse.document.id,
+                            &old_blocks,
+                        )
+                        .await?,
+                    );
+                }
+                let siblings = base_order
+                    .as_ref()
+                    .and_then(|order| order.get(before))
+                    .map_or(&[][..], Vec::as_slice);
+                if parent == before {
+                    let now = file_order.get(before).map_or(&[][..], Vec::as_slice);
+                    if moved_siblings(siblings, now).contains(id) {
+                        reorders_overruled.push(id.clone());
+                    }
+                } else {
+                    ingest_progress::record_children_read();
+                    let now = self
+                        .ordering
+                        .children(before)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?;
+                    if moved_siblings(siblings, &now).contains(id) {
+                        reordered_in_holon.insert(id.clone());
+                    }
+                }
+            }
+            let (parents, overruled) = merge_parents(
+                &in_file,
+                &in_base,
+                &in_store,
+                &reordered_in_holon,
+                |parent| overruled.get(parent) == Some(&HolonChange::Deleted),
+            );
+            (parents, overruled, reorders_overruled)
+        };
+        // How the condition names a block for the user.
+        let title = |id: &EntityUri| {
+            let content = new_blocks.get(id).map_or("", |b| b.content.as_str());
+            format!("\"{}\"", content.lines().next().unwrap_or(""))
+        };
+        for id in moves_overruled {
+            keeps_holon_change = true;
+            let parent = file_parent(&new_blocks[&id]);
+            let place = if parent == document_uri {
+                "place (in the file: at the top level)".to_string()
+            } else {
+                format!("place (in the file: under {})", title(&parent))
             };
-            let pred = last_block_per_parent.get(parent_id).cloned();
-            predecessors.insert(block.id.clone(), pred);
-            last_block_per_parent.insert(parent_id.clone(), block.id.clone());
+            field_conflicts.entry(id).or_default().push(place);
+        }
+        let place_among = |siblings: &[EntityUri], id: &EntityUri| match siblings
+            .iter()
+            .take_while(|other| *other != id)
+            .last()
+        {
+            Some(prev) => format!("place (in the file: after {})", title(prev)),
+            None => "place (in the file: first)".to_string(),
+        };
+        for id in reorders_overruled {
+            keeps_holon_change = true;
+            let place = place_among(&file_order[&file_parent(&new_blocks[&id])], &id);
+            field_conflicts.entry(id).or_default().push(place);
         }
 
-        // A block this file dropped that a copy holds stays where it was
-        // (R1.5, R2.3): its store siblings are ordered around it, not over it.
+        let mut last_block_per_parent: HashMap<EntityUri, EntityUri> = HashMap::new();
+        let mut predecessors: HashMap<EntityUri, Option<EntityUri>> = HashMap::new();
+        for block in &placed_here {
+            let parent = &parents[&block.id];
+            let pred = last_block_per_parent.insert(parent.clone(), block.id.clone());
+            predecessors.insert(block.id.clone(), pred);
+        }
+
         let copy_roots: Vec<EntityUri> = self
             .copies
             .iter()
@@ -8385,61 +8676,102 @@ impl FileSyncController {
                 }
             })
             .collect();
-        let mut kept_order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
-        for id in held_elsewhere.keys() {
-            if new_blocks.contains_key(id) {
-                continue;
-            }
-            let parent = &old_blocks[id].parent_id;
-            if kept_order.contains_key(parent) {
-                continue;
-            }
-            let store: Vec<EntityUri> = self
+        // The text children of each parent this file has some under, in merged
+        // order. A block only the store has (created in Holon, changed there
+        // after the base, or held by a copy, R1.5, R2.3) keeps its place.
+        let mut orders: Vec<(EntityUri, Vec<EntityUri>)> = Vec::new();
+        let mut order_slot: HashMap<EntityUri, usize> = HashMap::new();
+        for block in placed_here.iter().filter(|b| is_text(b)) {
+            let parent = &parents[&block.id];
+            let slot = *order_slot.entry(parent.clone()).or_insert_with(|| {
+                orders.push((parent.clone(), Vec::new()));
+                orders.len() - 1
+            });
+            orders[slot].1.push(block.id.clone());
+        }
+        // A first ingest has no order in the store to merge with.
+        let mergeable = if old_blocks.is_empty() {
+            &mut [][..]
+        } else {
+            &mut orders[..]
+        };
+        for (parent, order) in mergeable {
+            ingest_progress::record_children_read();
+            let in_store = self
                 .ordering
                 .children(parent)
                 .await
                 .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?;
-            let mut order: Vec<EntityUri> = new_blocks_vec
+            let in_file = file_order.remove(parent).unwrap_or_default();
+            let store_only: Vec<&EntityUri> = in_store
                 .iter()
-                .filter(|b| {
-                    let p = if b.parent_id == new_parse.document.id {
-                        &document_uri
-                    } else {
-                        &b.parent_id
-                    };
-                    p == parent
-                        && !foreign_subtree_ids.contains(&b.id)
-                        && !overruled.contains_key(&b.id)
-                        && matches!(b.content_type, holon_api::ContentType::Text)
+                .filter(|id| !new_blocks.contains_key(*id))
+                .filter(|id| match old_blocks.get(*id) {
+                    Some(old) => {
+                        is_text(old) && (held_elsewhere.contains_key(*id) || kept.ids.contains(*id))
+                    }
+                    None => store_by_id.get(*id).is_some_and(is_text),
                 })
-                .map(|b| b.id.clone())
                 .collect();
-            for (at, sibling) in store.iter().enumerate() {
-                if order.contains(sibling)
-                    || new_blocks.contains_key(sibling)
-                    || !held_elsewhere.contains_key(sibling)
-                    || !old_blocks
-                        .get(sibling)
-                        .is_some_and(|b| matches!(b.content_type, holon_api::ContentType::Text))
-                {
-                    continue;
-                }
-                let slot = store[..at]
+            let shared = |list: &[EntityUri], other: &[EntityUri]| -> Vec<EntityUri> {
+                let other: HashSet<&EntityUri> = other.iter().collect();
+                list.iter()
+                    .filter(|id| other.contains(id))
+                    .cloned()
+                    .collect()
+            };
+            let same_order = shared(&in_file, &in_store) == shared(&in_store, &in_file);
+            if store_only.is_empty() && *order == in_file && same_order {
+                continue;
+            }
+            if base_order.is_none() && writes_back && !same_order {
+                base_order = Some(
+                    self.base_sibling_order(
+                        path,
+                        rel_path,
+                        &document_uri,
+                        &new_parse.document.id,
+                        &old_blocks,
+                    )
+                    .await?,
+                );
+            }
+            let (siblings, holds): (&[EntityUri], HashSet<EntityUri>) = match &base_order {
+                Some(base) if !same_order && !base.is_empty() => (
+                    base.get(parent).map_or(&[], Vec::as_slice),
+                    base.values().flatten().cloned().collect(),
+                ),
+                _ => (&in_store, in_store.iter().cloned().collect()),
+            };
+            let before = BaseOrder {
+                siblings,
+                holds: &holds,
+            };
+            let members: HashSet<EntityUri> = order.iter().chain(store_only).cloned().collect();
+            let mut planner = Planner {
+                on_conflict: OnConflict::TakeStore,
+                conflicts: Vec::new(),
+            };
+            *order = planner.merge_order(parent, Some(before), &in_file, &in_store, &members);
+            if !planner.conflicts.is_empty() {
+                let moved = before.moved_in_file(&in_file, &in_store);
+                for id in in_file
                     .iter()
-                    .rev()
-                    .find_map(|before| order.iter().position(|o| o == before))
-                    .map_or(0, |i| i + 1);
-                order.insert(slot, sibling.clone());
-            }
-            for pair in order.windows(2) {
-                if new_blocks.contains_key(&pair[1]) {
-                    predecessors.insert(pair[1].clone(), Some(pair[0].clone()));
+                    .filter(|id| moved.contains(id) && members.contains(id))
+                {
+                    let place = place_among(&in_file, id);
+                    field_conflicts.entry(id.clone()).or_default().push(place);
                 }
             }
-            if let Some(first) = order.first().filter(|f| new_blocks.contains_key(*f)) {
-                predecessors.insert(first.clone(), None);
+            keeps_holon_change = keeps_holon_change
+                || order
+                    .iter()
+                    .filter(|id| new_blocks.contains_key(*id))
+                    .ne(&in_file);
+            // The place loop positions them one after the other.
+            for id in order.iter() {
+                predecessors.remove(id);
             }
-            kept_order.insert(parent.clone(), order);
         }
 
         // Creates pass. A block create is an INTENT to the consolidator: the
@@ -8491,13 +8823,8 @@ impl FileSyncController {
             // re-seed before their children — the same parent-first contract
             // `create_in_tree` requires of genuine creates.
             if reseed.contains(&block.id) {
-                let parent_uri = if block.parent_id == new_parse.document.id {
-                    document_uri.clone()
-                } else {
-                    block.parent_id.clone()
-                };
                 pending_creates.push(PendingCreate {
-                    request: block_create_request(block, &parent_uri),
+                    request: block_create_request(block, &parents[&block.id]),
                     kind: PendingCreateKind::Reseed,
                 });
                 continue;
@@ -8506,11 +8833,7 @@ impl FileSyncController {
                 || moved_in.contains_key(&block.id)
                 || lost.contains(&block.id)
             {
-                let parent_id = if block.parent_id == new_parse.document.id {
-                    &document_uri
-                } else {
-                    &block.parent_id
-                };
+                let parent_id = &parents[&block.id];
                 // Absent from the diff base. A block another document holds is
                 // adopted with its stored state as the baseline: a key a file
                 // can carry but this one does not author is cleared, even one
@@ -8534,16 +8857,11 @@ impl FileSyncController {
                 if op == "create" {
                     has_structural_changes = true;
                     created_ids.push(block.id.to_string());
-                    let parent_uri = if block.parent_id == new_parse.document.id {
-                        document_uri.clone()
-                    } else {
-                        block.parent_id.clone()
-                    };
                     // Full typed content (`to_block_content` preserves source
                     // vs text + language) so a `#+BEGIN_SRC` block isn't
                     // degraded to text by the downstream projection.
                     pending_creates.push(PendingCreate {
-                        request: block_create_request(block, &parent_uri),
+                        request: block_create_request(block, parent_id),
                         kind: PendingCreateKind::Fresh(params),
                     });
                 } else {
@@ -8603,107 +8921,147 @@ impl FileSyncController {
                 continue;
             }
             if let Some(old_block) = old_blocks.get(id) {
-                // No-store conflict path: when the disk content for this block
-                // diverged from the base AND the store holds a competing edit,
-                // 3-way merge the two instead of clobbering with the disk value
-                // (whole-value LWW). `text_merge_active` already restricts this
-                // to SqlOnly (`Store`) mode with a wired merger; the base is
-                // the BaseStore snapshot (`old_block`), "theirs" the disk
-                // parse, "mine" the current store content. Text CONTENT only —
-                // edge and structural fields still take the disk value.
-                let mut merged_block: Option<Block> = None;
-                if text_merge_active && new_block.content != old_block.content {
-                    if let Some(mine) = store_content.get(id) {
-                        let merger = self
-                            .text_merge
-                            .as_ref()
-                            .expect("text_merge_active implies a wired merger");
-                        let content = match three_way_text_content(
-                            &old_block.content,
-                            &new_block.content,
-                            mine,
-                            merger.as_ref(),
-                        )? {
-                            None => None,
-                            Some(TextMergeOutcome::Merged(merged)) => {
-                                tracing::info!(
-                                    block = %id,
-                                    doc = %document_uri,
-                                    "concurrent file-vs-UI edit 3-way text-merged \
-                                     (base/disk/current) in Direct (SqlOnly) mode"
-                                );
-                                Some(merged)
-                            }
-                            Some(TextMergeOutcome::TooLarge) => {
-                                let file_text =
-                                    self.block_file_text(path, &document_uri, new_block)?;
-                                let copy = self
-                                    .save_conflict_copy(path, &disk_content, &mut conflict_copy)
-                                    .await?;
-                                tracing::warn!(
-                                    block_id = %id,
-                                    file = %path.display(),
-                                    %file_text,
-                                    conflict_copy = %copy.display(),
-                                    "[FileSyncController] the file and Holon both edited a \
-                                     block's text, too much to merge; Holon's text stands and \
-                                     the file's is not ingested"
-                                );
-                                if let Some(disclosure) = &self.writeback_disclosure {
-                                    disclosure.file_edit_overruled(
-                                        id,
-                                        path,
-                                        &file_text,
-                                        HolonChange::Edited,
-                                        &copy,
-                                    );
-                                }
-                                Some(mine.clone())
-                            }
-                        };
-                        if let Some(content) = content {
-                            let mut b = new_block.clone();
-                            b.content = content;
-                            merged_block = Some(b);
-                            did_text_merge = true;
-                        }
-                    }
+                let file_text = marked_text(new_block);
+                let file_changed_text = file_text != marked_text(old_block);
+                if !file_changed_text && !ingest_adapter.content_differs(old_block, new_block) {
+                    continue;
                 }
-                let effective = merged_block.as_ref().unwrap_or(new_block);
-                if ingest_adapter.content_differs(old_block, effective) {
-                    let parent_id = if effective.parent_id == new_parse.document.id {
-                        &document_uri
-                    } else {
-                        &effective.parent_id
-                    };
-                    let mut params = ingest_adapter.build_block_params(
-                        effective,
+                let parent_id = &parents[id];
+                let mut params = ingest_adapter.build_block_params(
+                    new_block,
+                    parent_id,
+                    &document_uri,
+                    Some(old_block),
+                );
+                strip_unchanged_edge_fields(&mut params, old_block, new_block);
+                let store_block = store_by_id.get(id);
+                if upstream || store_block.is_some() {
+                    let base_params = ingest_adapter.build_block_params(
+                        old_block,
                         parent_id,
                         &document_uri,
-                        Some(old_block),
+                        None,
                     );
-                    if let Some(Some(prev)) = predecessors.get(id) {
-                        params.insert(
-                            POSITION_AFTER_BLOCK_ID_PARAM.into(),
-                            Value::String(prev.to_string()),
-                        );
-                    }
-                    // Phase 2: drop edge fields from params when unchanged, so
-                    // SqlOperationProvider's edge_field_replace_sql (DELETE +
-                    // re-INSERT into block_requires/block_tags) is not invoked.
-                    // Junction values are order-undefined on read, so compare
-                    // as sets. Idempotent re-ingests of an unchanged vault stop
-                    // churning ~2,400 statements per startup.
-                    strip_unchanged_edge_fields(&mut params, old_block, effective);
-                    // Text the file did not change since the base is the
-                    // store's to keep: a store edit made meanwhile stands.
-                    if effective.content == old_block.content {
-                        if let Some(mine) = store_content.get(id) {
-                            params.insert("content".into(), Value::String(mine.clone()));
-                        }
-                    }
-                    operations.push(("update".to_string(), params));
+                    strip_unchanged_params(&mut params, &base_params);
                 }
+                // The text both sides last agreed on, as the store holds it
+                // when Holon did not change it: a mark the file cannot carry is
+                // no edit.
+                let mut base_text = marked_text(store_block.unwrap_or(old_block));
+                let mut text = if file_changed_text {
+                    file_text.clone()
+                } else {
+                    base_text.clone()
+                };
+                let changed = match store_block.filter(|_| writes_back) {
+                    Some(store_block)
+                        if self.changed_in_holon(
+                            path,
+                            &document_uri,
+                            old_block,
+                            store_block,
+                        )? =>
+                    {
+                        Some(store_block)
+                    }
+                    _ => None,
+                };
+                if let Some(store_block) = changed {
+                    keeps_holon_change = true;
+                    let before = self.in_file_terms(path, &document_uri, old_block)?;
+                    let disk = self.in_file_terms(path, &document_uri, new_block)?;
+                    let mut store = self.in_file_terms(path, &document_uri, store_block)?;
+                    let holon_text = marked_text(&store);
+                    if holon_text != marked_text(&before) {
+                        base_text = marked_text(old_block);
+                    }
+                    if upstream {
+                        // The text is merged where it is written, with the
+                        // live text.
+                        store.content = before.content.clone();
+                        store.marks = before.marks.clone();
+                    }
+                    let positional = ingest_adapter.positional_property_keys();
+                    let (mut merged, conflicts) = merge_adopted(
+                        Some(&before),
+                        &disk,
+                        &store,
+                        positional,
+                        self.text_merge.as_deref(),
+                        OnConflict::TakeStore,
+                    )
+                    .with_context(|| format!("merge {id} of {} with the store", path.display()))?;
+                    if !conflicts.is_empty() {
+                        field_conflicts
+                            .entry(id.clone())
+                            .or_default()
+                            .extend(conflicts);
+                    }
+                    merged.created_at = store.created_at;
+                    let mut merged_params = ingest_adapter.build_block_params(
+                        &merged,
+                        parent_id,
+                        &document_uri,
+                        Some(&store),
+                    );
+                    strip_unchanged_edge_fields(&mut merged_params, &store, &merged);
+                    strip_unchanged_params(
+                        &mut merged_params,
+                        &ingest_adapter.build_block_params(&store, parent_id, &document_uri, None),
+                    );
+                    // The place and the layout are not merged by field.
+                    let in_place = *parent_id == file_parent(new_block);
+                    let layout = |key: &str| key.starts_with('_') && key != ROUTING_DOC_URI_KEY;
+                    merged_params.retain(|key, _| {
+                        !layout(key.as_ref()) && !positional.contains(&key.as_ref())
+                    });
+                    merged_params.extend(params.into_iter().filter(|(key, _)| {
+                        layout(key.as_ref()) || (in_place && positional.contains(&key.as_ref()))
+                    }));
+                    params = merged_params;
+                    let merged_text = marked_text(&merged);
+                    text = if merged_text == holon_text {
+                        marked_text(store_block)
+                    } else {
+                        merged_text
+                    };
+                }
+                if upstream {
+                    params.remove("content");
+                    params.remove("marks");
+                    if file_changed_text {
+                        text_merges.push((new_block, base_text, file_text));
+                    }
+                } else if let Some(store_block) = store_block {
+                    // The store writes the row whole, so the fields that make
+                    // up its content are always in an update.
+                    params.insert("content".into(), Value::String(text.text));
+                    if !text.marks.is_empty() {
+                        params.insert(
+                            "marks".into(),
+                            Value::String(holon_api::marks_to_json(&text.marks)),
+                        );
+                    } else if !marked_text(store_block).marks.is_empty() {
+                        params.insert("marks".into(), Value::Null);
+                    } else {
+                        params.remove("marks");
+                    }
+                    params
+                        .entry("content_type".into())
+                        .or_insert_with(|| Value::String(store_block.content_type.to_string()));
+                    if let Some(language) = &store_block.source_language {
+                        params
+                            .entry("source_language".into())
+                            .or_insert_with(|| Value::String(language.to_string()));
+                    }
+                }
+                if let Some(Some(prev)) = predecessors.get(id) {
+                    params.insert(
+                        POSITION_AFTER_BLOCK_ID_PARAM.into(),
+                        Value::String(prev.to_string()),
+                    );
+                }
+                operations.push(("update".to_string(), params));
             }
         }
 
@@ -8714,7 +9072,15 @@ impl FileSyncController {
         let mut put_back: Vec<(EntityUri, EntityUri, HashSet<CanonicalPath>)> = Vec::new();
         let mut deleted_here: HashSet<EntityUri> = HashSet::new();
         let mut edited_in_holon: Vec<Block> = Vec::new();
-        for (id, base) in &old_blocks {
+        // Deepest first: the tree deletes a block with all that is below it,
+        // and refuses the delete of a block it does not hold.
+        let mut base_blocks: Vec<(&EntityUri, &Block)> = old_blocks.iter().collect();
+        base_blocks.sort_by_key(|(id, _)| {
+            let above =
+                std::iter::successors(store_by_id.get(*id), |b| store_by_id.get(&b.parent_id));
+            std::cmp::Reverse(above.count())
+        });
+        for (id, base) in base_blocks {
             if !new_blocks.contains_key(id) {
                 // The file that adopted it already deleted it as its copy's
                 // choice.
@@ -8753,7 +9119,11 @@ impl FileSyncController {
                     let holders = if !new_blocks.contains_key(root) {
                         self.copies[root].copy_files.iter().cloned().collect()
                     } else {
-                        self.copy_files_holding(root, id)?
+                        // The last text of this file can hold a copy of `root`
+                        // with `id` in it; the text that is read does not.
+                        let mut holders = self.copy_files_holding(root, id)?;
+                        holders.remove(&canonical);
+                        holders
                     };
                     if !holders.is_empty() {
                         info!(
@@ -8765,6 +9135,22 @@ impl FileSyncController {
                         put_back.push((id.clone(), root.clone(), holders));
                         continue;
                     }
+                }
+                if kept.ids.contains(id) {
+                    tracing::warn!(
+                        block_id = %id,
+                        file = %path.display(),
+                        "[FileSyncController] the file deleted a block whose change in Holon, or \
+                         that of a block below it, was not in the file yet; it goes back into \
+                         the file"
+                    );
+                    keeps_holon_change = true;
+                    if kept.changed.contains(id) {
+                        if let Some(disclosure) = &self.writeback_disclosure {
+                            disclosure.deleted_block_changed_in_holon(id, path);
+                        }
+                    }
+                    continue;
                 }
                 if !self.is_read_only_path(path)
                     && self.text_without_id(path, &document_uri, &stored)?
@@ -8842,7 +9228,7 @@ impl FileSyncController {
             operations.push(("delete".to_string(), params));
         }
         // A store sibling this batch deletes leaves the order it was kept in.
-        for order in kept_order.values_mut() {
+        for (_, order) in &mut orders {
             order.retain(|id| !deleted_here.contains(id));
         }
 
@@ -8981,6 +9367,53 @@ impl FileSyncController {
                 );
             }
         }
+        for (new_block, base, file) in text_merges {
+            let id = &new_block.id;
+            let merger = self.text_merge.clone();
+            let mut outcome = None;
+            self.ordering
+                .merge_content(id, &mut |current| {
+                    let text = merge_text(Some(&base), &file, current, merger.as_deref())?;
+                    let written = match &text {
+                        MergedText::Disk => Some(file.clone()),
+                        MergedText::Merged(merged) => Some(merged.as_str().into()),
+                        MergedText::Store | MergedText::Conflict(_) => None,
+                    };
+                    outcome = Some(text);
+                    Ok(written)
+                })
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "merge the text of {id} in {} into the store: {e:#}",
+                        path.display()
+                    )
+                })?;
+            match outcome.with_context(|| format!("the store did not read the text of {id}"))? {
+                MergedText::Disk => {}
+                MergedText::Store | MergedText::Merged(_) => keeps_holon_change = true,
+                MergedText::Conflict(field) => {
+                    keeps_holon_change = true;
+                    field_conflicts
+                        .entry(id.clone())
+                        .or_default()
+                        .push(field.to_string());
+                }
+            }
+        }
+        for block in &new_blocks_vec {
+            if let Some(fields) = field_conflicts.remove(&block.id) {
+                self.disclose_fields_overruled(
+                    path,
+                    &document_uri,
+                    block,
+                    fields,
+                    &disk_content,
+                    &mut conflict_copy,
+                )
+                .await?;
+            }
+        }
 
         // (Block creates were already sent to the consolidator via
         // `create_in_tree` in the creates pass above, so they're visible to
@@ -9016,11 +9449,7 @@ impl FileSyncController {
                 if !created_ids.contains(&new_block.id.to_string()) {
                     continue;
                 }
-                let parent_key = if new_block.parent_id == new_parse.document.id {
-                    document_uri.clone()
-                } else {
-                    new_block.parent_id.clone()
-                };
+                let parent_key = parents[&new_block.id].clone();
                 // Compare against the full URI form returned by
                 // `BlockOrdering::children` (kids are `b.id.as_str()`).
                 expected_per_parent
@@ -9060,146 +9489,75 @@ impl FileSyncController {
                     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 }
             }
-            // Backfill children lists for parents that only contained
-            // pre-existing blocks (no creates) — the wait loop above skipped
-            // them entirely.
-            for new_block in &new_blocks_vec {
-                let parent_key = if new_block.parent_id == new_parse.document.id {
-                    document_uri.clone()
-                } else {
-                    new_block.parent_id.clone()
+            // Source / image children are grouped ahead of text by
+            // `OrgRenderer::render_entity_tree` regardless of sort_key, so
+            // `orders` holds only text.
+            progress.begin_phase();
+            for (parent, order) in &orders {
+                let store_only = order.iter().any(|id| !new_blocks.contains_key(id));
+                let siblings = match live_children.remove(parent) {
+                    Some(kids) => kids,
+                    None if upstream || store_only => {
+                        ingest_progress::record_children_read();
+                        self.ordering
+                            .children(parent)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?
+                            .into_iter()
+                            .map(|u| u.as_str().to_string())
+                            .collect()
+                    }
+                    None => Vec::new(),
                 };
-                #[allow(clippy::map_entry)]
-                // async fetch between check + insert, entry API doesn't fit
-                if !live_children.contains_key(&parent_key) {
-                    ingest_progress::record_children_read();
-                    let kids: Vec<String> = self
-                        .ordering
-                        .children(&parent_key)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?
-                        .into_iter()
-                        .map(|u| u.as_str().to_string())
-                        .collect();
-                    live_children.insert(parent_key, kids);
-                }
-            }
-
-            if matches!(self.ordering.consolidator(), Consolidator::Upstream) {
-                // Loro owns order: place each text block after its file
-                // predecessor. `update_block_position` reads the LIVE tree and
-                // no-ops cheaply when already positioned, so doc-order
-                // placement is order-correct regardless of the initial layout.
-                progress.begin_phase();
-                for new_block in &new_blocks_vec {
-                    progress.advance("place");
-                    // Foreign page subtree: it lives in its OWN page-file's
-                    // tree, not this companion's — never place it here.
-                    if foreign_subtree_ids.contains(&new_block.id)
-                        || overruled.contains_key(&new_block.id)
-                    {
-                        continue;
-                    }
-                    // Source / image children are grouped ahead of text by
-                    // `OrgRenderer::render_entity_tree` regardless of sort_key
-                    // (see assertions.rs `render_group`), so their order needs
-                    // no placing.
-                    if !matches!(new_block.content_type, holon_api::ContentType::Text) {
-                        continue;
-                    }
-                    let parent = if new_block.parent_id == new_parse.document.id {
-                        &document_uri
-                    } else {
-                        &new_block.parent_id
-                    };
-                    // Full-URI form throughout: `BlockOrdering::children` /
-                    // `prev_sibling` return `b.id.as_str()` = `"block:foo"`,
-                    // and `place()`'s internal comparisons
-                    // (sql_block_operations.rs:182) also use `as_str()`. Mixing
-                    // bare ids here silently skips every block.
-                    let want_after: Option<&EntityUri> =
-                        predecessors.get(&new_block.id).and_then(|p| p.as_ref());
-
-                    let siblings = live_children.get(parent).map(Vec::as_slice).unwrap_or(&[]);
-                    // Presence sanity only — the wait-loop guarantees
-                    // newly-created blocks are in `live_children` and
-                    // pre-existing ones were backfilled.
-                    if !siblings.iter().any(|s| s == new_block.id.as_str()) {
-                        if created_ids.contains(&new_block.id.to_string()) {
-                            anyhow::bail!(
-                                "[on_file_changed] block {} not found in live_children under {}: \
-                                 {:?}",
-                                new_block.id.as_str(),
-                                parent.as_str(),
-                                siblings
-                            );
-                        }
-                        anyhow::bail!(
-                            "[on_file_changed] {} of {} is not among the tree's children of \
-                             its file parent {}, and this ingest neither created nor overruled \
-                             it: {:?}",
-                            new_block.id.as_str(),
-                            path.display(),
-                            parent.as_str(),
-                            siblings
-                        );
-                    }
-
-                    self.ordering
-                        .place(&new_block.id, parent, want_after)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ordering.place failed: {e}"))?;
-                }
-            } else {
-                // No Loro: the SQL store is the sole order owner, and the
-                // file's line order is the authoritative TOTAL order.
-                // Incremental `place` can't converge a full reorder (it inserts
-                // one block at a time relative to a mutating store), which is
-                // the `inv-live-children-match-ref` divergence. Instead mint
-                // one fresh, gap-free key sequence per parent over its text
-                // children in document order via `place_all` — total by
-                // construction, so `ORDER BY sort_key` reproduces the file
-                // exactly (Replication.md §5/§11: one owner, projected
-                // verbatim). Source/synthetic children are render-grouped ahead
-                // of text regardless of sort_key and are not re-keyed here.
-                let mut per_parent: Vec<(EntityUri, Vec<EntityUri>)> = Vec::new();
-                let mut parent_slot: HashMap<EntityUri, usize> = HashMap::new();
-                for new_block in &new_blocks_vec {
-                    // Foreign page subtree: owned by its own page-file —
-                    // exclude from this companion's per-parent order (a
-                    // `place_all` here would re-key it under the companion's
-                    // parents).
-                    if foreign_subtree_ids.contains(&new_block.id)
-                        || overruled.contains_key(&new_block.id)
-                    {
-                        continue;
-                    }
-                    if !matches!(new_block.content_type, holon_api::ContentType::Text) {
-                        continue;
-                    }
-                    let parent_key = if new_block.parent_id == new_parse.document.id {
-                        document_uri.clone()
-                    } else {
-                        new_block.parent_id.clone()
-                    };
-                    let slot = *parent_slot.entry(parent_key.clone()).or_insert_with(|| {
-                        per_parent.push((parent_key.clone(), Vec::new()));
-                        per_parent.len() - 1
-                    });
-                    per_parent[slot].1.push(new_block.id.clone());
-                }
-                for (parent_key, ordered_ids) in per_parent.iter_mut() {
-                    if let Some(order) = kept_order.get(parent_key) {
-                        *ordered_ids = order.clone();
-                    }
-                }
-                progress.begin_phase();
-                for (parent_key, ordered_ids) in &per_parent {
+                let live: HashSet<&str> = siblings.iter().map(String::as_str).collect();
+                // A block only the store has can leave this parent while the
+                // ingest runs.
+                let order: Vec<EntityUri> = order
+                    .iter()
+                    .filter(|id| new_blocks.contains_key(*id) || live.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                if !upstream {
+                    // No Loro: the SQL store is the sole order owner.
+                    // Incremental `place` can't converge a full reorder (it
+                    // inserts one block at a time relative to a mutating
+                    // store). Instead mint one fresh, gap-free key sequence per
+                    // parent — total by construction, so `ORDER BY sort_key`
+                    // reproduces the merged order exactly (Replication.md
+                    // §5/§11: one owner, projected verbatim).
                     progress.advance("place_all (per parent)");
                     self.ordering
-                        .place_all(parent_key, ordered_ids)
+                        .place_all(parent, &order)
                         .await
                         .map_err(|e| anyhow::anyhow!("ordering.place_all failed: {e}"))?;
+                    continue;
+                }
+                // Loro owns order: place each block after its predecessor.
+                // `update_block_position` reads the LIVE tree and no-ops
+                // cheaply when already positioned, so placing in order is
+                // correct regardless of the initial layout.
+                for (at, id) in order.iter().enumerate() {
+                    progress.advance("place");
+                    // The wait loop guarantees newly-created blocks are among
+                    // the live children.
+                    if !live.contains(id.as_str()) {
+                        anyhow::bail!(
+                            "[on_file_changed] {} of {} is not among the tree's children of its \
+                             parent {} (created by this ingest: {}): {siblings:?}",
+                            id.as_str(),
+                            path.display(),
+                            parent.as_str(),
+                            created_ids.contains(&id.to_string()),
+                        );
+                    }
+                    let want_after: Option<&EntityUri> = match predecessors.get(id) {
+                        Some(before) => before.as_ref(),
+                        None => at.checked_sub(1).map(|prev| &order[prev]),
+                    };
+                    self.ordering
+                        .place(id, parent, want_after)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("ordering.place failed: {e}"))?;
                 }
             }
         }
@@ -9339,17 +9697,14 @@ impl FileSyncController {
         // makes the document's identity rename-safe and lets future loads
         // short-circuit the name-chain lookup.
         let needs_id_writeback = id_in_file.is_none();
-        // `did_text_merge` forces the round-trip: a merge produced content that
-        // is on NEITHER disk nor in `last_projection`, so recording disk as the
-        // projection and returning would strand the merged text (disk would
-        // never converge). The re-render below reads the merged store content
-        // and writes it back to disk.
+        // `keeps_holon_change` forces the round-trip: recording disk as the
+        // projection and returning would strand what only the store holds.
         // An adopted copy becomes this file's block, and a released block
         // that stayed with this file goes back into it: both re-render.
         if !has_structural_changes
             && !needs_id_writeback
             && !needs_block_id_writeback
-            && !did_text_merge
+            && !keeps_holon_change
             && released_here.is_empty()
             && !puts_back
             && overruled.is_empty()
@@ -9377,7 +9732,7 @@ impl FileSyncController {
         // already reflects every block this ingest processed (the ops came FROM
         // this parse), so recording it as the projection is sound.
         // ALLOW(fallback): disclosed.
-        if inlines_foreign_pages && !did_text_merge {
+        if inlines_foreign_pages && !keeps_holon_change {
             info!(
                 "[FileSyncController] Deferring write-back of {} — it inlines {} block(s) owned \
                  by other page-files; rewriting now would de-inline them. Disk left as-is; DB \
@@ -9425,9 +9780,11 @@ impl FileSyncController {
         // reflects any merges (e.g. conflict re-parenting, seed layout
         // integration).
         let rendered = self.render_file_by_doc_id(&document_uri, path).await?;
-        let rendered = self.keep_copies(path, &canonical, rendered, &disk_content)?;
+        let kept = self.keep_copies(path, &canonical, &rendered, &disk_content);
+        // Without the copies the render still names each block of the store.
+        let text = kept.as_ref().unwrap_or(&rendered).clone();
         assert!(
-            new_blocks.is_empty() || !rendered.trim().is_empty(),
+            new_blocks.is_empty() || !text.trim().is_empty(),
             "[FileSyncController] BUG: Just created/updated {} blocks for doc_id={} but \
              render_file_by_doc_id returned empty for {}. This would wipe the file!",
             new_blocks.len(),
@@ -9455,7 +9812,7 @@ impl FileSyncController {
         // stops at them — while a block the authority no longer holds still
         // reads as loss.
         let (loss, unresolvable) = self
-            .writeback_drops(path, &disk_content, &rendered, &deleted_in_holon)
+            .writeback_drops(path, &disk_content, &text, &deleted_in_holon)
             .await?;
         if !loss.dropped.is_empty() || !unresolvable.is_empty() {
             // Inc 3 carry-forward (risk-register #2). If the SOLE reason we
@@ -9473,7 +9830,7 @@ impl FileSyncController {
             let restamp_only = needs_block_id_writeback
                 && !has_structural_changes
                 && !needs_id_writeback
-                && !did_text_merge;
+                && !keeps_holon_change;
             if restamp_only {
                 debug!(
                     "[FileSyncController] re-stamp round-trip for {} would drop a block on \
@@ -9527,14 +9884,14 @@ impl FileSyncController {
             );
         }
 
-        if rendered != disk_content {
+        if kept.is_err() || text != disk_content {
             // The write-back net writes the normalized render. Until it lands
             // the store holds what was parsed, so the disk text is the base.
             self.unstamped.insert(
                 canonical.clone(),
                 UnstampedFile {
                     bytes: disk_content.clone(),
-                    stamped: rendered.clone(),
+                    stamped: text,
                 },
             );
             self.owed.insert(
@@ -9561,22 +9918,21 @@ impl FileSyncController {
         }
 
         // Phase 1: stamp file.content_hash for the bytes that are NOW on
-        // disk (= `rendered` if we wrote it, else still == disk_content;
-        // in both cases `rendered` is the canonical projection). Updates
+        // disk: `text` equals them. Updates
         // in-memory map and persists to SQL so next boot's fast-path engages.
-        let final_hash = self.projection_hash(&rendered);
+        let final_hash = self.projection_hash(&text);
         self.persist_disk_hash_for(
             &canonical,
             rel_path,
             &final_hash,
-            &rendered,
+            &text,
             &document_uri,
             &read_only_members,
         )
         .await?;
 
         // Update last_projection
-        self.last_projection.insert(canonical.clone(), rendered);
+        self.last_projection.insert(canonical.clone(), text);
 
         Ok(IngestOutcome::Ingested)
     }
@@ -10860,9 +11216,7 @@ impl FileSyncController {
 
         #[cfg(feature = "crash-injection")]
         crate::crash_injection::render_reached(&path).await;
-        let disk_content = self.read_if_present(&path).await?.unwrap_or_default();
         let rendered = self.render_doc_from_holder(doc_id, &path).await?;
-        let rendered = self.keep_copies(&path, &canonical, rendered, &disk_content)?;
         // Only an image block's upsert pays for the second full read that
         // `materialize_images` makes.
         let images = matches!(delta, BlockDelta::Upsert { block, .. } if block.is_image_block());
@@ -11581,7 +11935,6 @@ impl FileSyncController {
                     continue;
                 }
             };
-            let rendered = self.keep_copies(&path, &canonical, rendered, &disk_content)?;
 
             self.pending_removals
                 .entry(doc.clone())
@@ -14005,43 +14358,199 @@ fn set_eq<T: Eq + std::hash::Hash>(a: &[T], b: &[T]) -> bool {
     sa == sb
 }
 
-/// Resolve one block's text content for ingest when the on-disk copy (`theirs`)
-/// has diverged from the diff `base`. Implements the 3-way conflict rule of the
-/// merge-fidelity ladder for the no-store (`Consolidator::Store`) mode:
-///
-/// - **only disk changed** (`mine == base`) → normal ingest: take `theirs`
-///   verbatim, no merge. The store never touched this block.
-/// - **both converged** (`theirs == mine`) → no real conflict: take `theirs`
-///   (equal to `mine`), no merge.
-/// - **both diverged** (`theirs != base` && `mine != base` && `theirs != mine`)
-///   → a genuine concurrent file-vs-UI edit: 3-way merge `(base, theirs, mine)`
-///   through the transient CRDT text.
-///
-/// Returns the merge outcome in the last case, and `None` when the disk's text
-/// is ingested as it is.
-/// Precondition: `theirs != base` (disk changed) — the caller only invokes this
-/// inside the existing disk-vs-base content-diff gate. Structural conflicts
-/// (parent/order) are out of scope: this is text CONTENT only.
-fn three_way_text_content(
-    base: &str,
-    theirs: &str,
-    mine: &str,
-    merger: &dyn ThreeWayTextMerge,
-) -> Result<Option<TextMergeOutcome>> {
-    debug_assert_ne!(
-        theirs, base,
-        "caller must gate on disk-changed (theirs != base)"
-    );
-    if mine == base || theirs == mine {
-        // Only the disk side changed (or both landed on the same text): the
-        // store held no competing edit, so the disk content wins as today.
-        return Ok(None);
+/// The params of an update that do not carry a field of the file.
+const ALWAYS: [&str; 5] = [
+    "id",
+    "parent_id",
+    "created_at",
+    "updated_at",
+    ROUTING_DOC_URI_KEY,
+];
+
+const TASK_STATE: &str = "task_state";
+const TASK_STATE_CATEGORY: &str = "task_state_category";
+
+/// Drop from an update's `params` every field the file did not change since the
+/// base, so the store keeps its own value. `base` holds the params of the base
+/// version of the block. A task state and its category are one field.
+fn strip_unchanged_params(params: &mut holon_api::StorageEntity, base: &holon_api::StorageEntity) {
+    const TASK: [&str; 2] = [TASK_STATE, TASK_STATE_CATEGORY];
+    let task_changed = TASK.iter().any(|key| params.get(*key) != base.get(*key));
+    params.retain(|key, value| {
+        let key: &str = key.as_ref();
+        if TASK.contains(&key) {
+            task_changed
+        } else {
+            ALWAYS.contains(&key) || base.get(key) != Some(value)
+        }
+    });
+}
+
+/// The ids whose place among their siblings is not the one they had: those that
+/// not every longest common order of `base` and `now` holds. Of two blocks that
+/// changed places with each other, both moved. Ids only one side has are left
+/// out.
+fn moved_siblings(base: &[EntityUri], now: &[EntityUri]) -> HashSet<EntityUri> {
+    let slot: HashMap<&EntityUri, usize> = now.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let common: Vec<(&EntityUri, usize)> = base
+        .iter()
+        .filter_map(|id| slot.get(id).map(|at| (id, *at)))
+        .collect();
+    // For each element, the length of the longest increasing run ending there.
+    let runs = |keys: &mut dyn Iterator<Item = usize>| -> Vec<usize> {
+        let mut tails: Vec<usize> = Vec::new();
+        keys.map(|key| {
+            let at = tails.partition_point(|tail| *tail < key);
+            if at == tails.len() {
+                tails.push(key);
+            } else {
+                tails[at] = key;
+            }
+            at + 1
+        })
+        .collect()
+    };
+    let ending = runs(&mut common.iter().map(|(_, at)| *at));
+    let mut starting = runs(&mut common.iter().rev().map(|(_, at)| now.len() - at));
+    starting.reverse();
+    let longest = ending.iter().copied().max().unwrap_or(0);
+    let on_longest = |i: usize| ending[i] + starting[i] == longest + 1;
+    let mut at_rank = vec![0usize; longest + 1];
+    for i in (0..common.len()).filter(|i| on_longest(*i)) {
+        at_rank[ending[i]] += 1;
     }
-    // Both sides diverged from the common ancestor → merge, don't clobber.
-    let outcome = merger
-        .merge_text(base, theirs, mine)
-        .with_context(|| "3-way text merge of concurrent file-vs-UI edit failed")?;
-    Ok(Some(outcome))
+    (0..common.len())
+        .filter(|i| !on_longest(*i) || at_rank[ending[*i]] > 1)
+        .map(|i| common[i].0.clone())
+        .collect()
+}
+
+/// The blocks a file deleted that stay, because Holon holds a change of them or
+/// of a block below them that was not in the file yet.
+#[derive(Default)]
+struct KeptFromDelete {
+    /// Each block that stays, with the deleted blocks above it.
+    ids: HashSet<EntityUri>,
+    /// Those of `ids` that Holon changed, or the closest above such a block.
+    changed: HashSet<EntityUri>,
+}
+
+fn marked_text(block: &Block) -> MarkedText {
+    let mut marks = block.marks.clone().unwrap_or_default();
+    holon_api::canonicalize_marks(&mut marks);
+    MarkedText {
+        text: block.content.clone(),
+        marks,
+    }
+}
+
+/// What a merge makes of one block's text with its marks.
+#[derive(Debug, PartialEq)]
+enum MergedText {
+    Disk,
+    Store,
+    Merged(String),
+    /// Both sides changed it apart. Names the field for the user.
+    Conflict(&'static str),
+}
+
+/// The 3-way rule for a block's text. Its marks index into it, so the two are
+/// one field, and only text without marks is merged: merged text matches
+/// neither side's marks. `base` is the text both sides last agreed on, never
+/// the store's current text; without it the two must agree.
+fn merge_text(
+    base: Option<&MarkedText>,
+    disk: &MarkedText,
+    store: &MarkedText,
+    merger: Option<&dyn ThreeWayTextMerge>,
+) -> Result<MergedText> {
+    if base == Some(disk) {
+        return Ok(MergedText::Store);
+    }
+    if base == Some(store) || disk == store {
+        return Ok(MergedText::Disk);
+    }
+    let (Some(base), Some(merger)) = (base, merger) else {
+        return Ok(MergedText::Conflict("text"));
+    };
+    if [base, disk, store].iter().any(|t| !t.marks.is_empty()) {
+        return Ok(MergedText::Conflict("text with its formatting"));
+    }
+    Ok(
+        match merger
+            .merge_text(&base.text, &disk.text, &store.text)
+            .context("3-way merge of the file's text with Holon's")?
+        {
+            TextMergeOutcome::Merged(text) => MergedText::Merged(text),
+            TextMergeOutcome::TooLarge => {
+                MergedText::Conflict("text (the two edits are too large to merge)")
+            }
+            TextMergeOutcome::Conflict => {
+                MergedText::Conflict("text (both edits changed one word)")
+            }
+        },
+    )
+}
+
+/// `store` with each element `disk` added to `base` or removed from it.
+fn merge_set<T: PartialEq + Clone>(base: &[T], disk: &[T], store: &[T]) -> Vec<T> {
+    let kept = store
+        .iter()
+        .filter(|item| disk.contains(item) || !base.contains(item));
+    let added = disk
+        .iter()
+        .filter(|item| !base.contains(item) && !store.contains(item));
+    kept.chain(added).cloned().collect()
+}
+
+/// The parent of each block of a file and of the store once both sides' moves
+/// since `base` are merged, and the blocks whose move in the file is not taken:
+/// Holon moved them too, if only among their siblings (`reordered`), or `gone`
+/// holds their new parent, or they would be below themselves. `file` names each
+/// block with its parent, in document order. A block only one side has keeps
+/// its parent there.
+fn merge_parents(
+    file: &[(EntityUri, EntityUri)],
+    base: &HashMap<EntityUri, EntityUri>,
+    store: &HashMap<EntityUri, EntityUri>,
+    reordered: &HashSet<EntityUri>,
+    gone: impl Fn(&EntityUri) -> bool,
+) -> (HashMap<EntityUri, EntityUri>, Vec<EntityUri>) {
+    let mut tree = store.clone();
+    let mut overruled = Vec::new();
+    for (id, parent) in file {
+        let before = base.get(id);
+        if let Some(holon) = store.get(id) {
+            if parent == holon || before == Some(parent) {
+                continue;
+            }
+            let below_itself =
+                std::iter::successors(Some(parent), |above| tree.get(*above)).any(|a| a == id);
+            let holon_moved =
+                before.is_some_and(|before| before != holon) || reordered.contains(id);
+            if holon_moved || gone(parent) || below_itself {
+                overruled.push(id.clone());
+                continue;
+            }
+        }
+        tree.insert(id.clone(), parent.clone());
+    }
+    (tree, overruled)
+}
+
+/// Each block's parent in the base of `doc`, whose root the parse names
+/// `parsed_doc`.
+fn base_parent(
+    old: &HashMap<EntityUri, Block>,
+    parsed_doc: &EntityUri,
+    doc: &EntityUri,
+    block: &Block,
+) -> EntityUri {
+    if block.parent_id == *parsed_doc || !old.contains_key(&block.parent_id) {
+        doc.clone()
+    } else {
+        block.parent_id.clone()
+    }
 }
 
 /// The block at `index` of a parse in document order, and its descendants.
@@ -14174,6 +14683,32 @@ struct Planner {
     conflicts: Vec<String>,
 }
 
+/// The order of one parent's children in the Base. `holds` is each block that
+/// is not new to this file: a block outside it did not move.
+#[derive(Clone, Copy)]
+struct BaseOrder<'a> {
+    siblings: &'a [EntityUri],
+    holds: &'a HashSet<EntityUri>,
+}
+
+impl BaseOrder<'_> {
+    /// The blocks that a reported conflict of the two orders names.
+    fn moved_in_file(&self, file: &[EntityUri], store: &[EntityUri]) -> HashSet<EntityUri> {
+        let both = |list: &[EntityUri], other: &[EntityUri]| -> Vec<EntityUri> {
+            list.iter()
+                .filter(|id| other.contains(id) && self.holds.contains(*id))
+                .cloned()
+                .collect()
+        };
+        let in_file = both(file, store);
+        let moved = moved_siblings(self.siblings, &in_file);
+        if moved.is_empty() {
+            return moved_siblings(&both(store, file), &in_file);
+        }
+        moved
+    }
+}
+
 impl Planner {
     /// Both sides changed something apart: the copy's choice when the copy
     /// wins (or the caller discards the result), else the store's.
@@ -14187,29 +14722,29 @@ impl Planner {
 
     /// The children of `parent` in merged order. The side whose relative
     /// order of the shared children differs from the pasted one wins; each
-    /// side's own additions keep their place after their predecessor there.
+    /// side's own additions keep their place after their predecessor there. A
+    /// shared child that the Base does not hold takes its place from the file.
     fn merge_order(
         &mut self,
         parent: &EntityUri,
-        base: Option<&[EntityUri]>,
+        base: Option<BaseOrder>,
         disk: &[EntityUri],
         store: &[EntityUri],
         kept: &HashSet<EntityUri>,
     ) -> Vec<EntityUri> {
+        let (on_disk, in_store): (HashSet<&EntityUri>, HashSet<&EntityUri>) =
+            (disk.iter().collect(), store.iter().collect());
+        let is_new = |id: &EntityUri| base.is_some_and(|base| !base.holds.contains(id));
         let shared = |list: &[EntityUri]| -> Vec<EntityUri> {
             list.iter()
-                .filter(|id| disk.contains(id) && store.contains(id))
+                .filter(|id| on_disk.contains(id) && in_store.contains(id) && !is_new(id))
                 .cloned()
                 .collect()
         };
         let (disk_seq, store_seq) = (shared(disk), shared(store));
         let disk_first = match base {
             Some(base) => {
-                let base_seq: Vec<EntityUri> = base
-                    .iter()
-                    .filter(|id| disk_seq.contains(id))
-                    .cloned()
-                    .collect();
+                let base_seq = shared(base.siblings);
                 let disk_moved = disk_seq != base_seq;
                 if disk_moved && store_seq != base_seq && disk_seq != store_seq {
                     self.decide(format!("children of {parent}: reordered apart"), true)
@@ -14230,19 +14765,21 @@ impl Planner {
         let mut order: Vec<EntityUri> = primary
             .iter()
             .filter(|id| kept.contains(*id))
+            .filter(|id| disk_first || !on_disk.contains(id) || !is_new(id))
             .cloned()
             .collect();
+        let mut placed: HashSet<EntityUri> = order.iter().cloned().collect();
         for (at, id) in other.iter().enumerate() {
-            if !kept.contains(id) || order.contains(id) {
+            if !kept.contains(id) || !placed.insert(id.clone()) {
                 continue;
             }
-            let after = other[..at].iter().rev().find(|p| order.contains(p));
+            let after = other[..at].iter().rev().find(|p| placed.contains(*p));
             let slot = after.map_or(0, |p| order.iter().position(|o| o == p).unwrap() + 1);
             order.insert(slot, id.clone());
         }
         let mut rest: Vec<EntityUri> = kept
             .iter()
-            .filter(|id| !order.contains(*id))
+            .filter(|id| !placed.contains(*id))
             .cloned()
             .collect();
         rest.sort();
@@ -14268,23 +14805,24 @@ fn fields_differ(a: &Block, b: &Block, positional: &[&str]) -> bool {
         || a.source_language != b.source_language
         || a.source_name != b.source_name
         || a.tags != b.tags
-        || a.requires != b.requires
-        || a.advice_suppressed != b.advice_suppressed
-        || a.contributes_to != b.contributes_to
+        || !set_eq(&a.requires, &b.requires)
+        || !set_eq(&a.advice_suppressed, &b.advice_suppressed)
+        || !set_eq(&a.contributes_to, &b.contributes_to)
         || a.collapsed != b.collapsed
         || a.widget_only != b.widget_only
         || props(a) != props(b)
 }
 
-/// Merge the copy `disk` a file adopts with the store's version `store`, both
-/// in file terms, against their common ancestor `base`. Per field (the text
-/// with its marks, each property key, every other field whole), the side that
-/// changed wins; unmarked text both sides changed is 3-way merged, and is a
-/// conflict when it is too large to merge. Without a
-/// known `base`, the two must agree. A field both sides changed apart is a
-/// conflict, and takes the side `on_conflict` names (`Refuse` takes the copy's,
-/// for a result the caller discards). Position (the parent, `positional` keys)
-/// is not merged here: [`AdoptionPlan`] merges the subtree's structure.
+/// Merge a file's version `disk` of a block with the store's version `store`,
+/// both in file terms, against their common ancestor `base`. Per field (the
+/// text with its marks, each property key, every other field whole), the side
+/// that changed wins; unmarked text both sides changed is 3-way merged. A field
+/// whose order has no meaning takes each element either side added or removed.
+/// Without a known `base`, the two must agree. A field both sides changed apart
+/// is a conflict, and takes the side `on_conflict` names (`Refuse` takes the
+/// file's, for a result the caller discards). Position (the parent,
+/// `positional` keys) is not merged here: [`merge_parents`] and
+/// [`Planner::merge_order`] merge it.
 fn merge_adopted(
     base: Option<&Block>,
     disk: &Block,
@@ -14319,6 +14857,20 @@ fn merge_adopted(
                 }
             }
         }
+
+        fn pick_set<T: Eq + std::hash::Hash + Clone>(
+            &mut self,
+            field: &str,
+            base: Option<&[T]>,
+            disk: &[T],
+            store: &[T],
+        ) -> Vec<T> {
+            match base {
+                Some(base) => merge_set(base, disk, store),
+                None if set_eq(disk, store) => disk.to_vec(),
+                None => self.pick(field, None, &disk.to_vec(), &store.to_vec()),
+            }
+        }
     }
     let mut picker = Picker {
         take_store: on_conflict == OnConflict::TakeStore,
@@ -14326,47 +14878,29 @@ fn merge_adopted(
     };
     let mut merged = disk.clone();
 
-    // Marks index into the text, so the two are one field. Only unmarked text
-    // both sides changed is 3-way merged; marked text both sides changed is a
-    // conflict, since the merged text matches neither side's spans.
-    let text = |b: &Block| (b.content.clone(), b.marks.clone());
-    let unmarked =
-        |b: Option<&Block>| b.is_none_or(|b| b.marks.as_ref().is_none_or(|m| m.is_empty()));
-    let outcome = match (base, merger) {
-        (Some(b), Some(merger))
-            if disk.content != b.content
-                && store.content != b.content
-                && disk.content != store.content
-                && unmarked(Some(b))
-                && unmarked(Some(disk))
-                && unmarked(Some(store)) =>
-        {
-            Some(
-                merger
-                    .merge_text(&b.content, &disk.content, &store.content)
-                    .with_context(|| {
-                        format!("3-way merge of the text of adopted block {}", disk.id)
-                    })?,
-            )
+    let (disk_text, store_text) = (marked_text(disk), marked_text(store));
+    let text = match merge_text(
+        base.map(marked_text).as_ref(),
+        &disk_text,
+        &store_text,
+        merger,
+    )
+    .with_context(|| format!("the text of block {}", disk.id))?
+    {
+        MergedText::Disk => disk_text,
+        MergedText::Store => store_text,
+        MergedText::Merged(text) => text.as_str().into(),
+        MergedText::Conflict(field) => {
+            picker.conflicts.push(field.to_string());
+            if picker.take_store {
+                store_text
+            } else {
+                disk_text
+            }
         }
-        _ => None,
     };
-    match outcome {
-        Some(TextMergeOutcome::Merged(content)) => {
-            merged.content = content;
-            merged.marks = None;
-        }
-        Some(TextMergeOutcome::TooLarge) | None => {
-            let (content, marks) = picker.pick(
-                "content",
-                base.map(text).as_ref(),
-                &text(disk),
-                &text(store),
-            );
-            merged.content = content;
-            merged.marks = marks;
-        }
-    }
+    merged.content = text.text;
+    merged.marks = (!text.marks.is_empty()).then_some(text.marks);
     merged.content_type = picker.pick(
         "content_type",
         base.map(|b| &b.content_type),
@@ -14385,22 +14919,28 @@ fn merge_adopted(
         &disk.source_name,
         &store.source_name,
     );
-    merged.tags = picker.pick("tags", base.map(|b| &b.tags), &disk.tags, &store.tags);
-    merged.requires = picker.pick(
+    let tags = |b: &Block| b.tags.iter().cloned().collect::<Vec<String>>();
+    merged.tags = holon_api::types::Tags::from_tag_iter(picker.pick_set(
+        "tags",
+        base.map(tags).as_deref(),
+        &tags(disk),
+        &tags(store),
+    ));
+    merged.requires = picker.pick_set(
         "requires",
-        base.map(|b| &b.requires),
+        base.map(|b| b.requires.as_slice()),
         &disk.requires,
         &store.requires,
     );
-    merged.advice_suppressed = picker.pick(
+    merged.advice_suppressed = picker.pick_set(
         "advice_suppressed",
-        base.map(|b| &b.advice_suppressed),
+        base.map(|b| b.advice_suppressed.as_slice()),
         &disk.advice_suppressed,
         &store.advice_suppressed,
     );
-    merged.contributes_to = picker.pick(
+    merged.contributes_to = picker.pick_set(
         "contributes_to",
-        base.map(|b| &b.contributes_to),
+        base.map(|b| b.contributes_to.as_slice()),
         &disk.contributes_to,
         &store.contributes_to,
     );
@@ -14423,22 +14963,44 @@ fn merge_adopted(
         .chain(store.properties.keys())
         .chain(base.into_iter().flat_map(|b| b.properties.keys()))
         .filter(|k| !positional.contains(&k.as_str()))
-        .cloned()
+        // A task state and its category are one field.
+        .map(|k| {
+            if k == TASK_STATE_CATEGORY {
+                TASK_STATE
+            } else {
+                k
+            }
+        })
+        .map(str::to_string)
         .collect();
     for key in keys {
-        let base_value = base.map(|b| b.properties.get(&key).cloned());
-        let value = picker.pick(
-            &key,
-            base_value.as_ref(),
-            &disk.properties.get(&key).cloned(),
-            &store.properties.get(&key).cloned(),
-        );
-        match value {
-            Some(v) => {
-                merged.properties.insert(key, v);
+        // How the file lays the block out is no content of it.
+        let layout = key.starts_with('_')
+            && base.is_some_and(|b| b.properties.get(&key) != disk.properties.get(&key));
+        if layout {
+            continue;
+        }
+        let values = |b: &Block| -> Vec<Option<Value>> {
+            let mut values = vec![b.properties.get(&key).cloned()];
+            if key == TASK_STATE {
+                values.push(b.properties.get(TASK_STATE_CATEGORY).cloned());
             }
-            None => {
-                merged.properties.remove(&key);
+            values
+        };
+        let picked = picker.pick(
+            &key,
+            base.map(values).as_ref(),
+            &values(disk),
+            &values(store),
+        );
+        for (key, value) in [key.as_str(), TASK_STATE_CATEGORY].into_iter().zip(picked) {
+            match value {
+                Some(value) => {
+                    merged.properties.insert(key.to_string(), value);
+                }
+                None => {
+                    merged.properties.remove(key);
+                }
             }
         }
     }
@@ -15527,6 +16089,21 @@ mod tiered_matcher_tests {
 }
 
 #[cfg(test)]
+mod copies_not_kept_tests {
+    /// The steps that help with two texts of one block help with nothing else,
+    /// so a notice for another cause does not name them.
+    #[test]
+    fn another_cause_gives_no_advice_on_a_block() {
+        let notice = super::CopiesNotKept {
+            path: "Notes.org".into(),
+            reason: anyhow::anyhow!("line 3: no such keyword"),
+        }
+        .to_string();
+        assert_eq!(notice, "Notes.org is not written: line 3: no such keyword");
+    }
+}
+
+#[cfg(test)]
 mod shared_projection_guard_tests {
     use holon_api::EntityUri;
     use holon_api::block::Block;
@@ -15580,7 +16157,7 @@ mod shared_projection_guard_tests {
 }
 
 #[cfg(test)]
-mod three_way_text_tests {
+mod three_way_merge_tests {
     use super::*;
 
     /// Stub merger: records that it was called and returns a sentinel so tests
@@ -15599,6 +16176,62 @@ mod three_way_text_tests {
         fn merge_text(&self, _: &str, _: &str, _: &str) -> Result<TextMergeOutcome> {
             Ok(TextMergeOutcome::TooLarge)
         }
+    }
+
+    struct ConflictMerge;
+    impl ThreeWayTextMerge for ConflictMerge {
+        fn merge_text(&self, _: &str, _: &str, _: &str) -> Result<TextMergeOutcome> {
+            Ok(TextMergeOutcome::Conflict)
+        }
+    }
+
+    fn marked(text: &str, bold: bool) -> MarkedText {
+        marked_text(&text_block(text, bold))
+    }
+
+    fn echo_never_conflicts(
+        base: Option<&MarkedText>,
+        echo: &MarkedText,
+    ) -> std::result::Result<(), proptest::test_runner::TestCaseError> {
+        let mergers: [Option<&dyn ThreeWayTextMerge>; 4] = [
+            None,
+            Some(&StubMerge),
+            Some(&TooLargeMerge),
+            Some(&ConflictMerge),
+        ];
+        for merger in mergers {
+            let merged = merge_text(base, echo, echo, merger).unwrap();
+            proptest::prop_assert!(
+                matches!(merged, MergedText::Disk | MergedText::Store),
+                "{:?} on both sides over base {:?} gave {:?}",
+                echo,
+                base,
+                merged
+            );
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        /// Both sides with the same text, so a merge has nothing to keep.
+        #[test]
+        fn the_same_text_on_both_sides_is_never_a_conflict(
+            base in proptest::option::of(("[ab ]{0,6}", proptest::bool::ANY)),
+            echo in ("[ab ]{0,6}", proptest::bool::ANY),
+        ) {
+            let base = base.map(|(text, bold)| marked(&text, bold));
+            echo_never_conflicts(base.as_ref(), &marked(&echo.0, echo.1))?;
+        }
+    }
+
+    /// Both sides replace the same word the same way.
+    #[test]
+    fn the_same_replacement_on_both_sides_is_never_a_conflict() {
+        echo_never_conflicts(
+            Some(&marked("Headline 0", false)),
+            &marked("Saved 0", false),
+        )
+        .unwrap();
     }
 
     fn text_block(content: &str, bold: bool) -> Block {
@@ -15652,7 +16285,7 @@ mod three_way_text_tests {
             OnConflict::Refuse,
         )
         .unwrap();
-        assert_eq!(conflicts, vec!["content".to_string()]);
+        assert_eq!(conflicts, vec!["text with its formatting".to_string()]);
 
         let (merged, conflicts) = merge_adopted(
             Some(&base),
@@ -15683,35 +16316,379 @@ mod three_way_text_tests {
             OnConflict::Refuse,
         )
         .unwrap();
-        assert_eq!(conflicts, vec!["content".to_string()]);
+        assert_eq!(
+            conflicts,
+            vec!["text (the two edits are too large to merge)".to_string()]
+        );
         assert_eq!(merged.content, "Xabc");
     }
 
+    /// A task state with its category, and each property key, is one field; a
+    /// key one side removed is a change of it. Each version of each field that
+    /// three versions can hold.
     #[test]
-    fn both_changed_triggers_merge() {
-        // base "abc", disk "Xabc", store "abcY" — a true concurrent edit.
-        assert_eq!(
-            three_way_text_content("abc", "Xabc", "abcY", &StubMerge).unwrap(),
-            Some(TextMergeOutcome::Merged("MERGED(abc|Xabc|abcY)".into()))
-        );
+    fn a_field_both_sides_changed_apart_is_named_and_the_others_merge() {
+        let task = |n: usize| {
+            let mut block = text_block("abc", false);
+            if n > 0 {
+                let state = ["TODO", "DONE"][n - 1];
+                let category = ["todo", "done"][n - 1];
+                for (key, value) in [(TASK_STATE, state), (TASK_STATE_CATEGORY, category)] {
+                    block
+                        .properties
+                        .insert(key.to_string(), Value::String(value.to_string()));
+                }
+            }
+            block
+        };
+        let owner = |mut block: Block, n: usize| {
+            if n > 0 {
+                block
+                    .properties
+                    .insert("owner".to_string(), Value::String(n.to_string()));
+            }
+            block
+        };
+        for n in 0..729usize {
+            let d: Vec<usize> = (0..6).map(|i| n / 3usize.pow(i) % 3).collect();
+            let (base, disk, store) = (
+                owner(task(d[0]), d[3]),
+                owner(task(d[1]), d[4]),
+                owner(task(d[2]), d[5]),
+            );
+            let (merged, conflicts) =
+                merge_adopted(Some(&base), &disk, &store, &[], None, OnConflict::TakeStore)
+                    .unwrap();
+            let pick = |b: usize, f: usize, s: usize| if s == b { f } else { s };
+            let expected = owner(task(pick(d[0], d[1], d[2])), pick(d[3], d[4], d[5]));
+            assert_eq!(merged.properties, expected.properties);
+            let apart = |b: usize, f: usize, s: usize| f != b && s != b && f != s;
+            let mut named = Vec::new();
+            if apart(d[3], d[4], d[5]) {
+                named.push("owner".to_string());
+            }
+            if apart(d[0], d[1], d[2]) {
+                named.push(TASK_STATE.to_string());
+            }
+            assert_eq!(conflicts, named);
+        }
     }
 
+    /// Every way three versions can agree or differ, text and marks: the side
+    /// that changed wins, and only two different changes without marks reach
+    /// the merger.
     #[test]
-    fn only_disk_changed_passes_theirs_through() {
-        // store never touched this block (mine == base): disk wins, no merge.
-        assert_eq!(
-            three_way_text_content("abc", "Xabc", "abc", &StubMerge).unwrap(),
-            None
-        );
+    fn the_side_that_changed_wins_and_two_changes_merge() {
+        let texts: Vec<MarkedText> = ["abc", "Xabc", "abcY"]
+            .into_iter()
+            .flat_map(|text| [false, true].map(|bold| marked_text(&text_block(text, bold))))
+            .collect();
+        for base in &texts {
+            for file in &texts {
+                for current in &texts {
+                    let got = merge_text(Some(base), file, current, Some(&StubMerge)).unwrap();
+                    let without_merger = merge_text(Some(base), file, current, None).unwrap();
+                    if file == base {
+                        assert_eq!(got, MergedText::Store);
+                    } else if current == base || current == file {
+                        assert_eq!(got, MergedText::Disk);
+                    } else {
+                        let marked = [base, file, current].iter().any(|t| !t.marks.is_empty());
+                        assert_eq!(matches!(got, MergedText::Conflict(_)), marked, "{got:?}");
+                        assert_eq!(matches!(got, MergedText::Merged(_)), !marked, "{got:?}");
+                        assert!(matches!(without_merger, MergedText::Conflict(_)));
+                        continue;
+                    }
+                    assert_eq!(without_merger, got);
+                }
+            }
+        }
     }
 
+    /// Element by element, the side that changed it since the base decides.
+    /// All sets over three elements.
     #[test]
-    fn converged_edits_pass_through() {
-        // both sides independently produced the same text: no real conflict.
+    fn a_merged_set_takes_each_change_of_both_sides() {
+        let set = |mask: u8| -> Vec<u8> { (0..3).filter(|i| mask >> i & 1 == 1).collect() };
+        for (base, disk, store) in
+            (0..8).flat_map(|b| (0..8).flat_map(move |d| (0..8).map(move |s| (b, d, s))))
+        {
+            let mut merged = merge_set(&set(base), &set(disk), &set(store));
+            merged.sort();
+            let expected = (disk ^ base) | (store ^ base);
+            assert_eq!(merged, set(base ^ expected), "{base:b} {disk:b} {store:b}");
+        }
+    }
+
+    /// Every way a file and Holon can arrange three blocks, from every base:
+    /// the result is a tree, and each block is where the only side that moved
+    /// it put it, or the file's move is named.
+    #[test]
+    fn merged_parents_are_a_tree_and_a_lost_move_is_named() {
+        let root = EntityUri::block("page");
+        let ids = ["a", "b", "c"].map(EntityUri::block);
+        let is_tree = |tree: &HashMap<EntityUri, EntityUri>| {
+            tree.keys().all(|id| {
+                std::iter::successors(Some(id), |above| tree.get(*above))
+                    .take(5)
+                    .any(|above| *above == root)
+            })
+        };
+        let places = [&root, &ids[0], &ids[1], &ids[2]];
+        let trees: Vec<HashMap<EntityUri, EntityUri>> = (0..64)
+            .map(|n| {
+                let at = [n % 4, n / 4 % 4, n / 16];
+                ids.iter()
+                    .zip(at)
+                    .map(|(id, at)| (id.clone(), places[at].clone()))
+                    .collect()
+            })
+            .filter(is_tree)
+            .collect();
+        assert_eq!(trees.len(), 16);
+        for (base, disk, store) in trees
+            .iter()
+            .flat_map(|b| trees.iter().map(move |d| (b, d)))
+            .flat_map(|(b, d)| trees.iter().map(move |s| (b, d, s)))
+        {
+            // Document order: a parent before its children.
+            let mut file: Vec<(EntityUri, EntityUri)> = disk.clone().into_iter().collect();
+            file.sort_by_key(|(id, _)| {
+                std::iter::successors(Some(id), |above| disk.get(*above)).count()
+            });
+            let (merged, overruled) = merge_parents(&file, base, store, &HashSet::new(), |_| false);
+            assert!(is_tree(&merged), "{base:?} {disk:?} {store:?}: {merged:?}");
+            for id in &ids {
+                let (b, d, s, m) = (&base[id], &disk[id], &store[id], &merged[id]);
+                if overruled.contains(id) {
+                    assert!(m == s && d != b && d != s);
+                    continue;
+                }
+                assert_eq!(m, if d == b { s } else { d });
+                assert!(d == b || s == b || d == s);
+            }
+        }
+    }
+
+    /// Against the definition: a block moved when some longest common order of
+    /// the two sibling lists leaves it out. All orders of up to six siblings.
+    #[test]
+    fn moved_siblings_are_those_a_longest_common_order_leaves_out() {
+        fn orders(n: usize) -> Vec<Vec<usize>> {
+            if n == 0 {
+                return vec![Vec::new()];
+            }
+            orders(n - 1)
+                .into_iter()
+                .flat_map(|rest| {
+                    (0..n).map(move |at| {
+                        let mut order = rest.clone();
+                        order.insert(at, n - 1);
+                        order
+                    })
+                })
+                .collect()
+        }
+        let uri = |i: &usize| EntityUri::block(&format!("s{i}"));
+        for n in 0..=6 {
+            let base: Vec<EntityUri> = (0..n).map(|i| uri(&i)).collect();
+            for now in orders(n) {
+                let in_order: Vec<Vec<usize>> = (0..1usize << n)
+                    .map(|mask| now.iter().copied().filter(|i| mask >> i & 1 == 1).collect())
+                    .filter(|run: &Vec<usize>| run.is_sorted())
+                    .collect();
+                let longest = in_order.iter().map(Vec::len).max().unwrap();
+                let expected: HashSet<EntityUri> = (0..n)
+                    .filter(|i| {
+                        in_order
+                            .iter()
+                            .any(|run| run.len() == longest && !run.contains(i))
+                    })
+                    .map(|i| uri(&i))
+                    .collect();
+                let now: Vec<EntityUri> = now.iter().map(uri).collect();
+                assert_eq!(moved_siblings(&base, &now), expected, "{now:?}");
+            }
+        }
+    }
+
+    /// One sibling list in three versions. `holds` is each block the Base has,
+    /// `None` for no Base at all.
+    #[derive(Clone, Debug)]
+    struct Siblings {
+        base: Option<(Vec<EntityUri>, HashSet<EntityUri>)>,
+        file: Vec<EntityUri>,
+        store: Vec<EntityUri>,
+        on_conflict: OnConflict,
+    }
+
+    /// `order` is the result that the fixed cases state; the rest holds for
+    /// every draw.
+    fn check_merged_order(case: &Siblings, order: Option<&[EntityUri]>) {
+        let Siblings { file, store, .. } = case;
+        let kept: HashSet<EntityUri> = file.iter().chain(store).cloned().collect();
+        let base = case
+            .base
+            .as_ref()
+            .map(|(siblings, holds)| BaseOrder { siblings, holds });
+        let mut planner = Planner {
+            on_conflict: case.on_conflict,
+            conflicts: Vec::new(),
+        };
+        let parent = EntityUri::block("parent");
+        let merged = planner.merge_order(&parent, base, file, store, &kept);
+
+        assert_eq!(merged.len(), kept.len(), "{case:?} gives {merged:?}");
         assert_eq!(
-            three_way_text_content("abc", "abZ", "abZ", &StubMerge).unwrap(),
-            None
+            merged.iter().cloned().collect::<HashSet<_>>(),
+            kept,
+            "{case:?} gives {merged:?}"
         );
+        let held = |id: &EntityUri| base.is_none_or(|base| base.holds.contains(id));
+        let shared = |list: &[EntityUri]| -> Vec<EntityUri> {
+            list.iter()
+                .filter(|id| file.contains(id) && store.contains(id) && held(id))
+                .cloned()
+                .collect()
+        };
+        let (in_file, in_store) = (shared(file), shared(store));
+        let before = base.map_or_else(|| in_store.clone(), |base| shared(base.siblings));
+        let apart = match base {
+            Some(_) => in_file != before && in_store != before && in_file != in_store,
+            None => in_file != in_store,
+        };
+        assert_eq!(planner.conflicts.len(), usize::from(apart), "{case:?}");
+        let file_wins = if apart {
+            case.on_conflict != OnConflict::TakeStore
+        } else {
+            in_file != before
+        };
+        let wins = if file_wins { &in_file } else { &in_store };
+        assert_eq!(&shared(&merged), wins, "{case:?} gives {merged:?}");
+
+        for (at, id) in file.iter().enumerate().filter(|(_, id)| !held(id)) {
+            let place = merged.iter().position(|m| m == id).unwrap();
+            let above = merged[..place].iter().rev().find(|m| file.contains(m));
+            assert_eq!(
+                above,
+                at.checked_sub(1).map(|at| &file[at]),
+                "{case:?} puts {id} at another place than the file: {merged:?}"
+            );
+        }
+        if let Some(base) = base {
+            let named = base.moved_in_file(file, store);
+            assert!(named.iter().all(held), "{case:?} names {named:?}");
+            assert!(
+                !apart || named.iter().any(|id| file.contains(id)),
+                "{case:?} names nothing"
+            );
+        }
+        if let Some(order) = order {
+            assert_eq!(merged, order, "{case:?}");
+        }
+    }
+
+    fn siblings_strategy() -> impl proptest::strategy::Strategy<Value = Siblings> {
+        use proptest::prelude::*;
+        let ids = |kind: &'static str, most: usize| {
+            (0..=most).prop_map(move |n| -> Vec<EntityUri> {
+                (0..n)
+                    .map(|i| EntityUri::block(&format!("{kind}{i}")))
+                    .collect()
+            })
+        };
+        // One side: the Base order or a shuffled one, then each other block at
+        // a drawn place.
+        let side = |base: Vec<EntityUri>, others: Vec<EntityUri>| {
+            let shuffled = Just(base.clone()).prop_shuffle();
+            let places = proptest::collection::vec(any::<prop::sample::Index>(), others.len());
+            (any::<bool>(), shuffled, places).prop_map(move |(moved, shuffled, places)| {
+                let mut side = if moved { shuffled } else { base.clone() };
+                for (other, place) in others.iter().zip(places) {
+                    side.insert(place.index(side.len() + 1), other.clone());
+                }
+                side
+            })
+        };
+        (
+            ids("base", 4),
+            ids("from-another-parent", 2),
+            ids("new", 2),
+            ids("file-only", 2),
+            ids("store-only", 2),
+            0..4u8,
+            prop::sample::select(vec![
+                OnConflict::Refuse,
+                OnConflict::TakeDisk,
+                OnConflict::TakeStore,
+            ]),
+        )
+            .prop_flat_map(
+                move |(known, adopted, new, file_only, store_only, kind, on_conflict)| {
+                    let holds: HashSet<EntityUri> = known.iter().chain(&adopted).cloned().collect();
+                    let base = match kind {
+                        0 => None,
+                        1 => Some((Vec::new(), holds)),
+                        _ => Some((known.clone(), holds)),
+                    };
+                    let both: Vec<EntityUri> = adopted.into_iter().chain(new).collect();
+                    (
+                        side(known.clone(), [both.clone(), file_only].concat()),
+                        side(known, [both, store_only].concat()),
+                    )
+                        .prop_map(move |(file, store)| Siblings {
+                            base: base.clone(),
+                            file,
+                            store,
+                            on_conflict,
+                        })
+                },
+            )
+    }
+
+    /// A block that the Base holds nowhere takes its place from the file and is
+    /// never the reason of a conflict; the order of all others follows the side
+    /// that changed it.
+    #[test]
+    fn a_new_block_takes_its_place_from_the_file() {
+        let list = |names: &str| -> Vec<EntityUri> {
+            names.split_whitespace().map(EntityUri::block).collect()
+        };
+        let held = |siblings: &str, elsewhere: &str| {
+            let holds = list(siblings).into_iter().chain(list(elsewhere)).collect();
+            Some((list(siblings), holds))
+        };
+        for (base, file, store, merged) in [
+            // The tree appends a block that it creates.
+            (
+                held("b c y z", ""),
+                "b c y new z",
+                "b c y z new",
+                "b c y new z",
+            ),
+            (
+                held("b c y z", ""),
+                "b c y new z",
+                "c b y z new",
+                "c b y new z",
+            ),
+            // Both sides moved `x` here from another parent, to two places.
+            (held("b c", "x"), "x b new c", "b c x new", "b new c x"),
+        ] {
+            let case = Siblings {
+                base,
+                file: list(file),
+                store: list(store),
+                on_conflict: OnConflict::TakeStore,
+            };
+            check_merged_order(&case, Some(&list(merged)));
+        }
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(4000))
+            .run(&siblings_strategy(), |case| {
+                check_merged_order(&case, None);
+                Ok(())
+            })
+            .unwrap();
     }
 }
 #[cfg(test)]

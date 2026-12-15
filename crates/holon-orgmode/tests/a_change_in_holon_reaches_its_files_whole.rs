@@ -1,0 +1,1165 @@
+//! Holon writes no sibling order that nobody made, at no moment of a change,
+//! and a line the user deletes on disk stays deleted whatever Holon changes
+//! around it.
+//!
+//! The block store feeds the production write-back: the feed, its supervised
+//! `home_by` stream, the forwarder and the file loop are the ones a session
+//! runs, on a runtime with several threads.
+//!
+//! @pbt kind harness
+//! @pbt covers writeback-whole-bursts — every file the write-back writes holds
+//! sibling orders the store had
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fluxdi::Injector;
+use fluxdi::Provider;
+use fluxdi::Shared;
+use holon_api::EntityUri;
+use holon_api::StorageEntity;
+use holon_api::Value;
+use holon_api::block::Block;
+use holon_api::lifecycle::SessionShutdown;
+use holon_api::live_data::BlockFeed;
+use holon_api::live_data::LiveData;
+use holon_api::live_data::supervision::MAX_RESTARTS_IN_WINDOW;
+use holon_api::streaming::Batch;
+use holon_api::streaming::BatchMetadata;
+use holon_api::streaming::BatchWithMetadata;
+use holon_api::streaming::Change;
+use holon_api::streaming::ChangeOrigin;
+use holon_core::block_ordering::BlockOrdering;
+use holon_core::traits::Result as OrderingResult;
+use holon_filesystem::BlockReader;
+use holon_filesystem::DocumentManager;
+use holon_filesystem::FileChange;
+use holon_filesystem::FileChangeKind;
+use holon_filesystem::FileChangeSource;
+use holon_filesystem::RealFileSystem;
+use holon_filesystem::fs_port::FileMeta;
+use holon_filesystem::fs_port::FileStamp;
+use holon_filesystem::fs_port::FileSystem;
+use holon_filesystem::fs_port::ScannedEntries;
+use holon_filesystem::fs_port::SlotBefore;
+use holon_filesystem::fs_port::SlotText;
+use holon_filesystem::fs_port::StampedRead;
+use holon_filesystem::fs_port::WriteBack;
+use holon_orgmode::OrgModeConfig;
+use holon_orgmode::OrgSyncIdleSignal;
+use holon_orgmode::di::FileSyncStarted;
+use holon_orgmode::di::FileWatcherReadySignal;
+use holon_orgmode::di::register_org_file_sync_core;
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
+use tokio::sync::broadcast;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::SubscriberExt as _;
+
+use crate::writeback_compare_and_rename::World;
+
+/// One sibling group: its parent and its lines from first to last. A page
+/// below another page is a file of its own, so it is no line.
+type Group = (EntityUri, Vec<EntityUri>);
+
+/// What happens at one read that the write-back's stream makes from the store.
+#[derive(Debug, Clone)]
+enum ReadFault {
+    Fails,
+    /// The user changes something between this read and the one before it.
+    Edit(Edit),
+}
+
+/// A block store whose every change goes to the feed as one row, as the store
+/// of a session does.
+#[derive(Clone)]
+struct FedStore {
+    world: World,
+    rows: Arc<Mutex<Vec<Block>>>,
+    batches: futures::channel::mpsc::UnboundedSender<BatchWithMetadata<Change<StorageEntity>>>,
+    sent: Arc<AtomicU64>,
+    /// Every order each group had.
+    had: Arc<Mutex<HashSet<Group>>>,
+    /// The reads left before the fault.
+    fault: Arc<Mutex<Option<(usize, ReadFault)>>>,
+    /// The blocks Holon changed since the last settle, with everything above
+    /// them.
+    touched: Arc<Mutex<HashSet<EntityUri>>>,
+    /// The blocks whose rows the feed may not have delivered.
+    under_way: Arc<Mutex<HashSet<EntityUri>>>,
+    /// Held while one edit reads the store and changes it.
+    turn: Arc<Mutex<()>>,
+}
+
+fn groups(blocks: &[Block]) -> impl Iterator<Item = Group> + '_ {
+    blocks.iter().map(|parent| {
+        let lines = blocks
+            .iter()
+            .filter(|b| b.parent_id == parent.id && !b.is_page())
+            .map(|b| b.id.clone())
+            .collect();
+        (parent.id.clone(), lines)
+    })
+}
+
+impl FedStore {
+    /// Change the store and give the row of the block `id` for the feed.
+    fn change(
+        &self,
+        id: &EntityUri,
+        change: impl FnOnce(&mut Vec<Block>),
+    ) -> Change<StorageEntity> {
+        let mut blocks = self.world.store.lock().unwrap();
+        change(&mut blocks);
+        self.had.lock().unwrap().extend(groups(&blocks));
+        self.under_way.lock().unwrap().insert(id.clone());
+        match blocks.iter().find(|b| b.id == *id) {
+            Some(block) => Change::Updated {
+                id: id.to_string(),
+                data: self.row(block),
+                origin: origin(),
+            },
+            None => Change::Deleted {
+                id: id.to_string(),
+                origin: origin(),
+            },
+        }
+    }
+
+    fn row(&self, block: &Block) -> StorageEntity {
+        let mut rows = self.rows.lock().unwrap();
+        rows.push(block.clone());
+        StorageEntity::from([("row".into(), Value::Integer(rows.len() as i64 - 1))])
+    }
+
+    /// Where a block stands among the parents of [`Edit::Add`].
+    fn index_of(&self, id: &EntityUri) -> usize {
+        self.blocks().iter().filter(|b| b.id < *id).count()
+    }
+
+    fn lines_of_other(&self) -> usize {
+        let blocks = self.blocks();
+        blocks
+            .iter()
+            .filter(|b| b.parent_id == page("Other"))
+            .count()
+    }
+
+    fn deliver(&self, items: Vec<Change<StorageEntity>>) {
+        let seq = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        self.batches
+            .unbounded_send(BatchWithMetadata {
+                inner: Batch { items },
+                metadata: BatchMetadata {
+                    relation_name: "block".to_string(),
+                    trace_context: None,
+                    linked_contexts: Vec::new(),
+                    sync_token: None,
+                    seq,
+                    degraded: None,
+                },
+            })
+            .expect("the feed is subscribed");
+    }
+
+    fn touch(&self, blocks: &[Block], id: &EntityUri) {
+        let mut touched = self.touched.lock().unwrap();
+        let mut at = Some(id.clone());
+        while let Some(id) = at {
+            at = blocks
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.parent_id.clone());
+            touched.insert(id);
+        }
+    }
+
+    fn blocks(&self) -> Vec<Block> {
+        self.world.store.lock().unwrap().clone()
+    }
+
+    /// `edit` in the store, as the rows for the feed. Empty when nothing in the
+    /// store fits it.
+    fn edit(&self, edit: &Edit) -> Vec<Change<StorageEntity>> {
+        let _turn = self.turn.lock().unwrap();
+        let blocks = self.blocks();
+        let nth = |n: usize, fits: &dyn Fn(&Block) -> bool| {
+            let mut fitting: Vec<&Block> = blocks.iter().filter(|b| fits(b)).collect();
+            fitting.sort_by_key(|b| b.id.clone());
+            (!fitting.is_empty()).then(|| fitting[n % fitting.len()].clone())
+        };
+        let seeded = |b: &Block| b.id == page("Notes") || b.id == page("Other");
+        let is_page = |id: &EntityUri| blocks.iter().any(|b| b.id == *id && b.is_page());
+        let place = |blocks: &mut Vec<Block>, block: Block, at: usize| {
+            let slots: Vec<usize> = (0..blocks.len())
+                .filter(|i| blocks[*i].parent_id == block.parent_id)
+                .collect();
+            let slot = match at % (slots.len() + 1) {
+                n if n < slots.len() => slots[n],
+                _ => blocks.len(),
+            };
+            blocks.insert(slot, block);
+        };
+        match edit {
+            Edit::Add { parent, at } => {
+                let parent = nth(*parent, &|_| true).expect("the store holds its pages");
+                self.touch(&blocks, &parent.id);
+                let id = EntityUri::block(&format!("new{}", self.rows.lock().unwrap().len()));
+                let block = Block::new_text(id.clone(), parent.id, id.id());
+                vec![self.change(&id, |blocks| place(blocks, block, *at))]
+            }
+            Edit::Move { block, to, at } => {
+                let Some(block) = nth(*block, &|b| !seeded(b)) else {
+                    return Vec::new();
+                };
+                let below = below(&blocks, &block.id);
+                // No page lives below a line.
+                let fits = |b: &Block| !below.contains(&b.id) && (b.is_page() || !block.is_page());
+                let to = nth(*to, &fits).expect("a seeded page fits every block");
+                for moved in &blocks {
+                    self.touch(&blocks, &moved.id);
+                }
+                let id = block.id.clone();
+                vec![self.change(&id, |blocks| {
+                    blocks.retain(|b| b.id != id);
+                    let mut block = block;
+                    block.parent_id = to.id;
+                    place(blocks, block, *at);
+                })]
+            }
+            Edit::Delete { line } => {
+                let leaf = |b: &Block| !seeded(b) && blocks.iter().all(|c| c.parent_id != b.id);
+                let Some(gone) = nth(*line, &leaf) else {
+                    return Vec::new();
+                };
+                // The stream ends on a row of a block the store no longer has,
+                // and again at once until the feed delivers the deletion: its
+                // supervisor gives up.
+                if self.under_way.lock().unwrap().contains(&gone.id) {
+                    return Vec::new();
+                }
+                self.touch(&blocks, &gone.parent_id);
+                vec![self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id))]
+            }
+            Edit::TogglePage { block } => {
+                let fits = |b: &Block| {
+                    !seeded(b)
+                        && is_page(&b.parent_id)
+                        && blocks.iter().all(|c| c.parent_id != b.id || !c.is_page())
+                };
+                let Some(toggled) = nth(*block, &fits) else {
+                    return Vec::new();
+                };
+                for moved in &blocks {
+                    self.touch(&blocks, &moved.id);
+                }
+                vec![self.change(&toggled.id, |blocks| {
+                    let held = blocks.iter_mut().find(|b| b.id == toggled.id).unwrap();
+                    held.set_page(!toggled.is_page());
+                })]
+            }
+        }
+    }
+
+    /// One read of the write-back's stream, or of the file loop.
+    fn read(&self) -> anyhow::Result<()> {
+        let due = {
+            let mut fault = self.fault.lock().unwrap();
+            match fault.take() {
+                Some((0, due)) => Some(due),
+                Some((left, due)) => {
+                    *fault = Some((left - 1, due));
+                    None
+                }
+                None => None,
+            }
+        };
+        match due {
+            None => Ok(()),
+            Some(ReadFault::Fails) => Err(anyhow::anyhow!(UNREADABLE)),
+            Some(ReadFault::Edit(edit)) => {
+                let rows = self.edit(&edit);
+                self.deliver(rows);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn origin() -> ChangeOrigin {
+    ChangeOrigin::Local {
+        operation_id: None,
+        trace_id: None,
+    }
+}
+
+/// `root` and everything below it.
+fn below(blocks: &[Block], root: &EntityUri) -> HashSet<EntityUri> {
+    let mut found = HashSet::from([root.clone()]);
+    loop {
+        let before = found.len();
+        found.extend(
+            blocks
+                .iter()
+                .filter(|b| found.contains(&b.parent_id))
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>(),
+        );
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+fn page(title: &str) -> EntityUri {
+    EntityUri::block(&format!("{}-page", title.to_lowercase()))
+}
+
+#[async_trait]
+impl BlockOrdering for FedStore {
+    async fn place(
+        &self,
+        id: &EntityUri,
+        parent: &EntityUri,
+        after: Option<&EntityUri>,
+    ) -> OrderingResult<()> {
+        let row = self.change(id, |blocks| {
+            let slot = blocks.iter().position(|b| b.id == *id).expect("the block");
+            let mut block = blocks.remove(slot);
+            block.parent_id = parent.clone();
+            let slot = after.map_or(0, |after| {
+                blocks
+                    .iter()
+                    .position(|b| b.id == *after)
+                    .expect("the block before")
+                    + 1
+            });
+            blocks.insert(slot, block);
+        });
+        self.deliver(vec![row]);
+        Ok(())
+    }
+    async fn prev_sibling(&self, id: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.world.prev_sibling(id).await
+    }
+    async fn next_sibling(&self, id: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.world.next_sibling(id).await
+    }
+    async fn first_child(&self, parent: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.world.first_child(parent).await
+    }
+    async fn last_child(&self, parent: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.world.last_child(parent).await
+    }
+    async fn children(&self, parent: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
+        self.read()?;
+        self.world.children(parent).await
+    }
+    async fn create_in_tree(
+        &self,
+        parent: &EntityUri,
+        _: Option<&EntityUri>,
+        id: &EntityUri,
+        _: holon_api::BlockContent,
+        _: &HashMap<String, Value>,
+        _: &holon_api::BlockEdges,
+    ) -> OrderingResult<bool> {
+        assert!(
+            self.world.block(id).is_some(),
+            "no file states a block the store does not hold: {id} below {parent}"
+        );
+        Ok(false)
+    }
+    async fn update_in_tree(&self, params: StorageEntity) -> OrderingResult<()> {
+        let id = params_id(&params);
+        self.world.update_in_tree(params).await?;
+        let row = self.change(&id, |_| {});
+        self.deliver(vec![row]);
+        Ok(())
+    }
+    async fn delete_in_tree(&self, params: StorageEntity) -> OrderingResult<()> {
+        let id = params_id(&params);
+        let row = {
+            let _turn = self.turn.lock().unwrap();
+            self.change(&id, |blocks| blocks.retain(|b| b.id != id))
+        };
+        self.deliver(vec![row]);
+        Ok(())
+    }
+}
+
+fn params_id(params: &StorageEntity) -> EntityUri {
+    let id = params.get("id").and_then(Value::as_string).expect("an id");
+    EntityUri::parse(id).expect("a block uri")
+}
+
+#[async_trait]
+impl BlockReader for FedStore {
+    async fn get_blocks(&self, doc_id: &EntityUri) -> anyhow::Result<Vec<Block>> {
+        Ok(lines_of(&self.blocks(), doc_id))
+    }
+    async fn doc_block_topology(
+        &self,
+        doc_id: &EntityUri,
+    ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
+        Ok(lines_of(&self.blocks(), doc_id)
+            .into_iter()
+            .map(|b| (b.id, b.parent_id))
+            .collect())
+    }
+    async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.read()?;
+        self.world.get_block_authoritative(id).await
+    }
+    async fn record_file_hash(&self, _: &EntityUri, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
+        let blocks = self.blocks();
+        Ok(blocks
+            .iter()
+            .filter(|b| b.is_page())
+            .map(|b| (b.id.clone(), lines_of(&blocks, &b.id)))
+            .collect())
+    }
+}
+
+/// The lines of one page in document order, without the pages below it.
+fn lines_of(blocks: &[Block], parent: &EntityUri) -> Vec<Block> {
+    blocks
+        .iter()
+        .filter(|b| b.parent_id == *parent && !b.is_page())
+        .flat_map(|b| std::iter::once(b.clone()).chain(lines_of(blocks, &b.id)))
+        .collect()
+}
+
+#[async_trait]
+impl DocumentManager for FedStore {
+    async fn find_by_parent_and_name(
+        &self,
+        parent_id: &EntityUri,
+        title: &str,
+    ) -> anyhow::Result<Option<Block>> {
+        self.world.find_by_parent_and_name(parent_id, title).await
+    }
+    async fn create(&self, doc: Block) -> anyhow::Result<Block> {
+        panic!("every page is in the store, and the file sync creates {doc:?}");
+    }
+    async fn get_by_id(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.world.get_by_id(id).await
+    }
+    async fn update_metadata(&self, doc: &Block) -> anyhow::Result<()> {
+        let row = self.change(&doc.id, |blocks| {
+            let held = blocks
+                .iter_mut()
+                .find(|b| b.id == doc.id)
+                .expect("the page");
+            *held = doc.clone();
+        });
+        self.deliver(vec![row]);
+        Ok(())
+    }
+}
+
+/// The groups a file states: its page and, for the page and each line, the
+/// lines directly below it.
+fn groups_in(text: &str) -> Vec<Group> {
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut found: Vec<Group> = Vec::new();
+    let mut level = 0;
+    for line in text.lines() {
+        let stars = line.bytes().take_while(|b| *b == b'*').count();
+        if stars > 0 && line[stars..].starts_with(' ') {
+            level = stars;
+        }
+        if let Some(id) = line.strip_prefix(":ID: ").or(line.strip_prefix("#+ID: ")) {
+            let id = EntityUri::block(id.trim());
+            while open.last().is_some_and(|(l, _)| *l >= level) && level > 0 {
+                open.pop();
+            }
+            if let Some((_, parent)) = open.last() {
+                found[*parent].1.push(id.clone());
+            }
+            open.push((level, found.len()));
+            found.push((id, Vec::new()));
+        }
+    }
+    found
+}
+
+/// The disk, which names every group of a written file that the store never
+/// had.
+struct WatchedWrites {
+    inner: RealFileSystem,
+    had: Arc<Mutex<HashSet<Group>>>,
+    invented: Arc<Mutex<Vec<String>>>,
+    writes: AtomicU64,
+    errors: Errors,
+}
+
+impl WatchedWrites {
+    fn check(&self, path: &Path, contents: &[u8]) {
+        if path.extension().is_none_or(|ext| ext != "org") {
+            return;
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let text = std::str::from_utf8(contents).unwrap();
+        let had = self.had.lock().unwrap();
+        for (parent, lines) in self.errors.without_copies(path, text) {
+            if !had.contains(&(parent.clone(), lines.clone())) {
+                let mut orders: Vec<_> = had
+                    .iter()
+                    .filter(|g| g.0 == parent)
+                    .map(|g| names(&g.1))
+                    .collect();
+                orders.sort();
+                self.invented.lock().unwrap().push(format!(
+                    "{} held {} below {}, and the store had {orders:?}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    names(&lines),
+                    parent.id()
+                ));
+            }
+        }
+    }
+}
+
+fn names(ids: &[EntityUri]) -> String {
+    format!(
+        "[{}]",
+        ids.iter().map(|id| id.id()).collect::<Vec<_>>().join(" ")
+    )
+}
+
+#[async_trait]
+impl FileSystem for WatchedWrites {
+    async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        self.inner.read_to_string(path).await
+    }
+    async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.inner.read(path).await
+    }
+    async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+        self.inner.read_stamped(path).await
+    }
+    async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        self.check(path, contents);
+        self.inner.write(path, contents).await
+    }
+    async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        self.check(path, contents);
+        self.inner.write_new(path, contents).await
+    }
+    async fn write_swapping(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        slot: SlotBefore,
+    ) -> std::io::Result<Option<String>> {
+        self.check(path, contents);
+        self.inner.write_swapping(path, contents, slot).await
+    }
+    async fn write_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &FileStamp,
+        contents: &[u8],
+    ) -> std::io::Result<WriteBack> {
+        self.check(path, contents);
+        self.inner
+            .write_if_unchanged(path, expected, contents)
+            .await
+    }
+    async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.remove(path).await
+    }
+    async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename(from, to).await
+    }
+    async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.create_dir_all(path).await
+    }
+    async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
+        self.inner.scan_directory(root).await
+    }
+    async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        self.inner.metadata(path).await
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+        self.inner.read_own_file(path).await
+    }
+    async fn read_exchange_slot(
+        &self,
+        page: &Path,
+        recorded: Option<u64>,
+    ) -> std::io::Result<Option<SlotText>> {
+        self.inner.read_exchange_slot(page, recorded).await
+    }
+    fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        self.inner.list_dir(dir)
+    }
+    fn entry_at(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<holon_filesystem::state_dir::EntryKind>> {
+        self.inner.entry_at(path)
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.create_dir(path)
+    }
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.inner.canonicalize(path)
+    }
+}
+
+/// A watcher that reports the saves the test names.
+struct NamedSaves {
+    tx: broadcast::Sender<FileChange>,
+    seq: AtomicU64,
+}
+
+impl FileChangeSource for NamedSaves {
+    fn subscribe(&self) -> broadcast::Receiver<FileChange> {
+        self.tx.subscribe()
+    }
+    fn arm(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A change in Holon. Each index picks among what fits it, modulo their
+/// number.
+#[derive(Debug, Clone)]
+enum Edit {
+    Add { parent: usize, at: usize },
+    Move { block: usize, to: usize, at: usize },
+    Delete { line: usize },
+    TogglePage { block: usize },
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// One action of the user. `split` gives each edit a delivery of its own.
+    /// `before` lines at the end of the page Other come first: the runtime
+    /// parks a task after 128 messages, so they decide at which edit the
+    /// forwarder of one large delivery stops.
+    Holon {
+        before: usize,
+        edits: Vec<Edit>,
+        split: bool,
+        fault: Option<(usize, ReadFault)>,
+    },
+    /// The user deletes a line of a file, at once or after Holon wrote a file.
+    Disk {
+        line: usize,
+        waits: bool,
+    },
+    Settle,
+}
+
+struct Vault {
+    root: tempfile::TempDir,
+    store: FedStore,
+    fs: Arc<WatchedWrites>,
+    saves: Arc<NamedSaves>,
+    idle: Arc<OrgSyncIdleSignal>,
+    shutdown: Arc<SessionShutdown>,
+    errors: Errors,
+    _injector: Injector,
+}
+
+impl Vault {
+    async fn boot(errors: &Errors) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let world = World::default();
+        for (title, lines) in [
+            ("Notes", ["a", "b", "c", "d"].as_slice()),
+            ("Other", &["e", "f"]),
+        ] {
+            let mut block = Block::new_text(page(title), EntityUri::no_parent(), title);
+            block.set_page(true);
+            let mut text = format!(
+                ":PROPERTIES:\n:ID: {}\n:END:\n#+TITLE: {title}\n",
+                block.id.id()
+            );
+            let mut blocks = world.store.lock().unwrap();
+            blocks.push(block);
+            for line in lines {
+                blocks.push(Block::new_text(EntityUri::block(line), page(title), *line));
+                text += &format!("* {line}\n:PROPERTIES:\n:ID: {line}\n:END:\n");
+            }
+            std::fs::write(root.path().join(format!("{title}.org")), text).unwrap();
+        }
+
+        let (batches, deliveries) = futures::channel::mpsc::unbounded();
+        let store = FedStore {
+            world,
+            rows: Arc::default(),
+            batches,
+            sent: Arc::default(),
+            had: Arc::default(),
+            fault: Arc::default(),
+            touched: Arc::default(),
+            under_way: Arc::default(),
+            turn: Arc::default(),
+        };
+        let blocks = store.blocks();
+        store.had.lock().unwrap().extend(groups(&blocks));
+        let rows = store.rows.clone();
+        let parse = move |row: &StorageEntity| {
+            let n = row
+                .get("row")
+                .and_then(Value::as_i64)
+                .expect("a row number");
+            Ok(rows.lock().unwrap()[n as usize].clone())
+        };
+        let id_of = parse.clone();
+        let feed = LiveData::new(
+            blocks.iter().map(|b| store.row(b)).collect(),
+            move |row| id_of(row).map(|b: Block| b.id.to_string()),
+            parse,
+        );
+        feed.subscribe("block", deliveries);
+
+        let fs = Arc::new(WatchedWrites {
+            inner: RealFileSystem,
+            had: store.had.clone(),
+            invented: Arc::default(),
+            writes: AtomicU64::new(0),
+            errors: errors.clone(),
+        });
+        let saves = Arc::new(NamedSaves {
+            tx: broadcast::channel(64).0,
+            seq: AtomicU64::new(0),
+        });
+        let injector = Injector::root();
+        let config = OrgModeConfig::new(root.path().to_path_buf());
+        injector.provide::<OrgModeConfig>(Provider::root(move |_| Shared::new(config.clone())));
+        let s = store.clone();
+        injector.provide::<dyn BlockReader>(Provider::root(move |_| Arc::new(s.clone()) as _));
+        let s = store.clone();
+        injector.provide::<dyn DocumentManager>(Provider::root(move |_| Arc::new(s.clone()) as _));
+        let s = store.clone();
+        injector.provide::<dyn BlockOrdering>(Provider::root(move |_| Arc::new(s.clone()) as _));
+        let bound = fs.clone();
+        injector.provide::<dyn FileSystem>(Provider::root(move |_| bound.clone() as _));
+        let bound = saves.clone();
+        injector.provide::<dyn FileChangeSource>(Provider::root(move |_| bound.clone() as _));
+        injector.provide::<BlockFeed>(Provider::root(move |_| {
+            Shared::new(BlockFeed(feed.clone()))
+        }));
+        injector.provide::<holon_api::InjectedClock>(Provider::root(|_| {
+            Shared::new(holon_api::InjectedClock(Arc::new(holon_api::SystemClock)))
+        }));
+        injector
+            .provide::<SessionShutdown>(Provider::root(|_| Shared::new(SessionShutdown::new())));
+        register_org_file_sync_core(&injector).expect("the file sync registers");
+        injector.resolve_async::<FileSyncStarted>().await;
+        let mut ready = (*injector.resolve::<FileWatcherReadySignal>())
+            .clone()
+            .into_receiver();
+        let started = ready.wait_for(Option::is_some).await.unwrap().clone();
+        assert_eq!(started, Some(Ok(())), "the boot scan");
+        let vault = Self {
+            root,
+            store,
+            fs,
+            saves,
+            idle: injector.resolve::<OrgSyncIdleSignal>(),
+            shutdown: injector.resolve::<SessionShutdown>(),
+            errors: errors.clone(),
+            _injector: injector,
+        };
+        vault.settle().await;
+        vault
+    }
+
+    /// Wait until the write-back has written every change of the store and
+    /// read every save of the user.
+    async fn settle(&self) {
+        let settled = async {
+            let mut quiet = 0;
+            while quiet < 2 {
+                let sent = self.store.sent.load(Ordering::SeqCst);
+                let saved = self.saves.seq.load(Ordering::SeqCst);
+                let done = self.idle.processed_change_seq() >= saved
+                    && self.idle.writeback_feed().applied() >= sent
+                    && self.idle.writeback_unsettled().is_empty();
+                quiet = if done { quiet + 1 } else { 0 };
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(20), settled)
+            .await
+            .is_err()
+        {
+            panic!(
+                "the write-back does not settle: sent {:?}, applied {}, {:?}, {:#?}",
+                self.store.sent,
+                self.idle.writeback_feed().applied(),
+                self.idle.writeback_unsettled(),
+                self.errors.0.lock().unwrap()
+            );
+        }
+    }
+
+    /// Wait until Holon writes a file, or has had the time for it.
+    async fn next_write(&self) {
+        let before = self.fs.writes.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            if self.fs.writes.load(Ordering::SeqCst) > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn files(&self) -> HashMap<EntityUri, PathBuf> {
+        let mut found = HashMap::new();
+        let mut folders = vec![self.root.path().canonicalize().unwrap()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "org") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if let Some((page, _)) = groups_in(&text).first() {
+                        found.insert(page.clone(), path);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Delete one line without lines below it from its file. Gives the line.
+    async fn delete_on_disk(&self, nth: usize) -> Option<EntityUri> {
+        let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
+        for path in self.files().into_values() {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let leaves = groups_in(&text)
+                .into_iter()
+                .skip(1)
+                .filter(|g| g.1.is_empty());
+            lines.extend(leaves.map(|(line, _)| (path.clone(), line)));
+        }
+        lines.sort();
+        if lines.is_empty() {
+            return None;
+        }
+        let (path, line) = lines.swap_remove(nth % lines.len());
+        loop {
+            let read = RealFileSystem.read_stamped(&path).await.ok()?;
+            let text = read.content?;
+            let drawer = format!(":ID: {}\n", line.id());
+            let at = text.find(&drawer)?;
+            let start = text[..at].rfind("\n*").map(|i| i + 1)?;
+            let end = text[at..].find("\n*").map_or(text.len(), |i| at + i + 1);
+            let left = format!("{}{}", &text[..start], &text[end..]);
+            let saved = RealFileSystem
+                .write_if_unchanged(&path, &read.stamp, left.as_bytes())
+                .await
+                .unwrap();
+            if matches!(saved, WriteBack::Written) {
+                let seq = self.saves.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = self.saves.tx.send(FileChange {
+                    path,
+                    kind: FileChangeKind::Modify,
+                    seq,
+                });
+                return Some(line);
+            }
+        }
+    }
+
+    /// The pages whose file does not hold the lines of the store.
+    fn wrong_files(&self) -> Vec<String> {
+        let blocks = self.store.blocks();
+        let files = self.files();
+        let in_store: HashMap<EntityUri, Vec<EntityUri>> = groups(&blocks).collect();
+        let mut wrong = Vec::new();
+        for page in blocks.iter().filter(|b| b.is_page()) {
+            let Some(path) = files.get(&page.id) else {
+                wrong.push(format!("{} has no file", page.id.id()));
+                continue;
+            };
+            let text = std::fs::read_to_string(path).unwrap();
+            for (parent, lines) in self.errors.without_copies(path, &text) {
+                let want = in_store.get(&parent);
+                if want != Some(&lines) {
+                    wrong.push(format!(
+                        "{} holds {} below {}, and the store {:?}",
+                        path.file_name().unwrap().to_string_lossy(),
+                        names(&lines),
+                        parent.id(),
+                        want.map(|w| names(w))
+                    ));
+                }
+            }
+        }
+        wrong
+    }
+}
+
+async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
+    errors.0.lock().unwrap().clear();
+    errors.1.lock().unwrap().clear();
+    let vault = Vault::boot(errors).await;
+    let mut deleted: Vec<EntityUri> = Vec::new();
+    let mut wrong = Vec::new();
+    let mut deaths = 0;
+    for step in steps.iter().chain([&Step::Settle]) {
+        match step {
+            Step::Holon {
+                before,
+                edits,
+                split,
+                fault,
+            } => {
+                // A stream that ends takes with it the deletions and the new
+                // pages of its last burst: a file keeps the deleted line, and
+                // the page gets no file.
+                let fails = matches!(fault, Some((_, ReadFault::Fails)));
+                if fails {
+                    deaths += 1;
+                    if deaths > MAX_RESTARTS_IN_WINDOW {
+                        continue;
+                    }
+                    vault.settle().await;
+                }
+                *vault.store.fault.lock().unwrap() = fault.clone();
+                let other = vault.store.index_of(&page("Other"));
+                let mut rows = Vec::new();
+                for nth in 0..*before {
+                    rows.extend(vault.store.edit(&Edit::Add {
+                        parent: other + nth,
+                        at: vault.store.lines_of_other(),
+                    }));
+                }
+                for edit in edits {
+                    if fails && matches!(edit, Edit::Delete { .. } | Edit::TogglePage { .. }) {
+                        continue;
+                    }
+                    rows.extend(vault.store.edit(edit));
+                    if *split {
+                        vault.store.deliver(std::mem::take(&mut rows));
+                        tokio::task::yield_now().await;
+                    }
+                }
+                if !split {
+                    vault.store.deliver(rows);
+                }
+                if fails {
+                    vault.settle().await;
+                    *vault.store.fault.lock().unwrap() = None;
+                }
+            }
+            Step::Disk { line, waits } => {
+                if *waits {
+                    vault.next_write().await;
+                }
+                deleted.extend(vault.delete_on_disk(*line).await);
+            }
+            Step::Settle => {
+                vault.settle().await;
+                *vault.store.fault.lock().unwrap() = None;
+                vault.store.under_way.lock().unwrap().clear();
+                let touched = std::mem::take(&mut *vault.store.touched.lock().unwrap());
+                wrong.extend(
+                    deleted
+                        .drain(..)
+                        .filter(|line| vault.store.world.block(line).is_some())
+                        .filter(|line| !touched.contains(line))
+                        .map(|line| format!("{} came back", line.id())),
+                );
+                wrong.extend(vault.wrong_files());
+            }
+        }
+    }
+    let invented = vault.fs.invented.lock().unwrap().clone();
+    vault
+        .shutdown
+        .shutdown(Duration::from_secs(10))
+        .await
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+    prop_assert!(
+        invented.is_empty() && wrong.is_empty(),
+        "{} orders that nobody made: {invented:#?}\nat rest: {wrong:#?}\nreported: {:#?}",
+        invented.len(),
+        errors.0.lock().unwrap()
+    );
+    let unknown: Vec<String> = errors
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            [STREAM_DIED, UNREADABLE]
+                .iter()
+                .all(|known| !e.contains(known))
+        })
+        .cloned()
+        .collect();
+    prop_assert!(unknown.is_empty(), "the write-back reports {unknown:#?}");
+    Ok(())
+}
+
+const UNREADABLE: &str = "the store cannot be read";
+const STREAM_DIED: &str = "stream DIED";
+const COPY: &str = "block is in more than one file";
+
+/// Everything the write-back reports as an error, and the copies it reports:
+/// the line, and the file that holds it beside the file of its page.
+#[derive(Clone, Default)]
+struct Errors(
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<HashSet<(String, PathBuf)>>>,
+);
+
+impl Errors {
+    /// What `text` of `path` states without the copies reported for it.
+    fn without_copies(&self, path: &Path, text: &str) -> Vec<Group> {
+        let copies = self.1.lock().unwrap();
+        let copy = |id: &EntityUri| copies.contains(&(id.to_string(), path.to_path_buf()));
+        groups_in(text)
+            .into_iter()
+            .filter(|(parent, _)| !copy(parent))
+            .map(|(parent, lines)| (parent, lines.into_iter().filter(|id| !copy(id)).collect()))
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Errors {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        #[derive(Default)]
+        struct Fields(HashMap<&'static str, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                self.0.insert(field.name(), format!("{value:?}"));
+            }
+        }
+        if *event.metadata().level() > tracing::Level::WARN {
+            return;
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let of = |name| fields.0.get(name).cloned().unwrap_or_default();
+        if *event.metadata().level() == tracing::Level::ERROR {
+            self.0.lock().unwrap().push(format!("{:?}", fields.0));
+        } else if of("message").contains(COPY) {
+            let copy = (of("block_id"), PathBuf::from(of("other_file")));
+            self.1.lock().unwrap().insert(copy);
+        }
+    }
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    let n = || 0usize..12;
+    prop_oneof![
+        3 => (n(), n()).prop_map(|(parent, at)| Edit::Add { parent, at }),
+        3 => (n(), n(), n()).prop_map(|(block, to, at)| Edit::Move { block, to, at }),
+        1 => n().prop_map(|line| Edit::Delete { line }),
+        3 => n().prop_map(|block| Edit::TogglePage { block }),
+    ]
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let fault = prop_oneof![
+        1 => Just(ReadFault::Fails),
+        2 => edit().prop_map(ReadFault::Edit),
+    ];
+    prop_oneof![
+        5 => (
+            prop_oneof![4 => Just(0usize), 1 => 120usize..=128],
+            prop::collection::vec(edit(), 1..=3),
+            any::<bool>(),
+            prop::option::weighted(0.3, (0usize..12, fault)),
+        )
+            .prop_map(|(before, edits, split, fault)| Step::Holon { before, edits, split, fault }),
+        2 => (0usize..12, any::<bool>()).prop_map(|(line, waits)| Step::Disk { line, waits }),
+        1 => Just(Step::Settle),
+    ]
+}
+
+/// The index of the page Notes among the blocks of a new vault.
+const NOTES: usize = 6;
+
+/// Holon adds a line before one of four others, and the user may delete one of
+/// them while the change is on its way to the file: alone, and as the end of a
+/// delivery that the forwarder takes in two parts.
+fn an_added_line_and_a_deleted_one() -> Vec<Vec<Step>> {
+    let deletes = (0..4).flat_map(|line| [false, true].map(|waits| Some((line, waits))));
+    let lines = || std::iter::once(None).chain(deletes.clone());
+    let places = (0..4).flat_map(|at| lines().map(move |line| (at, line)));
+    places
+        .flat_map(|(at, line)| [0, 127].map(|before| (at, line, before)))
+        .map(|(at, line, before)| {
+            let add = Step::Holon {
+                before,
+                edits: vec![Edit::Add {
+                    parent: NOTES + before,
+                    at,
+                }],
+                split: false,
+                fault: None,
+            };
+            let delete = line.map(|(line, waits)| Step::Disk { line, waits });
+            std::iter::once(add).chain(delete).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_written_file_holds_only_orders_the_store_had() {
+    let errors = Errors::default();
+    let subscriber: tracing::Dispatch = tracing_subscriber::registry().with(errors.clone()).into();
+    let _here = tracing::dispatcher::set_default(&subscriber);
+    thread_local!(static GUARD: RefCell<Option<tracing::dispatcher::DefaultGuard>> = const { RefCell::new(None) });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || {
+            GUARD.set(Some(tracing::dispatcher::set_default(&subscriber)));
+        })
+        .build()
+        .unwrap();
+    let failed: Vec<String> = an_added_line_and_a_deleted_one()
+        .iter()
+        .filter_map(|steps| Some((steps, runtime.block_on(run(steps, &errors)).err()?)))
+        .map(|(steps, e)| format!("{steps:?}: {e}"))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} fixed cases: {}",
+        failed.len(),
+        failed.join("\n")
+    );
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(&prop::collection::vec(step(), 1..12), |steps| {
+            runtime.block_on(run(&steps, &errors))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}

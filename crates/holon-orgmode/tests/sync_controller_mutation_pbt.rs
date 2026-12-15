@@ -45,6 +45,7 @@ use holon_orgmode::models::OrgDocumentExt;
 use holon_orgmode::org_renderer::OrgRenderer;
 use holon_orgmode::parser::parse_org_file;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 use tracing::field::Field;
 use tracing::field::Visit;
 use tracing_subscriber::Layer;
@@ -251,32 +252,31 @@ impl InMemoryBlockStore {
         }
     }
 
-    /// Upsert from an org write-seam params map, mirroring SQL UPDATE
-    /// semantics: an edge-field param the controller stripped as unchanged
-    /// (`strip_unchanged_edge_fields`) leaves the existing junction values
-    /// untouched — a wholesale struct replace would silently clear them.
+    /// The stored block, or a new one, with `params` written to it.
+    fn merged(&self, params: &holon_api::StorageEntity) -> Block {
+        let id = params
+            .get("id")
+            .and_then(|v| v.as_string())
+            .expect("an upsert names its block");
+        let existing = self
+            .blocks
+            .read()
+            .unwrap()
+            .values()
+            .flatten()
+            .find(|b| b.id.as_str() == id)
+            .cloned();
+        let mut block = existing.unwrap_or_else(|| Block {
+            // ALLOW(entity_uri_from_raw): params carry full URIs
+            id: EntityUri::from_raw(id),
+            ..Block::default()
+        });
+        write_params(&mut block, params);
+        block
+    }
+
     fn upsert_from_params(&self, params: &holon_api::StorageEntity) {
-        let mut block = block_from_params(params);
-        let existing = {
-            let store = self.blocks.read().unwrap();
-            store
-                .values()
-                .flat_map(|v| v.iter())
-                .find(|b| b.id == block.id)
-                .cloned()
-        };
-        if let Some(existing) = existing {
-            if params.get("tags").is_none() {
-                block.set_tags(existing.tags.clone());
-            }
-            if params.get("requires").is_none() {
-                block.requires = existing.requires.clone();
-            }
-            if params.get("advice_suppressed").is_none() {
-                block.advice_suppressed = existing.advice_suppressed.clone();
-            }
-        }
-        self.apply_upsert(block);
+        self.apply_upsert(self.merged(params));
     }
 }
 
@@ -321,153 +321,78 @@ impl BlockReader for InMemoryBlockStore {
     }
 }
 
-fn block_from_params(params: &holon_api::StorageEntity) -> Block {
-    let get_str = |key: &str| -> String {
-        params
-            .get(key)
-            .and_then(|v| v.as_string())
-            .map(|s| s.to_string())
-            .unwrap_or_default()
-    };
-
-    let id = EntityUri::from_raw(&get_str("id"));
-    let parent_id = EntityUri::from_raw(&get_str("parent_id"));
-    let content = get_str("content");
-    let content_type: ContentType = get_str("content_type").parse().unwrap_or(ContentType::Text);
-
-    let source_language = params
-        .get("source_language")
-        .and_then(|v| v.as_string())
-        .and_then(|s| s.parse().ok());
-    let source_name = params
-        .get("source_name")
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_string());
-
-    let created_at = params
-        .get("created_at")
-        .and_then(|v| v.as_i64())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-    let updated_at = params
-        .get("updated_at")
-        .and_then(|v| v.as_i64())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-
-    let mut block = Block {
-        id,
-        parent_id,
-        content,
-        content_type,
-        source_language,
-        source_name,
-        created_at,
-        updated_at,
-        ..Block::default()
-    };
-
-    if let Some(seq) = params.get("sequence").and_then(|v| v.as_i64()) {
-        block.set_sequence(seq);
-    }
-    if let Some(ts) = params.get("task_state").and_then(|v| v.as_string()) {
-        block.set_task_state(Some(TaskState::from_keyword(ts)));
-    }
-    if let Some(p) = params.get("priority").and_then(|v| v.as_i64()) {
-        if let Ok(priority) = Priority::from_rank(p as i32) {
-            block.set_priority(Some(priority));
-        }
-    }
-    // `build_block_params` emits edge fields as typed `Value::Array` params
-    // (routed to junctions by the SQL provider; the legacy CSV shape is gone).
-    match params.get("tags") {
-        Some(Value::Array(arr)) => {
-            let tags: Vec<String> = arr
+/// Writes `params` to `block` as the production writers do: a named field is
+/// written and every other field stays. `Null` clears a column and
+/// `Value::REMOVED` a property; a property set to `Null` holds a null.
+fn write_params(block: &mut Block, params: &holon_api::StorageEntity) {
+    for (key, value) in params {
+        let text = || {
+            value
+                .as_string()
+                .unwrap_or_else(|| panic!("{key} must be a string, got {value:?}"))
+        };
+        let int = || {
+            value
+                .as_i64()
+                .unwrap_or_else(|| panic!("{key} must be an integer, got {value:?}"))
+        };
+        let flag = || {
+            value
+                .as_bool()
+                .unwrap_or_else(|| panic!("{key} must be a boolean, got {value:?}"))
+        };
+        let list = || -> Vec<String> {
+            let Value::Array(items) = value else {
+                panic!("{key} must be an array, got {value:?}");
+            };
+            items
                 .iter()
-                .map(|v| {
-                    v.as_string()
-                        .map(str::to_string)
-                        .expect("tags array element must be a string")
-                })
-                .collect();
-            block.set_tags(Tags::from(tags));
-        }
-        Some(other) => panic!("tags param must be an Array, got {other:?}"),
-        None => {}
-    }
-    let uri_array = |key: &str| -> Option<Vec<EntityUri>> {
-        match params.get(key) {
-            Some(Value::Array(arr)) => Some(
-                arr.iter()
-                    .map(|v| {
-                        // ALLOW(entity_uri_from_raw): edge params carry full
-                        // URIs
-                        EntityUri::from_raw(
-                            v.as_string().expect("edge array element must be a string"),
-                        )
-                    })
-                    .collect(),
-            ),
-            Some(other) => panic!("{key} param must be an Array, got {other:?}"),
-            None => None,
-        }
-    };
-    if let Some(r) = uri_array("requires") {
-        block.requires = r;
-    }
-    if let Some(a) = uri_array("advice_suppressed") {
-        block.advice_suppressed = a;
-    }
-    if let Some(s) = params.get("scheduled").and_then(|v| v.as_string()) {
-        if let Ok(ts) = Timestamp::parse(s) {
-            block.set_scheduled(Some(ts));
-        }
-    }
-    if let Some(d) = params.get("deadline").and_then(|v| v.as_string()) {
-        if let Ok(ts) = Timestamp::parse(d) {
-            block.set_deadline(Some(ts));
-        }
-    }
-    if let Some(id_val) = params.get("ID").and_then(|v| v.as_string()) {
-        block.set_property("ID", Value::String(id_val.to_string()));
-    }
-    if let Some(args_json) = params.get("source_header_args").and_then(|v| v.as_string()) {
-        if let Ok(args) = serde_json::from_str::<HashMap<String, Value>>(args_json) {
-            block.set_source_header_args(args);
-        }
-    }
-
-    const STANDARD_KEYS: &[&str] = &[
-        "id",
-        "parent_id",
-        "content",
-        "content_type",
-        "source_language",
-        "source_name",
-        "source_header_args",
-        "created_at",
-        "updated_at",
-        "sequence",
-        "task_state",
-        "priority",
-        "tags",
-        "requires",
-        "advice_suppressed",
-        "scheduled",
-        "deadline",
-        "ID",
-        // Positional intent, not a field: prod strips it before the row write
-        // (`update_in_tree` removes POSITION_AFTER_BLOCK_ID_PARAM); it must
-        // never land in `block.properties`.
-        "after_block_id",
-    ];
-    for (k, v) in params {
-        if !STANDARD_KEYS.contains(&k.as_ref()) && !k.starts_with("_routing_") {
-            if let Some(s) = v.as_string() {
-                block.set_property(k.as_ref(), Value::String(s.to_string()));
+                .map(|v| v.as_string().expect("a list holds strings").to_string())
+                .collect()
+        };
+        // ALLOW(entity_uri_from_raw): params carry full URIs
+        let uris = || list().iter().map(|s| EntityUri::from_raw(s)).collect();
+        match key.as_ref() {
+            // The identity, the place and the route are no fields of the block.
+            "id" | "after_block_id" | holon_api::ROUTING_DOC_URI_KEY => {}
+            // ALLOW(entity_uri_from_raw): params carry full URIs
+            "parent_id" => block.parent_id = EntityUri::from_raw(text()),
+            "content" => block.content = text().to_string(),
+            "content_type" => block.content_type = text().parse().expect("a content type"),
+            "source_language" => {
+                block.source_language =
+                    (*value != Value::Null).then(|| text().parse().expect("a source language"))
+            }
+            "source_name" => {
+                block.source_name = (*value != Value::Null).then(|| text().to_string())
+            }
+            "source_header_args" => {
+                block
+                    .properties
+                    .insert("_source_header_args".to_string(), value.clone());
+            }
+            "marks" => {
+                block.marks = match value {
+                    Value::Null => None,
+                    _ => Some(holon_api::marks_from_json(text()).expect("a list of marks")),
+                }
+            }
+            "collapsed" => block.collapsed = flag(),
+            "widget_only" => block.widget_only = flag(),
+            "created_at" => block.created_at = int(),
+            "updated_at" => block.updated_at = int(),
+            "tags" => block.tags = Tags::from(list()),
+            "requires" => block.requires = uris(),
+            "advice_suppressed" => block.advice_suppressed = uris(),
+            "contributes_to" => block.contributes_to = uris(),
+            property if *value == Value::REMOVED => {
+                block.properties.remove(property);
+            }
+            property => {
+                block.properties.insert(property.to_string(), value.clone());
             }
         }
     }
-
-    block
 }
 
 struct MockDocumentManager {
@@ -1637,151 +1562,215 @@ proptest! {
 // PBT: test_sync_file_change_to_blocks
 // ============================================================================
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// One file, one edit of it outside, and what the store holds afterwards.
+#[derive(Debug, Clone)]
+struct FileChange {
+    variant: u8,
+    mutation: TextMutation,
+    path_segments: Vec<String>,
+    inject_id_directive: bool,
+    pre_seed_doc: bool,
+}
+
+fn file_change_strategy() -> impl Strategy<Value = FileChange> {
+    (
+        0..3u8,
+        text_mutation_strategy(),
+        path_chain_strategy(),
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(variant, mutation, path_segments, inject_id_directive, pre_seed_doc)| FileChange {
+                variant,
+                mutation,
+                path_segments,
+                inject_id_directive,
+                pre_seed_doc,
+            },
+        )
+}
+
+fn file_change_reaches_the_store(change: FileChange) -> Result<(), TestCaseError> {
+    let FileChange {
+        variant,
+        mutation,
+        path_segments,
+        inject_id_directive,
+        pre_seed_doc,
+    } = change;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut fixture =
+            TestFixture::new_with(temp_dir.path(), path_segments.clone(), pre_seed_doc);
+        fixture.ensure_parent_dirs().await;
+
+        // Generate + stabilize baseline
+        let raw_blocks = generate_baseline_blocks(&fixture.doc_id, variant);
+        let baseline = stabilize_blocks(&raw_blocks, &fixture.doc_id, &fixture.root_dir);
+        prop_assume!(!baseline.is_empty());
+
+        // Seed store + initialize + write + establish last_projection
+        fixture.seed_blocks(&baseline);
+        fixture
+            .controller
+            .initialize()
+            .await
+            .expect("initialize must succeed");
+
+        // OrgRenderer doesn't emit `#+ID:` at the file head, so we splice it
+        // in when the generator picks `inject_id_directive`. Combined with
+        // `pre_seed_doc == false`, this exercises the on_file_changed
+        // branch that creates a new Page from a bare `#+ID:` — the one
+        // that must honor the directory chain for `parent_id`.
+        let mut initial_org =
+            OrgRenderer::render_entitys(&baseline, &fixture.file_path(), &fixture.doc_id)
+                .expect("org render")
+                .text;
+        if inject_id_directive {
+            initial_org = format!("#+ID: {}\n{}", fixture.doc_id.id(), initial_org);
+        }
+        tokio::fs::write(&fixture.file_path(), &initial_org)
+            .await
+            .unwrap();
+
+        let _ = fixture
+            .controller
+            .on_file_changed(&fixture.file_path())
+            .await
+            .unwrap();
+
+        // After first ingest, every directory segment in the path chain
+        // must exist as a Page block with the expected parent. This holds
+        // regardless of which branch (`Some(Some)`, `Some(None)`, `None`)
+        // the controller took — the directory layout dictates the Page
+        // tree, not the presence of `#+ID:` or a pre-seed.
+        let chain: Vec<&str> = path_segments.iter().map(String::as_str).collect();
+        let mut expected_parent = EntityUri::no_parent();
+        for (depth, seg) in chain.iter().enumerate() {
+            let found = fixture
+                .doc_manager
+                .find_by_parent_and_name(&expected_parent, seg)
+                .await
+                .unwrap();
+            prop_assert!(
+                found.is_some(),
+                "Page chain broken at depth {}: no Page named {:?} under parent {:?} \
+                 (segments={:?}, inject_id_directive={}, pre_seed_doc={})",
+                depth,
+                seg,
+                expected_parent,
+                path_segments,
+                inject_id_directive,
+                pre_seed_doc
+            );
+            let doc = found.unwrap();
+            prop_assert!(
+                doc.is_page(),
+                "doc {:?} at depth {} must carry the Page tag",
+                seg,
+                depth
+            );
+            prop_assert_eq!(
+                &doc.parent_id,
+                &expected_parent,
+                "parent_id mismatch for {:?} at depth {} \
+                 (segments={:?}, inject_id_directive={}, pre_seed_doc={})",
+                seg,
+                depth,
+                path_segments,
+                inject_id_directive,
+                pre_seed_doc
+            );
+            expected_parent = doc.id.clone();
+        }
+
+        // Skip mutation phase if the baseline has no headlines (every
+        // mutation variant in `text_mutation_strategy` targets a headline
+        // via `headlines[idx % headlines.len()]`, which panics on empty).
+        // The page-chain assertions above have already exercised the
+        // ingest path, which is what these new generator dimensions test.
+        if find_headlines(&initial_org).is_empty() {
+            return Ok::<(), TestCaseError>(());
+        }
+
+        let ingested_org = tokio::fs::read_to_string(&fixture.file_path())
+            .await
+            .unwrap();
+
+        // Apply text mutation to org file
+        let mutated_org = match apply_text_mutation(&initial_org, &mutation) {
+            Some(text) => text,
+            None => return Ok::<(), TestCaseError>(()),
+        };
+
+        tokio::fs::write(&fixture.file_path(), &mutated_org)
+            .await
+            .unwrap();
+
+        // on_file_changed → store update (also re-renders + rewrites the file)
+        let _ = fixture
+            .controller
+            .on_file_changed(&fixture.file_path())
+            .await
+            .unwrap();
+
+        // Read back the final file (on_file_changed may have re-rendered it)
+        let final_org = tokio::fs::read_to_string(&fixture.file_path())
+            .await
+            .unwrap();
+        // A whitespace-only file is refused until the user accepts the
+        // removal, so the store keeps what it ingested before.
+        let expected_org = if final_org.trim().is_empty() {
+            &ingested_org
+        } else {
+            &final_org
+        };
+        let expected_parse = parse_org_file(
+            &fixture.file_path(),
+            expected_org,
+            &EntityUri::no_parent(),
+            &fixture.root_dir,
+        )
+        .unwrap();
+
+        // The store should match what the final file on disk parses to.
+        // Read under the RESOLVED leaf doc id (the page-chain walk above
+        // ends with `expected_parent` = leaf): when `pre_seed_doc == false`
+        // and the file carries no `#+ID:`, the controller mints its own
+        // document id — `fixture.doc_id` never appears in the store.
+        let stored = fixture.store.get_all_blocks(expected_parent.as_str());
+        assert_blocks_equivalent(&expected_parse.blocks, &stored, "file_change_to_blocks");
+
+        Ok::<(), TestCaseError>(())
+    })
+}
+
+#[test]
+fn test_sync_file_change_to_blocks() {
+    // Only the tags of a task change: the other fields stay.
+    let static_examples = [FileChange {
+        variant: 1,
+        mutation: TextMutation::AddTag {
+            headline_idx: 1,
+            tag: "a".to_string(),
+        },
+        path_segments: vec!["aA".to_string()],
+        inject_id_directive: true,
+        pre_seed_doc: false,
+    }];
+    for example in static_examples {
+        file_change_reaches_the_store(example.clone())
+            .unwrap_or_else(|e| panic!("static example {example:?}: {e}"));
+    }
+    TestRunner::new(ProptestConfig {
         cases: 100,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    #[test]
-    fn test_sync_file_change_to_blocks(
-        variant in 0..3u8,
-        mutation in text_mutation_strategy(),
-        path_segments in path_chain_strategy(),
-        inject_id_directive in any::<bool>(),
-        pre_seed_doc in any::<bool>(),
-    ) {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let temp_dir = tempfile::tempdir().unwrap();
-            let mut fixture =
-                TestFixture::new_with(temp_dir.path(), path_segments.clone(), pre_seed_doc);
-            fixture.ensure_parent_dirs().await;
-
-            // Generate + stabilize baseline
-            let raw_blocks = generate_baseline_blocks(&fixture.doc_id, variant);
-            let baseline = stabilize_blocks(&raw_blocks, &fixture.doc_id, &fixture.root_dir);
-            prop_assume!(!baseline.is_empty());
-
-            // Seed store + initialize + write + establish last_projection
-            fixture.seed_blocks(&baseline);
-            fixture.controller.initialize().await.expect("initialize must succeed");
-
-            // OrgRenderer doesn't emit `#+ID:` at the file head, so we splice it
-            // in when the generator picks `inject_id_directive`. Combined with
-            // `pre_seed_doc == false`, this exercises the on_file_changed
-            // branch that creates a new Page from a bare `#+ID:` — the one
-            // that must honor the directory chain for `parent_id`.
-            let mut initial_org =
-                OrgRenderer::render_entitys(&baseline, &fixture.file_path(), &fixture.doc_id).expect("org render").text;
-            if inject_id_directive {
-                initial_org = format!("#+ID: {}\n{}", fixture.doc_id.id(), initial_org);
-            }
-            tokio::fs::write(&fixture.file_path(), &initial_org)
-                .await
-                .unwrap();
-
-            let _ = fixture
-                .controller
-                .on_file_changed(&fixture.file_path())
-                .await
-                .unwrap();
-
-            // After first ingest, every directory segment in the path chain
-            // must exist as a Page block with the expected parent. This holds
-            // regardless of which branch (`Some(Some)`, `Some(None)`, `None`)
-            // the controller took — the directory layout dictates the Page
-            // tree, not the presence of `#+ID:` or a pre-seed.
-            let chain: Vec<&str> = path_segments.iter().map(String::as_str).collect();
-            let mut expected_parent = EntityUri::no_parent();
-            for (depth, seg) in chain.iter().enumerate() {
-                let found = fixture
-                    .doc_manager
-                    .find_by_parent_and_name(&expected_parent, seg)
-                    .await
-                    .unwrap();
-                prop_assert!(
-                    found.is_some(),
-                    "Page chain broken at depth {}: no Page named {:?} under parent {:?} \
-                     (segments={:?}, inject_id_directive={}, pre_seed_doc={})",
-                    depth, seg, expected_parent, path_segments, inject_id_directive, pre_seed_doc
-                );
-                let doc = found.unwrap();
-                prop_assert!(
-                    doc.is_page(),
-                    "doc {:?} at depth {} must carry the Page tag",
-                    seg, depth
-                );
-                prop_assert_eq!(
-                    &doc.parent_id, &expected_parent,
-                    "parent_id mismatch for {:?} at depth {} \
-                     (segments={:?}, inject_id_directive={}, pre_seed_doc={})",
-                    seg, depth, path_segments, inject_id_directive, pre_seed_doc
-                );
-                expected_parent = doc.id.clone();
-            }
-
-            // Skip mutation phase if the baseline has no headlines (every
-            // mutation variant in `text_mutation_strategy` targets a headline
-            // via `headlines[idx % headlines.len()]`, which panics on empty).
-            // The page-chain assertions above have already exercised the
-            // ingest path, which is what these new generator dimensions test.
-            if find_headlines(&initial_org).is_empty() {
-                return Ok::<(), TestCaseError>(());
-            }
-
-            let ingested_org = tokio::fs::read_to_string(&fixture.file_path())
-                .await
-                .unwrap();
-
-            // Apply text mutation to org file
-            let mutated_org = match apply_text_mutation(&initial_org, &mutation) {
-                Some(text) => text,
-                None => return Ok::<(), TestCaseError>(()),
-            };
-
-            tokio::fs::write(&fixture.file_path(), &mutated_org)
-                .await
-                .unwrap();
-
-            // on_file_changed → store update (also re-renders + rewrites the file)
-            let _ = fixture
-                .controller
-                .on_file_changed(&fixture.file_path())
-                .await
-                .unwrap();
-
-            // Read back the final file (on_file_changed may have re-rendered it)
-            let final_org = tokio::fs::read_to_string(&fixture.file_path())
-                .await
-                .unwrap();
-            // A whitespace-only file is refused until the user accepts the
-            // removal, so the store keeps what it ingested before.
-            let expected_org = if final_org.trim().is_empty() {
-                &ingested_org
-            } else {
-                &final_org
-            };
-            let expected_parse = parse_org_file(
-                &fixture.file_path(),
-                expected_org,
-                &EntityUri::no_parent(),
-                &fixture.root_dir,
-            )
-            .unwrap();
-
-            // The store should match what the final file on disk parses to.
-            // Read under the RESOLVED leaf doc id (the page-chain walk above
-            // ends with `expected_parent` = leaf): when `pre_seed_doc == false`
-            // and the file carries no `#+ID:`, the controller mints its own
-            // document id — `fixture.doc_id` never appears in the store.
-            let stored = fixture.store.get_all_blocks(expected_parent.as_str());
-            assert_blocks_equivalent(&expected_parse.blocks, &stored, "file_change_to_blocks");
-
-            Ok::<(), TestCaseError>(())
-        })?;
-    }
+    })
+    .run(&file_change_strategy(), file_change_reaches_the_store)
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 // ============================================================================
@@ -2488,7 +2477,7 @@ mod fast_path_loro_presence_tests {
             params: holon_api::StorageEntity,
         ) -> BlockOrderingResult<()> {
             self.bump();
-            let block = block_from_params(&params);
+            let block = self.store.merged(&params);
             {
                 let mut order = self.child_order.lock().unwrap();
                 let siblings = order
@@ -4018,6 +4007,12 @@ mod intermediate_ancestor_writeback_hole {
             }
             fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
             fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
+            fn deleted_block_changed_in_holon(
+                &self,
+                _: &holon_api::EntityUri,
+                _: &std::path::Path,
+            ) {
+            }
             fn companion_page_id_overruled(
                 &self,
                 _: &str,
@@ -4152,6 +4147,12 @@ mod intermediate_ancestor_writeback_hole {
             }
             fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
             fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
+            fn deleted_block_changed_in_holon(
+                &self,
+                _: &holon_api::EntityUri,
+                _: &std::path::Path,
+            ) {
+            }
             fn companion_page_id_overruled(
                 &self,
                 _: &str,
@@ -4309,6 +4310,12 @@ mod intermediate_ancestor_writeback_hole {
             }
             fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
             fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
+            fn deleted_block_changed_in_holon(
+                &self,
+                _: &holon_api::EntityUri,
+                _: &std::path::Path,
+            ) {
+            }
             fn companion_page_id_overruled(
                 &self,
                 _: &str,
@@ -4594,6 +4601,7 @@ impl holon_filesystem::WritebackDisclosure for RefusalLog {
     }
     fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
     fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
+    fn deleted_block_changed_in_holon(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
     fn companion_page_id_overruled(
         &self,
         _: &str,

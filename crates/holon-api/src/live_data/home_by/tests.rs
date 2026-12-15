@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -18,10 +19,22 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     content: u8,
+    stated: Stated,
 }
 
+/// A value of a top block that is no page.
 fn arc(content: u8) -> Arc<Item> {
-    Arc::new(Item { content })
+    Arc::new(Item {
+        content,
+        stated: Stated {
+            parent: None,
+            is_page: false,
+        },
+    })
+}
+
+fn stated(item: &Item) -> Stated {
+    item.stated.clone()
 }
 
 const ROOT: &str = "p0";
@@ -54,6 +67,29 @@ impl Tree {
         t
     }
 
+    /// The value that the feed delivers for `id` as it is now.
+    fn value(&self, id: &str, content: u8) -> Arc<Item> {
+        Arc::new(Item {
+            content,
+            stated: Stated {
+                parent: self.parent[id].clone(),
+                is_page: self.is_page.contains(id),
+            },
+        })
+    }
+
+    /// This tree with the rows of `ids` alone: a sibling list still names a
+    /// child whose parent has no row.
+    fn with_rows(&self, ids: &[String]) -> Self {
+        let mut tree = self.clone();
+        tree.parent.retain(|id, _| ids.contains(id));
+        tree.is_page.retain(|id| ids.contains(id));
+        for siblings in tree.order.values_mut() {
+            siblings.retain(|id| ids.contains(id));
+        }
+        tree
+    }
+
     fn exists(&self, id: &str) -> bool {
         self.parent.contains_key(id)
     }
@@ -69,7 +105,7 @@ impl Tree {
                 None => break,
             }
         }
-        "unresolved".into()
+        NO_DOCUMENT.into()
     }
 
     fn prev_of(&self, id: &str) -> Option<String> {
@@ -99,8 +135,16 @@ impl Tree {
             );
             out.push(n);
         }
-        out.sort();
         out
+    }
+
+    /// Whether `first` stands before `second` in their group; `None` when they
+    /// are not in one group.
+    fn siblings_in_order(&self, first: &str, second: &str) -> Option<bool> {
+        self.order.values().find_map(|group| {
+            let at = |id| group.iter().position(|member| member == id);
+            Some(at(first)? < at(second)?)
+        })
     }
 
     fn is_descendant_of(&self, id: &str, ancestor: &str) -> bool {
@@ -178,6 +222,9 @@ impl Tree {
             }
             out.entry(doc).or_default().push(id);
         }
+        if let Some(blocks) = out.get_mut(NO_DOCUMENT) {
+            blocks.sort();
+        }
         out
     }
 }
@@ -188,7 +235,6 @@ struct Calls {
     children: std::sync::atomic::AtomicU64,
     subtree: std::sync::atomic::AtomicU64,
     batch: std::sync::atomic::AtomicU64,
-    prev_sibling: std::sync::atomic::AtomicU64,
 }
 
 impl Calls {
@@ -230,19 +276,13 @@ impl HomeAuthority<String> for TestAuthority {
         }))
     }
 
-    async fn children_of(&self, parent: Option<&str>, _: &mut ()) -> Result<Vec<String>> {
+    async fn children_of(&self, parent: &str, _: &mut ()) -> Result<Vec<String>> {
         Calls::bump(&self.calls.children);
         let t = self.tree.lock().unwrap();
         Ok(t.order
-            .get(&parent.map(|p| p.to_string()))
+            .get(&Some(parent.to_string()))
             .cloned()
             .unwrap_or_default())
-    }
-
-    async fn prev_sibling(&self, id: &str, _: &mut ()) -> Result<Option<String>> {
-        Calls::bump(&self.calls.prev_sibling);
-        let t = self.tree.lock().unwrap();
-        Ok(t.prev_of(id))
     }
 
     async fn subtree_of(&self, id: &str, _: &mut ()) -> Result<Vec<String>> {
@@ -273,6 +313,141 @@ impl HomeAuthority<String> for TestAuthority {
                     parent: t.parent.get(id).and_then(|p| p.clone()),
                 },
             );
+        }
+        Ok(out)
+    }
+}
+
+/// An authority that a writer changes between two of its reads. Like the
+/// production authority, it reads each row and each sibling list once per
+/// burst.
+struct MovingAuthority {
+    tree: Arc<Mutex<Tree>>,
+    /// The next burst, written after this many more reads.
+    next: Mutex<Option<(u8, Vec<Op>)>>,
+    /// That burst once its writes have begun.
+    written: Mutex<Option<BegunBurst>>,
+    taken_back: Mutex<Option<TakenBack>>,
+    subtrees_read: std::sync::atomic::AtomicU64,
+}
+
+/// A write that the sibling lists show, and that is taken back before it is in
+/// a row.
+struct TakenBack {
+    /// The sibling lists that are read before the write.
+    after: u8,
+    /// The sibling lists that show it.
+    reads: u8,
+    shown: bool,
+    ops: Vec<Op>,
+}
+
+#[derive(Default)]
+struct BurstReads {
+    rows: BTreeMap<String, Option<Row>>,
+    children: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone)]
+struct Row {
+    parent: Option<String>,
+    is_page: bool,
+}
+
+impl MovingAuthority {
+    fn read(&self) -> std::sync::MutexGuard<'_, Tree> {
+        let mut tree = self.tree.lock().unwrap();
+        let mut next = self.next.lock().unwrap();
+        match next.as_mut() {
+            None => {}
+            Some((0, ops)) => {
+                *self.written.lock().unwrap() = Some(BegunBurst::begin(&mut tree, ops));
+                *next = None;
+            }
+            Some((reads, _)) => *reads -= 1,
+        }
+        tree
+    }
+
+    fn siblings(&self, parent: &str) -> Vec<String> {
+        let mut tree = self.read().clone();
+        if let Some(write) = self.taken_back.lock().unwrap().as_mut() {
+            if write.after > 0 {
+                write.after -= 1;
+            } else if write.reads > 0 {
+                write.reads -= 1;
+                write.shown = true;
+                for op in &write.ops {
+                    to_diff(&mut tree, op);
+                }
+            }
+        }
+        let siblings = tree.order.get(&Some(parent.to_string()));
+        siblings.cloned().unwrap_or_default()
+    }
+
+    fn row(&self, id: &str, memo: &mut BurstReads) -> Option<Row> {
+        memo.rows
+            .entry(id.into())
+            .or_insert_with(|| {
+                let tree = self.read();
+                Some(Row {
+                    parent: tree.parent.get(id)?.clone(),
+                    is_page: tree.is_page.contains(id),
+                })
+            })
+            .clone()
+    }
+}
+
+#[async_trait]
+impl HomeAuthority<String> for MovingAuthority {
+    type Memo = BurstReads;
+
+    async fn locate(&self, id: &str, memo: &mut BurstReads) -> Result<Option<Placement<String>>> {
+        let Some(row) = self.row(id, memo) else {
+            return Ok(None);
+        };
+        // Rows of two moments can name each other as parent.
+        let mut page = (id.to_string(), row.clone());
+        for _ in 0..BLOCKS.len() {
+            if page.1.is_page {
+                break;
+            }
+            let Some(parent) = page.1.parent.clone() else {
+                break;
+            };
+            let row = self.row(&parent, memo).context("a missing ancestor")?;
+            page = (parent, row);
+        }
+        Ok(Some(Placement {
+            doc: if page.1.is_page {
+                page.0
+            } else {
+                NO_DOCUMENT.into()
+            },
+            parent: row.parent,
+        }))
+    }
+
+    async fn children_of(&self, parent: &str, memo: &mut BurstReads) -> Result<Vec<String>> {
+        let read = || self.siblings(parent);
+        let children = memo.children.entry(parent.into()).or_insert_with(read);
+        Ok(children.clone())
+    }
+
+    async fn subtree_of(&self, id: &str, memo: &mut BurstReads) -> Result<Vec<String>> {
+        Calls::bump(&self.subtrees_read);
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::from([id.to_string()]);
+        let mut open = vec![id.to_string()];
+        while let Some(parent) = open.pop() {
+            for child in self.children_of(&parent, memo).await? {
+                if seen.insert(child.clone()) {
+                    open.push(child.clone());
+                    out.push(child);
+                }
+            }
         }
         Ok(out)
     }
@@ -363,6 +538,10 @@ fn reconstruct(folded: &Folded, tree: &Tree) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (doc, members) in folded {
         let keys: Vec<String> = members.keys().cloned().collect();
+        if doc == NO_DOCUMENT {
+            out.insert(doc.clone(), keys);
+            continue;
+        }
         let in_doc: BTreeSet<&String> = keys.iter().collect();
         let prev: BTreeMap<String, Option<String>> = members
             .iter()
@@ -458,9 +637,9 @@ enum Op {
 
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        8 => (0u8..5, 0u8..6, 0u8..6, 0u8..4)
+        8 => (0u8..5, 0u8..7, 0u8..6, 0u8..4)
             .prop_map(|(k, parent, after, content)| Op::Set { k, parent, after, content }),
-        4 => (0u8..5, 0u8..6, 0u8..6).prop_map(|(k, parent, after)| Op::Reparent { k, parent, after }),
+        4 => (0u8..5, 0u8..7, 0u8..6).prop_map(|(k, parent, after)| Op::Reparent { k, parent, after }),
         5 => (0u8..5, 0u8..6).prop_map(|(k, after)| Op::Reorder { k, after }),
         4 => (0u8..5).prop_map(|k| Op::PageToggle { k }),
         3 => (0u8..5).prop_map(|k| Op::Remove { k }),
@@ -482,6 +661,11 @@ fn anchor(i: u8) -> String {
     }
 }
 
+/// Candidate parent: an [`anchor`], or 6 for none.
+fn parent_of(i: u8) -> Option<String> {
+    (i < 6).then(|| anchor(i))
+}
+
 /// Apply an op to the authority and return the feed diff it produces.
 ///
 /// The returned diff names ONLY the directly-changed block. Neighbours
@@ -496,7 +680,6 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
             content,
         } => {
             let key = bname(*k);
-            let value = arc(*content);
             if tree.exists(&key) {
                 // Re-delivering an existing block must not resurrect it
                 // above a parent the feed has since dropped — that breaks
@@ -510,57 +693,54 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
                     return None;
                 }
                 tree.live.insert(key.clone());
+                let value = tree.value(&key, *content);
                 return Some(MapDiff::Update { key, value });
             }
-            let p = anchor(*parent);
+            let p = parent_of(*parent);
             // Ancestor-closure: the feed mirrors every block, so a live
             // block always has live ancestors. Attaching under a parent the
             // feed has not delivered would model a state production cannot
             // reach, and leaves a document whose blocks have no common root
             // to order them against.
-            if !tree.exists(&p) || !tree.live.contains(&p) {
+            if p.as_ref().is_some_and(|p| !tree.live.contains(p)) {
                 return None;
             }
             let a = anchor(*after);
-            let a = if tree.exists(&a)
-                && tree.parent.get(&a).and_then(|x| x.clone()) == Some(p.clone())
-            {
+            let a = if tree.exists(&a) && tree.parent.get(&a).and_then(|x| x.clone()) == p {
                 Some(a)
             } else {
                 None
             };
-            tree.attach(&key, Some(p), a);
+            tree.attach(&key, p, a);
             tree.live.insert(key.clone());
+            let value = tree.value(&key, *content);
             Some(MapDiff::Insert { key, value })
         }
         Op::Reparent { k, parent, after } => {
             let key = bname(*k);
-            let p = anchor(*parent);
-            if !tree.exists(&key)
-                || !tree.live.contains(&key)
-                || !tree.exists(&p)
-                || !tree.live.contains(&p)
-            {
+            let p = parent_of(*parent);
+            if !tree.exists(&key) || !tree.live.contains(&key) {
                 return None;
             }
-            // No cycles, and no self-parenting.
-            if p == key || tree.is_descendant_of(&p, &key) {
+            // A live parent, no cycles, and no self-parenting.
+            if p.as_ref().is_some_and(|p| {
+                !tree.live.contains(p) || *p == key || tree.is_descendant_of(p, &key)
+            }) {
                 return None;
             }
-            if tree.parent.get(&key).and_then(|x| x.clone()) == Some(p.clone()) {
+            if tree.parent.get(&key).and_then(|x| x.clone()) == p {
                 return None;
             }
             let a = anchor(*after);
-            let a = if tree.exists(&a)
-                && tree.parent.get(&a).and_then(|x| x.clone()) == Some(p.clone())
-            {
+            let a = if tree.exists(&a) && tree.parent.get(&a).and_then(|x| x.clone()) == p {
                 Some(a)
             } else {
                 None
             };
             tree.detach(&key);
-            tree.attach(&key, Some(p), a);
-            Some(MapDiff::Update { key, value: arc(0) })
+            tree.attach(&key, p, a);
+            let value = tree.value(&key, 0);
+            Some(MapDiff::Update { key, value })
         }
         Op::Reorder { k, after } => {
             let key = bname(*k);
@@ -580,7 +760,8 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
             }
             tree.detach(&key);
             tree.attach(&key, parent, Some(a));
-            Some(MapDiff::Update { key, value: arc(1) })
+            let value = tree.value(&key, 1);
+            Some(MapDiff::Update { key, value })
         }
         Op::PageToggle { k } => {
             let key = bname(*k);
@@ -592,7 +773,8 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
             } else {
                 tree.is_page.insert(key.clone());
             }
-            Some(MapDiff::Update { key, value: arc(2) })
+            let value = tree.value(&key, 2);
+            Some(MapDiff::Update { key, value })
         }
         Op::Remove { k } => {
             let key = bname(*k);
@@ -618,7 +800,7 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
             tree.live.clear();
             if tree.exists(ROOT) {
                 tree.live.insert(ROOT.into());
-                entries.insert(ROOT.into(), arc(9));
+                entries.insert(ROOT.into(), tree.value(ROOT, 9));
             }
             for k in keep {
                 let key = bname(*k);
@@ -631,7 +813,7 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
                     if !tree.live.insert(id.clone()) {
                         break;
                     }
-                    entries.insert(id.clone(), arc(3));
+                    entries.insert(id.clone(), tree.value(&id, 3));
                     cur = tree.parent.get(&id).and_then(|p| p.clone());
                 }
             }
@@ -642,13 +824,46 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
     }
 }
 
+/// A burst whose writes have begun: every op before its first removal is in the
+/// authority. A row that is deleted while its change is read ends the stream.
+struct BegunBurst {
+    delivered: BTreeSet<String>,
+    diffs: Vec<MapDiff<String, Arc<Item>>>,
+    rest: Vec<Op>,
+}
+
+impl BegunBurst {
+    fn begin(tree: &mut Tree, ops: &[Op]) -> Self {
+        let removal = ops.iter().position(|op| matches!(op, Op::Remove { .. }));
+        let (first, rest) = ops.split_at(removal.unwrap_or(ops.len()));
+        Self {
+            delivered: tree.live.clone(),
+            diffs: first.iter().filter_map(|op| to_diff(tree, op)).collect(),
+            rest: rest.to_vec(),
+        }
+    }
+}
+
+/// The blocks in no document, which are in no file either: no order is promised
+/// for them.
+const NO_DOCUMENT: &str = "unresolved";
+
 /// Apply every op of one burst to the authority, then return the diffs the feed
 /// queues for it. The authority is ahead of the feed: it already shows the last
 /// op when the first diff is read. An upsert of a row that the same burst
 /// deletes is left out, because the feed restates a row from the authority.
 fn burst_diffs(tree: &mut Tree, ops: &[Op]) -> Vec<MapDiff<String, Arc<Item>>> {
-    let mut delivered = tree.live.clone();
-    let diffs: Vec<_> = ops.iter().filter_map(|op| to_diff(tree, op)).collect();
+    let begun = BegunBurst::begin(tree, ops);
+    finish_burst(tree, begun)
+}
+
+fn finish_burst(tree: &mut Tree, begun: BegunBurst) -> Vec<MapDiff<String, Arc<Item>>> {
+    let BegunBurst {
+        mut delivered,
+        mut diffs,
+        rest,
+    } = begun;
+    diffs.extend(rest.iter().filter_map(|op| to_diff(tree, op)));
     let mut queued = Vec::new();
     for diff in diffs {
         match diff {
@@ -692,7 +907,7 @@ async fn naive_prev<A: HomeAuthority<String>>(
     placement: &Placement<String>,
 ) -> Option<String> {
     let sibs = authority
-        .children_of(placement.parent.as_deref(), &mut A::Memo::default())
+        .children_of(placement.parent.as_deref()?, &mut A::Memo::default())
         .await
         .unwrap();
     let pos = sibs.iter().position(|s| s == id)?;
@@ -806,23 +1021,92 @@ enum Engine {
     Strawman,
 }
 
+/// The ops of one burst.
+#[derive(Debug, Clone)]
+struct Burst {
+    ops: Vec<Op>,
+    written: Written,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    /// After the burst before it is handed over.
+    InTurn,
+    /// After that many authority reads of the burst before it, so that burst
+    /// reads a tree that is ahead of its own diffs.
+    Early(u8),
+    /// As `Early`, and no event of the burst follows.
+    Unsent(u8),
+    /// See [`TakenBack`]. With `told`, one event for each block of the burst
+    /// follows, which states the block as it was; else no event follows.
+    TakenBack { after: u8, reads: u8, told: bool },
+}
+
+/// What is left of a write that is taken back: an edit of each block that
+/// exists.
+fn taken_back(tree: &Tree, ops: &[Op]) -> Vec<Op> {
+    let blocks: BTreeSet<u8> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Set { k, .. }
+            | Op::Reparent { k, .. }
+            | Op::Reorder { k, .. }
+            | Op::PageToggle { k } => Some(*k),
+            Op::Remove { .. } | Op::Replace { .. } | Op::Clear => None,
+        })
+        .filter(|k| tree.exists(&bname(*k)))
+        .collect();
+    let edit = |k| Op::Set {
+        k,
+        parent: 0,
+        after: 0,
+        content: 0,
+    };
+    blocks.into_iter().map(edit).collect()
+}
+
+/// Every burst is written after the burst before it is handed over.
+fn in_turn(bursts: Vec<Vec<Op>>) -> Vec<Burst> {
+    bursts
+        .into_iter()
+        .map(|ops| Burst {
+            ops,
+            written: Written::InTurn,
+        })
+        .collect()
+}
+
 /// Run the fold-equality property for one sequence of bursts against one
 /// engine.
 ///
-/// After EVERY burst the folded emitted output must equal a naive
-/// recomputation from the authority. This single equality subsumes the
-/// three derived-data laws: a missing re-home leaves a block in the old
-/// document, a stale neighbour pointer reorders the document, and a torn
-/// re-seed blanks one — all surface as a mismatch at the step that caused
-/// them.
+/// After EVERY burst that the authority is not ahead of the folded emitted
+/// output must equal a naive recomputation from the authority. This single
+/// equality subsumes the three derived-data laws: a missing re-home leaves a
+/// block in the old document, a stale neighbour pointer reorders the document,
+/// and a torn re-seed blanks one — all surface as a mismatch at the step that
+/// caused them.
 ///
 /// Each diff is one delivered batch whose sequence is stored after its diff
 /// is queued, as the feed does; an op that changes nothing is a batch with no
 /// diff. The real engine must close every burst with exactly one `Through` of
 /// its last sequence, after all the burst's diffs.
-fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<(), TestCaseError> {
+///
+/// A write that is taken back without an event can leave its trace at rest
+/// until the next change of the group (#1938). `untold` counts the steps that
+/// show it; nothing else may differ at rest.
+fn run_convergence(
+    bursts: &[Burst],
+    engine: Engine,
+    untold: &Cell<u32>,
+) -> std::result::Result<(), TestCaseError> {
     let tree = Arc::new(Mutex::new(Tree::new()));
-    let authority = Arc::new(TestAuthority::new(tree.clone()));
+    let authority = Arc::new(MovingAuthority {
+        tree: tree.clone(),
+        next: Mutex::default(),
+        written: Mutex::default(),
+        taken_back: Mutex::default(),
+        subtrees_read: Default::default(),
+    });
     let consumed = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let advanced = Arc::new(tokio::sync::Notify::new());
     let mut seq = 0u64;
@@ -835,6 +1119,7 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
             real = Box::pin(home_diffs_with_progress(
                 rx,
                 authority.clone(),
+                stated,
                 Arc::new(HomeByProgress::default()),
                 Consumed {
                     seq: consumed.clone(),
@@ -844,8 +1129,10 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
             &mut real
         }
         Engine::Strawman => {
-            straw =
-                Box::pin(home_diffs_strawman(rx, authority.clone()).map(|d| d.map(Homed::Diff)));
+            straw = Box::pin(
+                home_diffs_strawman(rx, authority.clone())
+                    .map(|d| d.map(|d| Homed::Burst(vec![d]))),
+            );
             &mut straw
         }
     };
@@ -864,10 +1151,14 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
          -> std::result::Result<Vec<Result<HomedDiff<String, Item>>>, TestCaseError> {
             let mut diffs = Vec::new();
             let mut through = Vec::new();
+            let mut handed_over = 0;
             for item in step {
                 match item {
                     Ok(Homed::Through(n)) => through.push((diffs.len(), n)),
-                    Ok(Homed::Diff(d)) => diffs.push(Ok(d)),
+                    Ok(Homed::Burst(burst)) => {
+                        handed_over += 1;
+                        diffs.extend(burst.into_iter().map(Ok));
+                    }
                     Err(e) => diffs.push(Err(e)),
                 }
             }
@@ -876,6 +1167,11 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
                     through,
                     vec![(diffs.len(), seq)],
                     "the step must end with one Through of its delivered sequence"
+                );
+                prop_assert!(
+                    handed_over <= 1,
+                    "one burst was handed over in {} parts",
+                    handed_over
                 );
             }
             Ok(diffs)
@@ -888,14 +1184,50 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
     }
     let seeded = deliver(Some(MapDiff::Insert {
         key: ROOT.into(),
-        value: arc(0),
+        value: tree.lock().unwrap().value(ROOT, 0),
     }));
+    let mut present = BTreeSet::from([ROOT.to_string()]);
     let mut folded: Folded = BTreeMap::new();
     fold_emitted(&mut folded, step_diffs(drain(stream), seeded)?);
+    let mut misled = false;
+    // Every tree that the authority showed since the fold was last at rest.
+    let mut shown = vec![tree.lock().unwrap().clone()];
+    let mut left = BTreeSet::new();
 
-    for ops in bursts {
-        let diffs = burst_diffs(&mut tree.lock().unwrap(), ops);
+    for (i, Burst { ops, written }) in bursts.iter().enumerate() {
+        if matches!(written, Written::TakenBack { told: false, .. }) {
+            continue;
+        }
+        let ops = &match written {
+            Written::TakenBack { .. } => taken_back(&tree.lock().unwrap(), ops),
+            Written::InTurn | Written::Early(_) | Written::Unsent(_) => ops.clone(),
+        };
+        let begun = authority.written.lock().unwrap().take();
+        let diffs = match begun {
+            Some(begun) => finish_burst(&mut tree.lock().unwrap(), begun),
+            None => burst_diffs(&mut tree.lock().unwrap(), ops),
+        };
+        let diffs = match written {
+            Written::Unsent(_) => Vec::new(),
+            _ => diffs,
+        };
+        shown.push(tree.lock().unwrap().clone());
+        let next = bursts.get(i + 1);
+        *authority.next.lock().unwrap() = next.and_then(|next| match next.written {
+            Written::Early(reads) | Written::Unsent(reads) => Some((reads, next.ops.clone())),
+            Written::InTurn | Written::TakenBack { .. } => None,
+        });
+        *authority.taken_back.lock().unwrap() = next.and_then(|next| match next.written {
+            Written::TakenBack { after, reads, .. } => Some(TakenBack {
+                after,
+                reads,
+                shown: false,
+                ops: next.ops.clone(),
+            }),
+            Written::InTurn | Written::Early(_) | Written::Unsent(_) => None,
+        });
         if diffs.is_empty() {
+            *authority.taken_back.lock().unwrap() = None;
             let delivered = deliver(None);
             let step = step_diffs(drain(stream), delivered)?;
             prop_assert!(
@@ -928,6 +1260,26 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
 
         let mut delivered = 0;
         for diff in diffs {
+            match &diff {
+                MapDiff::Insert { key, .. } | MapDiff::Update { key, .. } => {
+                    present.insert(key.clone());
+                }
+                MapDiff::Remove { key } => {
+                    present.remove(key);
+                }
+                MapDiff::Replace { entries } => {
+                    present = entries.iter().map(|(key, _)| key.clone()).collect();
+                }
+                MapDiff::Clear {} => present.clear(),
+            }
+            match &diff {
+                MapDiff::Insert { key, .. }
+                | MapDiff::Update { key, .. }
+                | MapDiff::Remove { key } => {
+                    left.remove(key);
+                }
+                MapDiff::Replace { .. } | MapDiff::Clear {} => left.clear(),
+            }
             delivered = deliver(Some(diff));
         }
         // Law 2: a retraction precedes the matching addition, so no observer
@@ -944,11 +1296,79 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
             }
         }
 
+        let placed: BTreeSet<String> = folded.values().flat_map(|m| m.keys().cloned()).collect();
+        prop_assert_eq!(
+            &placed,
+            &present,
+            "a block that the feed has delivered is in no document after burst {:?}",
+            ops
+        );
+
+        let told = |next: &Burst| matches!(next.written, Written::TakenBack { told: true, .. });
+        *authority.next.lock().unwrap() = None;
         let t = tree.lock().unwrap();
+        let mut seen = vec![t.clone()];
+        let taken_back = authority.taken_back.lock().unwrap().take();
+        if let Some(write) = taken_back.filter(|write| write.shown) {
+            let mut for_a_moment = t.clone();
+            for op in &write.ops {
+                to_diff(&mut for_a_moment, op);
+            }
+            seen.push(for_a_moment);
+            misled |= !next.is_some_and(told);
+        }
+        shown.extend(seen.iter().cloned());
+        // A block that was read out of its group can stand at the end of it
+        // until its own event; every other block keeps an order that the
+        // authority had.
+        for (key, (held, _)) in folded.values().flatten() {
+            if seen
+                .iter()
+                .any(|t| t.parent.get(key) != Some(&held.stated.parent))
+            {
+                left.insert(key.clone());
+            }
+        }
+        let in_documents = folded.iter().filter(|(doc, _)| *doc != NO_DOCUMENT);
+        for (key, (_, prev)) in in_documents.flat_map(|(_, members)| members) {
+            let Some(prev) = prev.as_ref().filter(|_| !left.contains(key)) else {
+                continue;
+            };
+            prop_assert!(
+                shown
+                    .iter()
+                    .any(|t| t.siblings_in_order(prev, key) == Some(true)),
+                "{} stands behind {} after burst {:?}, and the authority never had that order",
+                key,
+                prev,
+                ops
+            );
+        }
+        let ahead = authority.written.lock().unwrap();
+        if next.is_some_and(told) || ahead.as_ref().is_some_and(|begun| !begun.diffs.is_empty()) {
+            continue;
+        }
+
         let expected = t.naive_recompute();
-        let actual = reconstruct(&folded, &t);
-        let actual: BTreeMap<String, Vec<String>> =
-            actual.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+        let mut actual = reconstruct(&folded, &t);
+        actual.retain(|_, v| !v.is_empty());
+        let chains: BTreeMap<(String, String), Option<String>> = folded
+            .iter()
+            .flat_map(|(doc, members)| {
+                members
+                    .iter()
+                    .map(|(key, (_, prev))| ((doc.clone(), key.clone()), prev.clone()))
+            })
+            .filter(|((doc, _), _)| doc != NO_DOCUMENT)
+            .collect();
+        let mut expected_chains = t.naive_chains();
+        expected_chains.retain(|(doc, _), _| doc != NO_DOCUMENT);
+        if misled && (actual != expected || chains != expected_chains) {
+            untold.set(untold.get() + 1);
+            continue;
+        }
+        misled = false;
+        shown = vec![t.clone()];
         prop_assert_eq!(
             &actual,
             &expected,
@@ -957,26 +1377,49 @@ fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<()
                  neighbour's previous-sibling was not re-derived (stale order).",
             ops
         );
-        let chains: BTreeMap<(String, String), Option<String>> = folded
-            .iter()
-            .flat_map(|(doc, members)| {
-                members
-                    .iter()
-                    .map(|(key, (_, prev))| ((doc.clone(), key.clone()), prev.clone()))
-            })
-            .collect();
         prop_assert_eq!(
             chains,
-            t.naive_chains(),
+            expected_chains,
             "a sibling group is not one chain in the authority's order after burst {:?}",
             ops
         );
     }
+
+    if misled {
+        return Ok(());
+    }
+    // At rest an edit of the content alone concerns no other block.
+    let subtrees_read = Calls::get(&authority.subtrees_read);
+    let live = tree.lock().unwrap().live.clone();
+    for id in live {
+        let value = tree.lock().unwrap().value(&id, u8::MAX);
+        let delivered = deliver(Some(MapDiff::Update {
+            key: id.clone(),
+            value: value.clone(),
+        }));
+        let mut diffs = step_diffs(drain(stream), delivered)?;
+        diffs.retain(|diff| {
+            !matches!(diff, Ok(HomedDiff::Upsert { doc, key, .. })
+            if doc == NO_DOCUMENT && *key != id)
+        });
+        prop_assert!(
+            matches!(&diffs[..], [Ok(HomedDiff::Upsert { key, value: sent, .. })]
+                if *key == id && *sent == value),
+            "an edit of the content of {} emitted {:?}",
+            id,
+            diffs
+        );
+    }
+    prop_assert_eq!(
+        Calls::get(&authority.subtrees_read),
+        subtrees_read,
+        "an edit of the content read a subtree"
+    );
     Ok(())
 }
 
 /// A toggled page pulls in a block whose own move is still in the same burst.
-fn moves_behind_a_page_toggle() -> [Vec<Vec<Op>>; 2] {
+fn moves_behind_a_page_toggle() -> Vec<Vec<Burst>> {
     let set = |k, parent, after| Op::Set {
         k,
         parent,
@@ -1024,6 +1467,207 @@ fn moves_behind_a_page_toggle() -> [Vec<Vec<Op>>; 2] {
             ],
         ],
     ]
+    .map(in_turn)
+    .to_vec()
+}
+
+/// Changes that the authority shows before their events arrive: the burst at
+/// the given place is written after each number of reads of the burst before
+/// it, and each later burst before the first read of the one before it.
+fn changes_ahead_of_their_events() -> Vec<Vec<Burst>> {
+    let set = |k, parent| Op::Set {
+        k,
+        parent,
+        after: 0,
+        content: 0,
+    };
+    let toggle = |k| Op::PageToggle { k };
+    let to = |k, parent| Op::Reparent {
+        k,
+        parent,
+        after: 0,
+    };
+    let below = |parents: [u8; 5]| (0..).zip(parents).map(|(k, p)| set(k, p)).collect();
+    let behind = |k, parent, after| Op::Reparent { k, parent, after };
+    let set_behind = |k, parent, after| Op::Set {
+        k,
+        parent,
+        after,
+        content: 0,
+    };
+    let cases: Vec<(usize, Vec<Vec<Op>>)> = vec![
+        // b2 and b3 name each other as parent when their rows are read on
+        // different sides of the write.
+        (
+            2,
+            vec![
+                below([0, 1, 2, 0, 0]),
+                vec![toggle(0)],
+                vec![to(2, 1), to(1, 3)],
+            ],
+        ),
+        // A page mark that is taken back while its burst is read.
+        (
+            5,
+            vec![
+                below([0, 0, 0, 1, 0]),
+                vec![toggle(3), to(0, 4)],
+                vec![toggle(3), to(4, 4)],
+                vec![toggle(1), to(0, 2)],
+                vec![toggle(1), to(2, 2)],
+                vec![toggle(0), to(4, 1)],
+            ],
+        ),
+        (
+            4,
+            vec![
+                below([0, 0, 1, 0, 3]),
+                vec![toggle(4), to(3, 5)],
+                vec![toggle(4), to(1, 5)],
+                vec![toggle(0), behind(3, 1, 3)],
+                vec![toggle(1), to(3, 2)],
+                vec![set(0, 0)],
+            ],
+        ),
+        (
+            3,
+            vec![
+                below([0, 0, 0, 0, 2]),
+                vec![toggle(2), to(0, 3)],
+                vec![to(3, 1), toggle(2)],
+                vec![toggle(0), to(0, 1)],
+            ],
+        ),
+        // A block that moves into the group that is read, and away again.
+        (
+            2,
+            vec![
+                vec![set(0, 0), set(1, 0), set(2, 0)],
+                vec![set(3, 1)],
+                vec![to(1, 1)],
+                vec![to(1, 0)],
+            ],
+        ),
+        // A block leaves a group that holds two pages.
+        (
+            2,
+            vec![
+                vec![
+                    set(0, 0),
+                    set(1, 0),
+                    set(2, 2),
+                    set_behind(3, 0, 1),
+                    set(4, 3),
+                ],
+                vec![toggle(2), toggle(3)],
+                vec![to(3, 2)],
+                vec![set(0, 0)],
+            ],
+        ),
+        // A page takes a block in, and is no page when that block's event
+        // arrives.
+        (
+            2,
+            vec![
+                below([0, 0, 0, 0, 0]),
+                vec![to(2, 4)],
+                vec![toggle(0), to(3, 1)],
+                vec![toggle(0), to(0, 1)],
+                vec![set(0, 0)],
+            ],
+        ),
+        // A block reads its document while its parent is a page for a moment.
+        (
+            2,
+            vec![
+                below([0, 1, 0, 0, 0]),
+                vec![set(1, 1)],
+                vec![toggle(0)],
+                vec![toggle(0)],
+            ],
+        ),
+        // A block reads its document while its parent is in another page for a
+        // moment.
+        (
+            3,
+            vec![
+                below([0, 1, 0, 0, 0]),
+                vec![toggle(4)],
+                vec![set(1, 1)],
+                vec![to(0, 5)],
+                vec![to(0, 0)],
+            ],
+        ),
+        // A block is read in the group that it joined, and deleted before the
+        // event of that move.
+        (
+            2,
+            vec![
+                below([0, 0, 0, 3, 3]),
+                vec![set(1, 0)],
+                vec![behind(1, 3, 5), Op::Remove { k: 1 }],
+            ],
+        ),
+        // A block is edited while the block in front of it is in another group
+        // for a moment.
+        (
+            3,
+            vec![
+                vec![
+                    set(0, 0),
+                    set(1, 1),
+                    set(2, 0),
+                    set_behind(3, 1, 2),
+                    set(4, 0),
+                ],
+                vec![Op::Reorder { k: 0, after: 0 }],
+                vec![set(3, 0)],
+                vec![to(1, 3)],
+                vec![to(1, 1)],
+            ],
+        ),
+    ];
+    cases
+        .into_iter()
+        .flat_map(|(at, bursts)| {
+            (0..24).map(move |reads| {
+                let mut bursts = in_turn(bursts.clone());
+                bursts[at].written = Written::Early(reads);
+                for later in &mut bursts[at + 1..] {
+                    later.written = Written::Early(0);
+                }
+                bursts
+            })
+        })
+        .collect()
+}
+
+/// A block with a child is in another group for a moment while its page mark
+/// changes, and its one event says nothing of a move.
+fn moved_for_a_moment_under_a_new_page() -> Vec<Burst> {
+    let set = |k, parent, after| Op::Set {
+        k,
+        parent,
+        after,
+        content: 0,
+    };
+    let moves = |k, parent| Op::Reparent {
+        k,
+        parent,
+        after: 0,
+    };
+    let mut bursts = in_turn(vec![
+        (0..5).map(|k| set(k, k, 0)).collect(),
+        vec![Op::PageToggle { k: 0 }, moves(3, 1)],
+        vec![moves(1, 5)],
+        vec![set(0, 0, 0)],
+    ]);
+    bursts[2].written = Written::TakenBack {
+        after: 0,
+        reads: 2,
+        told: true,
+    };
+    bursts
 }
 
 /// Every block exists, each below the root or an earlier block.
@@ -1053,35 +1697,175 @@ fn moves_below_a_toggled_page() -> impl Strategy<Value = Vec<Op>> {
     })
 }
 
+/// A block is read while a block above it is changed for a moment: the change
+/// and the next change of the same block are written before their events.
+fn changed_for_a_moment() -> impl Strategy<Value = Vec<Burst>> {
+    let twice = prop_oneof![
+        Just([Op::PageToggle { k: 0 }, Op::PageToggle { k: 0 }]),
+        [(0u8..7, 0u8..6), (0u8..7, 0u8..6)].prop_map(|moves| {
+            moves.map(|(parent, after)| Op::Reparent {
+                k: 0,
+                parent,
+                after,
+            })
+        }),
+    ];
+    (0u8..5, 0u8..5, twice).prop_map(|(read, changed, twice)| {
+        let edit = Op::Set {
+            k: read,
+            parent: 0,
+            after: 0,
+            content: 0,
+        };
+        let [there, back] = twice.map(|op| match op {
+            Op::Reparent { parent, after, .. } => Op::Reparent {
+                k: changed,
+                parent,
+                after,
+            },
+            _ => Op::PageToggle { k: changed },
+        });
+        [
+            (edit, Written::InTurn),
+            (there, Written::Early(0)),
+            (back, Written::Early(0)),
+        ]
+        .map(|(op, written)| Burst {
+            ops: vec![op],
+            written,
+        })
+        .to_vec()
+    })
+}
+
+/// Every block exists, then bursts change the tree, some of them while the
+/// burst before is read.
+fn every_block_and_bursts() -> impl Strategy<Value = Vec<Burst>> {
+    let ops = prop_oneof![
+        prop::collection::vec(op_strategy(), 1..=3),
+        moves_below_a_toggled_page(),
+    ];
+    let written = prop_oneof![
+        2 => Just(Written::InTurn),
+        2 => (0u8..12).prop_map(Written::Early),
+        1 => (0u8..6, 1u8..4, any::<bool>())
+            .prop_map(|(after, reads, told)| Written::TakenBack { after, reads, told }),
+    ];
+    let burst = (ops, written).prop_map(|(mut ops, written)| {
+        if matches!(written, Written::TakenBack { .. }) {
+            ops.retain(|op| !matches!(op, Op::Remove { .. } | Op::Clear | Op::Replace { .. }));
+        }
+        Burst { ops, written }
+    });
+    let bursts = prop_oneof![
+        9 => burst.prop_map(|burst| vec![burst]),
+        1 => changed_for_a_moment(),
+    ];
+    (every_block(), prop::collection::vec(bursts, 0..40))
+        .prop_map(|(start, bursts)| [in_turn(vec![start]), bursts.concat()].concat())
+}
+
 /// Incremental convergence holds after every burst.
 #[test]
 fn prop_convergence() {
-    let failed: Vec<String> = moves_behind_a_page_toggle()
+    let fixed = [
+        moves_behind_a_page_toggle(),
+        changes_ahead_of_their_events(),
+        vec![moved_for_a_moment_under_a_new_page()],
+    ]
+    .concat();
+    let untold = Cell::new(0);
+    let failed: Vec<String> = fixed
         .iter()
-        .filter_map(|bursts| run_convergence(bursts, Engine::Real).err())
+        .filter_map(|bursts| run_convergence(bursts, Engine::Real, &untold).err())
         .map(|e| e.to_string())
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert_eq!(
+        untold.get(),
+        0,
+        "no fixed case takes a write back without an event"
+    );
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 256,
         failure_persistence: None,
         ..ProptestConfig::default()
     });
-    let burst = prop_oneof![
-        prop::collection::vec(op_strategy(), 1..=3),
-        moves_below_a_toggled_page(),
-    ];
-    let bursts = (every_block(), prop::collection::vec(burst, 0..40))
-        .prop_map(|(start, bursts)| [vec![start], bursts].concat());
-    if let Err(e) = runner.run(&bursts, |bursts| run_convergence(&bursts, Engine::Real)) {
+    if let Err(e) = runner.run(&every_block_and_bursts(), |bursts| {
+        run_convergence(&bursts, Engine::Real, &untold)
+    }) {
         panic!("{e}");
     }
+    eprintln!(
+        "steps at rest that still show a write taken back without an event (#1938): {}",
+        untold.get()
+    );
+}
+
+/// A block is read while the page above it has no page mark for a moment. Every
+/// end is right when the event of the lost mark follows. Without that event the
+/// block stays in the document above the page (#1938): the known wrong ends are
+/// these and no others.
+#[test]
+fn a_page_mark_is_off_while_a_block_below_is_read() {
+    let set = |k, parent| Op::Set {
+        k,
+        parent,
+        after: 0,
+        content: 0,
+    };
+    let toggle = || Op::PageToggle { k: 0 };
+    let moved = || Op::Reparent {
+        k: 0,
+        parent: 5,
+        after: 0,
+    };
+    let end = |off: Vec<Op>, written, on: Vec<Op>| {
+        let mut bursts = in_turn(vec![
+            vec![set(0, 0), set(1, 1), set(4, 0)],
+            vec![toggle()],
+            vec![set(1, 1)],
+            off,
+            on,
+        ]);
+        bursts[3].written = written;
+        run_convergence(&bursts, Engine::Real, &Cell::new(0)).map_err(|e| e.to_string())
+    };
+    let forms = [
+        (vec![toggle(), moved()], vec![toggle()], r#"["b5", "b2"]"#),
+        (vec![toggle()], vec![toggle(), moved()], r#"["b5", "b2"]"#),
+        (vec![toggle()], vec![toggle()], r#"["b2", "b5"]"#),
+    ];
+    let mut known_wrong = 0;
+    for (off, on, wrong) in forms {
+        for reads in 0..12 {
+            let sent = end(off.clone(), Written::Early(reads), on.clone());
+            assert_eq!(sent, Ok(()), "{off:?} after {reads} reads, then {on:?}");
+            let unsent = end(off.clone(), Written::Unsent(reads), on.clone());
+            let case = format!("no event for {off:?} after {reads} reads, then {on:?}");
+            if reads < 2 {
+                let Err(end) = unsent else {
+                    panic!("{case}: the end is right now, take this case out of the known ones");
+                };
+                let known = format!(r#"left: `{{"p0": {wrong}}}`,"#);
+                assert!(
+                    end.contains(&known),
+                    "{case}: not the known wrong end: {end}"
+                );
+                known_wrong += 1;
+            } else {
+                assert_eq!(unsent, Ok(()), "{case}");
+            }
+        }
+    }
+    eprintln!("wrong ends after a page mark that was off without an event (#1938): {known_wrong}");
 }
 
 // ---- orphan-prefix convergence ---------------------------------------
 
 /// Deliver every live block in an ancestry-ignoring order, so a child can
-/// arrive before its parent while the AUTHORITY stays closed.
+/// arrive before its parent. The authority holds every row from the start, or
+/// with `rows_arrive` each row only from its own event.
 ///
 /// Mid-flight the holder is legitimately ambiguous — a block whose parent
 /// has not arrived has no in-document ancestor to nest under, so two
@@ -1089,7 +1873,15 @@ fn prop_convergence() {
 /// against. The contract is convergence *at quiescence*, not equality at
 /// every intermediate step, so the equality is asserted once the feed has
 /// caught up with the authority.
-fn run_orphan_prefix(ops: Vec<Op>, seed: u64) -> std::result::Result<(), TestCaseError> {
+///
+/// Each of `returns` then takes one block out of the feed and puts it back at
+/// another place, with no event for the blocks below it.
+fn run_orphan_prefix(
+    ops: Vec<Op>,
+    seed: u64,
+    rows_arrive: bool,
+    returns: &[Return],
+) -> std::result::Result<(), TestCaseError> {
     let tree = Arc::new(Mutex::new(Tree::new()));
     let authority = Arc::new(TestAuthority::new(tree.clone()));
 
@@ -1111,23 +1903,50 @@ fn run_orphan_prefix(ops: Vec<Op>, seed: u64) -> std::result::Result<(), TestCas
     });
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<MapDiff<String, Arc<Item>>>();
-    let mut stream = Box::pin(home_diffs(rx, authority.clone()));
+    let mut stream = Box::pin(home_diffs(rx, authority.clone(), stated));
     let mut folded: Folded = BTreeMap::new();
-    for id in &ids {
+    let mut whole = tree.lock().unwrap().clone();
+    for (arrived, id) in (1..).zip(&ids) {
+        if rows_arrive {
+            *tree.lock().unwrap() = whole.with_rows(&ids[..arrived]);
+        }
         tx.unbounded_send(MapDiff::Insert {
             key: id.clone(),
-            value: arc(0),
+            value: whole.value(id, 0),
+        })
+        .expect("channel open");
+        fold_emitted(&mut folded, drain(&mut stream));
+    }
+    for Return { k, parent, bursts } in returns {
+        let (key, parent) = (bname(*k), parent_of(*parent));
+        let possible = whole.live.contains(&key)
+            && parent
+                .as_ref()
+                .is_some_and(|p| *p != key && whole.exists(p) && !whole.is_descendant_of(p, &key));
+        if !possible {
+            continue;
+        }
+        tx.unbounded_send(MapDiff::Remove { key: key.clone() })
+            .expect("channel open");
+        if *bursts == 2 {
+            let rest: Vec<String> = ids.iter().filter(|id| **id != key).cloned().collect();
+            *tree.lock().unwrap() = whole.with_rows(&rest);
+            fold_emitted(&mut folded, drain(&mut stream));
+        }
+        whole.detach(&key);
+        whole.attach(&key, parent, None);
+        *tree.lock().unwrap() = whole.clone();
+        tx.unbounded_send(MapDiff::Insert {
+            key: key.clone(),
+            value: whole.value(&key, 0),
         })
         .expect("channel open");
         fold_emitted(&mut folded, drain(&mut stream));
     }
 
-    let t = tree.lock().unwrap();
-    let expected = t.naive_recompute();
-    let actual: BTreeMap<String, Vec<String>> = reconstruct(&folded, &t)
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
+    let expected = whole.naive_recompute();
+    let mut actual = reconstruct(&folded, &whole);
+    actual.retain(|_, v| !v.is_empty());
     prop_assert_eq!(
         &actual,
         &expected,
@@ -1137,21 +1956,63 @@ fn run_orphan_prefix(ops: Vec<Op>, seed: u64) -> std::result::Result<(), TestCas
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// A block leaves the feed and comes back below another parent, in one burst
+/// or two.
+#[derive(Debug, Clone)]
+struct Return {
+    k: u8,
+    parent: u8,
+    bursts: u8,
+}
+
+/// `b1` holds `b2`. `b1` comes back below the page `b5`, and `b2` gets no
+/// event.
+fn a_parent_returns_below_a_page(bursts: u8) -> (Vec<Op>, u64, bool, Vec<Return>) {
+    let set = |k, parent| Op::Set {
+        k,
+        parent,
+        after: 0,
+        content: 0,
+    };
+    let ops = vec![set(4, 0), Op::PageToggle { k: 4 }, set(0, 0), set(1, 1)];
+    let back = Return {
+        k: 0,
+        parent: 5,
+        bursts,
+    };
+    (ops, 0, false, vec![back])
+}
+
+/// A child delivered before its parent, or left behind when its parent leaves
+/// the feed and comes back elsewhere, still converges once the feed catches up.
+#[test]
+fn prop_orphan_prefix_converges_at_quiescence() {
+    let run = |(ops, seed, rows_arrive, returns): (Vec<Op>, u64, bool, Vec<Return>)| {
+        run_orphan_prefix(ops, seed, rows_arrive, &returns)
+    };
+    let failed: Vec<String> = [1, 2]
+        .into_iter()
+        .filter_map(|bursts| {
+            let failure = run(a_parent_returns_below_a_page(bursts)).err()?;
+            Some(format!("comes back in {bursts} bursts: {failure}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let returns =
+        (0u8..5, 0u8..6, 1u8..3).prop_map(|(k, parent, bursts)| Return { k, parent, bursts });
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 256,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    /// A child delivered before its parent still converges once the feed
-    /// catches up.
-    #[test]
-    fn prop_orphan_prefix_converges_at_quiescence(
-        ops in prop::collection::vec(op_strategy(), 0..30),
-        seed in any::<u64>(),
-    ) {
-        run_orphan_prefix(ops, seed)?;
+    });
+    let drawn = (
+        prop::collection::vec(op_strategy(), 0..30),
+        any::<u64>(),
+        any::<bool>(),
+        prop::collection::vec(returns, 0..3),
+    );
+    if let Err(e) = runner.run(&drawn, run) {
+        panic!("{e}");
     }
 }
 
@@ -1186,12 +2047,12 @@ fn reparent_fanout_cost() {
         }
 
         let (tx, rx) = futures::channel::mpsc::unbounded::<MapDiff<String, Arc<Item>>>();
-        let mut stream = Box::pin(home_diffs(rx, authority.clone()));
+        let mut stream = Box::pin(home_diffs(rx, authority.clone(), stated));
         let mut folded: Folded = BTreeMap::new();
         for id in &order {
             tx.unbounded_send(MapDiff::Insert {
                 key: id.clone(),
-                value: arc(0),
+                value: tree.lock().unwrap().value(id, 0),
             })
             .unwrap();
             fold_emitted(&mut folded, drain(&mut stream));
@@ -1214,20 +2075,17 @@ fn reparent_fanout_cost() {
             .calls
             .batch
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        authority
-            .calls
-            .prev_sibling
-            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         {
             let mut t = tree.lock().unwrap();
             t.detach("host");
             t.attach("host", Some("pageB".into()), None);
         }
+        let value = tree.lock().unwrap().value("host", 1);
         let started = std::time::Instant::now();
         tx.unbounded_send(MapDiff::Update {
             key: "host".into(),
-            value: arc(1),
+            value,
         })
         .unwrap();
         fold_emitted(&mut folded, drain(&mut stream));
@@ -1237,11 +2095,10 @@ fn reparent_fanout_cost() {
         let children = Calls::get(&authority.calls.children);
         let subtree = Calls::get(&authority.calls.subtree);
         let batch = Calls::get(&authority.calls.batch);
-        let prev_sib = Calls::get(&authority.calls.prev_sibling);
         println!(
             "REPARENT_FANOUT n={n} locate={locate} locate_batch={batch} children={children} \
-                 subtree={subtree} prev_sibling={prev_sib} total_calls={} in_memory_elapsed={:?}",
-            locate + children + subtree + prev_sib + batch,
+                 subtree={subtree} total_calls={} in_memory_elapsed={:?}",
+            locate + children + subtree + batch,
             elapsed
         );
 
@@ -1274,7 +2131,7 @@ fn scenario(
     let mut straw;
     let stream: &mut (dyn Stream<Item = Result<HomedDiff<String, Item>>> + Unpin) = match engine {
         Engine::Real => {
-            real = Box::pin(home_diffs(rx, authority.clone()));
+            real = Box::pin(home_diffs(rx, authority.clone(), stated));
             &mut real
         }
         Engine::Strawman => {
@@ -1561,11 +2418,8 @@ impl HomeAuthority<String> for BurstAuthority {
         self.seen.lock().unwrap().push((tag, id.to_string()));
         self.inner.locate(id, &mut ()).await
     }
-    async fn children_of(&self, parent: Option<&str>, _: &mut BurstTag) -> Result<Vec<String>> {
+    async fn children_of(&self, parent: &str, _: &mut BurstTag) -> Result<Vec<String>> {
         self.inner.children_of(parent, &mut ()).await
-    }
-    async fn prev_sibling(&self, id: &str, _: &mut BurstTag) -> Result<Option<String>> {
-        self.inner.prev_sibling(id, &mut ()).await
     }
     async fn subtree_of(&self, id: &str, _: &mut BurstTag) -> Result<Vec<String>> {
         self.inner.subtree_of(id, &mut ()).await
@@ -1604,7 +2458,7 @@ fn queued_diffs_share_one_memo_and_a_later_diff_gets_a_fresh_one() {
     });
 
     let (tx, rx) = futures::channel::mpsc::unbounded::<MapDiff<String, Arc<Item>>>();
-    let mut stream = Box::pin(home_diffs(rx, authority));
+    let mut stream = Box::pin(home_diffs(rx, authority, stated));
 
     for k in ["a", "b", "c"] {
         tx.unbounded_send(MapDiff::Insert {
@@ -1638,6 +2492,22 @@ fn queued_diffs_share_one_memo_and_a_later_diff_gets_a_fresh_one() {
         "a diff sent after the source went Pending must open a new burst with a fresh memo — \
              a memo spanning that gap could serve a row a write in between had replaced"
     );
+}
+
+/// Example-based: one error path with one input.
+#[test]
+fn a_block_that_the_authority_does_not_hold_is_an_error_that_names_it() {
+    let authority = Arc::new(TestAuthority::new(Arc::new(Mutex::new(Tree::new()))));
+    let diff = MapDiff::Insert {
+        key: "unknown".to_string(),
+        value: arc(0),
+    };
+    let mut stream = Box::pin(home_diffs(futures::stream::iter([diff]), authority, stated));
+    let error = drain(&mut stream)
+        .into_iter()
+        .find_map(Result::err)
+        .expect("a block without a place has no line in a file");
+    assert!(format!("{error:#}").contains("unknown"), "{error:#}");
 }
 
 // ---- DI-level supervision (Inc 2 prerequisite) -----------------------
@@ -1714,13 +2584,9 @@ mod supervision {
             self.gate()?;
             self.inner.locate(id, m).await
         }
-        async fn children_of(&self, parent: Option<&str>, m: &mut ()) -> Result<Vec<String>> {
+        async fn children_of(&self, parent: &str, m: &mut ()) -> Result<Vec<String>> {
             self.gate()?;
             self.inner.children_of(parent, m).await
-        }
-        async fn prev_sibling(&self, id: &str, m: &mut ()) -> Result<Option<String>> {
-            self.gate()?;
-            self.inner.prev_sibling(id, m).await
         }
         async fn subtree_of(&self, id: &str, m: &mut ()) -> Result<Vec<String>> {
             self.gate()?;
@@ -1746,7 +2612,7 @@ mod supervision {
                 other => anyhow::bail!("test row has no string id: {other:?}"),
             },
             |r: &StorageEntity| match r.get("content") {
-                Some(Value::Integer(i)) => Ok(Item { content: *i as u8 }),
+                Some(Value::Integer(i)) => Ok(Arc::unwrap_or_clone(arc(*i as u8))),
                 other => anyhow::bail!("test row has no integer content: {other:?}"),
             },
         )
@@ -1873,7 +2739,7 @@ mod supervision {
         let tree = Arc::new(Mutex::new(Tree::new()));
         let authority = Arc::new(FlakyAuthority::new(tree.clone()));
         let (tx, rx) = futures::channel::mpsc::unbounded::<MapDiff<String, Arc<Item>>>();
-        let mut stream = Box::pin(home_diffs(rx, authority.clone()));
+        let mut stream = Box::pin(home_diffs(rx, authority.clone(), stated));
 
         tree.lock().unwrap().live.insert(ROOT.into());
         tx.unbounded_send(MapDiff::Insert {
@@ -1954,7 +2820,7 @@ mod supervision {
         let stream_authority = authority.clone();
         let mut supervisor = Box::pin(run_supervised(
             "test-home-by",
-            move || stream_feed.home_by(stream_authority.clone()),
+            move || stream_feed.home_by(stream_authority.clone(), stated),
             tx,
             |_, _, _| panic!("must not give up on a single transient fault"),
             tokio_util::sync::CancellationToken::new(),
@@ -2031,7 +2897,7 @@ mod supervision {
         let stream_authority = authority.clone();
         let mut supervisor = Box::pin(run_supervised(
             "test-home-by",
-            move || stream_feed.home_by(stream_authority.clone()),
+            move || stream_feed.home_by(stream_authority.clone(), stated),
             tx,
             move |_, restarts, err| {
                 recorder
@@ -2090,7 +2956,11 @@ mod supervision {
         let mut supervisor = Box::pin(run_supervised(
             "test-home-by",
             move || {
-                stream_feed.home_by_with_progress(stream_authority.clone(), stream_progress.clone())
+                stream_feed.home_by_with_progress(
+                    stream_authority.clone(),
+                    stated,
+                    stream_progress.clone(),
+                )
             },
             tx,
             |_, _, _| {},
@@ -2140,7 +3010,7 @@ mod supervision {
         let stream_authority = authority.clone();
         let mut supervisor = Box::pin(run_supervised(
             "test-home-by",
-            move || stream_feed.home_by(stream_authority.clone()),
+            move || stream_feed.home_by(stream_authority.clone(), stated),
             tx,
             |_, restarts, err| {
                 panic!(
@@ -2173,10 +3043,51 @@ mod supervision {
         let c = &authority.inner.calls;
         let calls = (Calls::get(&c.locate)
             + Calls::get(&c.children)
-            + Calls::get(&c.prev_sibling)
             + Calls::get(&c.subtree)
             + Calls::get(&c.batch)) as usize;
         (calls, resets, folded, tree)
+    }
+
+    /// Fold-equality after recovery must hold for EVERY fault position, not
+    /// just the one a hand-written test happens to pick.
+    ///
+    /// The position is generated as a fraction of the run's own fault-free
+    /// authority-call count — measured by an unarmed dry run of the same op
+    /// sequence — so the fault always lands somewhere inside this case's call
+    /// sequence instead of falling off the end of a fixed range. That covers
+    /// every phase the fault-free run has: the boot `Replace`, each op's
+    /// fan-out, the `locate_batch` of a re-seed after a `Replace`/`Clear` op,
+    /// and a `subtree_of` inside a page-toggle rehome.
+    fn recovers_from_a_fault(
+        ops: &[Op],
+        fault_pick: usize,
+    ) -> std::result::Result<(), TestCaseError> {
+        let (calls, _, _, _) = drive_supervised(ops, None);
+        prop_assert!(calls > 0, "boot alone must read the authority");
+        let fault_at = fault_pick % calls;
+
+        let (_, resets, folded, tree) = drive_supervised(ops, Some(fault_at));
+
+        // The dry run's prefix is identical up to the fault, so a position
+        // inside it always fires: boot Reset plus a restart.
+        prop_assert_eq!(
+            resets,
+            2,
+            "the fault at authority call {} of {} must kill the stream exactly once and be \
+             respawned exactly once",
+            fault_at,
+            calls
+        );
+        prop_assert_eq!(
+            observed(&folded, &tree),
+            reference(&tree),
+            "fold diverged from the authority after recovering from a fault at authority call {} \
+             of {}; ops = {:?}",
+            fault_at,
+            calls,
+            ops
+        );
+        Ok(())
     }
 
     proptest! {
@@ -2185,44 +3096,25 @@ mod supervision {
             ..ProptestConfig::default()
         })]
 
-        /// Fold-equality after recovery must hold for EVERY fault position,
-        /// not just the one a hand-written test happens to pick.
-        ///
-        /// The position is generated as a fraction of the run's own
-        /// fault-free authority-call count — measured by an unarmed dry run
-        /// of the same op sequence — so the fault always lands somewhere
-        /// inside this case's call sequence instead of falling off the end
-        /// of a fixed range. That covers every phase the fault-free run has:
-        /// the boot `Replace`, each op's fan-out, the `locate_batch` of a
-        /// re-seed after a `Replace`/`Clear` op, and a `subtree_of` inside a
-        /// page-toggle rehome.
         #[test]
         fn prop_supervised_recovers_from_a_fault_at_any_authority_call(
             ops in prop::collection::vec(op_strategy(), 0..24),
             fault_pick in 0usize..100_000,
         ) {
-            let (calls, _, _, _) = drive_supervised(&ops, None);
-            prop_assert!(calls > 0, "boot alone must read the authority");
-            let fault_at = fault_pick % calls;
-
-            let (_, resets, folded, tree) = drive_supervised(&ops, Some(fault_at));
-
-            // The dry run's prefix is identical up to the fault, so a
-            // position inside it always fires: boot Reset plus a restart.
-            prop_assert_eq!(
-                resets, 2,
-                "the fault at authority call {} of {} must kill the stream exactly once \
-                     and be respawned exactly once",
-                fault_at, calls
-            );
-            prop_assert_eq!(
-                observed(&folded, &tree),
-                reference(&tree),
-                "fold diverged from the authority after recovering from a fault at \
-                     authority call {} of {}; ops = {:?}",
-                fault_at, calls, ops
-            );
+            recovers_from_a_fault(&ops, fault_pick)?;
         }
+    }
+
+    /// Two blocks without a parent are in no document and have no order.
+    #[test]
+    fn blocks_without_a_parent_recover_from_a_fault_at_the_first_call() {
+        let top = |k, after| Op::Set {
+            k,
+            parent: 6,
+            after,
+            content: 0,
+        };
+        recovers_from_a_fault(&[top(2, 0), top(0, 3)], 0).unwrap();
     }
 
     mod settle_spec;

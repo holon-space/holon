@@ -206,6 +206,9 @@ crates/holon-integration-tests/tests/org_suite/conflict_copy_on_adoption.rs	live
 crates/holon-integration-tests/tests/org_suite/doc_id_writeback_stability.rs	liveness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/idless_external_reedit_dup.rs	liveness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/journals_seed_file_collision.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/org_suite/outside_edit_keeps_unsaved_edit.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/org_suite/outside_edit_keeps_unsaved_edit.rs	liveness	assert!(std::time::Instant::now() < deadline, "{case:?}: no child");
+crates/holon-integration-tests/tests/org_suite/outside_edit_keeps_unsaved_edit.rs	liveness	assert!(std::time::Instant::now() < deadline, "{case:?}: no row");
 crates/holon-integration-tests/tests/org_suite/reparent_clears_removed_values.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/reparent_clears_removed_values.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,

@@ -62,13 +62,9 @@ impl HomeAuthority<String> for HeldAuthority {
         self.gate().await;
         self.inner.locate(id, m).await
     }
-    async fn children_of(&self, parent: Option<&str>, m: &mut ()) -> Result<Vec<String>> {
+    async fn children_of(&self, parent: &str, m: &mut ()) -> Result<Vec<String>> {
         self.gate().await;
         self.inner.children_of(parent, m).await
-    }
-    async fn prev_sibling(&self, id: &str, m: &mut ()) -> Result<Option<String>> {
-        self.gate().await;
-        self.inner.prev_sibling(id, m).await
     }
     async fn subtree_of(&self, id: &str, m: &mut ()) -> Result<Vec<String>> {
         self.gate().await;
@@ -253,7 +249,7 @@ impl Slice {
         let (f, a, p) = (feed.clone(), authority.clone(), progress.clone());
         let supervisor: Pin<Box<dyn Future<Output = ()>>> = Box::pin(run_supervised(
             VIEW,
-            move || f.home_by_with_progress(a.clone(), p.clone()),
+            move || f.home_by_with_progress(a.clone(), stated, p.clone()),
             tx,
             |component, restarts, err: &anyhow::Error| {
                 panic!("{component} gave up after {restarts} restarts: {err:#}")
@@ -390,8 +386,8 @@ impl Slice {
     fn take(&mut self) {
         while let Ok(item) = self.rx.try_recv() {
             match item {
-                Supervised::Diff(Homed::Diff(diff)) => {
-                    fold_emitted(&mut self.folded, vec![Ok(diff)])
+                Supervised::Diff(Homed::Burst(diffs)) => {
+                    fold_emitted(&mut self.folded, diffs.into_iter().map(Ok).collect())
                 }
                 Supervised::Diff(Homed::Through(seq)) => self.cons = seq,
                 Supervised::Reset => panic!("a supervised restart is outside the spec"),

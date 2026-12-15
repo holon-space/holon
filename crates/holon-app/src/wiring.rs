@@ -487,14 +487,9 @@ impl FrontendInjectorExt for Injector {
                 )) as Arc<dyn holon_core::WriteTierAuthority>
             }));
 
-            // 3-way text merger for the no-store conflict path (spec 0008
-            // §3.1). Registered unconditionally here — NOT inside the
-            // `loro_enabled` block — because the conflict path it serves is
-            // SqlOnly/`Direct` mode (no Loro store). The impl is a transient
-            // LoroText (the merge *function* only; it needs the `loro` crate,
-            // not a live doc), so it is safe to construct in both modes; the
-            // file-sync controller consults it only when `Consolidator::Store`
-            // owns the store.
+            // 3-way text merger for an outside edit of a block that Holon
+            // changed too (spec 0008 §3.1). It needs the `loro` crate, not a
+            // live doc, so every storage mode has it.
             self.provide::<dyn holon_filesystem::ThreeWayTextMerge>(Provider::root(|_| {
                 Arc::new(holon_loro::TransientLoroTextMerge::default())
                     as Arc<dyn holon_filesystem::ThreeWayTextMerge>

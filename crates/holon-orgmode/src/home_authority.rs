@@ -41,7 +41,6 @@ pub struct HomeBurstMemo {
     rows: BlockRowMemo,
     /// `parent -> ordered children`. Also serves the `subtree_of` BFS.
     children: BTreeMap<EntityUri, Vec<EntityUri>>,
-    prev_sibling: BTreeMap<EntityUri, Option<EntityUri>>,
     /// Resolved owning document per id — the shared ancestor suffix of every
     /// sibling walk in the burst.
     docs: BTreeMap<EntityUri, DocHome>,
@@ -280,16 +279,6 @@ impl BlockHomeAuthority {
         ))
     }
 
-    /// The ordering seam's own answer. No longer on the serving path — it is
-    /// the INDEPENDENT oracle the dual-read audits the derived answer against,
-    /// which is what keeps that audit from agreeing with itself.
-    async fn read_prev_sibling(&self, id: &EntityUri) -> Result<Option<EntityUri>> {
-        self.ordering
-            .prev_sibling(id)
-            .await
-            .map_err(|e| anyhow::anyhow!("prev_sibling({id}) failed: {e}"))
-    }
-
     async fn read_children(&self, parent: &EntityUri) -> Result<Vec<EntityUri>> {
         self.ordering
             .children(parent)
@@ -348,38 +337,6 @@ impl BlockHomeAuthority {
             .get(self.reader.as_ref(), id, Some(&self.locate_reads))
             .await
     }
-
-    /// `prev` derived from the two reads the burst already performs: the row
-    /// `locate` put in the memo names the parent, and the parent's ordered
-    /// children are the same list `children_of` asks for.
-    ///
-    /// Delegating to [`BlockOrdering::prev_sibling`] instead would re-issue
-    /// both statements underneath the memo, where no memoization can reach
-    /// them — so a burst carrying N siblings of one parent read that parent's
-    /// order N times. Deriving here reads it once per distinct parent.
-    async fn derive_prev_sibling(
-        &self,
-        id: &EntityUri,
-        memo: &mut HomeBurstMemo,
-    ) -> Result<Option<EntityUri>> {
-        let Some(block) = memo
-            .rows
-            .get(self.reader.as_ref(), id, Some(&self.locate_reads))
-            .await?
-        else {
-            anyhow::bail!("prev_sibling({id}): the authority does not hold that block");
-        };
-        // The root sentinel is not a parent: a block directly under it has no
-        // sibling order at all.
-        if !block.parent_id.is_block() {
-            return Ok(None);
-        }
-        let siblings = self.children_uris(&block.parent_id, memo).await?;
-        let Some(pos) = siblings.iter().position(|s| s == id) else {
-            return Ok(None);
-        };
-        Ok(pos.checked_sub(1).map(|i| siblings[i].clone()))
-    }
 }
 
 #[async_trait]
@@ -419,40 +376,9 @@ impl HomeAuthority<DocHome> for BlockHomeAuthority {
     }
 
     #[tracing::instrument(skip_all, name = "home.children_of")]
-    async fn children_of(
-        &self,
-        parent: Option<&str>,
-        memo: &mut HomeBurstMemo,
-    ) -> Result<Vec<String>> {
-        let parent_uri = match parent {
-            Some(p) => EntityUri::parse(p)?,
-            None => EntityUri::no_parent(),
-        };
-        let kids = self.children_uris(&parent_uri, memo).await?;
+    async fn children_of(&self, parent: &str, memo: &mut HomeBurstMemo) -> Result<Vec<String>> {
+        let kids = self.children_uris(&EntityUri::parse(parent)?, memo).await?;
         Ok(kids.into_iter().map(|k| k.as_str().to_string()).collect())
-    }
-
-    async fn prev_sibling(&self, id: &str, memo: &mut HomeBurstMemo) -> Result<Option<String>> {
-        let span = billed_span!(self, "home.prev_sibling", &[id]);
-        async move {
-            let uri = EntityUri::parse(id)?;
-            if let Some(hit) = memo.prev_sibling.get(&uri).cloned() {
-                if memo.dual_read() {
-                    agree(
-                        "prev_sibling",
-                        &uri,
-                        &hit,
-                        &self.read_prev_sibling(&uri).await?,
-                    )?;
-                }
-                return Ok(hit.map(|p| p.as_str().to_string()));
-            }
-            let prev = self.derive_prev_sibling(&uri, memo).await?;
-            memo.prev_sibling.insert(uri, prev.clone());
-            Ok(prev.map(|p| p.as_str().to_string()))
-        }
-        .instrument(span)
-        .await
     }
 
     #[tracing::instrument(skip_all, name = "home.subtree_of")]

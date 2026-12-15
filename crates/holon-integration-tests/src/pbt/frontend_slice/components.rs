@@ -9384,6 +9384,7 @@ fn named_file_names(kind: &holon_conditions::ConditionKind) -> Vec<String> {
             .collect(),
         holon_conditions::ConditionKind::DeletedBlockKeptInFile { file }
         | holon_conditions::ConditionKind::DeletionEndedByEdit { file }
+        | holon_conditions::ConditionKind::DeletedBlockChangedInHolon { file }
         | holon_conditions::ConditionKind::FileEditOverruled { file, .. }
         | holon_conditions::ConditionKind::HolonEditOverruled { file, .. } => vec![name(file)],
         holon_conditions::ConditionKind::VaultIngestFailed(refusals) => refusals

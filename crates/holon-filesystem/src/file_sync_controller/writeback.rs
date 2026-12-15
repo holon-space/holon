@@ -352,7 +352,7 @@ impl FileSyncController {
             return Ok(false);
         };
         let rendered = self.render_file_by_doc_id(doc, path).await?;
-        Ok(self.keep_copies(path, home, rendered, &disk)? == disk)
+        Ok(self.keep_copies(path, home, &rendered, &disk)? == disk)
     }
 
     /// The failure of `doc`'s catch-up on its current input as an error:
@@ -374,10 +374,15 @@ impl FileSyncController {
                     ));
                 }
                 Some(WhyNot::FailedOnThisInput(cause)) => {
-                    return Err(anyhow::anyhow!(
-                        "write-back of {doc} failed: {}",
-                        cause.text
-                    ));
+                    let failed = anyhow::anyhow!("write-back of {doc} failed: {}", cause.text);
+                    return Err(match self.stall_disclosed.get(doc) {
+                        Some((_, shown)) if *shown == cause.text => {
+                            failed.context(super::AlreadyDisclosed(format!(
+                                "write-back of {doc} waits for a change"
+                            )))
+                        }
+                        _ => failed,
+                    });
                 }
                 _ => {}
             }
@@ -583,15 +588,17 @@ impl FileSyncController {
         let disk_text = basis.content.clone().unwrap_or_default();
         let rendered = match self.owed.get(doc) {
             Some(owed) => owed.rendered.clone(),
-            None => {
-                let rendered = match self.render_file_by_doc_id(doc, &path).await {
-                    Ok(r) => r,
-                    Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
-                };
-                match self.keep_copies(&path, &canonical, rendered, &disk_text) {
-                    Ok(r) => r,
-                    Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
-                }
+            None => match self.render_file_by_doc_id(doc, &path).await {
+                Ok(r) => r,
+                Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
+            },
+        };
+        let rendered = match self.keep_copies(&path, &canonical, &rendered, &disk_text) {
+            Ok(r) => r,
+            Err(e) => {
+                let cause = e.to_string();
+                self.disclose_stall(doc, &path, &cause);
+                return EffectResult::Failed(Cause::definite(cause));
             }
         };
         if at_home && BaseSidecars::hash(&rendered) == base_hash {
@@ -852,9 +859,24 @@ impl FileSyncController {
         }
     }
 
-    /// A stall whose catch-up no longer carries a retryable mark landed or
-    /// was superseded, so its condition is lifted, unless a save of the user
-    /// still waits at the exchange temp path.
+    fn fails_as_disclosed(&self, doc: &EntityUri) -> bool {
+        let Some((_, shown)) = self.stall_disclosed.get(doc) else {
+            return false;
+        };
+        self.net.read(|exec| {
+            wn::CATCH_UP.iter().any(|transition| {
+                matches!(
+                    wn::why_not(exec, transition, doc.as_str()),
+                    Some(WhyNot::FailedOnThisInput(cause)) if cause.text == *shown
+                )
+            })
+        })
+    }
+
+    /// A stall whose catch-up no longer carries a retryable mark, nor the
+    /// disclosed failure on its current input, landed or was superseded, so its
+    /// condition is lifted, unless a save of the user still waits at the
+    /// exchange temp path.
     fn reconcile_stalls(&mut self) {
         let failing: Vec<String> = self.net.read(|exec| {
             exec.marks()
@@ -868,6 +890,7 @@ impl FileSyncController {
             .filter(|(doc, (path, _))| {
                 !failing.iter().any(|f| f == doc.as_str())
                     && !self.slot_in_use(&CanonicalPath::new(path))
+                    && !self.fails_as_disclosed(doc)
             })
             .map(|(doc, _)| doc.clone())
             .collect();
@@ -1112,7 +1135,7 @@ impl FileSyncController {
         let rendered = self.keep_copies(
             path,
             &canonical,
-            rendered,
+            &rendered,
             basis.content.as_deref().unwrap_or(""),
         )?;
         match self

@@ -1,3 +1,5 @@
+#[cfg(feature = "di")]
+mod a_change_in_holon_reaches_its_files_whole;
 mod a_deleted_page_leaves_no_file;
 mod a_lagging_page_registry_keeps_the_page_header;
 mod a_registered_mount_file_takes_edits_after_boot;
@@ -27,7 +29,6 @@ mod overruled_edit_compares_in_file_terms;
 mod page_id_with_a_scheme_is_refused;
 mod page_rename_retires_old_file;
 mod poll_new_files_containment;
-mod prev_sibling_reads_sibling_order_once_per_parent;
 #[cfg(feature = "di")]
 mod proposal_writes_do_not_amplify;
 mod refused_writeback_is_disclosed;

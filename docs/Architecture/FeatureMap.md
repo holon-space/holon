@@ -274,7 +274,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `EditBlockCopy` — a copy edited on disk while Holon edits the same block: the later release merges both, or refuses and discloses when both changed the keyword apart (D229.b)
 - `EditDecisionPairHeld` — a judged write holds the decision subtree it judged until it has written, so a second write on that subtree is judged against the first one's result, never beside it
 - `EditDecisionSubtree` — a Holon-side write whose result the decision block adapter refuses must be refused before it lands, and a write whose result it accepts must land, even when only the whole gesture is legal
-- `ExternalLineEdit` — a line edited on disk keeps its block's id, a line deleted on disk leaves the store, and the later observed of a store edit and a disk edit of one block wins
+- `ExternalLineEdit` — a line edited on disk keeps its block's id, a line deleted on disk leaves the store, and the later observed of a store edit and a disk edit of the same line wins; an edit of another line of the block keeps both
 - `FailNextDispatch` — the ops that depend on a failed op are cancelled with one disclosure
 - `FinishCutPaste` — the later save resolves a block held by two files: adopted and merged with Holon's edits, refused when both were edited apart (the next deletion decides), or left with its owner (D229.b)
 - `FullSync` — a full re-sync leaves every live watch rendering the synced state

@@ -622,6 +622,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process.
     DeletionEndedByEdit { file: String },
+    /// `subject`, a block id, was deleted from `file` while a change made to
+    /// it in Holon, or to a block below it, was not in the file yet. Holon put
+    /// it back, so that change is not lost.
+    ///
+    /// All-clear: none in this process.
+    DeletedBlockChangedInHolon { file: String },
     /// `subject`, a vault folder, already resolves to the page `existing_id`,
     /// and its folder companion declares `companion_id` for the same position.
     /// The existing page stands: adopting the companion's id would leave that
@@ -992,6 +998,7 @@ impl ConditionKind {
     pub const DELETION_UNDONE_BLOCK_IN_OTHER_FILE: &'static str =
         "deletion-undone-block-in-other-file";
     pub const DELETION_ENDED_BY_EDIT: &'static str = "deletion-ended-by-edit";
+    pub const DELETED_BLOCK_CHANGED_IN_HOLON: &'static str = "deleted-block-changed-in-holon";
     pub const COMPANION_PAGE_ID_OVERRULED: &'static str = "companion-page-id-overruled";
     pub const FILE_EDIT_OVERRULED: &'static str = "file-edit-overruled";
     pub const HOLON_EDIT_OVERRULED: &'static str = "holon-edit-overruled";
@@ -1103,6 +1110,7 @@ impl ConditionKind {
                 Self::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
             }
             Self::DeletionEndedByEdit { .. } => Self::DELETION_ENDED_BY_EDIT,
+            Self::DeletedBlockChangedInHolon { .. } => Self::DELETED_BLOCK_CHANGED_IN_HOLON,
             Self::CompanionPageIdOverruled { .. } => Self::COMPANION_PAGE_ID_OVERRULED,
             Self::FileEditOverruled { .. } => Self::FILE_EDIT_OVERRULED,
             Self::HolonEditOverruled { .. } => Self::HOLON_EDIT_OVERRULED,
@@ -1188,12 +1196,15 @@ impl IngestRefusals {
 }
 
 /// What Holon did to a block whose edit in an org file it overrules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HolonChange {
     Deleted,
     Moved,
-    /// Edited its text, by more than a merge with the file's edit can take.
-    Edited,
+    /// Changed `fields` to other values than the file did. Every other change
+    /// of the file is applied.
+    Edited {
+        fields: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for HolonChange {
@@ -1201,7 +1212,7 @@ impl std::fmt::Display for HolonChange {
         f.write_str(match self {
             Self::Deleted => "deleted",
             Self::Moved => "moved",
-            Self::Edited => "edited",
+            Self::Edited { .. } => "edited",
         })
     }
 }

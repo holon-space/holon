@@ -16,6 +16,7 @@ use holon_api::BlockContent;
 use holon_api::EntityUri;
 use holon_api::capability::Consolidator;
 
+use crate::cell_registry::ContentMerge;
 use crate::consolidator::Seen;
 use crate::traits::Result;
 
@@ -267,6 +268,14 @@ pub trait BlockOrdering: Send + Sync {
     /// impls delete from Loro (the outbound projector emits the SQL delete);
     /// SqlOnly impls delete the SQL row directly.
     async fn delete_in_tree(&self, params: holon_api::StorageEntity) -> Result<()>;
+
+    /// Replace the text and marks of `block_id` in the upstream tree by what
+    /// `merge` makes of the current ones, with no write of the block between
+    /// the read and the write. The direct-store mode has no such text: there
+    /// the merged text goes through [`update_in_tree`](Self::update_in_tree).
+    async fn merge_content(&self, block_id: &EntityUri, _: &mut ContentMerge<'_>) -> Result<()> {
+        Err(format!("{block_id}: this ordering holds no live text to merge into").into())
+    }
 
     /// Copy-on-write seed refresh: for each `(id, content)` whose block exists
     /// in the authority with DIFFERENT content, rewrite it to the current

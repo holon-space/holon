@@ -307,10 +307,10 @@ pub use holon_pattern::pattern;
 pub use holon_pattern::schema;
 // Re-export inline-mark types (rich text)
 pub use inline_mark::{
-    DerivedLink, EntityRef, InlineMark, LinkKind, MarkClass, MarkSpan, SplitContentMarks,
-    SplitSide, StyleFlags, StyledRun, canonicalize_marks, canonicalize_marks_against,
-    derive_block_links, mark_style_flags, marks_from_json, marks_to_json, split_content_marks,
-    style_fingerprint,
+    DerivedLink, EntityRef, InlineMark, LinkKind, MarkClass, MarkSpan, MarkedText,
+    SplitContentMarks, SplitSide, StyleFlags, StyledRun, canonicalize_marks,
+    canonicalize_marks_against, derive_block_links, mark_style_flags, marks_from_json,
+    marks_to_json, split_content_marks, style_fingerprint,
 };
 // Re-export input types
 pub use input_types::{Key, KeyChord};

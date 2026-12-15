@@ -3,9 +3,9 @@
 //! Holon change has landed. The saved file then still holds the block where
 //! the Loro tree no longer does. The vault must converge: the edit reaches the
 //! store, the Holon change stands, and the write-back carries it to disk.
-//! When the editor also changed the block Holon changed — its text or only a
+//! When the editor also changed the block Holon deleted — its text or only a
 //! property — the block's file text it loses is disclosed as a condition
-//! naming it.
+//! naming it. An edit of a block Holon moved lands at the block's new place.
 //!
 //! @pbt kind harness
 //! @pbt covers delete-races-file-edit — a Holon delete or move racing an
@@ -173,7 +173,7 @@ fn a_move_racing_an_external_edit_of_the_same_file_converges() {
 }
 
 #[test]
-fn a_move_racing_an_external_edit_of_the_moved_block_discloses_the_lost_text() {
+fn a_move_racing_an_external_edit_of_the_moved_block_keeps_both() {
     let rt = runtime();
     rt.clone().block_on(holon_change_races_edit(
         rt,
@@ -183,7 +183,7 @@ fn a_move_racing_an_external_edit_of_the_moved_block_discloses_the_lost_text() {
 }
 
 #[test]
-fn a_move_racing_a_property_only_edit_of_the_moved_block_discloses_the_lost_text() {
+fn a_move_racing_a_property_only_edit_of_the_moved_block_keeps_both() {
     let rt = runtime();
     rt.clone().block_on(holon_change_races_edit(
         rt,
@@ -244,7 +244,7 @@ async fn holon_change_races_edit(
     );
     let mut edited = before.replacen("* Alpha", "* Alpha edited outside", 1);
     assert_ne!(edited, before, "the editor's change must touch Alpha");
-    let lost_marker = match beta_edit {
+    let beta_marker = match beta_edit {
         BetaEdit::Untouched => None,
         BetaEdit::Content => {
             edited = edited.replacen("\n* Beta", "\n* Beta edited outside", 1);
@@ -255,9 +255,19 @@ async fn holon_change_races_edit(
             Some(":OWNER: editor")
         }
     };
-    if let Some(marker) = lost_marker {
+    if let Some(marker) = beta_marker {
         assert!(edited.contains(marker), "the editor must edit Beta");
     }
+    // A move and an edit of the moved block are two fields; a delete overrules
+    // the edit.
+    let lost_marker = match change {
+        HolonChange::DeleteBeta => beta_marker,
+        HolonChange::IndentBetaUnderAlpha => None,
+    };
+    let beta_text = match (change, beta_edit) {
+        (HolonChange::IndentBetaUnderAlpha, BetaEdit::Content) => "Beta edited outside",
+        _ => "Beta",
+    };
     env.write_org_file("vault.org", &edited)
         .await
         .expect("the editor saves vault.org");
@@ -273,8 +283,9 @@ async fn holon_change_races_edit(
             HolonChange::DeleteBeta => beta.is_none() && !on_disk.contains("d91-beta"),
             HolonChange::IndentBetaUnderAlpha => {
                 beta.as_ref().map(|(c, p)| (c.as_str(), p.as_str()))
-                    == Some(("Beta", "block:d91-alpha"))
-                    && on_disk.contains("\n** Beta\n")
+                    == Some((beta_text, "block:d91-alpha"))
+                    && on_disk.contains(&format!("\n** {beta_text}\n"))
+                    && beta_marker.is_none_or(|marker| on_disk.contains(marker))
             }
         };
         let disclosed = overruled_text(&env, "block:d91-beta");
@@ -343,7 +354,7 @@ async fn holon_change_races_edit(
         HolonChange::DeleteBeta => beta.is_none(),
         HolonChange::IndentBetaUnderAlpha => {
             beta.as_ref().map(|(c, p)| (c.as_str(), p.as_str()))
-                == Some(("Beta", "block:d91-alpha"))
+                == Some((beta_text, "block:d91-alpha"))
         }
     };
     assert!(

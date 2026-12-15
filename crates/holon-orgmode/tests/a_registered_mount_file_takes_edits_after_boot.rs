@@ -2420,18 +2420,27 @@ fn chunk_of(text: &str, id: &EntityUri) -> Option<String> {
     Some(chunk.trim_end().to_string())
 }
 
+fn headline_text(chunk: &str) -> String {
+    let line = chunk.lines().next().expect("a chunk starts at a headline");
+    line.trim_start_matches("* ").to_string()
+}
+
 /// What the store must hold once the controller has seen an outside edit.
+/// `was` is the headline the edit replaced or removed: a block Holon changed
+/// to another text stays, and a condition names it.
 #[derive(Clone, Debug)]
 enum Expect {
     Content {
         id: EntityUri,
         text: String,
+        was: String,
     },
     Exists {
         text: String,
     },
     Gone {
         id: EntityUri,
+        was: String,
     },
     /// `id` comes after `prev` among the document's blocks.
     After {
@@ -2458,7 +2467,9 @@ enum Expect {
 impl Expect {
     fn block(&self) -> Option<&EntityUri> {
         match self {
-            Expect::Content { id, .. } | Expect::Gone { id } | Expect::After { id, .. } => Some(id),
+            Expect::Content { id, .. } | Expect::Gone { id, .. } | Expect::After { id, .. } => {
+                Some(id)
+            }
             Expect::Exists { .. } | Expect::Title { .. } | Expect::TitleKept { .. } => None,
         }
     }
@@ -2504,14 +2515,15 @@ fn edited(disk: &str, i: usize, edit: &OutsideEdit) -> (Expect, String) {
             let chunk = &chunks[c];
             let first = chunk.find('\n').map_or(chunk.len(), |n| n + 1);
             let id = chunk_id(chunk).expect("picked among headlines with an id");
+            let was = headline_text(chunk);
             chunks[c] = format!("* {text}\n{}", &chunk[first..]);
-            Expect::Content { id, text }
+            Expect::Content { id, text, was }
         }
         OutsideEdit::Delete { pick } if !with_id.is_empty() => {
             let c = with_id[pick % with_id.len()];
             let id = chunk_id(&chunks[c]).expect("picked among headlines with an id");
-            chunks.remove(c);
-            Expect::Gone { id }
+            let was = headline_text(&chunks.remove(c));
+            Expect::Gone { id, was }
         }
         // A move needs another identified headline to land after.
         OutsideEdit::Move { pick } if with_id.len() >= 2 => {
@@ -2539,12 +2551,31 @@ fn edited(disk: &str, i: usize, edit: &OutsideEdit) -> (Expect, String) {
     (expect, format!("{head}{}", chunks.concat()))
 }
 
+/// Holon changed `block` from `was`, the text on disk, and a condition says
+/// that this change overruled the file. The harness wires no text merger, so
+/// two changes of one text are a conflict here.
+fn holon_change_stands(v: &Vault, block: &Block, was: &str) -> bool {
+    let by_holon = ["edit ", "peer "]
+        .iter()
+        .any(|p| block.content.starts_with(p));
+    by_holon
+        && block.content != was
+        && v.disclosures
+            .calls()
+            .contains(&format!("overruled {}", block.id))
+}
+
 fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
     let children = doc_children(v);
     let ok = match expect {
-        Expect::Content { id, text } => children.iter().any(|b| b.id == *id && b.content == *text),
+        Expect::Content { id, text, was } => children
+            .iter()
+            .any(|b| b.id == *id && (b.content == *text || holon_change_stands(v, b, was))),
         Expect::Exists { text } => children.iter().any(|b| b.content == *text),
-        Expect::Gone { id } => !v.store.lock().unwrap().contains_key(id),
+        Expect::Gone { id, was } => match v.store.lock().unwrap().get(id) {
+            Some(b) => holon_change_stands(v, b, was),
+            None => true,
+        },
         Expect::After { id, prev } => {
             let at = |want: &EntityUri| children.iter().position(|b| b.id == *want);
             matches!((at(prev), at(id)), (Some(p), Some(i)) if p < i)
@@ -3205,13 +3236,7 @@ impl Run {
     }
 
     async fn holon(&mut self, i: usize, edit: &Edit) -> Result<(), String> {
-        let (id, text) = self.apply(i, edit).await?;
-        // Holon's edit of a block the user changed unseen is a race; the
-        // 3-way rule of org files decides it, which the comparison with the
-        // ordinary file judges. The harness wires no text merger, so the
-        // rule there is whole-value LWW: the file wins.
-        let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
-        self.unseen.retain(|e| e.block() != Some(&id));
+        let (_, text) = self.apply(i, edit).await?;
         self.stalls()?;
         self.seen_all()?;
         file_matches_store(&self.v)?;
@@ -3225,10 +3250,7 @@ impl Run {
                 ));
             }
         }
-        match raced {
-            true => Ok(()),
-            false => text_is_a_headline_on_disk(&self.v, &text),
-        }
+        text_is_a_headline_on_disk(&self.v, &text)
     }
 
     /// The mount file keeps its bytes, the refusal is disclosed, and the
@@ -3239,9 +3261,7 @@ impl Run {
         self.fs.refuses_exchange.store(true, Ordering::SeqCst);
         let applied = self.apply(i, edit).await;
         self.fs.refuses_exchange.store(false, Ordering::SeqCst);
-        let (id, text) = applied?;
-        let raced = self.unseen.iter().any(|e| e.block() == Some(&id));
-        self.unseen.retain(|e| e.block() != Some(&id));
+        let (_, text) = applied?;
         self.stalls()?;
         self.seen_all()?;
         let after = std::fs::read_to_string(&self.v.path).map_err(|e| format!("read: {e}"))?;
@@ -3250,12 +3270,8 @@ impl Run {
                 "Holon wrote the mount file without an exchange.\n--- before\n{before}\n--- after\n{after}"
             ));
         }
-        // A raced edit the file wins (3-way rule) leaves no write to refuse.
         if file_matches_store(&self.v).is_ok() {
-            return match raced {
-                true => Ok(()),
-                false => Err("the edit left the file equal to the store's render".to_string()),
-            };
+            return Err("the edit left the file equal to the store's render".to_string());
         }
         let refused = format!("swap refused {}", self.v.path.display());
         if !self.v.disclosures.calls()[calls..]
@@ -3269,14 +3285,14 @@ impl Run {
         }
         self.swap_refused_at = Some(calls);
         self.diverged = true;
-        match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
+        match doc_children(&self.v).iter().any(|b| b.content == text) {
             true => Ok(()),
             false => Err(format!("the store lost the edit {text:?}")),
         }
     }
 
     /// The user's save survives Holon's write and reaches the store; Holon's
-    /// edit stays unless the save raced it on the same block. A newer save
+    /// edit stays. A newer save
     /// over Holon's text (`again`, only a mount file is exchanged) is kept in
     /// a copy that is disclosed as the user's latest save.
     async fn holon_raced(
@@ -3301,21 +3317,12 @@ impl Run {
         let applied = self.apply(i, edit).await;
         self.fs.save_before_write.lock().unwrap().take();
         self.fs.save_after_exchange.lock().unwrap().take();
-        let (id, text) = applied?;
-        let unseen_raced = self.unseen.iter().any(|e| e.block() == Some(&id));
-        let Some(expect) = saved.lock().unwrap().take() else {
-            // A raced edit the file wins (3-way rule) leaves no write to race.
-            self.unseen.retain(|e| e.block() != Some(&id));
-            self.stalls()?;
-            self.seen_all()?;
-            return match unseen_raced && file_matches_store(&self.v).is_ok() {
-                true => Ok(()),
-                false => Err("Holon wrote no file, so the user's save never landed".to_string()),
-            };
-        };
-        let expect = expect?;
-        let raced = unseen_raced || expect.mentions(&id);
-        self.unseen.retain(|e| e.block() != Some(&id));
+        let (_, text) = applied?;
+        let expect = saved
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("Holon wrote no file, so the user's save never landed")??;
         if let Some(block) = expect.block() {
             self.unseen.retain(|e| !e.mentions(block));
         }
@@ -3326,7 +3333,7 @@ impl Run {
         if let Some(newer) = newer.lock().unwrap().take() {
             self.kept_latest_save(&newer?, calls)?;
         }
-        match raced || doc_children(&self.v).iter().any(|b| b.content == text) {
+        match doc_children(&self.v).iter().any(|b| b.content == text) {
             true => Ok(()),
             false => Err(format!("the user's save took Holon's edit {text:?} away")),
         }
@@ -3405,9 +3412,8 @@ impl Run {
         let saved_on_ordinary = !self.is_mount && saves;
         let unwritten = self.fs.crash.lock().unwrap().take();
         if let (Some(at), Ok((id, _))) = (unwritten, &applied) {
-            // The file wins an edit of a block the user changed unseen, so
-            // there may be nothing to write: the 3-way rule decides, as in
-            // `holon`.
+            // The 3-way rule decides an edit of a block the user changed
+            // unseen, so there may be nothing to write, as in `holon`.
             if self.unseen.iter().any(|e| e.block() == Some(id)) {
                 self.unseen.retain(|e| e.block() != Some(id));
                 self.stalls()?;
@@ -3423,9 +3429,9 @@ impl Run {
                 Ok((id, _)) if saved_on_ordinary => id,
                 Ok(_) => return Err("the write went on after Holon died".to_string()),
                 Err(e) if e.contains("[harness] Holon dies here") => match target {
-                    // The file wins Holon's edit of a block the user changed
-                    // unseen, and the write that dies is still owed for another
-                    // part of the file: the store holds the user's edit of it.
+                    // The 3-way rule decided Holon's edit of a block the user
+                    // changed unseen before the write that dies: the store
+                    // holds its result.
                     Some(id) if self.unseen.iter().any(|e| e.block() == Some(&id)) => {
                         let (won, rest) = std::mem::take(&mut self.unseen)
                             .into_iter()
@@ -4555,7 +4561,7 @@ impl Run {
             .unseen
             .iter()
             .filter_map(|e| match e {
-                Expect::Content { id, .. } | Expect::Gone { id } => Some(id),
+                Expect::Content { id, .. } | Expect::Gone { id, .. } => Some(id),
                 _ => None,
             })
             .filter(|id| {
@@ -7964,4 +7970,168 @@ async fn delete_beside_a_change(
         }
         _ => Err(format!("copies {copies:?}, notices {notices:?}")),
     }
+}
+
+/// Why Holon's edit of the shared page has not reached its file.
+#[derive(Clone, Copy, Debug)]
+enum Unwritten {
+    /// The file system has no atomic exchange for the file.
+    Refused,
+    /// The file declares a block of another page.
+    Held,
+}
+
+/// The user's save over "Headline 0", where Holon wrote "edit 0": one of the
+/// same word, and one of the other word.
+const SAVES: [&str; 2] = ["Saved 0", "Headline 9"];
+
+/// Holon's edit of a headline is in no file, then the user saves `save` over
+/// the same headline. Without a text merger the file's version goes to a
+/// conflict copy, and a notice names the block, also when the two edits are of
+/// different words.
+async fn save_over_an_unwritten_edit(
+    why: Unwritten,
+    restarts: bool,
+    save: &str,
+) -> Result<(), String> {
+    let mut r = Run::start(
+        MountKind::PageShare,
+        Registered::BeforeBoot,
+        Start::FileOnDisk,
+        true,
+        Habits::default(),
+        None,
+    )
+    .await?;
+    let disk = |r: &Run| std::fs::read_to_string(&r.v.path).map_err(|e| format!("read: {e}"));
+    let show = |r: &Run, step: &str| {
+        let base = base_on_disk(r)?;
+        let store: Vec<String> = doc_children(&r.v).into_iter().map(|b| b.content).collect();
+        println!(
+            "{why:?} restarts={restarts} {save:?} | {step} | Base {:?} | file {:?} | store {store:?}",
+            headlines_of(&base),
+            headlines_of(&disk(r)?)
+        );
+        Ok::<_, String>(base)
+    };
+    let first = show(&r, "shared")?;
+    match why {
+        Unwritten::Refused => r.holon_refused(0, &Edit::Content { pick: 0 }).await?,
+        Unwritten::Held => {
+            let page = EntityUri::block(OTHER_PAGE);
+            let mut other = Block::new_text(page.clone(), EntityUri::no_parent(), "Other");
+            other.set_page(true);
+            r.v.put(other);
+            r.v.put(Block::new_text(foreign_id(1), page, "foreign"));
+            let pasted = format!(
+                "{}* pasted\n:PROPERTIES:\n:ID: {}\n:END:\n",
+                disk(&r)?,
+                foreign_id(1).id()
+            );
+            std::fs::write(&r.v.path, pasted).map_err(|e| format!("write: {e}"))?;
+            let refused = r.watch().await;
+            if refused.is_ok() || !r.controller.is_held(&r.v.path) {
+                return Err(format!(
+                    "the pasted block does not hold the file: {refused:?}"
+                ));
+            }
+            r.apply(0, &Edit::Content { pick: 0 }).await?;
+        }
+    }
+    if show(&r, "Holon's edit")? != first {
+        return Err("the Base is not the last text that Holon and the file agreed on".into());
+    }
+    let saved = shared_page_file().replace("* Headline 0\n", &format!("* {save}\n"));
+    std::fs::write(&r.v.path, &saved).map_err(|e| format!("write: {e}"))?;
+    show(&r, "the user's save")?;
+    let calls = r.v.disclosures.calls().len();
+    match restarts {
+        true => r.restart(false).await?,
+        false => r.watch().await?,
+    }
+    show(&r, "the save is read")?;
+    let copies = conflict_copies_of(&r)?;
+    let told = r.v.disclosures.calls();
+    println!(
+        "{why:?} restarts={restarts} {save:?} | copies {:?} | notices {:?}",
+        copies.iter().map(|c| headlines_of(c)).collect::<Vec<_>>(),
+        &told[calls..]
+    );
+
+    let block = EntityUri::block(HEADLINES[0]);
+    let stored = doc_children(&r.v)
+        .into_iter()
+        .find(|b| b.id == block)
+        .ok_or("the store lost the headline")?
+        .content;
+    if stored != "edit 0" {
+        return Err(format!("the store holds {stored:?}, not Holon's edit"));
+    }
+    file_matches_store(&r.v)?;
+    if copies != [saved] {
+        return Err(format!(
+            "the user's save is not in one conflict copy: {copies:?}"
+        ));
+    }
+    if !told[calls..].contains(&format!("overruled {block}")) {
+        return Err(format!("no notice names {block}: {told:?}"));
+    }
+    Ok(())
+}
+
+fn headlines_of(text: &str) -> Vec<&str> {
+    text.lines().filter_map(|l| l.strip_prefix("* ")).collect()
+}
+
+/// The one Base that Holon keeps for the vault's one file.
+fn base_on_disk(r: &Run) -> Result<String, String> {
+    let dir =
+        r.v.path
+            .parent()
+            .expect("the vault root")
+            .join(".holon/bases");
+    let mut bases = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if !is_intent(&path) {
+            bases.push(std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?);
+        }
+    }
+    match bases.len() {
+        1 => Ok(bases.remove(0)),
+        n => Err(format!("{n} Bases for one file")),
+    }
+}
+
+fn conflict_copies_of(r: &Run) -> Result<Vec<String>, String> {
+    let dir = r.v.path.parent().expect("the vault root");
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if holon_core::conflict_copy::is_conflict_copy(&path) {
+            copies.push(std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?);
+        }
+    }
+    Ok(copies)
+}
+
+/// Fixed cases, no draw: the hand-over has four orders, all four run here with
+/// each save.
+#[test]
+fn a_save_over_an_edit_that_no_file_holds_keeps_both_texts() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    for why in [Unwritten::Refused, Unwritten::Held] {
+        for restarts in [false, true] {
+            for save in SAVES {
+                if let Err(e) = rt.block_on(save_over_an_unwritten_edit(why, restarts, save)) {
+                    wrong.push(format!("{why:?} restarts={restarts} {save:?}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

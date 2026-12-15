@@ -1036,6 +1036,56 @@ fn a_child_edited_in_holon_and_dropped_from_the_copy_refuses_the_adoption() {
     });
 }
 
+/// The user puts a line from outside the copied heading below it, in Holon
+/// and in the copy, at different places: the adoption is refused, both files
+/// keep their order, and the user is told.
+#[test]
+fn a_line_moved_apart_into_a_copied_heading_refuses_the_adoption() {
+    let rt = runtime();
+    rt.clone().block_on(async move {
+        let line = |stars: &str| format!("{stars} mover\n:PROPERTIES:\n:ID: mover\n:END:\n");
+        let day_page = format!("{DAY_PAGE_WITH_KID_AND_KEEPER}{}", line("*"));
+        let mut env = started_with_day_page(rt, &day_page).await;
+        wait_for_row(&env, "block:mover").await;
+        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
+
+        let to = |key: &str, id: &str| (key.to_string(), holon_api::Value::String(id.into()));
+        let params = [
+            to("id", "block:mover"),
+            to("parent_id", STALE_ID),
+            to("after_block_id", KID),
+        ];
+        env.execute_operation("block", "move_block", params.into())
+            .await
+            .expect("move the line below the copied heading, after its child");
+        eventually_on_disk(&env, "DayPage.org", "** mover").await;
+        let copy = OVERVIEW_WITH_CHILD.replacen("** child", &(line("**") + "** child"), 1);
+        save_and_settle(&env, "Overview.org", &copy).await;
+
+        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
+        assert_eq!(
+            parent_of(&env, STALE_ID).await.as_deref(),
+            Some(DAY_PAGE),
+            "the adoption must be refused"
+        );
+        assert_eq!(
+            copy_conditions(&env),
+            vec![(
+                STALE_ID.to_string(),
+                holon_conditions::ConditionKind::BLOCK_EDITED_IN_TWO_FILES
+            )],
+        );
+        let in_holon = eventually_on_disk(&env, "DayPage.org", "** mover").await;
+        assert!(
+            in_holon.find("** child") < in_holon.find("** mover"),
+            "Holon's order is gone:\n{in_holon}"
+        );
+        assert_eq!(read_file(&env, "Overview.org").await, copy);
+
+        env.stop_app().await.expect("stop_app");
+    });
+}
+
 /// VPROBE O of the round-3 verification: the user deletes a child line from
 /// the owner's own file while a copy of its heading stands. Holon writes it
 /// back, because a block another file holds is never deleted, and says so.
@@ -2828,10 +2878,24 @@ fn written_bytes_the_file_table_cannot_record_are_disclosed() {
         let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
         save_and_settle(&env, "Notes.org", NOTES_ORG).await;
         wait_for_row(&env, "block:notes-1").await;
-        env.update_block_content("block:notes-1", "Note edited in Holon")
-            .await
-            .expect("edit notes-1 in Holon");
-        eventually_on_disk(&env, "Notes.org", "Note edited in Holon").await;
+        // The sync can record a write before the table is gone; then nothing is
+        // left to disclose.
+        let mut unrecorded = false;
+        for edit in 1..=5 {
+            let text = format!("Note edited in Holon, edit {edit}");
+            env.update_block_content("block:notes-1", &text)
+                .await
+                .expect("edit notes-1 in Holon");
+            eventually_on_disk(&env, "Notes.org", &text).await;
+            unrecorded = file_row_hash(&env, "Notes.org").await.is_empty();
+            if unrecorded {
+                break;
+            }
+        }
+        assert!(
+            unrecorded,
+            "the sync recorded each of 5 writes before the file row was read"
+        );
         drop_the_file_table(&env).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while unrecorded_writes(&env).is_empty() {

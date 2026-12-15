@@ -23,6 +23,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use holon_api::BlockContent;
 use holon_api::EntityUri;
+use holon_api::MarkedText;
 use holon_api::Value;
 
 use crate::block_ordering::BlockCreateRequest;
@@ -179,6 +180,10 @@ impl std::fmt::Display for RemovingAction {
         })
     }
 }
+
+/// Turns a block's current text into its new text, or `None` to leave it. Runs
+/// under the write lock of the text, so it must not touch the store.
+pub type ContentMerge<'a> = dyn FnMut(&MarkedText) -> Result<Option<MarkedText>> + Send + 'a;
 
 /// Registry surface used by chord ops, frontend handlers, and sync
 /// providers. Implementations live per entity type
@@ -373,6 +378,15 @@ pub trait EntityCellRegistry: Send + Sync {
     /// FROM are already the only copy.
     async fn reseed_content(&self, _: &[(EntityUri, String)]) -> Result<usize> {
         Ok(0)
+    }
+
+    /// Replace the text and marks of `uri` by what `merge` makes of the current
+    /// ones, with no write of the block between the read and the write. Only an
+    /// authority that holds live text can do this.
+    async fn merge_content(&self, uri: &EntityUri, _: &mut ContentMerge<'_>) -> Result<()> {
+        Err(anyhow!(
+            "{uri}: this cell registry holds no live text to merge into"
+        ))
     }
 
     /// Write one field through the authority. `Ok(true)` when the write landed
