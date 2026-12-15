@@ -462,9 +462,17 @@ impl HomeAuthority<DocHome> for BlockHomeAuthority {
         // reparent pays; see `reparent_fanout_cost` for the measurement.
         let root = EntityUri::parse(id)?;
         let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::from([root.clone()]);
         let mut frontier = vec![root];
         while let Some(node) = frontier.pop() {
             for k in self.children_uris(&node, memo).await? {
+                if !seen.insert(k.clone()) {
+                    tracing::error!(
+                        "[subtree_of] {k} is below {node} and at a second place of the subtree of \
+                         {id} — a parent cycle, or a move between two reads of this burst"
+                    );
+                    continue;
+                }
                 out.push(k.as_str().to_string());
                 frontier.push(k);
             }
@@ -543,6 +551,16 @@ impl HomeAuthority<DocHome> for BlockHomeAuthority {
                 let Some(parent) = parent.clone() else {
                     break DocHome::Untracked;
                 };
+                // Two rows read at different moments can name each other.
+                if chain.contains(&cur) {
+                    tracing::error!(
+                        "[locate_batch] parent cycle reached from {id} at {cur} — this chain has \
+                         no owning page; its blocks will not sync until the parentage is repaired"
+                    );
+                    break DocHome::Unresolvable(UnresolvedHome::Walk(
+                        holon_filesystem::PageWalkBreak::ParentCycle,
+                    ));
+                }
                 chain.push(cur);
                 cur = parent;
             };

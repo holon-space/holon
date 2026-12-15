@@ -20,6 +20,8 @@
 //! @pbt kind harness
 //! @pbt covers routing-applicability-vs-missing — an untracked block arms no
 //! bulk pass; a block whose routing is missing still does
+//! @pbt covers home-walks-end-on-a-parent-cycle — rows and sibling lists that
+//! name each other as parent end every walk of the authority
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,6 +43,7 @@ use holon_orgmode::home_authority::BlockHomeAuthority;
 use holon_orgmode::home_authority::DocHome;
 use holon_orgmode::home_authority::HomeBurstMemo;
 use holon_orgmode::home_authority::UnresolvedHome;
+use proptest::prelude::*;
 use tracing::field::Field;
 use tracing::field::Visit;
 use tracing_subscriber::Layer;
@@ -132,12 +135,13 @@ impl BlockReader for Store {
     }
 }
 
-/// `locate` reads no sibling order, so this exists only to satisfy the
-/// authority's constructor.
-struct NoOrdering;
+/// The sibling lists a test gives the authority. `locate` reads none, so most
+/// tests give none.
+#[derive(Default)]
+struct Siblings(BTreeMap<EntityUri, Vec<EntityUri>>);
 
 #[async_trait]
-impl BlockOrdering for NoOrdering {
+impl BlockOrdering for Siblings {
     async fn place(
         &self,
         _: &EntityUri,
@@ -158,8 +162,8 @@ impl BlockOrdering for NoOrdering {
     async fn last_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
         Ok(None)
     }
-    async fn children(&self, _: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
-        Ok(Vec::new())
+    async fn children(&self, parent: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
+        Ok(self.0.get(parent).cloned().unwrap_or_default())
     }
     async fn update_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
         Ok(())
@@ -173,7 +177,7 @@ impl BlockOrdering for NoOrdering {
 /// call the block feed makes — so a test asserting on the answer is asserting
 /// on the real decision, not on a transcription of it.
 async fn home_of(store: Store, id: &EntityUri) -> DocHome {
-    let authority = BlockHomeAuthority::new(Arc::new(store), Arc::new(NoOrdering));
+    let authority = BlockHomeAuthority::new(Arc::new(store), Arc::new(Siblings::default()));
     authority
         .locate(id.as_str(), &mut HomeBurstMemo::default())
         .await
@@ -396,7 +400,7 @@ async fn a_homed_block_still_routes_to_its_document() {
 async fn a_batch_orphan_with_a_dangling_parent_names_the_chain_not_the_burst() {
     let mut store = Store::new();
     let block = store.add("orphan", EntityUri::block("never-stored"), false);
-    let authority = BlockHomeAuthority::new(Arc::new(store), Arc::new(NoOrdering));
+    let authority = BlockHomeAuthority::new(Arc::new(store), Arc::new(Siblings::default()));
 
     let mut memo = HomeBurstMemo::default();
     let placed = authority
@@ -440,4 +444,142 @@ async fn a_batch_orphan_with_a_dangling_parent_names_the_chain_not_the_burst() {
         BlockRoute::Recover,
         "an orphan whose owning document cannot be named still recovers through the bulk pass",
     );
+}
+
+// ── Rows of two moments ─────────────────────────────────────────────────────
+
+const BLOCKS: usize = 5;
+
+/// What the reads of one burst returned. A write between two reads lets rows,
+/// and sibling lists, contradict each other.
+#[derive(Clone, Debug)]
+struct BurstReads {
+    /// Parent and page mark of each block. Parent `BLOCKS` is the root,
+    /// `BLOCKS + 1` a block that the store does not hold.
+    rows: Vec<(usize, bool)>,
+    children: Vec<Vec<usize>>,
+    /// The blocks that arrive in one batch.
+    batch: Vec<usize>,
+}
+
+fn burst_reads() -> impl Strategy<Value = BurstReads> {
+    let ids = || proptest::sample::subsequence((0..BLOCKS).collect::<Vec<_>>(), 0..=BLOCKS);
+    (
+        proptest::collection::vec(
+            (0..BLOCKS + 2, proptest::bool::weighted(0.2)),
+            BLOCKS..=BLOCKS,
+        ),
+        proptest::collection::vec(ids(), BLOCKS..=BLOCKS),
+        ids().prop_shuffle(),
+    )
+        .prop_map(|(rows, children, batch)| BurstReads {
+            rows,
+            children,
+            batch,
+        })
+}
+
+/// `b0` was below `b1` when its row and the list of `b1` were read. Then `b0`
+/// moved out and `b1` moved below it.
+fn two_blocks_that_swapped() -> BurstReads {
+    let root = (BLOCKS, false);
+    BurstReads {
+        rows: vec![(1, false), (0, false), root, root, root],
+        children: vec![vec![1], vec![0], vec![], vec![], vec![]],
+        batch: vec![0, 1],
+    }
+}
+
+/// Runs `walk` on a thread of its own: a walk that never ends has no `await`
+/// at which a timer could stop it.
+fn ends<T: Send + 'static>(
+    reads: &BurstReads,
+    walk: impl AsyncFnOnce(BlockHomeAuthority) -> T + Send + 'static,
+) -> Result<T, TestCaseError> {
+    let uri = |n: &usize| EntityUri::block(&format!("b{n}"));
+    let mut store = Store::new();
+    for (n, (parent, is_page)) in reads.rows.iter().enumerate() {
+        let parent = match *parent {
+            BLOCKS => EntityUri::no_parent(),
+            n => uri(&n),
+        };
+        store.add(&format!("b{n}"), parent, *is_page);
+    }
+    let siblings = Siblings(
+        reads
+            .children
+            .iter()
+            .enumerate()
+            .map(|(n, kids)| (uri(&n), kids.iter().map(uri).collect()))
+            .collect(),
+    );
+    let authority = BlockHomeAuthority::new(Arc::new(store), Arc::new(siblings));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(futures::executor::block_on(walk(authority)));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3))
+        .map_err(|e| TestCaseError::fail(format!("the walk gave no answer: {e}")))
+}
+
+fn ids(of: impl IntoIterator<Item = usize>) -> Vec<String> {
+    of.into_iter().map(|n| format!("block:b{n}")).collect()
+}
+
+/// The batch homes each block as the walk of that single block does.
+fn batch_agrees_with_the_single_walk(reads: BurstReads) -> Result<(), TestCaseError> {
+    let batch = ids(reads.batch.clone());
+    let (batched, single) = ends(&reads, async move |authority| {
+        let batched = authority
+            .locate_batch(&batch, &mut HomeBurstMemo::default())
+            .await
+            .expect("the batch answers rather than failing the stream");
+        let mut single = BTreeMap::new();
+        for id in &batch {
+            let home = authority
+                .locate(id, &mut HomeBurstMemo::default())
+                .await
+                .expect("the walk answers rather than failing the stream")
+                .expect("the authority holds the block");
+            single.insert(id.clone(), home);
+        }
+        (batched, single)
+    })?;
+    prop_assert_eq!(batched, single);
+    Ok(())
+}
+
+/// The subtree of `b0` holds each block that its lists reach once, and never
+/// `b0`.
+fn subtree_names_each_descendant_once(reads: BurstReads) -> Result<(), TestCaseError> {
+    let mut reached = std::collections::BTreeSet::from([0]);
+    for _ in 0..BLOCKS {
+        for parent in reached.clone() {
+            reached.extend(&reads.children[parent]);
+        }
+    }
+    reached.remove(&0);
+    let mut subtree = ends(&reads, async |authority| {
+        authority
+            .subtree_of("block:b0", &mut HomeBurstMemo::default())
+            .await
+            .expect("the subtree answers rather than failing the stream")
+    })?;
+    subtree.sort();
+    prop_assert_eq!(subtree, ids(reached));
+    Ok(())
+}
+
+#[test]
+fn a_batch_homes_blocks_as_the_single_walk_does() {
+    batch_agrees_with_the_single_walk(two_blocks_that_swapped())
+        .unwrap_or_else(|e| panic!("two blocks that swapped: {e}"));
+    proptest!(|(reads in burst_reads())| batch_agrees_with_the_single_walk(reads)?);
+}
+
+#[test]
+fn a_subtree_walk_ends_on_lists_that_form_a_cycle() {
+    subtree_names_each_descendant_once(two_blocks_that_swapped())
+        .unwrap_or_else(|e| panic!("two blocks that swapped: {e}"));
+    proptest!(|(reads in burst_reads())| subtree_names_each_descendant_once(reads)?);
 }
