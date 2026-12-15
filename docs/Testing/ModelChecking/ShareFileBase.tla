@@ -8,7 +8,8 @@
 (*                                                                         *)
 (* A text is a set of edits: the user's (U) and the peers' (P). Users and *)
 (* peers only add. The shared document `doc` is the store; Holon's render  *)
-(* of it is `doc` itself.                                                  *)
+(* of it is `doc` itself. An edit in the app reaches `doc` as a peer's     *)
+(* does, before the file holds it: P stands for both.                      *)
 (*                                                                         *)
 (* WriteDesign selects how Holon replaces the file:                        *)
 (*   "compare" - compare the file with the Base, then rename the temp file *)
@@ -48,6 +49,10 @@
 (* Plant: another program puts a file at the slot, at most MaxPlant times. *)
 (* With a second name the rule of a slot read refuses it. With one name    *)
 (* nothing tells it from a save, so its text counts as one (`made`).       *)
+(* IngestDesign selects what an ingest does with a text that differs from  *)
+(* the Base:                                                               *)
+(*   "replace" - the file text takes the place of the store text           *)
+(*   "merge"   - the delta Base -> file text is put on the store text      *)
 (* Foreign: the user edits that paste a block of another document. An      *)
 (* ingest holds them until the user publishes them here: a copied or cut   *)
 (* (`cut`) block is published as a new block with a fresh id, which Holon  *)
@@ -63,7 +68,7 @@
 (***************************************************************************)
 EXTENDS Naturals, TLC
 
-CONSTANTS U, P, Foreign, MaxCrash, WriteDesign, WatchDesign, ReadDesign, ExitDesign, SecondNames, MaxPlant
+CONSTANTS U, P, Foreign, MaxCrash, WriteDesign, WatchDesign, ReadDesign, ExitDesign, SecondNames, MaxPlant, IngestDesign
 
 ASSUME /\ U \cap P = {}
        /\ Foreign \subseteq U
@@ -74,6 +79,7 @@ ASSUME /\ U \cap P = {}
        /\ ExitDesign \in {"read", "reread"}
        /\ SecondNames \in BOOLEAN
        /\ MaxPlant \in Nat
+       /\ IngestDesign \in {"replace", "merge"}
 
 VARIABLES
     doc,        \* the shared document (store)
@@ -172,7 +178,9 @@ ExchangeOpen == intentOpen \/ pub
 \* Models: crates/holon-filesystem/src/file_sync_controller.rs:ingest_file
 \* (the diff of the Base against the file text and its block operations).
 Ingest(from, against) ==
-    /\ doc' = doc \cup (from \ against)
+    /\ doc' = IF IngestDesign = "replace" /\ from # against
+                 THEN from
+                 ELSE doc \cup (from \ against)
     /\ ingested' = ingested \cup (from \ against)
     /\ ownRead' = ownRead \cup (((from \ against) \cap P) \ putBack)
     /\ putBack' = (IF mode = "run" /\ ExchangeOpen THEN putBack ELSE {})
@@ -971,6 +979,15 @@ NoOwnWriteIngestedInHold == [][held => ownRead' = ownRead]_vars
 \* the open exchange is the only other proof of what Holon wrote or read in.
 OpenIntentResolvedFirst ==
     [][(ExchangeOpen /\ ~ExchangeOpen' /\ basis' # Unknown) => base' = basis']_vars
+
+\* No step takes an edit out of the shared document: an app or peer edit that
+\* the file does not hold yet survives the ingest of an outside edit.
+NoStoreEditLost == [][doc \subseteq doc']_vars
+
+\* Witness of NoStoreEditLost: an outside edit is read in while the shared
+\* document holds an edit that the file does not.
+NeverIngestedOverUnwritten ==
+    [][~(ingested' # ingested /\ (doc \cap P) \ disk # {})]_vars
 
 \* No ingest runs without a persisted Base.
 NoIngestWithoutBase == ~badIngest

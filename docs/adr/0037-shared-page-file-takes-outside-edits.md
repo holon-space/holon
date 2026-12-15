@@ -147,7 +147,9 @@ The model has no deletes and one version of each block. After a stop in a hold
 exit the next boot can read a discarded edit, or a line that a peer deleted,
 in again. The compare-then-rename write and an exit that reads the file a second time for
 its write violate `NoUserEditLost`, and a hold of a runtime save violates
-`HoldOnlyAtBoot`; `run.py` keeps them as expected-red configurations.
+`HoldOnlyAtBoot`. `NoStoreEditLost` states that an ingest takes no edit out
+of the document; an ingest that replaces the store text with the file text
+violates it. `run.py` keeps them as expected-red configurations.
 
 ## Consequences
 

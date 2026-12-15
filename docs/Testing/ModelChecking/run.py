@@ -197,6 +197,13 @@ WORK_RUNTIME = {
                                  "newer save stays at the slot"),
         "NeverPublishEndedAtBoot": ("PROPERTY", True, "witness of NoUserEditLost: a stop leaves an "
                                     "exchange of PublishHere open, and the next boot ends it"),
+        "NoStoreEditLost": ("PROPERTY", False, "property"),
+        "NeverIngestedOverUnwritten": ("PROPERTY", True, "witness of NoStoreEditLost: an outside "
+                                       "edit is ingested while an in-app edit is not on disk"),
+    },
+    "ShareFileBase_replace_fails": {
+        "NoStoreEditLost": ("PROPERTY", True, "replay of an ingest that replaces the store's text "
+                            "with the file's: an in-app edit that is not on disk is lost"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),
