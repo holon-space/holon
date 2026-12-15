@@ -147,6 +147,21 @@ impl Tree {
         out
     }
 
+    /// `(document, live block) -> the live block of the same document before it
+    /// in its sibling group`: every group is one chain in the tree's order.
+    fn naive_chains(&self) -> BTreeMap<(String, String), Option<String>> {
+        let mut out = BTreeMap::new();
+        for siblings in self.order.values() {
+            let mut last: BTreeMap<String, String> = BTreeMap::new();
+            for id in siblings.iter().filter(|id| self.live.contains(*id)) {
+                let doc = self.resolve_doc(id);
+                let prev = last.insert(doc.clone(), id.clone());
+                out.insert((doc, id.clone()), prev);
+            }
+        }
+        out
+    }
+
     /// `document -> live blocks in document order`. The reference the
     /// combinator's emitted stream must fold to.
     fn naive_recompute(&self) -> BTreeMap<String, Vec<String>> {
@@ -627,6 +642,45 @@ fn to_diff(tree: &mut Tree, op: &Op) -> Option<MapDiff<String, Arc<Item>>> {
     }
 }
 
+/// Apply every op of one burst to the authority, then return the diffs the feed
+/// queues for it. The authority is ahead of the feed: it already shows the last
+/// op when the first diff is read. An upsert of a row that the same burst
+/// deletes is left out, because the feed restates a row from the authority.
+fn burst_diffs(tree: &mut Tree, ops: &[Op]) -> Vec<MapDiff<String, Arc<Item>>> {
+    let mut delivered = tree.live.clone();
+    let diffs: Vec<_> = ops.iter().filter_map(|op| to_diff(tree, op)).collect();
+    let mut queued = Vec::new();
+    for diff in diffs {
+        match diff {
+            MapDiff::Insert { key, value } | MapDiff::Update { key, value } => {
+                if !tree.exists(&key) {
+                    continue;
+                }
+                queued.push(if delivered.insert(key.clone()) {
+                    MapDiff::Insert { key, value }
+                } else {
+                    MapDiff::Update { key, value }
+                });
+            }
+            MapDiff::Remove { key } => {
+                if delivered.remove(&key) {
+                    queued.push(MapDiff::Remove { key });
+                }
+            }
+            MapDiff::Replace { mut entries } => {
+                entries.retain(|(key, _)| tree.exists(key));
+                delivered = entries.iter().map(|(key, _)| key.clone()).collect();
+                queued.push(MapDiff::Replace { entries });
+            }
+            MapDiff::Clear {} => {
+                delivered.clear();
+                queued.push(MapDiff::Clear {});
+            }
+        }
+    }
+    queued
+}
+
 // ---- the strawman ----------------------------------------------------
 
 /// The strawman's order derivation: the moved block's own position in its
@@ -752,20 +806,21 @@ enum Engine {
     Strawman,
 }
 
-/// Run the fold-equality property for one op sequence against one engine.
+/// Run the fold-equality property for one sequence of bursts against one
+/// engine.
 ///
-/// After EVERY input event the folded emitted output must equal a naive
+/// After EVERY burst the folded emitted output must equal a naive
 /// recomputation from the authority. This single equality subsumes the
 /// three derived-data laws: a missing re-home leaves a block in the old
 /// document, a stale neighbour pointer reorders the document, and a torn
 /// re-seed blanks one — all surface as a mismatch at the step that caused
 /// them.
 ///
-/// Each event is one delivered batch whose sequence is stored after its diff
+/// Each diff is one delivered batch whose sequence is stored after its diff
 /// is queued, as the feed does; an op that changes nothing is a batch with no
-/// diff. The real engine must close every step with exactly one `Through` of
-/// that sequence, after all the step's diffs.
-fn run_convergence(ops: Vec<Op>, engine: Engine) -> std::result::Result<(), TestCaseError> {
+/// diff. The real engine must close every burst with exactly one `Through` of
+/// its last sequence, after all the burst's diffs.
+fn run_convergence(bursts: &[Vec<Op>], engine: Engine) -> std::result::Result<(), TestCaseError> {
     let tree = Arc::new(Mutex::new(Tree::new()));
     let authority = Arc::new(TestAuthority::new(tree.clone()));
     let consumed = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -838,12 +893,9 @@ fn run_convergence(ops: Vec<Op>, engine: Engine) -> std::result::Result<(), Test
     let mut folded: Folded = BTreeMap::new();
     fold_emitted(&mut folded, step_diffs(drain(stream), seeded)?);
 
-    for op in &ops {
-        let diff = {
-            let mut t = tree.lock().unwrap();
-            to_diff(&mut t, op)
-        };
-        let Some(diff) = diff else {
+    for ops in bursts {
+        let diffs = burst_diffs(&mut tree.lock().unwrap(), ops);
+        if diffs.is_empty() {
             let delivered = deliver(None);
             let step = step_diffs(drain(stream), delivered)?;
             prop_assert!(
@@ -852,7 +904,7 @@ fn run_convergence(ops: Vec<Op>, engine: Engine) -> std::result::Result<(), Test
                 step
             );
             continue;
-        };
+        }
 
         // The real feed mirrors every block, so a live block always has
         // live ancestors. A generator hole that breaks this produces a
@@ -874,33 +926,23 @@ fn run_convergence(ops: Vec<Op>, engine: Engine) -> std::result::Result<(), Test
             }
         }
 
-        let delivered = deliver(Some(diff));
-        let step = step_diffs(drain(stream), delivered)?;
-
-        // Law 2: for every element re-homed in this step, the retraction
-        // must precede the addition.
-        let mut removed_at: BTreeMap<String, usize> = BTreeMap::new();
-        for (i, d) in step.iter().enumerate() {
-            if let Ok(HomedDiff::Remove { key, .. }) = d {
-                removed_at.insert(key.clone(), i);
+        let mut delivered = 0;
+        for diff in diffs {
+            delivered = deliver(Some(diff));
+        }
+        // Law 2: a retraction precedes the matching addition, so no observer
+        // sees a block in two documents.
+        for diff in step_diffs(drain(stream), delivered)? {
+            fold_emitted(&mut folded, vec![diff]);
+            let mut held = BTreeSet::new();
+            for key in folded.values().flat_map(|members| members.keys()) {
+                prop_assert!(
+                    held.insert(key),
+                    "Law 2 violated: {} is in two documents at once",
+                    key
+                );
             }
         }
-        for (i, d) in step.iter().enumerate() {
-            if let Ok(HomedDiff::Upsert { key, .. }) = d {
-                if let Some(r) = removed_at.get(key) {
-                    prop_assert!(
-                        *r < i,
-                        "Law 2 violated: Upsert for {} at {} precedes its Remove at {} — an \
-                             observer would see the block in two documents at once",
-                        key,
-                        i,
-                        r
-                    );
-                }
-            }
-        }
-
-        fold_emitted(&mut folded, step);
 
         let t = tree.lock().unwrap();
         let expected = t.naive_recompute();
@@ -911,25 +953,128 @@ fn run_convergence(ops: Vec<Op>, engine: Engine) -> std::result::Result<(), Test
             &actual,
             &expected,
             "MatView(fold of emitted HomedDiffs) != View(naive recompute from the authority) \
-                 after op {:?}. A document retains a stale block (missing re-home), or a \
+                 after burst {:?}. A document retains a stale block (missing re-home), or a \
                  neighbour's previous-sibling was not re-derived (stale order).",
-            op
+            ops
+        );
+        let chains: BTreeMap<(String, String), Option<String>> = folded
+            .iter()
+            .flat_map(|(doc, members)| {
+                members
+                    .iter()
+                    .map(|(key, (_, prev))| ((doc.clone(), key.clone()), prev.clone()))
+            })
+            .collect();
+        prop_assert_eq!(
+            chains,
+            t.naive_chains(),
+            "a sibling group is not one chain in the authority's order after burst {:?}",
+            ops
         );
     }
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// A toggled page pulls in a block whose own move is still in the same burst.
+fn moves_behind_a_page_toggle() -> [Vec<Vec<Op>>; 2] {
+    let set = |k, parent, after| Op::Set {
+        k,
+        parent,
+        after,
+        content: 0,
+    };
+    [
+        // b1 holds b2, b3, b4. b5 becomes a page and b3 moves below it, so the
+        // group that b3 left must close over the gap.
+        vec![
+            vec![
+                set(0, 0, 0),
+                set(1, 1, 0),
+                set(2, 1, 2),
+                set(3, 1, 3),
+                set(4, 0, 1),
+            ],
+            vec![
+                Op::PageToggle { k: 4 },
+                Op::Reparent {
+                    k: 2,
+                    parent: 5,
+                    after: 0,
+                },
+            ],
+        ],
+        // Page b1 is below b5 and holds b2, which holds b3. b5 becomes a page
+        // and b3 moves before b2: b3 keeps its document and has no predecessor
+        // before and after, so only the group it joined shows the move.
+        vec![
+            vec![
+                set(4, 0, 0),
+                set(0, 5, 0),
+                Op::PageToggle { k: 0 },
+                set(1, 1, 0),
+                set(2, 2, 0),
+            ],
+            vec![
+                Op::PageToggle { k: 4 },
+                Op::Reparent {
+                    k: 2,
+                    parent: 1,
+                    after: 0,
+                },
+            ],
+        ],
+    ]
+}
+
+/// Every block exists, each below the root or an earlier block.
+fn every_block() -> impl Strategy<Value = Vec<Op>> {
+    (0..5u8)
+        .map(|k| {
+            (0..=k, 0u8..6).prop_map(move |(parent, after)| Op::Set {
+                k,
+                parent,
+                after,
+                content: 0,
+            })
+        })
+        .collect::<Vec<_>>()
+}
+
+/// A block toggles its page-ness and other blocks move below it in one burst.
+fn moves_below_a_toggled_page() -> impl Strategy<Value = Vec<Op>> {
+    (0u8..5, prop::collection::vec((0u8..5, 0u8..6), 1..=2)).prop_map(|(k, moved)| {
+        std::iter::once(Op::PageToggle { k })
+            .chain(moved.into_iter().map(|(moved, after)| Op::Reparent {
+                k: moved,
+                parent: k + 1,
+                after,
+            }))
+            .collect()
+    })
+}
+
+/// Incremental convergence holds after every burst.
+#[test]
+fn prop_convergence() {
+    let failed: Vec<String> = moves_behind_a_page_toggle()
+        .iter()
+        .filter_map(|bursts| run_convergence(bursts, Engine::Real).err())
+        .map(|e| e.to_string())
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 256,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    /// Incremental convergence holds after every event.
-    #[test]
-    fn prop_convergence(ops in prop::collection::vec(op_strategy(), 0..40)) {
-        run_convergence(ops, Engine::Real)?;
+    });
+    let burst = prop_oneof![
+        prop::collection::vec(op_strategy(), 1..=3),
+        moves_below_a_toggled_page(),
+    ];
+    let bursts = (every_block(), prop::collection::vec(burst, 0..40))
+        .prop_map(|(start, bursts)| [vec![start], bursts].concat());
+    if let Err(e) = runner.run(&bursts, |bursts| run_convergence(&bursts, Engine::Real)) {
+        panic!("{e}");
     }
 }
 

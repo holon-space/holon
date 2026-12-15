@@ -643,7 +643,15 @@ where
             entry.home.doc = placement.doc;
             affected.insert(placement.parent.clone());
         }
-        entry.parent = placement.parent;
+        // The descendant's own event finds the new parent already recorded, so
+        // the group it left and the group it joined are re-derived here.
+        if entry.parent != placement.parent {
+            affected.insert(std::mem::replace(
+                &mut entry.parent,
+                placement.parent.clone(),
+            ));
+            affected.insert(placement.parent);
+        }
     }
 
     // Pass 2 — re-derive each affected group. A document change shifts the
