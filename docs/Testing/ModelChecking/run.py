@@ -157,6 +157,7 @@ WORK_RUNTIME = {
         "NoOwnWriteIngested": ("INVARIANT", False, "property"),
         "NoIngestWithoutBase": ("INVARIANT", False, "property"),
         "HoldOnlyAtBoot": ("PROPERTY", False, "property"),
+        "OpenIntentResolvedFirst": ("PROPERTY", False, "property"),
         "NoMoveAcrossDocuments": ("INVARIANT", False, "property"),
         "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
         "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
@@ -175,6 +176,27 @@ WORK_RUNTIME = {
                               "block"),
         "NeverPublishedAfterSourceRead": ("PROPERTY", True, "witness of PublishHere: the source's "
                                           "cut is read in before the publish"),
+        "NeverSwapBackFailed": ("PROPERTY", True, "witness of NoOwnWriteIngested: a swap back fails "
+                                "and leaves Holon's text at the page"),
+        "NeverFailedExitStopped": ("PROPERTY", True, "witness of NoOwnWriteIngested: Holon stops after "
+                                   "the swap back of a hold exit failed"),
+        "NeverOwnTextToldAtBoot": ("PROPERTY", True, "witness of NoOwnWriteIngested: the boot tells "
+                                   "Holon's own text from the user's edit in one page"),
+        "NeverPutBackRead": ("PROPERTY", True, "witness of NoOwnWriteIngested: the user puts a peer's "
+                             "edit back on the page, and it is read in as the user's"),
+        "NeverReadBesideIntent": ("PROPERTY", True, "witness of NoOwnWriteIngested: the boot reads a "
+                                  "newer text in beside an open Intent"),
+        "NeverPutBackLater": ("PROPERTY", True, "witness of NoUserEditLost: a later try puts the save "
+                              "of a failed swap back on the page"),
+        "NeverPutBackInHold": ("PROPERTY", True, "witness of NoUserEditLost: the same on a held page, "
+                               "which stays held"),
+        "NeverKeptLater": ("PROPERTY", True, "witness of NoUserEditLost: a later try keeps the save of a "
+                           "failed swap back in a copy beside a newer text"),
+        "NeverKeptAtBoot": ("PROPERTY", True, "witness of NoUserEditLost: the same at the boot"),
+        "NeverNewerSaveAtSlot": ("PROPERTY", True, "witness of NoUserEditLost: the swap back lands and a "
+                                 "newer save stays at the slot"),
+        "NeverPublishEndedAtBoot": ("PROPERTY", True, "witness of NoUserEditLost: a stop leaves an "
+                                    "exchange of PublishHere open, and the next boot ends it"),
     },
     "ShareFileBase_hold_fails": {
         "TypeOK": ("INVARIANT", False, "property"),
@@ -206,6 +228,85 @@ WORK_RUNTIME = {
                            "on a refused file"),
         "NeverBothSides": ("INVARIANT", True, "witness of NoUserTextLost and WaitingEditWritten: after a "
                            "restart the file holds the text of both sides"),
+    },
+    "ShareFileBase_slot_holds": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", False, "property"),
+        "NoPlantedTextRead": ("INVARIANT", False, "property"),
+        "OldPageNeverRefused": ("INVARIANT", False, "property"),
+        "NoSilentReplacement": ("PROPERTY", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
+        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
+        "HoldOnlyAtBoot": ("PROPERTY", False, "property"),
+        "OpenIntentResolvedFirst": ("PROPERTY", False, "property"),
+        "NeverDiscardedEditBack": ("PROPERTY", True, "known limit, not covered by NoOwnWriteIngested: a "
+                                   "stop in a hold exit before its write brings the discarded edit back"),
+        "NeverUnrecordedAtSlot": ("PROPERTY", True, "witness of NoSilentReplacement: a file at the slot of "
+                                  "an open write that has no file record goes to a kept copy"),
+        "NeverRenamedSavePutBack": ("PROPERTY", True, "witness of NoSilentReplacement: a save by rename "
+                                    "that is not the recorded file goes back on the page"),
+        "NeverOtherFilePutBack": ("PROPERTY", True, "witness of NoSilentReplacement: another program's "
+                                  "file with one name goes on the page, and Holon's text to a kept copy"),
+        "NeverEndedAfterMove": ("PROPERTY", True, "witness of NoPlantedTextRead: the user moves a "
+                                "refused file away, and the exchange ends in the same session"),
+        "NeverPlantRefused": ("PROPERTY", True, "witness of NoPlantedTextRead: an open write "
+                              "refuses a planted file"),
+        "NeverIngestedWhileStopped": ("PROPERTY", True, "witness of NoUserEditLost: an outside edit "
+                                      "is read in while a refused file at the slot stops the writes"),
+        "NeverTwoNamesAtBoot": ("PROPERTY", True, "witness of OldPageNeverRefused: a boot takes the "
+                                "text of an old page file that has two names"),
+        "NeverExitCrashed": ("PROPERTY", True, "witness of OldPageNeverRefused: a crash after the "
+                             "swap of a hold exit"),
+        "NeverStoppedAfterSlotEmptied": ("PROPERTY", True, "witness of NoUserEditLost: a stop between "
+                                         "the emptied slot and the new Base, after an outside save"),
+        "NeverSavedAfterExitRead": ("PROPERTY", True, "witness of NoUserEditLost: a save after the read "
+                                    "of a hold exit goes back on disk, and the hold stays"),
+        "NeverSwapBackFailed": ("PROPERTY", True, "witness of NoOwnWriteIngested: a swap back fails "
+                                "and leaves Holon's text at the page"),
+    },
+    "ShareFileBase_slot_handle_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", True, "replay of a read from the page file opened before the "
+                           "swap: a save by rename between the open and the swap is lost"),
+    },
+    "ShareFileBase_slot_path_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoPlantedTextRead": ("INVARIANT", True, "replay of a read by path: the write takes the text "
+                              "of a file another program put at the slot"),
+        "OldPageNeverRefused": ("INVARIANT", True, "replay of a rule without the file record: the "
+                                "boot refuses the old page file when it has two names"),
+    },
+    "ShareFileBase_slot_forget_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", True, "replay of a refused slot read that leaves Holon with "
+                               "the text from before the swap: its own write is read in, with no hold"),
+    },
+    "ShareFileBase_swap_back_forget_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoOwnWriteIngested": ("INVARIANT", True, "replay of a failed swap back that leaves Holon with "
+                               "the text from before the swap: its own write is read in, with no hold"),
+        "NoOwnWriteIngestedInHold": ("PROPERTY", True, "the same after a hold exit: the read that ends "
+                                     "the hold takes Holon's own write in"),
+    },
+    "ShareFileBase_slot_unread_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", True, "replay of a boot that finds the Intent in the Base and "
+                           "empties the slot without a read: the save at the slot is lost"),
+    },
+    "ShareFileBase_slot_unrecorded_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoSilentReplacement": ("PROPERTY", True, "replay of an end of an exchange that puts a file at the "
+                                "slot on the page without a file record: that text was never there"),
+    },
+    "ShareFileBase_slot_uncopied_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoSilentReplacement": ("PROPERTY", True, "replay of an end of an exchange that replaces Holon's "
+                                "text by a file that is not the recorded one, without a copy"),
+    },
+    "ShareFileBase_exit_reread_fails": {
+        "TypeOK": ("INVARIANT", False, "property"),
+        "NoUserEditLost": ("INVARIANT", True, "replay of a hold exit that reads the page again for its "
+                           "write: a save after the text was kept is written over"),
     },
     "ShareBootWriteback_base_fixed_holds": {
         "EditsUnderMountReachDisk": ("PROPERTY", False, "property"),
