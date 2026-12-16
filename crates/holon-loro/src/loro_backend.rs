@@ -1337,9 +1337,12 @@ enum ParentResolution {
     Unresolvable,
 }
 
-fn resolve_parent_core(doc: &loro::LoroDoc, parent_uri: &EntityUri) -> ParentResolution {
+fn resolve_parent_core(
+    doc: &loro::LoroDoc,
+    parent_uri: &EntityUri,
+) -> anyhow::Result<ParentResolution> {
     if parent_uri.is_no_parent() || parent_uri.is_sentinel() {
-        return ParentResolution::Root;
+        return Ok(ParentResolution::Root);
     }
     let tree_id = uri_to_tree_id(parent_uri).or_else(|| {
         parent_uri
@@ -1347,10 +1350,10 @@ fn resolve_parent_core(doc: &loro::LoroDoc, parent_uri: &EntityUri) -> ParentRes
             .then(|| crate::stable_id_index::lookup(doc, parent_uri.id()))
             .flatten()
     });
-    match tree_id {
-        Some(tid) if doc.get_tree(TREE_NAME).get_meta(tid).is_ok() => ParentResolution::Node(tid),
+    Ok(match tree_id {
+        Some(tid) if is_node_alive(&doc.get_tree(TREE_NAME), tid)? => ParentResolution::Node(tid),
         _ => ParentResolution::Unresolvable,
-    }
+    })
 }
 
 /// Read/move-path parent resolution: a missing parent is a generic anyhow
@@ -1359,7 +1362,7 @@ fn resolve_parent_tree_id(
     doc: &loro::LoroDoc,
     parent_uri: &EntityUri,
 ) -> anyhow::Result<Option<loro::TreeID>> {
-    match resolve_parent_core(doc, parent_uri) {
+    match resolve_parent_core(doc, parent_uri)? {
         ParentResolution::Root => Ok(None),
         ParentResolution::Node(tid) => Ok(Some(tid)),
         ParentResolution::Unresolvable => Err(anyhow::anyhow!(
@@ -1376,7 +1379,7 @@ fn resolve_parent_tree_id_for_create(
     parent_uri: &EntityUri,
     child_uri: &EntityUri,
 ) -> anyhow::Result<Option<loro::TreeID>> {
-    match resolve_parent_core(doc, parent_uri) {
+    match resolve_parent_core(doc, parent_uri)? {
         ParentResolution::Root => Ok(None),
         ParentResolution::Node(tid) => Ok(Some(tid)),
         ParentResolution::Unresolvable => Err(anyhow::Error::new(holon_api::ParentNotFound {
@@ -3493,6 +3496,13 @@ impl LoroBackend {
                     doc,
                 },
                 parent: parent.clone(),
+            });
+        }
+        // No tree holds this node alive, and a failed write keeps the nodes it
+        // made before it failed.
+        if uri_to_tree_id(parent).is_some() {
+            return Err(ApiError::BlockNotFound {
+                id: parent.to_string(),
             });
         }
         // ALLOW(fallback): parent not resolvable yet ⇒ global create; a
@@ -5831,6 +5841,11 @@ impl CoreOperations for LoroBackend {
         let mut blocks = blocks;
         let mut owning: Option<ParentWriteTarget> = None;
         for nb in &mut blocks {
+            if let Some(after) = &nb.after
+                && uri_to_tree_id(after).is_some()
+            {
+                self.resolve_write_target(after.as_str()).await?;
+            }
             let route = self
                 .resolve_write_target_for_parent(&nb.parent_id, nb.id.as_ref())
                 .await?;
