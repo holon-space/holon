@@ -197,6 +197,23 @@ impl TuiUserDriver {
         }
     }
 
+    /// Warm the router for `root_block_id` and read its emission count, to
+    /// hand to [`Self::await_chord_settled`]. Call it before the first key of
+    /// the gesture. Owed deliveries come first: counted later, one would pass
+    /// for the effect of the key. The engine does not list the first rows of a
+    /// block it never watched before as owed, so these still can.
+    async fn count_before_key(&self, root_block_id: &holon_api::EntityUri) -> Result<u64> {
+        self.inner
+            .warm_for_block(root_block_id)
+            .await
+            .context("count_before_key: failed to warm inner router")?;
+        self.inner
+            .settle_delivery()
+            .await
+            .context("count_before_key: the deliveries before the key")?;
+        Ok(self.inner.snapshot_emission_tick())
+    }
+
     /// Wait until the next render has captured the post-input state AND
     /// the engine has settled any spawned dispatches the input may have
     /// triggered (INV-DISPATCH-COMPLETED).
@@ -208,31 +225,18 @@ impl TuiUserDriver {
     /// returns from `TuiState::build` immediately, before the
     /// engine has done anything. A single render-completion barrier
     /// would acknowledge "input handled" but read pre-mutation state.
-    async fn await_chord_settled(
-        &self,
-        root_block_id: &holon_api::EntityUri,
-        deadline: Instant,
-    ) -> Result<()> {
-        // 1. Make sure the inner router is warmed for this root so the
-        //    quiescence wait can detect emissions. Idempotent.
-        self.inner
-            .warm_for_block(root_block_id)
-            .await
-            .context("await_chord_settled: failed to warm inner router")?;
-
-        let pre_tick = self.inner.snapshot_emission_tick();
-
-        // 2. Render barrier — the input has now been processed by
+    async fn await_chord_settled(&self, count_before_key: u64, deadline: Instant) -> Result<()> {
+        // 1. Render barrier — the input has now been processed by
         //    `TuiState::build` and any synchronous mutations are visible. Async
         //    tokio::spawn'd engine dispatches may still be in flight.
         self.await_render(deadline)
             .await
             .context("await_chord_settled: the render of the input")?;
 
-        // 3. The spawned dispatch had an effect and its CDC deliveries reached
+        // 2. The spawned dispatch had an effect and its CDC deliveries reached
         //    the router; then every dispatch it chained settled.
         self.inner
-            .settle_after(pre_tick)
+            .settle_after(count_before_key)
             .await
             .context("await_chord_settled")?;
         let journal = self.engine.ui_state().dispatch_journal();
@@ -259,7 +263,7 @@ impl TuiUserDriver {
             .await
             .context("await_chord_settled")?;
 
-        // 4. One more render so we observe the settled state.
+        // 3. One more render so we observe the settled state.
         self.await_render(deadline)
             .await
             .context("await_chord_settled: the render after the settle")?;
@@ -635,13 +639,14 @@ impl UserDriver for TuiUserDriver {
             )
         })?;
 
+        let count_before_key = self.count_before_key(root_block_id).await?;
         // ALLOW(physical_time): a loud hang guard of a test-driver wait
         let deadline = Instant::now() + HANG_GUARD;
         for ev in events {
             self.send_input(ev).await?;
             self.await_render(deadline).await?;
         }
-        self.await_chord_settled(root_block_id, deadline).await?;
+        self.await_chord_settled(count_before_key, deadline).await?;
         Ok(true)
     }
 
@@ -657,16 +662,17 @@ impl UserDriver for TuiUserDriver {
         // resolves the region from the registry directly. Bare `_`
         // (not `_region`) per the `archlint no-underscore-params` rule.
         self.nav_to(entity_id).await?;
-        self.send_input(plain(Key::Enter)).await?;
 
         // We don't know what root the click was on, but for the
         // quiescence wait we need a root block. Use the focused entity
         // itself — the router warms on any block, the tick advances on
         // any emission, so this is safe even if `entity_id` isn't the
         // logical root.
+        let count_before_key = self.count_before_key(entity_id).await?;
+        self.send_input(plain(Key::Enter)).await?;
         // ALLOW(physical_time): a loud hang guard of a test-driver wait
         let deadline = Instant::now() + HANG_GUARD;
-        self.await_chord_settled(entity_id, deadline).await
+        self.await_chord_settled(count_before_key, deadline).await
     }
 
     /// Override: the trait default routes a `state_toggle` click through
@@ -711,13 +717,14 @@ impl UserDriver for TuiUserDriver {
             })?;
 
         self.nav_to(entity_id).await?;
+        let count_before_key = self.count_before_key(entity_id).await?;
         // ALLOW(physical_time): a loud hang guard of a test-driver wait
         let deadline = Instant::now() + HANG_GUARD;
         for ev in events {
             self.send_input(ev).await?;
             self.await_render(deadline).await?;
         }
-        self.await_chord_settled(entity_id, deadline).await?;
+        self.await_chord_settled(count_before_key, deadline).await?;
         Ok(StateToggleVerb::Advancing)
     }
 

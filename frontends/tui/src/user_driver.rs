@@ -182,6 +182,23 @@ impl TuiUserDriver {
         }
     }
 
+    /// Warm the router for `root_block_id` and read its emission count, to
+    /// hand to [`Self::await_chord_settled`]. Call it before the first key of
+    /// the gesture. Owed deliveries come first: counted later, one would pass
+    /// for the effect of the key. The engine does not list the first rows of a
+    /// block it never watched before as owed, so these still can.
+    async fn count_before_key(&self, root_block_id: &holon_api::EntityUri) -> Result<u64> {
+        self.inner
+            .warm_for_block(root_block_id)
+            .await
+            .context("count_before_key: failed to warm inner router")?;
+        self.inner
+            .settle_delivery()
+            .await
+            .context("count_before_key: the deliveries before the key")?;
+        Ok(self.inner.snapshot_emission_tick())
+    }
+
     /// Wait until the next render has captured the post-input state AND
     /// the engine has settled any spawned dispatches the input may have
     /// triggered (INV-DISPATCH-COMPLETED).
@@ -193,30 +210,17 @@ impl TuiUserDriver {
     /// returns from `app_handle_input_event` immediately, before the
     /// engine has done anything. A single render-completion barrier
     /// would acknowledge "input handled" but read pre-mutation state.
-    async fn await_chord_settled(
-        &self,
-        root_block_id: &holon_api::EntityUri,
-        deadline: Instant,
-    ) -> Result<()> {
-        // 1. Make sure the inner router is warmed for this root so the
-        //    quiescence wait can detect emissions. Idempotent.
-        self.inner
-            .warm_for_block(root_block_id)
-            .await
-            .context("await_chord_settled: failed to warm inner router")?;
-
-        let pre_tick = self.inner.snapshot_emission_tick();
-
-        // 2. Render barrier — the input has now been processed by
+    async fn await_chord_settled(&self, count_before_key: u64, deadline: Instant) -> Result<()> {
+        // 1. Render barrier — the input has now been processed by
         //    `app_handle_input_event` and any synchronous mutations are
         //    visible. Async tokio::spawn'd engine dispatches may still be in
         //    flight.
         self.await_render(deadline).await?;
 
-        // 3. The spawned dispatch had an effect and its CDC deliveries reached
+        // 2. The spawned dispatch had an effect and its CDC deliveries reached
         //    the router; then every dispatch it chained settled.
         self.inner
-            .settle_after(pre_tick)
+            .settle_after(count_before_key)
             .await
             .context("await_chord_settled")?;
         let journal = self.engine.ui_state().dispatch_journal();
@@ -240,7 +244,7 @@ impl TuiUserDriver {
             .await
             .context("await_chord_settled")?;
 
-        // 4. One more render so we observe the settled state.
+        // 3. One more render so we observe the settled state.
         self.await_render(deadline).await?;
         Ok(())
     }
@@ -647,12 +651,13 @@ impl UserDriver for TuiUserDriver {
             )
         })?;
 
+        let count_before_key = self.count_before_key(root_block_id).await?;
         let deadline = Instant::now() + Duration::from_secs(5);
         for ev in events {
             self.send_input(ev).await?;
             self.await_render(deadline).await?;
         }
-        self.await_chord_settled(root_block_id, deadline).await?;
+        self.await_chord_settled(count_before_key, deadline).await?;
         Ok(true)
     }
 
@@ -668,18 +673,19 @@ impl UserDriver for TuiUserDriver {
         // resolves the region from the registry directly. Bare `_`
         // (not `_region`) per the `archlint no-underscore-params` rule.
         self.nav_to(entity_id).await?;
-        self.send_input(InputEvent::Keyboard(KeyPress::Plain {
-            key: RKey::SpecialKey(SpecialKey::Enter),
-        }))
-        .await?;
 
         // We don't know what root the click was on, but for the
         // quiescence wait we need a root block. Use the focused entity
         // itself — the router warms on any block, the tick advances on
         // any emission, so this is safe even if `entity_id` isn't the
         // logical root.
+        let count_before_key = self.count_before_key(entity_id).await?;
+        self.send_input(InputEvent::Keyboard(KeyPress::Plain {
+            key: RKey::SpecialKey(SpecialKey::Enter),
+        }))
+        .await?;
         let deadline = Instant::now() + Duration::from_secs(5);
-        self.await_chord_settled(entity_id, deadline).await
+        self.await_chord_settled(count_before_key, deadline).await
     }
 
     /// Override: the trait default routes a `state_toggle` click through
@@ -724,12 +730,13 @@ impl UserDriver for TuiUserDriver {
             })?;
 
         self.nav_to(entity_id).await?;
+        let count_before_key = self.count_before_key(entity_id).await?;
         let deadline = Instant::now() + Duration::from_secs(5);
         for ev in events {
             self.send_input(ev).await?;
             self.await_render(deadline).await?;
         }
-        self.await_chord_settled(entity_id, deadline).await?;
+        self.await_chord_settled(count_before_key, deadline).await?;
         Ok(StateToggleVerb::Advancing)
     }
 
@@ -948,5 +955,238 @@ mod tests {
         assert_eq!(found.op_name, "navigation_focus");
         assert!(registry_click_intent(&registry, "block:plain").is_none());
         assert!(registry_click_intent(&registry, "block:absent").is_none());
+    }
+}
+
+/// Not property-based: the input space is the order of two events, the
+/// effect's last emission and the render of the key. Both orders and the key
+/// without an effect are fixed cases.
+#[cfg(test)]
+mod settle_after_key {
+    use std::sync::OnceLock;
+
+    use holon_api::EntityName;
+    use holon_api::EntityUri;
+    use holon_integration_tests::TestEnvironment;
+
+    use super::*;
+    use crate::geometry::CellRect;
+    use crate::geometry::TuiGeometry;
+    use crate::render::SelectableKind;
+    use crate::render::SelectableRegion;
+
+    /// Below the 120 s of `settle_after` and of nextest, so a wait that never
+    /// ends fails with the message of the case.
+    const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+    const OPEN_WAIT: Duration = Duration::from_secs(10);
+
+    const VAULT_ORG: &str = "* Alpha\n:PROPERTIES:\n:ID: alpha\n:END:\n";
+
+    #[derive(Clone, Copy)]
+    enum Effect {
+        /// The render of the key shows only after the router counted every
+        /// emission of the effect.
+        CountedBeforeTheRender,
+        AfterTheRender,
+        None,
+    }
+
+    struct Pressed {
+        /// `None` when the driver still waited at the limit.
+        settled: Option<Result<StateToggleVerb>>,
+        count_at_key: u64,
+        count_after: u64,
+    }
+
+    fn alpha() -> EntityUri {
+        EntityUri::parse("block:alpha").expect("a block uri")
+    }
+
+    async fn cycle_alpha(engine: &ReactiveEngine) {
+        let params = HashMap::from([("id".to_string(), Value::String(alpha().to_string()))]);
+        engine
+            .dispatch_intent_sync(OperationIntent::new(
+                EntityName::new("block"),
+                "cycle_task_state".to_string(),
+                params,
+            ))
+            .await
+            .expect("cycle the task state of alpha");
+    }
+
+    /// Stands in for the renderer task: one frame per key and a frame every
+    /// 20 ms, with the effect of the key placed as `effect` says.
+    async fn render(
+        driver: Arc<TuiUserDriver>,
+        mut input_rx: tokio::sync::mpsc::Receiver<InputEvent>,
+        effect: Effect,
+        count_at_key: Arc<OnceLock<u64>>,
+    ) {
+        let frame = || {
+            driver.render_seq.fetch_add(1, Ordering::Release);
+            driver.render_notify.notify_waiters();
+        };
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(20)) => frame(),
+                key = input_rx.recv() => {
+                    key.expect("the driver holds the sender");
+                    let before = driver.inner.snapshot_emission_tick();
+                    count_at_key.set(before).expect("the gesture is one key");
+                    match effect {
+                        Effect::CountedBeforeTheRender => {
+                            cycle_alpha(&driver.engine).await;
+                            loop {
+                                let seen = driver.inner.snapshot_emission_tick();
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                driver.inner.settle_delivery().await.expect("deliver the effect");
+                                if seen > before && driver.inner.snapshot_emission_tick() == seen {
+                                    break;
+                                }
+                            }
+                            eprintln!("every emission of the effect is counted before the render");
+                            frame();
+                        }
+                        Effect::AfterTheRender => {
+                            frame();
+                            let engine = driver.engine.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                cycle_alpha(&engine).await;
+                            });
+                        }
+                        Effect::None => frame(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Press the key of `cycle_task_state` on a focused block once.
+    fn press(effect: Effect, limit: Duration) -> Pressed {
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        rt.clone().block_on(async move {
+            let env = TestEnvironment::new(rt).expect("TestEnvironment::new");
+            env.write_org_file("vault.org", VAULT_ORG)
+                .await
+                .expect("write vault.org");
+            env.start_app(true).await.expect("start_app");
+            env.settle().await;
+            let engine = env
+                .reactive_engine
+                .get()
+                .expect("start_app wires the reactive engine")
+                .clone();
+
+            let geometry = TuiGeometry::new();
+            geometry.install(RenderRegistry {
+                selectables: vec![SelectableRegion {
+                    entity_id: alpha().to_string(),
+                    intent: None,
+                    kind: SelectableKind::Block,
+                    region: 0,
+                    editable: None,
+                    bounds: CellRect::default(),
+                    widget_type: "live_block".to_string(),
+                    displayed_text: None,
+                }],
+            });
+            let (input_tx, input_rx) = tokio::sync::mpsc::channel(1);
+            let (interaction_tx, _interaction_rx) = futures::channel::mpsc::channel(1);
+            let driver = Arc::new(TuiUserDriver::new(
+                engine,
+                Arc::new(geometry.clone()),
+                input_tx,
+                geometry.shared(),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(tokio::sync::Notify::new()),
+                interaction_tx,
+            ));
+            // The emission of the first rows would pass for the effect of the
+            // key.
+            driver
+                .inner
+                .warm_for_block(&alpha())
+                .await
+                .expect("warm the router");
+            let rows = driver.engine.ensure_watching(&alpha());
+            while rows.row_ids().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            driver
+                .inner
+                .settle_delivery()
+                .await
+                .expect("deliver the first rows");
+            let count = driver.inner.snapshot_emission_tick();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                driver.inner.snapshot_emission_tick(),
+                count,
+                "the count moves before the key"
+            );
+            let count_at_key = Arc::new(OnceLock::new());
+            let renderer = tokio::spawn(render(
+                driver.clone(),
+                input_rx,
+                effect,
+                count_at_key.clone(),
+            ));
+            let limit_after_the_key = async {
+                while count_at_key.get().is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                tokio::time::sleep(limit).await;
+            };
+            let alpha = alpha();
+            let settled = tokio::select! {
+                settled = driver.cycle_state_toggle(&alpha, "main") => Some(settled),
+                () = limit_after_the_key => None,
+            };
+            renderer.abort();
+            Pressed {
+                settled,
+                count_at_key: *count_at_key.get().expect("the renderer got the key"),
+                count_after: driver.inner.snapshot_emission_tick(),
+            }
+        })
+    }
+
+    fn assert_settles(effect: Effect) {
+        let pressed = press(effect, SETTLE_LIMIT);
+        pressed
+            .settled
+            .unwrap_or_else(|| {
+                panic!(
+                    "{SETTLE_LIMIT:?} after the key the driver still waits for an update that \
+                     already came"
+                )
+            })
+            .expect("the key had an effect");
+        assert!(
+            pressed.count_after > pressed.count_at_key,
+            "the driver settled before the effect of the key"
+        );
+    }
+
+    #[test]
+    fn an_effect_counted_before_the_render_settles() {
+        assert_settles(Effect::CountedBeforeTheRender);
+    }
+
+    #[test]
+    fn an_effect_after_the_render_settles() {
+        assert_settles(Effect::AfterTheRender);
+    }
+
+    #[test]
+    fn a_key_without_an_effect_does_not_settle() {
+        let pressed = press(Effect::None, OPEN_WAIT);
+        if let Some(settled) = pressed.settled {
+            panic!("the key had no effect, but the wait ended: {settled:?}");
+        }
+        assert_eq!(pressed.count_after, pressed.count_at_key, "the count moved");
     }
 }
