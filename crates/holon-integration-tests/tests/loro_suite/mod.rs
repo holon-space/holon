@@ -14,6 +14,7 @@ mod loro_memory_holds_the_vault;
 mod loro_memory_start_app;
 mod loro_minted_stamps_are_fed_at_settle;
 mod loro_projection_atomic_advance;
+mod loro_projection_rows_follow_both_docs;
 mod loro_projection_settle;
 mod loro_projection_share_rows;
 mod loro_projection_unarmed_delete;

@@ -874,10 +874,11 @@ pub struct LoroProjection {
     /// `true` once `live` has been seeded by at least one full reseed. Until
     /// then every pass takes the full path (cold-boot reconcile against SQL).
     seeded: AtomicBool,
-    /// `TreeID -> stable id` for every live node, maintained by the incremental
-    /// path so a deleted node — whose Loro meta may already be gone — can still
-    /// be mapped to the sink row to delete. Rebuilt on each full reseed.
-    tid_index: StdMutex<HashMap<loro::TreeID, String>>,
+    /// `TreeID -> stable id` for every live node at the last read of the global
+    /// and of the layout doc, so a deleted node — whose Loro meta may already
+    /// be gone — can still be mapped to the sink row to delete. One per doc:
+    /// with one peer id in both docs, a `TreeID` names a node in each.
+    tid_index: [StdMutex<HashMap<loro::TreeID, String>>; 2],
     /// Event-driven incremental input: the `subscribe_root` callback extracts
     /// the dirty facts of each commit (`extract_pending_changes`) and
     /// appends them here on the committing thread. `project()` drains the
@@ -1002,7 +1003,7 @@ impl LoroProjection {
             armed: Arc::new(AtomicBool::new(false)),
             live: StdMutex::new(HashMap::new()),
             seeded: AtomicBool::new(false),
-            tid_index: StdMutex::new(HashMap::new()),
+            tid_index: Default::default(),
             layout_pending: Arc::new(StdMutex::new(Vec::new())),
             layout_last_synced: StdMutex::new(Frontiers::default()),
             pending: Arc::new(StdMutex::new(Vec::new())),
@@ -1367,6 +1368,7 @@ impl LoroProjection {
                 &collab,
                 &self.pending,
                 &self.commit_spans[0],
+                &self.tid_index[0],
                 CommitSource::LoroGlobal,
             )?;
             let (layout_facts, layout_changed, layout_settled, layout_current, layout_cover) = self
@@ -1374,6 +1376,7 @@ impl LoroProjection {
                     &layout,
                     &self.layout_pending,
                     &self.commit_spans[1],
+                    &self.tid_index[1],
                     CommitSource::LoroLayout,
                 )?;
 
@@ -1826,9 +1829,10 @@ impl LoroProjection {
             *self.pending_reseed_reason.lock().unwrap() = Some(FullReason::Unsettled);
         }
         if may_seed_live(after_settled, ungrounded) {
-            let mut idx = collab.with_read(|doc| Ok(crate::loro_backend::build_tid_index(doc)))?;
-            idx.extend(layout.with_read(|doc| Ok(crate::loro_backend::build_tid_index(doc)))?);
-            *self.tid_index.lock().unwrap() = idx;
+            for (index, doc) in self.tid_index.iter().zip([&collab, &layout]) {
+                *index.lock().unwrap() =
+                    doc.with_read(|doc| Ok(crate::loro_backend::build_tid_index(doc)))?;
+            }
             // ATOMIC RE-SNAPSHOT. A reseed replaces the whole set, so the read
             // model gets it in ONE generation. Delivered as retractions
             // followed by assertions it would take every downstream group
@@ -1893,6 +1897,7 @@ impl LoroProjection {
         doc: &LoroDocument,
         queue: &StdMutex<Vec<crate::loro_backend::PendingChange>>,
         spans: &StdMutex<Vec<tracing::Span>>,
+        tid_index: &StdMutex<HashMap<loro::TreeID, String>>,
         source: CommitSource,
     ) -> Result<IncrementalRead> {
         let mut unreadable = Vec::new();
@@ -1909,7 +1914,7 @@ impl LoroProjection {
             if let Some(seam) = self.read_seam.lock().unwrap().clone() {
                 seam(source);
             }
-            let mut tid_index = self.tid_index.lock().unwrap();
+            let mut tid_index = tid_index.lock().unwrap();
             let read = crate::loro_backend::incremental_block_changes_noting(
                 doc,
                 &facts,
