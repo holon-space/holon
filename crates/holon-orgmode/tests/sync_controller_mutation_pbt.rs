@@ -799,6 +799,12 @@ fn assert_blocks_equivalent(expected: &[Block], actual: &[Block], context: &str)
 /// the edit is applied at the position the authority already gives the block.
 async fn write_back(fixture: &mut TestFixture, doc: &EntityUri, block: &Block) -> Result<bool> {
     fixture.controller.seed_holder_from_authority(doc).await?;
+    upsert(fixture, doc, block).await
+}
+
+/// Deliver one block the store already holds, the way the feed does. Does NOT
+/// re-seed, for the reason [`retract`] gives.
+async fn upsert(fixture: &mut TestFixture, doc: &EntityUri, block: &Block) -> Result<bool> {
     let authoritative = fixture.store.get_blocks(doc).await?;
     let prev = authoritative
         .iter()
@@ -5212,4 +5218,392 @@ proptest! {
             path_segments,
         ))?;
     }
+}
+
+// ============================================================================
+// PBT: a refused file waits for the user
+// ============================================================================
+
+/// What in the file the org adapter refuses, beside a good new headline.
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    PriorityTwice,
+    DrawerTaskState,
+    WidgetOnlyValue,
+    TwoPageIds,
+}
+
+impl Refusal {
+    fn apply(self, good: &str) -> String {
+        let headline = |cookie: &str, drawer: &str| {
+            format!("{good}* {cookie}File line\n:PROPERTIES:\n{drawer}\n:END:\n")
+        };
+        match self {
+            Self::PriorityTwice => headline("[#A] ", ":priority: B"),
+            Self::DrawerTaskState => headline("", ":task_state: TODO"),
+            Self::WidgetOnlyValue => headline("", ":WIDGET_ONLY: perhaps"),
+            Self::TwoPageIds => {
+                format!(":PROPERTIES:\n:ID: somebody-else\n:END:\n{good}* File line\n")
+            }
+        }
+    }
+}
+
+/// One change of the store while the file waits: the user's or a peer's, which
+/// reach the controller as the same delta.
+#[derive(Debug, Clone)]
+enum StoreEdit {
+    Change(usize, BlockMutation),
+    Add(String),
+    DeleteLeaf(usize),
+}
+
+#[derive(Debug, Clone)]
+enum RefusedEnd {
+    Correct,
+    /// The corrected file is byte-equal to its own render, so its ingest owes
+    /// no write.
+    CorrectAsRendered,
+    /// The correction also gives a headline another title, which the waiting
+    /// edits may have changed too.
+    CorrectAndRetitle(usize, String),
+    PutBack,
+    Remove,
+}
+
+#[derive(Debug, Clone)]
+struct RefusedCase {
+    variant: u8,
+    refusal: Refusal,
+    /// Each edit, and whether a poll runs after it.
+    edits: Vec<(StoreEdit, bool)>,
+    end: RefusedEnd,
+}
+
+fn refused_case_strategy() -> impl Strategy<Value = RefusedCase> {
+    let edit = prop_oneof![
+        3 => (0..4usize, block_mutation_strategy())
+            .prop_map(|(at, mutation)| StoreEdit::Change(at, mutation)),
+        1 => valid_title().prop_map(StoreEdit::Add),
+        1 => (0..4usize).prop_map(StoreEdit::DeleteLeaf),
+    ];
+    (
+        0..3u8,
+        prop_oneof![
+            Just(Refusal::PriorityTwice),
+            Just(Refusal::DrawerTaskState),
+            Just(Refusal::WidgetOnlyValue),
+            Just(Refusal::TwoPageIds),
+        ],
+        prop::collection::vec((edit, any::<bool>()), 0..=4),
+        prop_oneof![
+            Just(RefusedEnd::Correct),
+            Just(RefusedEnd::CorrectAsRendered),
+            (0..5usize, valid_title())
+                .prop_map(|(at, title)| RefusedEnd::CorrectAndRetitle(at, title)),
+            Just(RefusedEnd::PutBack),
+            Just(RefusedEnd::Remove),
+        ],
+    )
+        .prop_map(|(variant, refusal, edits, end)| RefusedCase {
+            variant,
+            refusal,
+            edits,
+            end,
+        })
+}
+
+/// Applies `edit` to the store and delivers its delta. False when the store
+/// already held that state.
+async fn edit_store(fixture: &mut TestFixture, edit: &StoreEdit) -> bool {
+    let doc = fixture.doc_id.clone();
+    let blocks = fixture.store.get_all_blocks(doc.as_str());
+    match edit {
+        StoreEdit::Change(at, mutation) => {
+            let texts: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| b.content_type == ContentType::Text)
+                .collect();
+            if texts.is_empty() {
+                return false;
+            }
+            let before = texts[at % texts.len()];
+            let mut after = before.clone();
+            apply_block_mutation(&mut after, mutation);
+            if NormalizedBlock::from_block(before) == NormalizedBlock::from_block(&after) {
+                return false;
+            }
+            fixture.store.apply_update(after.clone());
+            upsert(fixture, &doc, &after).await.expect("an edit");
+        }
+        StoreEdit::Add(title) => {
+            let id = EntityUri::block_random();
+            let mut block = Block::new_text(id.clone(), doc.clone(), title.clone());
+            block.set_level(1);
+            block.set_property("ID", Value::String(id.id().to_string()));
+            fixture.store.apply_create(block.clone());
+            upsert(fixture, &doc, &block).await.expect("a new block");
+        }
+        StoreEdit::DeleteLeaf(at) => {
+            let leaves: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| blocks.iter().all(|c| c.parent_id != b.id))
+                .collect();
+            // The last block stays: a page without text is refused as emptied.
+            if leaves.len() < 2 {
+                return false;
+            }
+            let id = leaves[at % leaves.len()].id.clone();
+            fixture.store.apply_delete(id.as_str());
+            retract(fixture, &doc, &id).await.expect("a delete");
+        }
+    }
+    true
+}
+
+/// A file the adapter refuses keeps its bytes whatever the store does, and the
+/// edits of that time reach the file once it reads again. Returns whether an
+/// edit changed the store while the file was refused.
+async fn check_a_refused_file_waits(case: RefusedCase) -> Result<bool, TestCaseError> {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut fixture = TestFixture::new(temp_dir.path());
+    let log = Arc::new(RefusalLog::default());
+    fixture.controller = fixture.controller.with_writeback_disclosure(log.clone());
+    let doc = fixture.doc_id.clone();
+    let path = fixture.file_path();
+    let baseline = stabilize_blocks(
+        &generate_baseline_blocks(&doc, case.variant),
+        &doc,
+        &fixture.root_dir,
+    );
+    fixture.seed_blocks(&baseline);
+    fixture.controller.initialize().await.expect("initialize");
+    let org = OrgRenderer::render_entitys(&baseline, &path, &doc)
+        .expect("org render")
+        .text;
+    std::fs::write(&path, format!("#+ID: {}\n{org}", doc.id())).unwrap();
+    let _ = fixture.controller.on_file_changed(&path).await.unwrap();
+    fixture
+        .controller
+        .seed_holder_from_authority(&doc)
+        .await
+        .unwrap();
+    let good = std::fs::read_to_string(&path).unwrap();
+    let last_good = fixture.store.get_all_blocks(doc.as_str());
+
+    let bad = case.refusal.apply(&good);
+    std::fs::write(&path, &bad).unwrap();
+    let refused = fixture.controller.on_file_changed(&path).await;
+    prop_assert!(
+        refused.is_err_and(|e| e
+            .downcast_ref::<holon_filesystem::AdapterRefusal>()
+            .is_some()),
+        "premise: the adapter refuses\n{}",
+        bad
+    );
+    log.1.lock().unwrap().clear();
+
+    let mut edited = false;
+    for (edit, poll) in &case.edits {
+        edited |= edit_store(&mut fixture, edit).await;
+        if *poll {
+            fixture.controller.poll_tracked_files().await.unwrap();
+        }
+        prop_assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            bad.clone(),
+            "after {:?}: the refused file holds what the user saved",
+            edit
+        );
+    }
+    prop_assert!(
+        log.1.lock().unwrap().is_empty(),
+        "the notice was lifted while the file waits"
+    );
+    prop_assert_eq!(
+        log.0.lock().unwrap().len(),
+        1,
+        "an edit in Holon ingests the unchanged refused file again"
+    );
+    let waiting = fixture.store.get_all_blocks(doc.as_str());
+
+    let corrected = format!("{good}* File line\n");
+    let text = match &case.end {
+        RefusedEnd::Correct => corrected,
+        RefusedEnd::CorrectAsRendered => {
+            format!(
+                "{corrected}:PROPERTIES:\n:ID: {}\n:END:\n",
+                EntityUri::block_random().id()
+            )
+        }
+        RefusedEnd::CorrectAndRetitle(at, title) => apply_text_mutation(
+            &corrected,
+            &TextMutation::ReplaceTitle {
+                headline_idx: *at,
+                new_title: title.clone(),
+            },
+        )
+        .unwrap_or(corrected),
+        RefusedEnd::PutBack => good,
+        RefusedEnd::Remove => {
+            std::fs::remove_file(&path).unwrap();
+            fixture.controller.poll_tracked_files().await.unwrap();
+            prop_assert!(
+                log.1.lock().unwrap().contains(&path),
+                "the notice outlives the file"
+            );
+            return Ok(edited);
+        }
+    };
+    std::fs::write(&path, &text).unwrap();
+    let _ = fixture.controller.on_file_changed(&path).await.unwrap();
+    prop_assert!(
+        log.1.lock().unwrap().contains(&path),
+        "the notice stays after a clean read"
+    );
+    // The feed reports only the blocks the ingest changed.
+    for block in fixture.store.get_all_blocks(doc.as_str()) {
+        if !waiting.contains(&block) {
+            upsert(&mut fixture, &doc, &block).await.unwrap();
+        }
+    }
+    fixture.controller.poll_tracked_files().await.unwrap();
+
+    let stored = fixture.store.get_all_blocks(doc.as_str());
+    let disk = std::fs::read_to_string(&path).unwrap();
+    let in_file = parse_org_file(&path, &disk, &EntityUri::no_parent(), &fixture.root_dir).unwrap();
+    assert_blocks_equivalent(&stored, &in_file.blocks, "the store and the file");
+
+    let parse = |text: &str| {
+        normalize_blocks(
+            &parse_org_file(&path, text, &EntityUri::no_parent(), &fixture.root_dir)
+                .unwrap()
+                .blocks,
+        )
+    };
+    let (by_file, last_good, waiting, stored) = (
+        parse(&text),
+        normalize_blocks(&last_good),
+        normalize_blocks(&waiting),
+        normalize_blocks(&stored),
+    );
+    for (id, block) in &waiting {
+        let held = stored.get(id);
+        let file_changed = by_file.get(id).map(|b| &b.title) != last_good.get(id).map(|b| &b.title)
+            && last_good.contains_key(id);
+        if file_changed {
+            let titles = [&block.title, &by_file[id].title];
+            prop_assert!(
+                held.is_some_and(|b| titles.contains(&&b.title)),
+                "{}: {:?} holds neither side's title {:?}",
+                id,
+                held,
+                titles
+            );
+        } else {
+            prop_assert_eq!(held, Some(block), "the waiting edit of {} is lost", id);
+        }
+    }
+    let file_line = !matches!(case.end, RefusedEnd::PutBack);
+    let line_title = stored
+        .iter()
+        .filter(|(id, _)| !waiting.contains_key(*id) && !last_good.contains_key(*id))
+        .count();
+    prop_assert_eq!(
+        line_title,
+        usize::from(file_line),
+        "the line of the corrected file: {:?}",
+        stored
+    );
+
+    edit_store(&mut fixture, &StoreEdit::Add("Later".to_string())).await;
+    fixture.controller.poll_tracked_files().await.unwrap();
+    let disk = std::fs::read_to_string(&path).unwrap();
+    prop_assert!(
+        disk.contains("* Later\n"),
+        "an edit after the correction does not reach the file:\n{}",
+        disk
+    );
+    Ok(edited)
+}
+
+#[tokio::test]
+async fn a_refused_file_waits_fixed_cases() {
+    let retitle = |title: &str| StoreEdit::Change(0, BlockMutation::SetTitle(title.to_string()));
+    let cases = [
+        (
+            Refusal::PriorityTwice,
+            vec![(retitle("Edited"), false)],
+            RefusedEnd::PutBack,
+        ),
+        (
+            Refusal::DrawerTaskState,
+            vec![(retitle("Edited"), true), (retitle("Edited again"), true)],
+            RefusedEnd::Correct,
+        ),
+        (
+            Refusal::WidgetOnlyValue,
+            vec![(retitle("Edited"), true)],
+            RefusedEnd::CorrectAndRetitle(0, "By hand".to_string()),
+        ),
+        (
+            Refusal::TwoPageIds,
+            vec![
+                (StoreEdit::DeleteLeaf(0), true),
+                (StoreEdit::Add("Added".to_string()), false),
+            ],
+            RefusedEnd::PutBack,
+        ),
+        (
+            Refusal::PriorityTwice,
+            vec![(retitle("Edited"), true)],
+            RefusedEnd::Remove,
+        ),
+        (Refusal::PriorityTwice, vec![], RefusedEnd::Correct),
+        (
+            Refusal::PriorityTwice,
+            vec![],
+            RefusedEnd::CorrectAsRendered,
+        ),
+        (Refusal::PriorityTwice, vec![], RefusedEnd::PutBack),
+    ];
+    for (refusal, edits, end) in cases {
+        let case = RefusedCase {
+            variant: 0,
+            refusal,
+            edits,
+            end,
+        };
+        let edited = check_a_refused_file_waits(case.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{case:?}: {e}"));
+        assert_eq!(
+            edited,
+            !case.edits.is_empty(),
+            "{case:?}: whether an edit reached the store"
+        );
+    }
+}
+
+#[test]
+fn a_refused_file_waits() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let edited = std::cell::Cell::new(0u32);
+    proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 100,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&refused_case_strategy(), |case| {
+        if rt.block_on(check_a_refused_file_waits(case))? {
+            edited.set(edited.get() + 1);
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    println!("{} cases changed the store while refused", edited.get());
+    assert!(
+        edited.get() > 0,
+        "no case changed the store while the file was refused"
+    );
 }

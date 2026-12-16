@@ -1,7 +1,9 @@
 //! Every `DiskChanged` the controller shell reports carries the next disk
 //! generation of its document: the boot read, the watcher and the output of
 //! a write share one counter per document, so no report repeats an earlier
-//! one and the net reads the file again after every change.
+//! one and the net reads the file again after every change. A refused file is
+//! read once for each render of its document, and neither ingested nor
+//! written.
 //!
 //! @pbt kind harness
 //! @pbt covers disk-generation-shell-writers — the generation each shell
@@ -30,6 +32,7 @@ use crate::DocumentManager;
 use crate::RealFileSystem;
 use crate::file_sync_controller::FileSyncController;
 use crate::file_sync_controller::IngestOutcome;
+use crate::file_sync_controller::QuarantineCause;
 use crate::writeback_net as wn;
 
 const DOCS: [&str; 2] = ["doc:a", "doc:b"];
@@ -130,6 +133,10 @@ enum Step {
     FileChanged(usize),
     /// A write or a remedy put new bytes in the file.
     Wrote(usize),
+    /// The adapter refused the bytes of the last read.
+    Refused(usize),
+    /// The store rendered a document whose file is refused.
+    Rendered(usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -137,6 +144,8 @@ fn step() -> impl Strategy<Value = Step> {
         (0..DOCS.len()).prop_map(Step::RecordBase),
         (0..DOCS.len()).prop_map(Step::FileChanged),
         (0..DOCS.len()).prop_map(Step::Wrote),
+        (0..DOCS.len()).prop_map(Step::Refused),
+        (0..DOCS.len()).prop_map(Step::Rendered),
     ]
 }
 
@@ -222,6 +231,7 @@ async fn run(steps: &[Step]) -> Result<(), TestCaseError> {
     let mut v = vault().await;
     let mut model = [0u64; DOCS.len()];
     let mut based = [false; DOCS.len()];
+    let mut refused = [false; DOCS.len()];
     for &step in steps {
         let mut expected_reads = Vec::new();
         match step {
@@ -265,6 +275,35 @@ async fn run(steps: &[Step]) -> Result<(), TestCaseError> {
                     .write(wn::DISK_CHANGED, DOCS[d], reported.content);
                 expected_reads.push((DOCS[d].to_string(), generation(model[d])));
             }
+            Step::Refused(d) => {
+                if !based[d] {
+                    continue;
+                }
+                let canonical = v.docs[d].1.clone();
+                let text = v.controller.last_projection[&canonical].clone();
+                v.controller
+                    .quarantined
+                    .insert(canonical, QuarantineCause::Refused);
+                v.controller.net.write(
+                    wn::BASE,
+                    DOCS[d],
+                    wn::content([
+                        ("hash", &crate::base_sidecar::BaseSidecars::hash(&text)),
+                        ("authority", wn::REFUSED_READ),
+                    ]),
+                );
+                refused[d] = true;
+            }
+            Step::Rendered(d) => {
+                if !refused[d] {
+                    continue;
+                }
+                let (doc, canonical, _) = v.docs[d].clone();
+                model[d] += 1;
+                let rendered = format!("* render {}\n", model[d]);
+                v.controller.owe_render(&doc, &canonical, rendered, false);
+                expected_reads.push((DOCS[d].to_string(), generation(model[d])));
+            }
         }
         let reads = drive_reads(&mut v.controller).await?;
         prop_assert_eq!(
@@ -273,7 +312,12 @@ async fn run(steps: &[Step]) -> Result<(), TestCaseError> {
             "each new report is read once, on its own generation, after {:?}",
             step
         );
-        for (doc, _, _) in &v.docs {
+        for (doc, _, path) in &v.docs {
+            prop_assert_eq!(
+                std::fs::read_to_string(path).expect("read the vault file"),
+                format!("* {doc}\n"),
+                "no step writes the file"
+            );
             prop_assert_eq!(
                 disk_changed_token(&v.controller, doc),
                 None,
@@ -291,17 +335,27 @@ fn every_disk_change_report_carries_the_next_generation_of_its_document() {
         .enable_all()
         .build()
         .expect("a test runtime");
-    let fixed: &[&[Step]] = &[&[
-        Step::RecordBase(0),
-        Step::FileChanged(0),
-        Step::Wrote(0),
-        Step::FileChanged(1),
-        Step::Wrote(1),
-        Step::RecordBase(1),
-        Step::RecordBase(0),
-        Step::FileChanged(1),
-        Step::Wrote(0),
-    ]];
+    let fixed: &[&[Step]] = &[
+        // Holon renders a refused file twice, and records its base between.
+        &[
+            Step::RecordBase(0),
+            Step::Refused(0),
+            Step::Rendered(0),
+            Step::RecordBase(0),
+            Step::Rendered(0),
+        ],
+        &[
+            Step::RecordBase(0),
+            Step::FileChanged(0),
+            Step::Wrote(0),
+            Step::FileChanged(1),
+            Step::Wrote(1),
+            Step::RecordBase(1),
+            Step::RecordBase(0),
+            Step::FileChanged(1),
+            Step::Wrote(0),
+        ],
+    ];
     for steps in fixed {
         if let Err(e) = runtime.block_on(run(steps)) {
             panic!("{steps:?}: {e}");

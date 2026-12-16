@@ -826,12 +826,13 @@ pub struct FileSyncController {
     empty_hash_rows: HashMap<CanonicalPath, EmptyHashRow>,
 
     /// The document each file projected to, as the last ingest recorded it.
-    /// Loaded from the same `file` rows as the hashes above, and read ONLY for
-    /// a format whose content embeds no id
+    /// Loaded from the same `file` rows as the hashes above. Read for a format
+    /// whose content embeds no id
     /// ([`holon_core::DocumentIdentity::ByRecordedHome`]) — for those the
     /// cold-boot skip has no other way to name the document it must prove
     /// present, so without this the skip is unreachable and every such file is
-    /// re-parsed on every boot.
+    /// re-parsed on every boot — and for a refused file, whose bytes name no
+    /// page.
     last_projection_doc: HashMap<CanonicalPath, EntityUri>,
 
     /// The read-only block membership persisted beside each
@@ -844,6 +845,9 @@ pub struct FileSyncController {
     /// The refusal each `file` row holds, loaded at startup and kept equal to
     /// the rows by every refusal write.
     persisted_refusals: HashMap<CanonicalPath, crate::sync_ports::IngestRefusal>,
+    /// Pages whose refused file reads again: a rename that waited for it is
+    /// due.
+    readable_again: Vec<EntityUri>,
 
     /// The `file` rows could not be read at startup, so no file this session
     /// has not ingested itself is known to hold a page.
@@ -1313,6 +1317,7 @@ impl FileSyncController {
             last_projection_doc: HashMap::new(),
             persisted_read_only_blocks: HashMap::new(),
             persisted_refusals: HashMap::new(),
+            readable_again: Vec::new(),
             recorded_homes_unknown: false,
             disk_signatures: HashMap::new(),
             base_store: SyncBaseStore::in_memory(),
@@ -1910,14 +1915,13 @@ impl FileSyncController {
                                 self.booted_base_hash
                                     .insert(canonical.clone(), projection.base_hash);
                             }
-                            // A file behind its store holds the empty hash:
-                            // only its base is known, nothing a boot may skip
-                            // on.
-                            if projection.content_hash.is_empty() {
-                                continue;
-                            }
                             if let Some(document) = projection.document_id {
                                 self.last_projection_doc.insert(canonical.clone(), document);
+                            }
+                            // A file behind its store holds the empty hash:
+                            // nothing a boot may skip on.
+                            if projection.content_hash.is_empty() {
+                                continue;
                             }
                             if !projection.read_only_blocks.is_empty() {
                                 self.persisted_read_only_blocks
@@ -3978,14 +3982,7 @@ impl FileSyncController {
         }
         match self.ingest_file(path).await {
             Ok(outcome) => {
-                // Clears EITHER cause: an ingest that fully succeeded proves
-                // the DB matches the file, which is strictly stronger evidence
-                // than the grounded render that retires a veto entry. A REFUSED
-                // file proves nothing of the sort — nothing of it was read into
-                // the store — so its quarantine stands.
-                if outcome == IngestOutcome::Ingested {
-                    self.lift_quarantine(path, "ingest fully succeeded").await?;
-                }
+                self.settle_quarantine(path, &outcome).await?;
                 Ok(outcome)
             }
             Err(e) => {
@@ -4037,6 +4034,32 @@ impl FileSyncController {
                 if let Some(page) = held.map(|h| h.page_id.clone()) {
                     self.note_doc_home(&page, path, HomeMembership::Untouched)?;
                 }
+                // A boot read no page id from the refused bytes, but the row
+                // names the page: it is homed here, so it gets no second file.
+                // A file with two page ids can have a row that names another
+                // page: one with its own file, or one that does not exist.
+                if cause == QuarantineCause::Refused {
+                    if let Some(page) = self.last_projection_doc.get(&canonical).cloned() {
+                        let homed_elsewhere = self.doc_home.contains_key(&page)
+                            || self.last_projection_doc.iter().any(|(file, doc)| {
+                                *doc == page
+                                    && *file != canonical
+                                    && self.fs.exists(file.as_path_buf())
+                            });
+                        if !homed_elsewhere
+                            && self
+                                .block_reader
+                                .get_block_authoritative(&page)
+                                .await
+                                .with_context(|| {
+                                    format!("point-read {page}, the page of {}", path.display())
+                                })?
+                                .is_some()
+                        {
+                            self.note_doc_home(&page, path, HomeMembership::Untouched)?;
+                        }
+                    }
+                }
                 if !already_ingest_caused {
                     // New quarantine episode: re-arm the once-per-episode
                     // skip-log so the first write-back skip is loud again.
@@ -4084,7 +4107,7 @@ impl FileSyncController {
         if first_skip && cause == QuarantineCause::Refused {
             tracing::warn!(
                 path = %path.display(),
-                "[FileSyncController] SKIPPING write-back for a file its format adapter refused: \
+                "[FileSyncController] SKIPPING write-back for a refused file: \
                  rendering the stored content over it would overwrite the refused bytes on disk. \
                  Write-back resumes once the file reads again. (Further skips of this file log \
                  at debug.)",
@@ -4106,6 +4129,35 @@ impl FileSyncController {
         }
     }
 
+    /// Brings the notice and the write-back net of `file` in step with an
+    /// `ingest_file` that ran outside the net.
+    async fn settle_ingest(&mut self, file: &CanonicalPath, outcome: &IngestOutcome) -> Result<()> {
+        self.settle_quarantine(file.as_path_buf(), outcome).await?;
+        self.sync_base_at(file);
+        Ok(())
+    }
+
+    /// Brings the quarantine of `path` in step with an `ingest_file` that
+    /// returned `outcome`.
+    async fn settle_quarantine(&mut self, path: &Path, outcome: &IngestOutcome) -> Result<()> {
+        match outcome {
+            // Clears EITHER cause: an ingest that fully succeeded proves the DB
+            // matches the file, which is strictly stronger evidence than the
+            // grounded render that retires a veto entry.
+            IngestOutcome::Ingested => {
+                self.lift_quarantine(path, "ingest fully succeeded").await?;
+            }
+            // Another file has an id of this file, so a render here replaces
+            // text that only this file holds.
+            IngestOutcome::RefusedWhileClaimed(_) => {
+                self.quarantined
+                    .insert(CanonicalPath::new(path), QuarantineCause::Refused);
+            }
+            IngestOutcome::RefusedEmptyFile | IngestOutcome::UnsettledIdentity => {}
+        }
+        Ok(())
+    }
+
     /// Lift a veto-caused quarantine after a render passed the removal guard
     /// fully grounded.
     /// All-clear for `path`: what is on disk is what the store holds, so a
@@ -4116,8 +4168,12 @@ impl FileSyncController {
         if let Some(disclosure) = &self.writeback_disclosure {
             disclosure.ingest_recovered(path);
         }
-        self.clear_recorded_refusal(path).await?;
         let canonical = CanonicalPath::new(path);
+        if self.persisted_refusals.contains_key(&canonical) {
+            self.readable_again
+                .extend(self.last_projection_doc.get(&canonical).cloned());
+        }
+        self.clear_recorded_refusal(path).await?;
         if let Some(cause) = self.quarantined.remove(&canonical) {
             // The read that lifts a hold is the spec's watcher step on a held
             // file.
@@ -4645,7 +4701,10 @@ impl FileSyncController {
             for adopter in adopters {
                 let adopter_path = adopter.as_path_buf().clone();
                 match Box::pin(self.ingest_file(&adopter_path)).await {
-                    Ok(IngestOutcome::Ingested) => self.sync_base_at(&adopter),
+                    Ok(IngestOutcome::Ingested) => {
+                        self.settle_ingest(&adopter, &IngestOutcome::Ingested)
+                            .await?
+                    }
                     Ok(outcome) => tracing::warn!(
                         adopter = %adopter_path.display(),
                         released_by = %released_by.display(),
@@ -6637,7 +6696,7 @@ impl FileSyncController {
                             path.display(),
                         )
                     })?;
-                self.sync_base_at(&holder);
+                self.settle_ingest(&holder, &outcome).await?;
                 if !matches!(outcome, IngestOutcome::Ingested) {
                     tracing::warn!(
                         holder = %holder.as_path_buf().display(),
@@ -9079,30 +9138,7 @@ impl FileSyncController {
                     // page is typically routed to its PARENT, so keying on the
                     // document would both collapse two failing pages into one
                     // disclosure and re-arm on the parent's unrelated success.
-                    match self.materialize_page_identity_file(&auth.id).await {
-                        Ok(()) => self.clear_failure(&auth.id, IDENTITY_PREFLIGHT_SITE),
-                        Err(e) => {
-                            if self.first_failure_for_doc(&auth.id, IDENTITY_PREFLIGHT_SITE) {
-                                tracing::error!(
-                                    doc_id = %doc_id,
-                                    block_id = %auth.id,
-                                    error = %format!("{e:#}"),
-                                    "[FileSyncController] on_block_changed: page identity-file \
-                                     pre-flight failed — continuing with this document's normal \
-                                     write-back path. Repeats for this page log at DEBUG until \
-                                     it succeeds.",
-                                );
-                            } else {
-                                tracing::debug!(
-                                    doc_id = %doc_id,
-                                    block_id = %auth.id,
-                                    error = %format!("{e:#}"),
-                                    "[FileSyncController] on_block_changed: page identity-file \
-                                     pre-flight still failing (already disclosed once at ERROR)",
-                                );
-                            }
-                        }
-                    }
+                    self.materialize_or_disclose(&auth.id).await;
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -9290,7 +9326,7 @@ impl FileSyncController {
                                     path.display()
                                 )
                             })?;
-                        self.sync_base_at(&file);
+                        self.settle_ingest(&file, &outcome).await?;
                         if !matches!(outcome, IngestOutcome::Ingested) {
                             tracing::warn!(
                                 file = %path.display(),
@@ -10432,6 +10468,35 @@ impl FileSyncController {
         Ok(())
     }
 
+    /// Move each page whose refused file reads again to the file of its
+    /// present name.
+    async fn apply_waiting_renames(&mut self) {
+        for page in std::mem::take(&mut self.readable_again) {
+            self.materialize_or_disclose(&page).await;
+        }
+    }
+
+    /// [`materialize_page_identity_file`](Self::materialize_page_identity_file),
+    /// its failure logged: ERROR the first time for this page, then DEBUG
+    /// until it succeeds.
+    async fn materialize_or_disclose(&mut self, page: &EntityUri) {
+        match self.materialize_page_identity_file(page).await {
+            Ok(()) => self.clear_failure(page, IDENTITY_PREFLIGHT_SITE),
+            Err(e) if self.first_failure_for_doc(page, IDENTITY_PREFLIGHT_SITE) => tracing::error!(
+                %page,
+                error = %format!("{e:#}"),
+                "[FileSyncController] the identity file of this page was not written or moved. \
+                 Repeats for this page log at DEBUG until it succeeds.",
+            ),
+            Err(e) => tracing::debug!(
+                %page,
+                error = %format!("{e:#}"),
+                "[FileSyncController] the identity file of this page is still not written or \
+                 moved (already disclosed once at ERROR)",
+            ),
+        }
+    }
+
     /// Whether the bytes currently at a page's stale home are the page's to
     /// delete.
     ///
@@ -10562,6 +10627,7 @@ impl FileSyncController {
     /// present on disk) is skipped. New-file writes seed `last_projection`,
     /// the merge base the watcher event for our own write diffs against.
     pub async fn materialize_missing_page_files(&mut self) -> Result<()> {
+        self.apply_waiting_renames().await;
         let docs = self.block_reader.iter_documents_with_blocks().await?;
         for (doc_id, blocks) in docs {
             if blocks.is_empty() {
@@ -11284,6 +11350,16 @@ impl FileSyncController {
         let path = VaultPath::page_file_from_name_chain(&self.root_dir, &chain)
             .with_context(|| format!("doc_id_to_path({doc_id})"))?;
         if intent == PathIntent::WriteOwnFile {
+            // A refused file of the page's name takes no write; the page's
+            // edits go on to the file it is homed at.
+            if self.is_held(path.as_path()) {
+                if let Some(home) = self.doc_home.get(doc_id) {
+                    let home = VaultPath::inside(&self.root_dir, home.as_path_buf().clone())
+                        .with_context(|| format!("doc_id_to_path({doc_id}): recorded home"))?;
+                    self.clear_failure(doc_id, PATH_DERIVATION_SITE);
+                    return Ok(Some(home));
+                }
+            }
             self.refuse_contested_path(doc_id, &path)?;
         }
         self.clear_failure(doc_id, PATH_DERIVATION_SITE);
@@ -11864,6 +11940,14 @@ impl FileSyncController {
                 .unwrap_or_else(|| path.to_path_buf());
             self.note_readonly_skip(doc_id, &home, "write_back");
             return true;
+        }
+        // A rename waits while the old file is refused: the store lacks text
+        // that only that file holds, and the write here would retire it.
+        if let Some(home) = self.doc_home.get(doc_id) {
+            if home != canonical && self.is_held(home.as_path_buf()) {
+                self.note_quarantine_skip(home.as_path_buf());
+                return true;
+            }
         }
         if self
             .formats

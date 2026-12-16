@@ -191,6 +191,22 @@ WORK_RUNTIME = {
         "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write: a save "
                            "between the compare and the rename is written over"),
     },
+    "RefusedFile_forget_fails": {
+        "RefusedTextKept": ("PROPERTY", True, "replay of a write that the quarantine stops and whose new "
+                            "Base forgets the refused read: the next edit writes over the user's text "
+                            "(bugfunnel 2026-12-16-edit-in-holon-writes-over-a-refused-file)"),
+        "NoUserTextLost": ("INVARIANT", True, "the same replay: the text is in no place any more"),
+    },
+    "RefusedFile_wait_holds": {
+        "RefusedTextKept": ("PROPERTY", False, "property"),
+        "NoUserTextLost": ("INVARIANT", False, "property"),
+        "NoticeStays": ("INVARIANT", False, "property"),
+        "WaitingEditWritten": ("PROPERTY", False, "property"),
+        "NeverEditWaits": ("INVARIANT", True, "witness of RefusedTextKept and NoticeStays: an edit waits "
+                           "on a refused file"),
+        "NeverBothSides": ("INVARIANT", True, "witness of NoUserTextLost and WaitingEditWritten: after a "
+                           "restart the file holds the text of both sides"),
+    },
     "ShareBootWriteback_base_fixed_holds": {
         "EditsUnderMountReachDisk": ("PROPERTY", False, "property"),
         "NeverEditWrittenAfterBootOverMount": ("INVARIANT", True, "witness of EditsUnderMountReachDisk"),

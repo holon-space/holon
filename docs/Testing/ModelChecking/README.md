@@ -16,6 +16,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `HomeBySettle.tla` | The `home_by` fold, its write-back consumer and the delivery cursor; the action alphabet of the PBT in `crates/holon-api/src/live_data/home_by/tests/supervision/settle_spec.rs` |
 | `HomeBySettle_trace.cfg` | The design that PBT replays its recorded runs against, in process (tla-checker) |
 | `ShareFileBase.tla` | The org file of a shared page, its persisted Base, Intent and swap write; the action alphabet of the harness PBT in `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` |
+| `RefusedFile.tla` | A page file that the user saves with text Holon cannot read, while the page is edited in Holon |
 | `ShareFileBase_trace.cfg` | The design that harness PBT replays its recorded runs against, in process (tla-checker) |
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |

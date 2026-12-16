@@ -19,6 +19,7 @@ mod marks_lengthening_batch_no_quarantine;
 mod mcp_mirrored_entity_write_authority;
 mod pairing_deferred_reimport_boots;
 mod phantom_loro_exists_repro;
+mod refused_file_keeps_its_text;
 mod share_boot_fixtures;
 mod share_mount_boot_writeback;
 mod share_mount_row_tree;

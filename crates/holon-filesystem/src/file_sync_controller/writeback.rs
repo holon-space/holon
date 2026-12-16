@@ -104,7 +104,8 @@ impl FileSyncController {
         let authority = if self.write_owed.remove(doc) {
             wn::INGESTED.to_string()
         } else {
-            held.clone().unwrap_or_else(|| wn::SEED.to_string())
+            self.mark_once_readable(held.as_deref().unwrap_or(wn::SEED), doc, canonical)
+                .to_string()
         };
         let subject = doc.as_str();
         // Each write quiesces the net, so `OnDisk` leaves first: a `Base`
@@ -129,6 +130,24 @@ impl FileSyncController {
         if held.is_none() {
             let change = self.disk_generations.changed(subject);
             self.net.write(wn::DISK_CHANGED, subject, change);
+        }
+    }
+
+    /// [`wn::REFUSED_READ`] stops every write, so it ends with the refusal of
+    /// `home`; the text read since then gets one confirming write. A start that
+    /// could not tell the page of a refused file left no such mark.
+    fn mark_once_readable<'a>(
+        &self,
+        mark: &'a str,
+        doc: &EntityUri,
+        home: &CanonicalPath,
+    ) -> &'a str {
+        if (mark == wn::REFUSED_READ || self.readable_again.contains(doc))
+            && !self.quarantined.contains_key(home)
+        {
+            wn::INGESTED
+        } else {
+            mark
         }
     }
 
@@ -191,6 +210,12 @@ impl FileSyncController {
         );
         self.net
             .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", &hash)]));
+        // No write follows for a refused file, and the watcher may have lost
+        // its correction.
+        if self.net_token(wn::BASE, doc, "authority").as_deref() == Some(wn::REFUSED_READ) {
+            let change = self.disk_generations.changed(doc.as_str());
+            self.net.write(wn::DISK_CHANGED, doc.as_str(), change);
+        }
     }
 
     /// Runs the net's effects until it is quiescent, then brings the empty
@@ -200,7 +225,11 @@ impl FileSyncController {
         loop {
             let requests = self.net.step().map_err(stopped)?;
             if requests.is_empty() {
-                break;
+                if self.readable_again.is_empty() || self.in_initial_scan() {
+                    break;
+                }
+                self.apply_waiting_renames().await;
+                continue;
             }
             for request in requests {
                 let result = self.run_effect(&request).await;
@@ -336,7 +365,7 @@ impl FileSyncController {
                         } else if hash == wn::ABSENT {
                             field(input, "authority")
                         } else {
-                            field(input, "base_authority")
+                            self.mark_once_readable(field(input, "base_authority"), doc, &home)
                         };
                         EffectResult::Done(vec![
                             base(subject, &hash, authority),
@@ -389,6 +418,11 @@ impl FileSyncController {
         let disk = field(input, "disk");
         let base_hash = field(input, "base");
         let authority = field(input, "authority");
+        assert_ne!(
+            field(input, "base_authority"),
+            wn::REFUSED_READ,
+            "a write over the refused text of {doc}"
+        );
         let unchanged = || EffectResult::Done(vec![base(subject, base_hash, authority)]);
         if !self.home_is_writable(doc) {
             self.owed.remove(doc);
@@ -456,12 +490,8 @@ impl FileSyncController {
         let sanctioned = self.pending_removals.get(doc).cloned().unwrap_or_default();
         match self.quarantined.get(&canonical).copied() {
             // The refused bytes are gone: the file is back at its Base, which
-            // the store already holds. A refused read's Base is those bytes.
-            Some(QuarantineCause::Refused)
-                if at_home
-                    && disk == base_hash
-                    && field(input, "base_authority") != wn::REFUSED_READ =>
-            {
+            // the store already holds.
+            Some(QuarantineCause::Refused) if at_home && disk == base_hash => {
                 if let Err(e) = self
                     .lift_quarantine(&path, "the file is back at its Base")
                     .await
