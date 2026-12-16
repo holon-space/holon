@@ -42,7 +42,6 @@ use holon_integration_tests::pbt::transitions::delete_page::deletable_pages;
 use holon_integration_tests::pbt::transitions::share_container::ROOT_SELECTOR;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::RefBlockTree;
-use holon_pbt_core::capabilities::RefLayout;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::SutBlockCreate;
 use holon_pbt_core::capabilities::SutEditorMirrorWrite;
@@ -1579,120 +1578,6 @@ fn raced_writes(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, &'static s
     out
 }
 
-/// The view-engine stop on the global Loro feed: the feed changes rows with no
-/// commit outstanding. Accepted only when each sampled row is `block:journals`
-/// or a block of this case, and `n` fits the sample the engine cuts at 5.
-fn is_case_feed_stop(reason: &str, case_ids: &BTreeSet<String>) -> bool {
-    const SAMPLE: usize = 5;
-    let Some((n, sample)) = reason
-        .strip_prefix("LoroGlobal fed ")
-        .and_then(|r| r.split_once(" changed rows with no outstanding commit, such as "))
-    else {
-        return false;
-    };
-    let (Ok(n), Ok(sample)) = (
-        n.parse::<usize>(),
-        serde_json::from_str::<Vec<String>>(sample),
-    ) else {
-        return false;
-    };
-    let allowed = |id: &String| id == "block:journals" || case_ids.contains(id);
-    let fits = if n <= SAMPLE {
-        n == sample.len()
-    } else {
-        sample.len() == SAMPLE && n <= case_ids.len() + 1
-    };
-    fits && sample.iter().all(allowed)
-}
-
-/// The block ids the model holds, the peer's writes included.
-fn model_ids(state: &ReferenceState) -> BTreeSet<String> {
-    state
-        .all_block_ids()
-        .into_iter()
-        .chain(state.peer_writes_pending().into_keys())
-        .chain(state.peer_writes_delivered().into_keys())
-        .map(|id| id.to_string())
-        .collect()
-}
-
-/// Fixed inputs of [`is_case_feed_stop`]: the stops of
-/// `target/1670/logs/pbt-final-lane.log` with the ids of their case, and
-/// refusals.
-fn case_feed_stop_examples() {
-    let ids = |list: &[&str]| -> BTreeSet<String> { list.iter().map(|s| s.to_string()).collect() };
-    let stop = |n: usize, sample: &[&str]| {
-        format!("LoroGlobal fed {n} changed rows with no outstanding commit, such as {sample:?}")
-    };
-    let case = |tag: &str, extra: &[&str]| {
-        let mut out = ids(&[
-            &format!("block:raced-0-{tag}"),
-            &format!("block:racepage-child-{tag}"),
-        ]);
-        out.extend(ids(extra));
-        out
-    };
-    let r1 = stop(
-        5,
-        &[
-            "block:journals",
-            "block:raced-0-r1",
-            "block:raced-1-r1",
-            "block:racepage-child-r1",
-            "block:seen-0-r1",
-        ],
-    );
-    let r1_ids = case("r1", &["block:raced-1-r1", "block:seen-0-r1"]);
-    let mut accepted = vec![(r1.clone(), r1_ids)];
-    for tag in ["x0", "r0", "r4", "r5"] {
-        accepted.push((
-            stop(
-                2,
-                &[
-                    &format!("block:raced-0-{tag}"),
-                    &format!("block:racepage-child-{tag}"),
-                ],
-            ),
-            case(tag, &[]),
-        ));
-    }
-    for tag in ["r3", "r7"] {
-        accepted.push((
-            stop(
-                3,
-                &[
-                    "block:journals",
-                    &format!("block:raced-0-{tag}"),
-                    &format!("block:racepage-child-{tag}"),
-                ],
-            ),
-            case(tag, &[]),
-        ));
-    }
-    for (reason, case_ids) in &accepted {
-        assert!(is_case_feed_stop(reason, case_ids), "refused: {reason}");
-    }
-    let refused = [
-        (
-            stop(2, &["block:raced-0-x0", "block:foreign"]),
-            case("x0", &[]),
-        ),
-        (
-            stop(2, &["block:raced-0-x0", "block:racepage-child-x0"])
-                .replace("LoroGlobal", "LoroLayout"),
-            case("x0", &[]),
-        ),
-        (
-            stop(3, &["block:raced-0-x0", "block:racepage-child-x0"]),
-            case("x0", &[]),
-        ),
-        (r1, case("r4", &[])),
-    ];
-    for (reason, case_ids) in &refused {
-        assert!(!is_case_feed_stop(reason, case_ids), "accepted: {reason}");
-    }
-}
-
 struct DeleteVerdict {
     drawn: Vec<E2ETransition>,
     raced: usize,
@@ -1710,20 +1595,15 @@ fn run_delete_case(
     for t in paired_prefix() {
         sut = apply(sut, &mut ref_state, t);
     }
-    let before = model_ids(&ref_state);
-    let mut case_ids = BTreeSet::new();
     for t in prefix.iter().cloned() {
         sut = apply(sut, &mut ref_state, t);
-        case_ids.extend(model_ids(&ref_state));
     }
     let mut drawn = prefix.to_vec();
     let steps = window(&ref_state);
     drawn.extend(steps.iter().cloned());
     for t in steps.into_iter().chain(closing_rounds()) {
         sut = apply(sut, &mut ref_state, t);
-        case_ids.extend(model_ids(&ref_state));
     }
-    let case_ids: BTreeSet<String> = case_ids.difference(&before).cloned().collect();
     let raced = raced_writes(&ref_state);
     let lost = sut.runtime().block_on(async {
         let mut lost = Vec::new();
@@ -1731,13 +1611,6 @@ fn run_delete_case(
             let side = side_name(owner);
             let rows = sut.handle().side_block_raw(owner).await;
             let conditions = sut.handle().conditions(owner).await;
-            for reason in sut.handle().view_engine_stops(owner).await {
-                if is_case_feed_stop(&reason, &case_ids) {
-                    println!("[feed stop] {side}: the view engine stopped: {reason}");
-                } else {
-                    lost.push(format!("{side}: the view engine stopped: {reason}"));
-                }
-            }
             for (id, page, deleter) in &raced {
                 let live = rows.iter().any(|b| &b.id == id);
                 let named = conditions.iter().any(|c| c.contains(id.as_str()));
@@ -1758,12 +1631,8 @@ fn run_delete_case(
     }
 }
 
-/// Part 2 (P2): after both rounds, every entry a side wrote under a page the
-/// other side deleted in the same offline window is in the store or named by
-/// a visible condition, on both sides. Expected red until the delete rule.
-#[test]
-fn an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed() {
-    case_feed_stop_examples();
+/// The fixed and the drawn cases of a write that races a page delete.
+fn delete_cases() -> Vec<DeleteVerdict> {
     let examples = [
         DeleteWindow {
             deleter_is_owner: true,
@@ -1823,11 +1692,27 @@ fn an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed() {
     for case in &cases {
         assert!(
             case.raced > 0,
-            "a case raced no write with the delete, so P2 judged nothing: {:?}",
+            "a case raced no write with the delete, so it judged nothing: {:?}",
             case.drawn
         );
     }
-    let lost: Vec<String> = cases
+    cases
+}
+
+/// A write that races a page delete stops the view engine on neither side:
+/// [`TwoInstanceE2E`] checks both after every step. P2 is a known red, so a
+/// stop needs a test of its own.
+#[test]
+fn a_write_under_a_page_the_peer_deleted_stops_no_view_engine() {
+    delete_cases();
+}
+
+/// Part 2 (P2): after both rounds, every entry a side wrote under a page the
+/// other side deleted in the same offline window is in the store or named by
+/// a visible condition, on both sides. Expected red until the delete rule.
+#[test]
+fn an_entry_written_under_a_page_the_peer_deleted_is_kept_or_disclosed() {
+    let lost: Vec<String> = delete_cases()
         .iter()
         .filter(|c| !c.lost.is_empty())
         .map(|c| format!("{}\nsteps: {:?}", c.lost.join("\n"), c.drawn))

@@ -47,9 +47,9 @@ fn sid(i: usize) -> String {
     format!("s{}", i % POOL)
 }
 
-type Scan = BTreeMap<String, Vec<TreeID>>;
+pub(crate) type Scan = BTreeMap<String, Vec<TreeID>>;
 
-fn scan_tree(tree: &LoroTree) -> Scan {
+pub(crate) fn scan_tree(tree: &LoroTree) -> Scan {
     let mut found = Scan::new();
     for node in tree.get_nodes(false) {
         if matches!(node.parent, TreeParentId::Deleted | TreeParentId::Unexist) {
@@ -87,7 +87,7 @@ fn pick<T: Clone>(items: &[T], at: &Index) -> Option<T> {
     (!items.is_empty()).then(|| items[at.index(items.len())].clone())
 }
 
-fn subtree_contains(tree: &LoroTree, root: TreeID, node: TreeID) -> bool {
+pub(crate) fn subtree_contains(tree: &LoroTree, root: TreeID, node: TreeID) -> bool {
     let mut at = Some(node);
     while let Some(n) = at {
         if n == root {

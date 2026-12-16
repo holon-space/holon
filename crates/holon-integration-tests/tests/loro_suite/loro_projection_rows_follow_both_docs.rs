@@ -1,5 +1,6 @@
-//! After each pass the sink holds a row for each block of the global and of
-//! the layout doc, and no other row, whatever peer ids the two docs have.
+//! After each pass that can write, the sink holds a row for each block of the
+//! global and of the layout doc, and no other row, whatever peer ids the two
+//! docs have.
 //!
 //! @pbt kind harness
 //! @pbt covers projection-node-index — a deleted page whose blocks keep their
@@ -55,6 +56,8 @@ enum Step {
         doc: Doc,
         node: usize,
     },
+    /// A pass whose write of the rows fails.
+    ProjectFailing,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -66,6 +69,7 @@ fn step() -> impl Strategy<Value = Step> {
         3 => Just(Step::Project),
         2 => (doc(), 0..NODES)
             .prop_map(|(doc, node)| Step::ProjectDuringDelete { doc, node }),
+        2 => Just(Step::ProjectFailing),
     ]
 }
 
@@ -202,6 +206,17 @@ async fn rows_follow_both_docs(peer_id: Option<u64>, steps: &[Step]) -> Result<(
                 projection.project().await?;
                 sink.set_apply_hook(Arc::new(|| {}));
             }
+            Step::ProjectFailing => {
+                let writes = sink.apply_calls();
+                sink.set_fail(true);
+                let pass = projection.project().await;
+                sink.set_fail(false);
+                assert_eq!(
+                    pass.is_err(),
+                    sink.apply_calls() > writes,
+                    "step {i}: the pass did not answer as its write did"
+                );
+            }
             Step::Project => {
                 projection.project().await?;
                 assert!(
@@ -266,7 +281,24 @@ fn examples() -> Vec<(Option<u64>, Vec<Step>)> {
         .concat();
         (None, steps)
     };
+    // The failed pass has taken the facts of the delete.
+    let after_a_failed_pass = |doc| {
+        let steps = [
+            &page(doc)[..],
+            &[
+                Step::Project,
+                delete(doc),
+                Step::ProjectFailing,
+                Step::Create { doc, parent: None },
+                Step::Project,
+            ],
+        ]
+        .concat();
+        (None, steps)
+    };
     vec![
+        after_a_failed_pass(Doc::Global),
+        after_a_failed_pass(Doc::Layout),
         during_first_pass(Doc::Global),
         during_first_pass(Doc::Layout),
         one_peer(Doc::Global),

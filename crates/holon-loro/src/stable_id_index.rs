@@ -101,6 +101,23 @@ pub(crate) fn lookup(doc: &LoroDoc, stable_id: &str) -> Option<TreeID> {
     index_of(doc).lock().unwrap().lookup(doc, stable_id)
 }
 
+/// Every live node that carries `stable_id` in `doc`, ascending, as of the
+/// doc's last commit.
+pub(crate) fn live_carriers(doc: &LoroDoc, stable_id: &str) -> Vec<TreeID> {
+    let index = index_of(doc);
+    let mut index = index.lock().unwrap();
+    let tree = doc.get_tree(TREE_NAME);
+    index.refresh(doc, &tree);
+    index
+        .live
+        .get(stable_id)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&node| carries(&tree, node, stable_id))
+        .collect()
+}
+
 pub(crate) fn snapshot(doc: &LoroDoc) -> BTreeMap<String, Vec<TreeID>> {
     let index = index_of(doc);
     let mut index = index.lock().unwrap();

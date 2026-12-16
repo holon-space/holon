@@ -336,6 +336,12 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     // Two `UndoManager::new(&doc)` handoffs. The manager is a long-lived
     // observer registered on the document, the same shape as a subscription.
     ("crates/holon-loro/tests/undo_history_trim_probe.rs", 2),
+    // The reader's root subscription, registered as the projection registers
+    // its own.
+    (
+        "crates/holon-loro/tests/incremental_reader_agrees_pbt.rs",
+        1,
+    ),
     // The raw doc handed to a shared-tree store and to a cell registry, the
     // two holders that take an `Arc<LoroDoc>` in production too.
     (

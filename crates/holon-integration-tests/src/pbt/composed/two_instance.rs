@@ -2236,6 +2236,14 @@ impl ComposedSlice for TwoInstanceE2E {
         // A page share syncs live, not by `SyncNow`: an owner edit of a
         // shared page reaches the receiver only once the share workers idle.
         handle.settle_shares().await;
+        for (side, owner) in [("owner", true), ("receiver", false)] {
+            let stops = handle.view_engine_stops(owner).await;
+            assert!(
+                stops.is_empty(),
+                "{side}: the view engine stopped: {}",
+                stops.join("; ")
+            );
+        }
     }
 
     fn owed_probe(

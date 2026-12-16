@@ -1656,10 +1656,7 @@ pub fn snapshot_blocks_from_doc_noting(
     unreadable: &mut Vec<UnreadableField>,
 ) -> (HashMap<String, SnapshotBlock>, bool) {
     let tree = doc.get_tree(TREE_NAME);
-    let mut blocks: HashMap<String, SnapshotBlock> = HashMap::new();
-    // The node each projected block was read from: a duplicated id projects
-    // its smallest carrier, the one the stable-id index resolves.
-    let mut carriers: HashMap<String, loro::TreeID> = HashMap::new();
+    let mut carriers: HashMap<String, Vec<loro::TreeID>> = HashMap::new();
     let mut settled = true;
     let mut sibling_keys: HashMap<Option<loro::TreeID>, HashMap<loro::TreeID, Option<String>>> =
         HashMap::new();
@@ -1679,19 +1676,20 @@ pub fn snapshot_blocks_from_doc_noting(
         // node still projects with its own parent link once that parent's meta
         // lands.
         match classify(&tree, node.id) {
-            LiveNode::Settled(_) => {}
-            LiveNode::HalfBorn | LiveNode::MetaUnreadable => {
-                settled = false;
-                continue;
-            }
+            LiveNode::Settled(sid) => carriers.entry(sid).or_default().push(node.id),
+            LiveNode::HalfBorn | LiveNode::MetaUnreadable => settled = false,
         }
-        // A mount is a placement record, not a block: the share projection
-        // owns the row of the tree it places.
-        if is_mount_node(&tree, node.id) {
+    }
+    let mut blocks: HashMap<String, SnapshotBlock> = HashMap::with_capacity(carriers.len());
+    for (sid, nodes) in carriers {
+        if nodes.len() > 1 && std::env::var("HOLON_LORO_DUP_DEBUG").is_ok() {
+            tracing::warn!("[LORO_DUP] duplicate stable id {sid} in tree at {nodes:?}");
+        }
+        let Some(node) = row_carrier(&tree, nodes) else {
             continue;
-        }
-        let parent_tid = get_node_parent(&tree, node.id);
-        let block = read_block_noting(&tree, node.id, parent_tid, unreadable);
+        };
+        let parent_tid = get_node_parent(&tree, node);
+        let block = read_block_noting(&tree, node, parent_tid, unreadable);
         // The fractional index is the Loro adapter's internal ordering encoding
         // (ADR 0005): captured here for the SQL projection, never on the block.
         // Computed per sibling group so concurrently-created siblings whose
@@ -1716,7 +1714,7 @@ pub fn snapshot_blocks_from_doc_noting(
                 let keys = effective_sibling_sort_keys(&tree, &siblings);
                 siblings.into_iter().zip(keys).collect()
             })
-            .get(&node.id)
+            .get(&node)
             .cloned();
         let Some(Some(sort_key)) = key_opt else {
             // Torn walk: `get_nodes` is a point-in-time enumeration, but a
@@ -1726,10 +1724,10 @@ pub fn snapshot_blocks_from_doc_noting(
             // in-flight delete, NOT an ADR 0005 violation: withhold silently
             // (exactly like the missing-meta skip above) and let the writer's
             // own commit trigger the clean re-projection.
-            if node_deleted_now(&tree, node.id) {
+            if node_deleted_now(&tree, node) {
                 tracing::debug!(
                     block_id = %block.id,
-                    node = ?node.id,
+                    node = ?node,
                     "loro projection: node deleted mid-walk; withholding from \
                      this (unsettled) snapshot"
                 );
@@ -1739,7 +1737,7 @@ pub fn snapshot_blocks_from_doc_noting(
             tracing::error!(
                 block_id = %block.id,
                 ?parent_tid,
-                node = ?node.id,
+                node = ?node,
                 "loro projection: live node has no fractional index (ADR 0005 \
                  ordering-invariant violation); withholding from snapshot rather \
                  than faking an A0 sort key"
@@ -1747,22 +1745,7 @@ pub fn snapshot_blocks_from_doc_noting(
             settled = false;
             continue;
         };
-        if std::env::var("HOLON_LORO_DUP_DEBUG").is_ok()
-            && let Some(prev) = blocks.get(&block.id.to_string())
-        {
-            tracing::warn!(
-                "[LORO_DUP] duplicate stable id {} in tree: prev content {:?} vs {:?}",
-                block.id,
-                prev.block.content,
-                block.content
-            );
-        }
-        let key = block.id.to_string();
-        if carriers.get(&key).is_some_and(|&kept| kept < node.id) {
-            continue;
-        }
-        carriers.insert(key.clone(), node.id);
-        blocks.insert(key, SnapshotBlock { block, sort_key });
+        blocks.insert(block.id.to_string(), SnapshotBlock { block, sort_key });
     }
     (blocks, settled)
 }
@@ -1953,12 +1936,14 @@ fn read_one_node_snapshot(
 ///   `effective_sibling_sort_keys` tie-break is recomputed for the WHOLE group
 ///   (a new/removed tied sibling shifts the `.<run_pos>` suffix of its peers).
 ///   A pure content/property edit touches no scope, so no sibling recompute.
-/// * **delete-pass** — deletes come from the tree diff's `Delete` items; the
-///   node's stable id is recovered from its (often still-present) meta or the
-///   maintained `tid_index`, so a delete is never silently dropped.
+/// * **one row per id** — the facts name nodes, the result names stable ids:
+///   each id that a named node carries, or carried at the last read, gets the
+///   row of its [`row_carrier`], the node the full reader takes.
+/// * **unnamed descendants** — a fact names only the root of a subtree that
+///   dies or comes back, so the subtree of each such node is walked.
 ///
-/// `tid_index` (TreeID -> stable id) is maintained across calls so a deleted
-/// node whose meta is already gone can still be mapped to the sink row.
+/// `tid_index` maps every live settled node of `doc` to its stable id as of
+/// the last settled read.
 /// A single owned "dirty fact" extracted from a Loro `subscribe_root` DiffEvent
 /// on the committing thread. It names WHAT changed (a tree node create/move/
 /// delete, or a content/property sub-container edit) without touching the doc —
@@ -2059,24 +2044,17 @@ pub fn incremental_block_changes_noting(
 ) -> anyhow::Result<(HashMap<String, Option<SnapshotBlock>>, bool)> {
     let tree = doc.get_tree(TREE_NAME);
 
-    let mut reread: HashSet<loro::TreeID> = HashSet::new();
-    let mut deleted: HashSet<loro::TreeID> = HashSet::new();
+    let mut queue: Vec<loro::TreeID> = Vec::new();
+    let mut subtrees: Vec<loro::TreeID> = Vec::new();
+    let has_delete = pending
+        .iter()
+        .any(|change| matches!(change, PendingChange::Delete { .. }));
     let mut dirty_scopes: HashSet<loro::TreeParentId> = HashSet::new();
-
-    // Structural facts are routed ORDER-AWARE, last fact per target wins: one
-    // import event can carry `Delete(X)` followed by `Create(X)` for the SAME
-    // TreeID — Loro's encoding of a sibling re-slot when a concurrent peer
-    // create merges in front of an already-present node. Treating `deleted` as
-    // terminal for the batch (the old `reread.retain(!deleted)`) projected that
-    // still-alive node as a DELETE (peer-merge row loss), or — if it had never
-    // been projected, so `tid_index` couldn't map it — silently dropped its
-    // create while its children's creates flowed (deferred-FK batch reject).
     for change in pending {
         match change {
             PendingChange::Create { parent, target } => {
                 dirty_scopes.insert(*parent);
-                deleted.remove(target);
-                reread.insert(*target);
+                subtrees.push(*target);
             }
             PendingChange::Move {
                 parent,
@@ -2085,106 +2063,80 @@ pub fn incremental_block_changes_noting(
             } => {
                 dirty_scopes.insert(*parent);
                 dirty_scopes.insert(*old_parent);
-                deleted.remove(target);
-                reread.insert(*target);
+                // A node below a deleted one leaves it by a plain move.
+                if has_delete {
+                    subtrees.push(*target);
+                } else {
+                    queue.push(*target);
+                }
             }
             PendingChange::Delete { old_parent, target } => {
                 dirty_scopes.insert(*old_parent);
-                reread.remove(target);
-                deleted.insert(*target);
+                queue.push(*target);
             }
-            PendingChange::Container(cid) => {
-                if let Some(tid) = owning_tree_node(doc, cid) {
-                    reread.insert(tid);
-                }
-            }
+            PendingChange::Container(cid) => queue.extend(owning_tree_node(doc, cid)),
         }
     }
-
+    // An import can delete a node without a fact that names it: one whose
+    // ancestor it first puts below a deleted node.
+    if has_delete {
+        let indexed = |node: &loro::TreeID| tid_index.contains_key(node);
+        let dead = crate::stable_id_index::dead_nodes(&tree);
+        queue.extend(dead.into_iter().filter(indexed));
+    }
     // A structural change in a scope can shift the sibling tie-break key of
     // EVERY current member (peer-sibling-order) — re-read the whole group.
     for scope in &dirty_scopes {
-        for child in children_of_scope(&tree, *scope) {
-            reread.insert(child);
+        queue.extend(children_of_scope(&tree, *scope));
+    }
+
+    // A subtree that died and came back since the last read has the same live
+    // nodes, but a delete also purges their content.
+    let mut seen: HashSet<loro::TreeID> = HashSet::new();
+    while let Some(node) = subtrees.pop() {
+        if seen.insert(node) {
+            subtrees.extend(tree.children(node).into_iter().flatten());
         }
     }
-    // A node explicitly deleted this interval is handled by `deleted`, never
-    // re-read as live.
-    reread.retain(|t| !deleted.contains(t));
-    // Fail-safe liveness recheck: a target whose LAST structural fact was a
-    // delete but which is alive in the CURRENT tree was re-slotted (delete +
-    // create split across drained batches), not removed — reread it instead of
-    // emitting a false delete for a live block.
-    deleted.retain(|t| {
-        if is_node_alive(&tree, *t) {
-            reread.insert(*t);
-            false
-        } else {
-            true
-        }
-    });
+    queue.extend(seen.drain());
 
-    // A delete cascades to the node's descendants while the batch names only
-    // the node, and Loro no longer lists a deleted node's children. So a
-    // batch that deletes anything retracts every indexed node THIS tree knows
-    // is gone — the index also carries the other doc's nodes, which this tree
-    // does not know at all.
-    if !deleted.is_empty() {
-        deleted.extend(
-            tid_index
-                .keys()
-                .filter(|t| matches!(tree.is_node_deleted(t), Ok(true)))
-                .copied()
-                .collect::<Vec<_>>(),
-        );
+    let mut settled = true;
+    let mut affected: HashSet<String> = HashSet::new();
+    while let Some(node) = queue.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        let (was, is) = if is_node_alive(&tree, node)? {
+            let LiveNode::Settled(sid) = classify(&tree, node) else {
+                settled = false;
+                continue;
+            };
+            let id = EntityUri::block(&sid).to_string();
+            (tid_index.insert(node, id.clone()), Some(id))
+        } else {
+            (tid_index.remove(&node), None)
+        };
+        // Its children name it as their parent.
+        if was != is {
+            queue.extend(tree.children(node).into_iter().flatten());
+        }
+        affected.extend(was.into_iter().chain(is));
     }
 
     let mut group_keys: HashMap<loro::TreeParentId, HashMap<loro::TreeID, Option<String>>> =
         HashMap::new();
     let mut changed: HashMap<String, Option<SnapshotBlock>> = HashMap::new();
-    let mut settled = true;
-
-    for node in reread {
-        // A node whose parent scope was dirtied may itself have been deleted in
-        // the same interval (e.g. subtree prune): if it is no longer alive,
-        // route it through the delete path instead of reading it as live.
-        if !is_node_alive(&tree, node) {
-            if let Some(sid) = tid_index.remove(&node) {
-                changed.insert(sid, None);
-            }
+    for id in affected {
+        let carriers = crate::stable_id_index::live_carriers(doc, bare_id(&id));
+        let Some(node) = row_carrier(&tree, carriers) else {
+            changed.insert(id, None);
             continue;
-        }
-        if is_mount_node(&tree, node) {
-            continue;
-        }
+        };
         match read_one_node_snapshot(&tree, node, &mut group_keys, unreadable) {
-            Some((sid, snap)) => {
-                tid_index.insert(node, sid.clone());
-                changed.insert(sid, Some(snap));
+            Some((id, snap)) => {
+                changed.insert(id, Some(snap));
             }
             None => settled = false,
-        }
-    }
-
-    for node in deleted {
-        let sid = tree
-            .get_meta(node)
-            .ok() // ALLOW(ok): deleted node's meta may already be pruned; tid_index below recovers the id
-            .and_then(|m| read_stable_id(&m))
-            .map(|raw| EntityUri::block(&raw).to_string())
-            .or_else(|| tid_index.get(&node).cloned());
-        match sid {
-            Some(sid) => {
-                tid_index.remove(&node);
-                changed.insert(sid, None);
-            }
-            None => {
-                tracing::warn!(
-                    node = ?node,
-                    "loro incremental projection: deleted node has no known stable id \
-                     (never projected) - nothing to delete"
-                );
-            }
         }
     }
 
@@ -2241,12 +2193,30 @@ pub fn doc_lamport_height(doc: &loro::LoroDoc) -> u32 {
         .unwrap_or(0)
 }
 
-/// Check if a node is alive (not deleted) in the tree.
-fn is_node_alive(tree: &loro::LoroTree, node: loro::TreeID) -> bool {
-    match tree.parent(node) {
-        Some(loro::TreeParentId::Deleted | loro::TreeParentId::Unexist) | None => false,
-        Some(_) => true,
+/// Whether `node` is in `tree` and neither it nor an ancestor is deleted: the
+/// nodes that `get_nodes(false)` lists. Loro puts only the root of a deleted
+/// subtree below `Deleted`.
+fn is_node_alive(tree: &loro::LoroTree, node: loro::TreeID) -> anyhow::Result<bool> {
+    if !tree.contains(node) {
+        return Ok(false);
     }
+    let deleted = tree
+        .is_node_deleted(&node)
+        .map_err(|e| anyhow::anyhow!("reading whether {node:?} is deleted: {e}"))?;
+    Ok(!deleted)
+}
+
+/// The node whose fields are the row of the id that the live nodes `carriers`
+/// carry: the smallest, as the stable-id index resolves it. A mount is a
+/// placement record, not a block: the share projection owns its row.
+fn row_carrier(
+    tree: &loro::LoroTree,
+    carriers: impl IntoIterator<Item = loro::TreeID>,
+) -> Option<loro::TreeID> {
+    carriers
+        .into_iter()
+        .filter(|&node| !is_mount_node(tree, node))
+        .min()
 }
 
 /// Compute the depth of a node from its parent chain.
@@ -2327,7 +2297,7 @@ fn read_alive_into(
             nodes
                 .iter()
                 .map(|&(_, tid)| {
-                    is_node_alive(&tree, tid)
+                    is_node_alive(&tree, tid)?
                         .then(|| {
                             as_row(
                                 &tree,
@@ -2826,14 +2796,14 @@ impl LoroBackend {
         if let Some(tree_id) = self.resolve_to_tree_id_sync(id) {
             let alive_global = self
                 .collab_doc
-                .with_read(|doc| Ok(is_node_alive(&doc.get_tree(TREE_NAME), tree_id)))
+                .with_read(|doc| is_node_alive(&doc.get_tree(TREE_NAME), tree_id))
                 .map_err(|e| ApiError::InternalError {
-                    message: format!("resolve_write_target: read global tree failed: {}", e),
+                    message: format!("resolve_write_target: read global tree failed: {e:#}"),
                 })?;
             if alive_global {
                 return Ok(WriteTarget::Global(tree_id));
             }
-            if let Some(target) = self.scan_shared_for_tree_id(tree_id) {
+            if let Some(target) = self.scan_shared_for_tree_id(tree_id)? {
                 return Ok(target);
             }
         }
@@ -2942,20 +2912,31 @@ impl LoroBackend {
     }
 
     /// Find the shared doc whose tree holds `tree_id` as a live node.
-    fn scan_shared_for_tree_id(&self, tree_id: loro::TreeID) -> Option<WriteTarget> {
-        let store = self.shared_trees.as_ref()?;
+    fn scan_shared_for_tree_id(
+        &self,
+        tree_id: loro::TreeID,
+    ) -> Result<Option<WriteTarget>, ApiError> {
+        let Some(store) = self.shared_trees.as_ref() else {
+            return Ok(None);
+        };
         for shared_tree_id in store.shared_tree_ids() {
-            if let Some(doc) = store.get_shared_doc(&shared_tree_id)
-                && is_node_alive(&doc.get_tree(TREE_NAME), tree_id)
-            {
-                return Some(WriteTarget::Shared {
+            let Some(doc) = store.get_shared_doc(&shared_tree_id) else {
+                continue;
+            };
+            let alive = is_node_alive(&doc.get_tree(TREE_NAME), tree_id).map_err(|e| {
+                ApiError::InternalError {
+                    message: format!("reading shared tree {shared_tree_id} failed: {e:#}"),
+                }
+            })?;
+            if alive {
+                return Ok(Some(WriteTarget::Shared {
                     shared_tree_id,
                     doc,
                     tree_id,
-                });
+                }));
             }
         }
-        None
+        Ok(None)
     }
 
     /// The first loaded shared doc whose stable-id index holds `id`, at that
@@ -3473,10 +3454,10 @@ impl LoroBackend {
         if let Some(tree_id) = self.resolve_to_tree_id_sync(parent.as_str()) {
             let alive_global = self
                 .collab_doc
-                .with_read(|doc| Ok(is_node_alive(&doc.get_tree(TREE_NAME), tree_id)))
+                .with_read(|doc| is_node_alive(&doc.get_tree(TREE_NAME), tree_id))
                 .map_err(|e| ApiError::InternalError {
                     message: format!(
-                        "resolve_write_target_for_parent: read global tree failed: {e}"
+                        "resolve_write_target_for_parent: read global tree failed: {e:#}"
                     ),
                 })?;
             if alive_global {
@@ -3489,7 +3470,7 @@ impl LoroBackend {
                 shared_tree_id,
                 doc,
                 ..
-            }) = self.scan_shared_for_tree_id(tree_id)
+            }) = self.scan_shared_for_tree_id(tree_id)?
             {
                 return Ok(ParentRoute {
                     target: ParentWriteTarget::Shared {
