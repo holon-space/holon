@@ -1647,12 +1647,14 @@ impl LoroProjection {
             &collab,
             &self.pending,
             &self.commit_spans[0],
+            &self.tid_index[0],
             CommitSource::LoroGlobal,
         )?;
         let (layout_after, layout_settled, layout_current, layout_cover) = self.read_full(
             &layout,
             &self.layout_pending,
             &self.commit_spans[1],
+            &self.tid_index[1],
             CommitSource::LoroLayout,
         )?;
         after_settled &= layout_settled;
@@ -1829,10 +1831,6 @@ impl LoroProjection {
             *self.pending_reseed_reason.lock().unwrap() = Some(FullReason::Unsettled);
         }
         if may_seed_live(after_settled, ungrounded) {
-            for (index, doc) in self.tid_index.iter().zip([&collab, &layout]) {
-                *index.lock().unwrap() =
-                    doc.with_read(|doc| Ok(crate::loro_backend::build_tid_index(doc)))?;
-            }
             // ATOMIC RE-SNAPSHOT. A reseed replaces the whole set, so the read
             // model gets it in ONE generation. Delivered as retractions
             // followed by assertions it would take every downstream group
@@ -1939,13 +1937,14 @@ impl LoroProjection {
     }
 
     /// The full-walk counterpart of [`Self::read_incremental`]: the doc's
-    /// whole block set under the same guard as its frontier and its cover.
-    /// The taken facts are covered by the snapshot.
+    /// whole block set, under the same guard as its node index, its frontier
+    /// and its cover. The taken facts are covered by the snapshot.
     fn read_full(
         &self,
         doc: &LoroDocument,
         queue: &StdMutex<Vec<crate::loro_backend::PendingChange>>,
         spans: &StdMutex<Vec<tracing::Span>>,
+        tid_index: &StdMutex<HashMap<loro::TreeID, String>>,
         source: CommitSource,
     ) -> Result<(HashMap<String, SnapshotBlock>, bool, Frontiers, ReadCover)> {
         let mut unreadable = Vec::new();
@@ -1955,6 +1954,7 @@ impl LoroProjection {
                 .lock()
                 .unwrap()
                 .append(&mut spans.lock().unwrap());
+            *tid_index.lock().unwrap() = crate::loro_backend::build_tid_index(doc);
             Ok((
                 doc.oplog_frontiers(),
                 read_cover(doc),

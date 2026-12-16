@@ -40,9 +40,21 @@ const NODES: usize = 8;
 /// A node number picks among the doc's live nodes, oldest first.
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    Create { doc: Doc, parent: Option<usize> },
-    Delete { doc: Doc, node: usize },
+    Create {
+        doc: Doc,
+        parent: Option<usize>,
+    },
+    Delete {
+        doc: Doc,
+        node: usize,
+    },
     Project,
+    /// A delete that commits after the pass read both docs and before it ends.
+    /// The pass only has that window when it writes a row.
+    ProjectDuringDelete {
+        doc: Doc,
+        node: usize,
+    },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -52,6 +64,8 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(doc, parent)| Step::Create { doc, parent }),
         2 => (doc(), 0..NODES).prop_map(|(doc, node)| Step::Delete { doc, node }),
         3 => Just(Step::Project),
+        2 => (doc(), 0..NODES)
+            .prop_map(|(doc, node)| Step::ProjectDuringDelete { doc, node }),
     ]
 }
 
@@ -87,6 +101,7 @@ fn pick(nodes: &[(TreeID, String)], at: usize) -> Option<(TreeID, String)> {
     (!nodes.is_empty()).then(|| nodes[at % nodes.len()].clone())
 }
 
+#[derive(Clone)]
 struct Docs {
     global: Arc<LoroDocument>,
     layout: Arc<LoroDocument>,
@@ -171,6 +186,22 @@ async fn rows_follow_both_docs(peer_id: Option<u64>, steps: &[Step]) -> Result<(
         match step {
             Step::Create { doc, parent } => docs.create(*doc, *parent, i)?,
             Step::Delete { doc, node } => docs.delete(*doc, *node).await?,
+            Step::ProjectDuringDelete { doc, node } => {
+                let (docs, doc, node) = (docs.clone(), *doc, *node);
+                sink.set_apply_hook(Arc::new(move || {
+                    let docs = docs.clone();
+                    std::thread::spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()?
+                            .block_on(docs.delete(doc, node))
+                    })
+                    .join()
+                    .unwrap()
+                    .expect("the delete commits while the pass writes its rows");
+                }));
+                projection.project().await?;
+                sink.set_apply_hook(Arc::new(|| {}));
+            }
             Step::Project => {
                 projection.project().await?;
                 assert!(
@@ -223,7 +254,21 @@ fn examples() -> Vec<(Option<u64>, Vec<Step>)> {
         steps.extend([delete(second), Step::Project]);
         (peer_id, steps)
     };
+    // The first pass walks both docs whole; the page goes while it writes.
+    let during_first_pass = |doc| {
+        let steps = [
+            &page(doc)[..],
+            &[
+                Step::ProjectDuringDelete { doc, node: first },
+                Step::Project,
+            ],
+        ]
+        .concat();
+        (None, steps)
+    };
     vec![
+        during_first_pass(Doc::Global),
+        during_first_pass(Doc::Layout),
         one_peer(Doc::Global),
         one_peer(Doc::Layout),
         then_the_other(Doc::Global, Doc::Layout),
