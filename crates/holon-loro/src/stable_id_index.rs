@@ -160,8 +160,17 @@ impl StableIdIndex {
             self.built = false;
         }
         match self.watch.drain() {
-            Drained::Nodes(nodes) if self.built => self.apply(tree, nodes),
-            Drained::Nodes(_) | Drained::Rescan => self.build(tree),
+            Drained::Nodes {
+                mut touched,
+                merged_delete,
+            } if self.built => {
+                if merged_delete {
+                    let indexed = |node: &TreeID| self.by_node.contains_key(node);
+                    touched.extend(dead_nodes(tree).into_iter().filter(indexed));
+                }
+                self.apply(tree, touched);
+            }
+            Drained::Nodes { .. } | Drained::Rescan => self.build(tree),
         }
         #[cfg(debug_assertions)]
         self.check(doc, tree);
@@ -276,6 +285,20 @@ impl StableIdIndex {
             self.live.remove(&sid);
         }
     }
+}
+
+/// Every deleted node of `tree` and every node below one. A reader of an import
+/// needs them all: Loro does not name a child that was deleted below its page.
+pub(crate) fn dead_nodes(tree: &loro::LoroTree) -> Vec<TreeID> {
+    let mut nodes = tree
+        .children(loro::TreeParentId::Deleted)
+        .unwrap_or_default();
+    let mut read = 0;
+    while let Some(&node) = nodes.get(read) {
+        nodes.extend(tree.children(node).into_iter().flatten());
+        read += 1;
+    }
+    nodes
 }
 
 fn carries(tree: &loro::LoroTree, node: TreeID, stable_id: &str) -> bool {

@@ -718,7 +718,7 @@ impl MountIndex {
     /// A known mount can die with a deleted ancestor; a create or move of a
     /// subtree can carry a mount inside.
     fn mounts_touched(&self, tree: &loro::LoroTree) -> bool {
-        let Drained::Nodes(nodes) = self.watch.drain() else {
+        let Drained::Nodes { touched: nodes, .. } = self.watch.drain() else {
             return true;
         };
         if nodes.is_empty() {

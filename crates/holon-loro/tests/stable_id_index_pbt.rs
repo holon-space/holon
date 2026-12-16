@@ -154,11 +154,13 @@ enum Transition {
         parent: Option<Index>,
     },
     /// B moves `mover` into `victim` (`into`) or a child of `victim` to the
-    /// root, while A deletes `victim`; then A imports B.
+    /// root, while A deletes `victim`; then A imports B. With `child`, B also
+    /// deletes that child of `mover` after the move.
     ConcurrentDeleteMove {
         victim: Index,
         mover: Index,
         into: bool,
+        child: Option<Index>,
     },
     LargeImport,
     HalfBorn {
@@ -210,8 +212,13 @@ impl ReferenceStateMachine for Ref {
                 .prop_map(|(node, sid)| Transition::RewriteId { node, sid }),
             3 => (0..POOL, opt_index())
                 .prop_map(|(sid, parent)| Transition::PeerCreate { sid, parent }),
-            2 => (any::<Index>(), any::<Index>(), any::<bool>()).prop_map(
-                |(victim, mover, into)| Transition::ConcurrentDeleteMove { victim, mover, into }
+            2 => (any::<Index>(), any::<Index>(), any::<bool>(), opt_index()).prop_map(
+                |(victim, mover, into, child)| Transition::ConcurrentDeleteMove {
+                    victim,
+                    mover,
+                    into,
+                    child,
+                }
             ),
             1 => Just(Transition::LargeImport),
             1 => opt_index().prop_map(|parent| Transition::HalfBorn { parent }),
@@ -401,6 +408,7 @@ impl Sut {
                 victim,
                 mover,
                 into,
+                child,
             } => {
                 let Some((victim, victim_id)) = pick(&live, victim) else {
                     return;
@@ -412,7 +420,7 @@ impl Sut {
                 let moved = peer
                     .with_write(WriteOrigin::BlockOps, |d| {
                         let tree = d.get_tree(TREE_NAME);
-                        if *into {
+                        let moved = if *into {
                             let candidates: Vec<TreeID> = live
                                 .iter()
                                 .map(|(n, _)| *n)
@@ -422,12 +430,18 @@ impl Sut {
                                 return Ok(false);
                             };
                             tree.mov(m, victim)?;
+                            m
                         } else {
                             let children = tree.children(victim).unwrap_or_default();
                             let Some(m) = pick(&children, mover) else {
                                 return Ok(false);
                             };
                             tree.mov(m, None)?;
+                            m
+                        };
+                        let children = tree.children(moved).unwrap_or_default();
+                        if let Some(c) = child.as_ref().and_then(|at| pick(&children, at)) {
+                            tree.delete(c)?;
                         }
                         Ok(true)
                     })
@@ -765,6 +779,41 @@ fn a_duplicated_id_answers_its_smallest_carrier() {
             parent: None,
         },
     ]);
+}
+
+/// The import puts `page` below a node that A deleted, and deletes the child
+/// of `page`. Loro's event names the page only.
+#[test]
+fn a_child_deleted_below_a_page_that_moves_into_a_deleted_node_is_not_found() {
+    let sut = Sut::new();
+    for (parent, id) in [
+        (EntityUri::no_parent(), "victim"),
+        (EntityUri::no_parent(), "page"),
+        (EntityUri::block("page"), "child"),
+    ] {
+        sut.rt
+            .block_on(sut.backend.create_block(
+                parent,
+                BlockContent::text("x"),
+                Some(EntityUri::block(id)),
+            ))
+            .unwrap();
+    }
+    sut.check();
+    let node = |id: &str| sut.doc.find_by_stable_id(id).unwrap().unwrap();
+    let (victim, page, child) = (node("victim"), node("page"), node("child"));
+    let peer = sut.peer();
+    peer.with_write(WriteOrigin::BlockOps, |d| {
+        let tree = d.get_tree(TREE_NAME);
+        tree.mov(page, victim)?;
+        Ok(tree.delete(child)?)
+    })
+    .unwrap();
+    sut.rt
+        .block_on(sut.backend.delete_block("block:victim"))
+        .unwrap();
+    sut.import_from(&peer);
+    sut.check();
 }
 
 #[test]

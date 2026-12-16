@@ -30,6 +30,7 @@ pub(crate) struct TreeWatch {
 #[derive(Default)]
 struct Touched {
     nodes: Vec<TreeID>,
+    merged_delete: bool,
     rescan: bool,
 }
 
@@ -49,7 +50,12 @@ impl Touched {
 pub(crate) enum Drained {
     /// The targets of the tree events since the last drain; a delete reports
     /// only the subtree root, a create or move can carry a subtree.
-    Nodes(Vec<TreeID>),
+    Nodes {
+        touched: Vec<TreeID>,
+        /// An import deleted a node. It can have deleted others that no event
+        /// names: those whose ancestor it first put below a deleted node.
+        merged_delete: bool,
+    },
     Rescan,
 }
 
@@ -87,6 +93,10 @@ impl TreeWatch {
                     }
                     match &diff.diff {
                         loro::event::Diff::Tree(tree_diff) => {
+                            touched.merged_delete |= !event.triggered_by.is_local()
+                                && tree_diff.diff.iter().any(|item| {
+                                    matches!(item.action, loro::TreeExternalDiff::Delete { .. })
+                                });
                             touched.extend(tree_diff.diff.iter().map(|item| item.target));
                         }
                         loro::event::Diff::Map(map)
@@ -132,7 +142,10 @@ impl TreeWatch {
         if touched.rescan {
             Drained::Rescan
         } else {
-            Drained::Nodes(touched.nodes)
+            Drained::Nodes {
+                touched: touched.nodes,
+                merged_delete: touched.merged_delete,
+            }
         }
     }
 }
