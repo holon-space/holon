@@ -360,6 +360,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `bad-render-quick-open`
 - `blur-rung-vacuous-no-cell-leg`
 - `boot-status-test-reaches-platform-store`
+- `broken-copies-page-gets-new-file-at-boot`
 - `bulk-add-sibling-order`
 - `catalog-advice-step6-weave-dismiss`
 - `cmd-click-open-tab-integration-state-write`
