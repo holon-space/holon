@@ -5190,7 +5190,11 @@ async fn run(case: &Case, habits: Habits, trace: Option<Sink>) -> Result<Vec<Sho
         for r in runs.iter_mut() {
             match r.render_due {
                 Some(steps) if habits.render.steps().is_some_and(|n| steps >= n) => {
-                    r.render_after_the_start().await?
+                    r.render_after_the_start().await?;
+                    // The render reads each file that changed since the start.
+                    r.seen_all().map_err(|e| {
+                        format!("{}: after the render after the start: {e}", r.name())
+                    })?
                 }
                 Some(steps) => r.render_due = Some(steps + 1),
                 None => {}
@@ -5390,13 +5394,38 @@ fn a_registered_mount_file_takes_edits_after_boot() {
             .map(|case| (case, Habits::default()))
             // Found by the generator: with its cut read in, the publish of a
             // paste writes no file, so the page keeps its second name.
-            .chain([(
-                page_share(vec![Step::Foreign {
-                    at_boot: false,
-                    exit: Exit::PublishAfterCutSeen,
-                }]),
-                named(SecondName::InTheVault, SaveBy::InPlace),
-            )])
+            .chain([
+                (
+                    page_share(vec![Step::Foreign {
+                        at_boot: false,
+                        exit: Exit::PublishAfterCutSeen,
+                    }]),
+                    named(SecondName::InTheVault, SaveBy::InPlace),
+                ),
+                // Found by the generator: the render after the start reads the
+                // outside edit in, then Holon edits that block.
+                (
+                    page_share(vec![
+                        Step::ExchangeStaysOpen {
+                            fault: OpenFault::SwapBack(SwapBackFault::NoExchange),
+                            edited: EditedNow::SameBlock,
+                            then: AfterFault::ReadFailsThenCrash,
+                        },
+                        Step::Outside {
+                            edit: OutsideEdit::Content { pick: 2 },
+                            seen: Seen::Late,
+                        },
+                        Step::HolonCrashed {
+                            edit: Edit::Content { pick: 2 },
+                            at: CrashAt::BeforeWrite,
+                        },
+                    ]),
+                    Habits {
+                        render: RenderAfter::OneStep,
+                        ..Habits::default()
+                    },
+                ),
+            ])
             .collect(),
     );
     check_notices_without_an_exit();
