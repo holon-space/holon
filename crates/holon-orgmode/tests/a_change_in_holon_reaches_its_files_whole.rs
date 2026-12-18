@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -101,6 +102,8 @@ struct FedStore {
     under_way: Arc<Mutex<HashSet<EntityUri>>>,
     /// Held while one edit reads the store and changes it.
     turn: Arc<Mutex<()>>,
+    /// The moves Holon made since the last settle.
+    moves: Arc<AtomicUsize>,
 }
 
 fn groups(blocks: &[Block]) -> impl Iterator<Item = Group> + '_ {
@@ -232,11 +235,27 @@ impl FedStore {
                     self.touch(&blocks, &moved.id);
                 }
                 let id = block.id.clone();
+                self.moves.fetch_add(1, Ordering::SeqCst);
                 vec![self.change(&id, |blocks| {
                     blocks.retain(|b| b.id != id);
                     let mut block = block;
                     block.parent_id = to.id;
                     place(blocks, block, *at);
+                })]
+            }
+            Edit::BelowItsChild { block } => {
+                let Some(block) = nth(*block, &|b| blocks.iter().any(|c| c.parent_id == b.id))
+                else {
+                    return Vec::new();
+                };
+                let child = blocks.iter().find(|c| c.parent_id == block.id).unwrap();
+                for moved in &blocks {
+                    self.touch(&blocks, &moved.id);
+                }
+                self.moves.fetch_add(1, Ordering::SeqCst);
+                vec![self.change(&block.id, |blocks| {
+                    let held = blocks.iter_mut().find(|b| b.id == block.id).unwrap();
+                    held.parent_id = child.id.clone();
                 })]
             }
             Edit::Delete { line } => {
@@ -646,10 +665,26 @@ impl FileChangeSource for NamedSaves {
 /// number.
 #[derive(Debug, Clone)]
 enum Edit {
-    Add { parent: usize, at: usize },
-    Move { block: usize, to: usize, at: usize },
-    Delete { line: usize },
-    TogglePage { block: usize },
+    Add {
+        parent: usize,
+        at: usize,
+    },
+    Move {
+        block: usize,
+        to: usize,
+        at: usize,
+    },
+    Delete {
+        line: usize,
+    },
+    TogglePage {
+        block: usize,
+    },
+    /// A parent cycle: a block with a line below it moves below that line. The
+    /// store of a session refuses it, so only a fixed case makes it.
+    BelowItsChild {
+        block: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -717,6 +752,7 @@ impl Vault {
             touched: Arc::default(),
             under_way: Arc::default(),
             turn: Arc::default(),
+            moves: Arc::default(),
         };
         let blocks = store.blocks();
         store.had.lock().unwrap().extend(groups(&blocks));
@@ -926,6 +962,8 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let mut deleted: Vec<EntityUri> = Vec::new();
     let mut wrong = Vec::new();
     let mut deaths = 0;
+    let mut since_rest = 0;
+    let mut two_moves_at_once = HashSet::new();
     for step in steps.iter().chain([&Step::Settle]) {
         match step {
             Step::Holon {
@@ -991,6 +1029,11 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                         .map(|line| format!("{} came back", line.id())),
                 );
                 wrong.extend(vault.wrong_files());
+                let reports = errors.0.lock().unwrap().len();
+                if vault.store.moves.swap(0, Ordering::SeqCst) >= 2 {
+                    two_moves_at_once.extend(since_rest..reports);
+                }
+                since_rest = reports;
             }
         }
     }
@@ -1000,17 +1043,16 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         .shutdown(Duration::from_secs(10))
         .await
         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-    prop_assert!(
-        invented.is_empty() && wrong.is_empty(),
-        "{} orders that nobody made: {invented:#?}\nat rest: {wrong:#?}\nreported: {:#?}",
-        invented.len(),
-        errors.0.lock().unwrap()
-    );
+    // The walk of a moved subtree reads its children one parent at a time, so
+    // a second move between two reads of one burst shows it a block twice.
     let unknown: Vec<String> = errors
         .0
         .lock()
         .unwrap()
         .iter()
+        .enumerate()
+        .filter(|(n, e)| !(two_moves_at_once.contains(n) && e.contains(SUBTREE_TWICE)))
+        .map(|(_, e)| e)
         .filter(|e| {
             [STREAM_DIED, UNREADABLE]
                 .iter()
@@ -1019,11 +1061,18 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         .cloned()
         .collect();
     prop_assert!(unknown.is_empty(), "the write-back reports {unknown:?}");
+    prop_assert!(
+        invented.is_empty() && wrong.is_empty(),
+        "{} orders that nobody made: {invented:?} at rest: {wrong:?} reported: {:?}",
+        invented.len(),
+        errors.0.lock().unwrap()
+    );
     Ok(())
 }
 
 const UNREADABLE: &str = "the store cannot be read";
 const STREAM_DIED: &str = "stream DIED";
+const SUBTREE_TWICE: &str = "[subtree_of]";
 const COPY: &str = "block is in more than one file";
 
 /// Everything the write-back reports as an error, and the copies it reports:
@@ -1127,6 +1176,21 @@ fn an_added_line_and_a_deleted_one() -> Vec<Vec<Step>> {
         .collect()
 }
 
+/// One move makes a parent cycle: `a` gets a line, then moves below it.
+fn a_line_moved_below_its_own_line() -> Vec<Step> {
+    let holon = |edit| Step::Holon {
+        before: 0,
+        edits: vec![edit],
+        split: false,
+        fault: None,
+    };
+    vec![
+        holon(Edit::Add { parent: 0, at: 0 }),
+        Step::Settle,
+        holon(Edit::BelowItsChild { block: 0 }),
+    ]
+}
+
 #[test]
 fn a_written_file_holds_only_orders_the_store_had() {
     let errors = Errors::default();
@@ -1141,6 +1205,14 @@ fn a_written_file_holds_only_orders_the_store_had() {
         })
         .build()
         .unwrap();
+    let cycle = runtime
+        .block_on(run(&a_line_moved_below_its_own_line(), &errors))
+        .expect_err("a parent cycle is reported");
+    assert!(
+        cycle.to_string().contains("the write-back reports")
+            && cycle.to_string().contains(SUBTREE_TWICE),
+        "a parent cycle after one move is a failure, not a race: {cycle}"
+    );
     let failed: Vec<String> = an_added_line_and_a_deleted_one()
         .iter()
         .filter_map(|steps| Some((steps, runtime.block_on(run(steps, &errors)).err()?)))
