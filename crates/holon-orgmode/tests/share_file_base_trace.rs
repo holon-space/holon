@@ -125,10 +125,9 @@ impl Trace {
     /// The component's step "Boot" says that it read the page, not what came of
     /// it: a write after it shows that the boot did not hold the page.
     fn start_render(&mut self) {
-        let since_the_boot = self.steps.iter_mut().rev();
+        let mut since_the_boot = self.steps.iter_mut().rev();
         if let Some(boot) = since_the_boot
-            .skip_while(|s| ["PeerOp", "CloseExchange"].contains(&s.action.as_str()))
-            .next()
+            .find(|s| !["PeerOp", "CloseExchange"].contains(&s.action.as_str()))
             .filter(|s| s.action == "Boot")
         {
             boot.conds.push("mode' = \"run\"".to_string());

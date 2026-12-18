@@ -108,7 +108,8 @@ async fn a_refused_file_gets_its_good_text_back(has_a_copy: bool) {
     v.controller.initialize().await.unwrap();
     for (path, text) in [(&a, &a_text), (&b, &own), (&b, &good)] {
         std::fs::write(path, text).unwrap();
-        v.controller.on_file_changed(path).await.unwrap();
+        let outcome = v.controller.on_file_changed(path).await.unwrap();
+        assert_eq!(outcome, IngestOutcome::Ingested, "{}", path.display());
     }
 
     let refused = format!("{a_text}* Typed by the user\n");
@@ -162,7 +163,12 @@ async fn a_refused_file_gets_its_good_text_back(has_a_copy: bool) {
     }
 
     std::fs::write(&b, &good).unwrap();
-    v.controller.on_file_changed(&b).await.unwrap();
+    let outcome = v.controller.on_file_changed(&b).await.unwrap();
+    // With a copy of note x both endings are good; the notice and the file
+    // judge them.
+    if !has_a_copy {
+        assert_eq!(outcome, IngestOutcome::Ingested);
+    }
     v.controller.drive_writeback_net().await.unwrap();
     let text = std::fs::read_to_string(&b).unwrap();
     if has_a_copy && ended().is_empty() {
@@ -201,7 +207,8 @@ async fn a_new_title_leaves_a_file_that_the_start_refused() {
     ];
     for (path, text) in &texts {
         std::fs::write(path, text).unwrap();
-        v.controller.on_file_changed(path).await.unwrap();
+        let outcome = v.controller.on_file_changed(path).await.unwrap();
+        assert_eq!(outcome, IngestOutcome::Ingested, "{}", path.display());
     }
 
     // Holon is closed: the user copies note z into both other files.
@@ -212,13 +219,20 @@ async fn a_new_title_leaves_a_file_that_the_start_refused() {
     let mut c = v.restart().with_alias_registrar(aliases);
     c.initialize().await.unwrap();
     c.begin_initial_scan();
-    c.on_file_changed(&notes).await.unwrap();
+    let outcome = c.on_file_changed(&notes).await.unwrap();
+    assert_eq!(
+        outcome,
+        IngestOutcome::Ingested,
+        "the first file with note z"
+    );
     let outcome = c.on_file_changed(&plan).await.unwrap();
     assert!(
         matches!(outcome, IngestOutcome::RefusedWhileClaimed(_)),
         "premise: {outcome:?}"
     );
-    c.on_file_changed(&tasks).await.unwrap();
+    // The test needs only the refusal of Plan.org; the scan order leaves this
+    // one open.
+    let _outcome = c.on_file_changed(&tasks).await.unwrap();
     c.finish_initial_scan(30_000).await.unwrap();
     c.materialize_missing_page_files().await.unwrap();
 
@@ -279,7 +293,8 @@ impl RefusedPage {
         v.controller.initialize().await.unwrap();
         for (path, text) in [(&v.path.clone(), &a_text), (&b, &own), (&b, &good)] {
             std::fs::write(path, text).unwrap();
-            v.controller.on_file_changed(path).await.unwrap();
+            let outcome = v.controller.on_file_changed(path).await.unwrap();
+            assert_eq!(outcome, IngestOutcome::Ingested, "{}", path.display());
         }
         let mut page = Self {
             v,
@@ -339,9 +354,11 @@ impl RefusedPage {
     async fn retitle(&mut self, id: &str, title: &str) {
         let mut block = self.v.store.lock().unwrap()[&EntityUri::block(id)].clone();
         block.content = title.to_string();
-        let mut store = self.v.store.lock().unwrap();
-        store.insert(block.id.clone(), block.clone());
-        drop(store);
+        self.v
+            .store
+            .lock()
+            .unwrap()
+            .insert(block.id.clone(), block.clone());
         let (pb, delta) = (self.pb.clone(), self.upsert(block));
         self.tell(&pb, delta).await;
     }
@@ -435,7 +452,8 @@ impl RefusedPage {
         c.initialize().await.unwrap();
         c.begin_initial_scan();
         for path in [&self.v.path, &self.b] {
-            c.on_file_changed(path).await.unwrap();
+            let outcome = c.on_file_changed(path).await.unwrap();
+            assert_eq!(outcome, IngestOutcome::Ingested, "{}", path.display());
         }
         c.finish_initial_scan(30_000).await.unwrap();
         c.drive_writeback_net().await.unwrap();

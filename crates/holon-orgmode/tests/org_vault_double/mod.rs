@@ -763,6 +763,7 @@ fn parts_at(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn controller_over(
     root: std::path::PathBuf,
     docs: &PageStore,

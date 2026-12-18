@@ -2316,6 +2316,14 @@ fn ambiguous_for(seen: anyhow::Result<IngestOutcome>, block: &EntityUri) -> Resu
     }
 }
 
+/// The controller read the file in.
+fn ingested(seen: anyhow::Result<IngestOutcome>, what: &str) -> Result<(), String> {
+    match seen.map_err(|e| format!("{what}: {e:#}"))? {
+        IngestOutcome::Ingested => Ok(()),
+        outcome => Err(format!("{what}: {outcome:?}")),
+    }
+}
+
 fn doc_children(v: &Vault) -> Vec<Block> {
     let doc = EntityUri::block(DOC_ID);
     let ids = v
@@ -3029,6 +3037,7 @@ impl Run {
     }
 
     /// The store holds the shared page and no file exists.
+    #[allow(clippy::too_many_arguments)]
     async fn start_store_only(
         v: Vault,
         mount: Arc<PageMount>,
@@ -4148,7 +4157,7 @@ impl Run {
                     }
                     held = Some(before);
                 } else {
-                    seen.map_err(|e| format!("the read of the boot: {e:#}"))?;
+                    ingested(seen, "the read of the boot")?;
                 }
             }
         }
@@ -5649,7 +5658,7 @@ async fn a_publish_does_not_end(cut: PublishCut, restart: bool) -> Result<(), St
         run.still_holds(Exit::PublishCopy, &with_the_save(pasted, expect))?;
         run.fire_exit(0, publish).await?;
     } else {
-        seen.map_err(|e| format!("the read of Holon's text: {e:#}"))?;
+        ingested(seen, "the read of Holon's text")?;
         run.still_holds(Exit::PublishCopy, &page)?;
     }
     run.seen_all()?;
