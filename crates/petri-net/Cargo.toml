@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 description = "A coloured Petri-net kernel: keyed places with disciplines, level-semantics settle, footprints."
+autotests = false
 
 [features]
 testkit = ["dep:proptest"]
@@ -14,3 +15,7 @@ proptest = { workspace = true, optional = true }
 [dev-dependencies]
 petri-net = { path = ".", features = ["testkit"] }
 proptest.workspace = true
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

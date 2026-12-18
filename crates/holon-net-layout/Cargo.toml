@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
+autotests = false
 
 [dependencies]
 # Pinned exactly: dugong's README says its low-level graph and pipeline APIs
@@ -15,3 +16,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

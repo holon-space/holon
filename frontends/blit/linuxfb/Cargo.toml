@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 publish = false
 description = "blit on a Linux framebuffer: 8/32 bpp pixels, evdev touch, fontdue text, e-ink refresh"
+autotests = false
 
 [dependencies]
 blit.workspace = true
@@ -18,3 +19,7 @@ libc = "0.2"
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

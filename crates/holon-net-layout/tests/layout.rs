@@ -257,8 +257,8 @@ fn a_subnet_id_that_is_also_a_node_id_is_refused() {
 /// supported surface, so a geometry change on upgrade must red here and not
 /// in a frontend.
 ///
-/// Update with `UPDATE_GOLDEN=1 cargo test -p holon-net-layout --test layout`
-/// after READING the diff.
+/// Update with `UPDATE_GOLDEN=1 cargo test -p holon-net-layout --test main
+/// layout::` after READING the diff.
 #[test]
 fn the_chain_net_geometry_is_golden() {
     let laid_out = layout(&chain_net(), &BTreeSet::new()).expect("the chain net lays out");
