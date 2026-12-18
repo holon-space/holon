@@ -1018,7 +1018,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         })
         .cloned()
         .collect();
-    prop_assert!(unknown.is_empty(), "the write-back reports {unknown:#?}");
+    prop_assert!(unknown.is_empty(), "the write-back reports {unknown:?}");
     Ok(())
 }
 
