@@ -3629,8 +3629,9 @@ impl Run {
         let added = holon_headline_id(i);
         let written = read_page(&self.v.path)?;
         let mut ambiguous = None;
-        // ADR 0037 D8: without a block that the write added, the page is for
-        // that block as if the write did not land, so Holon writes it again.
+        // ADR 0037, "A crash picks the base per block": without a block that
+        // the write added, the page is for that block as if the write did not
+        // land, so Holon writes it again.
         let mut comes_back = None;
         match closed {
             Closed::Edited(edit) | Closed::EditedBesideNoSlot(edit) => {
