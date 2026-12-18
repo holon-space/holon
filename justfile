@@ -1621,6 +1621,7 @@ cargo-free-checks:
     check planted-fault-verdict target/gate-logs/gate-arch-planted-fault-verdict.log ./scripts/python311 scripts/test-planted-fault.py
     check featuremap target/gate-logs/landing-featuremap.log /usr/bin/python3 scripts/featuremap.py check
     check bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
+    check wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log uv run --no-project --with hypothesis python scripts/test_wait_profile.py
     check just-calls-once target/gate-logs/gate-arch-just-calls-once.log ./scripts/test-just-calls-once.py
     check select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log ./scripts/test-select-tests-fork-point.py
     # Keeps the deny.toml ignore of RUSTSEC-2026-0514 true.
