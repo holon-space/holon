@@ -492,6 +492,8 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `wb-d6-stall-resurrects-deleted-line`
 - `wb-d7-stall-splits-edited-line`
 - `wide-e2e-shrinker-list-app-item-missing`
+- `window-moved-subtree-copy-left-in-old-file-reported`
+- `window-page-toggle-move-leaves-empty-heading-in-old-file`
 - `windowed-banner-toast-paint-load-flake`
 - `windowed-breadcrumb-home-bar-keeps-view-root`
 - `windowed-chrome-one-row-timeout-load`
