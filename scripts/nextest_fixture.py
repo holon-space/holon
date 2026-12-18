@@ -5,6 +5,7 @@ docs/Testing/KeystoneKnownReds.md, `U` panics with a wording no row lists, `X` k
 `C` and `D` print the lines of the env var CAPTURE first, then fail like `K` (`C`) or pass (`D`).
 """
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -117,3 +118,29 @@ def ran_tests(output):
     # A loaded host delays a test's output pipe close: nextest then labels a pass `LEAK` and a fail `FAIL + LEAK`.
     return [(t, "PASS" if s == "LEAK" else s.removesuffix(" + LEAK"))
             for indent, s, t in found if len(indent) + len(s) == 12]
+
+
+# A `cargo` that stands in for nextest: prints $FAKE_DIR/before, blocks until the test writes and closes the fifo
+# $FAKE_DIR/release, then prints $FAKE_DIR/after.
+FAKE_CARGO = """#!/usr/bin/env python3
+import os, sys
+d = os.environ["FAKE_DIR"]
+out = sys.stdout.buffer
+out.write(open(os.path.join(d, "before"), "rb").read())
+out.flush()
+open(os.path.join(d, "release"), "rb").read()
+out.write(open(os.path.join(d, "after"), "rb").read())
+out.flush()
+"""
+
+
+def fake_cargo(d, before, after):
+    """A dir to put first on PATH whose `cargo` prints `before`, blocks on the fifo `d/release`, then prints `after`."""
+    (d / "bin").mkdir(parents=True)
+    (d / "before").write_bytes(before)
+    (d / "after").write_bytes(after)
+    os.mkfifo(d / "release")
+    cargo = d / "bin" / "cargo"
+    cargo.write_text(FAKE_CARGO)
+    cargo.chmod(0o755)
+    return d / "bin"

@@ -29,6 +29,7 @@ CHECKS = [
     ("gate-integrate-tmpdir", "scripts/test-gate-integrate-tmpdir.py", "gate-arch-gate-integrate-tmpdir.log"),
     ("windowed-gate-logs", "scripts/flow-checks/test-windowed-gate-logs.py", "gate-arch-windowed-gate-logs.log"),
     ("windowed-gate-unit-logs", "scripts/test-windowed-gate-unit-logs.py", "gate-arch-windowed-gate-unit-logs.log"),
+    ("lane-nextest", "scripts/test-lane-nextest.py", "gate-arch-lane-nextest.log"),
     ("architecture_rules", "cargo", "gate-arch.log"),
 ]
 NAMES = [name for name, _, _ in CHECKS]
@@ -43,7 +44,8 @@ VERDICT = re.compile(r"(PASS|FAIL) .*")
 
 
 def stub(name, code):
-    return f'#!/bin/sh\necho "stub {name} ran"\nexit {code}\n'
+    # Python, so the stub also runs when the recipe calls it as `python3 <script>`.
+    return f'#!/usr/bin/env python3\nprint("stub {name} ran")\nraise SystemExit({code})\n'
 
 
 def run(scratch, recipe, red):

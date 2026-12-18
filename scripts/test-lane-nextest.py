@@ -28,17 +28,23 @@ no red writes no verdict file and prints no verdict line.
 A `nextest:` step line of scripts/flow-checks/run-step.sh runs through scripts/lane-nextest.py, and runs on past a
 novel red whose later tests take seconds each. Its step log holds the verdict block below `TREE:`, and the classifier
 judges that step log as it judges the run's own stream log, for a novel red and for known reds only.
+Live stream, first: a fake nextest (`fake_cargo` of scripts/nextest_fixture.py) prints drawn lines whose output up to
+a drawn line k is under, or over, the 8 KB buffer, then blocks on a fifo this test holds. While it blocks, the run's
+stdout and stream.log hold lines 1..k byte-equal; after the release both hold every line, byte-equal and in order.
 """
 import os
 import random
 import re
+import select
+import string
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from nextest_fixture import (CAPTURE_INDENT, N, POOL, REPO, TESTS, UNLISTED, captured_line, drawable, fixture,
-                             known_red_wording, load_runner, ran_tests)
+from nextest_fixture import (CAPTURE_INDENT, N, POOL, REPO, TESTS, UNLISTED, captured_line, drawable, fake_cargo,
+                             fixture, known_red_wording, load_runner, ran_tests)
 
 SCRIPT = REPO / "scripts" / "lane-nextest.py"
 LOADED_HOST_LINES = [("        LEAK [   0.216s] (3/8) fixture::main t02", [("t02", "PASS")]),
@@ -226,6 +232,65 @@ def check_killed(root, out, plan):
     assert r.returncode != 0, f"plan={plan}\n{r.stdout}\n{r.stderr}\nexit {r.returncode} for a run whose nextest died"
 
 
+# Python's stdout and file buffers hold this many bytes before they write on their own.
+BUFFER = 8192
+# A hang guard only: the run reaches the block in seconds, so a live line never waits this long.
+LIVE_DEADLINE = 120
+# Live-stream cases: (nextest's lines, the line after which it blocks).
+LIVE_EXAMPLES = [(["first line"], 1), (["a", "", "c d"], 2), ([f"line {i}" for i in range(5)], 5)]
+
+
+def read_until(fd, size, deadline):
+    """The bytes read from `fd` until `size` arrived, EOF, or `deadline` passed."""
+    got = b""
+    while len(got) < size and (wait := deadline - time.monotonic()) > 0:
+        if not select.select([fd], [], [], wait)[0]:
+            break
+        chunk = os.read(fd, size - len(got))
+        if not chunk:
+            break
+        got += chunk
+    return got
+
+
+def check_live_stream(lines, k):
+    """While nextest blocks after line k, the run's stdout and stream.log hold lines 1..k byte-equal; at the end both
+    hold every line byte-equal and in order."""
+    before = "".join(f"{l}\n" for l in lines[:k]).encode()
+    after = "".join(f"{l}\n" for l in lines[k:]).encode()
+    label = f"live stream: {len(lines)} lines ({len(before)} bytes before the block at line {k})"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        out = d / "out"
+        env = {**os.environ, "PATH": f"{fake_cargo(d, before, after)}:{os.environ['PATH']}", "FAKE_DIR": str(d),
+               "LANE_NEXTEST_DIR": str(out), "HOLON_CARGO_RECORD": str(d / "calls.jsonl"),
+               "CARGO_TARGET_DIR": str(d / "target")}
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), "run", NO_TESTS], cwd=d, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        at_block = read_until(proc.stdout.fileno(), len(before), time.monotonic() + LIVE_DEADLINE)
+        log_at_block = (out / "stream.log").read_bytes()
+        with open(d / "release", "wb"):
+            pass
+        rest, err = proc.communicate()
+        log = (out / "stream.log").read_bytes()
+    stdout = at_block + rest
+    assert at_block == before, f"{label}\nstdout while nextest blocks: {len(at_block)} of {len(before)} bytes\n{err}"
+    assert log_at_block == before, f"{label}\nstream.log while nextest blocks: {len(log_at_block)} of {len(before)} bytes"
+    assert proc.returncode == 0, f"{label}\nexit {proc.returncode}\n{stdout}\n{err}"
+    assert stdout.startswith(before + after), f"{label}\nstdout does not start with nextest's bytes\n{stdout}"
+    assert log == before + after, f"{label}\nstream.log is not nextest's bytes"
+
+
+def draw_live(rng, over):
+    """Lines of printable ASCII and a block line whose output up to it is under, or `over`, the buffer size."""
+    chars = string.ascii_letters + string.digits + string.punctuation + " "
+    n, width, low = (rng.randint(40, 80), (300, 700), 30) if over else (rng.randint(1, 30), (0, 120), 1)
+    lines = ["".join(rng.choice(chars) for _ in range(rng.randint(*width))) for _ in range(n)]
+    k = rng.randint(low, n)
+    assert (sum(len(l) + 1 for l in lines[:k]) > BUFFER) == over, (over, lines[:k])
+    return lines, k
+
+
 def main():
     cases = int(sys.argv[1]) if len(sys.argv) > 1 else 24
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
@@ -233,6 +298,10 @@ def main():
     rng = random.Random(seed)
     for line, want in LOADED_HOST_LINES:
         assert ran_tests(line) == want, f"{line!r}: ran_tests {ran_tests(line)}, want {want}"
+    live = [draw_live(rng, over) for over in (False, True) for _ in range(max(cases // 4, 2))]
+    for lines, k in LIVE_EXAMPLES + live:
+        check_live_stream(lines, k)
+        print(f"ok live stream: {len(lines)} lines, block at {k}", flush=True)
     plans =["".join(rng.choice("PPKUCD") for _ in TESTS) for _ in range(cases)]
     generated = [(plan, draw_excluded(rng), draw_block(rng, plan), rng.random() < 0.5) for plan in plans]
     with tempfile.TemporaryDirectory() as tmp:

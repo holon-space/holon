@@ -1699,6 +1699,8 @@ gate-arch:
     # Asks jj for the tree id, so it cannot run in the cargo-free checks' copied tree.
     check windowed-gate-logs target/gate-logs/gate-arch-windowed-gate-logs.log ./scripts/flow-checks/test-windowed-gate-logs.py
     check windowed-gate-unit-logs target/gate-logs/gate-arch-windowed-gate-unit-logs.log ./scripts/test-windowed-gate-unit-logs.py
+    # Builds a fixture crate with cargo.
+    check lane-nextest target/gate-logs/gate-arch-lane-nextest.log python3 scripts/test-lane-nextest.py
     check architecture_rules target/gate-logs/gate-arch.log cargo nextest run {{CANON}} --test architecture_rules --no-tests=fail
     if [ -n "$failed" ]; then
         echo "gate-arch: red checks:$failed"

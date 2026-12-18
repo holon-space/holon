@@ -84,9 +84,12 @@ def run(args):
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     reds, summary, cancelled = [], False, False
     with open(stream_log, "w") as log:
+        # Each line reaches stream.log, then stdout, before the next read: a quiet job log means a quiet nextest.
         for line in proc.stdout:
-            sys.stdout.write(line)
             log.write(line)
+            log.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
             text = line.rstrip("\n")
             summary = summary or bool(END_OF_RUN.match(text))
             cancelled = cancelled or bool(CANCELLED.match(text))
