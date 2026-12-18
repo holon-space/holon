@@ -16,6 +16,7 @@ ignored = [
     "declarative_enum_dispatch",
     "holon-connections-testing",
     "nonempty-collections",
+    "planted-faults",
     "workspace-hack",
 ]
 
@@ -36,6 +37,8 @@ test-infra = [
     "holon-app?/crash-injection",
     # The keystone holds its database "from another process" through it.
     "holon-turso?/held-lock-seam",
+    # Lets HOLON_PLANTED_FAULT switch a planted fault on (scripts/planted-fault.sh).
+    "planted-faults/on",
     # The harness injects the device keychain from the custody's fault store.
     "holon-loro?/test-helpers",
     "dep:holon",
@@ -138,6 +141,7 @@ holon-core = { workspace = true, optional = true }
 holon-profiles = { workspace = true, optional = true }
 holon-turso = { workspace = true, optional = true }
 holon-filesystem = { workspace = true, optional = true }
+planted-faults.workspace = true
 holon-kitchen = { workspace = true, optional = true }
 holon-loro = { workspace = true, optional = true }
 holon-connections = { workspace = true, optional = true }

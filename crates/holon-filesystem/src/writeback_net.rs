@@ -142,7 +142,12 @@ fn disk_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
 
 fn store_moved(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     behind(r, s).filter(|c| {
-        field(c, "disk") == field(c, "base") && field(c, "base_authority") != REFUSED_READ
+        field(c, "disk") == field(c, "base")
+            && planted_faults::fault!(
+                "holon-filesystem::store-moved-reads-refused",
+                field(c, "base_authority") != REFUSED_READ,
+                true
+            )
     })
 }
 

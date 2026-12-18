@@ -53,6 +53,7 @@ members = [
   "crates/holon-views",
   "crates/holon-architecture-tests",
   "crates/petri-net",
+  "crates/planted-faults",
   "frontends/tui",
   "frontends/blit",
   "frontends/blit/linuxfb",
@@ -341,6 +342,7 @@ holon-plugin-host = { path = "crates/holon-plugin-host" }
 holon-orgmode = { path = "crates/holon-orgmode", features = ["di"] }
 holon-markdown = { path = "crates/holon-markdown" }
 holon-filesystem = { path = "crates/holon-filesystem" }
+planted-faults = { path = "crates/planted-faults" }
 holon-block-roundtrip-testing = { path = "crates/holon-block-roundtrip-testing" }
 
 [profile.dev]

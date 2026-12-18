@@ -1484,6 +1484,21 @@ check-release-shape:
         echo "check-release-shape: a non-dev dependency enables gpui/test-support, so this check no longer sees the release API" >&2
         exit 1
     fi
+    # What ships: every member with a bin, cdylib or staticlib target, resolved alone as its build resolves it.
+    shipped=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys
+    for p in json.load(sys.stdin)["packages"]:
+        if any(k in ("bin", "cdylib", "staticlib") for t in p["targets"] for k in t["kind"]): print(p["name"])')
+    [ -n "$shipped" ] || { echo "check-release-shape: cargo metadata lists no shipped package" >&2; exit 1; }
+    for pkg in $shipped; do
+        if ! tree=$(cargo tree --locked -p "$pkg" -e normal,build,features -i planted-faults 2>&1); then
+            grep -q 'package ID specification `planted-faults` did not match any packages' <<<"$tree" \
+                || { echo "check-release-shape: cargo tree -p $pkg failed: $tree" >&2; exit 1; }
+        elif grep -q 'planted-faults feature "on"' <<<"$tree"; then
+            echo "check-release-shape: $pkg links planted-faults with feature on" >&2
+            exit 1
+        fi
+    done
+    python3 scripts/test-release-shape-shipped-shapes.py guard
     cargo check --locked --workspace --lib --bins \
         2>&1 | tee target/gate-logs/check-release-shape.log
 
@@ -1603,6 +1618,7 @@ cargo-free-checks:
     check archlint-baseline target/gate-logs/gate-arch-archlint-baseline.log ./scripts/python311 scripts/test-archlint-baseline.py
     check archlint-test-modules target/gate-logs/gate-arch-archlint-test-modules.log ./scripts/python311 scripts/test-archlint-test-modules.py
     check twin-own-red-names target/gate-logs/gate-arch-twin-own-red-names.log ./scripts/python311 scripts/test-twin-own-red.py
+    check planted-fault-verdict target/gate-logs/gate-arch-planted-fault-verdict.log ./scripts/python311 scripts/test-planted-fault.py
     check featuremap target/gate-logs/landing-featuremap.log /usr/bin/python3 scripts/featuremap.py check
     check bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
     check just-calls-once target/gate-logs/gate-arch-just-calls-once.log ./scripts/test-just-calls-once.py
@@ -1694,6 +1710,8 @@ gate-arch:
     check select-tests-registry-data target/gate-logs/gate-arch-select-tests-registry-data.log ./scripts/test-select-tests-registry-data.py
     check select-tests-dev-edges target/gate-logs/gate-arch-select-tests-dev-edges.log ./scripts/test-select-tests-dev-edges.py
     check light-paths-gate target/gate-logs/gate-arch-light-paths-gate.log ./scripts/test-light-paths-gate.py
+    check release-shape-shipped-shapes target/gate-logs/gate-arch-release-shape-shipped-shapes.log ./scripts/test-release-shape-shipped-shapes.py
+    check planted-faults-off target/gate-logs/gate-arch-planted-faults-off.log cargo test -p planted-faults --no-default-features
     # Each case is a whole integrate run under the real build slot script: too slow for the cargo-free checks.
     check gate-integrate-tmpdir target/gate-logs/gate-arch-gate-integrate-tmpdir.log ./scripts/test-gate-integrate-tmpdir.py
     # Asks jj for the tree id, so it cannot run in the cargo-free checks' copied tree.

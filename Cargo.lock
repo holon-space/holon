@@ -5641,6 +5641,7 @@ dependencies = [
  "libc",
  "notify 8.2.0",
  "percent-encoding",
+ "planted-faults",
  "proptest 1.11.0",
  "serde",
  "serde_json",
@@ -5827,6 +5828,7 @@ dependencies = [
  "nonempty-collections",
  "opentelemetry",
  "opentelemetry_sdk",
+ "planted-faults",
  "proptest 1.11.0",
  "proptest-state-machine",
  "regex",
@@ -10881,6 +10883,14 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "planted-faults"
+version = "0.1.0"
+dependencies = [
+ "proptest 1.11.0",
+ "tempfile",
+]
 
 [[package]]
 name = "plist"
