@@ -1,0 +1,16 @@
+[package]
+name = "planted-faults"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Mutation probes compiled into the test build, one switched on per process by an environment variable."
+
+[features]
+# Lets HOLON_PLANTED_FAULT switch a fault on. Off in every shipped build; the
+# integration tests' `test-infra` turns it on.
+on = []
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -10981,6 +10981,44 @@
             "name": "Cargo.toml"
           }
         ]
+      },
+      {
+        "name": "planted-faults",
+        "path": "planted-faults",
+        "c4_level": "component",
+        "description": "Planted faults: mutation probes compiled into the test build.",
+        "pattern_status": "planned",
+        "content": "@c4 component\n@c4 layer Testing\n\nPlanted faults: mutation probes compiled into the test build.\n\n[`fault!`] puts a mutant beside an original expression. A process runs the\nmutant only when `HOLON_PLANTED_FAULT` names that fault and the build has\nthe feature `on`. The first hit in a process appends `<name> <pid>` to the\nfile `HOLON_PLANTED_FAULT_HITS`, so a run that never reaches its fault is\ntold apart from one where the fault survived (`scripts/planted-fault.sh`).",
+        "source_file": "planted-faults/src/lib.rs",
+        "layer": "Testing",
+        "dirs": [
+          {
+            "name": "src",
+            "path": "planted-faults/src",
+            "files": [
+              {
+                "name": "lib.rs"
+              }
+            ]
+          },
+          {
+            "name": "tests",
+            "path": "planted-faults/tests",
+            "files": [
+              {
+                "name": "armed_env.rs"
+              },
+              {
+                "name": "switch_pbt.rs"
+              }
+            ]
+          }
+        ],
+        "files": [
+          {
+            "name": "Cargo.toml"
+          }
+        ]
       }
     ]
   }
