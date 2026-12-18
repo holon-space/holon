@@ -2443,11 +2443,13 @@ enum Expect {
         text: String,
     },
     /// A block share's container title stays `line` (the render's title
-    /// line) and the refusal is disclosed. The file holds `line` again once
+    /// line) and the refusal is disclosed for `path`, the file the user
+    /// edited: a new title can move it later. The file holds `line` again once
     /// an exchange ran after the edit (`exchanges` passed `at`): a refusal
     /// blocks every write.
     TitleKept {
         line: Option<String>,
+        path: PathBuf,
         at: usize,
         exchanges: Arc<AtomicUsize>,
     },
@@ -2550,13 +2552,14 @@ fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
         Expect::Title { text } => title_line(&render(v)?) == Some(format!("#+TITLE: {text}")),
         Expect::TitleKept {
             line,
+            path,
             at,
             exchanges,
         } => {
             let disk = std::fs::read_to_string(&v.path).map_err(|e| format!("read: {e}"))?;
             let refused = format!(
                 "container title refused {} {}",
-                v.path.display(),
+                path.display(),
                 EntityUri::block(DOC_ID)
             );
             let exchanged = exchanges.load(Ordering::SeqCst) > *at;
@@ -3493,6 +3496,7 @@ impl Run {
                     {
                         Expect::TitleKept {
                             line: title_line(&render(&self.v)?),
+                            path: self.v.path.clone(),
                             at: self.fs.exchanges.load(Ordering::SeqCst),
                             exchanges: self.fs.exchanges.clone(),
                         }
@@ -3918,6 +3922,11 @@ impl Run {
         dies: bool,
     ) -> Result<(), String> {
         self.settle().await?;
+        // The step edits a block of the page: two outside deletes can leave
+        // none.
+        if doc_children(&self.v).is_empty() {
+            self.holon(i + 30, &Edit::NewHeadline).await?;
+        }
         let slot = slot_of(&self.v.path);
         let outside = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let bytes: &'static [u8] = match at_slot {
@@ -4034,6 +4043,11 @@ impl Run {
         then: AfterFault,
     ) -> Result<(), String> {
         self.settle().await?;
+        // The step edits a block of the page: two outside deletes can leave
+        // none.
+        if doc_children(&self.v).is_empty() {
+            self.holon(i + 30, &Edit::NewHeadline).await?;
+        }
         // Each Holon edit here is of one block, so a read of Holon's own text
         // shows as an older text of it.
         let edit = Edit::Content { pick: 0 };
@@ -5422,6 +5436,56 @@ fn a_registered_mount_file_takes_edits_after_boot() {
                     ]),
                     Habits {
                         render: RenderAfter::OneStep,
+                        ..Habits::default()
+                    },
+                ),
+                // Found by the generator: two outside deletes leave the page
+                // without blocks before an exchange of Holon's edit.
+                (
+                    page_share(vec![
+                        Step::Outside {
+                            edit: OutsideEdit::Delete { pick: 0 },
+                            seen: Seen::Watch,
+                        },
+                        Step::Outside {
+                            edit: OutsideEdit::Delete { pick: 0 },
+                            seen: Seen::Watch,
+                        },
+                        Step::ExchangeStaysOpen {
+                            fault: OpenFault::SwapBack(SwapBackFault::NoExchange),
+                            edited: EditedNow::Nothing,
+                            then: AfterFault::Read,
+                        },
+                    ]),
+                    Habits {
+                        render: RenderAfter::NoStep,
+                        ..Habits::default()
+                    },
+                ),
+                // Found by the generator: the new title of a held page moves
+                // its file after the refusal of a title edit in it.
+                (
+                    Case {
+                        kind: MountKind::BlockShare,
+                        registered: Registered::BeforeBoot,
+                        start: Start::FileOnDisk,
+                        steps: vec![
+                            Step::Outside {
+                                edit: OutsideEdit::Title,
+                                seen: Seen::Late,
+                            },
+                            Step::Foreign {
+                                at_boot: false,
+                                exit: Exit::TakeOut,
+                            },
+                        ],
+                    },
+                    Habits {
+                        retitled: Some(Retitled {
+                            at_the_name: AtTheName::Nothing,
+                            sorts_first: false,
+                        }),
+                        render: RenderAfter::NoStep,
                         ..Habits::default()
                     },
                 ),
