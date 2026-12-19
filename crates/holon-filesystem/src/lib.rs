@@ -4,6 +4,7 @@
 //! @c4 uses holon-api "shared value & operation types" "Rust"
 //! @c4 uses holon-core "core datasource traits" "Rust"
 //! @c4 uses holon-macros "entity/operation derive macros" "Rust"
+//! @c4 uses planted-faults "planted test faults" "Rust"
 //!
 //! FileSystem + FileChangeSource ports with in-memory and notify-based adapters
 //! (ADR 0011).

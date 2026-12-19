@@ -19,6 +19,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 # (check name, what the stub replaces, its log under target/gate-logs or None), in recipe order.
+# `cargo <word>`: the one cargo stub answers as this check when its arguments hold <word>.
 CHECKS = [
     ("gate-arch-verdicts", "scripts/test-gate-arch-verdicts.py", "gate-arch-verdicts.log"),
     ("run-step-header", "scripts/flow-checks/test-run-step-header.py", "gate-arch-run-step-header.log"),
@@ -26,11 +27,14 @@ CHECKS = [
      "gate-arch-select-tests-registry-data.log"),
     ("select-tests-dev-edges", "scripts/test-select-tests-dev-edges.py", "gate-arch-select-tests-dev-edges.log"),
     ("light-paths-gate", "scripts/test-light-paths-gate.py", "gate-arch-light-paths-gate.log"),
+    ("release-shape-shipped-shapes", "scripts/test-release-shape-shipped-shapes.py",
+     "gate-arch-release-shape-shipped-shapes.log"),
+    ("planted-faults-off", "cargo planted-faults", "gate-arch-planted-faults-off.log"),
     ("gate-integrate-tmpdir", "scripts/test-gate-integrate-tmpdir.py", "gate-arch-gate-integrate-tmpdir.log"),
     ("windowed-gate-logs", "scripts/flow-checks/test-windowed-gate-logs.py", "gate-arch-windowed-gate-logs.log"),
     ("windowed-gate-unit-logs", "scripts/test-windowed-gate-unit-logs.py", "gate-arch-windowed-gate-unit-logs.log"),
     ("lane-nextest", "scripts/test-lane-nextest.py", "gate-arch-lane-nextest.log"),
-    ("architecture_rules", "cargo", "gate-arch.log"),
+    ("architecture_rules", "cargo architecture_rules", "gate-arch.log"),
 ]
 NAMES = [name for name, _, _ in CHECKS]
 EXAMPLES = [
@@ -39,6 +43,7 @@ EXAMPLES = [
     {"run-step-header", "windowed-gate-logs", "windowed-gate-unit-logs"},
     {"architecture_rules"},
     {"gate-integrate-tmpdir"},
+    {"planted-faults-off"},
 ]
 VERDICT = re.compile(r"(PASS|FAIL) .*")
 
@@ -48,13 +53,22 @@ def stub(name, code):
     return f'#!/usr/bin/env python3\nprint("stub {name} ran")\nraise SystemExit({code})\n'
 
 
+def cargo_stub(exits):
+    cases = [(replaces.split()[1], name, exits[name]) for name, replaces, _ in CHECKS if replaces.startswith("cargo ")]
+    return ("#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
+            f"for word, name, code in {cases!r}:\n"
+            "    if word in args:\n        print(f'stub {name} ran')\n        raise SystemExit(code)\n"
+            "raise SystemExit(f'cargo stub: no check matches {args}')\n")
+
+
 def run(scratch, recipe, red):
     exits = {name: 3 + i if name in red else 0 for i, name in enumerate(NAMES)}
     (scratch / "stubs").mkdir(exist_ok=True)
     for name, replaces, _ in CHECKS:
-        path = scratch / ("stubs/cargo" if replaces == "cargo" else replaces)
+        cargo = replaces.startswith("cargo ")
+        path = scratch / ("stubs/cargo" if cargo else replaces)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(stub(name, exits[name]))
+        path.write_text(cargo_stub(exits) if cargo else stub(name, exits[name]))
         path.chmod(0o755)
     (scratch / "justfile").write_text(f'CANON := "--stubbed"\n\n{recipe}')
     logs = scratch / "target/gate-logs"

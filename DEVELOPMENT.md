@@ -134,6 +134,31 @@ the same seed.
 component has no transition presence yet (nothing to weight up), that is a
 COVERAGE gap: add the transition to the shared catalog first.
 
+### Planted faults (mutation probes in the test build)
+
+A planted fault is a mutant compiled into the CANON test build next to the
+code it mutates, so a probe run needs no extra compile:
+
+```rust
+planted_faults::fault!("holon-filesystem::store-moved-reads-refused",
+    field(c, "base_authority") != REFUSED_READ, // the original, verbatim
+    true)                                       // the mutant
+```
+
+The crate that holds the site depends on `planted-faults` without features;
+`holon-integration-tests`' `test-infra` turns on `planted-faults/on`, and no
+shipped package may (`just check-release-shape`). Run one fault against the
+tests that must catch it:
+
+```bash
+source scripts/cargo-shape-env.sh lane
+scripts/planted-fault.sh holon-filesystem::store-moved-reads-refused -- 'package(holon-filesystem) and test(writeback)'
+```
+
+It prints `red` (exit 0), `survived` or `not-reached` (exit 1), or
+`no-verdict` (exit 2). `not-reached` means no test process hit the fault, so a
+green or red run says nothing about it.
+
 ## Code Coverage
 
 Code coverage helps identify dead code for elimination. We use `cargo-llvm-cov` to collect coverage data from tests.

@@ -29,6 +29,7 @@
 //! @c4 uses holon-sharing "ADR 0028 policy overlay" "Rust"
 //! @c4 uses holon-turso "Turso storage adapter" "Rust"
 //! @c4 uses holon-turso-testing "Turso subsystem PBT slice" "Rust"
+//! @c4 uses planted-faults "switch one planted fault on" "Rust"
 //!
 //! Shared test infrastructure for Holon integration tests
 //!
