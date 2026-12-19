@@ -36,12 +36,13 @@ OFF_SHAPE = [["-p", "holon-org-format"], ["--package=holon-api"], ["-pholon-core
              ["--config", "profile.dev.opt-level=1"], ["-r"], ["-Fholon-gpui/chrome-trace"]]
 NO_TESTS = "--no-tests=fail"
 STATIC_TESTS = ["integration", "deep_authored_text_never_aborts"]
-# Off-shape calls the check lets pass by its EXCEPTIONS list; a check that drops one refuses its case.
-EXCEPTED = [["run", "-p", "holon-gpui", "--features", "chrome-trace"],
-            ["check", "--target", "wasm32-unknown-unknown", "-p", "holon-web"],
-            ["build", "--manifest-path", "frontends/holon-worker/Cargo.toml", "--release"],
-            ["check", "--workspace", "--lib", "--bins"],
-            ["test", "--workspace", "--features", "holon/test-helpers", "--test", "capability_cert"]]
+# One off-shape call per EXCEPTIONS entry of the check, by its name; a check that drops, adds or renames one fails.
+EXCEPTED = [("app and tool launches", ["run", "-p", "holon-gpui", "--features", "chrome-trace"]),
+            ("another target triple", ["check", "--target", "wasm32-unknown-unknown", "-p", "holon-web"]),
+            ("out-of-workspace manifests", ["build", "--manifest-path", "frontends/holon-worker/Cargo.toml", "--release"]),
+            ("release shape", ["check", "--workspace", "--lib", "--bins"]),
+            ("capability certificate", ["test", "--workspace", "--features", "holon/test-helpers", "--test", "capability_cert"]),
+            ("planted faults off", ["test", "-p", "planted-faults", "--no-default-features"])]
 
 
 def load_check():
@@ -178,7 +179,13 @@ def check_properties(check, rng, cases, tests):
             "%s=%r beside %r passed" % (name, other, ENV[name])
     wasm = call(["clippy"], ["--target", "wasm32-unknown-unknown", "-p", "holon-web", "--", "-D", "warnings"])
     assert not verdict(check, want, [call(["test"], canon), wasm]), "excepted clippy refused: cargo %s" % shlex.join(wasm["argv"])
-    for argv in EXCEPTED:
+    names = [n for n, _reason, _pred in check.EXCEPTIONS]
+    assert [n for n, _argv in EXCEPTED] == names, "EXCEPTED %s, not the EXCEPTIONS of the check %s" % (
+        [n for n, _argv in EXCEPTED], names)
+    for name, argv in EXCEPTED:
+        sub, args = check.subcommand(argv)
+        got = check.exception(sub, check.reduce(sub, args), args)
+        assert got == name, "cargo %s is excepted as %r, not %r" % (shlex.join(argv), got, name)
         fails = verdict(check, want, [call(argv[:1], [*canon, "--no-run"]), call(argv[:1], argv[1:])])
         assert not fails, "excepted call refused: cargo %s\n%s" % (shlex.join(argv), fails)
     glob = call(["--config", "profile.dev.debug=0", "test"], [*canon, "--no-run"])
