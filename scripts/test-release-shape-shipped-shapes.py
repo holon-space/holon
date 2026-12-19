@@ -4,7 +4,8 @@
 `guard`: per shape, `cargo tree -i planted-faults -e features` must not show feature `on`.
 No argument: the test. Every build command (cargo, napi, trunk) of the release workflows matches a shape and
 every shape matches a command; the guard passes on this tree; per shape, a copy of the tree with
-`planted-faults/on` reachable in that shape only makes the guard fail and name the package; and `on` enabled in
+`planted-faults/on` reachable in that shape only makes the guard fail and name the package (guard mode, run as a
+process, exits 0 on this tree and non-zero with exactly the guard's lines on each planted copy); and `on` enabled in
 holon-filesystem makes the guard name every shape that reaches it through its dependencies.
 Not a PBT: the test checks every entry of the finite shape list.
 """
@@ -126,9 +127,18 @@ def transitive_failures():
         return missed
 
 
+def guard_mode(root):
+    """The recipe's call: this script in guard mode, run as a process on `root`."""
+    return subprocess.run([sys.executable, str(root / "scripts" / Path(__file__).name), "guard"],
+                          cwd=root, capture_output=True, text=True)
+
+
 def test():
     failures = coverage_failures()
     failures += [f"guard on this tree: {g}" for g in guard(REPO)]
+    g = guard_mode(REPO)
+    print(f"{'PASS' if g.returncode == 0 else 'FAIL'} guard mode on this tree exits {g.returncode}")
+    failures += [] if g.returncode == 0 else [f"guard mode exits {g.returncode} on this tree: {g.stderr}"]
     for pkg, manifest, args, _ in SHAPES:
         with tempfile.TemporaryDirectory() as d:
             root = copy_tree(d)
@@ -140,6 +150,10 @@ def test():
             if (manifest, args) != ("Cargo.toml", []) and contract not in found:  # the root loop stops the default shape
                 ok = False
                 print(f"FAIL the stop for {pkg} {manifest} {args} lacks the contract message {contract!r}")
+            g = guard_mode(root)
+            if g.returncode == 0 or found != g.stderr.splitlines():
+                ok = False
+                print(f"FAIL guard mode exits {g.returncode} for planted {pkg} {manifest} {args}, stderr {g.stderr!r}")
             print(f"{'PASS' if ok else 'FAIL'} planted on in {pkg} {manifest} {args}: guard says {found}")
             failures += [] if ok else [f"the guard misses planted-faults/on in {pkg} {manifest} {args}"]
     failures += transitive_failures()

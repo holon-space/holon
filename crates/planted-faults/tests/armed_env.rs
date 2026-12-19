@@ -94,8 +94,13 @@ fn run(fault: &Option<OsString>, hits: &Hits) -> Result<(), TestCaseError> {
             "{FAULT_VAR} is not UTF-8: {:?}",
             fault.as_ref().unwrap()
         ))
-    } else if bad_name || (fault.is_some() && path.is_none()) {
+    } else if bad_name {
         Some(format!("{FAULT_VAR}={:?}", utf8.flatten().unwrap()))
+    } else if fault.is_some() && path.is_none() {
+        Some(format!(
+            "{FAULT_VAR}={:?} is set, but {HITS_VAR} is unset",
+            utf8.flatten().unwrap()
+        ))
     } else if not_writable {
         Some(format!("{HITS_VAR}={}", path.as_ref().unwrap().display()))
     } else {
