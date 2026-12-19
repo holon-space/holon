@@ -23,16 +23,29 @@ pub enum MemRowStamp {
     Count(u32),
 }
 
-/// Rows grouped by place, so the keys of one place are found without a scan
-/// of every row.
-type Rows<K, R> = BTreeMap<<K as Kinds>::Place, BTreeMap<<K as Kinds>::Key, R>>;
-type TokenRows<K> = Rows<K, VecDeque<(<K as Kinds>::Token, MemStamp)>>;
+type TokenRow<K> = VecDeque<(<K as Kinds>::Token, MemStamp)>;
+
+/// The rows of one place with its discipline, so a row read is one place
+/// lookup.
+struct PlaceRows<K: Kinds> {
+    discipline: Discipline,
+    tokens: BTreeMap<K::Key, TokenRow<K>>,
+    counts: BTreeMap<K::Key, u32>,
+}
+
+impl<K: Kinds> Clone for PlaceRows<K> {
+    fn clone(&self) -> Self {
+        PlaceRows {
+            discipline: self.discipline,
+            tokens: self.tokens.clone(),
+            counts: self.counts.clone(),
+        }
+    }
+}
 
 /// The marking in memory. Rows that become empty are removed: no tombstones.
 pub struct MemStore<K: Kinds> {
-    places: BTreeMap<K::Place, Discipline>,
-    tokens: TokenRows<K>,
-    counts: Rows<K, u32>,
+    places: BTreeMap<K::Place, PlaceRows<K>>,
     seed: u64,
     issued: u64,
     agenda: Agenda<K>,
@@ -42,19 +55,32 @@ impl<K: Kinds> MemStore<K> {
     /// `seed` shuffles the stamp ids; equal seeds give equal stamps.
     pub fn new(places: impl IntoIterator<Item = (K::Place, Discipline)>, seed: u64) -> Self {
         MemStore {
-            places: places.into_iter().collect(),
-            tokens: BTreeMap::new(),
-            counts: BTreeMap::new(),
+            places: places
+                .into_iter()
+                .map(|(p, discipline)| {
+                    let rows = PlaceRows {
+                        discipline,
+                        tokens: BTreeMap::new(),
+                        counts: BTreeMap::new(),
+                    };
+                    (p, rows)
+                })
+                .collect(),
             seed,
             issued: 0,
             agenda: Agenda::default(),
         }
     }
 
-    fn discipline(&self, place: &K::Place) -> Discipline {
-        *self
-            .places
+    fn at(&self, place: &K::Place) -> &PlaceRows<K> {
+        self.places
             .get(place)
+            .unwrap_or_else(|| panic!("place {place:?} is not in this store"))
+    }
+
+    fn at_mut(&mut self, place: &K::Place) -> &mut PlaceRows<K> {
+        self.places
+            .get_mut(place)
             .unwrap_or_else(|| panic!("place {place:?} is not in this store"))
     }
 
@@ -71,17 +97,13 @@ impl<K: Kinds> MemStore<K> {
     }
 
     fn put(&mut self, place: K::Place, key: K::Key, entry: (K::Token, MemStamp), at: At) {
-        let discipline = self.discipline(&place);
+        let rows = self.at_mut(&place);
+        let discipline = rows.discipline;
         assert!(
             at == At::Back || discipline == Discipline::Fifo,
             "an index move into the non-Fifo place {place:?}"
         );
-        let row = self
-            .tokens
-            .entry(place)
-            .or_default()
-            .entry(key)
-            .or_default();
+        let row = rows.tokens.entry(key).or_default();
         match discipline {
             Discipline::Single => {
                 assert!(row.is_empty(), "produce into a full Single row");
@@ -103,21 +125,10 @@ impl<K: Kinds> MemStore<K> {
     }
 }
 
-fn row_of<'a, K: Kinds, R>(rows: &'a Rows<K, R>, place: &K::Place, key: &K::Key) -> Option<&'a R> {
-    rows.get(place)?.get(key)
-}
-
-fn keys_of<K: Kinds, R>(rows: &Rows<K, R>, place: &K::Place) -> Vec<K::Key> {
-    rows.get(place)
-        .map_or(vec![], |r| r.keys().cloned().collect())
-}
-
 impl<K: Kinds> Clone for MemStore<K> {
     fn clone(&self) -> Self {
         MemStore {
             places: self.places.clone(),
-            tokens: self.tokens.clone(),
-            counts: self.counts.clone(),
             seed: self.seed,
             issued: self.issued,
             agenda: Agenda::default(),
@@ -127,9 +138,21 @@ impl<K: Kinds> Clone for MemStore<K> {
 
 impl<K: Kinds> fmt::Debug for MemStore<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tokens: BTreeMap<_, _> = self
+            .places
+            .iter()
+            .filter(|(_, r)| !r.tokens.is_empty())
+            .map(|(p, r)| (p, &r.tokens))
+            .collect();
+        let counts: BTreeMap<_, _> = self
+            .places
+            .iter()
+            .filter(|(_, r)| !r.counts.is_empty())
+            .map(|(p, r)| (p, &r.counts))
+            .collect();
         f.debug_struct("MemStore")
-            .field("tokens", &self.tokens)
-            .field("counts", &self.counts)
+            .field("tokens", &tokens)
+            .field("counts", &counts)
             .finish_non_exhaustive()
     }
 }
@@ -139,45 +162,45 @@ impl<K: Kinds> Store<K> for MemStore<K> {
     type RowStamp = MemRowStamp;
 
     fn row(&self, place: &K::Place, key: &K::Key) -> RowView<'_, K> {
-        if self.discipline(place).is_counted() {
-            RowView::Count(
-                row_of::<K, _>(&self.counts, place, key)
-                    .copied()
-                    .unwrap_or(0),
-            )
+        let rows = self.at(place);
+        if rows.discipline.is_counted() {
+            RowView::Count(rows.counts.get(key).copied().unwrap_or(0))
         } else {
             RowView::Tokens(
-                row_of::<K, _>(&self.tokens, place, key)
+                rows.tokens
+                    .get(key)
                     .map_or(vec![], |r| r.iter().map(|(t, _)| t).collect()),
             )
         }
     }
 
     fn row_stamp(&self, place: &K::Place, key: &K::Key) -> MemRowStamp {
-        if self.discipline(place).is_counted() {
-            MemRowStamp::Count(
-                row_of::<K, _>(&self.counts, place, key)
-                    .copied()
-                    .unwrap_or(0),
-            )
+        let rows = self.at(place);
+        if rows.discipline.is_counted() {
+            MemRowStamp::Count(rows.counts.get(key).copied().unwrap_or(0))
         } else {
             MemRowStamp::Tokens(
-                row_of::<K, _>(&self.tokens, place, key)
+                rows.tokens
+                    .get(key)
                     .map_or(vec![], |r| r.iter().map(|(_, s)| *s).collect()),
             )
         }
     }
 
     fn keys(&self, place: &K::Place) -> Vec<K::Key> {
-        if self.discipline(place).is_counted() {
-            keys_of::<K, _>(&self.counts, place)
+        let rows = self.at(place);
+        if rows.discipline.is_counted() {
+            rows.counts.keys().cloned().collect()
         } else {
-            keys_of::<K, _>(&self.tokens, place)
+            rows.tokens.keys().cloned().collect()
         }
     }
 
     fn places(&self) -> Vec<(K::Place, Discipline)> {
-        self.places.iter().map(|(p, d)| (p.clone(), *d)).collect()
+        self.places
+            .iter()
+            .map(|(p, r)| (p.clone(), r.discipline))
+            .collect()
     }
 
     fn apply(&mut self, firing: Applied<K>) -> Vec<MemStamp> {
@@ -185,9 +208,9 @@ impl<K: Kinds> Store<K> for MemStore<K> {
             Vec::with_capacity(firing.consumes.len());
         for (place, key) in firing.consumes {
             self.agenda.touch(&place, &key);
-            if self.discipline(&place).is_counted() {
-                let rows = self.counts.get_mut(&place);
-                let rows = rows.expect("consume from an empty Counted row");
+            let rows = self.at_mut(&place);
+            if rows.discipline.is_counted() {
+                let rows = &mut rows.counts;
                 let n = rows
                     .get_mut(&key)
                     .expect("consume from an empty Counted row");
@@ -197,8 +220,7 @@ impl<K: Kinds> Store<K> for MemStore<K> {
                 }
                 consumed.push(None);
             } else {
-                let rows = self.tokens.get_mut(&place);
-                let rows = rows.expect("consume from an empty row");
+                let rows = &mut rows.tokens;
                 let row = rows.get_mut(&key).expect("consume from an empty row");
                 consumed.push(row.pop_front());
                 if row.is_empty() {
@@ -211,15 +233,11 @@ impl<K: Kinds> Store<K> for MemStore<K> {
             self.agenda.touch(&place, &key);
             match out {
                 Out::Unit => {
-                    let Discipline::Counted { size } = self.discipline(&place) else {
+                    let rows = self.at_mut(&place);
+                    let Discipline::Counted { size } = rows.discipline else {
                         panic!("a unit output into the token place {place:?}");
                     };
-                    let n = self
-                        .counts
-                        .entry(place)
-                        .or_default()
-                        .entry(key)
-                        .or_insert(0);
+                    let n = rows.counts.entry(key).or_insert(0);
                     *n += 1;
                     assert!(*n <= size, "a Counted row above its size");
                 }

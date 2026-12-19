@@ -1298,13 +1298,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
 
     /// Every token the row holds, oldest first.
     pub fn row(&self, place: &str, subject: &str) -> impl Iterator<Item = &Token<V>> {
-        let (place, subject) = self.at(place, subject);
-        if !self.places.contains(&place) {
+        let Some(place) = self.places.get(place) else {
             return Vec::new().into_iter();
-        }
-        let row = match self.store.row(&place, &subject) {
+        };
+        let row = match self.store.row(place, &self.subject_at(place, subject)) {
             RowView::Tokens(tokens) => tokens,
-            RowView::Count(n) => vec![&self.pools[&place].1; n as usize],
+            RowView::Count(n) => vec![&self.pools[place].1; n as usize],
         };
         row.into_iter()
     }
@@ -1335,12 +1334,15 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
     /// The row a (place, subject) is stored under: a pool is one
     /// row shared by every subject.
     fn at(&self, place: &str, subject: &str) -> (Place, Subject) {
-        let subject = if self.pools.contains_key(place) {
-            POOL_SUBJECT
+        (Place::new(place), self.subject_at(place, subject))
+    }
+
+    fn subject_at(&self, place: &str, subject: &str) -> Subject {
+        if self.pools.contains_key(place) {
+            Subject::new(POOL_SUBJECT)
         } else {
-            subject
-        };
-        (Place::new(place), Subject::new(subject))
+            Subject::new(subject)
+        }
     }
 
     /// The subjects of `place` with a row, borrowed from the row metadata.
