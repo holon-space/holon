@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/a", "crates/b", "crates/c", "crates/d", "crates/e"]
+resolver = "2"
+
+[profile.tik]
+inherits = "dev"
+opt-level = 1
