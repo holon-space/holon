@@ -46,6 +46,9 @@ EXCEPTIONS = [
      lambda sub, red, args: sub == "check" and "--lib" in args and "--bins" in args and "--features" not in red),
     ("capability certificate", "scripts/capability-cert-native.sh needs holon/test-helpers",
      lambda sub, red, args: "holon/test-helpers" in ",".join(red.get("--features", []))),
+    ("planted faults off", "CANON unifies planted-faults/on into the workspace, so only this build compiles the "
+     "faults-off paths",
+     lambda sub, red, args: sub == "test" and red == {"-p": ["planted-faults"], "--no-default-features": [True]}),
 ]
 # nextest runs prebuilt binaries with these; it builds nothing.
 NEXTEST_REUSE = {"--binaries-metadata", "--archive-file", "--cargo-metadata"}
