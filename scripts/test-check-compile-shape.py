@@ -136,6 +136,21 @@ def without_one_option(rng):
     return args[:i] + args[i + 1 + (args[i] == "--features"):]
 
 
+PLANTED_OFF = next(e for e in EXCEPTED if e[0] == "planted faults off")
+
+
+def planted_near_misses(rng, cases):
+    """The planted-faults-off call with one more build option, or under another compiling subcommand."""
+    _name, argv = PLANTED_OFF
+    for _ in range(cases):
+        if rng.random() < 0.5:
+            extra = rng.choice(OFF_SHAPE)
+            at = rng.randint(1, len(argv))
+            yield [*argv[:at], *extra, *argv[at:]]
+        else:
+            yield [rng.choice(["check", "build", "clippy"]), *argv[1:]]
+
+
 def call(words, args, **env):
     return {"argv": [*words, *args], "env": {**ENV, **env}}
 
@@ -188,6 +203,10 @@ def check_properties(check, rng, cases, tests):
         assert got == name, "cargo %s is excepted as %r, not %r" % (shlex.join(argv), got, name)
         fails = verdict(check, want, [call(argv[:1], [*canon, "--no-run"]), call(argv[:1], argv[1:])])
         assert not fails, "excepted call refused: cargo %s\n%s" % (shlex.join(argv), fails)
+    for argv in planted_near_misses(rng, cases):
+        sub, args = check.subcommand(argv)
+        got = check.exception(sub, check.reduce(sub, args), args)
+        assert got != PLANTED_OFF[0], "near miss cargo %s is excepted as %r" % (shlex.join(argv), got)
     glob = call(["--config", "profile.dev.debug=0", "test"], [*canon, "--no-run"])
     assert verdict(check, want, [call(["test"], [*canon, "--no-run"]), glob]), "global --config passed: cargo %s" % shlex.join(glob["argv"])
     assert verdict(check, want, [call(["test"], canon, HOLON_BUILD_TIME="1")]), "HOLON_BUILD_TIME set passed"
