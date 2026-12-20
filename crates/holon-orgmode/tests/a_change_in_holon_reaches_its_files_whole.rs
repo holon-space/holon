@@ -1043,7 +1043,29 @@ impl Vault {
         }
         (wrong, stale)
     }
+
+    /// The blocks that a line or a page of some file states.
+    fn held_in_files(&self) -> HashSet<EntityUri> {
+        self.files()
+            .values()
+            .flat_map(|path| groups_in(&std::fs::read_to_string(path).unwrap()))
+            .flat_map(|(parent, lines)| std::iter::once(parent).chain(lines))
+            .collect()
+    }
 }
+
+/// The store blocks under a parent the store lacks that no file holds: the
+/// user can reach them nowhere.
+fn orphans(blocks: &[Block], held: &HashSet<EntityUri>) -> Vec<String> {
+    let ids: HashSet<&EntityUri> = blocks.iter().map(|b| &b.id).collect();
+    blocks
+        .iter()
+        .filter(|b| !b.is_page() && !ids.contains(&b.parent_id) && !held.contains(&b.id))
+        .map(|b| format!("{} under the missing {}", b.id.id(), b.parent_id.id()))
+        .collect()
+}
+
+const ORPHAN: &str = "store blocks under a missing parent that no file holds";
 
 async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
@@ -1052,6 +1074,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let mut deleted: Vec<Deletion> = Vec::new();
     let mut wrong = Vec::new();
     let mut stale = Vec::new();
+    let mut orphaned = Vec::new();
     let mut deaths = 0;
     let mut since_rest = 0;
     let mut two_moves_at_once = HashSet::new();
@@ -1140,6 +1163,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 ));
                 wrong.extend(copies_kept_wrong(&vault, &deleted, &gone));
                 deleted.clear();
+                orphaned.extend(orphans(&vault.store.blocks(), &vault.held_in_files()));
                 let (files, left_behind) = vault.wrong_files();
                 wrong.extend(files);
                 stale.extend(left_behind);
@@ -1175,6 +1199,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         })
         .cloned()
         .collect();
+    prop_assert!(orphaned.is_empty(), "{ORPHAN}: {orphaned:?}");
     prop_assert!(unknown.is_empty(), "the write-back reports {unknown:?}");
     prop_assert!(
         invented.is_empty() && wrong.is_empty(),
@@ -1482,6 +1507,27 @@ fn a_deleted_copy_of_a_moved_line() -> Vec<Step> {
     ]
 }
 
+/// Holon moves a line below a line of the other file while the user deletes
+/// that line there: the moved line stays in a file or leaves the store.
+fn a_move_into_a_line_the_user_deletes() -> Vec<Step> {
+    let disk = |line, waits| Step::Disk { line, waits };
+    vec![
+        Step::Holon {
+            before: 0,
+            edits: vec![Edit::Move {
+                block: 0,
+                to: 3,
+                at: 0,
+            }],
+            split: false,
+            fault: None,
+        },
+        disk(7, false),
+        disk(3, true),
+        disk(2, false),
+    ]
+}
+
 /// Holon adds lines to Other while a read fails and its only edit, a
 /// deletion, is skipped: the added lines still reach Other's file.
 fn lines_added_before_a_skipped_deletion() -> Vec<Step> {
@@ -1666,6 +1712,44 @@ fn a_deleted_owner_line_is_no_copy() {
         .flat_map(|(o, h)| [false, true].map(|e| (o, h, e)))
     {
         check(owner, here, elsewhere).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Holon moves a line below a line the user deletes in the other file: the
+/// moved line ends in a file or leaves the store, never in neither.
+#[test]
+fn a_move_into_a_deleted_line_leaves_no_orphan() {
+    on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The near miss of an orphan: a block under a missing parent counts only
+/// when no file holds it, and a block under a parent the store has never.
+#[test]
+fn an_orphan_is_flagged() {
+    let notes = || {
+        let mut p = Block::new_text(page("Notes"), EntityUri::no_parent(), "Notes");
+        p.set_page(true);
+        p
+    };
+    let a = EntityUri::block("a");
+    // All 4 inputs: no random draw adds one.
+    for (parent_in_store, in_a_file) in [(false, true), (true, false), (true, true), (false, false)]
+    {
+        let mut blocks = vec![
+            notes(),
+            Block::new_text(a.clone(), EntityUri::block("e"), "a"),
+        ];
+        if parent_in_store {
+            blocks.push(Block::new_text(EntityUri::block("e"), page("Notes"), "e"));
+        }
+        let held: HashSet<EntityUri> = in_a_file.then(|| a.clone()).into_iter().collect();
+        let named = orphans(&blocks, &held);
+        assert_eq!(
+            named == ["a under the missing e"],
+            !parent_in_store && !in_a_file,
+            "{ORPHAN}: {named:?} with the parent in the store {parent_in_store}, a in a file {in_a_file}"
+        );
+        assert!(named.len() <= 1, "{ORPHAN}: {named:?} names more than a");
     }
 }
 
