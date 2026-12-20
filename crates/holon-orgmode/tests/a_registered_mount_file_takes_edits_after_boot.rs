@@ -4719,6 +4719,52 @@ impl Run {
         self.kept_once(&BTreeMap::new(), calls, &expected)
     }
 
+    /// The file at the slot deletes `changed`, a block Holon changed: the
+    /// store and the page hold the slot's blocks and `changed` put back, one
+    /// notice names the put-back, and each other text is in one named copy.
+    fn put_back_beside_the_slot(
+        &self,
+        page: &Option<String>,
+        store: &String,
+        slot: &String,
+        changed: &Block,
+        calls: usize,
+    ) -> Result<(), String> {
+        let expected: BTreeSet<(String, String)> = [
+            (
+                masked(&EntityUri::block(PLANTED_BLOCK)),
+                "planted".to_string(),
+            ),
+            (masked(&changed.id), changed.content.clone()),
+        ]
+        .into();
+        let now: BTreeSet<(String, String)> = blocks(&self.v).into_iter().collect();
+        if now != expected {
+            return Err(format!("the store holds {now:?}, not {expected:?}"));
+        }
+        file_matches_store(&self.v)?;
+        let put_back: Vec<String> = self.v.disclosures.calls()[calls..]
+            .iter()
+            .filter(|c| c.starts_with("put back "))
+            .cloned()
+            .collect();
+        if put_back != [format!("put back {}", changed.id)] {
+            return Err(format!(
+                "not one notice names the put-back of {}: {put_back:?}",
+                changed.id
+            ));
+        }
+        let page_now = std::fs::read_to_string(&self.v.path).ok();
+        let store_now = render(&self.v)?;
+        let kept = page
+            .iter()
+            .chain((*store != store_now).then_some(store))
+            .filter(|text| Some(*text) != page_now.as_ref() && *text != slot)
+            .cloned()
+            .collect();
+        self.kept_once(&BTreeMap::new(), calls, &kept)
+    }
+
     /// The user fires `transition`, a remedy of the hold; the hold is lifted.
     async fn fire_exit(&mut self, i: usize, transition: &str) -> Result<(), String> {
         let after = self.fire(&i.to_string(), transition).await?;
@@ -6126,9 +6172,12 @@ enum AfterTheStop {
 fn planted_page() -> String {
     format!(
         ":PROPERTIES:\n:ID: {DOC_ID}\n:END:\n#+TITLE: Notes\n* planted\n:PROPERTIES:\n:ID: \
-         20260908T096000\n:END:\n"
+         {PLANTED_BLOCK}\n:END:\n"
     )
 }
+
+/// The one block of [`planted_page`].
+const PLANTED_BLOCK: &str = "20260908T096000";
 
 /// A write stops, and another program puts a file with one name at the slot.
 /// No text is lost silently: each text that was on the page, in the store or at
@@ -6534,6 +6583,17 @@ async fn a_file_comes_to_the_slot_after_a_stop(
     *run.fs.crash.lock().unwrap() = Some(at);
     let written = run.apply(1, &Edit::Content { pick: 0 }).await;
     run.died(&written)?;
+    // The planted file deletes the block Holon changed; a read puts it back.
+    let put_back = (then == AfterTheStop::Read
+        && write == WriteOfThePage::Edit
+        && matches!(at, CrashAt::AfterExchange | CrashAt::AfterSlotEmptied))
+    .then(|| {
+        doc_children(&run.v)
+            .into_iter()
+            .find(|b| b.id == EntityUri::block(HEADLINES[0]))
+            .ok_or("the store lost the block Holon changed")
+    })
+    .transpose()?;
     let (slot, planted) = (slot_of(&run.v.path), planted_page());
     put_another_file_at(&slot, planted.as_bytes()).map_err(|e| format!("plant: {e}"))?;
     let (mut page, store) = (std::fs::read_to_string(&run.v.path).ok(), render(&run.v)?);
@@ -6548,7 +6608,12 @@ async fn a_file_comes_to_the_slot_after_a_stop(
                 // The page had no text of a user, and the write is still owed.
                 page = Some(store.clone());
             }
-            run.texts_are_kept(&page, &store, &planted, calls)?;
+            match &put_back {
+                Some(changed) => {
+                    run.put_back_beside_the_slot(&page, &store, &planted, changed, calls)?
+                }
+                None => run.texts_are_kept(&page, &store, &planted, calls)?,
+            }
         }
         AfterTheStop::StopAgain(at) => {
             run.reopen(false).await?;
@@ -6609,8 +6674,17 @@ async fn a_file_comes_to_the_slot_after_a_stop(
             Some(Err(e)) => held_cause(Err(e)).map(|_| true)?,
             _ => false,
         };
-        run.texts_are_kept(&page, &store, &planted, calls)?;
         let now = std::fs::read_to_string(&run.v.path).ok();
+        let on_page = match &put_back {
+            Some(changed) => {
+                run.put_back_beside_the_slot(&page, &store, &planted, changed, calls)?;
+                now.as_ref()
+            }
+            None => {
+                run.texts_are_kept(&page, &store, &planted, calls)?;
+                on_page
+            }
+        };
         if on_page != now.as_ref() || run.slot_text()?.is_some() {
             return Err(format!(
                 "the page is {now:?}, not {on_page:?}; at the slot is {:?}",
