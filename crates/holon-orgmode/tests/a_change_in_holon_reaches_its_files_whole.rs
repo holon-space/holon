@@ -395,8 +395,12 @@ impl BlockOrdering for FedStore {
         parent: &EntityUri,
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        let mut found = true;
         let row = self.change(id, |blocks| {
-            let slot = blocks.iter().position(|b| b.id == *id).expect("the block");
+            let Some(slot) = blocks.iter().position(|b| b.id == *id) else {
+                found = false;
+                return;
+            };
             let mut block = blocks.remove(slot);
             block.parent_id = parent.clone();
             let slot = after.map_or(0, |after| {
@@ -408,6 +412,11 @@ impl BlockOrdering for FedStore {
             });
             blocks.insert(slot, block);
         });
+        // The real store gives BlockNotFound (loro_backend.rs
+        // resolve_write_target_sync).
+        if !found {
+            return Err(format!("place: block {id} not found").into());
+        }
         self.deliver(vec![row]);
         Ok(())
     }
