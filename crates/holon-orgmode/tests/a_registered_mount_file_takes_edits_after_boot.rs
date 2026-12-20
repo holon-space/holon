@@ -6479,14 +6479,19 @@ async fn a_file_replaces_the_save_at_the_slot(fault: SwapBackFault) -> Result<()
     *run.fs.open_fault.lock().unwrap() = Some(OpenFault::SwapBack(fault));
     let _ = run.apply(1, &Edit::Content { pick: 0 }).await;
     *run.fs.open_fault.lock().unwrap() = None;
+    // The planted file deletes the block Holon changed; the read puts it back.
+    let changed = doc_children(&run.v)
+        .into_iter()
+        .find(|b| b.id == EntityUri::block(HEADLINES[0]))
+        .ok_or("the store lost the block Holon changed")?;
     let (slot, planted) = (slot_of(&run.v.path), planted_page());
     put_another_file_at(&slot, planted.as_bytes()).map_err(|e| format!("plant: {e}"))?;
     let (page, store) = (Some(read_page(&run.v.path)?), render(&run.v)?);
     let calls = run.v.disclosures.calls().len();
     run.watch().await?;
-    run.texts_are_kept(&page, &store, &planted, calls)?;
-    match (read_page(&run.v.path)? == planted, run.slot_text()?) {
-        (true, None) => Ok(()),
+    run.put_back_beside_the_slot(&page, &store, &planted, &changed, calls)?;
+    match run.slot_text()? {
+        None => Ok(()),
         now => Err(format!(
             "the file did not go from the slot to the page: {now:?}"
         )),
