@@ -1353,6 +1353,7 @@ const SUBTREE_TWICE: &str = "[subtree_of]";
 const COPY: &str = "block is in more than one file";
 const QUARANTINING: &str = "ingest FAILED partway — QUARANTINING";
 const HOLDS_RELEASED: &str = " holds blocks ";
+const FILE_CHANGE_ERROR: &str = "[OrgMode] File change error ";
 const CLEARED: &str = "write-back quarantine CLEARED for ";
 
 /// Everything the write-back reports as an error, and the copies it reports:
@@ -1366,10 +1367,12 @@ struct Errors(
 
 /// The quarantines a case logged: the ERRORs, by index into the errors, of
 /// an ingest that stopped at a file holding blocks the quarantined file
-/// released, and the files whose quarantine was lifted.
+/// released, the same failure as the OrgMode caller logs it again, and the
+/// files whose quarantine was lifted.
 #[derive(Default)]
 struct Quarantines {
     held_by: HashMap<usize, (PathBuf, PathBuf)>,
+    logged_again: HashMap<usize, (PathBuf, PathBuf)>,
     cleared: HashSet<PathBuf>,
 }
 
@@ -1402,15 +1405,18 @@ impl Errors {
 
     /// The `n`th error is the #2052 quarantine: the file it names as holding
     /// released blocks holds a reported copy, and the quarantine was lifted.
+    /// The OrgMode caller's log of the same failure counts with it.
     fn a_lifted_copy_quarantine(&self, n: usize) -> bool {
         let quarantines = self.2.lock().unwrap();
-        quarantines
-            .held_by
-            .get(&n)
-            .is_some_and(|(quarantined, holder)| {
-                quarantines.cleared.contains(quarantined)
-                    && self.1.lock().unwrap().iter().any(|(_, at)| at == holder)
-            })
+        let lifted = |(quarantined, holder): &(PathBuf, PathBuf)| {
+            quarantines.cleared.contains(quarantined)
+                && self.1.lock().unwrap().iter().any(|(_, at)| at == holder)
+        };
+        quarantines.held_by.get(&n).is_some_and(lifted)
+            || quarantines
+                .logged_again
+                .get(&n)
+                .is_some_and(|pair| quarantines.held_by.values().any(|q| q == pair) && lifted(pair))
     }
 
     /// What `text` of `path` states without the copies reported for it that
@@ -1452,13 +1458,23 @@ impl<S: tracing::Subscriber> Layer<S> for Errors {
             }
         } else if level == tracing::Level::ERROR {
             let mut errors = self.0.lock().unwrap();
-            if of("message").contains(QUARANTINING) {
+            let message = of("message");
+            if message.contains(QUARANTINING) {
                 if let Some((holder, _)) = of("error").split_once(HOLDS_RELEASED) {
                     self.2.lock().unwrap().held_by.insert(
                         errors.len(),
                         (PathBuf::from(of("path")), PathBuf::from(holder)),
                     );
                 }
+            } else if let Some((quarantined, holder)) = message
+                .strip_prefix(FILE_CHANGE_ERROR)
+                .and_then(|rest| rest.split_once(": "))
+                .and_then(|(q, rest)| Some((q, rest.split_once(HOLDS_RELEASED)?.0)))
+            {
+                self.2.lock().unwrap().logged_again.insert(
+                    errors.len(),
+                    (PathBuf::from(quarantined), PathBuf::from(holder)),
+                );
             }
             errors.push(format!("{:?}", fields.0));
         } else if of("message").contains(COPY) {
@@ -1834,6 +1850,34 @@ fn a_lifted_copy_quarantine_is_2052_only() {
             known,
             "the quarantine with a copy reported at {copy_at:?}, lifted {cleared}"
         );
+    }
+    let elsewhere = PathBuf::from("Elsewhere.org");
+    for (quarantine, holder, known, case) in [
+        (false, &notes, false, "the log again with no quarantine"),
+        (true, &elsewhere, false, "the log again of another holder"),
+        (true, &notes, true, "the log again of the lifted quarantine"),
+    ] {
+        let errors = Errors::default();
+        let mut quarantines = errors.2.lock().unwrap();
+        if quarantine {
+            quarantines
+                .held_by
+                .insert(0, (other.clone(), notes.clone()));
+        }
+        quarantines
+            .logged_again
+            .insert(1, (other.clone(), holder.clone()));
+        quarantines.cleared.insert(other.clone());
+        quarantines.cleared.insert(elsewhere.clone());
+        drop(quarantines);
+        for at in [&notes, &elsewhere] {
+            errors
+                .1
+                .lock()
+                .unwrap()
+                .insert(("block:a".into(), at.clone()));
+        }
+        assert_eq!(errors.a_lifted_copy_quarantine(1), known, "{case}");
     }
     let [a, c, d] = ["a", "c", "d"].map(EntityUri::block);
     let errors = Errors::default();
