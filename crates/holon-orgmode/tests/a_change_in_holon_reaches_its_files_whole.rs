@@ -1319,6 +1319,17 @@ fn one_move() -> Vec<Step> {
     }]
 }
 
+/// Holon adds lines to Other while a read fails and its only edit, a
+/// deletion, is skipped: the added lines still reach Other's file.
+fn lines_added_before_a_skipped_deletion() -> Vec<Step> {
+    vec![Step::Holon {
+        before: 120,
+        edits: vec![Edit::Delete { line: 0 }],
+        split: true,
+        fault: Some((0, ReadFault::Fails)),
+    }]
+}
+
 /// Holon moves a line while the user deletes lines of the same file: the
 /// move stays (#2050).
 fn a_move_while_the_user_deletes_lines() -> Vec<Step> {
@@ -1461,9 +1472,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
             && cycle.to_string().contains(SUBTREE_TWICE),
         "a parent cycle after one move is a failure, not a race: {cycle}"
     );
-    runtime
-        .block_on(run(&one_move(), &errors))
-        .unwrap_or_else(|e| panic!("{e}"));
+    for steps in [one_move(), lines_added_before_a_skipped_deletion()] {
+        runtime
+            .block_on(run(&steps, &errors))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
     known_red(
         "#2050",
         MOVED_BACK,
