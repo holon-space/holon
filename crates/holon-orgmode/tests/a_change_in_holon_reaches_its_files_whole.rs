@@ -2055,10 +2055,10 @@ fn an_orphan_is_flagged() {
     }
 }
 
-/// The rig self-test of both feed checks on a block that is changed and then
-/// deleted: the feed gets every row, the Deleted row too, in commit order.
-#[test]
-fn the_feed_checks_see_deleted_rows() {
+/// A block that is changed and then deleted, with its rows delivered. No
+/// `run()` case reaches this: the Delete edit refuses a block with a row since
+/// the last settle.
+fn a_changed_then_deleted_block_delivered() -> FedStore {
     let (batches, _deliveries) = futures::channel::mpsc::unbounded();
     let store = FedStore::new(World::default(), batches);
     let x = EntityUri::block("x");
@@ -2071,8 +2071,22 @@ fn the_feed_checks_see_deleted_rows() {
     store.change(&x, |_| {});
     store.change(&x, |blocks| blocks.retain(|b| b.id != x));
     store.deliver();
+    store
+}
+
+/// The rig self-test of the unsent check: the feed gets the Deleted row too.
+#[test]
+fn the_feed_misses_no_deleted_row() {
+    let store = a_changed_then_deleted_block_delivered();
     let missed = store.unfed(store.next_commit());
     assert!(missed.is_empty(), "{FEED_MISSED}: {missed:?}");
+}
+
+/// The rig self-test of the order check: the Deleted row comes after the
+/// older row of its block.
+#[test]
+fn the_feed_gets_a_deleted_row_in_order() {
+    let store = a_changed_then_deleted_block_delivered();
     let behind = store.behind.lock().unwrap().clone();
     assert!(behind.is_empty(), "{FEED_BEHIND}: {behind:?}");
 }
