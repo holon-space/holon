@@ -83,6 +83,9 @@ enum ReadFault {
     Edit(Edit),
 }
 
+/// A row of the store with its commit seq.
+type Committed = (u64, Change<StorageEntity>);
+
 /// A block store whose every change goes to the feed as one row, as the store
 /// of a session does.
 #[derive(Clone)]
@@ -90,11 +93,15 @@ struct FedStore {
     world: World,
     rows: Arc<Mutex<Vec<Block>>>,
     batches: futures::channel::mpsc::UnboundedSender<BatchWithMetadata<Change<StorageEntity>>>,
-    /// The rows the store committed and the feed has not got yet, in commit
-    /// order.
-    unsent: Arc<Mutex<Vec<Change<StorageEntity>>>>,
-    /// The newest row the feed got of each block.
-    fed: Arc<Mutex<HashMap<String, i64>>>,
+    /// The number of rows the store committed: the commit seq of the next.
+    commits: Arc<AtomicU64>,
+    /// The rows the store committed and the feed has not got yet, with their
+    /// commit seq, in commit order.
+    unsent: Arc<Mutex<Vec<Committed>>>,
+    /// The commit seqs of the rows the feed got.
+    delivered: Arc<Mutex<HashSet<u64>>>,
+    /// The commit seq of the newest row the feed got of each block.
+    fed: Arc<Mutex<HashMap<String, u64>>>,
     /// Rows the feed got after a newer row of the same block.
     behind: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
@@ -147,6 +154,31 @@ fn groups(blocks: &[Block]) -> impl Iterator<Item = Group> + '_ {
 }
 
 impl FedStore {
+    fn new(
+        world: World,
+        batches: futures::channel::mpsc::UnboundedSender<BatchWithMetadata<Change<StorageEntity>>>,
+    ) -> Self {
+        FedStore {
+            world,
+            rows: Arc::default(),
+            batches,
+            commits: Arc::default(),
+            unsent: Arc::default(),
+            delivered: Arc::default(),
+            fed: Arc::default(),
+            behind: Arc::default(),
+            sent: Arc::default(),
+            had: Arc::default(),
+            fault: Arc::default(),
+            touched: Arc::default(),
+            gone: Arc::default(),
+            under_way: Arc::default(),
+            turn: Arc::default(),
+            moves: Arc::default(),
+            moved: Arc::default(),
+        }
+    }
+
     /// Change the store and queue the row of the block `id` for the feed, in
     /// the order of the store's commits. A block that is in the store neither
     /// before nor after the change gives no row.
@@ -168,7 +200,21 @@ impl FedStore {
                 origin: origin(),
             },
         };
-        self.unsent.lock().unwrap().push(row);
+        let seq = self.commits.fetch_add(1, Ordering::SeqCst);
+        self.unsent.lock().unwrap().push((seq, row));
+    }
+
+    /// The commit seq of the next row. Read under the store lock, so every
+    /// lower seq is queued.
+    fn next_commit(&self) -> u64 {
+        let _blocks = self.world.store.lock().unwrap();
+        self.commits.load(Ordering::SeqCst)
+    }
+
+    /// The rows below the commit seq `upto` that the feed did not get.
+    fn unfed(&self, upto: u64) -> Vec<u64> {
+        let delivered = self.delivered.lock().unwrap();
+        (0..upto).filter(|seq| !delivered.contains(seq)).collect()
     }
 
     fn row(&self, block: &Block) -> StorageEntity {
@@ -198,22 +244,23 @@ impl FedStore {
             return;
         }
         let mut fed = self.fed.lock().unwrap();
-        for item in &items {
-            if let Change::Updated { id, data, .. } = item {
-                let row = data
-                    .get("row")
-                    .and_then(Value::as_i64)
-                    .expect("a row number");
-                let newest = fed.entry(id.clone()).or_insert(row);
-                if row < *newest {
-                    self.behind
-                        .lock()
-                        .unwrap()
-                        .push(format!("{id}: row {row} after row {newest}"));
-                }
-                *newest = row.max(*newest);
+        let mut delivered = self.delivered.lock().unwrap();
+        for (seq, item) in &items {
+            let id = match item {
+                Change::Updated { id, .. } | Change::Deleted { id, .. } => id,
+                other => panic!("the stand-in store makes no {other:?}"),
+            };
+            let newest = fed.entry(id.clone()).or_insert(*seq);
+            if seq < newest {
+                self.behind
+                    .lock()
+                    .unwrap()
+                    .push(format!("{id}: row {seq} after row {newest}"));
             }
+            *newest = (*seq).max(*newest);
+            delivered.insert(*seq);
         }
+        let items = items.into_iter().map(|(_, item)| item).collect();
         let seq = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
         self.batches
             .unbounded_send(BatchWithMetadata {
@@ -835,23 +882,7 @@ impl Vault {
         }
 
         let (batches, deliveries) = futures::channel::mpsc::unbounded();
-        let store = FedStore {
-            world,
-            rows: Arc::default(),
-            batches,
-            unsent: Arc::default(),
-            fed: Arc::default(),
-            behind: Arc::default(),
-            sent: Arc::default(),
-            had: Arc::default(),
-            fault: Arc::default(),
-            touched: Arc::default(),
-            gone: Arc::default(),
-            under_way: Arc::default(),
-            turn: Arc::default(),
-            moves: Arc::default(),
-            moved: Arc::default(),
-        };
+        let store = FedStore::new(world, batches);
         let blocks = store.blocks();
         store.had.lock().unwrap().extend(groups(&blocks));
         let rows = store.rows.clone();
@@ -1124,6 +1155,7 @@ fn orphans(blocks: &[Block], held: &HashSet<EntityUri>) -> Vec<String> {
 
 const ORPHAN: &str = "store blocks under a missing parent that no file holds";
 const FEED_BEHIND: &str = "RIG: the feed got a row of a block after a newer row of it";
+const FEED_MISSED: &str = "RIG: the feed did not get rows the store committed";
 
 async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
@@ -1175,26 +1207,12 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                         tokio::task::yield_now().await;
                     }
                 }
-                let step_end = vault.store.rows.lock().unwrap().len() as i64;
+                let step_end = vault.store.next_commit();
                 vault.store.deliver();
-                // Rows are queued in the order of their numbers, so a row
-                // queued after this deliver has a higher number than any of the
-                // step's.
-                let left: Vec<i64> = vault
-                    .store
-                    .unsent
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|row| match row {
-                        Change::Updated { data, .. } => data.get("row").and_then(Value::as_i64),
-                        _ => None,
-                    })
-                    .filter(|row| *row < step_end)
-                    .collect();
+                let left = vault.store.unfed(step_end);
                 assert!(
                     left.is_empty(),
-                    "RIG: the step made {made} store rows and the feed did not get rows {left:?}"
+                    "{FEED_MISSED}: the step made {made} store rows, missing {left:?}"
                 );
                 if fails {
                     vault.settle().await;
@@ -2035,6 +2053,28 @@ fn an_orphan_is_flagged() {
         );
         assert!(named.len() <= 1, "{ORPHAN}: {named:?} names more than a");
     }
+}
+
+/// The rig self-test of both feed checks on a block that is changed and then
+/// deleted: the feed gets every row, the Deleted row too, in commit order.
+#[test]
+fn the_feed_checks_see_deleted_rows() {
+    let (batches, _deliveries) = futures::channel::mpsc::unbounded();
+    let store = FedStore::new(World::default(), batches);
+    let x = EntityUri::block("x");
+    store
+        .world
+        .store
+        .lock()
+        .unwrap()
+        .push(Block::new_text(x.clone(), page("Notes"), "x"));
+    store.change(&x, |_| {});
+    store.change(&x, |blocks| blocks.retain(|b| b.id != x));
+    store.deliver();
+    let missed = store.unfed(store.next_commit());
+    assert!(missed.is_empty(), "{FEED_MISSED}: {missed:?}");
+    let behind = store.behind.lock().unwrap().clone();
+    assert!(behind.is_empty(), "{FEED_BEHIND}: {behind:?}");
 }
 
 /// One case on its own rig: its errors, tracing subscriber and runtime are
