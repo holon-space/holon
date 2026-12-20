@@ -757,6 +757,8 @@ enum Step {
         waits: bool,
     },
     Settle,
+    /// The rig self-test: the case panics while it holds the errors guard.
+    PanicHoldingErrors,
 }
 
 struct Vault {
@@ -898,12 +900,12 @@ impl Vault {
             .await
             .is_err()
         {
+            let errors = self.errors.0.lock().unwrap().clone();
             panic!(
-                "the write-back does not settle: sent {:?}, applied {}, {:?}, {:#?}",
+                "the write-back does not settle: sent {:?}, applied {}, {:?}, {errors:#?}",
                 self.store.sent,
                 self.idle.writeback_feed().applied(),
                 self.idle.writeback_unsettled(),
-                self.errors.0.lock().unwrap()
             );
         }
     }
@@ -1101,6 +1103,10 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                     after_disk_deletion(&mut vault.store.moved.lock().unwrap(), line);
                 }
                 deleted.extend(line);
+            }
+            Step::PanicHoldingErrors => {
+                let _held = errors.0.lock().unwrap();
+                panic!("RIG self-test: a case panics while it holds the errors guard");
             }
             Step::Settle => {
                 vault.settle().await;
@@ -1471,8 +1477,9 @@ fn a_deleted_new_parent_overrules_no_move() {
     });
 }
 
-#[test]
-fn a_written_file_holds_only_orders_the_store_had() {
+/// One case on its own rig: its errors, tracing subscriber and runtime are
+/// made for it alone, so a case that panics cannot poison the next.
+fn on_a_fresh_rig(steps: &[Step]) -> Result<(), TestCaseError> {
     let errors = Errors::default();
     let subscriber: tracing::Dispatch = tracing_subscriber::registry().with(errors.clone()).into();
     let _here = tracing::dispatcher::set_default(&subscriber);
@@ -1485,32 +1492,41 @@ fn a_written_file_holds_only_orders_the_store_had() {
         })
         .build()
         .unwrap();
-    let cycle = runtime
-        .block_on(run(&a_line_moved_below_its_own_line(), &errors))
-        .expect_err("a parent cycle is reported");
+    runtime.block_on(run(steps, &errors))
+}
+
+#[test]
+fn a_written_file_holds_only_orders_the_store_had() {
+    let panicked = std::thread::spawn(|| on_a_fresh_rig(&[Step::PanicHoldingErrors])).join();
+    assert!(panicked.is_err(), "RIG: the self-test case did not panic");
+    let clean = std::thread::spawn(|| on_a_fresh_rig(&one_move())).join();
+    assert!(
+        matches!(clean, Ok(Ok(()))),
+        "RIG: a clean case after a case that panicked holding the errors guard fails"
+    );
+    let cycle =
+        on_a_fresh_rig(&a_line_moved_below_its_own_line()).expect_err("a parent cycle is reported");
     assert!(
         cycle.to_string().contains("the write-back reports")
             && cycle.to_string().contains(SUBTREE_TWICE),
         "a parent cycle after one move is a failure, not a race: {cycle}"
     );
     for steps in [one_move(), lines_added_before_a_skipped_deletion()] {
-        runtime
-            .block_on(run(&steps, &errors))
-            .unwrap_or_else(|e| panic!("{e}"));
+        on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("{e}"));
     }
     known_red(
         "#2050",
         MOVED_BACK,
-        runtime.block_on(run(&a_move_while_the_user_deletes_lines(), &errors)),
+        on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
     );
     known_red(
         "#2052",
         OLD_FILE_KEEPS,
-        runtime.block_on(run(&a_move_out_of_a_file_the_user_edits(), &errors)),
+        on_a_fresh_rig(&a_move_out_of_a_file_the_user_edits()),
     );
     let failed: Vec<String> = an_added_line_and_a_deleted_one()
         .iter()
-        .filter_map(|steps| Some((steps, runtime.block_on(run(steps, &errors)).err()?)))
+        .filter_map(|steps| Some((steps, on_a_fresh_rig(steps).err()?)))
         .map(|(steps, e)| format!("{steps:?}: {e}"))
         .collect();
     assert!(
@@ -1527,27 +1543,28 @@ fn a_written_file_holds_only_orders_the_store_had() {
     let known: Mutex<HashMap<&str, usize>> = Mutex::default();
     // After the first other red, the runner only shrinks it.
     let shrinking = std::sync::atomic::AtomicBool::new(false);
-    let result = runner.run(&prop::collection::vec(step(), 1..12), |steps| match runtime
-        .block_on(run(&steps, &errors))
-    {
-        Err(e) => match [("#2050", MOVED_BACK), ("#2052", OLD_FILE_KEEPS)]
-            .into_iter()
-            .find(|(_, k)| e.to_string().contains(k))
-        {
-            Some((card, _)) => {
-                eprintln!("known red of {card} in a random case: {e}\nits steps: {steps:?}");
-                if !shrinking.load(Ordering::SeqCst) {
-                    *known.lock().unwrap().entry(card).or_default() += 1;
+    let result = runner.run(
+        &prop::collection::vec(step(), 1..12),
+        |steps| match on_a_fresh_rig(&steps) {
+            Err(e) => match [("#2050", MOVED_BACK), ("#2052", OLD_FILE_KEEPS)]
+                .into_iter()
+                .find(|(_, k)| e.to_string().contains(k))
+            {
+                Some((card, _)) => {
+                    eprintln!("known red of {card} in a random case: {e}\nits steps: {steps:?}");
+                    if !shrinking.load(Ordering::SeqCst) {
+                        *known.lock().unwrap().entry(card).or_default() += 1;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            None => {
-                shrinking.store(true, Ordering::SeqCst);
-                Err(e)
-            }
+                None => {
+                    shrinking.store(true, Ordering::SeqCst);
+                    Err(e)
+                }
+            },
+            Ok(()) => Ok(()),
         },
-        Ok(()) => Ok(()),
-    });
+    );
     eprintln!(
         "known reds of random cases per card: {:?}",
         known.lock().unwrap()
