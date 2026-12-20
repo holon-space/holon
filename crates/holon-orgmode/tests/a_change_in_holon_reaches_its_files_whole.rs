@@ -1047,25 +1047,37 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 *vault.store.fault.lock().unwrap() = fault.clone();
                 let other = vault.store.index_of(&page("Other"));
                 let mut rows = Vec::new();
+                let mut made = 0;
+                let mut delivered = 0;
                 for nth in 0..*before {
-                    rows.extend(vault.store.edit(&Edit::Add {
+                    let row = vault.store.edit(&Edit::Add {
                         parent: other + nth,
                         at: vault.store.lines_of_other(),
-                    }));
+                    });
+                    made += row.len();
+                    rows.extend(row);
                 }
                 for edit in edits {
                     if fails && matches!(edit, Edit::Delete { .. } | Edit::TogglePage { .. }) {
                         continue;
                     }
-                    rows.extend(vault.store.edit(edit));
+                    let row = vault.store.edit(edit);
+                    made += row.len();
+                    rows.extend(row);
                     if *split {
+                        delivered += rows.len();
                         vault.store.deliver(std::mem::take(&mut rows));
                         tokio::task::yield_now().await;
                     }
                 }
-                if !split {
+                if !split || !rows.is_empty() {
+                    delivered += rows.len();
                     vault.store.deliver(rows);
                 }
+                assert_eq!(
+                    made, delivered,
+                    "RIG: the step made {made} store rows and delivered {delivered} to the feed"
+                );
                 if fails {
                     vault.settle().await;
                     *vault.store.fault.lock().unwrap() = None;
