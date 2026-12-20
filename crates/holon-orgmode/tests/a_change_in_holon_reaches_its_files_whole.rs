@@ -1344,7 +1344,11 @@ fn copies_kept_wrong(
     gone: &HashSet<EntityUri>,
 ) -> Vec<String> {
     let blocks = vault.store.blocks();
-    let files = vault.files();
+    let files: HashMap<EntityUri, String> = vault
+        .files()
+        .into_iter()
+        .map(|(page, path)| (page, std::fs::read_to_string(path).unwrap()))
+        .collect();
     let mut wrong = Vec::new();
     for d in deleted.iter().filter(|d| d.copy) {
         if vault
@@ -1368,15 +1372,7 @@ fn copies_kept_wrong(
             }
             continue;
         };
-        let held = page_of(&blocks, &d.line)
-            .and_then(|page| files.get(&page))
-            .map(|path| std::fs::read_to_string(path).unwrap())
-            .is_some_and(|text| {
-                groups_in(&text)
-                    .iter()
-                    .any(|(parent, lines)| *parent == block.parent_id && lines.contains(&d.line))
-            });
-        if !held {
+        if !held_after_copy_deletion(&blocks, &files, &d.line) {
             wrong.push(format!(
                 "after the deletion of a copy, the file of its page lacks {} below {}",
                 d.line.id(),
@@ -1385,6 +1381,27 @@ fn copies_kept_wrong(
         }
     }
     wrong
+}
+
+/// Whether the file of its page still holds `line` after the user deleted a
+/// copy of it: a page by its own file, a line below its store parent.
+/// `files` maps each page to the text of the file that states it.
+fn held_after_copy_deletion(
+    blocks: &[Block],
+    files: &HashMap<EntityUri, String>,
+    line: &EntityUri,
+) -> bool {
+    let block = blocks.iter().find(|b| b.id == *line).unwrap();
+    if block.is_page() {
+        return files.contains_key(line);
+    }
+    page_of(blocks, line)
+        .and_then(|page| files.get(&page))
+        .is_some_and(|text| {
+            groups_in(text)
+                .iter()
+                .any(|(parent, lines)| *parent == block.parent_id && lines.contains(line))
+        })
 }
 
 /// The user's deletion of a line overrules a move of that line only. A disk
@@ -1901,6 +1918,63 @@ fn a_deleted_owner_line_is_no_copy() {
     {
         check(owner, here, elsewhere).unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// A deleted copy is held by the file of its page: a line below its store
+/// parent there, a page by the file that states it. A fixed-case test, not a
+/// PBT: the predicate is pure and these 4 shapes are its whole input space;
+/// the orders PBT drives it with random vaults.
+#[test]
+fn a_deleted_copy_stays_in_the_file_of_its_page() {
+    let notes = page("Notes");
+    let (b, c) = (EntityUri::block("b"), EntityUri::block("c"));
+    let mut notes_block = Block::new_text(notes.clone(), EntityUri::no_parent(), notes.id());
+    notes_block.set_page(true);
+    let b_block = Block::new_text(b.clone(), notes.clone(), "b");
+    let notes_with_b = "#+ID: notes-page\n* b\n:ID: b\n";
+    let notes_with_c = format!("{notes_with_b}** c\n:ID: c\n");
+    let mut wrong = Vec::new();
+    for (case, c_is_page, texts, held) in [
+        (
+            "line held",
+            false,
+            vec![(&notes, notes_with_c.clone())],
+            true,
+        ),
+        (
+            "line lacking",
+            false,
+            vec![(&notes, notes_with_b.to_string())],
+            false,
+        ),
+        (
+            "page with its file",
+            true,
+            vec![
+                (&notes, notes_with_b.to_string()),
+                (&c, "#+ID: c\n".to_string()),
+            ],
+            true,
+        ),
+        (
+            "page without its file",
+            true,
+            vec![(&notes, notes_with_b.to_string())],
+            false,
+        ),
+    ] {
+        let mut c_block = Block::new_text(c.clone(), b.clone(), "c");
+        c_block.set_page(c_is_page);
+        let blocks = [notes_block.clone(), b_block.clone(), c_block];
+        let files = texts.into_iter().map(|(p, t)| (p.clone(), t)).collect();
+        if held_after_copy_deletion(&blocks, &files, &c) != held {
+            wrong.push(case);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a deleted copy of c is held, or lacks, against its case: {wrong:?}"
+    );
 }
 
 /// Holon moves a line below a line the user deletes in the other file: the
