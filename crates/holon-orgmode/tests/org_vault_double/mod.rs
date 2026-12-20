@@ -519,7 +519,7 @@ impl holon_filesystem::WritebackDisclosure for Disclosures {
     fn undone_deletion_resolved(&self, _: &holon_api::EntityUri) {}
     fn deletion_ended_by_edit(&self, _: &holon_api::EntityUri, _: &std::path::Path) {}
     fn deleted_block_changed_in_holon(&self, block_id: &holon_api::EntityUri, _: &std::path::Path) {
-        self.0.lock().unwrap().push(format!("overruled {block_id}"));
+        self.0.lock().unwrap().push(format!("put back {block_id}"));
     }
     fn companion_page_id_overruled(
         &self,

@@ -2551,10 +2551,10 @@ fn edited(disk: &str, i: usize, edit: &OutsideEdit) -> (Expect, String) {
     (expect, format!("{head}{}", chunks.concat()))
 }
 
-/// Holon changed `block` from `was`, the text on disk, and a condition says
-/// that this change overruled the file. The harness wires no text merger, so
-/// two changes of one text are a conflict here.
-fn holon_change_stands(v: &Vault, block: &Block, was: &str) -> bool {
+/// Holon changed `block` from `was`, the text on disk, and the `notice` for
+/// `block` says so. The harness wires no text merger, so two changes of one
+/// text are a conflict here.
+fn holon_change_stands(v: &Vault, block: &Block, was: &str, notice: &str) -> bool {
     let by_holon = ["edit ", "peer "]
         .iter()
         .any(|p| block.content.starts_with(p));
@@ -2562,18 +2562,18 @@ fn holon_change_stands(v: &Vault, block: &Block, was: &str) -> bool {
         && block.content != was
         && v.disclosures
             .calls()
-            .contains(&format!("overruled {}", block.id))
+            .contains(&format!("{notice} {}", block.id))
 }
 
 fn holds(v: &Vault, expect: &Expect) -> Result<(), String> {
     let children = doc_children(v);
     let ok = match expect {
-        Expect::Content { id, text, was } => children
-            .iter()
-            .any(|b| b.id == *id && (b.content == *text || holon_change_stands(v, b, was))),
+        Expect::Content { id, text, was } => children.iter().any(|b| {
+            b.id == *id && (b.content == *text || holon_change_stands(v, b, was, "overruled"))
+        }),
         Expect::Exists { text } => children.iter().any(|b| b.content == *text),
         Expect::Gone { id, was } => match v.store.lock().unwrap().get(id) {
-            Some(b) => holon_change_stands(v, b, was),
+            Some(b) => holon_change_stands(v, b, was, "put back"),
             None => true,
         },
         Expect::After { id, prev } => {
@@ -7969,7 +7969,7 @@ async fn delete_beside_a_change(
         (true, Some(text), [])
             if text == CHANGE
                 && disk.contains(&format!("* {CHANGE}\n"))
-                && notices == [format!("overruled {id}")] =>
+                && notices == [format!("put back {id}")] =>
         {
             Ok(())
         }
