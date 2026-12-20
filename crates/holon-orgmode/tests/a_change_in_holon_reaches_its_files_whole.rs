@@ -122,6 +122,8 @@ struct FedStore {
     moves: Arc<AtomicUsize>,
     /// The model: the last move Holon made of each block.
     moved: Arc<Mutex<HashMap<EntityUri, Moved>>>,
+    /// A block the store loses at the next place, before it places anything.
+    lost_at_place: Arc<Mutex<Option<EntityUri>>>,
 }
 
 /// One move of Holon: where the block stood, and where Holon put it.
@@ -176,6 +178,7 @@ impl FedStore {
             turn: Arc::default(),
             moves: Arc::default(),
             moved: Arc::default(),
+            lost_at_place: Arc::default(),
         }
     }
 
@@ -481,6 +484,11 @@ impl BlockOrdering for FedStore {
         parent: &EntityUri,
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        let lost = self.lost_at_place.lock().unwrap().take();
+        if let Some(lost) = lost {
+            self.change(&lost, |blocks| blocks.retain(|b| b.id != lost));
+            self.deliver();
+        }
         let mut found = true;
         self.change(id, |blocks| {
             let Some(slot) = blocks.iter().position(|b| b.id == *id) else {
@@ -2094,6 +2102,10 @@ fn the_feed_gets_a_deleted_row_in_order() {
 /// One case on its own rig: its errors, tracing subscriber and runtime are
 /// made for it alone, so a case that panics cannot poison the next.
 fn on_a_fresh_rig(steps: &[Step]) -> Result<(), TestCaseError> {
+    on_a_fresh_rig_running(|errors| async move { run(steps, &errors).await })
+}
+
+fn on_a_fresh_rig_running<F: std::future::Future>(body: impl FnOnce(Errors) -> F) -> F::Output {
     let errors = Errors::default();
     let subscriber: tracing::Dispatch = tracing_subscriber::registry().with(errors.clone()).into();
     let _here = tracing::dispatcher::set_default(&subscriber);
@@ -2106,7 +2118,56 @@ fn on_a_fresh_rig(steps: &[Step]) -> Result<(), TestCaseError> {
         })
         .build()
         .unwrap();
-    runtime.block_on(run(steps, &errors))
+    runtime.block_on(body(errors))
+}
+
+const PLACE_GONE: &str = "RIG: the place of a block the store lost is not reported";
+
+/// The rig self-test of the place of a block that the store loses between the
+/// read of its siblings and its place. No `run()` case reaches it: no rig
+/// ingest creates a block, so no siblings are read before the place loop.
+#[test]
+fn the_place_of_a_lost_block_is_reported() {
+    let reports = on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        let x = EntityUri::block("x");
+        vault
+            .store
+            .world
+            .store
+            .lock()
+            .unwrap()
+            .push(Block::new_text(x.clone(), page("Notes"), "x"));
+        *vault.store.lost_at_place.lock().unwrap() = Some(EntityUri::block("d"));
+        let path = vault.root.path().canonicalize().unwrap().join("Notes.org");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        let first = text.find("\n* ").unwrap() + 1;
+        text.insert_str(first, "* x\n:PROPERTIES:\n:ID: x\n:END:\n");
+        std::fs::write(&path, text).unwrap();
+        let seq = vault.saves.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        vault
+            .saves
+            .tx
+            .send(FileChange {
+                path,
+                kind: FileChangeKind::Modify,
+                seq,
+            })
+            .unwrap();
+        vault.settle().await;
+        vault
+            .shutdown
+            .shutdown(Duration::from_secs(10))
+            .await
+            .unwrap();
+        errors.0.lock().unwrap().clone()
+    });
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.contains("place: block block:d not found")),
+        "{PLACE_GONE}: {reports:?}"
+    );
 }
 
 #[test]
