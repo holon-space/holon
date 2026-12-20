@@ -98,6 +98,8 @@ struct FedStore {
     /// The blocks Holon changed since the last settle, with everything above
     /// them.
     touched: Arc<Mutex<HashSet<EntityUri>>>,
+    /// The blocks Holon deleted since the last settle.
+    gone: Arc<Mutex<HashSet<EntityUri>>>,
     /// The blocks whose rows the feed may not have delivered.
     under_way: Arc<Mutex<HashSet<EntityUri>>>,
     /// Held while one edit reads the store and changes it.
@@ -299,6 +301,7 @@ impl FedStore {
                 }
                 self.touch(&blocks, &gone.parent_id);
                 self.moved.lock().unwrap().remove(&gone.id);
+                self.gone.lock().unwrap().insert(gone.id.clone());
                 vec![self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id))]
             }
             Edit::TogglePage { block } => {
@@ -804,6 +807,7 @@ impl Vault {
             had: Arc::default(),
             fault: Arc::default(),
             touched: Arc::default(),
+            gone: Arc::default(),
             under_way: Arc::default(),
             turn: Arc::default(),
             moves: Arc::default(),
@@ -942,11 +946,12 @@ impl Vault {
         found
     }
 
-    /// Delete one line without lines below it from its file. Gives the line.
-    async fn delete_on_disk(&self, nth: usize) -> Option<EntityUri> {
+    /// Delete one line without lines below it from its file.
+    async fn delete_on_disk(&self, nth: usize) -> Option<Deletion> {
         let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
-        for path in self.files().into_values() {
-            let text = std::fs::read_to_string(&path).ok()?;
+        let files = self.files();
+        for path in files.values() {
+            let text = std::fs::read_to_string(path).ok()?;
             let leaves = groups_in(&text)
                 .into_iter()
                 .skip(1)
@@ -971,13 +976,27 @@ impl Vault {
                 .await
                 .unwrap();
             if matches!(saved, WriteBack::Written) {
+                let file_page = files
+                    .iter()
+                    .find(|(_, p)| **p == path)
+                    .map(|(page, _)| page);
+                let copy = self
+                    .errors
+                    .is_copy(&line, &path, file_page, &self.store.blocks());
+                if copy {
+                    self.errors
+                        .1
+                        .lock()
+                        .unwrap()
+                        .remove(&(line.to_string(), path.clone()));
+                }
                 let seq = self.saves.seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = self.saves.tx.send(FileChange {
-                    path,
+                    path: path.clone(),
                     kind: FileChangeKind::Modify,
                     seq,
                 });
-                return Some(line);
+                return Some(Deletion { line, path, copy });
             }
         }
     }
@@ -1030,7 +1049,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
     errors.1.lock().unwrap().clear();
     let vault = Vault::boot(errors).await;
-    let mut deleted: Vec<EntityUri> = Vec::new();
+    let mut deleted: Vec<Deletion> = Vec::new();
     let mut wrong = Vec::new();
     let mut stale = Vec::new();
     let mut deaths = 0;
@@ -1098,11 +1117,11 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 if *waits {
                     vault.next_write().await;
                 }
-                let line = vault.delete_on_disk(*line).await;
-                if let Some(line) = &line {
-                    after_disk_deletion(&mut vault.store.moved.lock().unwrap(), line);
+                let deletion = vault.delete_on_disk(*line).await;
+                if let Some(d) = &deletion {
+                    after_disk_deletion(&mut vault.store.moved.lock().unwrap(), &d.line);
                 }
-                deleted.extend(line);
+                deleted.extend(deletion);
             }
             Step::PanicHoldingErrors => {
                 let _held = errors.0.lock().unwrap();
@@ -1113,13 +1132,14 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 *vault.store.fault.lock().unwrap() = None;
                 vault.store.under_way.lock().unwrap().clear();
                 let touched = std::mem::take(&mut *vault.store.touched.lock().unwrap());
-                wrong.extend(
-                    deleted
-                        .drain(..)
-                        .filter(|line| vault.store.world.block(line).is_some())
-                        .filter(|line| !touched.contains(line))
-                        .map(|line| format!("{} came back", line.id())),
-                );
+                let gone = std::mem::take(&mut *vault.store.gone.lock().unwrap());
+                wrong.extend(came_back(
+                    &deleted,
+                    |line| vault.store.world.block(line).is_some(),
+                    &touched,
+                ));
+                wrong.extend(copies_kept_wrong(&vault, &deleted, &gone));
+                deleted.clear();
                 let (files, left_behind) = vault.wrong_files();
                 wrong.extend(files);
                 stale.extend(left_behind);
@@ -1171,6 +1191,83 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// A line the user deleted on disk; `copy` when it was a reported copy of a
+/// block whose page has another file.
+#[derive(Debug, Clone)]
+struct Deletion {
+    line: EntityUri,
+    path: PathBuf,
+    copy: bool,
+}
+
+/// The deleted lines the store still holds that Holon did not change since.
+/// The deletion of a copy takes no block.
+fn came_back(
+    deleted: &[Deletion],
+    held: impl Fn(&EntityUri) -> bool,
+    touched: &HashSet<EntityUri>,
+) -> Vec<String> {
+    deleted
+        .iter()
+        .filter(|d| !d.copy)
+        .map(|d| &d.line)
+        .filter(|line| held(line) && !touched.contains(*line))
+        .map(|line| format!("{} came back", line.id()))
+        .collect()
+}
+
+/// After the user deleted a copy, the block stays below its store parent in
+/// the file of its page, unless Holon deleted it, and the copy is no longer
+/// reported.
+fn copies_kept_wrong(
+    vault: &Vault,
+    deleted: &[Deletion],
+    gone: &HashSet<EntityUri>,
+) -> Vec<String> {
+    let blocks = vault.store.blocks();
+    let files = vault.files();
+    let mut wrong = Vec::new();
+    for d in deleted.iter().filter(|d| d.copy) {
+        if vault
+            .errors
+            .1
+            .lock()
+            .unwrap()
+            .contains(&(d.line.to_string(), d.path.clone()))
+        {
+            wrong.push(format!(
+                "the deleted copy of {} is reported again",
+                d.line.id()
+            ));
+        }
+        let Some(block) = blocks.iter().find(|b| b.id == d.line) else {
+            if !gone.contains(&d.line) {
+                wrong.push(format!(
+                    "the deletion of a copy took {} from the store",
+                    d.line.id()
+                ));
+            }
+            continue;
+        };
+        let held = page_of(&blocks, &d.line)
+            .and_then(|page| files.get(&page))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .is_some_and(|text| {
+                groups_in(&text)
+                    .iter()
+                    .any(|(parent, lines)| *parent == block.parent_id && lines.contains(&d.line))
+            });
+        if !held {
+            wrong.push(format!(
+                "after the deletion of a copy, the file of its page lacks {} below {}",
+                d.line.id(),
+                block.parent_id.id()
+            ));
+        }
+    }
+    wrong
+}
+
 /// The user's deletion of a line overrules a move of that line only. A disk
 /// deletion takes no line below it, and the user moves no line on disk.
 fn after_disk_deletion(moved: &mut HashMap<EntityUri, Moved>, line: &EntityUri) {
@@ -1219,16 +1316,28 @@ struct Errors(
 );
 
 impl Errors {
+    /// The line `id` of the file `path` of `file_page` is a reported copy:
+    /// `blocks` put the block in the file of another page.
+    fn is_copy(
+        &self,
+        id: &EntityUri,
+        path: &Path,
+        file_page: Option<&EntityUri>,
+        blocks: &[Block],
+    ) -> bool {
+        self.1
+            .lock()
+            .unwrap()
+            .contains(&(id.to_string(), path.to_path_buf()))
+            && page_of(blocks, id).is_some_and(|p| Some(&p) != file_page)
+    }
+
     /// What `text` of `path` states without the copies reported for it that
     /// `blocks` put in another file.
     fn without_copies(&self, path: &Path, text: &str, blocks: &[Block]) -> Vec<Group> {
-        let copies = self.1.lock().unwrap();
         let groups = groups_in(text);
         let file_page = groups.first().map(|g| g.0.clone());
-        let copy = |id: &EntityUri| {
-            copies.contains(&(id.to_string(), path.to_path_buf()))
-                && page_of(blocks, id).is_some_and(|p| Some(p) != file_page)
-        };
+        let copy = |id: &EntityUri| self.is_copy(id, path, file_page.as_ref(), blocks);
         groups
             .into_iter()
             .filter(|(parent, _)| !copy(parent))
@@ -1344,6 +1453,33 @@ fn one_move() -> Vec<Step> {
         split: false,
         fault: None,
     }]
+}
+
+/// Holon moves a line into Other while the user deletes a line of its old
+/// file: that file keeps a copy of the moved line, and the user deletes the
+/// copy. The line stays in Other.
+fn a_deleted_copy_of_a_moved_line() -> Vec<Step> {
+    vec![
+        Step::Holon {
+            before: 0,
+            edits: vec![Edit::Move {
+                block: 1,
+                to: 11,
+                at: 0,
+            }],
+            split: false,
+            fault: Some((0, ReadFault::Edit(Edit::TogglePage { block: 3 }))),
+        },
+        Step::Disk {
+            line: 2,
+            waits: false,
+        },
+        Step::Settle,
+        Step::Disk {
+            line: 1,
+            waits: false,
+        },
+    ]
 }
 
 /// Holon adds lines to Other while a read fails and its only edit, a
@@ -1477,6 +1613,62 @@ fn a_deleted_new_parent_overrules_no_move() {
     });
 }
 
+/// The near miss of a deleted copy: a deleted line of the file of its own
+/// page comes back named, even when a copy of it was reported for that file.
+/// Only a reported copy in the file of another page takes no block.
+#[test]
+fn a_deleted_owner_line_is_no_copy() {
+    fn check(owner: bool, here: bool, elsewhere: bool) -> Result<(), TestCaseError> {
+        let line = EntityUri::block("b");
+        let mut blocks: Vec<Block> = [page("Notes"), page("Other")]
+            .into_iter()
+            .map(|p| {
+                let mut b = Block::new_text(p.clone(), EntityUri::no_parent(), p.id());
+                b.set_page(true);
+                b
+            })
+            .collect();
+        blocks.push(Block::new_text(line.clone(), page("Other"), "b"));
+        let (path, file_page, other) = if owner {
+            ("Other.org", page("Other"), "Notes.org")
+        } else {
+            ("Notes.org", page("Notes"), "Other.org")
+        };
+        let errors = Errors::default();
+        for (reported, at) in [(here, path), (elsewhere, other)] {
+            if reported {
+                errors
+                    .1
+                    .lock()
+                    .unwrap()
+                    .insert((line.to_string(), PathBuf::from(at)));
+            }
+        }
+        let path = PathBuf::from(path);
+        let copy = errors.is_copy(&line, &path, Some(&file_page), &blocks);
+        let named = came_back(&[Deletion { line, path, copy }], |_| true, &HashSet::new());
+        let counts = owner || !here;
+        prop_assert_eq!(
+            named == ["b came back"],
+            counts,
+            "came back: {:?} for a deletion in the {} file, copy reported here {}, elsewhere {}",
+            named,
+            if owner { "owner" } else { "other" },
+            here,
+            elsewhere
+        );
+        Ok(())
+    }
+    // All 8 inputs, the near miss (owner, here) first: no random draw adds one.
+    for (owner, here, elsewhere) in [true, false]
+        .into_iter()
+        .flat_map(|o| [true, false].map(|h| (o, h)))
+        .flat_map(|(o, h)| [false, true].map(|e| (o, h, e)))
+    {
+        check(owner, here, elsewhere).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 /// One case on its own rig: its errors, tracing subscriber and runtime are
 /// made for it alone, so a case that panics cannot poison the next.
 fn on_a_fresh_rig(steps: &[Step]) -> Result<(), TestCaseError> {
@@ -1511,7 +1703,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
             && cycle.to_string().contains(SUBTREE_TWICE),
         "a parent cycle after one move is a failure, not a race: {cycle}"
     );
-    for steps in [one_move(), lines_added_before_a_skipped_deletion()] {
+    for steps in [
+        one_move(),
+        lines_added_before_a_skipped_deletion(),
+        a_deleted_copy_of_a_moved_line(),
+    ] {
         on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("{e}"));
     }
     known_red(
