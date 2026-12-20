@@ -499,11 +499,14 @@ the page waits and gets no second file. One exception: the refused file declares
 another page, and the page that its row records is not shared. Then that page has
 no file, and a file without an id can get it.
 
-**No file takes away a text that only Holon has.** Two reads can do that: a file
-other than the recorded one becomes the page's text, or a file lost a block that
-was edited in Holon since the file's Base. Holon then writes the page as it has
-it to a conflict copy first, with a notice. The store changes only when the copy
-is on disk. If that write fails, the file waits and the notice names the write.
+**No file takes away a text that only Holon has.** Two reads can do that. When a
+file other than the recorded one becomes the page's text, Holon writes the page
+as it has it to a conflict copy first, with a notice. The store changes only when
+the copy is on disk. If that write fails, the file waits and the notice names the
+write. When a file lost a block that was changed in Holon since the file's Base,
+the block and its ancestors stay, the write-back puts them back in the file, and
+a notice names the block. No conflict copy is made. A second delete without a
+new change in Holon stands.
 
 **Pages nest only under pages. A `:Page:`-tagged heading under a non-page
 (plain) heading is refused at ingest** — a non-page ancestor contributes no
