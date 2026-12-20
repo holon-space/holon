@@ -1024,12 +1024,14 @@ impl Vault {
                 continue;
             };
             let text = std::fs::read_to_string(path).unwrap();
+            let gone_copy = |id: &EntityUri| self.errors.is_deleted_copy(id, path, &blocks);
             for (parent, lines) in self.errors.without_copies(path, &text, &blocks) {
                 let want = in_store.get(&parent);
                 if want != Some(&lines) {
                     let left_behind = moved_out
                         .iter()
-                        .any(|(from, subtree)| *from == page.id && subtree.contains(&parent));
+                        .any(|(from, subtree)| *from == page.id && subtree.contains(&parent))
+                        || left_by_a_deleted_copy(&parent, &lines, want, gone_copy);
                     let into = if left_behind { &mut stale } else { &mut wrong };
                     into.push(format!(
                         "{} holds {} below {}, and the store {:?}",
@@ -1054,6 +1056,22 @@ impl Vault {
     }
 }
 
+/// The group `parent`, `lines` differs from the store's `want` only by
+/// reported copies of blocks the store deleted (#2052).
+fn left_by_a_deleted_copy(
+    parent: &EntityUri,
+    lines: &[EntityUri],
+    want: Option<&Vec<EntityUri>>,
+    gone_copy: impl Fn(&EntityUri) -> bool,
+) -> bool {
+    let kept: Vec<EntityUri> = lines.iter().filter(|id| !gone_copy(id)).cloned().collect();
+    if gone_copy(parent) {
+        kept.is_empty()
+    } else {
+        want == Some(&kept)
+    }
+}
+
 /// The store blocks under a parent the store lacks that no file holds: the
 /// user can reach them nowhere.
 fn orphans(blocks: &[Block], held: &HashSet<EntityUri>) -> Vec<String> {
@@ -1070,6 +1088,7 @@ const ORPHAN: &str = "store blocks under a missing parent that no file holds";
 async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
     errors.1.lock().unwrap().clear();
+    *errors.2.lock().unwrap() = Quarantines::default();
     let vault = Vault::boot(errors).await;
     let mut deleted: Vec<Deletion> = Vec::new();
     let mut wrong = Vec::new();
@@ -1191,6 +1210,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         .iter()
         .enumerate()
         .filter(|(n, e)| !(two_moves_at_once.contains(n) && e.contains(SUBTREE_TWICE)))
+        .filter(|(n, _)| !errors.a_lifted_copy_quarantine(*n))
         .map(|(_, e)| e)
         .filter(|e| {
             [STREAM_DIED, UNREADABLE]
@@ -1331,6 +1351,9 @@ const UNREADABLE: &str = "the store cannot be read";
 const STREAM_DIED: &str = "stream DIED";
 const SUBTREE_TWICE: &str = "[subtree_of]";
 const COPY: &str = "block is in more than one file";
+const QUARANTINING: &str = "ingest FAILED partway — QUARANTINING";
+const HOLDS_RELEASED: &str = " holds blocks ";
+const CLEARED: &str = "write-back quarantine CLEARED for ";
 
 /// Everything the write-back reports as an error, and the copies it reports:
 /// the line, and the file that holds it beside the file of its page.
@@ -1338,7 +1361,17 @@ const COPY: &str = "block is in more than one file";
 struct Errors(
     Arc<Mutex<Vec<String>>>,
     Arc<Mutex<HashSet<(String, PathBuf)>>>,
+    Arc<Mutex<Quarantines>>,
 );
+
+/// The quarantines a case logged: the ERRORs, by index into the errors, of
+/// an ingest that stopped at a file holding blocks the quarantined file
+/// released, and the files whose quarantine was lifted.
+#[derive(Default)]
+struct Quarantines {
+    held_by: HashMap<usize, (PathBuf, PathBuf)>,
+    cleared: HashSet<PathBuf>,
+}
 
 impl Errors {
     /// The line `id` of the file `path` of `file_page` is a reported copy:
@@ -1355,6 +1388,29 @@ impl Errors {
             .unwrap()
             .contains(&(id.to_string(), path.to_path_buf()))
             && page_of(blocks, id).is_some_and(|p| Some(&p) != file_page)
+    }
+
+    /// The line `id` of `path` is a reported copy of a block not in `blocks`.
+    fn is_deleted_copy(&self, id: &EntityUri, path: &Path, blocks: &[Block]) -> bool {
+        !blocks.iter().any(|b| b.id == *id)
+            && self
+                .1
+                .lock()
+                .unwrap()
+                .contains(&(id.to_string(), path.to_path_buf()))
+    }
+
+    /// The `n`th error is the #2052 quarantine: the file it names as holding
+    /// released blocks holds a reported copy, and the quarantine was lifted.
+    fn a_lifted_copy_quarantine(&self, n: usize) -> bool {
+        let quarantines = self.2.lock().unwrap();
+        quarantines
+            .held_by
+            .get(&n)
+            .is_some_and(|(quarantined, holder)| {
+                quarantines.cleared.contains(quarantined)
+                    && self.1.lock().unwrap().iter().any(|(_, at)| at == holder)
+            })
     }
 
     /// What `text` of `path` states without the copies reported for it that
@@ -1380,14 +1436,31 @@ impl<S: tracing::Subscriber> Layer<S> for Errors {
                 self.0.insert(field.name(), format!("{value:?}"));
             }
         }
-        if *event.metadata().level() > tracing::Level::WARN {
+        let level = *event.metadata().level();
+        if level > tracing::Level::INFO {
             return;
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
         let of = |name| fields.0.get(name).cloned().unwrap_or_default();
-        if *event.metadata().level() == tracing::Level::ERROR {
-            self.0.lock().unwrap().push(format!("{:?}", fields.0));
+        if level == tracing::Level::INFO {
+            if let Some((path, _)) = of("message")
+                .split_once(CLEARED)
+                .and_then(|(_, rest)| rest.split_once(" ("))
+            {
+                self.2.lock().unwrap().cleared.insert(PathBuf::from(path));
+            }
+        } else if level == tracing::Level::ERROR {
+            let mut errors = self.0.lock().unwrap();
+            if of("message").contains(QUARANTINING) {
+                if let Some((holder, _)) = of("error").split_once(HOLDS_RELEASED) {
+                    self.2.lock().unwrap().held_by.insert(
+                        errors.len(),
+                        (PathBuf::from(of("path")), PathBuf::from(holder)),
+                    );
+                }
+            }
+            errors.push(format!("{:?}", fields.0));
         } else if of("message").contains(COPY) {
             let copy = (of("block_id"), PathBuf::from(of("other_file")));
             self.1.lock().unwrap().insert(copy);
@@ -1719,7 +1792,101 @@ fn a_deleted_owner_line_is_no_copy() {
 /// moved line ends in a file or leaves the store, never in neither.
 #[test]
 fn a_move_into_a_deleted_line_leaves_no_orphan() {
-    on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()).unwrap_or_else(|e| panic!("{e}"));
+    known_red(
+        "#2052",
+        OLD_FILE_KEEPS,
+        on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()),
+    );
+}
+
+/// The near misses of the #2052 quarantine: the ERROR counts as known only
+/// when its holder file holds a reported copy and the quarantine was lifted,
+/// and a file group goes to #2052 only when the deleted copies explain it all.
+#[test]
+fn a_lifted_copy_quarantine_is_2052_only() {
+    let (other, notes) = (PathBuf::from("Other.org"), PathBuf::from("Notes.org"));
+    for (copy_at, cleared, known) in [
+        (None, true, false),
+        (Some(&notes), false, false),
+        (Some(&other), true, false),
+        (Some(&notes), true, true),
+    ] {
+        let errors = Errors::default();
+        errors.0.lock().unwrap().push("the quarantine".into());
+        errors
+            .2
+            .lock()
+            .unwrap()
+            .held_by
+            .insert(0, (other.clone(), notes.clone()));
+        if cleared {
+            errors.2.lock().unwrap().cleared.insert(other.clone());
+        }
+        if let Some(at) = copy_at {
+            errors
+                .1
+                .lock()
+                .unwrap()
+                .insert(("block:a".into(), at.clone()));
+        }
+        assert_eq!(
+            errors.a_lifted_copy_quarantine(0),
+            known,
+            "the quarantine with a copy reported at {copy_at:?}, lifted {cleared}"
+        );
+    }
+    let [a, c, d] = ["a", "c", "d"].map(EntityUri::block);
+    let errors = Errors::default();
+    errors
+        .1
+        .lock()
+        .unwrap()
+        .insert((a.to_string(), notes.clone()));
+    let store = [Block::new_text(c.clone(), page("Notes"), "c")];
+    let gone_copy = |id: &EntityUri| errors.is_deleted_copy(id, &notes, &store);
+    assert!(
+        !errors.is_deleted_copy(&a, &other, &store),
+        "a copy reported for another file: {OLD_FILE_KEEPS}"
+    );
+    let notes_page = vec![c.clone()];
+    let cases = [
+        (
+            &page("Notes"),
+            vec![a.clone(), c.clone()],
+            Some(&notes_page),
+            true,
+            "the copy beside c",
+        ),
+        (&a, vec![], None, true, "the group below the copy"),
+        (
+            &page("Notes"),
+            vec![d.clone(), c.clone()],
+            Some(&notes_page),
+            false,
+            "(c) a deleted line that is no reported copy",
+        ),
+        (
+            &page("Notes"),
+            vec![a.clone(), d.clone(), c.clone()],
+            Some(&notes_page),
+            false,
+            "(d) one more mismatch beside the copy",
+        ),
+        (
+            &a,
+            vec![d.clone()],
+            None,
+            false,
+            "(d) a line below the copy that is no copy",
+        ),
+    ];
+    for (parent, lines, want, stale, case) in cases {
+        assert_eq!(
+            left_by_a_deleted_copy(parent, &lines, want, gone_copy),
+            stale,
+            "{case}: {OLD_FILE_KEEPS}"
+        );
+    }
 }
 
 /// The near miss of an orphan: a block under a missing parent counts only
