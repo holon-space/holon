@@ -114,7 +114,7 @@ enum End {
     /// no write.
     CorrectAsRendered,
     /// The correction also changes the title of note 0.
-    CorrectAndRetitle,
+    CorrectAndRetitle(ByHand),
     /// Holon gets no event of the correction, and reads the file because the
     /// other page's note that this file holds a copy of changes.
     CorrectUnseen {
@@ -124,6 +124,25 @@ enum End {
     PutBack,
     Remove,
     Wait,
+}
+
+/// The title of note 0 in the corrected file. Holon's retitle writes into
+/// both words of "Note 0".
+#[derive(Debug, Clone, Copy)]
+enum ByHand {
+    /// Writes into a word that Holon's retitle wrote into too.
+    Appended,
+    /// Only deletes, so no word holds both edits.
+    Cut,
+}
+
+impl ByHand {
+    fn title(self) -> &'static str {
+        match self {
+            ByHand::Appended => "Note 0 by hand",
+            ByHand::Cut => "Note",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +211,8 @@ fn case(loro: bool) -> impl Strategy<Value = Case> {
         prop_oneof![
             1 => Just(End::Correct),
             1 => Just(End::CorrectAsRendered),
-            1 => Just(End::CorrectAndRetitle),
+            1 => prop_oneof![Just(ByHand::Appended), Just(ByHand::Cut)]
+                .prop_map(End::CorrectAndRetitle),
             2 => (any::<bool>(), prop_oneof![
                 Just(OfTheNote::MoveToThePage),
                 Just(OfTheNote::Delete),
@@ -343,18 +363,25 @@ fn fixed_cases(loro: bool) -> Vec<Case> {
             vec![Step::Retitle(0), Step::Restart],
             End::PutBack,
         ),
-        // The correction changes another note than Holon did, then the same.
+        // The correction changes another note than Holon did, then the same:
+        // in one word, and in none.
         case(
             Refusal::TwoPageIds,
             true,
             vec![Step::Retitle(1), Step::Restart],
-            End::CorrectAndRetitle,
+            End::CorrectAndRetitle(ByHand::Appended),
         ),
         case(
             Refusal::TwoPageIds,
             true,
             vec![Step::Retitle(0), Step::Restart],
-            End::CorrectAndRetitle,
+            End::CorrectAndRetitle(ByHand::Appended),
+        ),
+        case(
+            Refusal::TwoPageIds,
+            true,
+            vec![Step::Retitle(0), Step::Restart],
+            End::CorrectAndRetitle(ByHand::Cut),
         ),
         moved_out(Then::EditTheCopy),
         moved_out(Then::Restart),
@@ -408,7 +435,7 @@ fn fixed_cases(loro: bool) -> Vec<Case> {
             Refusal::TwoPageIds,
             true,
             vec![Step::MoveOut(2), Step::Rest, Step::MoveIn],
-            End::CorrectAndRetitle,
+            End::CorrectAndRetitle(ByHand::Appended),
         ),
         case(
             Refusal::PriorityTwice,
@@ -462,9 +489,6 @@ static DELETED_NOTES_BACK: AtomicUsize = AtomicUsize::new(0);
 static DELETES_THAT_STOOD: AtomicUsize = AtomicUsize::new(0);
 static PAGES_LEFT: AtomicUsize = AtomicUsize::new(0);
 static SECOND_FILES: AtomicUsize = AtomicUsize::new(0);
-/// Edits in Holon that the corrected file replaced, because it changed the
-/// same note.
-static HOLON_EDITS_REPLACED: AtomicUsize = AtomicUsize::new(0);
 
 struct Run {
     env: TestEnvironment,
@@ -487,6 +511,8 @@ struct Run {
     minted: usize,
     /// The refused file holds the only copy of the other page's note.
     guest_waits: bool,
+    /// The conflict copies of the page that a case made.
+    page_copies: usize,
     /// The last file change the running session did not see: its watermark
     /// starts at zero.
     booted_at: u64,
@@ -509,13 +535,24 @@ impl Run {
             minted: 0,
             guest_waits: false,
             booted_at: 0,
+            page_copies: 0,
         }
     }
 
     /// The one file that holds the page: its path in the vault and its text.
+    /// A conflict copy carries the page's id too, and is not the page's file.
     async fn page_file(&self) -> (String, String) {
-        let mut files = self.files().await;
-        files.retain(|(_, text)| text.contains(&format!("#+ID: {PAGE_ID}\n")));
+        let (copies, mut files): (Vec<_>, Vec<_>) = self
+            .files()
+            .await
+            .into_iter()
+            .filter(|(_, text)| text.contains(&format!("#+ID: {PAGE_ID}\n")))
+            .partition(|(name, _)| holon_core::conflict_copy::is_conflict_copy(name.as_ref()));
+        assert_eq!(
+            copies.len(),
+            self.page_copies,
+            "the conflict copies of the page: {copies:#?}"
+        );
         assert_eq!(files.len(), 1, "the files of the page: {files:#?}");
         files.remove(0)
     }
@@ -943,20 +980,37 @@ impl Run {
         Ok(())
     }
 
-    /// With Loro the text of the file replaces the edit made in Holon, on
-    /// every page. holon-work#1796 ends this, and this permission with it.
-    fn title_of_two_edits(&self, base: &str, by_hand: &str, in_holon: &str) -> String {
-        if self.loro {
-            HOLON_EDITS_REPLACED.fetch_add(1, Ordering::Relaxed);
-            return by_hand.to_string();
-        }
-        match TransientLoroTextMerge::default()
-            .merge_text(base, by_hand, in_holon)
-            .expect("merge two titles")
-        {
-            TextMergeOutcome::Merged(title) => title,
-            TextMergeOutcome::TooLarge => panic!("a title is small"),
-        }
+    fn notices(&self) -> String {
+        format!(
+            "{:?}",
+            self.env
+                .injector()
+                .expect("a booted app has an injector")
+                .resolve::<Arc<holon_conditions::ConditionBus>>()
+                .current()
+        )
+    }
+
+    /// `version` is in exactly one conflict copy, and a notice names it.
+    async fn check_disclosed_once(&self, version: &str) -> Result<(), TestCaseError> {
+        self.rest().await;
+        let notices = self.notices();
+        let copies: Vec<String> = self
+            .files()
+            .await
+            .into_iter()
+            .filter(|(name, text)| {
+                holon_core::conflict_copy::is_conflict_copy(name.as_ref())
+                    && text.contains(&format!("* {version}\n"))
+            })
+            .map(|(name, _)| name)
+            .collect();
+        prop_assert!(
+            matches!(copies.as_slice(), [copy] if notices.contains(copy.as_str())),
+            "{version:?} must be in one conflict copy that a notice names; the copies \
+             {copies:?}, the notices {notices}"
+        );
+        Ok(())
     }
 
     /// Each version of a note is in the page's file and the store, or in a
@@ -964,14 +1018,7 @@ impl Run {
     async fn check_versions(&self, versions: &[&String]) -> Result<(), TestCaseError> {
         let store = self.store_titles(PAGE_ID).await;
         let files = self.files().await;
-        let notices = format!(
-            "{:?}",
-            self.env
-                .injector()
-                .expect("a booted app has an injector")
-                .resolve::<Arc<holon_conditions::ConditionBus>>()
-                .current()
-        );
+        let notices = self.notices();
         for version in versions {
             let holds = |text: &str| text.contains(&format!("* {version}\n"));
             let kept = files.iter().any(|(name, text)| {
@@ -1186,9 +1233,9 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
                 }
                 run.check_converged(&["File line"], case.then).await
             }
-            End::CorrectAndRetitle => {
+            End::CorrectAndRetitle(by_hand) => {
                 let mut corrected = notes.clone();
-                corrected[0].1 = "Note 0 by hand".into();
+                corrected[0].1 = by_hand.title().into();
                 run.save(&format!("{}* File line\n", page(&corrected)))
                     .await;
                 let by_hand = &corrected[0].1;
@@ -1202,7 +1249,22 @@ fn check(case: &Case, edited: &AtomicUsize) -> Result<(), TestCaseError> {
                 let title = if in_holon == notes[0].1 {
                     by_hand.clone()
                 } else {
-                    run.title_of_two_edits(&notes[0].1, by_hand, &in_holon)
+                    match TransientLoroTextMerge::default()
+                        .merge_text(&notes[0].1, by_hand, &in_holon)
+                        .expect("merge two titles")
+                    {
+                        TextMergeOutcome::Merged(title) => {
+                            println!("[title] {by_hand:?} and {in_holon:?}: merged {title:?}");
+                            title
+                        }
+                        TextMergeOutcome::Conflict => {
+                            println!("[title] {by_hand:?} and {in_holon:?}: conflict");
+                            run.check_disclosed_once(by_hand).await?;
+                            run.page_copies = 1;
+                            in_holon
+                        }
+                        TextMergeOutcome::TooLarge => panic!("a title is small"),
+                    }
                 };
                 run.store.insert(notes[0].0.clone(), title);
                 run.check_converged(&["File line"], case.then).await
@@ -1248,14 +1310,12 @@ fn print_permitted() {
         "permitted: {} checks saw the copy of a moved-out note, {} a deleted note that is back; \
          {} deletes of a note took its copy too; \
          {} renames on the disk took the page out of the store; {} renames in Holon gave a file \
-         with two page ids a second file; {} edits in Holon were replaced by the file's edit of \
-         the same note",
+         with two page ids a second file",
         COPIES.load(Ordering::Relaxed),
         DELETED_NOTES_BACK.load(Ordering::Relaxed),
         DELETES_THAT_STOOD.load(Ordering::Relaxed),
         PAGES_LEFT.load(Ordering::Relaxed),
         SECOND_FILES.load(Ordering::Relaxed),
-        HOLON_EDITS_REPLACED.load(Ordering::Relaxed),
     );
 }
 
