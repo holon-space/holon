@@ -90,6 +90,13 @@ struct FedStore {
     world: World,
     rows: Arc<Mutex<Vec<Block>>>,
     batches: futures::channel::mpsc::UnboundedSender<BatchWithMetadata<Change<StorageEntity>>>,
+    /// The rows the store committed and the feed has not got yet, in commit
+    /// order.
+    unsent: Arc<Mutex<Vec<Change<StorageEntity>>>>,
+    /// The newest row the feed got of each block.
+    fed: Arc<Mutex<HashMap<String, i64>>>,
+    /// Rows the feed got after a newer row of the same block.
+    behind: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
     /// Every order each group had.
     had: Arc<Mutex<HashSet<Group>>>,
@@ -140,17 +147,17 @@ fn groups(blocks: &[Block]) -> impl Iterator<Item = Group> + '_ {
 }
 
 impl FedStore {
-    /// Change the store and give the row of the block `id` for the feed.
-    fn change(
-        &self,
-        id: &EntityUri,
-        change: impl FnOnce(&mut Vec<Block>),
-    ) -> Change<StorageEntity> {
+    /// Change the store and queue the row of the block `id` for the feed, in
+    /// the order of the store's commits. A block that is in the store neither
+    /// before nor after the change gives no row.
+    fn change(&self, id: &EntityUri, change: impl FnOnce(&mut Vec<Block>)) {
         let mut blocks = self.world.store.lock().unwrap();
+        let held = blocks.iter().any(|b| b.id == *id);
         change(&mut blocks);
         self.had.lock().unwrap().extend(groups(&blocks));
         self.under_way.lock().unwrap().insert(id.clone());
-        match blocks.iter().find(|b| b.id == *id) {
+        let row = match blocks.iter().find(|b| b.id == *id) {
+            None if !held => return,
             Some(block) => Change::Updated {
                 id: id.to_string(),
                 data: self.row(block),
@@ -160,7 +167,8 @@ impl FedStore {
                 id: id.to_string(),
                 origin: origin(),
             },
-        }
+        };
+        self.unsent.lock().unwrap().push(row);
     }
 
     fn row(&self, block: &Block) -> StorageEntity {
@@ -182,7 +190,30 @@ impl FedStore {
             .count()
     }
 
-    fn deliver(&self, items: Vec<Change<StorageEntity>>) {
+    /// Give the feed every queued row as one batch.
+    fn deliver(&self) {
+        let mut unsent = self.unsent.lock().unwrap();
+        let items = std::mem::take(&mut *unsent);
+        if items.is_empty() {
+            return;
+        }
+        let mut fed = self.fed.lock().unwrap();
+        for item in &items {
+            if let Change::Updated { id, data, .. } = item {
+                let row = data
+                    .get("row")
+                    .and_then(Value::as_i64)
+                    .expect("a row number");
+                let newest = fed.entry(id.clone()).or_insert(row);
+                if row < *newest {
+                    self.behind
+                        .lock()
+                        .unwrap()
+                        .push(format!("{id}: row {row} after row {newest}"));
+                }
+                *newest = row.max(*newest);
+            }
+        }
         let seq = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
         self.batches
             .unbounded_send(BatchWithMetadata {
@@ -215,9 +246,9 @@ impl FedStore {
         self.world.store.lock().unwrap().clone()
     }
 
-    /// `edit` in the store, as the rows for the feed. Empty when nothing in the
-    /// store fits it.
-    fn edit(&self, edit: &Edit) -> Vec<Change<StorageEntity>> {
+    /// `edit` in the store, its rows queued for the feed. The number of rows it
+    /// made: none when nothing in the store fits it.
+    fn edit(&self, edit: &Edit) -> usize {
         let _turn = self.turn.lock().unwrap();
         let blocks = self.blocks();
         let nth = |n: usize, fits: &dyn Fn(&Block) -> bool| {
@@ -243,11 +274,12 @@ impl FedStore {
                 self.touch(&blocks, &parent.id);
                 let id = EntityUri::block(&format!("new{}", self.rows.lock().unwrap().len()));
                 let block = Block::new_text(id.clone(), parent.id, id.id());
-                vec![self.change(&id, |blocks| place(blocks, block, *at))]
+                self.change(&id, |blocks| place(blocks, block, *at));
+                1
             }
             Edit::Move { block, to, at } => {
                 let Some(block) = nth(*block, &|b| !seeded(b)) else {
-                    return Vec::new();
+                    return 0;
                 };
                 let below = below(&blocks, &block.id);
                 // No page lives below a line.
@@ -262,17 +294,18 @@ impl FedStore {
                     .lock()
                     .unwrap()
                     .insert(id.clone(), Moved::of(&blocks, &block, &to.id));
-                vec![self.change(&id, |blocks| {
+                self.change(&id, |blocks| {
                     blocks.retain(|b| b.id != id);
                     let mut block = block;
                     block.parent_id = to.id;
                     place(blocks, block, *at);
-                })]
+                });
+                1
             }
             Edit::BelowItsChild { block } => {
                 let Some(block) = nth(*block, &|b| blocks.iter().any(|c| c.parent_id == b.id))
                 else {
-                    return Vec::new();
+                    return 0;
                 };
                 let child = blocks.iter().find(|c| c.parent_id == block.id).unwrap();
                 for moved in &blocks {
@@ -283,26 +316,28 @@ impl FedStore {
                     .lock()
                     .unwrap()
                     .insert(block.id.clone(), Moved::of(&blocks, &block, &child.id));
-                vec![self.change(&block.id, |blocks| {
+                self.change(&block.id, |blocks| {
                     let held = blocks.iter_mut().find(|b| b.id == block.id).unwrap();
                     held.parent_id = child.id.clone();
-                })]
+                });
+                1
             }
             Edit::Delete { line } => {
                 let leaf = |b: &Block| !seeded(b) && blocks.iter().all(|c| c.parent_id != b.id);
                 let Some(gone) = nth(*line, &leaf) else {
-                    return Vec::new();
+                    return 0;
                 };
                 // The stream ends on a row of a block the store no longer has,
                 // and again at once until the feed delivers the deletion: its
                 // supervisor gives up.
                 if self.under_way.lock().unwrap().contains(&gone.id) {
-                    return Vec::new();
+                    return 0;
                 }
                 self.touch(&blocks, &gone.parent_id);
                 self.moved.lock().unwrap().remove(&gone.id);
                 self.gone.lock().unwrap().insert(gone.id.clone());
-                vec![self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id))]
+                self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id));
+                1
             }
             Edit::TogglePage { block } => {
                 let fits = |b: &Block| {
@@ -311,15 +346,16 @@ impl FedStore {
                         && blocks.iter().all(|c| c.parent_id != b.id || !c.is_page())
                 };
                 let Some(toggled) = nth(*block, &fits) else {
-                    return Vec::new();
+                    return 0;
                 };
                 for moved in &blocks {
                     self.touch(&blocks, &moved.id);
                 }
-                vec![self.change(&toggled.id, |blocks| {
+                self.change(&toggled.id, |blocks| {
                     let held = blocks.iter_mut().find(|b| b.id == toggled.id).unwrap();
                     held.set_page(!toggled.is_page());
-                })]
+                });
+                1
             }
         }
     }
@@ -341,8 +377,8 @@ impl FedStore {
             None => Ok(()),
             Some(ReadFault::Fails) => Err(anyhow::anyhow!(UNREADABLE)),
             Some(ReadFault::Edit(edit)) => {
-                let rows = self.edit(&edit);
-                self.deliver(rows);
+                self.edit(&edit);
+                self.deliver();
                 Ok(())
             }
         }
@@ -399,7 +435,7 @@ impl BlockOrdering for FedStore {
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
         let mut found = true;
-        let row = self.change(id, |blocks| {
+        self.change(id, |blocks| {
             let Some(slot) = blocks.iter().position(|b| b.id == *id) else {
                 found = false;
                 return;
@@ -420,7 +456,7 @@ impl BlockOrdering for FedStore {
         if !found {
             return Err(format!("place: block {id} not found").into());
         }
-        self.deliver(vec![row]);
+        self.deliver();
         Ok(())
     }
     async fn prev_sibling(&self, id: &EntityUri) -> OrderingResult<Option<EntityUri>> {
@@ -457,17 +493,17 @@ impl BlockOrdering for FedStore {
     async fn update_in_tree(&self, params: StorageEntity) -> OrderingResult<()> {
         let id = params_id(&params);
         self.world.update_in_tree(params).await?;
-        let row = self.change(&id, |_| {});
-        self.deliver(vec![row]);
+        self.change(&id, |_| {});
+        self.deliver();
         Ok(())
     }
     async fn delete_in_tree(&self, params: StorageEntity) -> OrderingResult<()> {
         let id = params_id(&params);
-        let row = {
+        {
             let _turn = self.turn.lock().unwrap();
-            self.change(&id, |blocks| blocks.retain(|b| b.id != id))
-        };
-        self.deliver(vec![row]);
+            self.change(&id, |blocks| blocks.retain(|b| b.id != id));
+        }
+        self.deliver();
         Ok(())
     }
 }
@@ -533,14 +569,14 @@ impl DocumentManager for FedStore {
         self.world.get_by_id(id).await
     }
     async fn update_metadata(&self, doc: &Block) -> anyhow::Result<()> {
-        let row = self.change(&doc.id, |blocks| {
+        self.change(&doc.id, |blocks| {
             let held = blocks
                 .iter_mut()
                 .find(|b| b.id == doc.id)
                 .expect("the page");
             *held = doc.clone();
         });
-        self.deliver(vec![row]);
+        self.deliver();
         Ok(())
     }
 }
@@ -803,6 +839,9 @@ impl Vault {
             world,
             rows: Arc::default(),
             batches,
+            unsent: Arc::default(),
+            fed: Arc::default(),
+            behind: Arc::default(),
             sent: Arc::default(),
             had: Arc::default(),
             fault: Arc::default(),
@@ -1084,6 +1123,7 @@ fn orphans(blocks: &[Block], held: &HashSet<EntityUri>) -> Vec<String> {
 }
 
 const ORPHAN: &str = "store blocks under a missing parent that no file holds";
+const FEED_BEHIND: &str = "RIG: the feed got a row of a block after a newer row of it";
 
 async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
@@ -1118,37 +1158,43 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 }
                 *vault.store.fault.lock().unwrap() = fault.clone();
                 let other = vault.store.index_of(&page("Other"));
-                let mut rows = Vec::new();
                 let mut made = 0;
-                let mut delivered = 0;
                 for nth in 0..*before {
-                    let row = vault.store.edit(&Edit::Add {
+                    made += vault.store.edit(&Edit::Add {
                         parent: other + nth,
                         at: vault.store.lines_of_other(),
                     });
-                    made += row.len();
-                    rows.extend(row);
                 }
                 for edit in edits {
                     if fails && matches!(edit, Edit::Delete { .. } | Edit::TogglePage { .. }) {
                         continue;
                     }
-                    let row = vault.store.edit(edit);
-                    made += row.len();
-                    rows.extend(row);
+                    made += vault.store.edit(edit);
                     if *split {
-                        delivered += rows.len();
-                        vault.store.deliver(std::mem::take(&mut rows));
+                        vault.store.deliver();
                         tokio::task::yield_now().await;
                     }
                 }
-                if !split || !rows.is_empty() {
-                    delivered += rows.len();
-                    vault.store.deliver(rows);
-                }
-                assert_eq!(
-                    made, delivered,
-                    "RIG: the step made {made} store rows and delivered {delivered} to the feed"
+                let step_end = vault.store.rows.lock().unwrap().len() as i64;
+                vault.store.deliver();
+                // Rows are queued in the order of their numbers, so a row
+                // queued after this deliver has a higher number than any of the
+                // step's.
+                let left: Vec<i64> = vault
+                    .store
+                    .unsent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|row| match row {
+                        Change::Updated { data, .. } => data.get("row").and_then(Value::as_i64),
+                        _ => None,
+                    })
+                    .filter(|row| *row < step_end)
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "RIG: the step made {made} store rows and the feed did not get rows {left:?}"
                 );
                 if fails {
                     vault.settle().await;
@@ -1193,6 +1239,8 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 since_rest = reports;
             }
         }
+        let behind = std::mem::take(&mut *vault.store.behind.lock().unwrap());
+        prop_assert!(behind.is_empty(), "{FEED_BEHIND}: {behind:?}");
     }
     let invented = vault.fs.invented.lock().unwrap().clone();
     let (back, elsewhere) = lost_moves(&vault.store.moved.lock().unwrap(), &vault.store.blocks());
@@ -1628,6 +1676,31 @@ fn lines_added_before_a_skipped_deletion() -> Vec<Step> {
     }]
 }
 
+/// A read moves a line Holon added in the same step, before the feed has the
+/// line: the feed gets the add before the move, and the file holds the line
+/// where the move put it.
+fn a_move_of_a_line_the_feed_does_not_have_yet() -> Vec<Step> {
+    vec![
+        Step::Disk {
+            line: 0,
+            waits: false,
+        },
+        Step::Holon {
+            before: 120,
+            edits: vec![Edit::Add { parent: 0, at: 0 }],
+            split: false,
+            fault: Some((
+                0,
+                ReadFault::Edit(Edit::Move {
+                    block: 6,
+                    to: 0,
+                    at: 0,
+                }),
+            )),
+        },
+    ]
+}
+
 /// Holon moves a line while the user deletes lines of the same file: the
 /// move stays (#2050).
 fn a_move_while_the_user_deletes_lines() -> Vec<Step> {
@@ -2002,6 +2075,7 @@ fn a_written_file_holds_only_orders_the_store_had() {
         one_move(),
         lines_added_before_a_skipped_deletion(),
         a_deleted_copy_of_a_moved_line(),
+        a_move_of_a_line_the_feed_does_not_have_yet(),
     ] {
         on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("{e}"));
     }
