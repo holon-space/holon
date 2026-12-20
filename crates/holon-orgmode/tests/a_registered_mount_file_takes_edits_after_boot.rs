@@ -7961,15 +7961,18 @@ async fn delete_beside_a_change(
         .filter(|path| holon_core::conflict_copy::is_conflict_copy(path))
         .collect();
     let mut notices = run.v.disclosures.calls().split_off(calls);
-    // Each read of a file that succeeds is reported too, and a write that
-    // succeeds clears the mount's conditions.
+    // Each read of a file that succeeds is reported too.
     notices.retain(|notice| !notice.starts_with("recovered "));
+    // The put-back is a write, and a landed write of a mount clears its refused
+    // exchange.
+    let put_back = [format!("put back {id}")]
+        .into_iter()
+        .chain(kind.map(|_| format!("cleared {} mount-swap-refused", run.v.path.display())))
+        .collect::<Vec<_>>();
     match (changed, stored, copies.as_slice()) {
         (false, None, []) if notices.is_empty() => Ok(()),
         (true, Some(text), [])
-            if text == CHANGE
-                && disk.contains(&format!("* {CHANGE}\n"))
-                && notices == [format!("put back {id}")] =>
+            if text == CHANGE && disk.contains(&format!("* {CHANGE}\n")) && notices == put_back =>
         {
             Ok(())
         }
