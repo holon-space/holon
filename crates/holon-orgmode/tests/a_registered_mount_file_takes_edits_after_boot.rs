@@ -8088,8 +8088,8 @@ async fn save_over_an_unwritten_edit(
     )
     .await?;
     let disk = |r: &Run| std::fs::read_to_string(&r.v.path).map_err(|e| format!("read: {e}"));
-    let show = |r: &Run, step: &str| {
-        let base = base_on_disk(r)?;
+    let show = |r: &Run, step: &str, others: &[&str]| {
+        let base = base_on_disk(r, others)?;
         let store: Vec<String> = doc_children(&r.v).into_iter().map(|b| b.content).collect();
         println!(
             "{why:?} restarts={restarts} {save:?} | {step} | Base {:?} | file {:?} | store {store:?}",
@@ -8098,7 +8098,7 @@ async fn save_over_an_unwritten_edit(
         );
         Ok::<_, String>(base)
     };
-    let first = show(&r, "shared")?;
+    let first = show(&r, "shared", &[])?;
     match why {
         Unwritten::Refused => r.holon_refused(0, &Edit::Content { pick: 0 }).await?,
         Unwritten::Held => {
@@ -8122,18 +8122,24 @@ async fn save_over_an_unwritten_edit(
             r.apply(0, &Edit::Content { pick: 0 }).await?;
         }
     }
-    if show(&r, "Holon's edit")? != first {
+    if show(&r, "Holon's edit", &[])? != first {
         return Err("the Base is not the last text that Holon and the file agreed on".into());
     }
     let saved = shared_page_file().replace("* Headline 0\n", &format!("* {save}\n"));
     std::fs::write(&r.v.path, &saved).map_err(|e| format!("write: {e}"))?;
-    show(&r, "the user's save")?;
+    show(&r, "the user's save", &[])?;
     let calls = r.v.disclosures.calls().len();
     match restarts {
         true => r.restart(false).await?,
         false => r.watch().await?,
     }
-    show(&r, "the save is read")?;
+    // A boot gives the page of the pasted block, which the store holds, its own
+    // file.
+    let others: &[&str] = match (why, restarts) {
+        (Unwritten::Held, true) => &["Other.org"],
+        _ => &[],
+    };
+    show(&r, "the save is read", others)?;
     let copies = conflict_copies_of(&r)?;
     let told = r.v.disclosures.calls();
     println!(
@@ -8167,24 +8173,48 @@ fn headlines_of(text: &str) -> Vec<&str> {
     text.lines().filter_map(|l| l.strip_prefix("* ")).collect()
 }
 
-/// The one Base that Holon keeps for the vault's one file.
-fn base_on_disk(r: &Run) -> Result<String, String> {
-    let dir =
-        r.v.path
-            .parent()
-            .expect("the vault root")
-            .join(".holon/bases");
-    let mut bases = Vec::new();
+/// The Base of the shared file. The Bases are exactly those of the shared file
+/// and of the vault files `others`.
+fn base_on_disk(r: &Run, others: &[&str]) -> Result<String, String> {
+    let root = r.v.path.parent().expect("the vault root");
+    let dir = root.join(".holon/bases");
+    let name_of = |rel: &str| {
+        holon_filesystem::base_sidecar::BaseSidecars::hash(&EntityUri::file(rel).to_string())
+    };
+    let shared = name_of(
+        &r.v.path
+            .strip_prefix(root)
+            .expect("the shared file is in the vault")
+            .to_string_lossy(),
+    );
+    let expected: BTreeSet<String> = others
+        .iter()
+        .map(|rel| name_of(rel))
+        .chain([shared.clone()])
+        .collect();
+    let mut bases = BTreeMap::new();
     for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
         if !is_intent(&path) {
-            bases.push(std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?);
+            let name = path
+                .file_name()
+                .expect("a Base has a name")
+                .to_string_lossy()
+                .to_string();
+            bases.insert(
+                name,
+                std::fs::read_to_string(&path).map_err(|e| format!("read: {e}"))?,
+            );
         }
     }
-    match bases.len() {
-        1 => Ok(bases.remove(0)),
-        n => Err(format!("{n} Bases for one file")),
+    if bases.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        return Err(format!(
+            "the Bases are {bases:?}, not those of the shared file {shared} and of {others:?}"
+        ));
     }
+    Ok(bases
+        .remove(&shared)
+        .expect("the shared file's Base is expected"))
 }
 
 fn conflict_copies_of(r: &Run) -> Result<Vec<String>, String> {
