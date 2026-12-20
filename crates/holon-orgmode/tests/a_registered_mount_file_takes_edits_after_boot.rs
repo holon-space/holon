@@ -7880,9 +7880,10 @@ fn a_refused_kept_copy_keeps_each_save_of_the_user() {
 }
 
 /// A block changes in Holon, and before the file has the change the user
-/// deletes the block in the file. The deletion is of the
-/// text that the file had: the changed text stays in exactly one copy, which a
-/// notice names. Without a change the block goes and no copy is made.
+/// deletes the block in the file. The deletion is of the text that the file
+/// had: the block stays with the change, goes back into the file, and a notice
+/// names it, with no conflict copy. Without a change the block goes, with no
+/// copy and no notice.
 ///
 /// Runs every case of its input space, so there is nothing to draw.
 #[test]
@@ -7945,9 +7946,14 @@ async fn delete_beside_a_change(
         true => run.restart(true).await?,
         false => run.watch().await?,
     }
-    if run.v.store.lock().unwrap().contains_key(&id) {
-        return Err(format!("{id} is still stored"));
-    }
+    let stored = run
+        .v
+        .store
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|b| b.content.clone());
+    let disk = std::fs::read_to_string(&run.v.path).map_err(|e| format!("read: {e}"))?;
     let root = run.v.path.parent().expect("the vault root");
     let copies: Vec<PathBuf> = std::fs::read_dir(root)
         .expect("read the vault")
@@ -7955,20 +7961,21 @@ async fn delete_beside_a_change(
         .filter(|path| holon_core::conflict_copy::is_conflict_copy(path))
         .collect();
     let mut notices = run.v.disclosures.calls().split_off(calls);
-    // Each read of a file that succeeds is reported too.
+    // Each read of a file that succeeds is reported too, and a write that
+    // succeeds clears the mount's conditions.
     notices.retain(|notice| !notice.starts_with("recovered "));
-    match (changed, copies.as_slice()) {
-        (false, []) if notices.is_empty() => Ok(()),
-        (true, [copy])
-            if std::fs::read_to_string(copy)
-                .expect("read the copy")
-                .contains(CHANGE)
-                && notices.len() == 1
-                && notices[0].contains(&copy.display().to_string()) =>
+    match (changed, stored, copies.as_slice()) {
+        (false, None, []) if notices.is_empty() => Ok(()),
+        (true, Some(text), [])
+            if text == CHANGE
+                && disk.contains(&format!("* {CHANGE}\n"))
+                && notices == [format!("overruled {id}")] =>
         {
             Ok(())
         }
-        _ => Err(format!("copies {copies:?}, notices {notices:?}")),
+        (_, stored, _) => Err(format!(
+            "stored {stored:?}, copies {copies:?}, notices {notices:?}, the file:\n{disk}"
+        )),
     }
 }
 
