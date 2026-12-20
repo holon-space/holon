@@ -245,6 +245,8 @@ stub_key() { case $1 in fmt) echo cargo:fmt ;; extra-nextest) echo cargo:nextest
 # Prints "<property> <0|1> <detail>" for the run of job $1 that ended with $2 and printed $3, drawn as
 # reds $4, pre-compile red $5, killed step $6, failure before the steps $7.
 judge() {
+  # A run the build-slot guard refused (#2044) says nothing of the case; a compare of two runs leaves it out.
+  ! grep -q 'not inside a build slot' "$3" || echo "build-slot refusal: job $1" >&2
   python3 - "$@" "$tip" "${names[*]}" "$home/.cache/holon-build" "$HOME/.claude/skills/gh-kanban" <<'PY'
 import json, os, re, sys
 job, rc, out, reds, pre, kill, early, tip, declared, logs, flow = sys.argv[1:]
@@ -259,10 +261,13 @@ timing = os.environ.get("JUDGE_GATE") == "timing"
 def expected_timing():
     # The build compiles and the holder dies only in a run of timing-gate-build; step 16 then returns
     # without running even when unselected, since `step` checks the holder first.
+    # offshape: the record holds a call of the gate's own target dir in another shape, so only the shape check is red.
     red = {n for n in (r.split(":")[0] for r in reds.split()) if on(n)}
     if early in ("tree", "usage", "shape") or (early in ("compiled", "holder") and on("timing-gate-build")) or "timing-gate-build" in red:
         return "refused", None
-    return ("accepted", ["timing-gate"]) if "timing-gate" in red else ("green", None)
+    if early == "offshape" and on("timing-gate-build"):
+        red.add("timing-gate-build")
+    return ("accepted", sorted(red)) if red else ("green", None)
 
 def expected():
     if timing:
@@ -300,6 +305,11 @@ if timing:
     # A red run keeps its build dirs; target-gc prints one of these whenever it runs.
     gc = bool(re.search(r"^(below the floor: |TARGET-GC NOT RUN)", text, re.M))
     print("no-gc-after-red", int(gc == (want == "green")), f"target-gc ran: {gc}")
+    skips = re.findall(r"^target-gc skipped: .*$", text, re.M)
+    codes = [r.split(":")[1] for r in reds.split() if r.split(":")[0] == "timing-gate" and on("timing-gate")]
+    want_skips = [] if want == "refused" else [f"target-gc skipped: the timing run is red (exit {c})" for c in codes] + \
+        (["target-gc skipped: the shape check is red (exit 1)"] if early == "offshape" and on("timing-gate-build") else [])
+    print("skip-lines", int(skips == want_skips), f"want {want_skips}, got {skips}")
 else:
     printed_green = bool(re.search(r"^INTEGRATE GREEN$", text, re.M)) or bool(re.search(r"^candidate tip: ", text, re.M))
     print("green-lines", int(printed_green == (want == "green")), f"INTEGRATE GREEN or candidate tip printed: {printed_green}")
@@ -401,7 +411,18 @@ done
 echo "== timing runs that flow's own judge reads from their rows"
 # One timing run of gate $1 (a gate id no other run uses, so its rows are this run's), launched $2 as in flow_case,
 # with the step reds $3 ("<step>:<code> ...") and the failure $4 (tree, usage, shape: the shape env refuses;
-# compiled: the build step compiles; holder: the build slot holder dies at timing-gate-build).
+# compiled: the build step compiles; holder: the build slot holder dies at timing-gate-build; offshape: the
+# record holds one more call, of no recorded target dir, outside CANON).
+# The extra call of an offshape case: one call outside CANON, as this tree's shim records it under gate-timing.sh's
+# shape env, run from the checkout so the call builds into the checkout's own target dir.
+offshape_call() {
+  (
+    source "$here/cargo-shape-env.sh" gate >/dev/null || exit
+    local rec; rec=$(mktemp "$scratch/offshape.XXXXXX")
+    cd "$here/.." && in_stubs env HOLON_CARGO_PLAN=1 HOLON_CARGO_RECORD="$rec" "$here/shims/cargo" test -p holon-org-format -E 'test(=t00)' || exit
+    cat "$rec"
+  )
+}
 timing_case() {
   local gate=$1 launch=$2 reds=$3 early=$4 rc=0 nv stub="" env=() args prop ok detail holder="" names
   local job="$gate.timing.20261112T000000Z" launcher=("$timing")
@@ -409,6 +430,14 @@ timing_case() {
   # judge reads the declared step names from $names.
   read -ra names <<<"$("$timing" --steps)"
   cp target/gate-logs/g1-cargo-calls.jsonl "target/gate-logs/$gate-cargo-calls.jsonl"
+  if [ "$early" = offshape ]; then
+    local call
+    if ! call=$(offshape_call) || [ -z "$call" ]; then
+      expect "$gate offshape: the shape env dump gives the extra call (got '$call')" false
+      return 0
+    fi
+    echo "$call" >>"target/gate-logs/$gate-cargo-calls.jsonl"
+  fi
   for nv in $reds; do stub+="just:${nv%%:*}=${nv#*:} "; done
   args=("$gate" "1 2" "$tip")
   case $early in
@@ -451,7 +480,13 @@ part_sel=""; timing_case t14 part "" ""
 timing_case t15 runner "timing-gate-build:1" holder
 timing_case t16 select "timing-gate:1" ""
 timing_case t17 bare "" ""
-codes+=(3 10) earlies=(tree usage shape compiled holder)
+timing_case t18 runner "" offshape
+timing_case t19 select "timing-gate:1" offshape
+timing_case t30 runner "timing-gate-build:1" offshape
+part_sel="timing-gate"; timing_case t31 part "" offshape
+codes+=(3 10) earlies=(tree usage shape compiled holder offshape)
+# Both reds, drawn from SEED alone: RANDOM stays in step with a run of the same SEED on a tree without t32.
+timing_case t32 "${launches[SEED % 3]}" "timing-gate:${codes[SEED % ${#codes[@]}]}" offshape
 read -ra timing_names <<<"$("$timing" --steps)"
 for k in 20 21 22 23 24 25 26 27 28 29; do
   reds="" early=""

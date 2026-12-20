@@ -10,8 +10,9 @@
 # which writes its gate-ends row.
 #
 # Exit: 9 = the checkout is not <tip>, checked before any cargo command;
-# a red step 17 ends the gate with its exit (1 = scripts/check-compile-shape.py
-#   found the gate's cargo calls in more than one compile shape, or no record of them);
+# a red step 17 from scripts/check-compile-shape.py alone (the gate's cargo calls in more than one compile
+#   shape, or no record of them) under the runner: the build still runs, the gate goes on to step 16 and
+#   ends as a red step does; a red build in step 17 ends the gate with the step's exit;
 # 10 = the timing binaries were not built yet, so the hold would time a compile;
 # a red `just timing-gate` that the runner's record names: the script exits 0 and the
 #   runner 1 (the step's own exit, 3 = no verdict on a busy host, is in its row and log);
@@ -66,20 +67,23 @@ report() {
 
 build_log=target/gate-logs/$GATE-timing-build.log
 rc=0
-gate_step 17 timing-gate-build bash -c '"$0" "$1" && just timing-gate-build' \
+# The step leaves shape-red in its TMPDIR when only the shape check was red.
+gate_step 17 timing-gate-build bash -c 'shape=0; "$0" "$1" || shape=$?; just timing-gate-build || exit; [ "$shape" = 0 ] || : >"$TMPDIR/shape-red"; exit "$shape"' \
   "$(dirname "$0")/check-compile-shape.py" "$HOLON_CARGO_RECORD" 2>&1 | tee "$build_log" || rc=$?
-report 17 timing-gate-build "$rc" || :
-[ "$rc" = 0 ] || exit "$rc"
+report 17 timing-gate-build "$rc" || exit "$rc"
+shape_rc=$rc
+[ "$rc" = 0 ] || { [ -e "$GATE_STEP_TMP/shape-red" ] && runner_mode; } || exit "$rc"
 ! grep -q '^ *Compiling ' "$build_log" || { echo "GATE COMPILED: the timing binaries of $tip were not built by gate-integrate.sh (see $build_log)"; exit 10; }
 rc=0
 gate_step 16 timing-gate just timing-gate || rc=$?
-if [ "$rc" = 0 ]; then
+if [ "$rc" = 0 ] && [ "$shape_rc" = 0 ]; then
   report 16 timing-gate 0
   /usr/bin/python3 "$(dirname "$0")/target-gc.py" target --apply --floor "$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_DISK_FLOOR_GIB)" || echo "TARGET-GC NOT RUN (exit $?), see above"
   exit 0
 fi
 # A red run keeps its build dirs for the rerun.
-echo "target-gc skipped: the timing run is red (exit $rc)"
+[ "$rc" = 0 ] || echo "target-gc skipped: the timing run is red (exit $rc)"
+[ "$shape_rc" = 0 ] || echo "target-gc skipped: the shape check is red (exit $shape_rc)"
 report 16 timing-gate "$rc" || exit "$rc"
 # The runner ends the gate red from its record.
 runner_mode || exit "$rc"

@@ -3,7 +3,9 @@
 
     scripts/check-compile-shape.py <record.jsonl>
 
-The record is what scripts/shims/cargo wrote. Exit 0 iff every compiling call that no EXCEPTIONS entry names
+The record is what scripts/shims/cargo wrote. A call whose recorded target dir is not this checkout's own (the
+shim's `target_dir` here, under this env) builds no unit of the gate: it is not judged, and a NOT JUDGED line names it.
+A call with an unknown or no recorded target dir is judged. Exit 0 iff every judged compiling call that no EXCEPTIONS entry names
 1. has build options (BUILD_OPTIONS, reduced from its argv) equal to the justfile's CANON, and
 2. sees the same value of every recorded build-script variable as every other such call, with HOLON_BUILD_TIME unset,
 3. if it is a clippy call, has lint args (after `--`) equal to the justfile's CLIPPY_LINTS.
@@ -13,6 +15,9 @@ A cargo call with other build options, another value of such a variable or anoth
 unit hashes or rebuild a unit in place, so the gate compiles twice. Exit 1 names each offending call; an empty or missing record
 and an unknown cargo subcommand are failures too.
 """
+import functools
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -164,10 +169,31 @@ def no_tests_fails(calls):
     return fails
 
 
+@functools.lru_cache(None)
+def own_target_dir():
+    loader = importlib.machinery.SourceFileLoader("cargo_shim", os.path.join(REPO, "scripts", "shims", "cargo"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    shim = importlib.util.module_from_spec(spec)
+    loader.exec_module(shim)
+    return shim.target_dir([], REPO, os.environ)
+
+
+def foreign(call):
+    return call.get("target_dir", "unknown") not in (own_target_dir(), "unknown")
+
+
+def not_judged(calls):
+    """A NOT JUDGED line for every call that builds into another target dir than this checkout's own."""
+    return ["NOT JUDGED: cargo %s builds into %s, not %s" % (shlex.join(c["argv"]), c["target_dir"], own_target_dir())
+            for c in calls if foreign(c)]
+
+
 def judge(calls, want, lints):
-    """The failure lines for the recorded calls; empty iff the record is one shape and every nextest run fails empty."""
+    """The failure lines for the recorded calls; empty iff the calls into this checkout's own target dir (or an unknown
+    one) are one shape and every nextest run among them fails empty."""
     if not calls:
         return ["no cargo calls recorded"]
+    calls = [c for c in calls if not foreign(c)]
     fails, judged = lint_fails(calls, lints) + no_tests_fails(calls), []
     for call in calls:
         argv = call["argv"]
@@ -229,10 +255,12 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     calls = load(sys.argv[1])
+    skipped = not_judged(calls)
     fails = judge(calls, canon(), clippy_lints())
-    for line in fails:
+    for line in skipped + fails:
         print(line)
-    print("check-compile-shape: %d call(s) in %s, %d failure(s)" % (len(calls), sys.argv[1], len(fails)))
+    print("check-compile-shape: %d call(s) in %s, %d not judged, %d failure(s)" % (
+        len(calls), sys.argv[1], len(skipped), len(fails)))
     return 1 if fails else 0
 
 

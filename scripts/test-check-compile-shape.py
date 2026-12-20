@@ -11,7 +11,13 @@ Properties:
 - one off-shape build option, or one shape-env value that differs from the other calls, or HOLON_BUILD_TIME set,
   or a clippy call with a lint set other than CLIPPY_LINTS, fails the check;
 - a nextest run without `--no-tests=fail`, with it twice, or with another `--no-tests` value fails the check;
+- the shim records each call's cwd and the target dir cargo builds it into, by cargo's precedence (--target-dir,
+  CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR, the nearest .cargo/config build.target-dir, then CARGO_HOME's, the workspace
+  root's target), or "unknown" when -C, a --config naming the dir or an unreadable config entry moves it;
+- calls into another target dir than the checkout's own (a test's fixture) change no verdict, and each prints its NOT
+  JUDGED line; a call into the own dir, an unknown one or none recorded is judged, whatever its argv looks like;
 - with --unit-graph: the units of a narrowed call are a subset of the units of `cargo test CANON --no-run`.
+A failed property prints `FAILED <property>: <assertion>`.
 """
 import functools
 import glob
@@ -19,6 +25,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pathlib
 import random
 import shlex
 import subprocess
@@ -136,6 +143,15 @@ def without_one_option(rng):
     return args[:i] + args[i + 1 + (args[i] == "--features"):]
 
 
+# The distinct shapes of the 137 calls that scripts/test-lane-nextest.py's fixture made inside gate1689's timing step.
+FIXTURE_1689 = [["build", "--tests", "--quiet"],
+                ["nextest", "run", "--no-fail-fast", "--test-threads", "1", NO_TESTS, "-E", "all()"],
+                ["nextest", "run", "--no-fail-fast", "--test-threads", "1", NO_TESTS, "-E", "all()", "--success-output", "immediate"],
+                ["nextest", "run", "--no-fail-fast", "--test-threads", "1", NO_TESTS, "-E", "not (test(=t00))"],
+                ["nextest", "run", "--no-fail-fast", "--test-threads", "1", NO_TESTS, "-E",
+                 "(not (test(=t02))) & ((binary_id(fixture::main) & test(=t00)) | (binary_id(fixture::main) & test(=t04)))"]]
+SHIM = os.path.join(REPO, "scripts", "shims", "cargo")
+
 PLANTED_OFF = next(e for e in EXCEPTED if e[0] == "planted faults off")
 
 
@@ -155,11 +171,204 @@ def call(words, args, **env):
     return {"argv": [*words, *args], "env": {**ENV, **env}}
 
 
+def into(c, target_dir):
+    """`c` with a recorded target dir; MISSING leaves it out, as a record from before the shim wrote one."""
+    return c if target_dir is MISSING else {**c, "target_dir": target_dir}
+
+
+MISSING = object()
+
+
+def own_dir():
+    """The checkout's own target dir: CHECK's checkout, as no variable or cargo config of this env moves it."""
+    moved = [v for v in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR") if os.environ.get(v)]
+    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+    moved += [p for p in glob.glob(os.path.join(home, "config*")) + glob.glob(os.path.join(REPO, ".cargo", "config*"))
+              if "target-dir" in pathlib.Path(p).read_text()]
+    if moved:
+        raise SystemExit("test-check-compile-shape: %s move the own target dir; unset them" % moved)
+    return os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(CHECK))), "target"))
+
+
+def fixture_call(rng, canon):
+    """A call a test makes with its own cargo: a gate1689 fixture shape, or one that fails any check it were judged by."""
+    return rng.choice([
+        lambda: call(rng.choice(FIXTURE_1689)[:1], rng.choice(FIXTURE_1689)[1:]),
+        lambda: call(["test"], [*canon, *rng.choice(OFF_SHAPE)]),
+        lambda: call(["test"], canon),
+        lambda: call(["nextest", "run"], canon),
+        lambda: call(["clippy"], [*canon, "--", "-D", "warnings"]),
+        lambda: call(["test"], canon, RUSTFLAGS="-Cdebuginfo=0"),
+        lambda: call(["build"], ["--tests"], HOLON_BUILD_TIME="1"),
+    ])()
+
+
+def check_own_dir_near_misses(check, want, own):
+    """Fixture calls the check must still judge, as their recorded target dir is the own one, unknown or missing:
+    a fixture cwd or a fixture argv alone sets no call aside."""
+    base = call(["test"], [*canon_args(), "--no-run"])
+    for argv in FIXTURE_1689:
+        for target_dir in (own, "unknown", MISSING):
+            near = {**into(call(argv[:1], argv[1:]), target_dir), "cwd": "/tmp/fixture"}
+            fails = verdict(check, want, [base, near])
+            assert any(f.startswith("OFF SHAPE: cargo %s " % shlex.join(argv)) for f in fails), \
+                "cargo %s into %s passed: %s" % (shlex.join(argv), "no recorded dir" if target_dir is MISSING else target_dir, fails)
+
+
+def check_foreign_calls(check, rng, cases, tests, own):
+    """A record with fixture calls into other target dirs has the verdict of its own calls alone, and through the
+    command line one NOT JUDGED line per fixture call, in record order."""
+    want = check.canon()
+    canon = canon_args()
+    others = [os.path.realpath(os.path.join(tempfile.gettempdir(), "fixture", "target")), own + "-other",
+              os.path.join(REPO, "crates", "holon", "target")]
+    static = [[("gate", call(["test"], [*canon, "--no-run"]))] + [("fixture", call(a[:1], a[1:])) for a in FIXTURE_1689],
+              [("fixture", call(a[:1], a[1:])) for a in FIXTURE_1689]]
+    for i in range(len(static) + cases):
+        if i < len(static):
+            drawn = static[i]
+        else:
+            drawn = []
+            for _ in range(rng.randint(1, 4)):
+                words, args = narrowing(rng, tests)
+                if rng.random() < 0.3:
+                    cut = rng.choice(breaks(args))
+                    args = args[:cut] + rng.choice(OFF_SHAPE) + args[cut:]
+                drawn.append(("gate", call(words, args)))
+            drawn += [("fixture", fixture_call(rng, canon)) for _ in range(rng.randint(0, 4))]
+            rng.shuffle(drawn)
+        record = [into(c, rng.choice([own, "unknown", MISSING])) if kind == "gate" else into(c, rng.choice(others))
+                  for kind, c in drawn]
+        gate = [c for (kind, _c), c in zip(drawn, record) if kind == "gate"]
+        got, alone = verdict(check, want, record), verdict(check, want, gate) if gate else []
+        assert got == alone, "fixture calls changed the verdict:\n%s\nwith them: %s\nwithout: %s" % (
+            "\n".join(json.dumps({"argv": c["argv"], "target_dir": c.get("target_dir")}) for c in record), got, alone)
+        if i < len(static) or i % 5 == 0:
+            check_listing(record, gate, own)
+
+
+def run_check(calls):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "calls.jsonl")
+        with open(path, "w") as f:
+            f.writelines(json.dumps(c) + "\n" for c in calls)
+        r = subprocess.run([sys.executable, CHECK, path], capture_output=True, text=True)
+    return r.returncode, r.stdout.splitlines()[:-1], r.stderr
+
+
+def check_listing(record, gate, own):
+    rc, lines, err = run_check(record)
+    listed = [l for l in lines if l.startswith("NOT JUDGED: ")]
+    want = ["NOT JUDGED: cargo %s builds into %s, not %s" % (shlex.join(c["argv"]), c["target_dir"], own)
+            for c in record if c not in gate]
+    assert listed == want, "listed %s\nwant %s\n%s" % (listed, want, err)
+    grc, glines, gerr = run_check(gate) if gate else (0, [], "")
+    assert (rc, [l for l in lines if l not in listed]) == (grc, glines), \
+        "the command line judges the record as exit %d %s, its own calls as exit %d %s\n%s%s" % (rc, lines, grc, glines, err, gerr)
+
+
+def draw_target_dir(rng, root):
+    """(argv, cwd, env, the dir cargo builds into or "unknown") over a fresh tree under `root`."""
+    top, pkg, out, home = (os.path.join(root, d) for d in ("top", "top/pkg", "elsewhere", "cargo-home"))
+    src = os.path.join(pkg, "src")
+    for d in (src, out, home):
+        os.makedirs(d)
+    top_kind = rng.choice(["workspace", "package", "none"])
+    if top_kind != "none":
+        with open(os.path.join(top, "Cargo.toml"), "w") as f:
+            f.write('[workspace]\nmembers = ["pkg"]\n' if top_kind == "workspace" else '[package]\nname = "top"\n')
+    with open(os.path.join(pkg, "Cargo.toml"), "w") as f:
+        f.write('[package]\nname = "pkg"\n')
+    cwd = rng.choice([top, pkg, src, out])
+    manifest_dir = {top: top if top_kind != "none" else None, pkg: pkg, src: pkg, out: None}[cwd]
+    pre, post, env = [], [], {"CARGO_HOME": home}
+    if cwd == out or rng.random() < 0.3:
+        manifest_dir = rng.choice([pkg] + ([top] if top_kind != "none" else []))
+        path = os.path.join(manifest_dir, "Cargo.toml")
+        path = path if rng.random() < 0.5 else os.path.relpath(path, cwd)
+        post += rng.choice([["--manifest-path", path], ["--manifest-path=" + path]])
+    if manifest_dir is None:
+        want = "unknown"
+    else:
+        want = os.path.join(top if top_kind == "workspace" else manifest_dir, "target")
+
+    def value(base):
+        v = rng.choice(["t-%d" % rng.randrange(9), "../up-%d" % rng.randrange(9), "s/t",
+                        os.path.join(root, "abs-%d" % rng.randrange(9))])
+        return v, os.path.join(base, v)
+
+    # cargo reads the nearest .cargo/config of cwd's ancestors first and CARGO_HOME's last; a relative value
+    # resolves against the dir that holds the .cargo dir.
+    nearest_first = [d for d in (src, pkg, top, out, root) if (cwd + "/").startswith(d + "/")] + [None]
+    by_rank = {}
+    for d in rng.sample(nearest_first, rng.randint(0, min(3, len(nearest_first)))):
+        owner = os.path.dirname(home) if d is None else d
+        v, at = value(owner)
+        form = rng.choice(['[build]\ntarget-dir = "%s"\n', "build.target-dir = '%s'\n",
+                           '[net]\nretry = 2\n[build]\ntarget-dir="%s" # here\n', '[build]\ntarget-dir = """%s"""\n'])
+        path = os.path.join(home if d is None else os.path.join(d, ".cargo"), rng.choice(["config.toml", "config"]))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(form % v)
+        by_rank[nearest_first.index(d)] = "unknown" if '"""' in form else at
+    if by_rank:
+        want = by_rank[min(by_rank)]
+    for var in ("CARGO_BUILD_TARGET_DIR", "CARGO_TARGET_DIR"):
+        if rng.random() < 0.4:
+            v, want = value(cwd)
+            env[var] = v
+    if rng.random() < 0.1:
+        pre += ["--config", rng.choice(['build.target-dir="x"', "other.toml"])]
+        want = "unknown"
+    if rng.random() < 0.3:
+        v, want = value(cwd)
+        pre += rng.choice([["--target-dir", v], ["--target-dir=" + v]])
+    if rng.random() < 0.1:
+        pre = ["-C", root, *pre]
+        want = "unknown"
+    if rng.random() < 0.3:
+        post += ["--", "--target-dir", "after-dashes"]
+    words = rng.choice([["build"], ["test", "--no-run"], ["nextest", "run", NO_TESTS], ["check"]])
+    return [*words[:1], *pre, *words[1:], *post], cwd, env, want if want == "unknown" else os.path.realpath(want)
+
+
+def shim_record(argv, cwd, env):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "calls.jsonl")
+        r = subprocess.run([sys.executable, SHIM, *argv], cwd=cwd, capture_output=True, text=True,
+                           env={"PATH": os.environ["PATH"], "HOME": tmp, "HOLON_CARGO_PLAN": "1",
+                                "HOLON_CARGO_RECORD": path, **env})
+        assert r.returncode == 0, "the shim refused cargo %s: %s" % (shlex.join(argv), r.stderr)
+        with open(path) as f:
+            return json.loads(f.readline())
+
+
+def check_target_dirs(rng, cases):
+    """The shim records the dir cargo builds each drawn call into, and the gate's plain call into the checkout's own.
+    Every 8th draw runs the shim as a process; the others ask its `target_dir` in process."""
+    own = shim_record(["test"], REPO, {})
+    assert own.get("target_dir") == os.path.realpath(os.path.join(REPO, "target")), \
+        "a plain call in the checkout records target_dir %r, not its target" % own.get("target_dir")
+    loader = importlib.machinery.SourceFileLoader("cargo_shim", SHIM)
+    shim = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(shim)
+    for i in range(cases):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            argv, cwd, env, want = draw_target_dir(rng, root)
+            got = shim_record(argv, cwd, env) if i % 8 == 0 else {"cwd": cwd, "target_dir": shim.target_dir(argv, cwd, env)}
+            layout = sorted(os.path.relpath(os.path.join(d, f), root) for d, _s, fs in os.walk(root) for f in fs)
+            assert (got.get("cwd"), got.get("target_dir")) == (cwd, want), \
+                "cargo %s in %s with %s over %s: recorded cwd %r target_dir %r, want %r" % (
+                    shlex.join(argv), cwd, env, layout, got.get("cwd"), got.get("target_dir"), want)
+
+
 def verdict(check, want, calls):
     return check.judge(calls, want, clippy_lints())
 
 
 def check_properties(check, rng, cases, tests):
+    """The verdicts on records of one target dir."""
     want = check.canon()
     canon = canon_args()
     examples = [(["test"], [*canon, "--test", t, "--no-run"]) for t in STATIC_TESTS]
@@ -293,10 +502,23 @@ def main():
     print("SEED=%d" % seed)
     rng = random.Random(seed)
     tests = test_names() if graph else test_files()
-    check_properties(load_check(), rng, cases if not graph else 200, tests)
-    check_exclusions()
+    check = load_check()
+    own = own_dir()
+    want = check.canon()
+    props = [("properties", lambda: check_properties(check, rng, cases if not graph else 200, tests)),
+             ("exclusions", check_exclusions),
+             ("target dirs", lambda: check_target_dirs(rng, 2 * cases)),
+             ("own-dir near misses", lambda: check_own_dir_near_misses(check, want, own)),
+             ("foreign calls", lambda: check_foreign_calls(check, rng, max(cases // 2, 20), tests, own))]
     if graph:
-        check_unit_graph(rng, cases, tests)
+        props.append(("unit graph", lambda: check_unit_graph(rng, cases, tests)))
+    for name, prop in props:
+        try:
+            prop()
+        except AssertionError as e:
+            print("FAILED %s: %s" % (name, e))
+            sys.exit(1)
+        print("ok %s" % name)
     print("ok")
 
 

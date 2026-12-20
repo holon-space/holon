@@ -1,9 +1,10 @@
 #!/usr/bin/python3
 """Records each cargo call for scripts/check-compile-shape.py, then runs the next `cargo` on PATH.
 
-Appends one JSON line {argv, env} to $HOLON_CARGO_RECORD. `env` holds the value (null when unset) of every
-variable a build script of this checkout reruns on (`cargo:rerun-if-env-changed=` in its output), plus the
-rustflags variables. With HOLON_CARGO_PLAN=1 the call is recorded and not run.
+Appends one JSON line {argv, env, cwd, target_dir} to $HOLON_CARGO_RECORD. `env` holds the value (null when unset)
+of every variable a build script of this checkout reruns on (`cargo:rerun-if-env-changed=` in its output), plus the
+rustflags variables. `target_dir` is the real path of the dir the call builds into, or "unknown".
+With HOLON_CARGO_PLAN=1 the call is recorded and not run.
 """
 import glob
 import hashlib
@@ -41,6 +42,100 @@ def value(name):
     return "sha256:" + hashlib.sha256(v.encode()).hexdigest()[:16]
 
 
+def target_dir(argv, cwd, env):
+    """The dir `cargo argv` run in `cwd` under `env` builds into, by cargo's precedence: --target-dir, CARGO_TARGET_DIR,
+    CARGO_BUILD_TARGET_DIR, build.target-dir of the nearest .cargo/config(.toml) on the cwd path or in CARGO_HOME,
+    <workspace root>/target. "unknown" when a call can move it in a way this does not read (-C, a --config naming it)."""
+    own = argv[:argv.index("--")] if "--" in argv else argv
+    opts, chdir, config = {}, False, False
+    for i, a in enumerate(own):
+        name, eq, val = a.partition("=")
+        if name in ("--target-dir", "--manifest-path", "--config") and not eq:
+            if i + 1 >= len(own):
+                return "unknown"
+            val = own[i + 1]
+        if name in ("--target-dir", "--manifest-path"):
+            opts[name] = val
+        chdir |= a.startswith("-C")
+        config |= name == "--config" and ("target-dir" in val or "=" not in val)
+    if chdir:
+        return "unknown"
+    if "--target-dir" in opts:
+        return _real(cwd, opts["--target-dir"])
+    if config:
+        return "unknown"
+    manifest = opts.get("--manifest-path")
+    for var in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+        if env.get(var):
+            return _real(cwd, env[var])
+    home = env.get("CARGO_HOME") or os.path.join(env.get("HOME", "/"), ".cargo")
+    configs = [os.path.join(d, ".cargo", n) for d in _ancestors(cwd) for n in ("config.toml", "config")]
+    for path in configs + [os.path.join(home, "config.toml"), os.path.join(home, "config")]:
+        if os.path.isfile(path):
+            found = _config_target_dir(path)
+            if found is not None:
+                # cargo resolves a config path against the dir that holds the .cargo dir.
+                return found if found == "unknown" else _real(os.path.dirname(os.path.dirname(path)), found)
+    root = _workspace_root(_real(cwd, manifest) if manifest else None, cwd)
+    return root if root == "unknown" else os.path.join(root, "target")
+
+
+def _real(cwd, path):
+    return os.path.realpath(os.path.join(cwd, path))
+
+
+def _ancestors(d):
+    d = os.path.realpath(d)
+    while True:
+        yield d
+        if os.path.dirname(d) == d:
+            return
+        d = os.path.dirname(d)
+
+
+TOML_STRING = re.compile(r"""\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$""")
+
+
+def _config_target_dir(path):
+    """build.target-dir of a cargo config file; None when it has none, "unknown" when it names one this cannot read."""
+    with open(path) as f:
+        text = f.read()
+    if "target-dir" not in text:
+        return None
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line.split("#")[0].strip()
+            continue
+        for key, sect in (("target-dir", "[build]"), ("build.target-dir", "")):
+            if section == sect and line.startswith(key):
+                m = TOML_STRING.match(line[len(key):])
+                if m:
+                    return m.group(1) if m.group(1) is not None else m.group(2)
+    return "unknown"
+
+
+def _workspace_root(manifest, cwd):
+    """The dir of the workspace's root Cargo.toml for `manifest`, else for the nearest Cargo.toml above cwd."""
+    if manifest is None:
+        manifest = next((os.path.join(d, "Cargo.toml") for d in _ancestors(cwd)
+                         if os.path.isfile(os.path.join(d, "Cargo.toml"))), None)
+    if manifest is None or not os.path.isfile(manifest):
+        return "unknown"
+    with open(manifest) as f:
+        if re.search(r"^\s*workspace\s*=", f.read(), re.M):
+            return "unknown"
+    # shortcut: a member that its workspace excludes gets the workspace's dir; read `exclude` if a gate step needs it.
+    for d in _ancestors(os.path.dirname(manifest)):
+        toml = os.path.join(d, "Cargo.toml")
+        if os.path.isfile(toml):
+            with open(toml) as f:
+                if re.search(r"^\s*\[workspace\]", f.read(), re.M):
+                    return d
+    return os.path.dirname(manifest)
+
+
 def next_cargo():
     for d in os.environ["PATH"].split(os.pathsep):
         exe = os.path.join(d, "cargo")
@@ -49,13 +144,20 @@ def next_cargo():
     sys.exit("cargo-shape: no cargo on PATH after %s" % HERE)
 
 
-record = os.environ.get("HOLON_CARGO_RECORD")
-if not record:
-    sys.exit("cargo-shape: HOLON_CARGO_RECORD is not set; scripts/cargo-shape-env.sh sets it")
-os.makedirs(os.path.dirname(os.path.abspath(record)), exist_ok=True)
-with open(record, "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "env": {n: value(n) for n in watched_vars()}}) + "\n")
-if os.environ.get("HOLON_CARGO_PLAN") == "1":
-    sys.exit(0)
-cargo = next_cargo()
-os.execv(cargo, [cargo, *sys.argv[1:]])
+def main():
+    record = os.environ.get("HOLON_CARGO_RECORD")
+    if not record:
+        sys.exit("cargo-shape: HOLON_CARGO_RECORD is not set; scripts/cargo-shape-env.sh sets it")
+    os.makedirs(os.path.dirname(os.path.abspath(record)), exist_ok=True)
+    cwd = os.getcwd()
+    with open(record, "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:], "env": {n: value(n) for n in watched_vars()}, "cwd": cwd,
+                            "target_dir": target_dir(sys.argv[1:], cwd, os.environ)}) + "\n")
+    if os.environ.get("HOLON_CARGO_PLAN") == "1":
+        sys.exit(0)
+    cargo = next_cargo()
+    os.execv(cargo, [cargo, *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    main()
