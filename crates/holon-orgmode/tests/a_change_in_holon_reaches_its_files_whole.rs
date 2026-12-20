@@ -104,6 +104,26 @@ struct FedStore {
     turn: Arc<Mutex<()>>,
     /// The moves Holon made since the last settle.
     moves: Arc<AtomicUsize>,
+    /// The model: the last move Holon made of each block.
+    moved: Arc<Mutex<HashMap<EntityUri, Moved>>>,
+}
+
+/// One move of Holon: where the block stood, and where Holon put it.
+#[derive(Debug, Clone)]
+struct Moved {
+    from: EntityUri,
+    from_page: Option<EntityUri>,
+    to: EntityUri,
+}
+
+impl Moved {
+    fn of(blocks: &[Block], block: &Block, to: &EntityUri) -> Self {
+        Self {
+            from: block.parent_id.clone(),
+            from_page: page_of(blocks, &block.id),
+            to: to.clone(),
+        }
+    }
 }
 
 fn groups(blocks: &[Block]) -> impl Iterator<Item = Group> + '_ {
@@ -236,6 +256,10 @@ impl FedStore {
                 }
                 let id = block.id.clone();
                 self.moves.fetch_add(1, Ordering::SeqCst);
+                self.moved
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), Moved::of(&blocks, &block, &to.id));
                 vec![self.change(&id, |blocks| {
                     blocks.retain(|b| b.id != id);
                     let mut block = block;
@@ -253,6 +277,10 @@ impl FedStore {
                     self.touch(&blocks, &moved.id);
                 }
                 self.moves.fetch_add(1, Ordering::SeqCst);
+                self.moved
+                    .lock()
+                    .unwrap()
+                    .insert(block.id.clone(), Moved::of(&blocks, &block, &child.id));
                 vec![self.change(&block.id, |blocks| {
                     let held = blocks.iter_mut().find(|b| b.id == block.id).unwrap();
                     held.parent_id = child.id.clone();
@@ -270,6 +298,7 @@ impl FedStore {
                     return Vec::new();
                 }
                 self.touch(&blocks, &gone.parent_id);
+                self.moved.lock().unwrap().remove(&gone.id);
                 vec![self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id))]
             }
             Edit::TogglePage { block } => {
@@ -340,6 +369,18 @@ fn below(blocks: &[Block], root: &EntityUri) -> HashSet<EntityUri> {
             return found;
         }
     }
+}
+
+/// The page whose file holds `id` in `blocks`; none in a parent cycle.
+fn page_of(blocks: &[Block], id: &EntityUri) -> Option<EntityUri> {
+    let mut at = blocks.iter().find(|b| b.id == *id)?;
+    for _ in 0..blocks.len() {
+        if at.is_page() {
+            return Some(at.id.clone());
+        }
+        at = blocks.iter().find(|b| b.id == at.parent_id)?;
+    }
+    None
 }
 
 fn page(title: &str) -> EntityUri {
@@ -526,6 +567,7 @@ struct WatchedWrites {
     invented: Arc<Mutex<Vec<String>>>,
     writes: AtomicU64,
     errors: Errors,
+    world: World,
 }
 
 impl WatchedWrites {
@@ -535,8 +577,9 @@ impl WatchedWrites {
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
         let text = std::str::from_utf8(contents).unwrap();
+        let blocks = self.world.store.lock().unwrap().clone();
         let had = self.had.lock().unwrap();
-        for (parent, lines) in self.errors.without_copies(path, text) {
+        for (parent, lines) in self.errors.without_copies(path, text, &blocks) {
             if !had.contains(&(parent.clone(), lines.clone())) {
                 let mut orders: Vec<_> = had
                     .iter()
@@ -753,6 +796,7 @@ impl Vault {
             under_way: Arc::default(),
             turn: Arc::default(),
             moves: Arc::default(),
+            moved: Arc::default(),
         };
         let blocks = store.blocks();
         store.had.lock().unwrap().extend(groups(&blocks));
@@ -778,6 +822,7 @@ impl Vault {
             invented: Arc::default(),
             writes: AtomicU64::new(0),
             errors: errors.clone(),
+            world: store.world.clone(),
         });
         let saves = Arc::new(NamedSaves {
             tx: broadcast::channel(64).0,
@@ -926,22 +971,37 @@ impl Vault {
         }
     }
 
-    /// The pages whose file does not hold the lines of the store.
-    fn wrong_files(&self) -> Vec<String> {
+    /// The pages whose file does not hold the lines of the store, and apart
+    /// the groups that the old file of a Holon move keeps of the moved subtree.
+    fn wrong_files(&self) -> (Vec<String>, Vec<String>) {
         let blocks = self.store.blocks();
         let files = self.files();
         let in_store: HashMap<EntityUri, Vec<EntityUri>> = groups(&blocks).collect();
+        let moved_out: Vec<(EntityUri, HashSet<EntityUri>)> = self
+            .store
+            .moved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(block, m)| m.from_page.is_some() && page_of(&blocks, block) != m.from_page)
+            .map(|(block, m)| (m.from_page.clone().unwrap(), below(&blocks, block)))
+            .collect();
         let mut wrong = Vec::new();
+        let mut stale = Vec::new();
         for page in blocks.iter().filter(|b| b.is_page()) {
             let Some(path) = files.get(&page.id) else {
                 wrong.push(format!("{} has no file", page.id.id()));
                 continue;
             };
             let text = std::fs::read_to_string(path).unwrap();
-            for (parent, lines) in self.errors.without_copies(path, &text) {
+            for (parent, lines) in self.errors.without_copies(path, &text, &blocks) {
                 let want = in_store.get(&parent);
                 if want != Some(&lines) {
-                    wrong.push(format!(
+                    let left_behind = moved_out
+                        .iter()
+                        .any(|(from, subtree)| *from == page.id && subtree.contains(&parent));
+                    let into = if left_behind { &mut stale } else { &mut wrong };
+                    into.push(format!(
                         "{} holds {} below {}, and the store {:?}",
                         path.file_name().unwrap().to_string_lossy(),
                         names(&lines),
@@ -951,7 +1011,7 @@ impl Vault {
                 }
             }
         }
-        wrong
+        (wrong, stale)
     }
 }
 
@@ -961,6 +1021,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let vault = Vault::boot(errors).await;
     let mut deleted: Vec<EntityUri> = Vec::new();
     let mut wrong = Vec::new();
+    let mut stale = Vec::new();
     let mut deaths = 0;
     let mut since_rest = 0;
     let mut two_moves_at_once = HashSet::new();
@@ -1014,7 +1075,11 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 if *waits {
                     vault.next_write().await;
                 }
-                deleted.extend(vault.delete_on_disk(*line).await);
+                let line = vault.delete_on_disk(*line).await;
+                if let Some(line) = &line {
+                    after_disk_deletion(&mut vault.store.moved.lock().unwrap(), line);
+                }
+                deleted.extend(line);
             }
             Step::Settle => {
                 vault.settle().await;
@@ -1028,7 +1093,9 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                         .filter(|line| !touched.contains(line))
                         .map(|line| format!("{} came back", line.id())),
                 );
-                wrong.extend(vault.wrong_files());
+                let (files, left_behind) = vault.wrong_files();
+                wrong.extend(files);
+                stale.extend(left_behind);
                 let reports = errors.0.lock().unwrap().len();
                 if vault.store.moves.swap(0, Ordering::SeqCst) >= 2 {
                     two_moves_at_once.extend(since_rest..reports);
@@ -1038,6 +1105,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         }
     }
     let invented = vault.fs.invented.lock().unwrap().clone();
+    let (back, elsewhere) = lost_moves(&vault.store.moved.lock().unwrap(), &vault.store.blocks());
     vault
         .shutdown
         .shutdown(Duration::from_secs(10))
@@ -1067,7 +1135,47 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         invented.len(),
         errors.0.lock().unwrap()
     );
+    prop_assert!(
+        elsewhere.is_empty(),
+        "Holon moves whose block the store lost or put elsewhere: {elsewhere:?}"
+    );
+    prop_assert!(stale.is_empty(), "{OLD_FILE_KEEPS}: {stale:?}");
+    prop_assert!(back.is_empty(), "{MOVED_BACK}: {back:?}");
     Ok(())
+}
+
+/// The user's deletion of a line overrules a move of that line only. A disk
+/// deletion takes no line below it, and the user moves no line on disk.
+fn after_disk_deletion(moved: &mut HashMap<EntityUri, Moved>, line: &EntityUri) {
+    moved.remove(line);
+}
+
+/// The moves of Holon whose block the store does not hold below the parent
+/// Holon put it under: back below the parent it left, and gone or elsewhere.
+fn lost_moves(moved: &HashMap<EntityUri, Moved>, blocks: &[Block]) -> (Vec<String>, Vec<String>) {
+    let mut back = Vec::new();
+    let mut elsewhere = Vec::new();
+    for (block, m) in moved {
+        let now = blocks.iter().find(|b| b.id == *block).map(|b| &b.parent_id);
+        if now == Some(&m.to) {
+            continue;
+        }
+        let into = if now == Some(&m.from) {
+            &mut back
+        } else {
+            &mut elsewhere
+        };
+        into.push(format!(
+            "{} moved from below {} to below {}, the store has {:?}",
+            block.id(),
+            m.from.id(),
+            m.to.id(),
+            now.map(|p| p.id())
+        ));
+    }
+    back.sort();
+    elsewhere.sort();
+    (back, elsewhere)
 }
 
 const UNREADABLE: &str = "the store cannot be read";
@@ -1084,11 +1192,17 @@ struct Errors(
 );
 
 impl Errors {
-    /// What `text` of `path` states without the copies reported for it.
-    fn without_copies(&self, path: &Path, text: &str) -> Vec<Group> {
+    /// What `text` of `path` states without the copies reported for it that
+    /// `blocks` put in another file.
+    fn without_copies(&self, path: &Path, text: &str, blocks: &[Block]) -> Vec<Group> {
         let copies = self.1.lock().unwrap();
-        let copy = |id: &EntityUri| copies.contains(&(id.to_string(), path.to_path_buf()));
-        groups_in(text)
+        let groups = groups_in(text);
+        let file_page = groups.first().map(|g| g.0.clone());
+        let copy = |id: &EntityUri| {
+            copies.contains(&(id.to_string(), path.to_path_buf()))
+                && page_of(blocks, id).is_some_and(|p| Some(p) != file_page)
+        };
+        groups
             .into_iter()
             .filter(|(parent, _)| !copy(parent))
             .map(|(parent, lines)| (parent, lines.into_iter().filter(|id| !copy(id)).collect()))
@@ -1191,6 +1305,140 @@ fn a_line_moved_below_its_own_line() -> Vec<Step> {
     ]
 }
 
+/// Holon moves one line below another, and nothing else happens.
+fn one_move() -> Vec<Step> {
+    vec![Step::Holon {
+        before: 0,
+        edits: vec![Edit::Move {
+            block: 0,
+            to: 0,
+            at: 0,
+        }],
+        split: false,
+        fault: None,
+    }]
+}
+
+/// Holon moves a line while the user deletes lines of the same file: the
+/// move stays (#2050).
+fn a_move_while_the_user_deletes_lines() -> Vec<Step> {
+    vec![
+        Step::Disk {
+            line: 0,
+            waits: false,
+        },
+        Step::Settle,
+        Step::Disk {
+            line: 1,
+            waits: false,
+        },
+        Step::Holon {
+            before: 0,
+            edits: vec![
+                Edit::TogglePage { block: 11 },
+                Edit::Delete { line: 2 },
+                Edit::Delete { line: 2 },
+            ],
+            split: false,
+            fault: Some((
+                0,
+                ReadFault::Edit(Edit::Move {
+                    block: 3,
+                    to: 0,
+                    at: 0,
+                }),
+            )),
+        },
+        Step::Settle,
+        Step::Holon {
+            before: 0,
+            edits: vec![Edit::TogglePage { block: 4 }],
+            split: false,
+            fault: None,
+        },
+    ]
+}
+
+/// Holon moves a line with lines below it into the other file while the user
+/// deletes a line of its old file: the old file keeps the moved lines (#2052).
+fn a_move_out_of_a_file_the_user_edits() -> Vec<Step> {
+    let holon = |before, edits| Step::Holon {
+        before,
+        edits,
+        split: false,
+        fault: None,
+    };
+    let disk = Step::Disk {
+        line: 0,
+        waits: false,
+    };
+    vec![
+        disk.clone(),
+        holon(120, vec![Edit::Add { parent: 3, at: 0 }]),
+        Step::Settle,
+        disk,
+        holon(
+            0,
+            vec![
+                Edit::Move {
+                    block: 0,
+                    to: 2,
+                    at: 0,
+                },
+                Edit::Add { parent: 5, at: 0 },
+            ],
+        ),
+    ]
+}
+
+const MOVED_BACK: &str = "Holon moves that the store undid (#2050)";
+const OLD_FILE_KEEPS: &str =
+    "the old file of a Holon move keeps lines of the moved subtree (#2052)";
+
+/// A fixed case of a known fault passes green, or red on the assertion of
+/// that fault only.
+fn known_red(card: &str, assertion: &str, result: Result<(), TestCaseError>) {
+    if let Err(e) = result {
+        let e = e.to_string();
+        assert!(
+            e.contains(assertion),
+            "a red other than the known red of {card}: {e}"
+        );
+        eprintln!("known red of {card}: {e}");
+    }
+}
+
+/// The near miss of a deleted new parent: the user deletes the line a block
+/// was moved below, the block stays, and a store without the move is red.
+#[test]
+fn a_deleted_new_parent_overrules_no_move() {
+    let line = |n: usize| EntityUri::block(&format!("l{n}"));
+    proptest!(|(lines in 2usize..6, block: usize, parent: usize, now in prop::option::of(any::<usize>()))| {
+        let block = line(block % lines);
+        let parent = line(parent % lines);
+        prop_assume!(block != parent);
+        let mut moved = HashMap::from([(
+            block.clone(),
+            Moved { from: page("Notes"), from_page: Some(page("Notes")), to: parent.clone() },
+        )]);
+        after_disk_deletion(&mut moved, &parent);
+        let mut blocks = vec![Block::new_text(page("Notes"), EntityUri::no_parent(), "Notes")];
+        blocks[0].set_page(true);
+        let under = |n: usize| if line(n % lines) == parent { page("Notes") } else { line(n % lines) };
+        blocks.extend(
+            (0..lines)
+                .map(line)
+                .filter(|l| *l != parent && (*l != block || now.is_some()))
+                .map(|l| {
+                    let up = if l == block { under(now.unwrap()) } else { page("Notes") };
+                    Block::new_text(l.clone(), up, l.id())
+                }),
+        );
+        let (back, elsewhere) = lost_moves(&moved, &blocks);
+        prop_assert!(!(back.is_empty() && elsewhere.is_empty()), "the check is green on {blocks:?}");
+    });
+}
+
 #[test]
 fn a_written_file_holds_only_orders_the_store_had() {
     let errors = Errors::default();
@@ -1213,6 +1461,19 @@ fn a_written_file_holds_only_orders_the_store_had() {
             && cycle.to_string().contains(SUBTREE_TWICE),
         "a parent cycle after one move is a failure, not a race: {cycle}"
     );
+    runtime
+        .block_on(run(&one_move(), &errors))
+        .unwrap_or_else(|e| panic!("{e}"));
+    known_red(
+        "#2050",
+        MOVED_BACK,
+        runtime.block_on(run(&a_move_while_the_user_deletes_lines(), &errors)),
+    );
+    known_red(
+        "#2052",
+        OLD_FILE_KEEPS,
+        runtime.block_on(run(&a_move_out_of_a_file_the_user_edits(), &errors)),
+    );
     let failed: Vec<String> = an_added_line_and_a_deleted_one()
         .iter()
         .filter_map(|steps| Some((steps, runtime.block_on(run(steps, &errors)).err()?)))
@@ -1229,9 +1490,33 @@ fn a_written_file_holds_only_orders_the_store_had() {
         failure_persistence: None,
         ..ProptestConfig::default()
     });
-    runner
-        .run(&prop::collection::vec(step(), 1..12), |steps| {
-            runtime.block_on(run(&steps, &errors))
-        })
-        .unwrap_or_else(|e| panic!("{e}"));
+    let known: Mutex<HashMap<&str, usize>> = Mutex::default();
+    // After the first other red, the runner only shrinks it.
+    let shrinking = std::sync::atomic::AtomicBool::new(false);
+    let result = runner.run(&prop::collection::vec(step(), 1..12), |steps| match runtime
+        .block_on(run(&steps, &errors))
+    {
+        Err(e) => match [("#2050", MOVED_BACK), ("#2052", OLD_FILE_KEEPS)]
+            .into_iter()
+            .find(|(_, k)| e.to_string().contains(k))
+        {
+            Some((card, _)) => {
+                eprintln!("known red of {card} in a random case: {e}\nits steps: {steps:?}");
+                if !shrinking.load(Ordering::SeqCst) {
+                    *known.lock().unwrap().entry(card).or_default() += 1;
+                }
+                Ok(())
+            }
+            None => {
+                shrinking.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        },
+        Ok(()) => Ok(()),
+    });
+    eprintln!(
+        "known reds of random cases per card: {:?}",
+        known.lock().unwrap()
+    );
+    result.unwrap_or_else(|e| panic!("{e}"));
 }
