@@ -2162,17 +2162,17 @@ async fn run_file_sync_controller(
     // Two periodic tickers backstop the notify-driven
     // `file_rx` path:
     //
-    // - `poll_tick` (100ms): re-stats every tracked `last_projection` entry.
-    //   Cheap — short-circuited by an `(mtime, size)` signature so unchanged
-    //   files don't read.
+    // - `poll_tick` (5s): re-stats every tracked `last_projection` entry.
+    //   One stat() per tracked file per tick, so it scales with the vault; an
+    //   `(mtime, size)` signature skips reading unchanged files.
     // - `discovery_tick` (2s): walks the full tree via `scan_directory` to pick
     //   up files created during notify's unarmed window on macOS. Expensive
     //   (rebuilds `ignore::WalkBuilder` gitignore DFAs) so deliberately
     //   infrequent.
     //
-    // Missed FSEvents now become a 100ms latency blip
+    // Missed FSEvents now become a ≤5s latency blip
     // for modifications and ≤2s for brand-new files.
-    let mut poll_tick = tokio::time::interval(tokio::time::Duration::from_millis(100));
+    let mut poll_tick = tokio::time::interval(tokio::time::Duration::from_secs(5));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut discovery_tick = tokio::time::interval(tokio::time::Duration::from_secs(2));
     discovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
