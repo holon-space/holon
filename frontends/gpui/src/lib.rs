@@ -1049,7 +1049,12 @@ fn spawn_boot_report_pump(
 
 // ── HolonApp: GPUI view ────────────────────────────────────────────────────
 
-/// Publishes the UI watermark and draws a frame that shows it.
+/// Publishes the UI watermark; in debug builds also draws a frame that shows
+/// it.
+///
+/// The frame is only for windowed tests that settle on the render epoch. It
+/// notifies the root view, which re-renders the whole window on every engine
+/// seq, so release builds leave it out.
 ///
 /// A bridge for data up to the sampled seq was woken before the sample, but
 /// may still be queued behind this task, or re-queued after a poll it was in:
@@ -1064,7 +1069,10 @@ fn spawn_epoch_relay(
             let reached = watermark
                 .sample()
                 .expect("the query engine reports its routed seq");
-            if watermark.publish(reached) && this.update(cx, |_, cx| cx.notify()).is_err() {
+            if watermark.publish(reached)
+                && cfg!(debug_assertions)
+                && this.update(cx, |_, cx| cx.notify()).is_err()
+            {
                 return;
             }
             changed.await;
