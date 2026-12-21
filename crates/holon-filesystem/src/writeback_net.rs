@@ -1074,6 +1074,10 @@ mod tests {
         /// of the slug check, and at most one per input change.
         const RECHECK_IDLE: &str = "a slug refusal is rechecked only after an input of the \
                                     slug check changes, once per change";
+        /// A recheck ingests the file like a catch-up, so the two never run
+        /// side by side on one document.
+        const RECHECK_ALONE: &str = "no catch-up of a document starts while its slug recheck \
+                                     is in flight";
 
         #[derive(Debug, Clone, Copy)]
         pub(super) enum Outcome {
@@ -1159,6 +1163,8 @@ mod tests {
             slug_input_pending: BTreeMap<&'static str, bool>,
             /// The rechecks the net asked for with no such change.
             idle_rechecks: Vec<String>,
+            /// The catch-ups the net asked for beside a running recheck.
+            beside_rechecks: Vec<String>,
         }
 
         impl Model {
@@ -1181,6 +1187,7 @@ mod tests {
                     counter: 0,
                     slug_input_pending: BTreeMap::new(),
                     idle_rechecks: Vec::new(),
+                    beside_rechecks: Vec::new(),
                 }
             }
 
@@ -1203,7 +1210,19 @@ mod tests {
                         ));
                     }
                 }
-                self.outstanding.extend(requests);
+                self.outstanding.extend(requests.iter().cloned());
+                for req in requests
+                    .iter()
+                    .filter(|r| CATCH_UP.contains(&&*r.transition))
+                {
+                    if self.running(RECHECK_SLUG, req.subject.as_str()) {
+                        self.beside_rechecks.push(format!(
+                            "{} {}",
+                            req.transition,
+                            req.subject.as_str()
+                        ));
+                    }
+                }
             }
 
             fn running(&self, transition: &str, doc: &str) -> bool {
@@ -1394,6 +1413,11 @@ mod tests {
                     self.idle_rechecks.is_empty(),
                     "{RECHECK_IDLE}: {:?}",
                     self.idle_rechecks
+                );
+                prop_assert!(
+                    self.beside_rechecks.is_empty(),
+                    "{RECHECK_ALONE}: {:?}",
+                    self.beside_rechecks
                 );
                 running_catch_ups_stay_unsettled(&self.net)?;
                 let unsettled = unsettled(&self.net);
@@ -1613,6 +1637,14 @@ mod tests {
                     Complete(0, SlugRefused),
                     Advance(250),
                     Advance(250),
+                ],
+                // The file changes while its recheck runs.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    DiskMoves(0),
+                    Complete(0, Done),
                 ],
                 // New bytes of a refused file are read: the recheck admits
                 // them.
