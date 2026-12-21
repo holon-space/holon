@@ -250,6 +250,8 @@ crates/holon-net-shell/tests/pid_file_support/mod.rs	liveness	began.elapsed() < 
 crates/holon-netd/tests/netd_start_pid_file.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
+crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	started.elapsed() < Duration::from_secs(20),
+crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
 crates/holon-plugin-host/tests/vault_scan_latency.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-rows/tests/mapper_bounds.rs	timing	holon_api::duration_budget::DurationBudget::small("refusal of 500 000 digits", CEILING)
 crates/holon-turso/tests/stuck_actor_watch.rs	liveness	Instant::now() < deadline,

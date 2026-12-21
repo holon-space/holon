@@ -739,3 +739,298 @@ mod read_only_home {
         assert!(!path.exists(), "the deleted page's file is gone");
     }
 }
+
+/// A write whose merge base cannot be stored stays open. The deletion of its
+/// page ends it before the file goes, so the undo writes the page whole. Fixed
+/// scenarios: each one injects a fault at a named step.
+mod open_write {
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use async_trait::async_trait;
+    use holon_filesystem::fs_port::FileMeta;
+    use holon_filesystem::fs_port::FileStamp;
+    use holon_filesystem::fs_port::FileSystem;
+    use holon_filesystem::fs_port::RealFileSystem;
+    use holon_filesystem::fs_port::ScannedEntries;
+    use holon_filesystem::fs_port::SlotBefore;
+    use holon_filesystem::fs_port::StampedRead;
+    use holon_filesystem::fs_port::WriteBack;
+
+    use super::*;
+
+    /// The real file system, except that no merge base can be stored while
+    /// `refuses_bases` is set, and `intent_stays` fails the next removal of an
+    /// Intent.
+    #[derive(Default)]
+    struct NoBases {
+        refuses_bases: AtomicBool,
+        intent_stays: AtomicBool,
+    }
+
+    fn is_base(path: &Path) -> bool {
+        path.parent()
+            .is_some_and(|dir| dir.file_name().is_some_and(|n| n == "bases"))
+            && path.extension().is_none()
+    }
+
+    #[async_trait]
+    impl FileSystem for NoBases {
+        async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            RealFileSystem.read_to_string(path).await
+        }
+        async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            RealFileSystem.read(path).await
+        }
+        async fn read_lines_until(
+            &self,
+            path: &Path,
+            stop: for<'s> fn(&'s str) -> bool,
+        ) -> std::io::Result<String> {
+            RealFileSystem.read_lines_until(path, stop).await
+        }
+        async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+            RealFileSystem.read_stamped(path).await
+        }
+        async fn write_if_unchanged(
+            &self,
+            path: &Path,
+            expected: &FileStamp,
+            contents: &[u8],
+        ) -> std::io::Result<WriteBack> {
+            RealFileSystem
+                .write_if_unchanged(path, expected, contents)
+                .await
+        }
+        async fn write_swapping(
+            &self,
+            path: &Path,
+            contents: &[u8],
+            slot: SlotBefore,
+        ) -> std::io::Result<Option<String>> {
+            RealFileSystem.write_swapping(path, contents, slot).await
+        }
+        async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+            RealFileSystem.write_new(path, contents).await
+        }
+        async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+            if is_base(path) && self.refuses_bases.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    format!("no space left for {}", path.display()),
+                ));
+            }
+            RealFileSystem.write(path, contents).await
+        }
+        async fn remove(&self, path: &Path) -> std::io::Result<()> {
+            if path.extension().is_some_and(|e| e == "intent")
+                && self.intent_stays.swap(false, Ordering::SeqCst)
+            {
+                return Err(std::io::Error::other(format!(
+                    "{} cannot be removed",
+                    path.display()
+                )));
+            }
+            RealFileSystem.remove(path).await
+        }
+        async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            RealFileSystem.rename(from, to).await
+        }
+        async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            RealFileSystem.create_dir_all(path).await
+        }
+        async fn scan_directory(&self, root: &Path) -> std::io::Result<ScannedEntries> {
+            RealFileSystem.scan_directory(root).await
+        }
+        async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+            RealFileSystem.metadata(path).await
+        }
+        fn exists(&self, path: &Path) -> bool {
+            RealFileSystem.exists(path)
+        }
+        async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+            RealFileSystem.read_own_file(path).await
+        }
+        async fn read_exchange_slot(
+            &self,
+            page: &Path,
+            recorded: Option<u64>,
+        ) -> std::io::Result<Option<holon_filesystem::fs_port::SlotText>> {
+            RealFileSystem.read_exchange_slot(page, recorded).await
+        }
+        fn list_dir(&self, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+            RealFileSystem.list_dir(dir)
+        }
+        fn entry_at(
+            &self,
+            path: &Path,
+        ) -> std::io::Result<Option<holon_filesystem::state_dir::EntryKind>> {
+            RealFileSystem.entry_at(path)
+        }
+        fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+            RealFileSystem.create_dir(path)
+        }
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            RealFileSystem.canonicalize(path)
+        }
+    }
+
+    fn intents(root: &Path) -> Vec<PathBuf> {
+        match std::fs::read_dir(root.join(".holon/bases")) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "intent"))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("read .holon/bases: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_page_whose_base_failed_at_the_write_leaves_no_trace() {
+        deleted_with_open_write(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_deleted_page_whose_base_failed_at_write_and_ingest_leaves_no_trace() {
+        deleted_with_open_write(true, false).await;
+    }
+
+    /// The Intent cannot be removed at the first try of the deletion.
+    #[tokio::test]
+    async fn a_deleted_page_keeps_its_file_until_its_open_write_ended() {
+        deleted_with_open_write(true, true).await;
+    }
+
+    async fn deleted_with_open_write(fails_at_ingest: bool, intent_stays: bool) {
+        let fs = Arc::new(NoBases::default());
+        let mut v = vault();
+        v.controller = v.restart_over(fs.clone());
+        let notes = v.path.clone();
+        let _ = v.controller.on_file_changed(&notes).await.unwrap();
+        let root = notes.parent().unwrap().to_path_buf();
+
+        let doomed = MintedPage::new("20261102T100000", "20261102T100001", "Origin");
+        v.put(doomed.page.clone());
+        v.put(doomed.kid.clone());
+        fs.refuses_bases.store(true, Ordering::SeqCst);
+        let written = v
+            .controller
+            .on_block_changed(&doomed.page.id, &upsert(&doomed.kid))
+            .await;
+        let e = format!("{:#}", written.unwrap_err());
+        assert!(e.contains("store the merge base"), "the write: {e}");
+        if !fails_at_ingest {
+            fs.refuses_bases.store(false, Ordering::SeqCst);
+        }
+        let before = files_naming(&v, &doomed.page.id);
+        assert_eq!(before.len(), 1, "the new page owns one file: {before:?}");
+        let home = root.join(&before[0]);
+        let bytes = std::fs::read_to_string(&home).unwrap();
+        let mut checks = Checks::default();
+        let open = intents(&root);
+        checks.see(
+            "the write stays open: its Intent is on disk",
+            open.len() == 1,
+            &open,
+        );
+
+        let _ = v.controller.on_file_changed(&home).await.unwrap();
+        fs.refuses_bases.store(false, Ordering::SeqCst);
+
+        let case = Case {
+            creation: vec![Writer::Render],
+            deletion: Deletion::Delete,
+            order: vec![0, 1],
+            registry_lag: 0,
+            aliases: false,
+        };
+        fs.intent_stays.store(intent_stays, Ordering::SeqCst);
+        if delete(&mut v, &doomed, &case).await {
+            v.controller
+                .re_render_all_tracked(&Default::default())
+                .await
+                .unwrap_or_else(|e| panic!("bulk pass: {e:#}"));
+        }
+        if intent_stays {
+            assert!(
+                !fs.intent_stays.load(Ordering::SeqCst),
+                "RIG: the deletion never tried to remove the Intent"
+            );
+            let stall = v.disclosures.calls().pop();
+            checks.see(
+                "the first try shows the stall of the Intent",
+                stall.as_ref().is_some_and(|s| {
+                    s.starts_with(&format!("stalled {}: ", home.display()))
+                        && s.contains("cannot be removed")
+                }),
+                &stall,
+            );
+            checks.see(
+                "the file is still there after the first try",
+                home.exists(),
+                &home,
+            );
+            tokio::time::sleep(holon_filesystem::writeback_net::CATCH_UP_BACKOFF).await;
+        }
+        v.controller.drive_writeback_net().await.unwrap();
+        let calls = v.disclosures.calls();
+        let held = v.store.lock().unwrap().contains_key(&doomed.page.id);
+        checks.see("the page stays deleted", !held, &held);
+        checks.see("the deleted page's file is gone", !home.exists(), &home);
+        let files = files_naming(&v, &doomed.page.id);
+        checks.see("no file or copy names the page", files.is_empty(), &files);
+        let conflicts: Vec<&String> = calls
+            .iter()
+            .filter(|c| {
+                !["stalled ", "resumed ", "recovered ", "cleared "]
+                    .iter()
+                    .any(|kind| c.starts_with(kind))
+            })
+            .collect();
+        checks.see("no conflict notice", conflicts.is_empty(), &conflicts);
+        let mut stalled: Vec<&str> = Vec::new();
+        for call in &calls {
+            if let Some(rest) = call.strip_prefix("stalled ") {
+                stalled.push(rest);
+            } else if let Some(path) = call.strip_prefix("resumed ") {
+                stalled.retain(|s| !s.starts_with(&format!("{path}: ")));
+            }
+        }
+        checks.see("each stall notice ended", stalled.is_empty(), &stalled);
+        let left = intents(&root);
+        checks.see("no record of an open write", left.is_empty(), &left);
+
+        restore(&mut v, &doomed, Deletion::Delete).await;
+        let now = std::fs::read_to_string(&home).ok();
+        checks.see(
+            "the undo writes the page again whole",
+            now.as_ref() == Some(&bytes),
+            &now,
+        );
+        let files = files_naming(&v, &doomed.page.id);
+        checks.see(
+            "no copy of the page after the undo",
+            files == before,
+            &files,
+        );
+        assert!(checks.failed.is_empty(), "{}", checks.failed.join("\n"));
+    }
+
+    /// Collects every failed check, so a failed one hides no later one.
+    #[derive(Default)]
+    struct Checks {
+        failed: Vec<String>,
+    }
+
+    impl Checks {
+        fn see(&mut self, what: &'static str, holds: bool, seen: &dyn std::fmt::Debug) {
+            if !holds {
+                self.failed.push(format!("{what}: {seen:?}"));
+            }
+        }
+    }
+}

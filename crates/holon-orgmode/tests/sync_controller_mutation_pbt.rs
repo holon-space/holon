@@ -4574,10 +4574,14 @@ mod intermediate_ancestor_writeback_hole {
 
 /// Captures the degraded conditions a refused ingest raises, as
 /// `"<path>|<reason>"` — the banner's own payload, so a test asserts on what
-/// the user would read rather than on a log line — and the paths whose
-/// condition was lifted.
+/// the user would read rather than on a log line — the paths whose
+/// condition was lifted, and the paths whose share-file hold was cleared.
 #[derive(Default)]
-struct RefusalLog(Mutex<Vec<String>>, Mutex<Vec<std::path::PathBuf>>);
+struct RefusalLog(
+    Mutex<Vec<String>>,
+    Mutex<Vec<std::path::PathBuf>>,
+    Mutex<Vec<std::path::PathBuf>>,
+);
 
 impl holon_filesystem::WritebackDisclosure for RefusalLog {
     fn writeback_degraded(&self, _: &str) {}
@@ -4649,6 +4653,11 @@ impl holon_filesystem::WritebackDisclosure for RefusalLog {
     fn written_files_unrecorded(&self, _: &std::path::Path, _: &[&std::path::Path], _: &str) {}
     fn written_files_recorded(&self, _: &std::path::Path) {}
     fn deleted_block_gone_from_file(&self, _: &holon_api::EntityUri) {}
+    fn file_condition_cleared(&self, path: &std::path::Path, kind: &'static str) {
+        if kind == holon_conditions::ConditionKind::SHARE_FILE_HELD {
+            self.2.lock().unwrap().push(path.to_path_buf());
+        }
+    }
 }
 
 /// D102.a — two vault files that both declare the same block `:ID:`.
@@ -5019,6 +5028,134 @@ mod duplicate_block_slug_tests {
             "the claimant no longer declares the slug, so the refusal has nothing left to stand \
              on and the file must ingest"
         );
+    }
+
+    /// The side whose edit drops the shared slug.
+    #[derive(Debug, Clone, Copy)]
+    enum Lifter {
+        Claimant,
+        Refused,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LiftCase {
+        /// The second file is ingested first and claims the slug.
+        second_claims: bool,
+        lifter: Lifter,
+        /// The refused file is ingested once more before the lifting edit.
+        refused_again: bool,
+        /// The claimant's edit is ingested before the refused file.
+        claimant_edit_ingested: bool,
+    }
+
+    /// A slug refusal holds the refused file until an edit drops the shared
+    /// slug; then the next ingest of the refused file clears its hold once,
+    /// and the claimant is never held.
+    async fn check_a_slug_refusal_clears(case: LiftCase) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut fixture = TestFixture::new_with(temp_dir.path(), vec!["First".to_string()], false);
+        let log = Arc::new(RefusalLog::default());
+        fixture.controller = fixture.controller.with_writeback_disclosure(log.clone());
+        fixture.controller.initialize().await.expect("initialize");
+
+        let first = fixture.root_dir.join("First.org");
+        let second = fixture.root_dir.join("Second.org");
+        tokio::fs::write(&first, FIRST).await.unwrap();
+        tokio::fs::write(&second, SECOND).await.unwrap();
+        let (claimant, refused) = if case.second_claims {
+            (&second, &first)
+        } else {
+            (&first, &second)
+        };
+        let refusal = IngestOutcome::RefusedWhileClaimed(ClaimedId::BlockSlug(EntityUri::block(
+            "dupblk-shared",
+        )));
+        assert_eq!(
+            fixture.controller.on_file_changed(claimant).await.unwrap(),
+            IngestOutcome::Ingested,
+            "{case:?}: the claimant ingests"
+        );
+        let ingests = if case.refused_again { 2 } else { 1 };
+        for _ in 0..ingests {
+            assert_eq!(
+                fixture.controller.on_file_changed(refused).await.unwrap(),
+                refusal,
+                "{case:?}: the second file to declare the slug is refused"
+            );
+        }
+        let cleared = |file: &std::path::Path| {
+            log.2
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.file_name() == file.file_name())
+                .count()
+        };
+        assert_eq!(cleared(refused), 0, "{case:?}: cleared while still refused");
+
+        let lifter = match case.lifter {
+            Lifter::Claimant => claimant,
+            Lifter::Refused => refused,
+        };
+        let text = tokio::fs::read_to_string(lifter).await.unwrap();
+        tokio::fs::write(lifter, text.replace("dupblk-shared", "dupblk-renamed"))
+            .await
+            .unwrap();
+        if matches!(case.lifter, Lifter::Claimant) && case.claimant_edit_ingested {
+            assert_eq!(
+                fixture.controller.on_file_changed(claimant).await.unwrap(),
+                IngestOutcome::Ingested,
+                "{case:?}: the claimant's edit ingests"
+            );
+        }
+        assert_eq!(
+            fixture.controller.on_file_changed(refused).await.unwrap(),
+            IngestOutcome::Ingested,
+            "{case:?}: no file declares the slug twice, so the refused file ingests"
+        );
+        assert_eq!(
+            cleared(refused),
+            1,
+            "{case:?}: the refused file's hold is cleared exactly once: {:?}",
+            log.2.lock().unwrap()
+        );
+        assert_eq!(
+            cleared(claimant),
+            0,
+            "{case:?}: the claimant was never held: {:?}",
+            log.2.lock().unwrap()
+        );
+    }
+
+    /// The clear that `a_change_in_holon_reaches_its_files_whole` reads from
+    /// the CLEARED log line.
+    #[test]
+    fn a_slug_refusal_clears_once_an_edit_drops_the_slug() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let case = (
+            any::<bool>(),
+            prop_oneof![Just(Lifter::Claimant), Just(Lifter::Refused)],
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(second_claims, lifter, refused_again, claimant_edit_ingested)| LiftCase {
+                    second_claims,
+                    lifter,
+                    refused_again,
+                    claimant_edit_ingested,
+                },
+            );
+        TestRunner::new(ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })
+        .run(&case, |case| {
+            rt.block_on(check_a_slug_refusal_clears(case));
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }
 

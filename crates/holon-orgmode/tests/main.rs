@@ -1,6 +1,7 @@
 #[cfg(feature = "di")]
 mod a_change_in_holon_reaches_its_files_whole;
 mod a_deleted_page_leaves_no_file;
+mod a_file_naming_a_stored_block_makes_no_page;
 mod a_lagging_page_registry_keeps_the_page_header;
 mod a_registered_mount_file_takes_edits_after_boot;
 mod a_retracted_page_root_keeps_the_page_header;

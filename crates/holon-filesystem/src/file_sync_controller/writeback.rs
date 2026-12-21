@@ -701,8 +701,8 @@ impl FileSyncController {
             Ok(ProjectionWrite::Changed) => match self.read_if_present(&path).await {
                 Ok(now) if now.as_deref() == basis.content.as_deref() => {
                     let cause = format!(
-                        "Holon did not write {}: its stamp keeps changing while its bytes do \
-                         not; some process keeps rewriting it",
+                        "Holon's change is not in {}: another process saved the file with the \
+                         text that it had before; Holon tries again",
                         path.display()
                     );
                     self.disclose_stall(doc, &path, &cause);
@@ -814,6 +814,11 @@ impl FileSyncController {
             self.owed.remove(doc);
             return unchanged();
         }
+        if let Err(e) = self.drop_open_write(&canonical).await {
+            let cause = format!("end the open write of {}: {e:#}", path.display());
+            self.disclose_stall(doc, &path, &cause);
+            return EffectResult::Failed(Cause::retryable(cause));
+        }
         let removed = match exists {
             true => self.fs.remove(&path).await,
             false => Ok(()),
@@ -836,7 +841,9 @@ impl FileSyncController {
         // This effect's outputs set the net's tokens: unhomed first, the
         // forget writes none of its own over the tokens this firing read.
         self.doc_home.remove_at(&canonical);
-        self.forget_file_state(&canonical).await;
+        if let Err(e) = self.forget_file_state(&canonical).await {
+            return EffectResult::Failed(Cause::definite(format!("{e:#}")));
+        }
         self.run_post_write_hook(&path);
         info!(
             "[FileSyncController] Removed {}: its page is deleted",

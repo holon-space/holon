@@ -2612,7 +2612,7 @@ impl FileSyncController {
                 "[FileSyncController] Deleted file {} has no document entity — nothing to cascade",
                 path.display()
             );
-            self.forget_file_state(canonical).await;
+            self.forget_file_state(canonical).await?;
             return Ok(());
         };
         let document_uri = document.id.clone();
@@ -2701,7 +2701,7 @@ impl FileSyncController {
                         document_uri,
                         current_path.display(),
                     );
-                    self.forget_file_state(canonical).await;
+                    self.forget_file_state(canonical).await?;
                     return Ok(());
                 }
             }
@@ -2725,7 +2725,7 @@ impl FileSyncController {
                  evidence that this document ever lived at this path, and cascading on one \
                  deletes a live document's content. The vanished path is dropped from tracking.",
             );
-            self.forget_file_state(canonical).await;
+            self.forget_file_state(canonical).await?;
             return Ok(());
         }
 
@@ -2750,6 +2750,8 @@ impl FileSyncController {
         self.ingest_adopters(adopters, released, path).await?;
 
         let blocks = self.block_reader.get_blocks(&document_uri).await?;
+        // Before the first delete: a failed end changes nothing in the store.
+        self.drop_open_write(canonical).await?;
         info!(
             "[FileSyncController] File deleted externally: {} — cascade-deleting document {} ({} \
              blocks; authority: {authority})",
@@ -2829,7 +2831,7 @@ impl FileSyncController {
         ) {
             disclosure.writeback_resumed(path);
         }
-        self.forget_file_state(canonical).await;
+        self.forget_file_state(canonical).await?;
         self.vanished.insert(document_uri.clone());
         // Also clear the diff base so a later re-create of the same document
         // id starts from an empty base (all blocks are creates), not from the
@@ -3754,8 +3756,11 @@ impl FileSyncController {
         Ok(())
     }
 
-    /// Drop every per-file tracking entry for a vanished path.
-    async fn forget_file_state(&mut self, canonical: &CanonicalPath) {
+    /// Drop every per-file tracking entry for a vanished path. The open write
+    /// ends first, so a failed end keeps the path tracked and the next poll
+    /// repeats the whole deletion.
+    async fn forget_file_state(&mut self, canonical: &CanonicalPath) -> Result<()> {
+        self.drop_open_write(canonical).await?;
         if let Some(registrar) = &self.alias_registrar {
             registrar.forget_aliases_to(canonical.as_path_buf()).await;
         }
@@ -3851,6 +3856,7 @@ impl FileSyncController {
                 holon_conditions::ConditionKind::SHARE_FILE_HELD,
             );
         }
+        Ok(())
     }
 
     /// Move every per-file tracking entry from `from` to `to` — the rename
@@ -3985,7 +3991,7 @@ impl FileSyncController {
             // `from` was never tracked as a document (e.g. a brand-new file
             // moved in before its first ingest). Drop any stale from-state and
             // ingest `to` as a fresh file — the standard discovery path.
-            self.forget_file_state(&from_canon).await;
+            self.forget_file_state(&from_canon).await?;
             info!(
                 "[FileSyncController] Rename {} -> {}: source had no known document; ingesting                  the destination as a new file",
                 from.display(),
@@ -4005,11 +4011,8 @@ impl FileSyncController {
 
         // The texts and hashes of the file this one replaced are no base of
         // the moved page.
-        if self
-            .last_projection_doc
-            .get(&to_canon)
-            .is_some_and(|page| *page != document_uri)
-        {
+        let replaces_other_page = self.last_projection_doc.get(&to_canon) != Some(&document_uri);
+        if replaces_other_page {
             self.last_projection.remove(&to_canon);
             self.last_projection_hash.remove(&to_canon);
             self.base_source.remove(&to_canon);
@@ -4036,8 +4039,14 @@ impl FileSyncController {
         if let Some(ref registrar) = self.alias_registrar {
             registrar.register_alias(&document_uri, to).await;
         }
+        let carried_from = self
+            .carry_open_write(&from_canon, &to_canon, replaces_other_page)
+            .await?;
         self.record_moved_home(&document_uri, &to_canon, &base)
             .await?;
+        if let Some(from_row) = carried_from {
+            self.drop_open_intent(&from_row).await?;
+        }
         self.reread_if_refused(&document_uri, &to_canon);
 
         // Reconcile the destination bytes into the store (children edits,
@@ -7335,6 +7344,57 @@ impl FileSyncController {
                     // The duplicate-id refusal already ran ahead of the fast
                     // path, so reaching here means this file owns the id.
                     Some(doc) => (doc, false),
+                    // Holon made the page a block (its old file not yet
+                    // removed): Holon's change stands, the file is kept.
+                    None if self
+                        .block_reader
+                        .get_block_authoritative(&id)
+                        .await?
+                        .is_some_and(|b| !b.is_page()) =>
+                    {
+                        // The file stays until Holon removes it, so each boot
+                        // ingests it again: a copy an earlier run made is
+                        // reused.
+                        let dir = path.parent().expect("a vault file has a folder");
+                        let earlier: Vec<PathBuf> = self
+                            .fs
+                            .list_dir(dir)
+                            .with_context(|| {
+                                format!("list the conflict copies in {}", dir.display())
+                            })?
+                            .into_iter()
+                            .filter(|c| holon_core::conflict_copy::is_copy_of(c, path))
+                            .collect();
+                        let known = self
+                            .conflict_copies
+                            .entry(CanonicalPath::new(path))
+                            .or_default();
+                        for copy in earlier {
+                            if !known.contains(&copy) {
+                                known.push(copy);
+                            }
+                        }
+                        let copy = self
+                            .save_conflict_copy(path, &disk_content, &mut None)
+                            .await?;
+                        tracing::warn!(
+                            block_id = %id,
+                            file = %path.display(),
+                            conflict_copy = %copy.display(),
+                            "[FileSyncController] the file's #+ID names a block Holon holds as no \
+                             page; Holon's change stands and the file is not ingested"
+                        );
+                        if let Some(disclosure) = &self.writeback_disclosure {
+                            disclosure.file_edit_overruled(
+                                &id,
+                                path,
+                                &disk_content,
+                                HolonChange::Moved,
+                                &copy,
+                            );
+                        }
+                        return Ok(IngestOutcome::Ingested);
+                    }
                     None => {
                         let parent_id = if segments.len() > 1 {
                             let parent_segments: Vec<&str> =
@@ -7593,8 +7653,11 @@ impl FileSyncController {
         let store_may_be_ahead = !last.is_empty()
             || row_of_other_page
             || !self.last_projection_hash.contains_key(&canonical);
-        let base_fresh =
-            self.base_source.get(&canonical).map(String::as_str) == Some(last.as_str());
+        // Holon's text that may be on the page beside the base: an open write
+        // that did not say whether it landed, or that a save came over.
+        let maybe_landed = self.undecided_intent(&canonical).map(str::to_string);
+        let base_fresh = maybe_landed.is_none()
+            && self.base_source.get(&canonical).map(String::as_str) == Some(last.as_str());
         let old_blocks: HashMap<EntityUri, Block> = if base_fresh
             && self.base_store.is_base_seeded(&base_key)
         {
@@ -7660,20 +7723,22 @@ impl FileSyncController {
                     Err(_) => HashMap::new(),
                 }
             };
-            let seed = match self
-                .undecided_intent(&canonical)
-                .filter(|_| !booted.is_empty())
-            {
+            let seed = match &maybe_landed {
                 Some(intent) => {
                     let intent = ingest_adapter
                         .parse(path, intent, &EntityUri::no_parent(), &self.root_dir)
                         .with_context(|| {
-                            format!("parse the Intent a crash left open on {}", path.display())
+                            format!(
+                                "parse Holon's text that may be on {} beside its base",
+                                path.display()
+                            )
                         })?
                         .blocks;
                     let (seed, edited) =
                         base_per_block(seed, intent, &new_parse.blocks, ingest_adapter.as_ref());
-                    if !edited.is_empty() {
+                    // In a running session a later conflict check discloses an
+                    // edited block; only a crash leaves no one else to tell.
+                    if !edited.is_empty() && !booted.is_empty() {
                         tracing::warn!(path = %path.display(), blocks = ?edited, "[FileSyncController] blocks Holon's open write changed were edited since");
                         if let Some(disclosure) = &self.writeback_disclosure {
                             disclosure.crash_write_ambiguous(path, &edited);
@@ -10036,21 +10101,30 @@ impl FileSyncController {
             None,
         )
         .await?;
-        if !base_hash.is_empty() {
-            if let Some(open) = self.open_exchanges.get(canonical) {
-                if !matches!(
-                    open,
-                    OpenExchange {
-                        write: OpenWrite::Publish,
-                        before: None,
-                        ..
-                    }
-                ) {
-                    self.drop_open_intent(&EntityUri::file(&rel_path.to_string_lossy()))
-                        .await?;
-                }
-                self.open_exchanges.remove(canonical);
+        if base_hash.is_empty() {
+            // The Intent stays for the next start, but this run took the page
+            // in, so Holon's text is no ancestor of the next read.
+            if let Some(open) = self
+                .open_exchanges
+                .get_mut(canonical)
+                .filter(|open| open.page == PageNow::Unknown)
+            {
+                open.page = PageNow::Save;
+                open.before = None;
             }
+        } else if let Some(open) = self.open_exchanges.get(canonical) {
+            if !matches!(
+                open,
+                OpenExchange {
+                    write: OpenWrite::Publish,
+                    before: None,
+                    ..
+                }
+            ) {
+                self.drop_open_intent(&EntityUri::file(&rel_path.to_string_lossy()))
+                    .await?;
+            }
+            self.open_exchanges.remove(canonical);
         }
         Ok(())
     }
@@ -10301,12 +10375,22 @@ impl FileSyncController {
                 }
             };
             let path = canonical.as_path_buf().clone();
+            // Each write empties the hash of its row first, so another text's
+            // hash is of a page read in after it.
+            let page = match (&write, self.last_projection_hash.get(&canonical)) {
+                (OpenWrite::Write { intent }, Some(read_in))
+                    if *read_in != self.projection_hash(intent) =>
+                {
+                    PageNow::Save
+                }
+                _ => PageNow::Unknown,
+            };
             self.open_exchanges.insert(
                 canonical,
                 OpenExchange {
                     write,
                     exchange_inode,
-                    page: PageNow::Unknown,
+                    page,
                     before: None,
                     staged_save: None,
                 },
@@ -10471,6 +10555,68 @@ impl FileSyncController {
             open.page = PageNow::Save;
         }
         back
+    }
+
+    /// The page of `canonical` left the store: Holon's text that may be on
+    /// the file is no ancestor of any page that comes to this path. An open
+    /// share-mount exchange ends through its slot.
+    async fn drop_open_write(&mut self, canonical: &CanonicalPath) -> Result<()> {
+        let Some(open) = self
+            .open_exchanges
+            .get(canonical)
+            .filter(|open| open.exchange_inode.is_none())
+        else {
+            return Ok(());
+        };
+        if open.intent().is_some() {
+            let row = self.file_row_of(canonical.as_path_buf())?;
+            self.drop_open_intent(&row).await?;
+        }
+        self.open_exchanges.remove(canonical);
+        Ok(())
+    }
+
+    /// Moves the open write of a renamed page to `to`, its Intent first. A
+    /// write of the same page at `to` is the later one, and stays. Returns the
+    /// row whose old Intent the caller drops after the row moved.
+    async fn carry_open_write(
+        &mut self,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        replaces_other_page: bool,
+    ) -> Result<Option<EntityUri>> {
+        if replaces_other_page {
+            self.drop_open_write(to).await?;
+        }
+        let Some(open) = self
+            .open_exchanges
+            .get(from)
+            .filter(|open| open.exchange_inode.is_none())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let from_row = self.file_row_of(from)?;
+        let left_over = open.intent().map(|_| from_row.clone());
+        if self.open_exchanges.contains_key(to) {
+            anyhow::ensure!(
+                !replaces_other_page,
+                "rename {} -> {}: the destination holds a share-mount write of another page",
+                from.as_path_buf().display(),
+                to.as_path_buf().display()
+            );
+        } else {
+            if let Some(intent) = open.intent() {
+                let to_row = self.file_row_of(to)?;
+                self.base_sidecars
+                    .put_intent(&to_row, intent)
+                    .await
+                    .with_context(|| format!("carry the open Intent of {from_row} to {to_row}"))?;
+            }
+            self.open_exchanges.insert(to.clone(), open);
+        }
+        self.open_exchanges.remove(from);
+        Ok(left_over)
     }
 
     fn file_row_of(&self, path: &Path) -> Result<EntityUri> {
@@ -12242,6 +12388,7 @@ impl FileSyncController {
                     continue;
                 }
                 proven => {
+                    self.drop_open_write(&prior_canonical).await?;
                     self.fs.remove(prior).await.map_err(|e| {
                         anyhow::anyhow!(
                             "materialize_page_identity_file({page_id}): removing orphaned old file \
@@ -12250,7 +12397,7 @@ impl FileSyncController {
                             path.display()
                         )
                     })?;
-                    self.forget_file_state(&prior_canonical).await;
+                    self.forget_file_state(&prior_canonical).await?;
                     self.run_post_write_hook(prior);
                     tracing::info!(
                         "[FileSyncController] Removed orphaned old file {} after page {} renamed \
@@ -13287,9 +13434,9 @@ impl FileSyncController {
     }
 
     /// A write-back found its file's bytes changed (or the file deleted) since
-    /// the read it was based on, so it wrote nothing. The path stays (or
-    /// becomes) tracked at what was read, absent reading as `""`, so the poll
-    /// backstop and the next block-driven write-back see the change and
+    /// the read it was based on, so its text is not on the page. The path stays
+    /// (or becomes) tracked at what was read, absent reading as `""`, so the
+    /// poll backstop and the next block-driven write-back see the change and
     /// re-ingest it, or cascade its deletion.
     fn schedule_reingest(&mut self, canonical: &CanonicalPath, path: &Path, basis: Option<&str>) {
         info!(
@@ -13514,6 +13661,50 @@ impl FileSyncController {
             .await
     }
 
+    /// Writes a file that is no share mount and notes the end in its open
+    /// write. A save over Holon's text leaves the write open, because it may be
+    /// an edit of that text. The cause of a failed read-back is text only,
+    /// because [`is_definite_refusal`] takes an [`std::io::Error`] for a write
+    /// that never reached the page.
+    async fn write_and_read_back(
+        &mut self,
+        canonical: &CanonicalPath,
+        path: &Path,
+        basis: &StampedRead,
+        rendered: &str,
+    ) -> Result<WriteBack> {
+        let written = self
+            .fs
+            .write_if_unchanged(path, &basis.stamp, rendered.as_bytes())
+            .await;
+        let (outcome, saved_over) = match written {
+            Ok(WriteBack::Written) => match self.read_if_present(path).await {
+                Ok(Some(now)) if now == rendered => (Ok(WriteBack::Written), false),
+                Ok(_) => (Ok(WriteBack::Changed), true),
+                Err(e) => (
+                    Err(anyhow::anyhow!(
+                        "Holon wrote {}, but cannot read it back: {e:#}",
+                        path.display()
+                    )),
+                    false,
+                ),
+            },
+            other => (other.map_err(anyhow::Error::from), false),
+        };
+        self.note_exchanged(canonical, &outcome);
+        if saved_over {
+            info!(
+                "[FileSyncController] a save landed over Holon's write of {}",
+                path.display()
+            );
+            self.open_exchanges
+                .get_mut(canonical)
+                .expect("the write was noted as open before it ran")
+                .page = PageNow::Unknown;
+        }
+        outcome
+    }
+
     async fn write_page_file(
         &mut self,
         doc_id: &EntityUri,
@@ -13532,12 +13723,7 @@ impl FileSyncController {
             )
         })?;
 
-        // Write-tier gate. FOUR of the five projection write sites funnel here;
-        // the fifth is the ingest-normalization write, which writes through
-        // `self.fs` directly and is covered instead by the read-only
-        // early-return that dominates it inside the same ingest (see
-        // `write_tier() == WriteTier::ReadOnly` above). A sixth caller added
-        // here is gated; one added to the ingest path is NOT.
+        // Write-tier gate: every write of a rendered page goes through here.
         // Two ways a write is refused: the document is homed in a read-only
         // format (its file is authoritative input), or the TARGET is one. The
         // second is what stops an org twin: a `.cook`-homed page derives
@@ -13632,17 +13818,17 @@ impl FileSyncController {
             spec_step("StartRender", path);
         }
         let outcome = match mount {
-            true => self.swap_mount_file(path, basis, rendered).await,
-            false => self
-                .fs
-                .write_if_unchanged(path, &basis.stamp, rendered.as_bytes())
-                .await
-                .map_err(anyhow::Error::from),
+            true => {
+                let outcome = self.swap_mount_file(path, basis, rendered).await;
+                self.note_exchanged(&canonical, &outcome);
+                trace_exchange(path, &outcome);
+                outcome
+            }
+            false => {
+                self.write_and_read_back(&canonical, path, basis, rendered)
+                    .await
+            }
         };
-        self.note_exchanged(&canonical, &outcome);
-        if mount {
-            trace_exchange(path, &outcome);
-        }
         let ended = match &outcome {
             // The slot of a write that landed is emptied first.
             Ok(WriteBack::Written) => false,
@@ -14028,6 +14214,16 @@ struct OpenExchange {
     /// What the last put back of this run staged at the exchange temp path: it
     /// can stand there in a file of Holon.
     staged_save: Option<String>,
+}
+
+impl OpenExchange {
+    /// What the Intent sidecar of the write's row holds.
+    fn intent(&self) -> Option<&str> {
+        match &self.write {
+            OpenWrite::Write { intent } => Some(intent),
+            OpenWrite::Publish => self.before.as_deref(),
+        }
+    }
 }
 
 /// What the `file` row and the Intent of an [`OpenExchange`] say of the write.

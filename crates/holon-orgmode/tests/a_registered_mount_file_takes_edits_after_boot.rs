@@ -266,6 +266,41 @@ struct Renamed {
     file: Option<String>,
     /// The number of disclosures when the user's file was seen.
     calls: usize,
+    /// Holon's last write before the hold was refused.
+    after_a_refusal: bool,
+}
+
+/// The last line of the red of a page whose write was refused before its hold:
+/// its file keeps the old name.
+const STAYS_AFTER_A_REFUSAL: &str = "known red of holon-work#2085: Holon's write before the hold was refused, and no file is at the new name";
+
+/// The checks of a file's new name at the end of a hold after a refused write,
+/// and those that found [`STAYS_AFTER_A_REFUSAL`].
+static MOVES_AFTER_A_REFUSAL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// The hold ended with the texts `old` and `new` at the two names of the page.
+fn took_the_new_name(
+    after_a_refusal: bool,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Result<(), String> {
+    if old.is_none() && new.is_some() {
+        return Ok(());
+    }
+    let known = match after_a_refusal && old.is_some() && new.is_none() {
+        true => format!("\n{STAYS_AFTER_A_REFUSAL}"),
+        false => String::new(),
+    };
+    Err(format!(
+        "the page's file did not move when its hold ended.\n--- old name\n{old:?}\n\
+         --- new name\n{new:?}{known}"
+    ))
+}
+
+/// Whether `red`, the red of a whole case, is only [`STAYS_AFTER_A_REFUSAL`]:
+/// a red of the ordinary file comes after that line.
+fn only_stays_after_a_refusal(red: &str) -> bool {
+    red.ends_with(STAYS_AFTER_A_REFUSAL)
 }
 
 /// The second name of the page file: before each step the user gives it to
@@ -2867,7 +2902,12 @@ impl Run {
                 ));
             }
         }
-        self.renamed = Some(Renamed { path, file, calls });
+        self.renamed = Some(Renamed {
+            path,
+            file,
+            calls,
+            after_a_refusal: self.swap_refused_at.is_some(),
+        });
         self.record(|t| t.peer_op());
         self.the_page_changes_nothing_on_disk("while its file is held")
             .await?;
@@ -2905,13 +2945,14 @@ impl Run {
             return Ok(());
         };
         if new.file.is_none() {
+            let after_a_refusal = new.after_a_refusal;
             let [old, new] = [&self.v.path, &new.path].map(|p| std::fs::read_to_string(p).ok());
-            if old.is_some() || new.is_none() {
-                return Err(format!(
-                    "the page's file did not move when its hold ended.\n--- old name\n{old:?}\n\
-                     --- new name\n{new:?}"
-                ));
+            let moved = took_the_new_name(after_a_refusal, old.as_deref(), new.as_deref());
+            let known = moved.as_ref().is_err_and(|e| only_stays_after_a_refusal(e));
+            for (count, add) in MOVES_AFTER_A_REFUSAL.iter().zip([after_a_refusal, known]) {
+                count.fetch_add(usize::from(add), Ordering::SeqCst);
             }
+            moved?;
             let moved = self.renamed.take().expect("a new title").path;
             self.v.path.clone_from(&moved);
             self.user.page = moved;
@@ -5556,9 +5597,26 @@ fn a_registered_mount_file_takes_edits_after_boot() {
         .map(|n| n.load(Ordering::SeqCst))
     };
     let fixed = reached();
+    let after_a_refusal = || {
+        MOVES_AFTER_A_REFUSAL
+            .each_ref()
+            .map(|n| n.load(Ordering::SeqCst))
+    };
+    let fixed_after_a_refusal = after_a_refusal();
     proptest!(ProptestConfig::with_cases(16), |(case in any_case(), habits in any_habits())| {
-        check(&case, habits).map_err(TestCaseError::fail)?;
+        match check(&case, habits) {
+            Err(red) if only_stays_after_a_refusal(&red) => println!("{red}"),
+            checked => {
+                checked.map_err(TestCaseError::fail)?;
+            }
+        }
     });
+    let all_after_a_refusal = after_a_refusal();
+    println!(
+        "MOVES AT THE END OF A HOLD AFTER A REFUSED WRITE [drawn, lost to holon-work#2085]: \
+         random cases {:?}",
+        [0, 1].map(|i| all_after_a_refusal[i] - fixed_after_a_refusal[i])
+    );
     let all = reached();
     println!(
         "NOTICES WITHOUT AN EXIT [ended by a render, after a refused write] and STARTS HELD FOR \
@@ -5574,6 +5632,55 @@ fn a_registered_mount_file_takes_edits_after_boot() {
         RESTARTS_WITH_A_HASH.load(Ordering::SeqCst) > 0,
         "no restart loads a hash from the `file` rows"
     );
+}
+
+/// A file that keeps its old name is the known red of holon-work#2085 only
+/// after a refused write and with nothing at the new name. An example table:
+/// each row breaks one condition of the first.
+#[test]
+fn a_file_stays_after_a_refusal_only_with_nothing_at_the_new_name() {
+    let known = |after_a_refusal, old, new| {
+        let red = took_the_new_name(after_a_refusal, old, new).expect_err("the file did not move");
+        only_stays_after_a_refusal(&red)
+    };
+    let page = Some("* a page");
+    assert!(known(true, page, None));
+    assert!(
+        !known(false, page, None),
+        "no refused write before the hold"
+    );
+    assert!(!known(true, page, page), "a file is at the new name");
+    assert!(!known(true, None, None), "the page's file is gone");
+    assert_eq!(took_the_new_name(true, None, page), Ok(()));
+    let mount = took_the_new_name(true, page, None).unwrap_err();
+    assert!(
+        !only_stays_after_a_refusal(&format!("{mount}\nordinary file: the store lost the edit")),
+        "the ordinary file is red too"
+    );
+}
+
+/// The write of Holon's edit is refused, then the held page gets a new title:
+/// its file takes the name of the title when the hold ends, as in each case of
+/// [`a_registered_mount_file_takes_edits_after_boot`]. An own test, as the
+/// known-red row of holon-work#2085 covers only this case of that property.
+#[test]
+fn a_page_retitled_in_its_hold_after_a_refused_write_moves_its_file() {
+    let case = page_share(vec![
+        Step::HolonRefused(Edit::Content { pick: 0 }),
+        Step::Foreign {
+            at_boot: false,
+            exit: Exit::TakeOut,
+        },
+    ]);
+    let habits = Habits {
+        retitled: Some(Retitled {
+            at_the_name: AtTheName::Nothing,
+            sorts_first: false,
+        }),
+        render: RenderAfter::NoStep,
+        ..Habits::default()
+    };
+    check(&case, habits).unwrap_or_else(|e| panic!("{e}"));
 }
 
 // The static cases of the same property for a page file with a second name and
@@ -7841,6 +7948,56 @@ fn an_ambiguous_boot_takes_the_base_per_block() {
     proptest!(ProptestConfig::with_cases(16), |(case in any_open_intent())| {
         check_open_intent(&case).map_err(TestCaseError::fail)?;
     });
+}
+
+/// A user save of the text from before Holon's exchange lands after the
+/// exchange and before the read-back: Holon's change and the user's headline
+/// both stay in the store and the file, or a disclosed copy keeps the change.
+/// A fixed-case test, not a PBT: the case has one instant and one text.
+#[tokio::test]
+async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result<(), String> {
+    let mut run = Run::start(
+        MountKind::PageShare,
+        Registered::BeforeBoot,
+        Start::FileOnDisk,
+        true,
+        Habits::default(),
+        None,
+    )
+    .await?;
+    let path = run.v.path.clone();
+    let (_, older) = edited(&read_page(&path)?, 1, &OutsideEdit::IdlessHeadline);
+    let calls = run.v.disclosures.calls().len();
+    let saved = Arc::new(AtomicBool::new(false));
+    let (to, done) = (path.clone(), saved.clone());
+    *run.fs.save_after_exchange.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(&to, older).expect("the user's save");
+        done.store(true, Ordering::SeqCst);
+    }));
+    run.apply(0, &Edit::Content { pick: 0 }).await?;
+    assert!(saved.load(Ordering::SeqCst), "the save landed");
+    for _ in 0..3 {
+        run.watch().await?;
+    }
+    let page = read_page(&path)?;
+    let store = blocks(&run.v);
+    let both = |text: &str| {
+        store.iter().any(|(_, content)| content == text) && page.contains(&format!("* {text}\n"))
+    };
+    let calls = &run.v.disclosures.calls()[calls..];
+    let copied = calls
+        .iter()
+        .filter(|c| c.starts_with("copy kept "))
+        .any(|c| {
+            c.split('"')
+                .filter_map(|name| std::fs::read_to_string(name).ok())
+                .any(|copy| copy.contains("* edit 0\n"))
+        });
+    assert!(
+        both("outside 1") && (both("edit 0") || copied),
+        "a change is lost.\n--- store\n{store:?}\n--- file\n{page}\n--- disclosures\n{calls:?}"
+    );
+    Ok(())
 }
 
 /// The user saves before Holon's exchange and again over Holon's text, while

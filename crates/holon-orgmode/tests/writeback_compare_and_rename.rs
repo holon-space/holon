@@ -285,12 +285,22 @@ fn rewrite_same(path: &Path) {
     std::fs::rename(&temp, path).unwrap();
 }
 
+/// What happens to the target right after Holon's next write of it landed,
+/// before Holon reads it back.
+enum AfterWrite {
+    Save(String),
+    /// Holon's next read of the target fails.
+    FailTheRead(std::io::ErrorKind),
+}
+
 /// Applies the armed interference to `target` when the controller hands it
 /// bytes for that path, then lets the write proceed.
 struct InterferesBeforeWrite {
     inner: RealFileSystem,
     target: PathBuf,
     armed: Mutex<Option<Interference>>,
+    after_write: Mutex<Option<AfterWrite>>,
+    failing_read: Mutex<Option<std::io::ErrorKind>>,
     fired: AtomicBool,
 }
 
@@ -300,12 +310,27 @@ impl InterferesBeforeWrite {
             inner: RealFileSystem,
             target,
             armed: Mutex::new(None),
+            after_write: Mutex::new(None),
+            failing_read: Mutex::new(None),
             fired: AtomicBool::new(false),
         }
     }
 
     fn arm(&self, interference: Interference) {
         *self.armed.lock().unwrap() = Some(interference);
+    }
+
+    fn arm_after_write(&self, after: AfterWrite) {
+        *self.after_write.lock().unwrap() = Some(after);
+    }
+
+    fn assert_fired_after_write(&self) {
+        assert!(
+            self.after_write.lock().unwrap().is_none()
+                && self.failing_read.lock().unwrap().is_none(),
+            "no write of {} landed and was read back, so this test proves nothing",
+            self.target.display(),
+        );
     }
 
     fn disarm(&self) {
@@ -342,6 +367,11 @@ impl InterferesBeforeWrite {
 #[async_trait]
 impl FileSystem for InterferesBeforeWrite {
     async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        if path == self.target {
+            if let Some(kind) = self.failing_read.lock().unwrap().take() {
+                return Err(std::io::Error::new(kind, "injected read error"));
+            }
+        }
         self.inner.read_to_string(path).await
     }
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
@@ -361,9 +391,20 @@ impl FileSystem for InterferesBeforeWrite {
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
         self.interfere(path);
-        self.inner
+        let written = self
+            .inner
             .write_if_unchanged(path, expected, contents)
-            .await
+            .await?;
+        if path == self.target && written == WriteBack::Written {
+            match self.after_write.lock().unwrap().take() {
+                Some(AfterWrite::Save(text)) => std::fs::write(path, text).unwrap(),
+                Some(AfterWrite::FailTheRead(kind)) => {
+                    *self.failing_read.lock().unwrap() = Some(kind);
+                }
+                None => {}
+            }
+        }
+        Ok(written)
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
         self.inner.remove(path).await
@@ -625,6 +666,18 @@ impl Harness {
             .block_with_text("Buy milk")
             .expect("the fixture block");
         block.content = "Buy oat milk".to_string();
+        self.world.put(block.clone());
+        block
+    }
+
+    /// A line that only the store holds, last on the page.
+    fn add_line_to_store(&self) -> Block {
+        let mut block = Block::new_text(
+            EntityUri::block("plants-1"),
+            EntityUri::block(DOC_ID),
+            "Water plants",
+        );
+        block.set_page(false);
         self.world.put(block.clone());
         block
     }
@@ -952,7 +1005,7 @@ async fn block_write_back_discloses_a_file_that_keeps_rewriting_its_own_bytes() 
         .expect_err("a write-back that can never land is an error, not a silent drop");
     h.fs.assert_fired();
     assert!(
-        format!("{err:#}").contains("keeps changing"),
+        format!("{err:#}").contains("another process saved the file"),
         "the error does not name the condition: {err:#}"
     );
     assert_eq!(
@@ -966,6 +1019,146 @@ async fn block_write_back_discloses_a_file_that_keeps_rewriting_its_own_bytes() 
          ERROR: {err:#}"
     );
     assert_eq!(h.disk(), before, "the file is not touched");
+}
+
+// The tests of a save or an error right after a write are fixed cases: each
+// injects one fault at one step, and the whole-vault runner of
+// `a_change_in_holon_reaches_its_files_whole` draws the save among other edits.
+
+/// A save from a read before Holon's write, over that write, takes nothing
+/// from the store on any path that writes the page.
+#[tokio::test]
+async fn a_save_of_older_text_over_holons_write_keeps_holons_new_line() {
+    for re_render in [false, true] {
+        let mut h = Harness::ingested().await;
+        h.fs.arm_after_write(AfterWrite::Save(format!("{}* Call mom\n", h.disk())));
+
+        let block = h.add_line_to_store();
+        if re_render {
+            h.controller
+                .re_render_all_tracked(&HashSet::new())
+                .await
+                .expect("the re-render runs");
+        } else {
+            h.block_changed(&block).await;
+        }
+        h.fs.assert_fired_after_write();
+        h.poll().await;
+        h.settle().await;
+
+        let mut on_disk = headlines(&h);
+        on_disk.sort();
+        let want = ["Buy milk", "Call mom", "Water plants"];
+        assert_eq!(h.sorted_texts(), want, "re_render {re_render}");
+        assert_eq!(on_disk, want, "re_render {re_render}");
+    }
+}
+
+/// A save that puts the text from before Holon's write back over it: Holon's
+/// change is not on disk, so the write-back is disclosed until its retry lands.
+#[tokio::test]
+async fn a_save_of_the_text_before_holons_write_is_disclosed_until_the_retry_lands() {
+    let mut h = Harness::ingested().await;
+    let before = h.disk();
+    h.fs.arm_after_write(AfterWrite::Save(before.clone()));
+
+    let block = h.edit_store();
+    h.block_changed(&block).await;
+    h.fs.assert_fired_after_write();
+    assert_eq!(h.disk(), before, "the save stands until the retry");
+    assert_eq!(h.disclosed.of("stalled", &h.path), 1);
+    assert_eq!(h.disclosed.of("resumed", &h.path), 0);
+
+    h.settle().await;
+    assert_eq!(headlines(&h), ["Buy oat milk"]);
+    assert_eq!(h.world.texts(), ["Buy oat milk"]);
+    assert_eq!(h.disclosed.of("stalled", &h.path), 1);
+    assert_eq!(h.disclosed.of("resumed", &h.path), 1);
+}
+
+/// A save of Holon's own text after its write is a save from a read of that
+/// write: a line that the user deletes next was known to the user.
+#[tokio::test]
+async fn a_save_of_holons_own_text_moves_the_base_forward() {
+    let mut h = Harness::ingested().await;
+    let block = h.add_line_to_store();
+    // The text Holon writes, taken from a run without a save.
+    h.block_changed(&block).await;
+    let holons = h.disk();
+    assert_eq!(headlines(&h), ["Buy milk", "Water plants"]);
+
+    let mut h = Harness::ingested().await;
+    let holons = holons.replace(
+        &id_on_disk(&holons, "Buy milk"),
+        &id_on_disk(&h.disk(), "Buy milk"),
+    );
+    h.fs.arm_after_write(AfterWrite::Save(holons.clone()));
+    let block = h.add_line_to_store();
+    h.block_changed(&block).await;
+    h.fs.assert_fired_after_write();
+    assert_eq!(h.disk(), holons, "the save is Holon's text");
+    assert_eq!(h.disclosed.of("stalled", &h.path), 0);
+
+    std::fs::write(&h.path, without_line(&holons, "Water plants")).unwrap();
+    h.poll().await;
+    h.settle().await;
+    assert_eq!(h.world.texts(), ["Buy milk"]);
+    assert_eq!(headlines(&h), ["Buy milk"]);
+}
+
+/// A read-back that fails does not tell what the page holds: the write is
+/// disclosed as failed, and its text, which is on the page, is no edit of the
+/// user when Holon changes the line again. The kinds are those that say of a
+/// write that it never reached the page, and one that does not.
+#[tokio::test]
+async fn a_failed_read_back_is_an_error_that_leaves_the_page_unknown() {
+    use std::io::ErrorKind;
+    for kind in [
+        ErrorKind::AlreadyExists,
+        ErrorKind::Unsupported,
+        ErrorKind::ReadOnlyFilesystem,
+        ErrorKind::PermissionDenied,
+    ] {
+        let mut h = Harness::ingested_with_held_retry().await;
+        h.fs.arm_after_write(AfterWrite::FailTheRead(kind));
+        let block = h.edit_store();
+        let doc = EntityUri::block(DOC_ID);
+        h.controller
+            .seed_holder_from_authority(&doc)
+            .await
+            .expect("seed the holder");
+        let err = h
+            .controller
+            .on_block_changed(
+                &doc,
+                &BlockDelta::Upsert {
+                    block: block.clone(),
+                    prev: None,
+                },
+            )
+            .await
+            .expect_err("a write whose page Holon cannot read is no landed write");
+        h.fs.assert_fired_after_write();
+        assert!(
+            format!("{err:#}").contains("cannot read it back"),
+            "{kind:?}: {err:#}"
+        );
+        assert_eq!(h.disclosed.of("stalled", &h.path), 1, "{kind:?}");
+        assert_eq!(headlines(&h), ["Buy oat milk"], "{kind:?}");
+
+        let mut again = block;
+        again.content = "Buy soy milk".to_string();
+        h.world.put(again.clone());
+        h.block_changed(&again).await;
+        assert_eq!(h.world.texts(), ["Buy soy milk"], "{kind:?}");
+        assert_eq!(headlines(&h), ["Buy soy milk"], "{kind:?}");
+        assert_eq!(
+            h.disclosed.of("file_edit_overruled", &h.path),
+            0,
+            "{kind:?}: Holon's own text was read as an edit of the user"
+        );
+        assert_eq!(h.disclosed.of("resumed", &h.path), 1, "{kind:?}");
+    }
 }
 
 /// A stalled write-back is disclosed for its file and retried until it lands.
@@ -1241,6 +1434,15 @@ fn wrong_lines(h: &Harness, want: &[&str]) -> Option<String> {
             h.world.texts()
         )
     })
+}
+
+/// The id the file states for the headline `text`.
+fn id_on_disk(disk: &str, text: &str) -> String {
+    let (_, below) = disk
+        .split_once(&format!("* {text}\n"))
+        .expect("the line is on disk");
+    let id = below.lines().find_map(|line| line.strip_prefix(":ID: "));
+    id.expect("the line states its id").to_string()
 }
 
 /// The file without the headline `text` and its drawer.
