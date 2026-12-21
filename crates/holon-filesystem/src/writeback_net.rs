@@ -34,6 +34,7 @@ use holon_net::exec::Content;
 use holon_net::exec::Executor;
 use holon_net::exec::NetDef;
 use holon_net::exec::Output;
+use holon_net::exec::Place;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
 use holon_net::exec::Subject;
@@ -263,6 +264,8 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .reads(AUTHORITY)
             .inhibits(HELD)
             .inhibits(DISK_CHANGED)
+            .inhibits(Place::running(CATCH_UP_INGEST).as_str())
+            .inhibits(Place::running(CATCH_UP_WRITE).as_str())
             .fact(BASE)
             .fact(ON_DISK)
             .fact(REFUSED)
@@ -311,6 +314,8 @@ fn catch_up(
     .inhibits(HELD)
     .inhibits(DISK_CHANGED)
     .inhibits(SLUG_REFUSED)
+    // A running recheck holds the consumed `SlugRefused` in its marker.
+    .inhibits(Place::running(RECHECK_SLUG).as_str())
     .fact(BASE)
     .fact(ON_DISK)
     .fact(REFUSED)
@@ -1076,8 +1081,8 @@ mod tests {
                                     slug check changes, once per change";
         /// A recheck ingests the file like a catch-up, so the two never run
         /// side by side on one document.
-        const RECHECK_ALONE: &str = "no catch-up of a document starts while its slug recheck \
-                                     is in flight";
+        const RECHECK_ALONE: &str = "a catch-up and a slug recheck of one document never start \
+                                     while the other is in flight";
 
         #[derive(Debug, Clone, Copy)]
         pub(super) enum Outcome {
@@ -1161,6 +1166,11 @@ mod tests {
             /// An input of the slug check changed, or a recheck failed, since
             /// the last recheck the net asked for.
             slug_input_pending: BTreeMap<&'static str, bool>,
+            /// The input of the last recheck that failed for good: a recheck
+            /// over any other input may run once.
+            failed_recheck: BTreeMap<&'static str, Content>,
+            /// Every recheck the net asked for.
+            rechecks: usize,
             /// The rechecks the net asked for with no such change.
             idle_rechecks: Vec<String>,
             /// The catch-ups the net asked for beside a running recheck.
@@ -1186,6 +1196,8 @@ mod tests {
                     generations: DiskGenerations::default(),
                     counter: 0,
                     slug_input_pending: BTreeMap::new(),
+                    failed_recheck: BTreeMap::new(),
+                    rechecks: 0,
                     idle_rechecks: Vec::new(),
                     beside_rechecks: Vec::new(),
                 }
@@ -1198,11 +1210,14 @@ mod tests {
 
             fn collect(&mut self, requests: Vec<EffectRequest>) {
                 for req in requests.iter().filter(|r| &*r.transition == RECHECK_SLUG) {
-                    let pending = self
-                        .slug_input_pending
-                        .entry(DOCS[doc_index(req)])
-                        .or_default();
-                    if !std::mem::take(pending) {
+                    self.rechecks += 1;
+                    let doc = DOCS[doc_index(req)];
+                    let read_changed = self
+                        .failed_recheck
+                        .remove(doc)
+                        .is_some_and(|failed| failed != req.input);
+                    let pending = self.slug_input_pending.entry(doc).or_default();
+                    if !std::mem::take(pending) && !read_changed {
                         self.idle_rechecks.push(format!(
                             "{} {:?}",
                             req.subject.as_str(),
@@ -1211,11 +1226,14 @@ mod tests {
                     }
                 }
                 self.outstanding.extend(requests.iter().cloned());
-                for req in requests
-                    .iter()
-                    .filter(|r| CATCH_UP.contains(&&*r.transition))
-                {
-                    if self.running(RECHECK_SLUG, req.subject.as_str()) {
+                for req in &requests {
+                    let doc = req.subject.as_str();
+                    let beside = if &*req.transition == RECHECK_SLUG {
+                        CATCH_UP.iter().any(|t| self.running(t, doc))
+                    } else {
+                        CATCH_UP.contains(&&*req.transition) && self.running(RECHECK_SLUG, doc)
+                    };
+                    if beside {
                         self.beside_rechecks.push(format!(
                             "{} {}",
                             req.transition,
@@ -1358,8 +1376,17 @@ mod tests {
                                 ])
                             }
                             (Outcome::Retryable | Outcome::Definite, t) => {
+                                // A retry over the same input follows a
+                                // retryable failure only (FailedOnThisInput).
                                 if t == RECHECK_SLUG {
-                                    self.slug_input_pending.insert(doc, true);
+                                    match outcome {
+                                        Outcome::Retryable => {
+                                            self.slug_input_pending.insert(doc, true);
+                                        }
+                                        _ => {
+                                            self.failed_recheck.insert(doc, req.input.clone());
+                                        }
+                                    }
                                 }
                                 if t == CATCH_UP_INGEST {
                                     seen.ingest_failed = true;
@@ -1646,6 +1673,64 @@ mod tests {
                     DiskMoves(0),
                     Complete(0, Done),
                 ],
+                // A recheck fails once, then is retried after the backoff.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    Complete(0, Retryable),
+                    Advance(250),
+                    Complete(0, Done),
+                ],
+                // A recheck fails again and again: one retry per failure.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    Complete(0, Retryable),
+                    Advance(250),
+                    Complete(0, Retryable),
+                    Advance(250),
+                    Complete(0, Retryable),
+                    Advance(250),
+                    Complete(0, SlugRefused),
+                    Advance(250),
+                    Advance(250),
+                ],
+                // A recheck fails for good: no retry until an input changes.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    Complete(0, Definite),
+                    Advance(250),
+                    Advance(250),
+                    SlugInputsChange,
+                    Complete(0, Done),
+                ],
+                // A recheck fails for good, then the store moves: one run over
+                // the new read.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    Complete(0, Definite),
+                    StoreMoves(0),
+                ],
+                // A slug input changes while a catch-up write of the refused
+                // file runs.
+                vec![
+                    StoreMoves(0),
+                    DiskReverts(0),
+                    StoreMoves(0),
+                    DiskReverts(0),
+                    FileChanges(0),
+                    Complete(1575641508633736717, Done),
+                    DiskMoves(1),
+                    Complete(4203432145966609583, NothingOwed),
+                    Complete(6437667960237763295, SlugRefused),
+                    SlugInputsChange,
+                ],
                 // New bytes of a refused file are read: the recheck admits
                 // them.
                 vec![
@@ -1694,6 +1779,51 @@ mod tests {
                 ..ProptestConfig::default()
             })
             .run(&prop::collection::vec(step(), 1..40), |steps| run(&steps))
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+
+        /// A recheck the disk keeps failing is retried once per failure and
+        /// gives up after [`CATCH_UP_ATTEMPTS`] tries.
+        #[test]
+        fn a_failing_recheck_is_retried_a_bounded_number_of_times() {
+            use Outcome::*;
+            use Step::*;
+            let run = |failures: u32| -> Result<(), TestCaseError> {
+                let mut model = Model::new();
+                for step in [DiskMoves(0), Complete(0, SlugRefused), SlugInputsChange] {
+                    model.apply(&step);
+                }
+                for _ in 0..failures {
+                    model.apply(&Complete(0, Retryable));
+                    model.apply(&Advance(250));
+                    model.check()?;
+                }
+                let asked = (failures + 1).min(CATCH_UP_ATTEMPTS) as usize;
+                prop_assert_eq!(
+                    model.rechecks,
+                    asked,
+                    "rechecks after {} failures",
+                    failures
+                );
+                prop_assert_eq!(
+                    model.running(RECHECK_SLUG, DOCS[0]),
+                    failures < CATCH_UP_ATTEMPTS,
+                    "a recheck runs after {} failures",
+                    failures
+                );
+                Ok(())
+            };
+            for failures in [1, CATCH_UP_ATTEMPTS - 1, CATCH_UP_ATTEMPTS] {
+                if let Err(e) = run(failures) {
+                    panic!("{failures} failures: {e}");
+                }
+            }
+            proptest::test_runner::TestRunner::new(ProptestConfig {
+                cases: 2,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })
+            .run(&(1u32..=CATCH_UP_ATTEMPTS), run)
             .unwrap_or_else(|e| panic!("{e}"));
         }
     }

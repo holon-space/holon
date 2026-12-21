@@ -1542,6 +1542,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         .enumerate()
         .filter(|(n, e)| !(two_moves_at_once.contains(n) && e.contains(SUBTREE_TWICE)))
         .filter(|(n, _)| !errors.a_lifted_copy_quarantine(*n))
+        .filter(|(n, _)| !errors.a_lifted_slug_refusal(*n))
         .map(|(_, e)| e)
         .filter(|e| {
             [STREAM_DIED, UNREADABLE]
@@ -1737,6 +1738,10 @@ struct Quarantines {
     refused: HashMap<PathBuf, (EntityUri, Option<usize>)>,
     /// The ERRORs of refusals that were cleared later.
     lifted: HashSet<usize>,
+    /// The refused file each DUPLICATE ERROR names.
+    disclosed: HashMap<usize, PathBuf>,
+    /// The DUPLICATE ERRORs of a refusal that was disclosed more than once.
+    repeated: HashSet<usize>,
 }
 
 impl Errors {
@@ -1780,6 +1785,18 @@ impl Errors {
                 .logged_again
                 .get(&n)
                 .is_some_and(|pair| quarantines.held_by.values().any(|q| q == pair) && lifted(pair))
+    }
+
+    /// The `n`th error is the only DUPLICATE disclosure of a slug refusal
+    /// whose file is cleared at rest (ORACLE1796).
+    fn a_lifted_slug_refusal(&self, n: usize) -> bool {
+        let quarantines = self.2.lock().unwrap();
+        quarantines.lifted.contains(&n)
+            && !quarantines.repeated.contains(&n)
+            && quarantines
+                .disclosed
+                .get(&n)
+                .is_some_and(|path| !quarantines.refused.contains_key(path))
     }
 
     /// What `text` of `path` states without the copies reported for it that
@@ -1842,10 +1859,14 @@ impl<S: tracing::Subscriber> Layer<S> for Errors {
             let mut errors = self.0.lock().unwrap();
             let message = of("message");
             if message.contains(DUPLICATE_SLUG) {
-                self.2.lock().unwrap().refused.insert(
-                    canonical(Path::new(&of("refused"))),
-                    (EntityUri::parse(&of("slug")).unwrap(), Some(errors.len())),
-                );
+                let path = canonical(Path::new(&of("refused")));
+                let mut quarantines = self.2.lock().unwrap();
+                let n = errors.len();
+                quarantines.disclosed.insert(n, path.clone());
+                let slug = EntityUri::parse(&of("slug")).unwrap();
+                if let Some((_, Some(first))) = quarantines.refused.insert(path, (slug, Some(n))) {
+                    quarantines.repeated.extend([first, n]);
+                }
             }
             if message.contains(QUARANTINING) {
                 if let Some((holder, _)) = of("error").split_once(HOLDS_RELEASED) {
@@ -2366,6 +2387,62 @@ fn a_move_into_a_deleted_line_leaves_no_orphan() {
     );
 }
 
+/// A DUPLICATE disclosure is known only when it is the one disclosure of a
+/// refusal whose file is cleared at rest (ORACLE1796).
+#[test]
+fn a_lifted_slug_refusal_is_its_only_disclosure_of_a_cleared_file() {
+    let notes = std::env::temp_dir().join("Notes.org");
+    let duplicate = || {
+        tracing::error!(
+            refused = %notes.display(),
+            slug = %"block:e",
+            "{DUPLICATE_SLUG}'e' is declared by BOTH Other.org and Notes.org"
+        )
+    };
+    let cleared = || tracing::info!("{CLEARED}{} (the claimant dropped it)", notes.display());
+    type Case<'a> = (&'a str, &'a dyn Fn(), &'a [bool]);
+    let cases: [Case; 4] = [
+        (
+            "cleared",
+            &|| {
+                duplicate();
+                cleared();
+            },
+            &[true],
+        ),
+        ("not cleared", &duplicate, &[false]),
+        (
+            "disclosed twice, then cleared",
+            &|| {
+                duplicate();
+                duplicate();
+                cleared();
+            },
+            &[false, false],
+        ),
+        (
+            "cleared, then refused again",
+            &|| {
+                duplicate();
+                cleared();
+                duplicate();
+            },
+            &[false, false],
+        ),
+    ];
+    for (case, events, known) in cases {
+        let errors = Errors::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(errors.clone()),
+            events,
+        );
+        let got: Vec<bool> = (0..errors.0.lock().unwrap().len())
+            .map(|n| errors.a_lifted_slug_refusal(n))
+            .collect();
+        assert_eq!(got, known, "{case}");
+    }
+}
+
 /// The near misses of the #2052 quarantine: the ERROR counts as known only
 /// when its holder file holds a reported copy and the quarantine was lifted,
 /// and a file group goes to #2052 only when the deleted copies explain it all.
@@ -2652,12 +2729,24 @@ fn a_written_file_holds_only_orders_the_store_had() {
             "a_move_of_a_line_the_feed_does_not_have_yet",
             a_move_of_a_line_the_feed_does_not_have_yet(),
         ),
-        ("r4", an_edit_of_a_file_a_moved_subtree_left(false, true)),
         ("r4n", an_edit_of_a_file_a_moved_subtree_left(false, false)),
         ("w5", an_edit_of_a_file_a_moved_subtree_left(true, true)),
     ] {
         on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("fixed case {case}: {e}"));
     }
+    let (r4, cleared) = on_a_fresh_rig_running(|errors| async move {
+        let result = run(
+            &an_edit_of_a_file_a_moved_subtree_left(false, true),
+            &errors,
+        )
+        .await;
+        (result, errors.2.lock().unwrap().cleared.clone())
+    });
+    r4.unwrap_or_else(|e| panic!("fixed case r4: {e}"));
+    assert!(
+        cleared.iter().any(|path| path.ends_with("Notes.org")),
+        "fixed case r4: the slug refusal of Notes.org is not CLEARED: {cleared:?}"
+    );
     known_red(
         "#2050",
         MOVED_BACK,
