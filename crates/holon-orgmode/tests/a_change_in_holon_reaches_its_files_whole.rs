@@ -304,13 +304,7 @@ impl FedStore {
     fn edit(&self, edit: &Edit) -> usize {
         let _turn = self.turn.lock().unwrap();
         let blocks = self.blocks();
-        let nth = |n: usize, fits: &dyn Fn(&Block) -> bool| {
-            let mut fitting: Vec<&Block> = blocks.iter().filter(|b| fits(b)).collect();
-            fitting.sort_by_key(|b| b.id.clone());
-            (!fitting.is_empty()).then(|| fitting[n % fitting.len()].clone())
-        };
-        let seeded = |b: &Block| b.id == page("Notes") || b.id == page("Other");
-        let is_page = |id: &EntityUri| blocks.iter().any(|b| b.id == *id && b.is_page());
+        let nth = |n: usize, fits: &dyn Fn(&Block) -> bool| nth_fitting(&blocks, n, fits);
         let place = |blocks: &mut Vec<Block>, block: Block, at: usize| {
             let slots: Vec<usize> = (0..blocks.len())
                 .filter(|i| blocks[*i].parent_id == block.parent_id)
@@ -330,8 +324,8 @@ impl FedStore {
                 self.change(&id, |blocks| place(blocks, block, *at));
                 1
             }
-            Edit::Move { block, to, at } => {
-                let Some(block) = nth(*block, &|b| !seeded(b)) else {
+            Edit::Move { to, at, .. } => {
+                let Some(block) = picked(&blocks, edit) else {
                     return 0;
                 };
                 let below = below(&blocks, &block.id);
@@ -392,13 +386,8 @@ impl FedStore {
                 self.change(&gone.id, |blocks| blocks.retain(|b| b.id != gone.id));
                 1
             }
-            Edit::TogglePage { block } => {
-                let fits = |b: &Block| {
-                    !seeded(b)
-                        && is_page(&b.parent_id)
-                        && blocks.iter().all(|c| c.parent_id != b.id || !c.is_page())
-                };
-                let Some(toggled) = nth(*block, &fits) else {
+            Edit::TogglePage { .. } => {
+                let Some(toggled) = picked(&blocks, edit) else {
                     return 0;
                 };
                 self.touch(&blocks, &toggled.id);
@@ -433,6 +422,33 @@ impl FedStore {
                 Ok(())
             }
         }
+    }
+}
+
+fn seeded(block: &Block) -> bool {
+    block.id == page("Notes") || block.id == page("Other")
+}
+
+/// The `n`th block of `blocks` that `fits`, by id, modulo their number.
+fn nth_fitting(blocks: &[Block], n: usize, fits: &dyn Fn(&Block) -> bool) -> Option<Block> {
+    let mut fitting: Vec<&Block> = blocks.iter().filter(|b| fits(b)).collect();
+    fitting.sort_by_key(|b| b.id.clone());
+    (!fitting.is_empty()).then(|| fitting[n % fitting.len()].clone())
+}
+
+/// The block that the move or page toggle `edit` takes in `blocks`.
+fn picked(blocks: &[Block], edit: &Edit) -> Option<Block> {
+    match edit {
+        Edit::Move { block, .. } => nth_fitting(blocks, *block, &|b| !seeded(b)),
+        Edit::TogglePage { block } => {
+            let is_page = |id: &EntityUri| blocks.iter().any(|b| b.id == *id && b.is_page());
+            nth_fitting(blocks, *block, &|b| {
+                !seeded(b)
+                    && is_page(&b.parent_id)
+                    && blocks.iter().all(|c| c.parent_id != b.id || !c.is_page())
+            })
+        }
+        other => panic!("RIG: {other:?} picks no block to move or toggle"),
     }
 }
 
@@ -672,14 +688,58 @@ struct WatchedWrites {
     writes: AtomicU64,
     errors: Errors,
     world: World,
+    /// The bytes Holon last wrote to each file, by its canonical path.
+    last: Mutex<HashMap<PathBuf, String>>,
+    /// The reads, renames and removes of a file.
+    reads: AtomicU64,
+    /// Holon's writes over a file while it was refused.
+    over_refused: Mutex<Vec<String>>,
+    /// Set at rest: each call then records its kind, path and calling place.
+    idle: std::sync::atomic::AtomicBool,
+    idle_calls: Mutex<Vec<String>>,
 }
 
 impl WatchedWrites {
+    fn wrote(&self, path: &Path, contents: &[u8]) {
+        let path = canonical(path);
+        if let Some((slug, _)) = self.errors.2.lock().unwrap().refused.get(&path) {
+            self.over_refused.lock().unwrap().push(format!(
+                "Holon wrote {} while it was refused for {slug}",
+                path.display()
+            ));
+        }
+        self.last
+            .lock()
+            .unwrap()
+            .insert(path, String::from_utf8(contents.to_vec()).unwrap());
+    }
+
+    fn note(&self, kind: &str, path: &Path) {
+        if kind != "write" {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if !self.idle.load(Ordering::SeqCst) {
+            return;
+        }
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let places: Vec<&str> = trace
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("holon-filesystem/src") || line.contains("holon-net/src"))
+            .take(8)
+            .collect();
+        self.idle_calls
+            .lock()
+            .unwrap()
+            .push(format!("{kind} {} from {places:#?}", path.display()));
+    }
+
     fn check(&self, path: &Path, contents: &[u8]) {
         if path.extension().is_none_or(|ext| ext != "org") {
             return;
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
+        self.note("write", path);
         let text = std::str::from_utf8(contents).unwrap();
         let blocks = self.world.store.lock().unwrap().clone();
         let had = self.had.lock().unwrap();
@@ -702,6 +762,15 @@ impl WatchedWrites {
     }
 }
 
+/// `path` with its folder resolved, so the paths the write-back logs and the
+/// rig's paths compare equal. The folder exists.
+fn canonical(path: &Path) -> PathBuf {
+    let folder = path.parent().expect("a vault file has a folder");
+    std::fs::canonicalize(folder)
+        .unwrap_or_else(|e| panic!("RIG: resolve the folder of {}: {e}", path.display()))
+        .join(path.file_name().expect("a vault file has a name"))
+}
+
 fn names(ids: &[EntityUri]) -> String {
     format!(
         "[{}]",
@@ -712,21 +781,28 @@ fn names(ids: &[EntityUri]) -> String {
 #[async_trait]
 impl FileSystem for WatchedWrites {
     async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        self.note("read", path);
         self.inner.read_to_string(path).await
     }
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.note("read", path);
         self.inner.read(path).await
     }
     async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
+        self.note("read", path);
         self.inner.read_stamped(path).await
     }
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
         self.check(path, contents);
-        self.inner.write(path, contents).await
+        self.inner.write(path, contents).await?;
+        self.wrote(path, contents);
+        Ok(())
     }
     async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
         self.check(path, contents);
-        self.inner.write_new(path, contents).await
+        self.inner.write_new(path, contents).await?;
+        self.wrote(path, contents);
+        Ok(())
     }
     async fn write_swapping(
         &self,
@@ -735,7 +811,9 @@ impl FileSystem for WatchedWrites {
         slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
         self.check(path, contents);
-        self.inner.write_swapping(path, contents, slot).await
+        let before = self.inner.write_swapping(path, contents, slot).await?;
+        self.wrote(path, contents);
+        Ok(before)
     }
     async fn write_if_unchanged(
         &self,
@@ -744,15 +822,28 @@ impl FileSystem for WatchedWrites {
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
         self.check(path, contents);
-        self.inner
+        let written = self
+            .inner
             .write_if_unchanged(path, expected, contents)
-            .await
+            .await?;
+        if matches!(written, WriteBack::Written) {
+            self.wrote(path, contents);
+        }
+        Ok(written)
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.note("remove", path);
         self.inner.remove(path).await
     }
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.inner.rename(from, to).await
+        self.note("rename", from);
+        let from = canonical(from);
+        self.inner.rename(&from, to).await?;
+        let mut last = self.last.lock().unwrap();
+        if let Some(text) = last.remove(&from) {
+            last.insert(canonical(to), text);
+        }
+        Ok(())
     }
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
         self.inner.create_dir_all(path).await
@@ -767,6 +858,7 @@ impl FileSystem for WatchedWrites {
         self.inner.exists(path)
     }
     async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
+        self.note("read", path);
         self.inner.read_own_file(path).await
     }
     async fn read_exchange_slot(
@@ -854,6 +946,29 @@ enum Step {
     Settle,
     /// The rig self-test: the case panics while it holds the errors guard.
     PanicHoldingErrors,
+    /// Holon moves a block or makes it a page, `edit`, and the user deletes the
+    /// line `line` of the file that held the block, in `order`.
+    Race {
+        order: RaceOrder,
+        edit: Edit,
+        line: usize,
+    },
+    /// A deletion of the line `line` of the file `path` only. Made by a race.
+    DiskIn {
+        line: usize,
+        waits: bool,
+        path: PathBuf,
+    },
+}
+
+/// Which of the two changes of a [`Step::Race`] comes first.
+#[derive(Debug, Clone)]
+enum RaceOrder {
+    /// The user's deletion is saved before Holon's edit is in the store.
+    DiskEditFirst,
+    /// Holon's edit is in the store, and the deletion comes after Holon's
+    /// next write.
+    HolonEditFirst,
 }
 
 struct Vault {
@@ -917,6 +1032,17 @@ impl Vault {
             writes: AtomicU64::new(0),
             errors: errors.clone(),
             world: store.world.clone(),
+            last: Mutex::new(
+                std::fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .map(|path| (canonical(&path), std::fs::read_to_string(&path).unwrap()))
+                    .collect(),
+            ),
+            reads: AtomicU64::new(0),
+            over_refused: Mutex::default(),
+            idle: Default::default(),
+            idle_calls: Mutex::default(),
         });
         let saves = Arc::new(NamedSaves {
             tx: broadcast::channel(64).0,
@@ -993,6 +1119,11 @@ impl Vault {
         }
     }
 
+    /// Holon's reads, writes, renames and removes of files so far.
+    fn file_calls(&self) -> u64 {
+        self.fs.reads.load(Ordering::SeqCst) + self.fs.writes.load(Ordering::SeqCst)
+    }
+
     /// Wait until Holon writes a file, or has had the time for it.
     async fn next_write(&self) {
         let before = self.fs.writes.load(Ordering::SeqCst);
@@ -1025,11 +1156,12 @@ impl Vault {
         found
     }
 
-    /// Delete one line without lines below it from its file.
-    async fn delete_on_disk(&self, nth: usize) -> Option<Deletion> {
+    /// Delete one line without lines below it from its file, from the file
+    /// `only` when it is given.
+    async fn delete_on_disk(&self, nth: usize, only: Option<&Path>) -> Option<Deletion> {
         let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
         let files = self.files();
-        for path in files.values() {
+        for path in files.values().filter(|p| only.is_none_or(|o| *p == o)) {
             let text = std::fs::read_to_string(path).ok()?;
             let leaves = groups_in(&text)
                 .into_iter()
@@ -1176,6 +1308,77 @@ const ORPHAN: &str = "store blocks under a missing parent that no file holds";
 const FEED_BEHIND: &str = "RIG: the feed got a row of a block after a newer row of it";
 const FEED_MISSED: &str = "RIG: the feed did not get rows the store committed";
 
+/// The slug check at rest, from disk, the store and Holon's last writes: why
+/// `file` is admitted for `slug`, or `None` when another file contests it.
+fn admitted(
+    files: &HashMap<EntityUri, PathBuf>,
+    blocks: &[Block],
+    last: &HashMap<PathBuf, String>,
+    file: &Path,
+    slug: &EntityUri,
+) -> Option<String> {
+    let declares = |text: &str| text.contains(&format!(":ID: {}\n", slug.id()));
+    let claimants: Vec<&PathBuf> = files
+        .values()
+        .filter(|other| other.as_path() != file)
+        .filter(|other| declares(&std::fs::read_to_string(other).unwrap()))
+        .collect();
+    if claimants.is_empty() {
+        return Some("no other file declares it".into());
+    }
+    let authority = files.get(&page_of(blocks, slug)?)?;
+    if authority == file || claimants.contains(&authority) {
+        return Some(format!("the store routes it to {}", authority.display()));
+    }
+    last.get(file).filter(|text| declares(text)).map(|_| {
+        format!(
+            "the store routes it to {} and Holon's last write of the file held it",
+            authority.display()
+        )
+    })
+}
+
+/// The refusals at rest that disagree with the slug check at rest: a live
+/// refusal the check admits, or a slug two files contest with no live refusal.
+fn refusals_disagreeing(vault: &Vault) -> Vec<String> {
+    let files = vault.files();
+    let blocks = vault.store.blocks();
+    let last = vault.fs.last.lock().unwrap();
+    let refused = vault.errors.2.lock().unwrap().refused.clone();
+    let mut disagreeing: Vec<String> = refused
+        .iter()
+        .filter_map(|(file, (slug, _))| {
+            admitted(&files, &blocks, &last, file, slug).map(|why| {
+                format!(
+                    "{} refused for {slug} but the check at rest admits it: {why}",
+                    file.display()
+                )
+            })
+        })
+        .collect();
+    let mut declaring: HashMap<EntityUri, Vec<&PathBuf>> = HashMap::new();
+    for file in files.values() {
+        let groups = groups_in(&std::fs::read_to_string(file).unwrap());
+        for (slug, _) in groups.iter().skip(1) {
+            declaring.entry(slug.clone()).or_default().push(file);
+        }
+    }
+    for (slug, holders) in declaring.iter().filter(|(_, h)| h.len() > 1) {
+        let contested = holders
+            .iter()
+            .all(|file| admitted(&files, &blocks, &last, file, slug).is_none());
+        let live = holders
+            .iter()
+            .any(|file| refused.get(*file).is_some_and(|(s, _)| s == slug));
+        if contested && !live {
+            disagreeing.push(format!(
+                "{slug} is contested by {holders:?} but no refusal is live"
+            ));
+        }
+    }
+    disagreeing
+}
+
 async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     errors.0.lock().unwrap().clear();
     errors.1.lock().unwrap().clear();
@@ -1188,8 +1391,10 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let mut deaths = 0;
     let mut since_rest = 0;
     let mut two_moves_at_once = HashSet::new();
-    for step in steps.iter().chain([&Step::Settle]) {
-        match step {
+    let mut work: std::collections::VecDeque<Step> =
+        steps.iter().cloned().chain([Step::Settle]).collect();
+    while let Some(step) = work.pop_front() {
+        match &step {
             Step::Holon {
                 before,
                 edits,
@@ -1238,11 +1443,43 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                     *vault.store.fault.lock().unwrap() = None;
                 }
             }
-            Step::Disk { line, waits } => {
+            Step::Race { order, edit, line } => {
+                let blocks = vault.store.blocks();
+                let Some(path) = picked(&blocks, edit)
+                    .and_then(|block| page_of(&blocks, &block.id))
+                    .and_then(|page| vault.files().remove(&page))
+                else {
+                    continue;
+                };
+                let holon = Step::Holon {
+                    before: 0,
+                    edits: vec![edit.clone()],
+                    split: true,
+                    fault: None,
+                };
+                let disk = |waits| Step::DiskIn {
+                    line: *line,
+                    waits,
+                    path: path.clone(),
+                };
+                let both = match order {
+                    RaceOrder::DiskEditFirst => [disk(false), holon],
+                    RaceOrder::HolonEditFirst => [holon, disk(true)],
+                };
+                for part in both.into_iter().rev() {
+                    work.push_front(part);
+                }
+            }
+            Step::Disk { .. } | Step::DiskIn { .. } => {
+                let (line, waits, only) = match &step {
+                    Step::Disk { line, waits } => (line, waits, None),
+                    Step::DiskIn { line, waits, path } => (line, waits, Some(path.as_path())),
+                    _ => unreachable!(),
+                };
                 if *waits {
                     vault.next_write().await;
                 }
-                let deletion = vault.delete_on_disk(*line).await;
+                let deletion = vault.delete_on_disk(*line, only).await;
                 if let Some(d) = &deletion {
                     after_disk_deletion(&mut vault.store.moved.lock().unwrap(), &d.line);
                 }
@@ -1280,6 +1517,15 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         prop_assert!(behind.is_empty(), "{FEED_BEHIND}: {behind:?}");
     }
     let invented = vault.fs.invented.lock().unwrap().clone();
+    let mut refusals = refusals_disagreeing(&vault);
+    refusals.extend(vault.fs.over_refused.lock().unwrap().iter().cloned());
+    let at_rest = vault.file_calls();
+    vault.fs.idle.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        vault.settle().await;
+    }
+    let while_idle = vault.file_calls() - at_rest;
+    let idle_calls = vault.fs.idle_calls.lock().unwrap().clone();
     let (back, elsewhere) = lost_moves(&vault.store.moved.lock().unwrap(), &vault.store.blocks());
     vault
         .shutdown
@@ -1305,6 +1551,11 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
         .cloned()
         .collect();
     prop_assert!(orphaned.is_empty(), "{ORPHAN}: {orphaned:?}");
+    prop_assert!(refusals.is_empty(), "{REFUSAL_DISAGREES}: {refusals:?}");
+    prop_assert!(
+        while_idle == 0,
+        "the write-back works at rest: {while_idle} file calls while idle: {idle_calls:#?}"
+    );
     prop_assert!(unknown.is_empty(), "the write-back reports {unknown:?}");
     prop_assert!(
         invented.is_empty() && wrong.is_empty(),
@@ -1459,6 +1710,9 @@ const QUARANTINING: &str = "ingest FAILED partway — QUARANTINING";
 const HOLDS_RELEASED: &str = " holds blocks ";
 const FILE_CHANGE_ERROR: &str = "[OrgMode] File change error ";
 const CLEARED: &str = "write-back quarantine CLEARED for ";
+const DUPLICATE_SLUG: &str = "DUPLICATE BLOCK ID: ";
+const STILL_REFUSED: &str = "duplicate block `:ID:` still refused";
+const REFUSAL_DISAGREES: &str = "a refusal at rest disagrees with the slug check at rest";
 
 /// Everything the write-back reports as an error, and the copies it reports:
 /// the line, and the file that holds it beside the file of its page.
@@ -1478,6 +1732,11 @@ struct Quarantines {
     held_by: HashMap<usize, (PathBuf, PathBuf)>,
     logged_again: HashMap<usize, (PathBuf, PathBuf)>,
     cleared: HashSet<PathBuf>,
+    /// The files refused for a block slug another file declares and not
+    /// cleared since: the slug, and the ERROR that disclosed the refusal.
+    refused: HashMap<PathBuf, (EntityUri, Option<usize>)>,
+    /// The ERRORs of refusals that were cleared later.
+    lifted: HashSet<usize>,
 }
 
 impl Errors {
@@ -1547,22 +1806,47 @@ impl<S: tracing::Subscriber> Layer<S> for Errors {
             }
         }
         let level = *event.metadata().level();
-        if level > tracing::Level::INFO {
+        if level > tracing::Level::DEBUG
+            || (level == tracing::Level::DEBUG
+                && !event.metadata().target().starts_with("holon_filesystem"))
+        {
             return;
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
         let of = |name| fields.0.get(name).cloned().unwrap_or_default();
+        if level == tracing::Level::DEBUG && of("message").contains(STILL_REFUSED) {
+            self.2
+                .lock()
+                .unwrap()
+                .refused
+                .entry(canonical(Path::new(&of("refused"))))
+                .or_insert((EntityUri::parse(&of("slug")).unwrap(), None));
+        }
+        if level > tracing::Level::INFO {
+            return;
+        }
         if level == tracing::Level::INFO {
             if let Some((path, _)) = of("message")
                 .split_once(CLEARED)
                 .and_then(|(_, rest)| rest.split_once(" ("))
             {
-                self.2.lock().unwrap().cleared.insert(PathBuf::from(path));
+                let mut quarantines = self.2.lock().unwrap();
+                if let Some((_, Some(n))) = quarantines.refused.remove(&canonical(Path::new(path)))
+                {
+                    quarantines.lifted.insert(n);
+                }
+                quarantines.cleared.insert(PathBuf::from(path));
             }
         } else if level == tracing::Level::ERROR {
             let mut errors = self.0.lock().unwrap();
             let message = of("message");
+            if message.contains(DUPLICATE_SLUG) {
+                self.2.lock().unwrap().refused.insert(
+                    canonical(Path::new(&of("refused"))),
+                    (EntityUri::parse(&of("slug")).unwrap(), Some(errors.len())),
+                );
+            }
             if message.contains(QUARANTINING) {
                 if let Some((holder, _)) = of("error").split_once(HOLDS_RELEASED) {
                     self.2.lock().unwrap().held_by.insert(
@@ -1612,6 +1896,16 @@ fn step() -> impl Strategy<Value = Step> {
         )
             .prop_map(|(before, edits, split, fault)| Step::Holon { before, edits, split, fault }),
         2 => (0usize..12, any::<bool>()).prop_map(|(line, waits)| Step::Disk { line, waits }),
+        2 => (
+            prop_oneof![Just(RaceOrder::DiskEditFirst), Just(RaceOrder::HolonEditFirst)],
+            prop_oneof![
+                (0usize..12, 0usize..12, 0usize..12)
+                    .prop_map(|(block, to, at)| Edit::Move { block, to, at }),
+                (0usize..12).prop_map(|block| Edit::TogglePage { block }),
+            ],
+            0usize..12,
+        )
+            .prop_map(|(order, edit, line)| Step::Race { order, edit, line }),
         1 => Just(Step::Settle),
     ]
 }
