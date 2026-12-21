@@ -110,8 +110,9 @@ struct FedStore {
     /// The reads left before the fault.
     fault: Arc<Mutex<Option<(usize, ReadFault)>>>,
     /// The blocks Holon changed since the last settle, with everything above
-    /// them.
-    touched: Arc<Mutex<HashSet<EntityUri>>>,
+    /// them, each with the number of its last change.
+    touched: Arc<Mutex<HashMap<EntityUri, u64>>>,
+    changes: Arc<AtomicU64>,
     /// The blocks Holon deleted since the last settle.
     gone: Arc<Mutex<HashSet<EntityUri>>>,
     /// The blocks whose rows the feed may not have delivered.
@@ -173,6 +174,7 @@ impl FedStore {
             had: Arc::default(),
             fault: Arc::default(),
             touched: Arc::default(),
+            changes: Arc::default(),
             gone: Arc::default(),
             under_way: Arc::default(),
             turn: Arc::default(),
@@ -282,13 +284,14 @@ impl FedStore {
 
     fn touch(&self, blocks: &[Block], id: &EntityUri) {
         let mut touched = self.touched.lock().unwrap();
+        let change = self.changes.fetch_add(1, Ordering::SeqCst) + 1;
         let mut at = Some(id.clone());
         while let Some(id) = at {
             at = blocks
                 .iter()
                 .find(|b| b.id == id)
                 .map(|b| b.parent_id.clone());
-            touched.insert(id);
+            touched.insert(id, change);
         }
     }
 
@@ -335,8 +338,8 @@ impl FedStore {
                 // No page lives below a line.
                 let fits = |b: &Block| !below.contains(&b.id) && (b.is_page() || !block.is_page());
                 let to = nth(*to, &fits).expect("a seeded page fits every block");
-                for moved in &blocks {
-                    self.touch(&blocks, &moved.id);
+                for moved in &below {
+                    self.touch(&blocks, moved);
                 }
                 let id = block.id.clone();
                 self.moves.fetch_add(1, Ordering::SeqCst);
@@ -358,8 +361,8 @@ impl FedStore {
                     return 0;
                 };
                 let child = blocks.iter().find(|c| c.parent_id == block.id).unwrap();
-                for moved in &blocks {
-                    self.touch(&blocks, &moved.id);
+                for moved in below(&blocks, &block.id) {
+                    self.touch(&blocks, &moved);
                 }
                 self.moves.fetch_add(1, Ordering::SeqCst);
                 self.moved
@@ -398,9 +401,7 @@ impl FedStore {
                 let Some(toggled) = nth(*block, &fits) else {
                     return 0;
                 };
-                for moved in &blocks {
-                    self.touch(&blocks, &moved.id);
-                }
+                self.touch(&blocks, &toggled.id);
                 self.change(&toggled.id, |blocks| {
                     let held = blocks.iter_mut().find(|b| b.id == toggled.id).unwrap();
                     held.set_page(!toggled.is_page());
@@ -1045,7 +1046,12 @@ impl Vault {
             let read = RealFileSystem.read_stamped(&path).await.ok()?;
             let text = read.content?;
             let drawer = format!(":ID: {}\n", line.id());
-            let at = text.find(&drawer)?;
+            let at = text.find(&drawer).unwrap_or_else(|| {
+                panic!(
+                    "RIG: {} does not hold the deleted line {line}",
+                    path.display()
+                )
+            });
             let start = text[..at].rfind("\n*").map(|i| i + 1)?;
             let end = text[at..].find("\n*").map_or(text.len(), |i| at + i + 1);
             let left = format!("{}{}", &text[..start], &text[end..]);
@@ -1074,7 +1080,12 @@ impl Vault {
                     kind: FileChangeKind::Modify,
                     seq,
                 });
-                return Some(Deletion { line, path, copy });
+                return Some(Deletion {
+                    line,
+                    path,
+                    copy,
+                    after: self.store.changes.load(Ordering::SeqCst),
+                });
             }
         }
     }
@@ -1311,27 +1322,29 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
 }
 
 /// A line the user deleted on disk; `copy` when it was a reported copy of a
-/// block whose page has another file.
+/// block whose page has another file. `after` is the number of the last Holon
+/// change before the deletion.
 #[derive(Debug, Clone)]
 struct Deletion {
     line: EntityUri,
     path: PathBuf,
     copy: bool,
+    after: u64,
 }
 
-/// The deleted lines the store still holds that Holon did not change since.
+/// The deleted lines the store still holds that Holon did not change after
+/// the deletion.
 /// The deletion of a copy takes no block.
 fn came_back(
     deleted: &[Deletion],
     held: impl Fn(&EntityUri) -> bool,
-    touched: &HashSet<EntityUri>,
+    touched: &HashMap<EntityUri, u64>,
 ) -> Vec<String> {
     deleted
         .iter()
-        .filter(|d| !d.copy)
-        .map(|d| &d.line)
-        .filter(|line| held(line) && !touched.contains(*line))
-        .map(|line| format!("{} came back", line.id()))
+        .filter(|d| !d.copy && held(&d.line))
+        .filter(|d| touched.get(&d.line).is_none_or(|change| *change <= d.after))
+        .map(|d| format!("{} came back", d.line.id()))
         .collect()
 }
 
@@ -1708,6 +1721,71 @@ fn a_move_into_a_line_the_user_deletes() -> Vec<Step> {
     ]
 }
 
+/// The user deletes lines of Notes while Holon moves a line of Other below a
+/// line of Notes, and then that line's parent becomes a page: Notes keeps the
+/// moved subtree while its page has another file. The user's next edit of
+/// Notes is applied, and no file declares a block whose page has another file
+/// (WAIT1796). `late` puts the last deletion after the page toggle. Without
+/// `moves`, Holon does not move the deleted line or a line above it after the
+/// last deletion, so a deleted line the store keeps came back.
+fn an_edit_of_a_file_a_moved_subtree_left(late: bool, moves: bool) -> Vec<Step> {
+    let disk = |line| Step::Disk { line, waits: true };
+    let holon = |before, edits, fault| Step::Holon {
+        before,
+        edits,
+        split: true,
+        fault,
+    };
+    let mut steps = vec![
+        disk(8),
+        disk(2),
+        holon(
+            0,
+            vec![
+                Edit::Move {
+                    block: 7,
+                    to: 1,
+                    at: 0,
+                },
+                Edit::Move {
+                    block: 3,
+                    to: 7,
+                    at: 0,
+                },
+                Edit::Add { parent: 8, at: 1 },
+            ],
+            Some((7, ReadFault::Edit(Edit::TogglePage { block: 6 }))),
+        ),
+    ];
+    let edit = disk(if late { 1 } else { 2 });
+    if !late {
+        steps.push(edit.clone());
+    }
+    if moves {
+        steps.push(holon(
+            0,
+            vec![
+                Edit::Move {
+                    block: 7,
+                    to: 9,
+                    at: 1,
+                },
+                Edit::Move {
+                    block: 7,
+                    to: 4,
+                    at: 10,
+                },
+            ],
+            None,
+        ));
+    }
+    steps.push(holon(122, vec![Edit::TogglePage { block: 2 }], None));
+    if late {
+        steps.push(edit);
+    }
+    steps
+}
+
 /// Holon adds lines to Other while a read fails and its only edit, a
 /// deletion, is skipped: the added lines still reach Other's file.
 fn lines_added_before_a_skipped_deletion() -> Vec<Step> {
@@ -1897,7 +1975,13 @@ fn a_deleted_owner_line_is_no_copy() {
         }
         let path = PathBuf::from(path);
         let copy = errors.is_copy(&line, &path, Some(&file_page), &blocks);
-        let named = came_back(&[Deletion { line, path, copy }], |_| true, &HashSet::new());
+        let deletion = Deletion {
+            line,
+            path,
+            copy,
+            after: 0,
+        };
+        let named = came_back(&[deletion], |_| true, &HashMap::new());
         let counts = owner || !here;
         prop_assert_eq!(
             named == ["b came back"],
@@ -2260,13 +2344,25 @@ fn a_written_file_holds_only_orders_the_store_had() {
             && cycle.to_string().contains(SUBTREE_TWICE),
         "a parent cycle after one move is a failure, not a race: {cycle}"
     );
-    for steps in [
-        one_move(),
-        lines_added_before_a_skipped_deletion(),
-        a_deleted_copy_of_a_moved_line(),
-        a_move_of_a_line_the_feed_does_not_have_yet(),
+    for (case, steps) in [
+        ("one_move", one_move()),
+        (
+            "lines_added_before_a_skipped_deletion",
+            lines_added_before_a_skipped_deletion(),
+        ),
+        (
+            "a_deleted_copy_of_a_moved_line",
+            a_deleted_copy_of_a_moved_line(),
+        ),
+        (
+            "a_move_of_a_line_the_feed_does_not_have_yet",
+            a_move_of_a_line_the_feed_does_not_have_yet(),
+        ),
+        ("r4", an_edit_of_a_file_a_moved_subtree_left(false, true)),
+        ("r4n", an_edit_of_a_file_a_moved_subtree_left(false, false)),
+        ("w5", an_edit_of_a_file_a_moved_subtree_left(true, true)),
     ] {
-        on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("{e}"));
+        on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("fixed case {case}: {e}"));
     }
     known_red(
         "#2050",
