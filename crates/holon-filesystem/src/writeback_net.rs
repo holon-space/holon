@@ -47,6 +47,12 @@ pub const BASE: &str = "Base";
 pub const AUTHORITY: &str = "Authority";
 pub const REFUSED: &str = "Refused";
 pub const HELD: &str = "Held";
+/// A file refused because another file declares one of its block slugs.
+/// Shell state: a restart's boot ingest decides the refusal again.
+pub const SLUG_REFUSED: &str = "SlugRefused";
+/// An input of the slug check changed: a document's home, a written page
+/// file, or a file's declared slugs.
+pub const SLUG_INPUT_CHANGED: &str = "SlugInputChanged";
 pub const BEHIND: &str = "Behind";
 
 pub const READ_DISK: &str = "ReadDisk";
@@ -60,6 +66,7 @@ pub const RESUME_HELD: &str = "ResumeHeld";
 pub const DISCARD_FILE_EDIT: &str = "DiscardFileEdit";
 pub const KEEP_FILE_COPY: &str = "KeepFileCopy";
 pub const PUBLISH_HERE: &str = "PublishHere";
+pub const RECHECK_SLUG: &str = "RecheckSlug";
 
 /// `OnDisk.hash` of a file that does not exist.
 pub const ABSENT: &str = "absent";
@@ -194,6 +201,22 @@ fn refused(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     ]))
 }
 
+fn slug_input_changed(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
+    if !r.present(SLUG_REFUSED, s) || !r.present(SLUG_INPUT_CHANGED, s) {
+        return None;
+    }
+    let disk = r.text(ON_DISK, s, "hash")?;
+    let base = r.text(BASE, s, "hash")?;
+    let base_authority = r.text(BASE, s, "authority")?;
+    let authority = r.text(AUTHORITY, s, "hash")?;
+    Some(content([
+        ("disk", disk.as_str()),
+        ("base", base.as_str()),
+        ("base_authority", base_authority.as_str()),
+        ("authority", authority.as_str()),
+    ]))
+}
+
 pub fn net() -> NetDef {
     net_with_backoff(CATCH_UP_BACKOFF)
 }
@@ -208,6 +231,8 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
         .place(AUTHORITY, Class::Data)
         .place(REFUSED, Class::Process)
         .place(HELD, Class::Process)
+        .register(SLUG_REFUSED, Class::Process)
+        .register(SLUG_INPUT_CHANGED, Class::Process)
         .derived(BEHIND, Arc::new(behind))
         .transition(
             TransitionDef::new(
@@ -219,10 +244,33 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .consumes(DISK_CHANGED)
             .reads(ON_DISK)
             .fact(ON_DISK)
+            .fact(SLUG_INPUT_CHANGED)
             .retry(backoff, 3),
         )
         .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff))
         .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff))
+        .transition(
+            TransitionDef::new(
+                RECHECK_SLUG,
+                Trigger::Auto,
+                Arc::new(slug_input_changed),
+                Body::Effectful(Receiver::Keyed),
+            )
+            .consumes(SLUG_REFUSED)
+            .consumes(SLUG_INPUT_CHANGED)
+            .reads(ON_DISK)
+            .reads(BASE)
+            .reads(AUTHORITY)
+            .inhibits(HELD)
+            .inhibits(DISK_CHANGED)
+            .fact(BASE)
+            .fact(ON_DISK)
+            .fact(REFUSED)
+            .fact(HELD)
+            .fact(DISK_CHANGED)
+            .fact(SLUG_REFUSED)
+            .retry(backoff, CATCH_UP_ATTEMPTS),
+        )
         .transition(
             TransitionDef::new(RESUME, Trigger::Auto, Arc::new(resume), Body::pure(resumed))
                 .consumes(REFUSED)
@@ -262,11 +310,13 @@ fn catch_up(
     .inhibits(REFUSED)
     .inhibits(HELD)
     .inhibits(DISK_CHANGED)
+    .inhibits(SLUG_REFUSED)
     .fact(BASE)
     .fact(ON_DISK)
     .fact(REFUSED)
     .fact(HELD)
     .fact(DISK_CHANGED)
+    .fact(SLUG_REFUSED)
     .retry(backoff, CATCH_UP_ATTEMPTS)
 }
 
@@ -353,7 +403,11 @@ pub fn converged(exec: &Executor, doc: &str) -> Result<(), NotConverged> {
     if owed(exec, READ_DISK, doc) {
         return Err(NotConverged::ReadingDisk);
     }
-    if let Some(t) = CATCH_UP.into_iter().find(|t| owed(exec, t, doc)) {
+    if let Some(t) = CATCH_UP
+        .into_iter()
+        .chain([RECHECK_SLUG])
+        .find(|t| owed(exec, t, doc))
+    {
         return Err(NotConverged::CatchingUp(t));
     }
     let present = |place| exec.tokens().token(place, doc).is_some();
@@ -1016,6 +1070,10 @@ mod tests {
         pub(super) const DOCS: [&str; 2] = ["doc:a", "doc:b"];
         /// The tries of one disk read; after them it fails for good.
         pub(super) const READ_TRIES: u32 = 3;
+        /// The idle check of the slug recheck: no recheck without a new input
+        /// of the slug check, and at most one per input change.
+        const RECHECK_IDLE: &str = "a slug refusal is rechecked only after an input of the \
+                                    slug check changes, once per change";
 
         #[derive(Debug, Clone, Copy)]
         pub(super) enum Outcome {
@@ -1027,6 +1085,9 @@ mod tests {
             /// The adapter refuses the bytes an ingest read; any other effect
             /// lands as [`Outcome::Done`].
             Refused,
+            /// Another file declares a block slug of the bytes an ingest or a
+            /// recheck read; any other effect lands as [`Outcome::Done`].
+            SlugRefused,
             Retryable,
             Definite,
         }
@@ -1045,6 +1106,9 @@ mod tests {
             StoreReverts(usize),
             /// The file changes and the watcher reports it; the net reads it.
             FileChanges(usize),
+            /// A document's home moves, a page file is written or a file's
+            /// declared slugs change: every slug refusal is decided again.
+            SlugInputsChange,
         }
 
         pub(super) fn step() -> impl Strategy<Value = Step> {
@@ -1052,6 +1116,7 @@ mod tests {
                 Just(Outcome::Done),
                 Just(Outcome::NothingOwed),
                 Just(Outcome::Refused),
+                Just(Outcome::SlugRefused),
                 Just(Outcome::Retryable),
                 Just(Outcome::Definite)
             ];
@@ -1063,6 +1128,7 @@ mod tests {
                 2 => (1u64..250).prop_map(Step::Advance),
                 1 => (0..DOCS.len()).prop_map(Step::StoreReverts),
                 1 => (0..DOCS.len()).prop_map(Step::FileChanges),
+                1 => Just(Step::SlugInputsChange),
             ]
         }
 
@@ -1088,6 +1154,11 @@ mod tests {
             seen: BTreeMap<&'static str, Seen>,
             generations: DiskGenerations,
             counter: u32,
+            /// An input of the slug check changed, or a recheck failed, since
+            /// the last recheck the net asked for.
+            slug_input_pending: BTreeMap<&'static str, bool>,
+            /// The rechecks the net asked for with no such change.
+            idle_rechecks: Vec<String>,
         }
 
         impl Model {
@@ -1108,6 +1179,8 @@ mod tests {
                     seen: DOCS.iter().map(|d| (*d, Seen::default())).collect(),
                     generations: DiskGenerations::default(),
                     counter: 0,
+                    slug_input_pending: BTreeMap::new(),
+                    idle_rechecks: Vec::new(),
                 }
             }
 
@@ -1117,6 +1190,19 @@ mod tests {
             }
 
             fn collect(&mut self, requests: Vec<EffectRequest>) {
+                for req in requests.iter().filter(|r| &*r.transition == RECHECK_SLUG) {
+                    let pending = self
+                        .slug_input_pending
+                        .entry(DOCS[doc_index(req)])
+                        .or_default();
+                    if !std::mem::take(pending) {
+                        self.idle_rechecks.push(format!(
+                            "{} {:?}",
+                            req.subject.as_str(),
+                            req.input
+                        ));
+                    }
+                }
                 self.outstanding.extend(requests);
             }
 
@@ -1156,6 +1242,13 @@ mod tests {
                         seen.reported = field(&change, GENERATION).to_string();
                         self.net.write(DISK_CHANGED, DOCS[d], change);
                     }
+                    Step::SlugInputsChange => {
+                        for doc in self.net.tokens().subjects(SLUG_REFUSED) {
+                            let doc = DOCS[DOCS.iter().position(|d| *d == doc.as_str()).unwrap()];
+                            self.slug_input_pending.insert(doc, true);
+                            self.net.write(SLUG_INPUT_CHANGED, doc, content([]));
+                        }
+                    }
                     Step::Complete(i, outcome) => {
                         if self.outstanding.is_empty() {
                             return;
@@ -1171,13 +1264,19 @@ mod tests {
                             && field(&req.input, GENERATION) == seen.reported
                         {
                             seen.read_failures = match outcome {
-                                Outcome::Done | Outcome::NothingOwed | Outcome::Refused => 0,
+                                Outcome::Done
+                                | Outcome::NothingOwed
+                                | Outcome::Refused
+                                | Outcome::SlugRefused => 0,
                                 Outcome::Retryable => seen.read_failures + 1,
                                 Outcome::Definite => READ_TRIES,
                             };
                         }
                         let result = match (outcome, &*req.transition) {
-                            (Outcome::Done | Outcome::NothingOwed, CATCH_UP_INGEST) => {
+                            (
+                                Outcome::Done | Outcome::NothingOwed,
+                                CATCH_UP_INGEST | RECHECK_SLUG,
+                            ) => {
                                 seen.ingest_failed = false;
                                 let disk = field(&req.input, "disk");
                                 let authority = match outcome {
@@ -1197,7 +1296,19 @@ mod tests {
                                     output(ON_DISK, &subject, [("hash", disk)]),
                                 ])
                             }
-                            (Outcome::Refused, CATCH_UP_INGEST) => {
+                            (Outcome::SlugRefused, CATCH_UP_INGEST | RECHECK_SLUG) => {
+                                seen.ingest_failed = false;
+                                let disk = field(&req.input, "disk");
+                                EffectResult::Done(vec![
+                                    output(
+                                        BASE,
+                                        &subject,
+                                        [("hash", disk), ("authority", REFUSED_READ)],
+                                    ),
+                                    output(SLUG_REFUSED, &subject, [("seen", disk)]),
+                                ])
+                            }
+                            (Outcome::Refused, CATCH_UP_INGEST | RECHECK_SLUG) => {
                                 seen.ingest_failed = false;
                                 let disk = field(&req.input, "disk");
                                 EffectResult::Done(vec![output(
@@ -1207,7 +1318,10 @@ mod tests {
                                 )])
                             }
                             (
-                                Outcome::Done | Outcome::NothingOwed | Outcome::Refused,
+                                Outcome::Done
+                                | Outcome::NothingOwed
+                                | Outcome::Refused
+                                | Outcome::SlugRefused,
                                 CATCH_UP_WRITE,
                             ) => {
                                 seen.write_retry_pending = false;
@@ -1225,6 +1339,9 @@ mod tests {
                                 ])
                             }
                             (Outcome::Retryable | Outcome::Definite, t) => {
+                                if t == RECHECK_SLUG {
+                                    self.slug_input_pending.insert(doc, true);
+                                }
                                 if t == CATCH_UP_INGEST {
                                     seen.ingest_failed = true;
                                 } else if t == CATCH_UP_WRITE {
@@ -1237,13 +1354,24 @@ mod tests {
                                 })
                             }
                             (
-                                Outcome::Done | Outcome::NothingOwed | Outcome::Refused,
+                                Outcome::Done
+                                | Outcome::NothingOwed
+                                | Outcome::Refused
+                                | Outcome::SlugRefused,
                                 READ_DISK,
-                            ) => EffectResult::Done(vec![output(
-                                ON_DISK,
-                                &subject,
-                                [("hash", &read)],
-                            )]),
+                            ) => {
+                                let mut outputs =
+                                    vec![output(ON_DISK, &subject, [("hash", &read)])];
+                                // As the shell's disk read: new bytes of a
+                                // refused file are an input of its slug check.
+                                if token_field(&self.net, SLUG_REFUSED, doc, "seen")
+                                    .is_some_and(|seen| seen != read)
+                                {
+                                    self.slug_input_pending.insert(doc, true);
+                                    outputs.push(output(SLUG_INPUT_CHANGED, &subject, []));
+                                }
+                                EffectResult::Done(outputs)
+                            }
                             (_, other) => panic!("the generator fires no {other}"),
                         };
                         self.net
@@ -1262,6 +1390,11 @@ mod tests {
             }
 
             fn check(&self) -> Result<(), TestCaseError> {
+                prop_assert!(
+                    self.idle_rechecks.is_empty(),
+                    "{RECHECK_IDLE}: {:?}",
+                    self.idle_rechecks
+                );
                 running_catch_ups_stay_unsettled(&self.net)?;
                 let unsettled = unsettled(&self.net);
                 let stop = stop_waits_for(&self.net);
@@ -1451,6 +1584,45 @@ mod tests {
                     DiskMoves(0),
                     DiskReverts(0),
                     Complete(0, Retryable),
+                ],
+                // A recheck fails over a file back at its base: its retry
+                // runs on the same input change.
+                vec![
+                    FileChanges(0),
+                    DiskMoves(0),
+                    Advance(1),
+                    FileChanges(0),
+                    DiskMoves(0),
+                    DiskReverts(0),
+                    FileChanges(1),
+                    Advance(1),
+                    Complete(6713142961069863616, SlugRefused),
+                    FileChanges(1),
+                    Complete(47534418305246585, Done),
+                    Complete(0, Done),
+                    Complete(3893129897093010980, Done),
+                    DiskReverts(0),
+                    Complete(257051632315490670, Retryable),
+                ],
+                // A refusal decided again after an input change, which refuses
+                // it again; then the net rests.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    SlugInputsChange,
+                    Complete(0, SlugRefused),
+                    Advance(250),
+                    Advance(250),
+                ],
+                // New bytes of a refused file are read: the recheck admits
+                // them.
+                vec![
+                    DiskMoves(0),
+                    Complete(0, SlugRefused),
+                    FileChanges(0),
+                    Complete(0, Done),
+                    Complete(0, Done),
+                    Advance(250),
                 ],
                 // A disk read fails for good while a write runs.
                 vec![
@@ -1965,6 +2137,9 @@ mod tests {
                         self.complete(asked, outcome);
                     }
                     Step::Advance(ms) => self.now += Duration::from_millis(ms),
+                    // This model has no slug claims, so no refusal to decide
+                    // again, and a drawn slug refusal lands as `Done`.
+                    Step::SlugInputsChange => {}
                 }
                 self.step_net();
             }

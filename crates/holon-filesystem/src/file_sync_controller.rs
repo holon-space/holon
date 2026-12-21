@@ -3221,6 +3221,7 @@ impl FileSyncController {
         for block in blocks {
             self.block_home.insert(block.id.clone(), canonical.clone());
         }
+        self.slug_inputs_changed();
     }
 
     /// Disclose a file whose identity could not be SETTLED — we could not read
@@ -3569,7 +3570,11 @@ impl FileSyncController {
         self.last_projection_doc
             .insert(canonical.clone(), doc_id.clone());
         self.vanished.remove(doc_id);
+        let moved = self.doc_home.get(doc_id) != Some(&canonical);
         self.doc_home.insert(doc_id.clone(), canonical);
+        if moved {
+            self.slug_inputs_changed();
+        }
         self.publish_write_tier(doc_id, path, members)
     }
 
@@ -3761,6 +3766,9 @@ impl FileSyncController {
         self.rival_rows.remove(canonical);
         self.unstamped.remove(canonical);
         let gone = self.doc_home.remove_at(canonical);
+        if !gone.is_empty() {
+            self.slug_inputs_changed();
+        }
         for doc in &gone {
             self.owed.remove(doc);
             let authority = self
@@ -13701,6 +13709,7 @@ impl FileSyncController {
                     self.disclose_share_inlined_into(doc_id, path, rendered.as_bytes())
                         .await;
                 }
+                self.slug_inputs_changed();
                 Ok(ProjectionWrite::Written)
             }
             Err(e)

@@ -394,7 +394,7 @@ impl FileSyncController {
         let doc = doc_of(&request.subject);
         match &*request.transition {
             wn::READ_DISK => self.read_disk(&request.subject, &doc).await,
-            wn::CATCH_UP_INGEST => {
+            wn::CATCH_UP_INGEST | wn::RECHECK_SLUG => {
                 self.catch_up_ingest(&request.subject, &doc, &request.input)
                     .await
             }
@@ -426,8 +426,32 @@ impl FileSyncController {
             return EffectResult::Done(vec![on_disk(subject, wn::ABSENT)]);
         };
         match self.read_if_present(home.as_path_buf()).await {
-            Ok(text) => EffectResult::Done(vec![on_disk(subject, &hash_of(text.as_deref()))]),
+            Ok(text) => {
+                let hash = hash_of(text.as_deref());
+                let mut outputs = vec![on_disk(subject, &hash)];
+                // A new text of a refused file may drop the slug it was
+                // refused for.
+                if self
+                    .net_token(wn::SLUG_REFUSED, doc, "seen")
+                    .is_some_and(|seen| seen != hash)
+                {
+                    outputs.push(output(wn::SLUG_INPUT_CHANGED, subject, []));
+                }
+                EffectResult::Done(outputs)
+            }
             Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+        }
+    }
+
+    /// An input of the slug check changed, so every file refused for a block
+    /// slug another file declares is decided again.
+    pub(super) fn slug_inputs_changed(&mut self) {
+        let refused = self
+            .net
+            .read(|exec| exec.tokens().subjects(wn::SLUG_REFUSED));
+        for doc in refused {
+            self.net
+                .write(wn::SLUG_INPUT_CHANGED, doc.as_str(), wn::content([]));
         }
     }
 
@@ -498,6 +522,14 @@ impl FileSyncController {
                     ("authority", field(input, "authority")),
                 ],
             )]),
+            // The refused bytes are not ingested: `REFUSED_READ` keeps them
+            // from passing as the store's text until a recheck admits them.
+            Ok(IngestOutcome::RefusedWhileClaimed(super::ClaimedId::BlockSlug(_))) => {
+                EffectResult::Done(vec![
+                    base(subject, field(input, "disk"), wn::REFUSED_READ),
+                    output(wn::SLUG_REFUSED, subject, [("seen", field(input, "disk"))]),
+                ])
+            }
             Ok(other) => EffectResult::Failed(Cause::definite(format!(
                 "{} was not ingested: {other:?}",
                 path.display()
