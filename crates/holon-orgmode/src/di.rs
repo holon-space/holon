@@ -2162,8 +2162,8 @@ async fn run_file_sync_controller(
     // Two periodic tickers backstop the notify-driven
     // `file_rx` path:
     //
-    // - `poll_tick` (5s): re-stats every tracked `last_projection` entry.
-    //   One stat() per tracked file per tick, so it scales with the vault; an
+    // - `poll_tick` (5s): re-stats every tracked `last_projection` entry. One
+    //   stat() per tracked file per tick, so it scales with the vault; an
     //   `(mtime, size)` signature skips reading unchanged files.
     // - `discovery_tick` (2s): walks the full tree via `scan_directory` to pick
     //   up files created during notify's unarmed window on macOS. Expensive
