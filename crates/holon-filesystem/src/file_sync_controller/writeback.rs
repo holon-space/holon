@@ -355,39 +355,26 @@ impl FileSyncController {
         Ok(self.keep_copies(path, home, &rendered, &disk)? == disk)
     }
 
-    /// The failure of `doc`'s catch-up on its current input as an error:
-    /// its file does not hold the store's text. A pending retry is a
-    /// disclosed stall.
-    pub(super) fn catch_up_failure(&self, doc: &EntityUri) -> Result<()> {
-        for transition in wn::CATCH_UP {
-            let (why_not, mark) = self.net.read(|exec| {
-                (
-                    wn::why_not(exec, transition, doc.as_str()),
-                    exec.mark(transition, doc.as_str()).cloned(),
-                )
-            });
-            match why_not {
-                Some(WhyNot::RetryPending { .. }) => {
-                    let mark = mark.expect("a pending retry keeps its failure mark");
-                    return Err(anyhow::anyhow!("{}", mark.cause.text).context(
-                        super::AlreadyDisclosed(format!("write-back of {doc} not landed")),
-                    ));
-                }
-                Some(WhyNot::FailedOnThisInput(cause)) => {
-                    let failed = anyhow::anyhow!("write-back of {doc} failed: {}", cause.text);
-                    return Err(match self.stall_disclosed.get(doc) {
-                        Some((_, shown)) if *shown == cause.text => {
-                            failed.context(super::AlreadyDisclosed(format!(
-                                "write-back of {doc} waits for a change"
-                            )))
-                        }
-                        _ => failed,
-                    });
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+    /// The failure of `doc`'s catch-up, or of the slug recheck of its refused
+    /// file at `path`, on its current input as an error. A pending retry is
+    /// a disclosed stall.
+    pub(super) fn catch_up_failure(&self, doc: &EntityUri, path: &Path) -> Result<()> {
+        let Some(unlanded) = self.net.read(|exec| wn::unlanded(exec, doc.as_str())) else {
+            return Ok(());
+        };
+        let failed = anyhow::anyhow!("{}", unlanded.text(doc.as_str(), path));
+        Err(match unlanded {
+            wn::Unlanded::RetryPending(_) => failed.context(super::AlreadyDisclosed(format!(
+                "write-back of {doc} not landed"
+            ))),
+            wn::Unlanded::Failed(cause) => match self.stall_disclosed.get(doc) {
+                Some((_, shown)) if *shown == cause.text => failed.context(
+                    super::AlreadyDisclosed(format!("write-back of {doc} waits for a change")),
+                ),
+                _ => failed,
+            },
+            wn::Unlanded::RecheckStopped(_) => failed,
+        })
     }
 
     async fn run_effect(&mut self, request: &EffectRequest) -> EffectResult {

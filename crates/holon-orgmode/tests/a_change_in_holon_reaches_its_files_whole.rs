@@ -697,11 +697,33 @@ struct WatchedWrites {
     /// Set at rest: each call then records its kind, path and calling place.
     idle: std::sync::atomic::AtomicBool,
     idle_calls: Mutex<Vec<String>>,
+    /// The next file Holon writes gets its next stat held until rest begins.
+    hold_stat: std::sync::atomic::AtomicBool,
+    held_path: Mutex<Option<PathBuf>>,
+    stat_held: std::sync::atomic::AtomicBool,
+    rest_begins: std::sync::atomic::AtomicBool,
+    /// The file calls that started and did not return yet.
+    in_flight: AtomicU64,
+}
+
+/// One file call in flight, until it drops.
+struct InFlight<'a>(&'a AtomicU64);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WatchedWrites {
     fn wrote(&self, path: &Path, contents: &[u8]) {
         let path = canonical(path);
+        if self.hold_stat.load(Ordering::SeqCst) && path.extension().is_some_and(|e| e == "org") {
+            self.held_path
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| path.clone());
+        }
         if let Some((slug, _)) = self.errors.2.lock().unwrap().refused.get(&path) {
             self.over_refused.lock().unwrap().push(format!(
                 "Holon wrote {} while it was refused for {slug}",
@@ -714,12 +736,14 @@ impl WatchedWrites {
             .insert(path, String::from_utf8(contents.to_vec()).unwrap());
     }
 
-    fn note(&self, kind: &str, path: &Path) {
+    fn note(&self, kind: &str, path: &Path) -> InFlight<'_> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let call = InFlight(&self.in_flight);
         if kind != "write" {
             self.reads.fetch_add(1, Ordering::SeqCst);
         }
         if !self.idle.load(Ordering::SeqCst) {
-            return;
+            return call;
         }
         let trace = std::backtrace::Backtrace::force_capture().to_string();
         let places: Vec<&str> = trace
@@ -732,14 +756,15 @@ impl WatchedWrites {
             .lock()
             .unwrap()
             .push(format!("{kind} {} from {places:#?}", path.display()));
+        call
     }
 
-    fn check(&self, path: &Path, contents: &[u8]) {
+    fn check(&self, path: &Path, contents: &[u8]) -> Option<InFlight<'_>> {
         if path.extension().is_none_or(|ext| ext != "org") {
-            return;
+            return None;
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.note("write", path);
+        let call = self.note("write", path);
         let text = std::str::from_utf8(contents).unwrap();
         let blocks = self.world.store.lock().unwrap().clone();
         let had = self.had.lock().unwrap();
@@ -759,6 +784,7 @@ impl WatchedWrites {
                 ));
             }
         }
+        Some(call)
     }
 }
 
@@ -781,25 +807,25 @@ fn names(ids: &[EntityUri]) -> String {
 #[async_trait]
 impl FileSystem for WatchedWrites {
     async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
-        self.note("read", path);
+        let _call = self.note("read", path);
         self.inner.read_to_string(path).await
     }
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        self.note("read", path);
+        let _call = self.note("read", path);
         self.inner.read(path).await
     }
     async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
-        self.note("read", path);
+        let _call = self.note("read", path);
         self.inner.read_stamped(path).await
     }
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
-        self.check(path, contents);
+        let _call = self.check(path, contents);
         self.inner.write(path, contents).await?;
         self.wrote(path, contents);
         Ok(())
     }
     async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
-        self.check(path, contents);
+        let _call = self.check(path, contents);
         self.inner.write_new(path, contents).await?;
         self.wrote(path, contents);
         Ok(())
@@ -810,7 +836,7 @@ impl FileSystem for WatchedWrites {
         contents: &[u8],
         slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
-        self.check(path, contents);
+        let _call = self.check(path, contents);
         let before = self.inner.write_swapping(path, contents, slot).await?;
         self.wrote(path, contents);
         Ok(before)
@@ -821,7 +847,7 @@ impl FileSystem for WatchedWrites {
         expected: &FileStamp,
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
-        self.check(path, contents);
+        let _call = self.check(path, contents);
         let written = self
             .inner
             .write_if_unchanged(path, expected, contents)
@@ -832,11 +858,11 @@ impl FileSystem for WatchedWrites {
         Ok(written)
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
-        self.note("remove", path);
+        let _call = self.note("remove", path);
         self.inner.remove(path).await
     }
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        self.note("rename", from);
+        let _call = self.note("rename", from);
         let from = canonical(from);
         self.inner.rename(&from, to).await?;
         let mut last = self.last.lock().unwrap();
@@ -852,13 +878,19 @@ impl FileSystem for WatchedWrites {
         self.inner.scan_directory(root).await
     }
     async fn metadata(&self, path: &Path) -> std::io::Result<FileMeta> {
+        let held = self.held_path.lock().unwrap().as_deref() == Some(&canonical(path));
+        if held && !self.stat_held.swap(true, Ordering::SeqCst) {
+            while !self.rest_begins.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         self.inner.metadata(path).await
     }
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)
     }
     async fn read_own_file(&self, path: &Path) -> std::io::Result<Option<String>> {
-        self.note("read", path);
+        let _call = self.note("read", path);
         self.inner.read_own_file(path).await
     }
     async fn read_exchange_slot(
@@ -946,6 +978,8 @@ enum Step {
     Settle,
     /// The rig self-test: the case panics while it holds the errors guard.
     PanicHoldingErrors,
+    /// The next stat of the next file Holon writes lasts until rest begins.
+    HoldAStatAcrossRest,
     /// Holon moves a block or makes it a page, `edit`, and the user deletes the
     /// line `line` of the file that held the block, in `order`.
     Race {
@@ -1043,6 +1077,11 @@ impl Vault {
             over_refused: Mutex::default(),
             idle: Default::default(),
             idle_calls: Mutex::default(),
+            hold_stat: Default::default(),
+            held_path: Mutex::default(),
+            stat_held: Default::default(),
+            rest_begins: Default::default(),
+            in_flight: AtomicU64::new(0),
         });
         let saves = Arc::new(NamedSaves {
             tx: broadcast::channel(64).0,
@@ -1117,6 +1156,57 @@ impl Vault {
                 self.idle.writeback_unsettled(),
             );
         }
+    }
+
+    /// Begin rest: drive poll passes until two passes in a row make no file
+    /// call, then wait until no file call is in flight.
+    async fn rest(&self) {
+        self.fs.rest_begins.store(true, Ordering::SeqCst);
+        let rested = async {
+            let mut quiet = 0;
+            while quiet < 2 {
+                let calls = self.file_calls();
+                let passes = self.idle.polls();
+                self.idle.request_poll();
+                while self.idle.polls() <= passes {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                quiet = if self.file_calls() == calls {
+                    quiet + 1
+                } else {
+                    0
+                };
+            }
+            while self.fs.in_flight.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), rested)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no rest: {} poll passes, {} file calls in flight",
+                    self.idle.polls(),
+                    self.fs.in_flight.load(Ordering::SeqCst)
+                )
+            });
+    }
+
+    /// Wait until a stat of the held file waits for rest to begin.
+    async fn stat_held(&self) {
+        let held = async {
+            while !self.fs.stat_held.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), held)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no stat of the held file {:?}",
+                    self.fs.held_path.lock().unwrap()
+                )
+            });
     }
 
     /// Holon's reads, writes, renames and removes of files so far.
@@ -1485,6 +1575,7 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
                 }
                 deleted.extend(deletion);
             }
+            Step::HoldAStatAcrossRest => vault.fs.hold_stat.store(true, Ordering::SeqCst),
             Step::PanicHoldingErrors => {
                 let _held = errors.0.lock().unwrap();
                 panic!("RIG self-test: a case panics while it holds the errors guard");
@@ -1519,6 +1610,10 @@ async fn run(steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let invented = vault.fs.invented.lock().unwrap().clone();
     let mut refusals = refusals_disagreeing(&vault);
     refusals.extend(vault.fs.over_refused.lock().unwrap().iter().cloned());
+    if vault.fs.hold_stat.load(Ordering::SeqCst) {
+        vault.stat_held().await;
+    }
+    vault.rest().await;
     let at_rest = vault.file_calls();
     vault.fs.idle.store(true, Ordering::SeqCst);
     for _ in 0..3 {
@@ -2717,6 +2812,10 @@ fn a_written_file_holds_only_orders_the_store_had() {
     );
     for (case, steps) in [
         ("one_move", one_move()),
+        (
+            "a_write_as_the_last_step",
+            [vec![Step::HoldAStatAcrossRest], one_move()].concat(),
+        ),
         (
             "lines_added_before_a_skipped_deletion",
             lines_added_before_a_skipped_deletion(),

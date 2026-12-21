@@ -338,6 +338,8 @@ pub struct OrgSyncIdleSignal {
     /// started. A watcher can drop an event, so a change at or below it is on
     /// disk AND was re-stat'ed; only then has its file surely been ingested.
     polled_change_seq: std::sync::atomic::AtomicU64,
+    /// The poll passes that completed.
+    polls: std::sync::atomic::AtomicU64,
     /// Starts a poll pass before the next poll tick.
     poll_requested: tokio::sync::Notify,
     /// Passes the loop has entered and not yet finished.
@@ -420,6 +422,7 @@ impl OrgSyncIdleSignal {
             notify: tokio::sync::Notify::new(),
             change_seq: std::sync::atomic::AtomicU64::new(0),
             polled_change_seq: std::sync::atomic::AtomicU64::new(0),
+            polls: std::sync::atomic::AtomicU64::new(0),
             poll_requested: tokio::sync::Notify::new(),
             in_pass: std::sync::atomic::AtomicUsize::new(0),
             bulk_pending: std::sync::atomic::AtomicBool::new(false),
@@ -565,9 +568,16 @@ impl OrgSyncIdleSignal {
 
     /// Record a poll pass that started at processed seq `seq` and completed.
     pub fn advance_polled_change_seq(&self, seq: u64) {
+        self.polls
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.polled_change_seq
             .fetch_max(seq, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    /// The poll passes that completed so far.
+    pub fn polls(&self) -> u64 {
+        self.polls.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Highest change seq a completed poll pass started after.

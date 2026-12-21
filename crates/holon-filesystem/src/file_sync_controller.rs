@@ -11274,7 +11274,7 @@ impl FileSyncController {
         let images = matches!(delta, BlockDelta::Upsert { block, .. } if block.is_image_block());
         self.owe_render(doc_id, &canonical, rendered, images);
         self.drive_writeback_net().await?;
-        self.catch_up_failure(doc_id)?;
+        self.catch_up_failure(doc_id, &path)?;
         if matches!(self.ingest_results.get(doc_id), Some(Err(e)) if is_read_only_failure(e)) {
             let failed = self.ingest_results.remove(doc_id).expect("matched above");
             let disclosed = AlreadyDisclosed(format!("write-back of {doc_id} not landed"));

@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::Executor;
@@ -40,6 +41,7 @@ use holon_net::exec::Receiver;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
+use holon_net::exec::WhyNot;
 
 pub const DISK_CHANGED: &str = "DiskChanged";
 pub const GENERATION: &str = "generation";
@@ -426,6 +428,49 @@ pub fn converged(exec: &Executor, doc: &str) -> Result<(), NotConverged> {
         return Err(NotConverged::Behind);
     }
     Ok(())
+}
+
+/// What keeps the write-back of a document from landing on its current input.
+#[derive(Debug, PartialEq)]
+pub enum Unlanded {
+    RetryPending(Cause),
+    Failed(Cause),
+    /// The slug recheck of a refused file gave up on its current input.
+    RecheckStopped(Cause),
+}
+
+impl Unlanded {
+    pub fn text(&self, doc: &str, path: &std::path::Path) -> String {
+        match self {
+            Unlanded::RetryPending(cause) => cause.text.clone(),
+            Unlanded::Failed(cause) => format!("write-back of {doc} failed: {}", cause.text),
+            Unlanded::RecheckStopped(cause) => format!(
+                "the slug recheck of {} stopped: {}; it stays refused until the file or a \
+                 file that declares its slugs changes",
+                path.display(),
+                cause.text
+            ),
+        }
+    }
+}
+
+pub fn unlanded(exec: &Executor, doc: &str) -> Option<Unlanded> {
+    CATCH_UP
+        .iter()
+        .find_map(|transition| match why_not(exec, transition, doc) {
+            Some(WhyNot::RetryPending { .. }) => {
+                let mark = exec
+                    .mark(transition, doc)
+                    .expect("a pending retry keeps its failure mark");
+                Some(Unlanded::RetryPending(mark.cause.clone()))
+            }
+            Some(WhyNot::FailedOnThisInput(cause)) => Some(Unlanded::Failed(cause)),
+            _ => None,
+        })
+        .or_else(|| match why_not(exec, RECHECK_SLUG, doc) {
+            Some(WhyNot::FailedOnThisInput(cause)) => Some(Unlanded::RecheckStopped(cause)),
+            _ => None,
+        })
 }
 
 pub fn why_not(exec: &Executor, transition: &str, doc: &str) -> Option<holon_net::exec::WhyNot> {
@@ -1811,6 +1856,21 @@ mod tests {
                     "a recheck runs after {} failures",
                     failures
                 );
+                let path = std::path::Path::new("/vault/a.org");
+                let stopped = unlanded(&model.net.exec, DOCS[0]).map(|u| u.text(DOCS[0], path));
+                if failures == CATCH_UP_ATTEMPTS {
+                    prop_assert_eq!(
+                        stopped.as_deref(),
+                        Some(
+                            "the slug recheck of /vault/a.org stopped: disk busy; it stays \
+                             refused until the file or a file that declares its slugs changes"
+                        ),
+                        "a recheck that gave up is not disclosed: {:?}",
+                        stopped
+                    );
+                } else {
+                    prop_assert_eq!(stopped, None, "after {} failures", failures);
+                }
                 Ok(())
             };
             for failures in [1, CATCH_UP_ATTEMPTS - 1, CATCH_UP_ATTEMPTS] {
