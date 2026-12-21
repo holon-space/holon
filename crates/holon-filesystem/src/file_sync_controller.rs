@@ -3115,33 +3115,76 @@ impl FileSyncController {
             .then_some(home_path))
     }
 
-    /// Whether the write authority already routes `slug` to the document homed
-    /// in `file` — the store and that file naming ONE owner.
-    ///
-    /// `false` covers both an authority that is absent and one naming a
-    /// DIFFERENT file's document.
-    async fn authority_routes_slug_to_file(&self, slug: &EntityUri, file: &Path) -> Result<bool> {
+    /// The file the write authority routes `slug` to: the home of the nearest
+    /// `Page` the store holds it under. `None` when the authority names no
+    /// document, or a document without a recorded home.
+    async fn authority_file_of(&self, slug: &EntityUri) -> Result<Option<PathBuf>> {
         let Some(auth_doc) = self.resolve_authoritative_doc(slug).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         Ok(self
             .doc_home
             .get(&auth_doc)
-            .is_some_and(|home| home.as_path_buf().as_path() == file))
+            .map(|home| home.as_path_buf().clone()))
     }
 
-    /// The first parsed block slug another file declares that the store's
-    /// authority routes to NEITHER of the two files.
+    /// Whether `file` is on disk. A stat that fails for another reason than a
+    /// missing file fails the ingest: admitting a slug on a guess can merge two
+    /// files into one document.
+    async fn is_on_disk(&self, file: &Path, slug: &EntityUri) -> Result<bool> {
+        match self.fs.metadata(file).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "stat {}, the file the store routes block slug {slug} to, while two other \
+                     files declare the slug",
+                    file.display()
+                )
+            }),
+        }
+    }
+
+    /// Whether `candidate` already declared `slug` when Holon last wrote or
+    /// ingested it: the copy is a leftover, not one the current edit added.
+    fn last_projection_declares(
+        &self,
+        candidate: &CanonicalPath,
+        slug: &EntityUri,
+    ) -> Result<bool> {
+        let Some(bytes) = self.last_projection.get(candidate) else {
+            return Ok(false);
+        };
+        let path = candidate.as_path_buf();
+        Ok(self
+            .adapter(path)?
+            .parse(path, bytes, &EntityUri::no_parent(), &self.root_dir)
+            .with_context(|| {
+                format!(
+                    "parse Holon's last bytes of {} to tell whether its block slug {slug} is a \
+                     leftover copy",
+                    path.display()
+                )
+            })?
+            .blocks
+            .iter()
+            .any(|block| &block.id == slug))
+    }
+
+    /// The first parsed block slug another file declares that is a contested
+    /// identity.
     ///
     /// When the authority names the claimant's document the slug is a second
-    /// copy or half of a move rather than a contested identity, and the
-    /// cross-doc-membership guard decides which. When it names the candidate's
-    /// own document the candidate IS the owner and the claimant holds the copy:
-    /// a copy holder's ingest takes over `block_home` and the owner's claim
-    /// comes back only at the end of that ingest, so refusing here would
-    /// quarantine the owner's own file. The document's own root is excluded:
-    /// its identity is the `#+ID:`, which the duplicate-document refusal
-    /// upstream already settled.
+    /// copy or half of a move, and the cross-doc-membership guard decides
+    /// which. When it names the candidate's own document the candidate IS the
+    /// owner and the claimant holds the copy: a copy holder's ingest takes over
+    /// `block_home` and the owner's claim comes back only at the end of that
+    /// ingest, so refusing here would quarantine the owner's own file. When it
+    /// names a third file on disk and the candidate already held the slug at
+    /// its last projection, both files hold leftovers of a move, and refusing
+    /// would leave the candidate's later edits unapplied for good. The
+    /// document's own root is excluded: its identity is the `#+ID:`, which the
+    /// duplicate-document refusal upstream already settled.
     async fn colliding_block_slug(
         &self,
         blocks: &[Block],
@@ -3155,16 +3198,17 @@ impl FileSyncController {
             let Some(claimant) = self.live_block_claimant_of(&block.id, candidate).await? else {
                 continue;
             };
-            if self
-                .authority_routes_slug_to_file(&block.id, &claimant)
-                .await?
-                || self
-                    .authority_routes_slug_to_file(&block.id, candidate.as_path_buf())
-                    .await?
-            {
-                continue;
+            let contested = match self.authority_file_of(&block.id).await? {
+                None => true,
+                Some(file) if file == claimant || &file == candidate.as_path_buf() => false,
+                Some(file) => {
+                    !(self.is_on_disk(&file, &block.id).await?
+                        && self.last_projection_declares(candidate, &block.id)?)
+                }
+            };
+            if contested {
+                return Ok(Some((block.id.clone(), claimant)));
             }
-            return Ok(Some((block.id.clone(), claimant)));
         }
         Ok(None)
     }
