@@ -1,14 +1,17 @@
-//! Persistent Iroh accepter pool for shared Loro subtrees.
+//! The device endpoint: one `iroh::Endpoint` with the device key serves every
+//! shared Loro subtree of this process, each on its ALPN
+//! `loro-sync/{shared_tree_id}`, and every sync dial of a share leaves from it.
 //!
-//! Each share owns its own `iroh::Endpoint` bound on
-//! `loro-sync/{shared_tree_id}` and a background task that loops over incoming
-//! connections, running the VV-based sync protocol against the shared doc.
-//!
-//! Shutdown: `drop_share` calls `endpoint.close()` which causes the pending
-//! `endpoint.accept()` to return `None` and the task to exit.
+//! The endpoint binds on the first start of a share or on a dial for a share
+//! that is not served. It closes when no share is served and no such dial
+//! runs. `close_all` stops it: dials then fail until a share starts again.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::Weak;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -17,21 +20,23 @@ use holon_api::sharing::Capabilities;
 use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
 use holon_conditions::condition_bus::ConditionKind;
-/// The iroh transport handles this module's public API already speaks
-/// ([`IrohAdvertiser::endpoint_for`], [`IrohAdvertiser::start_share`]'s return,
-/// [`crate::ContainerRegistry::replicate_all`]'s). Re-exported so a caller can
-/// name them without taking its own direct `iroh` dependency.
+/// The iroh transport handles this module's public API speaks. Re-exported so
+/// a caller can name them without its own direct `iroh` dependency.
 pub use iroh::Endpoint;
 pub use iroh::EndpointAddr;
 use iroh::SecretKey;
+use iroh::endpoint::Connection;
+use iroh::endpoint::WeakConnectionHandle;
 use loro::LoroDoc;
-use tokio::sync::RwLock;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::task::JoinError;
 use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tracing::debug;
 use tracing::warn;
 
 use crate::iroh_sync_adapter::connection_remote_addr;
-use crate::iroh_sync_adapter::create_endpoint;
 use crate::iroh_sync_adapter::create_endpoint_with_key;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
 use crate::iroh_sync_adapter::make_alpn;
@@ -48,6 +53,10 @@ use crate::share_enrollment::ShareRoster;
 use crate::share_enrollment::acceptor_enroll;
 
 pub const ALPN_PREFIX: &str = "loro-sync";
+
+/// Close code of a connection whose share stopped (drop, `close_all`, or the
+/// caller of its dial went away).
+pub const SHARE_STOPPED_CODE: u32 = 4;
 
 /// The acceptor-side roster for one share, shared with its accept loop. When a
 /// share is advertised WITH a roster, every inbound connection must pass
@@ -99,46 +108,334 @@ pub enum ShareAdmission {
 /// unauthorized dialer cannot be handed to the callback at all.
 pub type OnPeerConnected = Arc<dyn Fn(&PeerReadAccess, EndpointAddr) + Send + Sync>;
 
-struct ShareHandle {
-    endpoint: Endpoint,
-    task: JoinHandle<()>,
-    /// The acceptor roster, if this share enforces enrollment. Kept so the
-    /// backend can snapshot the pinned-peer set into the C1 sidecar.
-    roster: Option<SharedRoster>,
-}
+/// A dial while the device endpoint is stopped by `close_all`. It never binds.
+#[derive(Debug, thiserror::Error)]
+#[error("the device endpoint is stopped: no dial until a share starts again")]
+pub struct EndpointStopped;
+
+/// A dial that its caller, the drop of its share or `close_all` stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("dial stopped")]
+pub struct DialStopped;
 
 #[derive(Clone)]
 pub struct IrohAdvertiser {
-    shares: Arc<RwLock<HashMap<String, ShareHandle>>>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    key: SecretKey,
     /// Where a bearer-ticket admission is DISCLOSED. `None` in standalone
     /// transport tests, which have no frontend to disclose to; the `warn!` in
     /// the accept loop fires either way, so the stopgap is never silent.
     degraded_bus: Option<Arc<ConditionBus>>,
-    /// Optional stable secret key used to bind every share's
-    /// `Endpoint`. When `Some`, iroh endpoint identity is stable
-    /// across process restarts — critical for `known_peers` dedup on
-    /// the remote side (the id is the dedup key). When `None`, a
-    /// fresh key is generated per share — the legacy path used by
-    /// standalone tests that don't care about restart identity.
-    secret_key: Option<SecretKey>,
+    /// Only binders take it, so one endpoint binds at a time. A stop never
+    /// takes it.
+    bind_gate: tokio::sync::Mutex<()>,
+    /// Never held across an await.
+    device: Mutex<Device>,
+    #[cfg(test)]
+    holds: holds::Holds,
 }
 
-impl IrohAdvertiser {
-    pub fn new() -> Self {
-        Self {
-            shares: Arc::new(RwLock::new(HashMap::new())),
-            degraded_bus: None,
-            secret_key: None,
+struct Device {
+    phase: Phase,
+    /// Raised by every `close_all`; a binder installs only if it is unchanged.
+    epoch: u64,
+    next_life: u64,
+}
+
+/// `Closed` is set when the endpoint before has closed. A binder waits for it,
+/// so two endpoints with the device key never exist at once.
+enum Phase {
+    Unbound(Closed),
+    Bound(Box<Bound>),
+    Stopped(Closed),
+}
+
+type CloseResult = Option<std::result::Result<(), String>>;
+type Closed = watch::Receiver<CloseResult>;
+
+struct Bound {
+    life: u64,
+    endpoint: Endpoint,
+    accept: JoinHandle<()>,
+    handshakes: JoinSet<()>,
+    shares: HashMap<String, ServedShare>,
+    /// Running dials for shares that are not served.
+    unserved: usize,
+    unserved_tasks: JoinSet<()>,
+    unserved_dials: Vec<Arc<DialCtl>>,
+    failures: Vec<String>,
+}
+
+impl Bound {
+    fn offer_alpns(&self) {
+        self.endpoint.set_alpns(
+            self.shares
+                .keys()
+                .map(|id| make_alpn(ALPN_PREFIX, id))
+                .collect(),
+        );
+    }
+
+    fn idle(&self) -> bool {
+        self.shares.is_empty() && self.unserved == 0
+    }
+}
+
+#[derive(Clone)]
+struct Serve {
+    id: String,
+    doc: Arc<LoroDoc>,
+    admission: ShareAdmission,
+    on_peer_connected: Option<OnPeerConnected>,
+    versions: Option<Arc<PeerVersions>>,
+    degraded_bus: Option<Arc<ConditionBus>>,
+}
+
+struct ServedShare {
+    serve: Serve,
+    /// Weak, so that a connection closes when its task ends.
+    conns: Vec<WeakConnectionHandle>,
+    dials: Vec<Arc<DialCtl>>,
+    tasks: JoinSet<()>,
+    failures: Vec<String>,
+}
+
+impl ServedShare {
+    fn reap(&mut self) {
+        reap(&mut self.tasks, &mut self.failures);
+        self.conns
+            .retain(|w| w.upgrade().is_some_and(|c| c.close_reason().is_none()));
+        self.dials.retain(|d| !d.ended());
+    }
+
+    fn stop(&self) {
+        for dial in &self.dials {
+            dial.stop();
+        }
+        for conn in self.conns.iter().filter_map(WeakConnectionHandle::upgrade) {
+            conn.close(SHARE_STOPPED_CODE.into(), b"share stopped");
         }
     }
 
-    /// Construct with a fixed device secret key. See field docs for
-    /// why identity stability matters.
+    async fn join(mut self) -> Vec<String> {
+        while let Some(r) = self.tasks.join_next().await {
+            record(r, &mut self.failures);
+        }
+        self.failures
+    }
+}
+
+fn reap(tasks: &mut JoinSet<()>, failures: &mut Vec<String>) {
+    while let Some(r) = tasks.try_join_next() {
+        record(r, failures);
+    }
+}
+
+fn record(r: std::result::Result<(), JoinError>, failures: &mut Vec<String>) {
+    if let Err(e) = r {
+        failures.push(e.to_string());
+    }
+}
+
+fn failures_result(failures: Vec<String>) -> std::result::Result<(), String> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Drops a closed endpoint so that its port is free on return: with no runtime
+/// on the thread, netwatch closes the UDP socket at once, not on a blocking
+/// task.
+fn release(endpoint: Endpoint) {
+    std::thread::scope(|s| {
+        s.spawn(move || drop(endpoint));
+    });
+}
+
+/// Sets `Closed`, also when its task unwinds before the close finished.
+struct CloseSignal(watch::Sender<CloseResult>);
+
+impl CloseSignal {
+    fn new() -> (Self, Closed) {
+        let (tx, rx) = watch::channel(None);
+        (Self(tx), rx)
+    }
+
+    fn set(self, result: std::result::Result<(), String>) {
+        self.0.send_replace(Some(result));
+    }
+}
+
+impl Drop for CloseSignal {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|v| match v {
+            Some(_) => false,
+            None => {
+                *v = Some(Err(
+                    "the endpoint close ended before the endpoint closed".into()
+                ));
+                true
+            }
+        });
+    }
+}
+
+fn closed_now() -> Closed {
+    watch::channel(Some(Ok(()))).1
+}
+
+async fn wait_closed(mut closed: Closed) -> Result<()> {
+    let value = closed
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| anyhow!("the endpoint close signal ended unset"))?
+        .clone();
+    value
+        .expect("wait_for returns a set value")
+        .map_err(|e| anyhow!("closing the device endpoint failed: {e}"))
+}
+
+enum DialPhase {
+    Connecting,
+    Connected(Connection),
+    Ended,
+}
+
+/// The stop signal of one dial. A stop before the connection is registered
+/// makes the dial fail; a stop after it closes the connection.
+struct DialCtl(watch::Sender<DialPhase>);
+
+impl DialCtl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(watch::channel(DialPhase::Connecting).0))
+    }
+
+    fn stop(&self) {
+        self.0.send_modify(|phase| {
+            if let DialPhase::Connected(conn) = phase {
+                conn.close(SHARE_STOPPED_CODE.into(), b"dial stopped");
+            }
+            *phase = DialPhase::Ended;
+        });
+    }
+
+    fn connected(&self, conn: &Connection) -> bool {
+        self.0.send_if_modified(|phase| match phase {
+            DialPhase::Connecting => {
+                *phase = DialPhase::Connected(conn.clone());
+                true
+            }
+            _ => false,
+        })
+    }
+
+    fn finish(&self) {
+        self.0.send_replace(DialPhase::Ended);
+    }
+
+    fn ended(&self) -> bool {
+        matches!(*self.0.borrow(), DialPhase::Ended)
+    }
+}
+
+struct StopOnDrop(Arc<DialCtl>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Counts one running dial for a share that is not served; the last one to
+/// end closes an endpoint that serves nothing.
+struct UnservedDial {
+    inner: Weak<Inner>,
+    life: u64,
+}
+
+impl Drop for UnservedDial {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut device = inner.device();
+        let Phase::Bound(bound) = &mut device.phase else {
+            return;
+        };
+        if bound.life != self.life {
+            return;
+        }
+        bound.unserved = bound
+            .unserved
+            .checked_sub(1)
+            .expect("an unserved dial ends once");
+        if !bound.idle() {
+            return;
+        }
+        let (signal, closed) = CloseSignal::new();
+        let Phase::Bound(bound) = std::mem::replace(&mut device.phase, Phase::Unbound(closed))
+        else {
+            unreachable!("matched Bound above")
+        };
+        drop(device);
+        let closer = inner.clone();
+        tokio::spawn(async move { closer.close_bound(*bound, signal).await });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binder {
+    Start,
+    Dial,
+}
+
+impl std::fmt::Display for Binder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Binder::Start => "start",
+            Binder::Dial => "dial",
+        })
+    }
+}
+
+/// The work runs in a task the runtime owns, so a cancelled caller leaves
+/// it to end on its own.
+async fn owned<T: Send + 'static>(
+    what: &str,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|e| anyhow!("{what} task failed: {e}"))?
+}
+
+impl IrohAdvertiser {
+    /// An advertiser with a random key, for tests that need no stable
+    /// identity.
+    pub fn new() -> Self {
+        Self::new_with_key(SecretKey::generate())
+    }
+
+    /// The device advertiser: peers pin `secret_key`'s public key.
     pub fn new_with_key(secret_key: SecretKey) -> Self {
         Self {
-            shares: Arc::new(RwLock::new(HashMap::new())),
-            degraded_bus: None,
-            secret_key: Some(secret_key),
+            inner: Arc::new(Inner {
+                key: secret_key,
+                degraded_bus: None,
+                bind_gate: tokio::sync::Mutex::new(()),
+                device: Mutex::new(Device {
+                    phase: Phase::Unbound(closed_now()),
+                    epoch: 0,
+                    next_life: 0,
+                }),
+                #[cfg(test)]
+                holds: holds::Holds::default(),
+            }),
         }
     }
 
@@ -146,8 +443,15 @@ impl IrohAdvertiser {
     /// disclosure today is `BearerTicketEnrollment`: a peer joined by proving a
     /// secret that travelled, not by being a paired device (ADR 0028 R5).
     pub fn with_degraded_bus(mut self, bus: Arc<ConditionBus>) -> Self {
-        self.degraded_bus = Some(bus);
+        Arc::get_mut(&mut self.inner)
+            .expect("with_degraded_bus runs before the advertiser is cloned")
+            .degraded_bus = Some(bus);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> &holds::Holds {
+        &self.inner.holds
     }
 
     /// Start advertising `doc` on `loro-sync/{shared_tree_id}` with NO
@@ -205,22 +509,24 @@ impl IrohAdvertiser {
     /// The enrollment roster for a live share, if it is gated. Lets the backend
     /// snapshot the pinned-peer set into the signed sidecar.
     pub async fn roster_for(&self, shared_tree_id: &str) -> Option<SharedRoster> {
-        self.shares
-            .read()
-            .await
-            .get(shared_tree_id)
-            .and_then(|h| h.roster.clone())
+        match &self.inner.device().phase {
+            Phase::Bound(bound) => match &bound.shares.get(shared_tree_id)?.serve.admission {
+                ShareAdmission::Enrolled { roster, .. } => Some(roster.clone()),
+                #[cfg(test)]
+                ShareAdmission::Ungated { .. } => None,
+            },
+            Phase::Unbound(_) | Phase::Stopped(_) => None,
+        }
     }
 
-    /// Variant of `start_share` that installs a callback fired for each
-    /// inbound dialer the admission accepted, BEFORE its sync round runs (the
-    /// dialer's addr is only readable while the connection is up). Used by
-    /// `LoroShareBackend` to remember those addresses for later bidirectional
-    /// sync.
+    /// Serve `doc` on its ALPN from the device endpoint, binding it first if
+    /// nothing is served. `on_peer_connected` fires for each inbound dialer
+    /// the admission accepted, BEFORE its sync round runs (the dialer's addr
+    /// is only readable while the connection is up).
     ///
-    /// `preferred_port` rebinds the same UDP port across restarts (keyed
-    /// endpoints only) so peers' persisted addrs for this share stay
-    /// dialable — see `create_endpoint_with_key`.
+    /// `preferred_port` is used only when this start binds the endpoint; see
+    /// `create_endpoint_with_key`. The returned address is the one of the
+    /// device endpoint.
     pub async fn start_share_with_callback(
         &self,
         shared_tree_id: String,
@@ -242,107 +548,377 @@ impl IrohAdvertiser {
                  reaches this endpoint is admitted with these capabilities"
             );
         }
-        let mut guard = self.shares.write().await;
-        if guard.contains_key(&shared_tree_id) {
-            return Err(anyhow!(
-                "share {shared_tree_id} is already being advertised"
-            ));
-        }
-
-        let alpn = make_alpn(ALPN_PREFIX, &shared_tree_id);
-        let endpoint = match &self.secret_key {
-            Some(key) => create_endpoint_with_key(vec![alpn.clone()], key.clone(), preferred_port)
-                .await
-                .context("create iroh endpoint for advertiser (keyed)")?,
-            None => create_endpoint(vec![alpn.clone()])
-                .await
-                .context("create iroh endpoint for advertiser")?,
-        };
-        // Iroh endpoints need a beat to publish their discovery info before
-        // `addr()` returns something a peer can dial.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let addr = endpoint.addr();
-
-        let roster = match &admission {
-            ShareAdmission::Enrolled { roster, .. } => Some(roster.clone()),
-            #[cfg(test)]
-            ShareAdmission::Ungated { .. } => None,
-        };
-        let accepter_ep = endpoint.clone();
-        let task = tokio::spawn(accept_loop(
-            accepter_ep,
+        let serve = Serve {
+            id: shared_tree_id,
             doc,
-            shared_tree_id.clone(),
-            on_peer_connected,
             admission,
-            self.degraded_bus.clone(),
+            on_peer_connected,
             versions,
-        ));
-
-        guard.insert(
-            shared_tree_id,
-            ShareHandle {
-                endpoint,
-                task,
-                roster,
-            },
-        );
-        tracing::debug!(addr = ?addr, "[advertiser] share endpoint bound");
-        Ok(addr)
+            degraded_bus: self.inner.degraded_bus.clone(),
+        };
+        let inner = self.inner.clone();
+        owned("start share", async move {
+            inner
+                .with_bound(Binder::Start, preferred_port, move |bound| {
+                    let id = serve.id.clone();
+                    if bound.shares.contains_key(&id) {
+                        return Err(anyhow!("share {id} is already being advertised"));
+                    }
+                    bound.shares.insert(
+                        id,
+                        ServedShare {
+                            serve,
+                            conns: Vec::new(),
+                            dials: Vec::new(),
+                            tasks: JoinSet::new(),
+                            failures: Vec::new(),
+                        },
+                    );
+                    bound.offer_alpns();
+                    Ok(bound.endpoint.addr())
+                })
+                .await
+        })
+        .await
     }
 
-    /// Stop advertising. Closes the endpoint and awaits the loop task.
+    /// Stop serving one share. When it returns, no connection of the share is
+    /// open and none of its tasks runs. The endpoint closes if it then serves
+    /// nothing and no dial for an unserved share runs. A panic of a task of
+    /// the share is returned as an error.
     pub async fn drop_share(&self, shared_tree_id: &str) -> Result<()> {
-        let handle = {
-            let mut guard = self.shares.write().await;
-            guard.remove(shared_tree_id)
-        };
-        let Some(handle) = handle else {
-            return Err(anyhow!("no active share {shared_tree_id}"));
-        };
-        handle.endpoint.close().await;
-        match handle.task.await {
-            Ok(()) => Ok(()),
-            Err(e) if e.is_cancelled() => Ok(()),
-            Err(e) => Err(anyhow!("advertiser task panicked: {e}")),
-        }
+        let inner = self.inner.clone();
+        let id = shared_tree_id.to_owned();
+        owned("drop share", async move { inner.drop_share(&id).await }).await
     }
 
-    /// Close all active shares. Used on shutdown.
-    pub async fn close_all(&self) {
-        let handles: Vec<ShareHandle> = {
-            let mut guard = self.shares.write().await;
-            guard.drain().map(|(_, h)| h).collect()
-        };
-        for h in handles {
-            h.endpoint.close().await;
-            let _ = h.task.await;
-        }
+    /// Stop the device endpoint: every share, connection and dial ends, and
+    /// dials fail until a share starts again. Used on shutdown.
+    pub async fn close_all(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        owned("close all", async move { inner.close_all().await }).await
     }
 
     pub async fn is_active(&self, shared_tree_id: &str) -> bool {
-        self.shares.read().await.contains_key(shared_tree_id)
+        match &self.inner.device().phase {
+            Phase::Bound(bound) => bound.shares.contains_key(shared_tree_id),
+            Phase::Unbound(_) | Phase::Stopped(_) => false,
+        }
     }
 
-    /// Clone the accept-loop's endpoint for outbound dials.
-    ///
-    /// When we dial a peer for this share from a fresh endpoint, the
-    /// peer's accept-loop records the *fresh* endpoint's addr — which
-    /// dies as soon as the sync completes. Reusing the advertiser's
-    /// long-lived endpoint means the addr the peer records is one
-    /// that can be dialled later.
-    pub async fn endpoint_for(&self, shared_tree_id: &str) -> Option<Endpoint> {
-        self.shares
-            .read()
-            .await
-            .get(shared_tree_id)
-            .map(|h| h.endpoint.clone())
+    /// The address of the device endpoint, while it is bound.
+    #[cfg(test)]
+    pub(crate) fn endpoint_addr(&self) -> Option<EndpointAddr> {
+        match &self.inner.device().phase {
+            Phase::Bound(bound) => Some(bound.endpoint.addr()),
+            Phase::Unbound(_) | Phase::Stopped(_) => None,
+        }
+    }
+
+    /// Wait until the endpoint closed when nothing is bound; Err while bound.
+    #[cfg(test)]
+    pub(crate) async fn closed(&self) -> Result<()> {
+        let closed = match &self.inner.device().phase {
+            Phase::Bound(_) => anyhow::bail!("the device endpoint is bound"),
+            Phase::Unbound(c) | Phase::Stopped(c) => c.clone(),
+        };
+        wait_closed(closed).await
+    }
+
+    /// Dial `peer` for `shared_tree_id` from the device endpoint and run `run`
+    /// on the connection. The dial belongs to the share if it is served, so
+    /// its drop ends the dial; else it binds the endpoint if needed and keeps
+    /// it open until it ends. Dropping the returned future stops the dial.
+    pub async fn dial<T, F, Fut>(
+        &self,
+        shared_tree_id: &str,
+        peer: EndpointAddr,
+        preferred_port: Option<u16>,
+        run: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Connection) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let ctl = DialCtl::new();
+        let _stop = StopOnDrop(ctl.clone());
+        let inner = self.inner.clone();
+        let id = shared_tree_id.to_owned();
+        owned("dial", async move {
+            let weak = Arc::downgrade(&inner);
+            let result = inner
+                .with_bound(Binder::Dial, preferred_port, move |bound| {
+                    let (tx, rx) = oneshot::channel();
+                    let alpn = make_alpn(ALPN_PREFIX, &id);
+                    let dial = run_dial(bound.endpoint.clone(), peer, alpn, ctl.clone(), run);
+                    let deliver = |result: Result<T>| {
+                        if let Err(Err(e)) = tx.send(result) {
+                            warn!("[advertiser] dial of a cancelled caller failed: {e:#}");
+                        }
+                    };
+                    match bound.shares.get_mut(&id) {
+                        Some(share) => {
+                            share.reap();
+                            share.dials.push(ctl);
+                            share.tasks.spawn(async move { deliver(dial.await) });
+                        }
+                        None => {
+                            reap(&mut bound.unserved_tasks, &mut bound.failures);
+                            bound.unserved_dials.retain(|d| !d.ended());
+                            bound.unserved += 1;
+                            bound.unserved_dials.push(ctl);
+                            let counted = UnservedDial {
+                                inner: weak,
+                                life: bound.life,
+                            };
+                            // The count is down before the caller sees the
+                            // result.
+                            bound.unserved_tasks.spawn(async move {
+                                let result = dial.await;
+                                drop(counted);
+                                deliver(result);
+                            });
+                        }
+                    }
+                    Ok(rx)
+                })
+                .await?;
+            result
+                .await
+                .map_err(|_| anyhow!("the dial task ended without a result"))?
+        })
+        .await
     }
 }
 
 impl Default for IrohAdvertiser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+async fn run_dial<T, F, Fut>(
+    endpoint: Endpoint,
+    peer: EndpointAddr,
+    alpn: Vec<u8>,
+    ctl: Arc<DialCtl>,
+    run: F,
+) -> Result<T>
+where
+    F: FnOnce(Connection) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let result = async {
+        let mut stop = ctl.0.subscribe();
+        let conn = tokio::select! {
+            biased;
+            _ = async { stop.wait_for(|p| matches!(p, DialPhase::Ended)).await.map(|_| ()) } => {
+                return Err(DialStopped.into());
+            }
+            conn = endpoint.connect(peer, &alpn) => conn.context("connect to peer")?,
+        };
+        if !ctl.connected(&conn) {
+            conn.close(SHARE_STOPPED_CODE.into(), b"dial stopped");
+            return Err(DialStopped.into());
+        }
+        run(conn).await
+    }
+    .await;
+    ctl.finish();
+    result
+}
+
+impl Inner {
+    fn device(&self) -> MutexGuard<'_, Device> {
+        self.device.lock().expect("device state lock poisoned")
+    }
+
+    /// Run `register` on the bound endpoint, binding it first if needed.
+    async fn with_bound<R>(
+        self: &Arc<Self>,
+        binder: Binder,
+        preferred_port: Option<u16>,
+        register: impl FnOnce(&mut Bound) -> Result<R>,
+    ) -> Result<R> {
+        {
+            let mut device = self.device();
+            match &mut device.phase {
+                Phase::Bound(bound) => return register(bound),
+                Phase::Stopped(_) if binder == Binder::Dial => return Err(EndpointStopped.into()),
+                Phase::Unbound(_) | Phase::Stopped(_) => {}
+            }
+        }
+        let _gate = self.bind_gate.lock().await;
+        #[cfg(test)]
+        self.holds.at(holds::Hold::BinderHasGate).await;
+        let epoch = loop {
+            let closing = {
+                let mut device = self.device();
+                let epoch = device.epoch;
+                match &mut device.phase {
+                    Phase::Bound(bound) => return register(bound),
+                    Phase::Stopped(_) if binder == Binder::Dial => {
+                        return Err(EndpointStopped.into());
+                    }
+                    Phase::Unbound(closed) | Phase::Stopped(closed) => {
+                        if closed.borrow().is_some() {
+                            break epoch;
+                        }
+                        closed.clone()
+                    }
+                }
+            };
+            // Its result belongs to whoever closed it; here only the end
+            // counts.
+            closing
+                .clone()
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| anyhow!("the endpoint close signal ended unset"))?;
+        };
+        #[cfg(test)]
+        if self
+            .holds
+            .fail_next_bind
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("injected bind failure");
+        }
+        let endpoint = create_endpoint_with_key(Vec::new(), self.key.clone(), preferred_port)
+            .await
+            .context("bind the device endpoint")?;
+        // Iroh endpoints need a beat to publish their discovery info before
+        // `addr()` returns something a peer can dial.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        #[cfg(test)]
+        self.holds.at(holds::Hold::BoundNotInstalled).await;
+        {
+            let mut device = self.device();
+            if device.epoch == epoch {
+                assert!(
+                    !matches!(device.phase, Phase::Bound(_)),
+                    "only the holder of the bind gate binds"
+                );
+                let life = device.next_life;
+                device.next_life += 1;
+                let accept =
+                    tokio::spawn(accept_loop(Arc::downgrade(self), endpoint.clone(), life));
+                let mut bound = Box::new(Bound {
+                    life,
+                    endpoint,
+                    accept,
+                    handshakes: JoinSet::new(),
+                    shares: HashMap::new(),
+                    unserved: 0,
+                    unserved_tasks: JoinSet::new(),
+                    unserved_dials: Vec::new(),
+                    failures: Vec::new(),
+                });
+                let registered = register(&mut bound)
+                    .expect("registering on an endpoint that serves nothing cannot fail");
+                debug!(addr = ?bound.endpoint.addr(), "[advertiser] device endpoint bound");
+                device.phase = Phase::Bound(bound);
+                return Ok(registered);
+            }
+        }
+        endpoint.close().await;
+        release(endpoint);
+        anyhow::bail!("stopped during {binder}: close_all ran while the endpoint was bound")
+    }
+
+    async fn drop_share(self: &Arc<Self>, shared_tree_id: &str) -> Result<()> {
+        let (share, closing) = {
+            let mut device = self.device();
+            let Phase::Bound(bound) = &mut device.phase else {
+                anyhow::bail!("no active share {shared_tree_id}");
+            };
+            let share = bound
+                .shares
+                .remove(shared_tree_id)
+                .ok_or_else(|| anyhow!("no active share {shared_tree_id}"))?;
+            bound.offer_alpns();
+            share.stop();
+            let closing = if bound.idle() {
+                let (signal, closed) = CloseSignal::new();
+                let Phase::Bound(bound) =
+                    std::mem::replace(&mut device.phase, Phase::Unbound(closed))
+                else {
+                    unreachable!("matched Bound above")
+                };
+                Some((bound, signal))
+            } else {
+                None
+            };
+            (share, closing)
+        };
+        #[cfg(test)]
+        self.holds.at(holds::Hold::DropWaiting).await;
+        let mut failures = share.join().await;
+        if let Some((bound, signal)) = closing {
+            let closed = signal.0.subscribe();
+            self.close_bound(*bound, signal).await;
+            if let Err(e) = wait_closed(closed).await {
+                failures.push(format!("{e:#}"));
+            }
+        }
+        failures_result(failures)
+            .map_err(|e| anyhow!("a task of share {shared_tree_id} failed: {e}"))
+    }
+
+    async fn close_all(self: &Arc<Self>) -> Result<()> {
+        let (to_close, closed) = {
+            let mut device = self.device();
+            device.epoch += 1;
+            match &device.phase {
+                Phase::Bound(_) => {
+                    let (signal, closed) = CloseSignal::new();
+                    let Phase::Bound(bound) =
+                        std::mem::replace(&mut device.phase, Phase::Stopped(closed.clone()))
+                    else {
+                        unreachable!("matched Bound above")
+                    };
+                    (Some((bound, signal)), closed)
+                }
+                Phase::Unbound(closed) | Phase::Stopped(closed) => {
+                    let closed = closed.clone();
+                    device.phase = Phase::Stopped(closed.clone());
+                    if closed.borrow().is_some() {
+                        return Ok(());
+                    }
+                    (None, closed)
+                }
+            }
+        };
+        if let Some((bound, signal)) = to_close {
+            self.close_bound(*bound, signal).await;
+        }
+        wait_closed(closed).await
+    }
+
+    async fn close_bound(&self, mut bound: Bound, signal: CloseSignal) {
+        for share in bound.shares.values() {
+            share.stop();
+        }
+        for dial in &bound.unserved_dials {
+            dial.stop();
+        }
+        #[cfg(test)]
+        self.holds.at(holds::Hold::BeforeClose).await;
+        bound.endpoint.close().await;
+        let mut failures = std::mem::take(&mut bound.failures);
+        record(bound.accept.await, &mut failures);
+        while let Some(r) = bound.handshakes.join_next().await {
+            record(r, &mut failures);
+        }
+        while let Some(r) = bound.unserved_tasks.join_next().await {
+            record(r, &mut failures);
+        }
+        for (_, share) in bound.shares.drain() {
+            failures.extend(share.join().await);
+        }
+        release(bound.endpoint);
+        signal.set(failures_result(failures));
     }
 }
 
@@ -378,126 +954,267 @@ fn disclose_bearer_admission(
     }
 }
 
-async fn accept_loop(
-    endpoint: Endpoint,
-    doc: Arc<LoroDoc>,
-    shared_tree_id: String,
-    on_peer_connected: Option<OnPeerConnected>,
-    admission: ShareAdmission,
-    degraded_bus: Option<Arc<ConditionBus>>,
-    versions: Option<Arc<PeerVersions>>,
-) {
-    debug!("[advertiser:{shared_tree_id}] accept loop started");
+/// The share id an ALPN names, if it has the form `loro-sync/<id>`.
+pub(crate) fn share_id_of_alpn(alpn: &[u8]) -> Option<&str> {
+    // ALLOW(ok): an ALPN that is not UTF-8 names no share.
+    std::str::from_utf8(
+        alpn.strip_prefix(ALPN_PREFIX.as_bytes())?
+            .strip_prefix(b"/")?,
+    )
+    .ok()
+}
+
+async fn accept_loop(inner: Weak<Inner>, endpoint: Endpoint, life: u64) {
+    debug!("[advertiser] accept loop of life {life} started");
     while let Some(incoming) = endpoint.accept().await {
-        let doc = doc.clone();
-        let id = shared_tree_id.clone();
-        let cb = on_peer_connected.clone();
-        let admission = admission.clone();
-        let bus = degraded_bus.clone();
-        let versions = versions.clone();
-        tokio::spawn(async move {
-            let conn = match incoming.await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("[advertiser:{id}] handshake failed: {e}");
-                    return;
-                }
-            };
-            // Defence-in-depth ALPN re-check. Each share binds its own
-            // single-ALPN endpoint, so iroh already refuses a mismatched
-            // ALPN at the QUIC layer — but assert the invariant explicitly
-            // in the handler so a future multi-ALPN endpoint can't silently
-            // route a stranger's connection into this share's doc.
-            let expected_alpn = make_alpn(ALPN_PREFIX, &id);
-            if conn.alpn() != expected_alpn.as_slice() {
-                warn!(
-                    "[advertiser:{id}] rejecting connection with unexpected ALPN {:?}",
-                    conn.alpn()
-                );
-                return;
-            }
-            // ENROLLMENT GATE (ADR 0028 H5). When this share is gated, the
-            // dialer must prove the capability (or present an owner-signed
-            // device entry) on a dedicated stream BEFORE we run sync. A peer
-            // that merely knows the (leaky) `shared_tree_id` — a forged ticket
-            // — cannot pass this and never reaches
-            // `sync_doc_handle_connection`, so it can neither read nor write
-            // the shared doc. `Enrolled` is the only admission a production
-            // build can construct.
-            //
-            // The decision's OUTCOME is what the sync leg then runs on: the
-            // `AdmittedPeer` below is the only thing that can carry a peer's
-            // delta into the doc (D86.a), so an enrollment that never happened
-            // cannot be silently followed by an import.
-            let admitted = match &admission {
-                ShareAdmission::Enrolled {
-                    roster,
-                    capabilities,
-                } => {
-                    let now = chrono::Utc::now().timestamp();
-                    let mut guard = roster.lock().await;
-                    match acceptor_enroll(&conn, &mut guard, now).await {
-                        Ok(authorized) => {
-                            debug!(
-                                "[advertiser:{id}] peer enrolled (newly={}, granted={})",
-                                authorized.newly_enrolled(),
-                                capabilities
-                            );
-                            disclose_bearer_admission(&id, &authorized, bus.as_ref());
-                            AdmittedPeer::enrolled(&id, &authorized, capabilities.clone())
-                        }
-                        Err(e) => {
-                            let refused = e.downcast_ref::<AcceptorRefused>().is_some();
-                            warn!(
-                                "[advertiser:{id}] enrollment gate closed the connection \
-                                 (refused={refused}): {e:#}"
-                            );
-                            return;
-                        }
-                    }
-                }
-                #[cfg(test)]
-                ShareAdmission::Ungated { capabilities } => AdmittedPeer::ungated(
-                    &id,
-                    crate::share_enrollment::peer_fingerprint(&conn),
-                    capabilities.clone(),
-                ),
-            };
-            // The read gate runs HERE, not inside the sync leg, because the
-            // callback below makes this peer one we dial BACK (with a grant of
-            // our own): a refusal has to stop the addr from being remembered,
-            // not merely stop this round.
-            let access = match authorize_peer_read(&admitted) {
-                Ok(access) => access,
-                Err(e) => {
-                    warn!("[advertiser:{id}] refusing an admitted peer's read: {e:#}");
-                    // Same close code the enrollment refusal uses: from the
-                    // dialer's side both are "the acceptor decided against
-                    // you", and the code is the only signal it can read.
-                    conn.close(ENROLLMENT_REFUSED_CODE.into(), b"capability refused");
-                    return;
-                }
-            };
-            // Capture dialer addr BEFORE running the sync protocol —
-            // sync reads/writes framed bytes and may drop the
-            // connection on errors, at which point `paths()` empties
-            // out. Grabbing the addr up-front gives the backend
-            // something to persist even if the sync itself fails.
-            let remote = connection_remote_addr(&conn);
-            if let Some(ref cb) = cb {
-                cb(&access, remote);
-            }
-            if let Err(e) =
-                sync_doc_handle_connection(conn, &doc, &access, versions.as_deref()).await
-            {
-                match bus.as_deref() {
-                    Some(bus) if disclose_sync_refusal(bus, &id, &e) => {}
-                    _ => warn!("[advertiser:{id}] sync connection failed: {e:#}"),
-                }
-            }
-        });
+        let Some(strong) = inner.upgrade() else {
+            break;
+        };
+        let mut device = strong.device();
+        let Phase::Bound(bound) = &mut device.phase else {
+            break;
+        };
+        if bound.life != life {
+            break;
+        }
+        reap(&mut bound.handshakes, &mut bound.failures);
+        bound
+            .handshakes
+            .spawn(handshake(inner.clone(), incoming, life));
     }
-    debug!("[advertiser:{shared_tree_id}] accept loop exited");
+    debug!("[advertiser] accept loop of life {life} exited");
+}
+
+/// The handshake runs in its own task, so a slow peer never holds the loop.
+/// The negotiated ALPN picks the share; the connection is registered with it
+/// before any byte of the share moves.
+async fn handshake(inner: Weak<Inner>, incoming: iroh::endpoint::Incoming, life: u64) {
+    #[cfg(test)]
+    if let Some(strong) = inner.upgrade() {
+        strong.holds.at(holds::Hold::Handshake).await;
+    }
+    let conn = match incoming.await {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("[advertiser] handshake failed: {e}");
+            return;
+        }
+    };
+    let Some(inner) = inner.upgrade() else {
+        return;
+    };
+    let mut device = inner.device();
+    let share = match &mut device.phase {
+        Phase::Bound(bound) if bound.life == life => {
+            share_id_of_alpn(conn.alpn()).and_then(|id| bound.shares.get_mut(id))
+        }
+        _ => None,
+    };
+    match share {
+        Some(share) => {
+            share.reap();
+            share.conns.push(conn.weak_handle());
+            share.tasks.spawn(serve(conn, share.serve.clone()));
+        }
+        None => {
+            warn!(
+                "[advertiser] closing a connection for an ALPN no share serves: {:?}",
+                String::from_utf8_lossy(conn.alpn())
+            );
+            conn.close(ENROLLMENT_REFUSED_CODE.into(), b"no such share");
+        }
+    }
+}
+
+async fn serve(conn: Connection, serve: Serve) {
+    let Serve {
+        id,
+        doc,
+        admission,
+        on_peer_connected,
+        versions,
+        degraded_bus,
+    } = serve;
+    // ENROLLMENT GATE (ADR 0028 H5). When this share is gated, the dialer
+    // must prove the capability (or present an owner-signed device entry) on
+    // a dedicated stream BEFORE we run sync. A peer that merely knows the
+    // (leaky) `shared_tree_id` — a forged ticket — cannot pass this and never
+    // reaches `sync_doc_handle_connection`, so it can neither read nor write
+    // the shared doc. `Enrolled` is the only admission a production build can
+    // construct.
+    //
+    // The decision's OUTCOME is what the sync leg then runs on: the
+    // `AdmittedPeer` below is the only thing that can carry a peer's delta
+    // into the doc (D86.a), so an enrollment that never happened cannot be
+    // silently followed by an import.
+    let admitted = match &admission {
+        ShareAdmission::Enrolled {
+            roster,
+            capabilities,
+        } => {
+            let now = chrono::Utc::now().timestamp();
+            let mut guard = roster.lock().await;
+            match acceptor_enroll(&conn, &mut guard, now).await {
+                Ok(authorized) => {
+                    debug!(
+                        "[advertiser:{id}] peer enrolled (newly={}, granted={})",
+                        authorized.newly_enrolled(),
+                        capabilities
+                    );
+                    disclose_bearer_admission(&id, &authorized, degraded_bus.as_ref());
+                    AdmittedPeer::enrolled(&id, &authorized, capabilities.clone())
+                }
+                Err(e) => {
+                    let refused = e.downcast_ref::<AcceptorRefused>().is_some();
+                    warn!(
+                        "[advertiser:{id}] enrollment gate closed the connection \
+                         (refused={refused}): {e:#}"
+                    );
+                    return;
+                }
+            }
+        }
+        #[cfg(test)]
+        ShareAdmission::Ungated { capabilities } => AdmittedPeer::ungated(
+            &id,
+            crate::share_enrollment::peer_fingerprint(&conn),
+            capabilities.clone(),
+        ),
+    };
+    // The read gate runs HERE, not inside the sync leg, because the callback
+    // below makes this peer one we dial BACK (with a grant of our own): a
+    // refusal has to stop the addr from being remembered, not merely stop
+    // this round.
+    let access = match authorize_peer_read(&admitted) {
+        Ok(access) => access,
+        Err(e) => {
+            warn!("[advertiser:{id}] refusing an admitted peer's read: {e:#}");
+            // Same close code the enrollment refusal uses: from the dialer's
+            // side both are "the acceptor decided against you", and the code
+            // is the only signal it can read.
+            conn.close(ENROLLMENT_REFUSED_CODE.into(), b"capability refused");
+            return;
+        }
+    };
+    // Capture dialer addr BEFORE running the sync protocol — sync
+    // reads/writes framed bytes and may drop the connection on errors, at
+    // which point `paths()` empties out. Grabbing the addr up-front gives the
+    // backend something to persist even if the sync itself fails.
+    let remote = connection_remote_addr(&conn);
+    if let Some(ref cb) = on_peer_connected {
+        cb(&access, remote);
+    }
+    if let Err(e) = sync_doc_handle_connection(conn, &doc, &access, versions.as_deref()).await {
+        match degraded_bus.as_deref() {
+            Some(bus) if disclose_sync_refusal(bus, &id, &e) => {}
+            _ => warn!("[advertiser:{id}] sync connection failed: {e:#}"),
+        }
+    }
+}
+
+/// Test-only points where a task of the device waits until the test releases
+/// it, so a PBT can force one order of two operations.
+#[cfg(test)]
+pub(crate) mod holds {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use loro::LoroDoc;
+    use tokio::sync::watch;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(crate) enum Hold {
+        Handshake,
+        BinderHasGate,
+        BoundNotInstalled,
+        BeforeClose,
+        DropWaiting,
+    }
+
+    pub(crate) struct HoldPoint {
+        reached: watch::Sender<bool>,
+        released: watch::Sender<bool>,
+    }
+
+    impl HoldPoint {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reached: watch::channel(false).0,
+                released: watch::channel(false).0,
+            })
+        }
+
+        pub(crate) async fn reached(&self) {
+            self.reached
+                .subscribe()
+                .wait_for(|r| *r)
+                .await
+                .expect("the hold point owns its sender");
+        }
+
+        pub(crate) fn release(&self) {
+            self.released.send_replace(true);
+        }
+
+        async fn pass(&self) {
+            self.reached.send_replace(true);
+            self.released
+                .subscribe()
+                .wait_for(|r| *r)
+                .await
+                .expect("the hold point owns its sender");
+        }
+    }
+
+    /// Each armed hold stops the first task that reaches it, once.
+    #[derive(Default)]
+    pub(crate) struct Holds {
+        armed: Mutex<HashMap<Hold, Arc<HoldPoint>>>,
+        pub(crate) fail_next_bind: AtomicBool,
+    }
+
+    impl Holds {
+        pub(crate) fn arm(&self, hold: Hold) -> Arc<HoldPoint> {
+            let point = HoldPoint::new();
+            self.armed.lock().unwrap().insert(hold, point.clone());
+            point
+        }
+
+        pub(crate) async fn at(&self, hold: Hold) {
+            let point = self.armed.lock().unwrap().remove(&hold);
+            if let Some(point) = point {
+                point.pass().await;
+            }
+        }
+    }
+
+    /// Imports into an armed doc stop before the import, once.
+    static IMPORT: Mutex<Vec<(usize, Arc<HoldPoint>)>> = Mutex::new(Vec::new());
+
+    fn doc_key(doc: &Arc<LoroDoc>) -> usize {
+        Arc::as_ptr(doc) as usize
+    }
+
+    pub(crate) fn arm_import(doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
+        let point = HoldPoint::new();
+        IMPORT.lock().unwrap().push((doc_key(doc), point.clone()));
+        point
+    }
+
+    pub(crate) async fn at_import(doc: &Arc<LoroDoc>) {
+        let point = {
+            let mut armed = IMPORT.lock().unwrap();
+            armed
+                .iter()
+                .position(|(key, _)| *key == doc_key(doc))
+                .map(|i| armed.remove(i).1)
+        };
+        if let Some(point) = point {
+            point.pass().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +1223,7 @@ mod tests {
     use loro::LoroText;
 
     use super::*;
+    use crate::iroh_sync_adapter::create_endpoint;
     use crate::iroh_sync_adapter::sync_doc_initiate;
     use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
     use crate::loro_backend::TREE_NAME;

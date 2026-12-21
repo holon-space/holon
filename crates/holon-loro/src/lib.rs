@@ -35,6 +35,12 @@ pub mod loro_consolidator;
 ))]
 pub mod debounced_commit_worker;
 #[cfg(all(
+    test,
+    feature = "iroh-sync",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod device_endpoint_pbt;
+#[cfg(all(
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]

@@ -327,6 +327,6 @@ async fn accepting_a_shared_page_puts_it_in_the_sidebar() {
         "the accepted page never appeared in the accepter's sidebar"
     );
 
-    a.advertiser_for_test().close_all().await;
-    b.advertiser_for_test().close_all().await;
+    a.advertiser_for_test().close_all().await.unwrap();
+    b.advertiser_for_test().close_all().await.unwrap();
 }

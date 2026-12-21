@@ -1219,7 +1219,10 @@ mod tests {
                         }
                     }
                     Action::RestartA => {
-                        a.advertiser_for_test().close_all().await;
+                        a.advertiser_for_test()
+                            .close_all()
+                            .await
+                            .expect("close_all");
                         // Flush pending saves BUT only if the snapshot
                         // is meant to survive. When `corrupt_pending`,
                         // we're simulating "power-loss right after the
@@ -1256,7 +1259,10 @@ mod tests {
                         }
                     }
                     Action::RestartB => {
-                        b.advertiser_for_test().close_all().await;
+                        b.advertiser_for_test()
+                            .close_all()
+                            .await
+                            .expect("close_all");
                         b.flush_all().await;
                         let old_bus = bus_b.clone();
                         drop(b);
@@ -1325,7 +1331,10 @@ mod tests {
 
                         // Restart A. Flush saves first so the sidecar
                         // (known_peers) is on disk.
-                        a.advertiser_for_test().close_all().await;
+                        a.advertiser_for_test()
+                            .close_all()
+                            .await
+                            .expect("close_all");
                         a.flush_all().await;
                         let old_bus = bus_a.clone();
                         drop(a);
@@ -1496,8 +1505,14 @@ mod tests {
                  SnapshotLoadFailed events, saw {load_failures} (events: {evs:?})"
             );
 
-            a.advertiser_for_test().close_all().await;
-            b.advertiser_for_test().close_all().await;
+            a.advertiser_for_test()
+                .close_all()
+                .await
+                .expect("close_all");
+            b.advertiser_for_test()
+                .close_all()
+                .await
+                .expect("close_all");
         }
 
         fn arbitrary_mark_kind() -> impl Strategy<Value = MarkKind> {
@@ -1667,8 +1682,14 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(node_contents(&da), node_contents(&db));
-                a.advertiser_for_test().close_all().await;
-                b.advertiser_for_test().close_all().await;
+                a.advertiser_for_test()
+                    .close_all()
+                    .await
+                    .expect("close_all");
+                b.advertiser_for_test()
+                    .close_all()
+                    .await
+                    .expect("close_all");
             });
         }
 
@@ -2091,8 +2112,14 @@ mod tests {
             let shape_b = db.with_read(|d| Ok(tree_shape(d))).unwrap();
             drop(da);
             drop(db);
-            a.advertiser_for_test().close_all().await;
-            b.advertiser_for_test().close_all().await;
+            a.advertiser_for_test()
+                .close_all()
+                .await
+                .expect("close_all");
+            b.advertiser_for_test()
+                .close_all()
+                .await
+                .expect("close_all");
             (shape_a, shape_b, a_is_shallow)
         }
 
@@ -2382,7 +2409,10 @@ mod tests {
                 )
                 .unwrap();
             drop(da);
-            a.advertiser_for_test().close_all().await;
+            a.advertiser_for_test()
+                .close_all()
+                .await
+                .expect("close_all");
             (shape_a, shape_b, b_is_shallow, b_since)
         }
 

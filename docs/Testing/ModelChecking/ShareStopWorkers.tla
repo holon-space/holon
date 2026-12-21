@@ -19,12 +19,19 @@
 (*   "fixed" - the stop flushes a pending commit, then joins the worker    *)
 (* "abort" and "fixed" also abort and join the kick-sync and close the     *)
 (* advertiser; "today" leaves both running.                                *)
+(*                                                                         *)
+(* A session's backend can still dial a peer after its stop. DialAfterStop *)
+(* selects what such a dial does:                                          *)
+(*   "binds" - it binds the device endpoint, which holds the port until    *)
+(*             the dial ends                                               *)
+(*   "fails" - it fails and binds nothing                                  *)
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS Design, MaxBoots, MaxEdits
+CONSTANTS Design, DialAfterStop, MaxBoots, MaxEdits
 
 ASSUME /\ Design \in {"today", "abort", "fixed"}
+       /\ DialAfterStop \in {"binds", "fails"}
        /\ MaxBoots \in Nat
        /\ MaxEdits \in Nat
 
@@ -49,13 +56,15 @@ VARIABLES
     adv,         \* adv[s]: session s's advertiser is open and holds the port
     alate,       \* an admission wrote the roster sidecar after its session stopped
     admitted,    \* an admission wrote the roster sidecar
-    ephemeral    \* a boot found the share's port taken
+    ephemeral,   \* a boot found the share's port taken
+    dialport,    \* dialport[s]: a dial of stopped session s holds the port
+    dialedlate   \* a session dialed after its stop
 
 vars == <<cur, running, loaded, dver, wstate, wver, file, fver, corrupted,
           quarantined, late, behind, kick, klate, kwrote, adv, alate, admitted,
-          ephemeral>>
+          ephemeral, dialport, dialedlate>>
 
-others == <<kick, klate, kwrote, adv, alate, admitted, ephemeral>>
+others == <<kick, klate, kwrote, adv, alate, admitted, ephemeral, dialport, dialedlate>>
 
 Init ==
     /\ cur = 0
@@ -77,6 +86,8 @@ Init ==
     /\ alate = FALSE
     /\ admitted = FALSE
     /\ ephemeral = FALSE
+    /\ dialport = [s \in Sessions |-> FALSE]
+    /\ dialedlate = FALSE
 
 \* Models: crates/holon-loro/src/debounced_commit_worker.rs:spawn (a commit
 \* of the shared document arms the worker's debounce).
@@ -126,7 +137,7 @@ KickSave(s) ==
     /\ klate' = (klate \/ s # cur \/ ~running)
     /\ kwrote' = TRUE
     /\ UNCHANGED <<cur, running, loaded, dver, wstate, wver, corrupted, quarantined,
-                   late, behind, adv, alate, admitted, ephemeral>>
+                   late, behind, adv, alate, admitted, ephemeral, dialport, dialedlate>>
 
 \* Models: crates/holon-loro/src/loro_share_backend.rs:peer_connected_callback
 \* (an admission persists the roster sidecar).
@@ -135,7 +146,8 @@ Admit(s) ==
     /\ alate' = (alate \/ s # cur \/ ~running)
     /\ admitted' = TRUE
     /\ UNCHANGED <<cur, running, loaded, dver, wstate, wver, file, fver, corrupted,
-                   quarantined, late, behind, kick, klate, kwrote, adv, ephemeral>>
+                   quarantined, late, behind, kick, klate, kwrote, adv, ephemeral,
+                   dialport, dialedlate>>
 
 \* Models: crates/holon-app/src/session.rs:stop_session (with
 \* crates/holon-loro/src/loro_share_backend.rs:stop_workers).
@@ -161,7 +173,32 @@ Stop ==
          ELSE /\ kick' = [kick EXCEPT ![cur] = FALSE]
               /\ adv' = [adv EXCEPT ![cur] = FALSE]
     /\ UNCHANGED <<cur, loaded, dver, wver, corrupted, quarantined, late>>
-    /\ UNCHANGED <<klate, kwrote, alate, admitted, ephemeral>>
+    /\ UNCHANGED <<klate, kwrote, alate, admitted, ephemeral, dialport, dialedlate>>
+
+\* Models: crates/holon-loro/src/iroh_advertiser.rs:with_bound (a dial while
+\* the device endpoint is stopped).
+\* Modelling choice: a dial of the running session uses the endpoint that
+\* serves the share, so only a dial after the stop is modelled.
+LateDial(s) ==
+    /\ s <= cur
+    /\ s # cur \/ ~running
+    /\ ~dialport[s]
+    /\ dialedlate' = TRUE
+    /\ dialport' = IF DialAfterStop = "binds"
+                     THEN [dialport EXCEPT ![s] = TRUE]
+                     ELSE dialport
+    /\ UNCHANGED <<cur, running, loaded, dver, wstate, wver, file, fver, corrupted,
+                   quarantined, late, behind>>
+    /\ UNCHANGED <<kick, klate, kwrote, adv, alate, admitted, ephemeral>>
+
+\* Models: crates/holon-loro/src/iroh_advertiser.rs:dial (the last dial of an
+\* unserved share ends and closes the endpoint).
+DialEnd(s) ==
+    /\ dialport[s]
+    /\ dialport' = [dialport EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<cur, running, loaded, dver, wstate, wver, file, fver, corrupted,
+                   quarantined, late, behind>>
+    /\ UNCHANGED <<kick, klate, kwrote, adv, alate, admitted, ephemeral, dialedlate>>
 
 \* Modelling choice: the environment corrupts the snapshot once while the app
 \* is down, as a torn or foreign file would (the boot property's fail_load).
@@ -190,7 +227,7 @@ Boot ==
               /\ wstate' = [wstate EXCEPT ![cur + 1] = "idle"]
               /\ kick' = [kick EXCEPT ![cur + 1] = TRUE]
               /\ adv' = [adv EXCEPT ![cur + 1] = TRUE]
-              /\ ephemeral' = (ephemeral \/ \E s \in Sessions : adv[s])
+              /\ ephemeral' = (ephemeral \/ \E s \in Sessions : adv[s] \/ dialport[s])
               /\ UNCHANGED <<file, quarantined>>
          ELSE /\ loaded' = FALSE
               /\ UNCHANGED <<dver, wstate, kick, adv, ephemeral>>
@@ -198,11 +235,13 @@ Boot ==
                    THEN /\ file' = "absent"
                         /\ quarantined' = TRUE
                    ELSE UNCHANGED <<file, quarantined>>
-    /\ UNCHANGED <<wver, fver, corrupted, late, behind, klate, kwrote, alate, admitted>>
+    /\ UNCHANGED <<wver, fver, corrupted, late, behind, klate, kwrote, alate, admitted,
+                   dialport, dialedlate>>
 
 Next ==
     \/ Edit
     \/ \E s \in Sessions : SaveStart(s) \/ SaveEnd(s) \/ KickSave(s) \/ Admit(s)
+    \/ \E s \in Sessions : LateDial(s) \/ DialEnd(s)
     \/ Stop
     \/ Corrupt
     \/ Boot
@@ -215,6 +254,7 @@ TypeOK ==
     /\ file \in {"valid", "corrupt", "absent"}
     /\ kick \in [Sessions -> BOOLEAN]
     /\ adv \in [Sessions -> BOOLEAN]
+    /\ dialport \in [Sessions -> BOOLEAN]
 
 \* No writer of a stopped session writes: neither its workers, nor its
 \* kick-sync, nor its advertiser's admissions.
@@ -223,7 +263,8 @@ NoWorkerWriteAfterStop == ~late
 NoKickWriteAfterStop == ~klate
 NoSidecarWriteAfterStop == ~alate
 
-\* A boot binds the share's port: no stopped session's advertiser holds it.
+\* A boot binds the share's port: no stopped session's advertiser or dial
+\* holds it.
 PortFreeAtBoot == ~ephemeral
 
 \* A quarantined snapshot stays quarantined: only a successful load (of a
@@ -245,4 +286,5 @@ NeverWriteAfterEdit == ~(fver > 0)
 NeverKickWrite == ~kwrote
 NeverAdmitted == ~admitted
 NeverRebooted == ~(cur > 0 /\ loaded)
+NeverDialAfterStop == ~dialedlate
 ===============================================================================

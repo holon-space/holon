@@ -360,6 +360,20 @@ mod adapter {
             .connect(peer_addr, alpn)
             .await
             .context("Failed to connect to peer")?;
+        sync_on_connection_enrolled(conn, doc, capability, shared_tree_id, grant, versions).await
+    }
+
+    /// The part of [`sync_doc_initiate_enrolled`] after the connect: prove the
+    /// capability, then run the VV sync. The device endpoint dials through
+    /// this, so it can register the connection with its share first.
+    pub async fn sync_on_connection_enrolled(
+        conn: iroh::endpoint::Connection,
+        doc: &Arc<LoroDoc>,
+        capability: &crate::share_enrollment::CapabilitySecret,
+        shared_tree_id: &str,
+        grant: Capabilities,
+        versions: Option<&PeerVersions>,
+    ) -> Result<iroh::endpoint::Connection> {
         // Classify BEFORE adding context: every failure past `connect()` would
         // otherwise share one message, and a timeout would be indistinguishable
         // from the acceptor's decision to refuse. `classify_enrollment_failure`
@@ -410,6 +424,8 @@ mod adapter {
         let peer_hello = decode_hello(&peer_hello_frame, admitted.peer())?;
         debug!("[init] got hello, importing delta...");
 
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_import(doc).await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[init] Failed to import peer delta")?;
@@ -555,6 +571,8 @@ mod adapter {
             .await
             .context("[accept] Failed to read peer delta")?;
         debug!("[accept] got peer delta ({} bytes)", peer_delta.len());
+        #[cfg(test)]
+        crate::iroh_advertiser::holds::at_import(doc).await;
         if !peer_delta.is_empty() {
             import_peer_delta(doc, admitted, &peer_delta)
                 .context("[accept] Failed to import peer delta")?;
@@ -1266,3 +1284,5 @@ pub use adapter::sync_doc_handle_connection;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), test))]
 pub(crate) use adapter::sync_doc_initiate;
 pub use adapter::sync_doc_initiate_enrolled;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::sync_on_connection_enrolled;

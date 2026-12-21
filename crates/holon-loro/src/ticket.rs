@@ -253,7 +253,6 @@ mod tests {
             for path in [
                 store.snapshot_path(id),
                 store.peers_path(id),
-                store.port_path(id),
                 store.gen_path(id),
                 RosterSidecar::path(shares_dir, id),
             ] {

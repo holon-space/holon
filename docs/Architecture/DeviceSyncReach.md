@@ -1,9 +1,11 @@
 # Device sync reach: relay, heal, background
 
-Status: ruled design (holon-work #1692, design card of #1672). Not built.
+Status: ruled design (holon-work #1692, design card of #1672). Built: the
+device endpoint, one per device for every share (#2096). Not built: the relay
+setting, the repair of peer addresses (heal) and background sync.
 Implementation goes to the sub-cards of #1672.
 
-Rulings: RELAY1672, RELAYGATE1672, OFFLINE1672, BG1672, BATTERY1672 (Martin, 2026-12-03); Q1-1692, TLA1692, Q2-1692, RELAYOWNS1692, SPLIT1692 (main, 2026-12-03). Open: ENDPOINT1672.
+Rulings: RELAY1672, RELAYGATE1672, OFFLINE1672, BG1672, BATTERY1672 (Martin, 2026-12-03); Q1-1692, TLA1692, Q2-1692, RELAYOWNS1692, SPLIT1692 (main, 2026-12-03); ENDPOINT1672 (main).
 
 This page says how two of the owner's own devices reach each other: across
 different networks (through a relay), after a push that did not arrive (heal),
@@ -61,8 +63,9 @@ store-and-forward relay is a different mechanism and stays parked in
   **own URL** (a relay the owner runs).
 - The default is **off**. The default becomes **n0** when enrollment (#1671)
   lands.
-- The setting applies to every endpoint the device builds: the share
-  advertiser, the client endpoints that push, and the pairing endpoint.
+- The setting applies to every endpoint the device builds: the device
+  endpoint, which serves every share and makes the dials that push, and the
+  pairing endpoint.
 - With the setting off, a device reaches only peers whose socket address it
   can route to (in practice the owner's LAN). With n0 or an own URL, a device
   also reaches a peer through the relay, and iroh upgrades the connection to a
@@ -188,7 +191,7 @@ Results:
 | Q2-1692 | ruled | the spike APK takes the Android build slot after the current Android build | main, 2026-12-03, [holon-work#1692](https://github.com/holon-space/holon-work/issues/1692#issuecomment-7361743409) |
 | RELAYOWNS1692 | ruled | b: the threat-model sentence on relay and discovery in SUBTREE_SHARING.md and the "direct iroh only" line of ADR 0033 change with the relay implementation card, not here | main, 2026-12-03, [holon-work#1692](https://github.com/holon-space/holon-work/issues/1692#issuecomment-7375021720) |
 | SPLIT1692 | ruled | a: the spike numbers move to their own card #1704; the relay + heal and the Android background cards wait for it | main, 2026-12-03, [holon-work#1692](https://github.com/holon-space/holon-work/issues/1692#issuecomment-7376356121) |
-| ENDPOINT1672 | open | only if S2 shows that two endpoints with one id push each other off the relay. a) one endpoint per device that serves every share (recommended: one relay connection, one keepalive); b) a per-share key derived from the device key; c) one share per device pair and a loud refusal of a second relayed share | main |
+| ENDPOINT1672 | ruled | a: one endpoint per device that serves every share (one relay connection, one keepalive) | main, [holon-work#1704](https://github.com/holon-space/holon-work/issues/1704#issuecomment-7923140401) |
 
 ## Implementation cards
 
@@ -196,4 +199,4 @@ Results:
 |---|---|---|
 | Reach peers through a relay and repair missed pushes (relay setting, heal loop, condition peer unreachable) | M | New partition and heal transitions in `share_subtree_pbt` (sync suite, production share backend, real iroh): P-HEAL (the peer converges after the partition heals, with no new edit) and P-DISCLOSE (peer unreachable is raised after the bound and cleared after convergence); the same PBT on a local test relay with relay-only peer addresses. |
 | Keep syncing on Android while the app is in the background (foreground service) | M | No PBT: the fit test fails, as no generator over Android process states runs headless. The measured S3 protocol plus a dogfood-explorer run. |
-| Serve every share from one endpoint per device | M | Only if S2 shows displacement and main rules ENDPOINT1672 a. |
+| Serve every share from one endpoint per device (#2096) | M | `device_endpoint_fixed_sequences`, `device_endpoint_dial_no_handshake`, `device_endpoint_random_cases` and `two_shares_of_one_device_are_served_from_one_endpoint` (`holon-loro/src/device_endpoint_pbt.rs`, real iroh); `the_device_binds_its_stored_port_across_restarts`; the late dial in `ShareStopWorkers.tla`. |

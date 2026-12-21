@@ -264,6 +264,25 @@ A random `u64` per load of a share on a device (`fresh_peer_id`,
 `loro_share_backend.rs`). It is not a device identity: the iroh endpoint key is.
 Two loads that draw one id hit B2, at a chance of 2^-64 per pair.
 
+## Device endpoint
+
+A device has one iroh endpoint, bound with the device key
+(`iroh_advertiser.rs`). It serves every share of the device: each served share
+adds its ALPN `loro-sync/<shared_tree_id>` to the endpoint, and the accept loop
+gives a connection to the share that its ALPN names. A peer that offers the
+ALPN of a share that is not served fails at the TLS handshake. Sync dials go out
+from the same endpoint, so a peer always sees the device key.
+
+- The endpoint binds at the first served share or the first dial. It closes
+  when no share is served and no dial for an unserved share runs.
+- A drop of one share ends only the connections of that share, and returns
+  after the tasks of that share have ended.
+- After `close_all` a dial fails with "endpoint stopped"; only a new start
+  binds again.
+- The device port is in `shares/.device.port`. The next bind uses it again. If
+  that port is taken, the endpoint binds another port, logs a warning and
+  stores the new port.
+
 ## Device key custody
 
 The device secret lives in the OS keychain, service `space.holon.device-key`,
@@ -408,7 +427,7 @@ A                                   B
 |     prune source + mount    |    |   ⚠ no lock vs concurrent edits (see below)
 |     save_all global doc     |    |
 |     register + workers      |    |   ⚠ sharer never projects subtree→SQL (MAJOR)
-|     start IrohAdvertiser    |    |
+|     serve on device endpoint|    |
 \---> returns ticket          |    |   ⚠ later failures don't roll back the prune (MAJOR)
                               v    |
                              (out-of-band channel — DM, QR, chat)
@@ -416,7 +435,7 @@ A                                   B
                               |    v
                               |    accept_shared_subtree(parent_Y, ticket)
                               |      decode ticket
-                              |      start advertiser (long-lived endpoint)
+                              |      serve the share on the device endpoint
                               |      sync_doc_initiate — pull state (timeout-bounded)
                               |      save shared snapshot
                               |      create mount node under the nearest
@@ -455,7 +474,7 @@ divergent edits.
   resurrection-safe order — the shared-doc registration first, under the
   doc's guard, so no write reaches the doc after that point; then the
   per-share workers, so no worker can re-write the snapshot after it is
-  deleted; then the advertiser endpoint, then the mount node. An owner's bare
+  deleted; then the share leaves the device endpoint, then the mount node. An owner's bare
   delete of its shared page asks that teardown to refuse, before anything is
   torn down, when the page has a child. `gc_orphans` deletes
   `shares/<id>.loro` and its `.peers.json` sidecar for shares with no
@@ -511,7 +530,7 @@ divergent edits.
 ## Files
 
 - `crates/holon-loro/src/ticket.rs` — ticket encode/decode.
-- `crates/holon-loro/src/iroh_advertiser.rs` — persistent accepter pool.
+- `crates/holon-loro/src/iroh_advertiser.rs` — the device endpoint; serves every share by ALPN.
 - `crates/holon-loro/src/iroh_sync_adapter.rs` — VV-based wire protocol,
   framing, endpoints.
 - `crates/holon-loro/src/share_identity.rs` — the device identity slot every network leg needs.
@@ -555,10 +574,8 @@ divergent edits.
    here, but the dispatcher behaviour should become an error.
 7. **Shares survive restart via `rehydrate_shared_trees`** (mount nodes are
    authoritative; snapshots + peer sidecars reload). The remaining gap: a
-   changed advertiser port partitions peers until this device dials out first.
-   Sidecar hygiene is partly closed: `sweep_stale_tmps` now removes any `*.tmp`
-   under `shares/`, so `.port.tmp` and `.gen.tmp` orphans are swept at startup.
-   `.port` is still never deleted by `gc_orphans`.
+   changed device port partitions peers until this device dials out first.
+   `sweep_stale_tmps` removes any `*.tmp` under `shares/` at startup.
 
 ## Validation status
 

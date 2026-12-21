@@ -221,27 +221,24 @@ impl SharedSnapshotStore {
         Ok(peers)
     }
 
-    /// Sidecar path for the advertiser's bound UDP port. Re-binding the
-    /// same port across restarts keeps the addrs that peers persisted
-    /// for us dialable (relay and discovery are disabled, so socket
-    /// addrs are the only routing information peers have).
-    pub fn port_path(&self, shared_tree_id: &SharedTreeId) -> PathBuf {
-        self.shares_dir.join(format!("{shared_tree_id}.port"))
+    /// The UDP port of the device endpoint, one per device. Re-binding it
+    /// across restarts keeps the addrs that peers persisted for us dialable.
+    /// The leading `.` keeps it apart from every share file: no
+    /// `SharedTreeId` holds a `.`.
+    pub fn device_port_path(&self) -> PathBuf {
+        self.shares_dir.join(".device.port")
     }
 
-    /// Atomically persist the advertiser's bound port for this share.
-    pub fn save_port(&self, shared_tree_id: &SharedTreeId, port: u16) -> Result<()> {
-        let final_path = self.port_path(shared_tree_id);
+    pub fn save_device_port(&self, port: u16) -> Result<()> {
+        let final_path = self.device_port_path();
         let tmp_path = self.stage_tmp(&final_path, port.to_string().as_bytes())?;
         self.publish_tmp(&tmp_path, &final_path)
     }
 
-    /// Load the persisted advertiser port. Missing file → `None`
-    /// (fresh share or pre-port-sidecar vault — benign). Malformed
-    /// content is an error: the caller decides whether to surface it
-    /// or rebind ephemeral.
-    pub fn load_port(&self, shared_tree_id: &SharedTreeId) -> Result<Option<u16>> {
-        let path = self.port_path(shared_tree_id);
+    /// Missing file → `None` (no endpoint was bound yet). Malformed content
+    /// is an error.
+    pub fn load_device_port(&self) -> Result<Option<u16>> {
+        let path = self.device_port_path();
         if !path.is_file() {
             return Ok(None);
         }
@@ -250,7 +247,7 @@ impl SharedSnapshotStore {
         let port: u16 = text
             .trim()
             .parse()
-            .with_context(|| format!("parse port sidecar {}", path.display()))?;
+            .with_context(|| format!("parse device port file {}", path.display()))?;
         Ok(Some(port))
     }
 
@@ -277,7 +274,7 @@ impl SharedSnapshotStore {
     }
 
     /// Atomically persist the generation for this share (tmp → fsync →
-    /// rename), mirroring [`Self::save_port`].
+    /// rename), mirroring [`Self::save_device_port`].
     pub fn save_generation(&self, shared_tree_id: &SharedTreeId, generation: u64) -> Result<()> {
         let final_path = self.gen_path(shared_tree_id);
         let tmp_path = self.stage_tmp(&final_path, generation.to_string().as_bytes())?;
@@ -375,7 +372,7 @@ impl SharedSnapshotStore {
         Ok(removed)
     }
 
-    /// Delete the snapshot file, its peers/generation/port sidecars,
+    /// Delete the snapshot file, its peers/generation sidecars,
     /// and any `<id>.loro.corrupt-*` quarantine siblings for
     /// `shared_tree_id`.
     /// Returns the number of files removed. Missing files are NOT an
@@ -400,7 +397,6 @@ impl SharedSnapshotStore {
                 || name == format!("{shared_tree_id}.peers.json")
                 || name == format!("{shared_tree_id}.roster.json")
                 || name == format!("{shared_tree_id}.gen")
-                || name == format!("{shared_tree_id}.port")
                 || name.starts_with(&prefix_corrupt);
             if matches {
                 std::fs::remove_file(&path)

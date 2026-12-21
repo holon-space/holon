@@ -52,15 +52,14 @@ use crate::debounced_commit_worker::any_commit;
 use crate::debounced_commit_worker::local_only;
 use crate::debounced_commit_worker::{self};
 use crate::iroh_advertiser::ALPN_PREFIX;
+use crate::iroh_advertiser::EndpointStopped;
 use crate::iroh_advertiser::IrohAdvertiser;
 use crate::iroh_advertiser::OnPeerConnected;
 use crate::iroh_advertiser::ShareAdmission;
 use crate::iroh_advertiser::SharedRoster;
 use crate::iroh_sync_adapter::SharedTreeSyncManager;
-use crate::iroh_sync_adapter::create_endpoint;
 use crate::iroh_sync_adapter::disclose_sync_refusal;
-use crate::iroh_sync_adapter::make_alpn;
-use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
+use crate::iroh_sync_adapter::sync_on_connection_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
 use crate::owner_identity::OwnerIdentityKey;
@@ -1198,8 +1197,11 @@ impl LoroShareBackend {
     }
 
     async fn end_workers(&self, flush: bool) -> Result<()> {
-        if let Some(identity) = self.identity.ready() {
-            identity.advertiser().close_all().await;
+        let mut failures = Vec::new();
+        if let Some(identity) = self.identity.ready()
+            && let Err(e) = identity.advertiser().close_all().await
+        {
+            failures.push(format!("the device endpoint: {e:#}"));
         }
         #[cfg(test)]
         self.release_held_admission();
@@ -1214,7 +1216,6 @@ impl LoroShareBackend {
         let sync = std::mem::take(&mut *self.sync_workers.write().await);
         let projection = std::mem::take(&mut *self.projection_workers.write().await);
         let save = std::mem::take(&mut *self.save_workers.write().await);
-        let mut failures = Vec::new();
         for admission in admissions {
             if let Err(e) = admission.await {
                 failures.push(format!("an admission's roster write: {e}"));
@@ -1807,17 +1808,7 @@ impl LoroShareBackend {
         doc: Arc<LoroDoc>,
         admission: ShareAdmission,
     ) -> anyhow::Result<EndpointAddr> {
-        let preferred_port = match self.snapshot_store.load_port(shared_tree_id) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(
-                    shared_tree_id = %shared_tree_id,
-                    error = %e,
-                    "[share] port sidecar unreadable; binding ephemeral port"
-                );
-                None
-            }
-        };
+        let preferred_port = self.device_port();
         if let Some(admissions) = self.admissions.lock().unwrap().as_mut() {
             admissions.ended.remove(shared_tree_id.as_str());
         }
@@ -1832,28 +1823,47 @@ impl LoroShareBackend {
                 None,
             )
             .await?;
-        let bound_port = addr.addrs.iter().find_map(|t| match t {
+        self.store_device_port(preferred_port, &addr);
+        Ok(addr)
+    }
+
+    /// The stored port of the device endpoint. An unreadable file is a
+    /// warning and binds a free port.
+    fn device_port(&self) -> Option<u16> {
+        match self.snapshot_store.load_device_port() {
+            Ok(port) => port,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "[share] device port file unreadable; binding a free port"
+                );
+                None
+            }
+        }
+    }
+
+    /// Store the port of the device endpoint when it differs from `stored`.
+    fn store_device_port(&self, stored: Option<u16>, addr: &EndpointAddr) {
+        let bound = addr.addrs.iter().find_map(|t| match t {
             iroh::TransportAddr::Ip(sa) if sa.is_ipv4() => Some(sa.port()),
             _ => None,
         });
-        match bound_port {
+        match bound {
+            Some(port) if Some(port) == stored => {}
             Some(port) => {
-                if let Err(e) = self.snapshot_store.save_port(shared_tree_id, port) {
+                if let Err(e) = self.snapshot_store.save_device_port(port) {
                     warn!(
-                        shared_tree_id = %shared_tree_id,
                         port = port,
                         error = %e,
-                        "[share] save_port failed — next restart rebinds ephemeral"
+                        "[share] saving the device port failed — next restart binds a free port"
                     );
                 }
             }
             None => warn!(
-                shared_tree_id = %shared_tree_id,
                 addr = ?addr,
-                "[share] no IPv4 addr on advertiser endpoint — port not persisted"
+                "[share] no IPv4 addr on the device endpoint — port not stored"
             ),
         }
-        Ok(addr)
     }
 
     /// Sync bidirectionally with every known peer for `shared_tree_id`.
@@ -1861,13 +1871,9 @@ impl LoroShareBackend {
     /// and pulls theirs in one round — so a single call on either side
     /// converges both peers (cf. `sync_doc_initiate`).
     ///
-    /// Prefers the advertiser's long-lived endpoint for dialing so
-    /// that the remote side's accept-loop callback records a *dialable*
-    /// addr for us (not a short-lived client-only endpoint that dies
-    /// after the sync). Falls back to a fresh endpoint when the
-    /// advertiser has no endpoint for this share.
-    ///
-    /// Renamed from `pull_from_peers` to reflect bidirectional semantics.
+    /// Every dial leaves from the device endpoint, so the remote side's
+    /// accept-loop callback records a *dialable* addr for us. After
+    /// `close_all` it returns an error and dials nobody.
     pub async fn sync_with_peers(&self, shared_tree_id: &SharedTreeId) -> Result<usize> {
         let identity = self.identity()?;
         let doc = self
@@ -1904,46 +1910,40 @@ impl LoroShareBackend {
             .load_capability(shared_tree_id)
             .await
             .map_err(|e| err(format!("cannot sync share {shared_tree_id}: {e:#}")))?;
-        let alpn_bytes = make_alpn(ALPN_PREFIX, shared_tree_id);
-        let advertiser_ep = identity.advertiser().endpoint_for(shared_tree_id).await;
+        let preferred_port = self.device_port();
         let mut synced = 0usize;
         for addr in peers {
-            let ep = match advertiser_ep.clone() {
-                Some(ep) => ep,
-                None => create_endpoint(vec![alpn_bytes.clone()])
-                    .await
-                    .map_err(|e| err(format!("create endpoint: {e:#}")))?,
-            };
             tracing::debug!(
                 shared_tree_id = %shared_tree_id,
-                local_endpoint = %ep.id().fmt_short(),
                 dial_addr = ?addr,
                 "[share] dialing peer"
             );
+            let (doc, capability, id) = (doc.clone(), capability.clone(), shared_tree_id.clone());
             // `read_write` is what THIS device grants the peer it dialed, and
             // it is symmetric with what our own gated share confers on the
             // peers it admits: a subtree share is a shared workspace, not a
             // publication (D72.a — full writer after enforcement).
-            let fut = sync_doc_initiate_enrolled(
-                &ep,
-                &doc,
-                &alpn_bytes,
-                addr,
-                &capability,
+            let dial = identity.advertiser().dial(
                 shared_tree_id,
-                Capabilities::read_write(),
-                None,
+                addr,
+                preferred_port,
+                move |conn| async move {
+                    sync_on_connection_enrolled(
+                        conn,
+                        &doc,
+                        &capability,
+                        &id,
+                        Capabilities::read_write(),
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                },
             );
-            match timeout(CONNECT_TIMEOUT, fut).await {
-                Ok(Ok(conn)) => {
-                    // `sync_doc_initiate` now drains the recv stream
-                    // until the acceptor's EOF before returning, so by
-                    // this point the QUIC streams are provably closed
-                    // from both ends — the acceptor has imported our
-                    // delta and acknowledged it. Dropping the
-                    // `Connection` here is safe.
-                    drop(conn);
-                    synced += 1;
+            match timeout(CONNECT_TIMEOUT, dial).await {
+                Ok(Ok(())) => synced += 1,
+                Ok(Err(e)) if e.downcast_ref::<EndpointStopped>().is_some() => {
+                    return Err(err(format!("cannot sync share {shared_tree_id}: {e:#}")));
                 }
                 Ok(Err(e)) => {
                     if !disclose_sync_refusal(&self.degraded_bus, shared_tree_id, &e) {
@@ -2759,24 +2759,32 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
                 warn!("[share] advertiser start_share failed: {e:#}");
             }
         }
-        let alpn_bytes = make_alpn(ALPN_PREFIX, &shared_tree_id);
-        let client_ep = identity
-            .advertiser()
-            .endpoint_for(&shared_tree_id)
-            .await
-            .ok_or_else(|| err("advertiser endpoint missing right after start_share"))?;
+        if !identity.advertiser().is_active(&shared_tree_id).await {
+            return Err(err("the share is not served right after start_share"));
+        }
         // The ticket author owns the subtree we just accepted, so it authors
         // into our copy. We prove the ticket's capability to it before any
         // bytes move; a forged ticket gets no further than this dial.
-        let initiate = sync_doc_initiate_enrolled(
-            &client_ep,
-            &shared_arc,
-            &alpn_bytes,
-            t.addr.clone(),
-            &t.capability,
+        let (doc, capability, id) = (
+            shared_arc.clone(),
+            t.capability.clone(),
+            shared_tree_id.clone(),
+        );
+        let initiate = identity.advertiser().dial(
             &shared_tree_id,
-            Capabilities::read_write(),
-            None,
+            t.addr.clone(),
+            self.device_port(),
+            move |conn| async move {
+                sync_on_connection_enrolled(
+                    conn,
+                    &doc,
+                    &capability,
+                    &id,
+                    Capabilities::read_write(),
+                    None,
+                )
+                .await
+            },
         );
         let conn = timeout(CONNECT_TIMEOUT, initiate)
             .await
@@ -3852,6 +3860,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::iroh_sync_adapter::create_endpoint;
+    use crate::iroh_sync_adapter::make_alpn;
+    use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
     use crate::loro_backend::STABLE_ID;
     use crate::loro_document_store::LoroDocumentStore;
     use crate::share_credentials::ShareCredentials;
@@ -4601,8 +4612,8 @@ mod tests {
         );
 
         // Clean up advertiser tasks.
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
         // Silence the unused helper warning — used in the bidirectional test.
         let _ = read_text(&backend_a, "shared-parent").await;
     }
@@ -4678,8 +4689,8 @@ mod tests {
             "B should see A's edit after pull. Got: {b_text:?}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Read the `content_raw` text of the node with `stable_id` from a specific
@@ -4805,8 +4816,8 @@ mod tests {
             "B must see A's routed edit after pull"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Share A's `shared-parent` subtree (root-a → shared-parent →
@@ -4907,8 +4918,8 @@ mod tests {
             .expect("get_block must resolve a shared stable id");
         assert_eq!(block.content, "original child");
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Group-A routed writers: `update_block_properties` and
@@ -4963,8 +4974,8 @@ mod tests {
             Some(&Value::String("A".to_string()))
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Create-family routing: a child created under a SHARED parent lands in
@@ -5015,8 +5026,8 @@ mod tests {
             Some("born in shared"),
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Delete of a shared block routes to the shared doc.
@@ -5036,8 +5047,8 @@ mod tests {
             "the shared child must be gone from the shared doc"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The mount node's block URI in A's global tree after a share.
@@ -5108,8 +5119,8 @@ mod tests {
             "B must see the created child after a pull"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Read/write symmetry on the mount id: the write path takes a mount as a
@@ -5149,8 +5160,8 @@ mod tests {
             "the child created under the mount must be listed under it, got {via_mount:?}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A cross-doc move (out of a shared subtree into the global doc) rejects
@@ -5198,8 +5209,8 @@ mod tests {
             .await
             .expect("same-doc move within the shared subtree must succeed");
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A content write to a mount node (the pointer A's global tree holds in
@@ -5221,8 +5232,8 @@ mod tests {
             "expected a mount-node rejection, got: {err}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Drive many commits in rapid succession and assert the save
@@ -5569,10 +5580,8 @@ mod tests {
 
         let addr = backend_a
             .advertiser_for_test()
-            .endpoint_for(&shared_tree_id)
-            .await
-            .expect("the share is advertised")
-            .addr();
+            .endpoint_addr()
+            .expect("the share is advertised");
         let alpn = make_alpn(ALPN_PREFIX, &shared_tree_id);
 
         let stranger_doc = Arc::new(LoroDoc::new());
@@ -5747,11 +5756,11 @@ mod tests {
         );
 
         // Restart A over the same storage dir and keychain — a real relaunch.
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
         backend_a.flush_all().await;
         let dir_a_path = dir_a.path().to_path_buf();
         drop(backend_a);
-        backend_b.advertiser_for_test().close_all().await;
+        backend_b.advertiser_for_test().close_all().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let backend_a = make_backend_at(&dir_a_path, test_credentials(keychain_a));
@@ -5769,7 +5778,7 @@ mod tests {
             "the revoked peer came back as a dial target after the restart: {dialable:?}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A revocation whose peers sidecar cannot be rewritten did NOT hold: the
@@ -5813,8 +5822,8 @@ mod tests {
             "the error must name the peer whose revocation did not stick: {msg}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Build a peer addr plus the fingerprint the roster pins it under.
@@ -5901,7 +5910,7 @@ mod tests {
         seed_block(&backend_a, "shared", Some("root-a"), "confidential-payload").await;
         let (_ticket, shared_tree_id) = share_and_ticket(&backend_a, "block:shared").await;
 
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
         backend_a.flush_all().await;
         let dir_a_path = dir_a.path().to_path_buf();
         drop(backend_a);
@@ -5921,7 +5930,7 @@ mod tests {
                     .is_some(),
                 "control: with its capability the share rehydrates GATED"
             );
-            control.advertiser_for_test().close_all().await;
+            control.advertiser_for_test().close_all().await.unwrap();
             control.flush_all().await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5961,7 +5970,7 @@ mod tests {
             "the refusal must be disclosed, not silent: {disclosed:?}"
         );
 
-        lost.advertiser_for_test().close_all().await;
+        lost.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The owner identity key is minted on the FIRST share and its one-time
@@ -5999,7 +6008,7 @@ mod tests {
              the same key"
         );
 
-        backend.advertiser_for_test().close_all().await;
+        backend.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The roster is durable state, not session state: a restart rebuilds it
@@ -6033,7 +6042,7 @@ mod tests {
         let b_peer = only_enrolled_peer(&backend_a, &shared_tree_id).await;
 
         // Restart A over the same storage dir and the same keychain.
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
         backend_a.flush_all().await;
         let dir_a_path = dir_a.path().to_path_buf();
         drop(backend_a);
@@ -6146,8 +6155,8 @@ mod tests {
             "B should know exactly A after accept, got: {b_peers:?}"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Full-stack test of the known_peers sidecar + stable iroh
@@ -6194,7 +6203,7 @@ mod tests {
         assert_eq!(a_peers_pre.len(), 1);
 
         // Restart A. Drop advertiser + backend, spin up fresh, rehydrate.
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
         backend_a.flush_all().await;
         let dir_a_path = dir_a.path().to_path_buf();
         drop(backend_a);
@@ -6260,8 +6269,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Regression for the peer-id counter-reuse divergence (B2): a
@@ -6353,7 +6362,7 @@ mod tests {
 
         // Restart A from disk (same device key → same key material, so
         // any divergence would come purely from peer-id reuse).
-        backend_a.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
         backend_a.flush_all().await;
         let dir_a_path = dir_a.path().to_path_buf();
         drop(backend_a);
@@ -6408,8 +6417,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// chmod the `shares/` directory to read-only, commit an edit,
@@ -7233,7 +7242,7 @@ mod tests {
             Some("block:shared-parent")
         );
 
-        backend.advertiser_for_test().close_all().await;
+        backend.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The global pass over the prune must reach SQL before the shared
@@ -7269,7 +7278,7 @@ mod tests {
             "the error must name the owed op count and what did not land: {msg}"
         );
 
-        backend.advertiser_for_test().close_all().await;
+        backend.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The global projection wakes on the commit that prunes the shared
@@ -7305,7 +7314,7 @@ mod tests {
             Some(&1),
             "the prune commit must find the share registered"
         );
-        backend.advertiser_for_test().close_all().await;
+        backend.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// D198.a (page share, sharer side): P keeps its OWN row — same id, title
@@ -7352,7 +7361,7 @@ mod tests {
             "P's children keep P as their parent"
         );
 
-        backend.advertiser_for_test().close_all().await;
+        backend.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A page share registers the page's own id as a mount on the sharing and
@@ -7413,8 +7422,8 @@ mod tests {
             "the page the share hangs under is not a mount"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// The row a page share projects for its page: P's own id, title and Page
@@ -7593,8 +7602,8 @@ mod tests {
             "block:shelf-b",
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A page share A → B: A shares page `shared-page` (child `p-child`) from
@@ -7743,8 +7752,8 @@ mod tests {
         }
 
         async fn close(self) {
-            self.a.advertiser_for_test().close_all().await;
-            self.b.advertiser_for_test().close_all().await;
+            self.a.advertiser_for_test().close_all().await.unwrap();
+            self.b.advertiser_for_test().close_all().await.unwrap();
         }
     }
 
@@ -7966,8 +7975,8 @@ mod tests {
             .await
         }
         .await;
-        a.advertiser_for_test().close_all().await;
-        b.advertiser_for_test().close_all().await;
+        a.advertiser_for_test().close_all().await.unwrap();
+        b.advertiser_for_test().close_all().await.unwrap();
         result
     }
 
@@ -8884,8 +8893,8 @@ mod tests {
             a.manager.get_doc(&stid).is_some(),
             "the owner still shares the block"
         );
-        a.advertiser_for_test().close_all().await;
-        b.advertiser_for_test().close_all().await;
+        a.advertiser_for_test().close_all().await.unwrap();
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// R1: a batch that left a share cannot be rolled back. Its leave is
@@ -9226,7 +9235,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        a.advertiser_for_test().close_all().await;
+        a.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A share is never nested in another.
@@ -9333,8 +9342,8 @@ mod tests {
             "the block's own subtree is preserved under it"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// N3 / ADR 0028 H7 — recipient-side orphan fix. Accepting a share under a
@@ -9421,8 +9430,8 @@ mod tests {
             "'Shared with me' root must be tagged Page so it renders as a page"
         );
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// H7 idempotency: TWO orphan-target accepts on the SAME device must reuse
@@ -9532,8 +9541,8 @@ mod tests {
             );
         }
 
-        backend_a.advertiser_for_test().close_all().await;
-        backend_b.advertiser_for_test().close_all().await;
+        backend_a.advertiser_for_test().close_all().await.unwrap();
+        backend_b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Fix 3: `unshare` stops advertising, unregisters the doc, removes the
@@ -9820,7 +9829,7 @@ mod tests {
             page_id(reads.owning_page("block:host").unwrap()),
             "block:host"
         );
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A share whose mount is gone, or whose doc this device has not loaded,
@@ -9869,7 +9878,7 @@ mod tests {
                 shared_tree_id: st1.to_string()
             })
         );
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// ADR 0028 A7 on the recipient: accepting a share under a block that is
@@ -9907,8 +9916,8 @@ mod tests {
             }),
             "{refused}"
         );
-        a.advertiser_for_test().close_all().await;
-        b.advertiser_for_test().close_all().await;
+        a.advertiser_for_test().close_all().await.unwrap();
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A shared doc saved with another share's mount inside it (before the
@@ -9929,7 +9938,7 @@ mod tests {
             shared.commit();
         }
         b.snapshot_store.save(&st1, &shared).unwrap();
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
         b.flush_all().await;
         drop(shared);
         drop(b);
@@ -9947,7 +9956,7 @@ mod tests {
             }
         }
         assert_eq!(disclosed, vec![st1.to_string()]);
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A mount whose synced meta records an id outside the charset is not
@@ -9978,7 +9987,7 @@ mod tests {
             })
             .unwrap();
         b.store.read().await.save_all().await.unwrap();
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
         b.flush_all().await;
         drop(b);
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -10002,7 +10011,7 @@ mod tests {
             .filter(|path| path.to_string_lossy().contains("escape"))
             .collect();
         assert!(escaped.is_empty(), "files outside shares/: {escaped:?}");
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -10087,7 +10096,7 @@ mod tests {
             vec![st1.to_string()],
             "a second nested mount is disclosed too"
         );
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Two paired devices that accept one ticket before they sync, each
@@ -10232,7 +10241,7 @@ mod tests {
         assert_eq!(d.warm(), m1, "warm after deleting the canonical mount");
         assert_eq!(d.cold(), m1, "cold after deleting the canonical mount");
         assert_eq!(d.events(), vec!["cleared".to_string()]);
-        d.b.advertiser_for_test().close_all().await;
+        d.b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A batch deletes the canonical mount, a read lands inside the batch, and
@@ -10261,7 +10270,7 @@ mod tests {
         d.delete(d.m2_tid);
         assert_eq!(d.warm(), m1, "warm after deleting the duplicate");
         assert_eq!(d.events(), vec!["cleared".to_string()]);
-        d.b.advertiser_for_test().close_all().await;
+        d.b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A paired device whose ops the global doc imports.
@@ -10308,7 +10317,7 @@ mod tests {
         assert_eq!(d.warm(), d.m1, "warm after the meta-only unmount");
         assert_eq!(d.warm(), d.m1, "warm again");
         assert_eq!(d.events(), vec!["cleared".to_string()]);
-        d.b.advertiser_for_test().close_all().await;
+        d.b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// A peer turns a plain node with a smaller TreeID into a mount of the
@@ -10358,7 +10367,7 @@ mod tests {
         assert!(node < d.m2_tid);
         assert_eq!(d.cold(), "block:forged", "cold after the meta-only mount");
         assert_eq!(d.warm(), "block:forged", "warm after the meta-only mount");
-        d.b.advertiser_for_test().close_all().await;
+        d.b.advertiser_for_test().close_all().await.unwrap();
     }
 
     fn duplicate_mount_events(
@@ -10407,7 +10416,7 @@ mod tests {
             reads.owning_page("block:gamma-one").unwrap(),
             OwningPage::Absent
         );
-        b.advertiser_for_test().close_all().await;
+        b.advertiser_for_test().close_all().await.unwrap();
     }
 
     /// Where the end lands: inside the save worker's debounce window, inside
@@ -10833,23 +10842,17 @@ mod tests {
     }
 
     /// The advertiser is a writer of the session too: each admission persists
-    /// the roster sidecar. After the stop no peer is admitted, and the port is
-    /// free for the next boot. The test holds the stopped backend, so only the
-    /// stop can close its endpoint. Example-based for the reason above.
+    /// the roster sidecar. After the stop no peer is admitted. Example-based
+    /// for the reason above; the port across stops is the property below.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_stopped_backend_admits_no_peer_and_frees_its_port() {
-        let (first, keychain, dir) = make_backend_with_keychain();
+    async fn a_stopped_backend_admits_no_peer() {
+        let (first, _dir) = make_backend();
         let (peer, _peer_dir) = make_backend();
         seed_block(&first, "root-a", None, "root-a").await;
         seed_block(&first, "shared", Some("root-a"), "base").await;
         seed_block(&peer, "root-b", None, "root-b").await;
         let (ticket, id) = share_and_ticket(&first, "block:shared").await;
-        let preferred = first
-            .snapshot_store()
-            .load_port(&id)
-            .unwrap()
-            .expect("the share persisted its bound port");
         let roster = RosterSidecar::path(first.snapshot_store().shares_dir(), &id);
 
         first.stop_workers().await.unwrap();
@@ -10857,12 +10860,7 @@ mod tests {
         let mut failures = Vec::new();
         // A closed advertiser has no endpoint and so admits nobody; a dial to
         // it would only end at the connect timeout.
-        if first
-            .advertiser_for_test()
-            .endpoint_for(&id)
-            .await
-            .is_some()
-        {
+        if first.advertiser_for_test().is_active(&id).await {
             failures.push("the advertiser still serves the share after stop returned".to_string());
             tokio::time::timeout(
                 STOP_HANG,
@@ -10882,21 +10880,288 @@ mod tests {
         if std::fs::read(&roster).unwrap() != at_stop {
             failures.push("the roster sidecar was written after stop returned".to_string());
         }
-        let restarted = make_backend_at(dir.path(), test_credentials(keychain));
-        assert_eq!(rehydrate_over(&restarted).await, 1);
-        let bound = restarted
-            .advertiser_for_test()
-            .endpoint_for(&id)
-            .await
-            .expect("the restart advertises the share")
-            .bound_sockets();
-        if !bound.iter().any(|s| s.is_ipv4() && s.port() == preferred) {
-            failures.push(format!(
-                "the restart bound {bound:?}, not its preferred port {preferred}"
-            ));
-        }
-        restarted.stop_workers().await.unwrap();
         peer.stop_workers().await.unwrap();
         assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// One life of the device: a restart over the same storage dir.
+    #[derive(Clone, Copy, Debug)]
+    struct PortLife {
+        /// Another program holds the stored port at the restart.
+        taken: bool,
+        /// `.device.port` is a directory, so no save can replace it.
+        save_fails: bool,
+    }
+
+    /// The WARN lines of the current thread, for the oracles on the port warns.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> CapturedLog {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn take(&self) -> String {
+            String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+        }
+    }
+
+    fn ipv4_ports(
+        backend: &LoroShareBackend,
+    ) -> std::result::Result<std::collections::BTreeSet<u16>, String> {
+        let addr = backend
+            .advertiser_for_test()
+            .endpoint_addr()
+            .ok_or("the backend advertises no endpoint")?;
+        let ports: std::collections::BTreeSet<u16> = addr
+            .addrs
+            .iter()
+            .filter_map(|t| match t {
+                iroh::TransportAddr::Ip(sa) if sa.is_ipv4() => Some(sa.port()),
+                _ => None,
+            })
+            .collect();
+        if ports.is_empty() {
+            return Err(format!("no IPv4 addr in {addr:?}"));
+        }
+        Ok(ports)
+    }
+
+    async fn stop_frees_ports(
+        backend: &LoroShareBackend,
+        ports: &std::collections::BTreeSet<u16>,
+    ) -> std::result::Result<(), String> {
+        backend
+            .stop_workers()
+            .await
+            .map_err(|e| format!("stop_workers: {e:#}"))?;
+        for p in ports {
+            std::net::UdpSocket::bind(("0.0.0.0", *p))
+                .map_err(|e| format!("port {p} still in use after stop returned: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The device binds its stored port at each restart; a port that another
+    /// program holds, and a save that fails, are each a warn and never stop
+    /// the share. Runs on a current-thread runtime, so the thread's log
+    /// subscriber sees every warn of the backend.
+    fn device_port_case(lives: &[PortLife]) -> std::result::Result<Vec<&'static str>, String> {
+        let log = CapturedLog::default();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async {
+            let mut ran = Vec::new();
+            let (mut backend, keychain, dir) = make_backend_with_keychain();
+            seed_block(&backend, "root-a", None, "root-a").await;
+            seed_block(&backend, "shared", Some("root-a"), "base").await;
+            share_and_ticket(&backend, "block:shared").await;
+            let mut bound = ipv4_ports(&backend)?;
+            let path = backend.snapshot_store().device_port_path();
+            let mut stored = backend
+                .snapshot_store()
+                .load_device_port()
+                .map_err(|e| format!("load_device_port: {e:#}"))?;
+            if !stored.is_some_and(|p| bound.contains(&p)) {
+                return Err(format!("the first bind {bound:?} stored {stored:?}"));
+            }
+            for (i, life) in lives.iter().enumerate() {
+                let at = |m: String| format!("life {i} {life:?}: {m}");
+                stop_frees_ports(&backend, &bound).await.map_err(at)?;
+                if life.save_fails {
+                    if path.is_file() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                    std::fs::create_dir_all(&path).unwrap();
+                    stored = None;
+                } else if path.is_dir() {
+                    std::fs::remove_dir(&path).unwrap();
+                }
+                let holder = match (life.taken, stored) {
+                    (true, Some(p)) => Some(
+                        std::net::UdpSocket::bind(("0.0.0.0", p))
+                            .map_err(|e| at(format!("hold port {p}: {e}")))?,
+                    ),
+                    _ => None,
+                };
+                log.take();
+                backend = make_backend_at(dir.path(), test_credentials(keychain.clone()));
+                if rehydrate_over(&backend).await != 1 {
+                    return Err(at("the restart did not load the share".into()));
+                }
+                bound = ipv4_ports(&backend).map_err(at)?;
+                let warns = log.take();
+                match (stored, &holder) {
+                    (Some(p), None) => {
+                        ran.push("reuse");
+                        if !bound.contains(&p) {
+                            return Err(at(format!("bound {bound:?}, not the stored port {p}")));
+                        }
+                    }
+                    (Some(p), Some(_)) => {
+                        ran.push("taken");
+                        if bound.contains(&p) {
+                            return Err(at(format!("bound the held port {p}")));
+                        }
+                        if !warns.lines().any(|l| {
+                            l.contains("preferred port bind failed")
+                                && l.contains(&format!("port={p}"))
+                        }) {
+                            return Err(at(format!("no warn names the held port {p}: {warns:?}")));
+                        }
+                    }
+                    (None, _) => ran.push("unstored"),
+                }
+                if life.save_fails {
+                    ran.push("save_fails");
+                    let reason = format!("{}", path.display());
+                    if !warns
+                        .lines()
+                        .any(|l| l.contains("saving the device port failed") && l.contains(&reason))
+                    {
+                        return Err(at(format!(
+                            "no warn gives the failed save's reason: {warns:?}"
+                        )));
+                    }
+                    if path.is_file() {
+                        return Err(at("a failed save left a port file".into()));
+                    }
+                } else {
+                    stored = backend
+                        .snapshot_store()
+                        .load_device_port()
+                        .map_err(|e| at(format!("load_device_port: {e:#}")))?;
+                    if !stored.is_some_and(|p| bound.contains(&p)) {
+                        return Err(at(format!("bound {bound:?} but stored {stored:?}")));
+                    }
+                }
+                drop(holder);
+            }
+            stop_frees_ports(&backend, &bound).await?;
+            Ok(ran)
+        })
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_device_binds_its_stored_port_across_restarts() {
+        use proptest::prelude::*;
+        let life = |taken, save_fails| PortLife { taken, save_fails };
+        let fixed = [
+            vec![
+                life(false, false),
+                life(true, false),
+                life(false, true),
+                life(false, false),
+                life(true, false),
+            ],
+            vec![life(true, false), life(true, false)],
+        ];
+        let mut ran = std::collections::BTreeMap::<&str, usize>::new();
+        for lives in &fixed {
+            for kind in device_port_case(lives).unwrap_or_else(|e| panic!("{lives:?}: {e}")) {
+                *ran.entry(kind).or_default() += 1;
+            }
+        }
+        let ran = std::sync::Mutex::new(ran);
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 6,
+            failure_persistence: None,
+            ..Default::default()
+        });
+        runner
+            .run(
+                &proptest::collection::vec(
+                    (any::<bool>(), any::<bool>()).prop_map(|(t, s)| life(t, s)),
+                    1..=4,
+                ),
+                |lives| {
+                    let kinds = device_port_case(&lives).map_err(TestCaseError::fail)?;
+                    let mut ran = ran.lock().unwrap();
+                    for kind in kinds {
+                        *ran.entry(kind).or_default() += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ran = ran.into_inner().unwrap();
+        eprintln!("[port] lives drawn per kind: {ran:?}");
+        for kind in ["reuse", "taken", "save_fails", "unstored"] {
+            assert!(
+                ran.contains_key(kind),
+                "no life of kind {kind} ran: {ran:?}"
+            );
+        }
+    }
+
+    /// Red-first proof of the contract's second sequence; the state-machine
+    /// property draws it among others. A dial after the stop must not open a
+    /// socket: the peer counts every connection that reaches it, and the count
+    /// is final when the sync returns, because a reached peer ends the dial.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_dial_after_the_stop_is_an_error_and_reaches_no_peer() {
+        let (backend, _dir) = make_backend();
+        seed_block(&backend, "root-a", None, "root-a").await;
+        seed_block(&backend, "shared", Some("root-a"), "base").await;
+        let (_ticket, id) = share_and_ticket(&backend, "block:shared").await;
+        let peer = crate::iroh_sync_adapter::create_endpoint(vec![make_alpn(ALPN_PREFIX, &id)])
+            .await
+            .unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::spawn({
+            let (peer, reached) = (peer.clone(), reached.clone());
+            async move {
+                while let Some(incoming) = peer.accept().await {
+                    reached.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(conn) = incoming.await {
+                        conn.close(1u32.into(), b"test peer");
+                    }
+                }
+            }
+        });
+        let peer_addr = peer.addr();
+        assert!(!peer_addr.addrs.is_empty(), "the test peer has no address");
+        backend.remember_peer(&id, peer_addr).await;
+
+        backend.advertiser_for_test().close_all().await.unwrap();
+        let outcome = backend.sync_with_peers(&id).await;
+        let reached = reached.load(std::sync::atomic::Ordering::SeqCst);
+
+        peer.close().await;
+        listener.await.unwrap();
+        backend.stop_workers().await.unwrap();
+        assert_eq!(
+            reached, 0,
+            "a dial left the device after its advertiser stopped"
+        );
+        assert!(
+            outcome.is_err(),
+            "a sync after the stop returned {outcome:?}, not an error"
+        );
     }
 }
