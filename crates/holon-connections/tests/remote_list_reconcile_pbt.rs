@@ -1722,8 +1722,8 @@ fn spelling() -> impl Strategy<Value = String> {
                 .collect();
             name.push(char::from_digit(n as u32, 10).expect("one digit"));
             if let Some((at, sep)) = separator {
-                // A capital sigma behind a separator starts a word, so the app
-                // lowers it to `σ`: another name.
+                // After `,`, `-` or space the app lowers `Σ` to `σ`: another
+                // name. After `.` it gives `ς`, the same name, but not drawn.
                 let at = if name[at] == 'Σ' { at + 1 } else { at };
                 name.insert(at, sep);
             }

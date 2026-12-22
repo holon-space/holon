@@ -44,10 +44,10 @@ cannot produce this collision.
 
 ## Remedy
 The sidecar declares a `peer_match` that mirrors the app's `normalizeStr` on
-the name: the app's own diacritics table, lower case, and `.`, `,`, `-` and
-space dropped (`assets/integrations/shopping.yaml` `list_sync`). The
-reconciler withholds an addition whose `peer_match` equals
-that of an item the pulled list holds, or of an earlier addition of the same
+the name: the app's own diacritics table, lower case for every script (the jaq
+function `downcase`), and `.`, `,`, `-` and space dropped
+(`assets/integrations/shopping.yaml` `list_sync`). The reconciler withholds an
+addition whose `peer_match` equals that of an item the pulled list holds, or of an earlier addition of the same
 round, and names it in the round's `withheld` disclosure, which the sync
 operation logs and returns. Holon keeps its row; nothing reaches the app.
 
@@ -63,9 +63,9 @@ Tests:
 - `remote_list_reconcile_pbt.rs`
   `an_addition_the_peer_would_match_to_another_item_is_withheld`, over the
   sidecar's own `peer_match`: names are drawn in case, accent and `.`, `,`,
-  `-`, space spellings; at most one addition per normalized name is sent,
-  none under a held one, every other one is withheld by name.
+  `-`, space spellings, in Latin, Cyrillic and Greek letters; at most one
+  addition per normalized name is sent, none under a held one, every other one
+  is withheld by name.
 
 Still open: the keystone's fixture peer keys items by `(name, cat)`, so the
-keystone cannot generate the collision. `ascii_downcase` does not lower
-non-Latin capitals (Cyrillic, Greek), which the app's `toLowerCase` does.
+keystone cannot generate the collision.

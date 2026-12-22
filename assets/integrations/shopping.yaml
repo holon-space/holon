@@ -248,8 +248,6 @@ holon:
     # dropped), so a new `milk in R` would merge into a held `Milk in Ca`; such
     # an addition is withheld. The table is the app's Framework7
     # `removeDiacritics` table, verbatim; it replaces only characters past `~`.
-    # shortcut: `ascii_downcase` leaves non-Latin capitals (Cyrillic, Greek) as
-    # they are where the app lowers them; fold them too if such names appear.
     peer_match: |
       def remove_diacritics:
         [
@@ -344,7 +342,7 @@ holon:
         | map(([.] | implode) as $c
             | if . > 126 then first(($table[] | select(.letters | contains($c)) | .base), $c) else $c end)
         | join("");
-      .name | remove_diacritics | ascii_downcase | gsub("[., -]"; "")
+      .name | remove_diacritics | downcase | gsub("[., -]"; "")
   tools:
     pull_list:
       # The manual declares these inputs; this says how they reach the wire.

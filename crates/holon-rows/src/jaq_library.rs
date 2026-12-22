@@ -47,8 +47,8 @@ const ZONE: &str = "it reads this machine's time zone, so one response maps to d
 const LOG: &str = "it writes to the Holon log";
 
 /// Every pure filter of jaq-core, jaq-std and jaq-json, natives and
-/// definitions alike. A definition is listed together with every native it
-/// calls, so this set compiles on its own.
+/// definitions alike, and Holon's own. A definition is listed together with
+/// every native it calls, so this set compiles on its own.
 #[rustfmt::skip]
 const ALLOWED: &[&str] = &[
     // jaq-core
@@ -86,6 +86,8 @@ const ALLOWED: &[&str] = &[
     // jaq-json
     "fromjson", "tojson", "tobytes", "length", "contains", "has", "indices", "bsearch",
     "totype", "tonumber", "toboolean", "transpose", "in", "inside", "index", "rindex", "@json",
+    // Holon
+    "downcase",
 ];
 
 /// The deepest nesting of arrays and objects `fromjson` parses. jaq's parser
@@ -131,6 +133,21 @@ fn all_funs() -> impl Iterator<Item = Filter<Native<Data>>> {
             jaq_core::native::v(0),
             fromjson,
         ))])
+        .chain([jaq_core::native::run::<Data>((
+            "downcase",
+            jaq_core::native::v(0),
+            downcase,
+        ))])
+}
+
+/// The whole string in lower case, by the Unicode rules that JavaScript's
+/// `toLowerCase` follows, the one for a final sigma included.
+fn downcase(cv: Cv<'_, Data>) -> ValXs<'_, Val> {
+    jaq_core::native::bome(cv.1.try_as_utf8_bytes_owned().and_then(|text| {
+        let text = std::str::from_utf8(&text)
+            .map_err(|e| Error::str(format_args!("cannot lower-case a string: {e}")))?;
+        Ok(Val::utf8_str(text.to_lowercase()))
+    }))
 }
 
 /// jaq-json's `fromjson`, refusing text nested deeper than
@@ -253,5 +270,14 @@ mod tests {
     #[test]
     fn the_allowed_set_compiles_on_its_own() {
         crate::RowMapper::compile("the allowed set", ".").expect("the allowed set is closed");
+    }
+
+    #[test]
+    fn downcase_refuses_what_is_not_a_string() {
+        let downcase = crate::RowMapper::compile("downcase", "downcase").expect("compiles");
+        for input in [serde_json::json!(1), serde_json::json!(null)] {
+            let refusal = downcase.map(&input).expect_err("not a string");
+            assert!(format!("{refusal:#}").contains("string"), "{refusal:#}");
+        }
     }
 }
