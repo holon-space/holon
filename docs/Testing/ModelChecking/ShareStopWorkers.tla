@@ -177,8 +177,10 @@ Stop ==
 
 \* Models: crates/holon-loro/src/iroh_advertiser.rs:with_bound (a dial while
 \* the device endpoint is stopped).
-\* Modelling choice: a dial of the running session uses the endpoint that
-\* serves the share, so only a dial after the stop is modelled.
+\* Modelling choice: only a dial after the stop is modelled. In the running
+\* session a dial of a served share uses the endpoint that serves it, and a
+\* dial of a share that is not served binds the endpoint if nothing did.
+\* device_endpoint_pbt.rs draws the stop beside both.
 LateDial(s) ==
     /\ s <= cur
     /\ s # cur \/ ~running

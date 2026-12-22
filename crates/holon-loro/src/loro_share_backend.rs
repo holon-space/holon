@@ -473,7 +473,7 @@ pub struct LoroShareBackend {
     /// ticket is refused before it binds, bumps or writes anything.
     accepting: Arc<std::sync::Mutex<HashSet<String>>>,
     /// The rehydration's kick-syncs, which save the snapshot before each try.
-    kicks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    kicks: std::sync::Mutex<Vec<(SharedTreeId, tokio::task::JoinHandle<()>)>>,
     /// `None` once the workers stopped: a peer admitted later is not
     /// persisted.
     admissions: std::sync::Mutex<Option<Admissions>>,
@@ -579,6 +579,19 @@ fn spawn_sync_worker(
         });
 
     SyncWorker { handle }
+}
+
+/// Cancels kick-syncs and waits for their end; returns the panics.
+async fn end_kicks(kicks: Vec<(SharedTreeId, tokio::task::JoinHandle<()>)>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (id, kick) in kicks {
+        kick.abort();
+        match kick.await {
+            Err(e) if !e.is_cancelled() => failures.push(format!("a kick-sync of {id}: {e}")),
+            _ => {}
+        }
+    }
+    failures
 }
 
 /// Per-share SQL projection worker. On every change to the shared doc, and on
@@ -1221,13 +1234,7 @@ impl LoroShareBackend {
                 failures.push(format!("an admission's roster write: {e}"));
             }
         }
-        for kick in kicks {
-            kick.abort();
-            match kick.await {
-                Err(e) if !e.is_cancelled() => failures.push(format!("a kick-sync: {e}")),
-                _ => {}
-            }
-        }
+        failures.extend(end_kicks(kicks).await);
         // A sync work call dials peers, so a flush could wait on an unreachable
         // one; the save worker's last call already holds every accepted edit.
         for (id, worker) in sync {
@@ -3180,13 +3187,22 @@ impl LoroShareBackend {
             }
         }
 
+        // Before (3): a round that goes on would dial the next peer after the
+        // drop, and the last dial of an ended kick is ended by that drop.
+        let kicks: Vec<_> = self
+            .kicks
+            .lock()
+            .unwrap()
+            .extract_if(.., |(id, _)| *id == shared_tree_id)
+            .collect();
+        failures.extend(end_kicks(kicks).await);
+
         // (3) Close the advertiser endpoint + stop advertising. A share whose
         // roster could not be rebuilt at rehydration is loaded unadvertised.
         if let Some(identity) = self.identity.ready()
-            && identity.advertiser().is_active(&shared_tree_id).await
-            && let Err(e) = identity.advertiser().drop_share(&shared_tree_id).await
+            && let Err(e) = identity.advertiser().end_share(&shared_tree_id).await
         {
-            failures.push(format!("drop_share: {e:#}"));
+            failures.push(format!("end_share: {e:#}"));
         }
         // An admission in flight writes the share's sidecars, so it ends before
         // (5) deletes them, and a later one is refused. `None`: the workers
@@ -3773,7 +3789,10 @@ impl LoroShareBackend {
                          cross-peer sync resumes when a peer dials us or a local edit retries"
                     );
                 });
-                self.kicks.lock().unwrap().push(kick);
+                self.kicks
+                    .lock()
+                    .unwrap()
+                    .push((shared_tree_id.clone(), kick));
             }
         }
     }
@@ -10418,14 +10437,18 @@ mod tests {
 
     /// Where the end lands: inside the save worker's debounce window, inside
     /// its snapshot save (which then ends as drawn), after a snapshot save
-    /// that ended as drawn, or inside the sync worker's debounce window after
-    /// the save worker went idle.
+    /// that ended as drawn, inside the sync worker's debounce window after
+    /// the save worker went idle, inside the first dial of the kick-sync of a
+    /// restarted share that knows two peers, or inside a dial of the loaded
+    /// share while nobody serves it.
     #[derive(Clone, Copy, Debug)]
     enum StopInside {
         SaveDebounce,
         SaveWrite(HeldWrite),
         AfterSave(HeldWrite),
         SyncDebounce,
+        KickDial,
+        UnservedDial,
     }
 
     /// How the share's workers end: the session stops, or the share is
@@ -10455,7 +10478,7 @@ mod tests {
             .build()
             .map_err(|e| format!("tokio runtime: {e}"))?;
         rt.block_on(async move {
-            let (backend, _dir) = make_backend();
+            let (mut backend, keychain, dir) = make_backend_with_keychain();
             seed_block(&backend, "root", None, "root").await;
             seed_block(&backend, "shared", Some("root"), "shared").await;
             let resp = backend
@@ -10468,7 +10491,18 @@ mod tests {
             };
             let mount = json["mount_block_id"].as_str().unwrap().to_string();
             let id: SharedTreeId = serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
-            let doc = backend.manager.get_doc(&id).unwrap();
+            // Peers that take a connection and never answer on it.
+            let mut silent = Vec::new();
+            if let StopInside::KickDial = at {
+                for _ in 0..2 {
+                    let peer =
+                        create_endpoint(vec![make_alpn(crate::iroh_advertiser::ALPN_PREFIX, &id)])
+                            .await
+                            .map_err(|e| format!("bind a silent peer: {e:#}"))?;
+                    backend.remember_peer(&id, peer.addr()).await;
+                    silent.push(peer);
+                }
+            }
             if unreachable_peer {
                 // TEST-NET-1 (RFC 5737): a dial to it never connects.
                 let peer = EndpointAddr::from_parts(
@@ -10483,6 +10517,92 @@ mod tests {
             )
             .await
             .map_err(|_| "the share's first save never ended: hung".to_string())?;
+            let accept = |peer: iroh::Endpoint| async move {
+                let incoming = peer.accept().await.expect("the silent peer is open");
+                incoming.await.expect("the handshake of a dial")
+            };
+            let running =
+                |kicks: &[tokio::task::AbortHandle]| kicks.iter().any(|kick| !kick.is_finished());
+            let mut kick_dial = None;
+            let mut blocked_kick = None;
+            if let StopInside::KickDial = at {
+                backend
+                    .stop_workers()
+                    .await
+                    .map_err(|e| format!("stop before the restart: {e:#}"))?;
+                backend = make_backend_at(dir.path(), test_credentials(keychain.clone()));
+                rehydrate_over(&backend).await;
+                let mut kicks: Vec<_> = backend
+                    .kicks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, kick)| kick.abort_handle())
+                    .collect();
+                assert_eq!(kicks.len(), 1, "the restart starts one kick-sync");
+                let second = silent.pop().unwrap();
+                let first = silent.pop().unwrap();
+                let (conn, other) = tokio::time::timeout(STOP_HANG, async {
+                    tokio::select! {
+                        conn = accept(first.clone()) => (conn, second.clone()),
+                        conn = accept(second.clone()) => (conn, first.clone()),
+                    }
+                })
+                .await
+                .map_err(|_| "the kick-sync never dialled: hung".to_string())?;
+                let other_share = tokio::spawn(std::future::pending::<()>());
+                let other_kick = other_share.abort_handle();
+                backend
+                    .kicks
+                    .lock()
+                    .unwrap()
+                    .push((sid("another-share"), other_share));
+                if !matches!(end, End::Stop) {
+                    let drop_waits = backend
+                        .advertiser_for_test()
+                        .holds()
+                        .arm(crate::iroh_advertiser::holds::Hold::DropWaiting);
+                    // An abort ends a blocking task only before it starts.
+                    let (started, starts) = tokio::sync::oneshot::channel();
+                    let (blocker, blocked) = std::sync::mpsc::channel::<()>();
+                    let kick = tokio::task::spawn_blocking(move || {
+                        started.send(()).expect("the case waits for the start");
+                        // Err: the case dropped its sender.
+                        let _ = blocked.recv();
+                    });
+                    starts.await.expect("the blocked kick-sync starts");
+                    kicks.push(kick.abort_handle());
+                    backend.kicks.lock().unwrap().push((id.clone(), kick));
+                    blocked_kick = Some((drop_waits, blocker, kicks.clone()));
+                }
+                kick_dial = Some((kicks, conn, other, other_kick));
+            }
+            let mut unserved_dial = None;
+            if let StopInside::UnservedDial = at {
+                let adv = backend.advertiser_for_test().clone();
+                adv.drop_share(&id)
+                    .await
+                    .map_err(|e| format!("unserve the share: {e:#}"))?;
+                let peer =
+                    create_endpoint(vec![make_alpn(crate::iroh_advertiser::ALPN_PREFIX, &id)])
+                        .await
+                        .map_err(|e| format!("bind a silent peer: {e:#}"))?;
+                let alive = Arc::new(());
+                let running = Arc::downgrade(&alive);
+                let (dialled, to) = (id.clone(), peer.addr());
+                let dial = tokio::spawn(async move {
+                    adv.dial(&dialled, to, None, move |conn| async move {
+                        let _alive = alive;
+                        Ok(conn.closed().await)
+                    })
+                    .await
+                });
+                let conn = tokio::time::timeout(STOP_HANG, accept(peer.clone()))
+                    .await
+                    .map_err(|_| "the unserved dial never connected: hung".to_string())?;
+                unserved_dial = Some((running, dial, conn, peer));
+            }
+            let doc = backend.manager.get_doc(&id).unwrap();
             let held = match at {
                 StopInside::SaveWrite(outcome) | StopInside::AfterSave(outcome) => {
                     Some(backend.save_workers.read().await[&id].hold_next_write(outcome))
@@ -10549,11 +10669,37 @@ mod tests {
                     .chain(sync.values().map(|w| Box::pin(w.handle.finished())))
                     .collect()
             };
-            let ended = match end {
-                End::Stop => backend.stop_workers().await,
-                End::Unshare => backend.unshare(&mount).await.map(|_| ()),
-                End::Delete => backend.exit_share(id.as_str(), ExitRoot::WithSubtree).await,
+            let ending = async {
+                match end {
+                    End::Stop => backend.stop_workers().await,
+                    End::Unshare => backend.unshare(&mount).await.map(|_| ()),
+                    End::Delete => backend.exit_share(id.as_str(), ExitRoot::WithSubtree).await,
+                }
             };
+            // The first failure of the order "the kicks end, then the drop".
+            let kick_order = async {
+                let (drop_waits, blocker, kicks) = blocked_kick?;
+                // Too short a wait can only miss a fault.
+                let early = tokio::time::timeout(Duration::from_secs(1), drop_waits.reached());
+                let failure = if early.await.is_ok() {
+                    Some("reached the drop while a kick-sync of the share still ran")
+                } else {
+                    drop(blocker);
+                    match tokio::time::timeout(STOP_HANG, drop_waits.reached()).await {
+                        Err(_) => Some("never reached the drop: hung"),
+                        Ok(()) if running(&kicks) => {
+                            Some("reached the drop before each kick-sync of the share ended")
+                        }
+                        Ok(()) => None,
+                    }
+                };
+                drop_waits.release();
+                failure
+            };
+            let (ended, kick_order) = tokio::join!(ending, kick_order);
+            let dial_ran = unserved_dial
+                .as_ref()
+                .is_some_and(|(running, ..)| running.strong_count() != 0);
             let at_end = backend.snapshot_store().write_count();
             let shares = backend.snapshot_store().shares_dir().to_path_buf();
             let sidecars = || {
@@ -10584,6 +10730,42 @@ mod tests {
             }
             finished.retain_mut(|task| task.as_mut().now_or_never().is_none());
             let mut failures = Vec::new();
+            failures.extend(kick_order.map(|failure| format!("the {end:?} {failure}")));
+            if dial_ran {
+                failures.push(format!(
+                    "a dial of the share still ran when the {end:?} returned"
+                ));
+            }
+            if let Some((_, dial, ..)) = unserved_dial {
+                dial.abort();
+            }
+            if let Some((kicks, _held, other, other_kick)) = kick_dial {
+                if other_kick.is_finished() != matches!(end, End::Stop) {
+                    failures.push(format!(
+                        "the kick-sync of another share ended with the {end:?}: {}",
+                        other_kick.is_finished()
+                    ));
+                }
+                other_kick.abort();
+                if running(&kicks) {
+                    failures.push("the kick-sync still ran when the end returned".to_string());
+                }
+                let kicks_end = async {
+                    while running(&kicks) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = accept(other) => failures.push(
+                        "the kick-sync dialled the next peer after the end returned".to_string(),
+                    ),
+                    ended = tokio::time::timeout(STOP_HANG, kicks_end) => {
+                        if ended.is_err() {
+                            failures.push("the kick-sync outlived the end: hung".to_string());
+                        }
+                    }
+                }
+            }
             if !finished.is_empty() {
                 failures.push(format!(
                     "{} worker task(s) still ran when the end returned",
@@ -10714,6 +10896,12 @@ mod tests {
             (1, StopInside::SaveWrite(Panics), false, End::Delete, false),
             (1, StopInside::SaveDebounce, false, End::Unshare, true),
             (1, StopInside::SaveDebounce, false, End::Delete, true),
+            (1, StopInside::KickDial, false, End::Stop, false),
+            (1, StopInside::KickDial, false, End::Unshare, false),
+            (1, StopInside::KickDial, false, End::Delete, false),
+            (1, StopInside::UnservedDial, false, End::Stop, false),
+            (1, StopInside::UnservedDial, false, End::Unshare, false),
+            (1, StopInside::UnservedDial, false, End::Delete, false),
         ]
         .into_iter()
         .map(|(commits, at, unreachable_peer, end, admission)| {
@@ -10768,7 +10956,9 @@ mod tests {
                         Just(StopInside::AfterSave(Fails)),
                         Just(StopInside::AfterSave(FailsLasting)),
                         Just(StopInside::SaveWrite(Panics)),
-                        Just(StopInside::SyncDebounce)
+                        Just(StopInside::SyncDebounce),
+                        Just(StopInside::KickDial),
+                        Just(StopInside::UnservedDial)
                     ],
                     any::<bool>(),
                     prop_oneof![Just(End::Stop), Just(End::Unshare), Just(End::Delete)],
@@ -10828,9 +11018,12 @@ mod tests {
         restarted.stop_workers().await.unwrap();
         let at_stop = restarted.snapshot_store().write_count();
         let kicks = std::mem::take(&mut *restarted.kicks.lock().unwrap());
-        tokio::time::timeout(STOP_HANG, futures::future::join_all(kicks))
-            .await
-            .expect("a kick-sync never ended: hung");
+        tokio::time::timeout(
+            STOP_HANG,
+            futures::future::join_all(kicks.into_iter().map(|(_, k)| k)),
+        )
+        .await
+        .expect("a kick-sync never ended: hung");
         let late = restarted.snapshot_store().write_count() - at_stop;
         assert_eq!(
             late, 0,
