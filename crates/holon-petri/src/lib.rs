@@ -563,6 +563,7 @@ pub fn block_to_prototype_props(
         };
         props.insert(k.clone(), pv);
     }
+    prototype_durations(&props, block.id.as_str())?;
     Ok(props)
 }
 
@@ -1063,8 +1064,8 @@ pub fn materialize_at(
     let active: Vec<&TaskInfo> = tasks.iter().filter(|t| !t.is_completed).collect();
     let completed: Vec<&TaskInfo> = tasks.iter().filter(|t| t.is_completed).collect();
 
-    let default_duration = prototype_duration(prototype_props, "default_duration_minutes", 60.0)?;
-    let delegate_duration = prototype_duration(prototype_props, "delegate_duration_minutes", 5.0)?;
+    let (default_duration, delegate_duration) =
+        prototype_durations(prototype_props, "<prototype>")?;
 
     let mut tokens = vec![build_self_token(self_desc)];
     tokens.extend(build_completion_tokens(&completed));
@@ -1100,20 +1101,36 @@ pub fn materialize_at(
     Ok((net, marking))
 }
 
-fn prototype_duration(
-    prototype_props: &BTreeMap<String, PrototypeValue>,
-    name: &str,
-    default: f64,
-) -> Result<DurationMinutes, PetriError> {
-    let minutes = prototype_props
-        .get(name)
+/// The durations of an own task and of a delegation step, unless the task says
+/// otherwise.
+fn prototype_durations(
+    props: &BTreeMap<String, PrototypeValue>,
+    block_id: &str,
+) -> Result<(DurationMinutes, DurationMinutes), PetriError> {
+    let parse = |name: &str, minutes: Result<f64, String>| {
+        minutes
+            .and_then(DurationMinutes::try_from)
+            .map_err(|detail| PetriError::InvalidPrototypeProperty {
+                block_id: block_id.to_string(),
+                name: name.to_string(),
+                detail,
+            })
+    };
+    let own = props
+        .get("default_duration_minutes")
         .and_then(|v| v.as_literal())
-        .unwrap_or(default);
-    DurationMinutes::try_from(minutes).map_err(|detail| PetriError::InvalidPrototypeProperty {
-        block_id: "<prototype>".to_string(),
-        name: name.to_string(),
-        detail,
-    })
+        .unwrap_or(60.0);
+    let delegate = match props.get("delegate_duration_minutes") {
+        Some(PrototypeValue::Literal(minutes)) => Ok(*minutes),
+        Some(PrototypeValue::Computed(_)) => {
+            Err("a computed value is not supported (expected a number of minutes)".to_string())
+        }
+        None => Ok(5.0),
+    };
+    Ok((
+        parse("default_duration_minutes", Ok(own))?,
+        parse("delegate_duration_minutes", delegate)?,
+    ))
 }
 
 fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, PrototypeValue> {

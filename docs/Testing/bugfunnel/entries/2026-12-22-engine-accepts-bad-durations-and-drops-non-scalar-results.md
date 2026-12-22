@@ -37,8 +37,10 @@ divisor.
 ## Remedy
 - `DurationMinutes` (`crates/holon-engine/src/value.rs`) is the one type for a duration: whole minutes from 1 up to ten
   years. A net, a history or a prototype property with another value is refused at load.
+  The error for a prototype property names the prototype block and the property.
 - `advance_clock` is the one clock step of `fire` and `replay`. `replay` returns its error.
 - `rank` divides without a clamp. A delegation step takes `delegate_duration_minutes` of the task prototype, default 5.
+  A computed value (`=...`) there is refused.
 - A result that is no token value is an error with its Rhai type name.
 - Properties: `load_accepts_exactly_the_whole_minutes_in_range`, `replay_refuses_the_first_event_past_the_clock_range`,
   `fire_past_the_clock_range_is_refused_and_writes_nothing`, `fire_accepts_exactly_the_finite_scalar_results`
