@@ -1206,9 +1206,13 @@ impl StatementWatch {
         if s.hold_at == Some(row) {
             s.hold_at = None;
             s.held = true;
-            while s.held {
-                s = self.released.wait(s).expect("the statement watch");
-            }
+            // A worker that waits here may be the one that serves the timers
+            // and sockets; tokio must hand its duties to another thread.
+            tokio::task::block_in_place(|| {
+                while s.held {
+                    s = self.released.wait(s).expect("the statement watch");
+                }
+            });
         }
     }
 
@@ -1301,7 +1305,9 @@ where
 
 /// A runtime whose every thread reports to the returned watch. The watch is per
 /// thread rather than global: other tests may share this process.
-fn watched_runtime() -> (
+fn watched_runtime(
+    workers: usize,
+) -> (
     tokio::runtime::Runtime,
     Arc<StatementWatch>,
     tracing::subscriber::DefaultGuard,
@@ -1314,8 +1320,7 @@ fn watched_runtime() -> (
     );
     let guard = tracing::dispatcher::set_default(&dispatch);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        // A held run blocks one worker; the others carry on.
-        .worker_threads(4)
+        .worker_threads(workers)
         .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
         .enable_all()
         .build()
@@ -1523,6 +1528,19 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
             Case {
                 files: vec![UserFile::Override; n],
                 steps: vec![alone(consent(true)), alone(consent(true))],
+                ..untouched.clone()
+            },
+        ),
+        (
+            "a switch turns on while the run that a consent answer causes is held",
+            Case {
+                steps: vec![
+                    alone(consent(false)),
+                    Step {
+                        while_held: Some(switch_on("todoist")),
+                        ..alone(consent(false))
+                    },
+                ],
                 ..untouched.clone()
             },
         ),
@@ -2097,7 +2115,7 @@ impl Rig {
 /// case only.
 #[test]
 fn the_mirror_follows_the_store() {
-    let (rt, watch, _guard) = watched_runtime();
+    let (rt, watch, _guard) = watched_runtime(4);
     let dir = tempfile::tempdir().expect("tempdir");
     // The engines own the databases' actors, so they live as long as the rig.
     let (rig, _engines) = rt.block_on(async {
@@ -2116,6 +2134,7 @@ fn the_mirror_follows_the_store() {
     let broken: Vec<String> = fixed_cases()
         .into_iter()
         .filter_map(|(name, case)| {
+            println!("fixed case: {name}");
             let faults = rt.block_on(rig.faults(&case));
             (!faults.is_empty()).then(|| format!("{name}:\n    {}", faults.join("\n    ")))
         })
@@ -2129,7 +2148,13 @@ fn the_mirror_follows_the_store() {
         ..ProptestConfig::default()
     })
     .run(&case(), |case| {
+        // Printed at once: the search for a smaller case can outlast the test's
+        // time limit, and a red must not look like a hang.
+        println!("drawn case: {case:?}");
         let faults = rt.block_on(rig.faults(&case));
+        if !faults.is_empty() {
+            println!("RED: {}", faults.join("\n"));
+        }
         prop_assert!(faults.is_empty(), "\n{}", faults.join("\n"));
         Ok(())
     })
@@ -2171,7 +2196,8 @@ fn start_gives_back_the_error_of_its_first_projection() {
 /// after the quit starts no projection. One case: the hold fixes the moment.
 #[test]
 fn no_projection_starts_after_a_quit() {
-    let (rt, watch, _guard) = watched_runtime();
+    // One worker: a held run that kept it would stop the timers of this test.
+    let (rt, watch, _guard) = watched_runtime(1);
     rt.block_on(async {
         let dir = tempfile::tempdir().expect("tempdir");
         let (engine, _) = fresh_engine(dir.path().join("fresh.db")).await;
