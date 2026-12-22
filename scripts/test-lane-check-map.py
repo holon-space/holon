@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Property check of scripts/lane-check-map.py, which decides whether a lane diff runs archlint or deny's advisories.
+"""Property check of scripts/lane-check-map.py, which decides which path-scoped checks a lane diff runs, and of the
+recipes that use it.
 
 Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, default 200). Needs Python >= 3.11
 (archlint reads TOML). Properties:
@@ -10,14 +11,22 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
   `<check> skipped: diff touches none of <globs>` with every glob of the scope otherwise;
 - P4 the CLI refuses an unknown check with a non-zero exit;
 - P5 a diff that renames a path out of a check's scope runs the check: the path list that `just lane-checks`
-  computes from a jj repo still reaches the rename's source.
+  computes from a jj repo still reaches the rename's source;
+- P7 every file of this tree that a run of a cargo-free step opened (OPENED) or that a spec anchors selects the step;
+- P8 `just lane-checks`, run for a drawn diff in a scratch repo whose scripts are stubs, runs a cargo-free step iff
+  a changed path is in its scope, names each step it does not run as skipped and never as passed, runs every other
+  step, and is red exactly when a step that ran is red;
+- P9 `just cargo-free-checks` without a list, and as `prepush`, `landing-gate` and the integrate gate call it, runs
+  every step whatever the diff; with a name that is no skippable step it is red and runs nothing.
 PBT fit (property-based-testing/reference/when-to-use-pbt.md): the input is a set of paths with a crisp oracle (the
 scope's membership, and archlint's own file list for P1), so it fits. Fixed near misses run first through P2.
 """
 import importlib.util
+import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -40,6 +49,8 @@ lcm = load("lane_check_map", SCRIPT)
 archlint = load("archlint", REPO / "archlint/archlint.py")
 select_tests = load("select_tests", REPO / "scripts/select-tests.py")
 cover_diff = load("tests_cover_diff", REPO / "scripts/flow-checks/tests-cover-diff.py")
+sys.path.insert(0, str(REPO / "docs/Testing/ModelChecking"))  # run.py imports its sibling tlc.py
+run_specs = load("model_checking_run", REPO / "docs/Testing/ModelChecking/run.py")
 STATIC_RENAMES = [("crates/a b/src/l\u00fcge.rs", "docs/z \u00fc/l\u00fcge.rs"), ("deny.toml", "notes/deny.toml")]
 
 # (check, path, selected)
@@ -63,6 +74,33 @@ STATIC = [
     ("deny-advisories", "crates/a/src/lib.rs", False),
     ("deny-advisories", "Cargo.lockfile", False),
 ]
+
+SPECS = "docs/Testing/ModelChecking"
+# cargo-free step -> the scripts it starts
+STEP_SCRIPTS = {
+    "model-checking-trigger": [f"{SPECS}/test_run_exit_codes.py"],
+    "model-checking-cache": [f"{SPECS}/test_tlc_cache.py"],
+    "known-reds-fixture": ["scripts/keystone-known-reds-fixture.sh"],
+    "known-reds-property-checks": ["scripts/known-reds-property-checks.py", "scripts/test-known-reds-property-checks.py"],
+}
+TRIGGER, CACHE, FIXTURE, PROPERTIES = STEP_SCRIPTS
+SPEC_TEXT = "\n".join(p.read_text() for p in sorted((REPO / SPECS).iterdir()) if p.suffix in (".tla", ".py", ".txt"))
+# What an strace of each step on Linux saw it open, list or ask for in the tree, besides the spec anchors;
+# a name that ends in `/` stands for every file below it.
+OPENED = {
+    TRIGGER: [f"{SPECS}/", ".cargo/config.toml", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
+              "crates/holon-net/nets/work-runtime.yaml", "crates/holon-loro/src/doc_lock.rs", "crates/holon-orgmode/src/lib.rs",
+              "crates/petri-net/src/", "crates/petri-workflow/build.rs", "crates/petri-workflow/examples/", "crates/petri-workflow/src/"],
+    CACHE: [f"{SPECS}/"],
+    FIXTURE: ["crates/holon-integration-tests/hand-authored-regressions/", "docs/Testing/KeystoneKnownReds.md",
+              "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs", "docs/Testing/known-red-evidence/", "scripts/"],
+    PROPERTIES: ["crates/holon-integration-tests/hand-authored-regressions/", "docs/Testing/KeystoneKnownReds.md",
+                 "docs/Testing/known-red-evidence/", "scripts/", "justfile"],
+}
+HOME_BY = "crates/holon-api/src/live_data/home_by.rs"
+BOOT_FAULT = "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs"
+CORPUS = "crates/holon-integration-tests/hand-authored-regressions/fixture-logs-2026-07-31/new.log.zst"
+REGISTRY = "docs/Testing/KeystoneKnownReds.md"
 
 WORDS = ["a", "holon-core", "src", "tests", "x_y", "gpui", "lib", "v2"]
 EXTS = [".rs", ".md", ".py", ".toml", ".lock", ".yml", ".txt", ""]
@@ -89,7 +127,19 @@ def in_scope(check, path):
                 or len(parts) == 1 and (path == "Cargo.toml" or path.endswith(".md"))
                 or parts[0] == "archlint" and len(parts) > 1
                 or path == "scripts/python311")
-    return parts[-1] in ("Cargo.toml", "Cargo.lock") or path == "deny.toml"
+    if check == "deny-advisories":
+        return parts[-1] in ("Cargo.toml", "Cargo.lock") or path == "deny.toml"
+    if path == "justfile" or path.startswith("scripts/"):
+        return True
+    if check in (FIXTURE, PROPERTIES):
+        return path in (REGISTRY, BOOT_FAULT) or path.startswith(
+            ("docs/Testing/known-red-evidence/", "crates/holon-integration-tests/hand-authored-regressions/"))
+    if path.startswith(SPECS + "/"):
+        return True
+    return check == TRIGGER and (
+        path.startswith(("crates/holon-net/nets/", "crates/petri-workflow/", "crates/petri-net/", ".cargo/"))
+        or path in ("Cargo.toml", "Cargo.lock") or len(parts) == 1 and path.startswith("rust-toolchain")
+        or path in SPEC_TEXT and path.endswith(".rs") and path.startswith(("crates/", "frontends/")))
 
 
 def draw_any(rng):
@@ -151,6 +201,196 @@ def selector_paths(src, dst):
             os.chdir(cwd)
 
 
+STUB_BODY = {
+    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nopen(os.environ['RAN'], 'a').write({rel!r} + '\\n')\n"
+           "sys.exit(json.loads(os.environ['RED']).get({rel!r}, 0))\n",
+    ".sh": "#!/bin/sh\necho {rel} >>\"$RAN\"\ncase $RED in *'\"{rel}\": '*) exit 3 ;; esac\n",
+}
+LIVE_SCRIPTS = ("scripts/lane-check-map.py", "scripts/select-tests.py", "scripts/jj_read.py")
+RED_EXIT = 3
+# Files of the base commit that no recipe starts, so a drawn diff may delete or rename them.
+DATA_FILES = [HOME_BY, BOOT_FAULT, CORPUS, REGISTRY, "Cargo.toml", "crates/a/src/lib.rs", "docs/notes.md"]
+
+
+class ScratchRepo:
+    """A jj repo with this tree's justfile, specs, lane-check-map.py and select-tests.py. Every other script is a stub
+    that records its start and exits RED_EXIT when the case makes it red; `cargo`, `uv` and the other recipes are stubs too."""
+
+    def __init__(self, root):
+        self.repo, self.bin, self.ran = root / "repo", root / "bin", root / "ran"
+        self.just = shutil.which("just")
+        shutil.copytree(REPO / SPECS, self.repo / SPECS, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(REPO / "justfile", self.repo / "justfile")
+        scripts = [p for folder in ("scripts", SPECS) for p in (REPO / folder).rglob("*")
+                   if p.suffix in STUB_BODY or p.name == "python311"]
+        for path in scripts:
+            rel = path.relative_to(REPO).as_posix()
+            text = path.read_text() if rel in LIVE_SCRIPTS else STUB_BODY[path.suffix or ".sh"].format(rel=rel)
+            self.write(rel, text, 0o755)
+        for rel in DATA_FILES:
+            self.write(rel, f"{rel}\n" * 8)
+        self.write(".gitignore", "target/\n__pycache__/\n")
+        self.bin.mkdir()
+        for name in ("cargo", "uv"):
+            self.tool(name, "exit 0")
+        self.tool("just", f'case $1 in cargo-free-checks|lane-checks) exec "{self.just}" "$@" ;; esac')
+        self.jj("git", "init", ".")
+        self.jj("describe", "-m", "base")
+        self.base = self.jj("log", "--no-graph", "-r", "@", "-T", "commit_id").strip()
+        self.jj("bookmark", "create", "main", "-r", "@")
+
+    def write(self, rel, text, mode=0o644):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(mode)
+
+    def tool(self, name, body):
+        (self.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+        (self.bin / name).chmod(0o755)
+
+    def jj(self, *argv):
+        return subprocess.run(["jj", *argv], cwd=self.repo, capture_output=True, text=True, check=True).stdout
+
+    def change(self, diff):
+        """Starts from the base commit and applies `diff`: ("touch", path), ("delete", path) or ("rename", src, dst)."""
+        self.jj("new", self.base)
+        for kind, path, *dst in diff:
+            if kind == "delete":
+                (self.repo / path).unlink()
+            elif kind == "rename":
+                self.write(dst[0], (self.repo / path).read_text())
+                (self.repo / path).unlink()
+            else:
+                old = self.repo / path
+                self.write(path, (old.read_text() if old.exists() else "") + "# touched\n", 0o755 if old.exists() else 0o644)
+
+    def run(self, *argv, red=()):
+        """(exit code, output lines, the scripts that started) of a command in the repo."""
+        self.ran.write_text("")
+        child = {k: v for k, v in os.environ.items() if not k.startswith(("MODEL_CHECK_", "HOLON_JUST_", "LANE_REPO"))}
+        child |= {"PATH": f"{self.bin}:{child['PATH']}", "RAN": str(self.ran), "RED": json.dumps({r: RED_EXIT for r in red})}
+        r = subprocess.run(argv, cwd=self.repo, env=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return r.returncode, r.stdout.splitlines(), self.ran.read_text().splitlines()
+
+
+def diff_paths(diff):
+    return [path for _, *paths in diff for path in paths]
+
+
+def applies(diff):
+    """Whether the paths of `diff` can lie side by side in the scratch repo."""
+    paths = diff_paths(diff)
+    present = set(paths) | set(DATA_FILES)
+    folders = {parent.as_posix() for p in present for parent in Path(p).parents}
+    return len(set(paths)) == len(paths) and not present & folders and not any(
+        (REPO / p).is_dir() or any((REPO / parent).is_file() for parent in Path(p).parents) for p in paths)
+
+
+def draw_diff(rng):
+    """0 to 3 changes: a path from anywhere, a path inside a step's scope, a deleted data file, a rename of one."""
+    while True:
+        diff = []
+        for _ in range(rng.randint(0, 3)):
+            kind = rng.choice(["any", "inside", "delete", "rename"])
+            data = rng.choice([p for p in DATA_FILES if p != "Cargo.toml"])
+            diff.append({"any": ("touch", draw_any(rng)),
+                         "inside": ("touch", draw_inside(rng, rng.choice(sorted(set(STEP_SCRIPTS) & set(lcm.SCOPES) or lcm.SCOPES)))),
+                         "delete": ("delete", data), "rename": ("rename", data, draw_any(rng))}[kind])
+        if applies(diff):
+            return diff
+
+
+# (diff, the steps that must run)
+STATIC_DIFFS = [
+    ([("touch", "crates/a/src/lib.rs")], []),
+    ([("touch", HOME_BY)], [TRIGGER]),
+    ([("touch", REGISTRY)], [FIXTURE, PROPERTIES]),
+    ([("touch", CORPUS)], [FIXTURE, PROPERTIES]),
+    ([("touch", BOOT_FAULT)], [FIXTURE, PROPERTIES]),
+    ([("rename", HOME_BY, "docs/home_by.rs")], [TRIGGER]),
+    ([("rename", REGISTRY, "docs/Testing/Renamed.md")], [FIXTURE, PROPERTIES]),
+    ([("touch", "justfile")], list(STEP_SCRIPTS)),
+    ([("touch", "scripts/lane-check-map.py")], list(STEP_SCRIPTS)),
+    ([], []),
+]
+
+
+def opened_files():
+    """step -> the files of this tree that OPENED and, for the trigger, the `Models:` anchors name."""
+    tree = [p.relative_to(REPO).as_posix() for names in OPENED.values() for name in names if name.endswith("/")
+            for p in (REPO / name).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    opened = {step: [name for name in names if not name.endswith("/")]
+              + sorted({p for p in tree if p.startswith(tuple(n for n in names if n.endswith("/")))})
+              for step, names in OPENED.items()}
+    cwd = os.getcwd()
+    os.chdir(REPO)
+    try:
+        opened[TRIGGER] += sorted({a.path for a in run_specs.modelled_files(REPO / SPECS)})
+    finally:
+        os.chdir(cwd)
+    return opened
+
+
+def lane_checks_problems(repo, diff, steps, red):
+    """P8 for one diff whose steps to run are `steps`, with the scripts `red` red."""
+    repo.change(diff)
+    rc, out, ran = repo.run("just", "lane-checks", repo.base, red=red)
+    label = f"P8 {diff} red={sorted(red)}"
+    problems = []
+    red_steps = {step for step in steps if set(STEP_SCRIPTS[step]) & set(red)}
+    for step, scripts in STEP_SCRIPTS.items():
+        skip = [line for line in out if line.startswith(f"{step} skipped: diff touches none of ")]
+        verdicts = [line for line in out if re.fullmatch(rf"(PASS|FAIL) {step}( .*)?", line)]
+        started = [s for s in scripts if s in ran]
+        if step not in steps:
+            if started or verdicts or len(skip) != 1:
+                problems.append(f"{label}: {step} must be skipped, started {started}, verdicts {verdicts}, skip lines {len(skip)}")
+        elif not started or skip or verdicts != [f"FAIL {step} (exit {RED_EXIT})" if step in red_steps else f"PASS {step}"]:
+            problems.append(f"{label}: {step} must run, started {started}, verdicts {verdicts}, skip lines {skip}")
+    passed = {line.split()[1] for line in out if line.startswith("PASS ")}
+    if missing := other_steps() - passed:
+        problems.append(f"{label}: steps without a scope that did not pass: {sorted(missing)}")
+    if (rc != 0) != bool(red_steps):
+        problems.append(f"{label}: exit {rc}, red steps {sorted(red_steps)}\n" + "\n".join(out[-15:]))
+    return problems
+
+
+def other_steps():
+    shown = subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--show", "cargo-free-checks"],
+                           capture_output=True, text=True, check=True).stdout
+    names = set(re.findall(r"^    check (\S+) target/", shown, re.M))
+    assert set(STEP_SCRIPTS) < names, f"the recipe has no step {set(STEP_SCRIPTS) - names}"
+    return names - set(STEP_SCRIPTS)
+
+
+def integrate_command():
+    """The command that scripts/gate-integrate.sh gives its cargo-free step."""
+    script = (REPO / "scripts/gate-integrate.sh").read_text()
+    function = re.search(r"^step_command\(\) \{\n.*?^\}\n", script, re.M | re.S).group(0)
+    return subprocess.run(["bash", "-c", f'{function}step_command featuremap; printf "%s\\n" "${{STEP_CMD[@]}}"'],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def gate_problems(repo):
+    """P9: an empty diff and a diff outside every scope, each on every path of a gate; then the refused lists."""
+    problems = []
+    every = [s for scripts in STEP_SCRIPTS.values() for s in scripts]
+    for diff in ([], [("touch", "crates/a/src/lib.rs")]):
+        repo.change(diff)
+        for argv in (["just", "cargo-free-checks"], integrate_command(), [repo.just, "prepush"], [repo.just, "landing-gate"]):
+            rc, out, ran = repo.run(*argv)
+            missing = [s for s in every if s not in ran]
+            unnamed = [step for step in STEP_SCRIPTS if f"PASS {step}" not in out]
+            if rc != 0 or missing or unnamed or any(" skipped: " in line for line in out):
+                problems.append(f"P9 {argv} on {diff}: exit {rc}, not started {missing}, no PASS line {unnamed}\n" + "\n".join(out[-10:]))
+    for names in (["no-such-step"], [TRIGGER, "no-such-step"], ["fmt-check"], ["archlint"], [f"{TRIGGER}x"]):
+        rc, out, ran = repo.run("just", "cargo-free-checks", *names)
+        if rc == 0 or ran or not any(names[-1] in line for line in out):
+            problems.append(f"P9 list {names}: exit {rc}, started {ran[:3]}, output {out[-3:]}")
+    return problems
+
+
 def main():
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
     cases = int(os.environ.get("CASES", 200))
@@ -199,6 +439,20 @@ def main():
         for name, got in zip(("jj_changed", "chain_paths"), selector_paths(src, dst)):
             if src not in got or dst not in got:
                 failures.append(f"P6 {name} rename {src} -> {dst}: got {got}, want both paths")
+
+    for step, paths in opened_files().items():
+        failures += [f"P7 {step} opens {p} but the map skips it" for p in paths if step not in lcm.SCOPES or not lcm.selects(step, p)][:3]
+
+    with tempfile.TemporaryDirectory() as scratch:
+        repo = ScratchRepo(Path(scratch))
+        for diff, steps in STATIC_DIFFS:
+            failures += lane_checks_problems(repo, diff, steps, set())
+        for _ in range(max(1, cases // 25)):
+            diff = draw_diff(rng)
+            steps = [step for step in STEP_SCRIPTS if any(in_scope(step, p) for p in diff_paths(diff))]
+            red = {rng.choice(scripts) for scripts in STEP_SCRIPTS.values() if rng.random() < 0.3}
+            failures += lane_checks_problems(repo, diff, steps, red)
+        failures += gate_problems(repo)
 
     for f in failures[:20]:
         print(f)
