@@ -1969,6 +1969,51 @@ mod tests {
         assert_eq!(g.to_sql(&CurrentSchema), Err(GuardEvalError::EmptyPath));
     }
 
+    /// A closed set of predicates, so no property test.
+    #[test]
+    fn a_relation_guard_names_the_predicate_that_needs_a_block() {
+        let tag = || Pattern::HasTag("t".to_string());
+        let path = PathPattern {
+            segments: vec![PathSegment::Lit("a".to_string())],
+        };
+        let field = Pattern::Field {
+            field: FieldRef::Name,
+            op: CmpOp::Eq,
+            rhs: Operand::Lit(GuardLiteral::Integer(1)),
+        };
+        let mut red = Vec::new();
+        for (body, name) in [
+            (field, "a field comparison"),
+            (tag(), "has_tag"),
+            (Pattern::Not(Box::new(tag())), "has_tag"),
+            (Pattern::Parent(Box::new(tag())), "parent"),
+            (Pattern::Child(Box::new(tag())), "child"),
+            (Pattern::Sibling(Box::new(tag())), "sibling"),
+            (Pattern::BlockExists(path), "block_exists"),
+        ] {
+            let guard = Guard {
+                subject: Subject::Relation("integration".to_string()),
+                body,
+            };
+            let row = std::collections::HashMap::<String, Value>::new();
+            let in_memory = guard.evaluate_row(&row);
+            if !matches!(&in_memory, Err(GuardEvalError::NeedsBlockSubject { predicate, .. }) if *predicate == name)
+            {
+                red.push(format!("in memory, {name}: {in_memory:?}"));
+            }
+            // SQL reads the block table for `block_exists` under any subject.
+            if name == "block_exists" {
+                continue;
+            }
+            let in_sql = guard.to_sql(&CurrentSchema);
+            if !matches!(&in_sql, Err(GuardEvalError::NeedsBlockSubject { predicate, .. }) if *predicate == name)
+            {
+                red.push(format!("in SQL, {name}: {in_sql:?}"));
+            }
+        }
+        assert!(red.is_empty(), "{red:#?}");
+    }
+
     #[test]
     fn unknown_function_is_typed_error() {
         let err = Guard::parse("frobnicate(\"x\")").unwrap_err();
