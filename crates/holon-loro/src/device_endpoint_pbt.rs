@@ -135,6 +135,46 @@ async fn settle() {
     }
 }
 
+/// The WARN lines of the current thread while its guard lives; a
+/// current-thread runtime polls every spawned task on that thread.
+#[derive(Clone, Default)]
+pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    pub(crate) fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        (log, guard)
+    }
+
+    pub(crate) fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> CapturedLog {
+        self.clone()
+    }
+}
+
 /// Releases a drop held at `DropWaiting` while an import of its share is held
 /// and a start runs. With another share served, the start is Ok before the
 /// release; with none, it waits for the close, which comes after the import.
@@ -169,6 +209,18 @@ async fn release_drop_with_start(
         (None, Some(starting)) => started(starting).await,
         _ => unreachable!("exactly one of the start results"),
     }
+}
+
+/// TLS alert 120 (no_application_protocol): the endpoint does not offer the
+/// ALPN.
+fn alpn_refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::ConnectionClosed(close))
+                if close.error_code == iroh::endpoint::TransportErrorCode::crypto(120)
+        )
+    })
 }
 
 fn closed_with(e: &ConnectionError, code: u32) -> bool {
@@ -229,6 +281,14 @@ enum StopBy {
     CloseAll,
 }
 
+/// The three ways the device endpoint ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    CloseAll,
+    LastDrop,
+    LastUnservedDial,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Pair {
     StartStart(usize, usize),
@@ -241,6 +301,8 @@ enum Pair {
     CloseAllCloseAll,
     DropStartSame(usize),
     DialUnservedStart(usize, usize),
+    DropStartDropHeld(usize),
+    DialStartDrop(usize, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +370,16 @@ enum Op {
     CloseDuringBind {
         dial: bool,
     },
+    EndBesideHeldDrop {
+        by: End,
+        inbound: bool,
+        panic: bool,
+        cancel: bool,
+    },
+    EndBesideHeldHandshake {
+        by: End,
+    },
+    UnservedDialPanics,
 }
 
 struct Share {
@@ -464,6 +536,12 @@ impl Rig {
             .expect("the device endpoint is bound")
     }
 
+    /// A start, or a dial with nothing served, bound the endpoint: from here
+    /// on `closed()` reports the close of that endpoint.
+    fn new_bind(&mut self) {
+        self.m.close_panicked = false;
+    }
+
     /// Checks a start or bind result against the stored port and records it.
     fn bound(&mut self, addr: &EndpointAddr, fresh: bool) {
         assert_eq!(
@@ -471,7 +549,6 @@ impl Rig {
             self.key.public(),
             "the device endpoint answers under another key"
         );
-        self.m.close_panicked &= !fresh;
         let port = ipv4_port(addr);
         if !fresh {
             assert_eq!(
@@ -481,6 +558,7 @@ impl Rig {
             );
             return;
         }
+        self.new_bind();
         match (self.m.taken.take(), self.m.stored_port) {
             (Some(_), Some(stored)) => {
                 assert_ne!(port, stored, "bound a port another program holds");
@@ -767,6 +845,14 @@ impl Rig {
             }
             Op::GateHeld => self.gate_held().await,
             Op::CloseDuringBind { dial } => self.close_during_bind(dial).await,
+            Op::EndBesideHeldDrop {
+                by,
+                inbound,
+                panic,
+                cancel,
+            } => Box::pin(self.end_beside_held_drop(by, inbound, panic, cancel)).await,
+            Op::EndBesideHeldHandshake { by } => Box::pin(self.end_beside_held_handshake(by)).await,
+            Op::UnservedDialPanics => self.unserved_dial_panics().await,
         }
         self.check().await;
     }
@@ -805,7 +891,10 @@ impl Rig {
         let peer_vv = self.peers[p].docs[s].oplog_vv();
         let result = bounded("peer dial", self.peer_dial(p, s, cap)).await;
         if !served {
-            result.expect_err("a dial for a share the device does not serve connects");
+            assert!(
+                matches!(&result, Err(e) if alpn_refused(e)),
+                "a dial for a share that is not served passed the TLS handshake: {result:?}"
+            );
             self.assert_untouched(p, s, &roster_before, &dev_vv, &peer_vv)
                 .await;
             return;
@@ -907,6 +996,7 @@ impl Rig {
             );
             return;
         }
+        self.new_bind();
         let verdict = result.unwrap_or_else(|e| panic!("dial {s}->{p} failed: {e:#}"));
         let dev_fp = fingerprint(&self.key);
         match verdict {
@@ -1300,6 +1390,7 @@ impl Rig {
         bounded("first packet", hole.recv_from(&mut buf))
             .await
             .expect("recv");
+        self.new_bind();
         match by {
             StopBy::Caller => {
                 dial.abort();
@@ -1347,6 +1438,7 @@ impl Rig {
         let silent = SilentPeer::new(s).await;
         let dial = tokio::spawn(self.dev_dial(s, silent.addr()));
         let conn = bounded("silent accept", silent.accept()).await;
+        self.new_bind();
         dial.abort();
         bounded("aborted caller", dial).await.expect_err("aborted");
         let closed = within(STOP_BOUND, "the dropped dial closes", conn.closed()).await;
@@ -1603,6 +1695,8 @@ impl Rig {
                 self.m.stopped = true;
             }
             Pair::DropStartSame(a) => self.drop_start_same(a).await,
+            Pair::DropStartDropHeld(a) => self.drop_start_drop_held(a).await,
+            Pair::DialStartDrop(a, other_served) => self.dial_start_drop(a, other_served).await,
             Pair::DialUnservedStart(a, b) => {
                 if a == b || self.m.stopped || !self.peer_admits(a, 0) {
                     return;
@@ -1839,6 +1933,422 @@ impl Rig {
         assert!(format!("{e:#}").contains(expected), "{e:#}");
         self.check().await;
         self.start(0).await;
+    }
+
+    /// A share A drops with an import held (inbound or outbound, with or
+    /// without a panicked task of A, its caller cancelled or not) while the
+    /// endpoint ends by `by`. The end waits for the drop of A; after it the
+    /// port is free, A's doc is quiet and the next start binds the stored port.
+    async fn end_beside_held_drop(&mut self, by: End, inbound: bool, panic: bool, cancel: bool) {
+        let (a, b, p, q) = (0, 1, 0, 1);
+        let admits_held = if inbound {
+            self.dev_admits(a, p, Cap::Own)
+        } else {
+            self.peer_admits(a, p)
+        };
+        if !admits_held
+            || (panic && !self.dev_admits(a, q, Cap::Own))
+            || (by == End::LastUnservedDial && !self.peer_admits(b, q))
+        {
+            return;
+        }
+        self.count(format!(
+            "EndBesideHeldDrop/{by:?}/inbound={inbound}/panic={panic}/cancel={cancel}"
+        ));
+        self.serve_nothing().await;
+        let (log, _subscriber) = CapturedLog::install();
+        let panicking = self.peers[q].addr().id;
+        let on_connected: Option<OnPeerConnected> = panic.then(|| {
+            Arc::new(move |_: &_, addr: EndpointAddr| {
+                if addr.id == panicking {
+                    panic!("planted panic in a task of a dropping share")
+                }
+            }) as OnPeerConnected
+        });
+        self.start_with(a, on_connected).await;
+        if by != End::LastUnservedDial {
+            self.start(b).await;
+        }
+        let import = arm_import(&self.shares[a].doc);
+        let k = self.fresh_key("peer");
+        edit(&self.peers[p].docs[a], &k);
+        let held = if inbound {
+            self.m.enrolled[p][a] = true;
+            tokio::spawn(self.peer_dial(p, a, Cap::Own))
+        } else {
+            self.m.pinned_at_peer[p][a] = true;
+            tokio::spawn(self.dev_dial(a, self.peers[p].addr()))
+        };
+        bounded("import hold", import.reached()).await;
+        let unserved = if by == End::LastUnservedDial {
+            let import_b = arm_import(&self.shares[b].doc);
+            let k = self.fresh_key("peer");
+            edit(&self.peers[q].docs[b], &k);
+            let dial = tokio::spawn(self.dev_dial(b, self.peers[q].addr()));
+            bounded("unserved import hold", import_b.reached()).await;
+            Some((import_b, dial))
+        } else {
+            None
+        };
+        if panic {
+            let dialed = within(
+                STOP_BOUND,
+                "the dial into a panicking task",
+                self.peer_dial(q, a, Cap::Own),
+            )
+            .await;
+            assert!(
+                !matches!(dialed, Ok(Verdict::Admitted)),
+                "a peer synced with a task that panicked"
+            );
+            self.m.enrolled[q][a] = true;
+        }
+        let waiting = self.dev.holds().arm(Hold::DropWaiting);
+        let dev = self.dev.clone();
+        let id = self.shares[a].id.clone();
+        let dropping = tokio::spawn(async move { dev.drop_share(&id).await });
+        bounded("the drop waits", waiting.reached()).await;
+        if cancel {
+            dropping.abort();
+        }
+        self.m.served.remove(&a);
+        let await_drop = self.dev.holds().arm(Hold::AwaitDrop);
+        waiting.release();
+        let ending: tokio::task::JoinHandle<Result<()>> = match unserved {
+            None => {
+                let dev = self.dev.clone();
+                let id = self.shares[b].id.clone();
+                tokio::spawn(async move {
+                    if by == End::CloseAll {
+                        dev.close_all().await
+                    } else {
+                        dev.drop_share(&id).await
+                    }
+                })
+            }
+            Some((import_b, dial)) => {
+                import_b.release();
+                let verdict = bounded("the unserved dial", dial)
+                    .await
+                    .expect("dial task")
+                    .unwrap_or_else(|e| panic!("the unserved dial: {e:#}"));
+                assert!(matches!(verdict, Verdict::Admitted), "{verdict:?}");
+                self.m.pinned_at_peer[q][b] = true;
+                let dev = self.dev.clone();
+                tokio::spawn(async move { dev.closed().await })
+            }
+        };
+        let mut ending = ending;
+        tokio::select! {
+            ended = &mut ending => panic!(
+                "the end by {by:?} returned while a dropping share held an import: {ended:?}"
+            ),
+            () = bounded("the end waits for the dropping share", await_drop.reached()) => {}
+        }
+        await_drop.release();
+        settle().await;
+        assert!(
+            !ending.is_finished(),
+            "the end by {by:?} returned after it reached the wait for a dropping share"
+        );
+        let blocking = BlockingHeld::take().await;
+        import.release();
+        let dropped = bounded("the drop", dropping).await;
+        let ended = bounded("the end", ending).await.expect("end task");
+        self.m.served.clear();
+        self.m.stopped = by == End::CloseAll;
+        self.m.close_panicked = ended.is_err();
+        self.port_free_when_unbound(&format!("the end by {by:?} beside a held drop"));
+        blocking.release().await;
+        self.assert_quiet(a, "a drop beside the end").await;
+        if cancel {
+            assert!(
+                dropped.is_err_and(|e| e.is_cancelled()),
+                "the cancelled caller of the drop got a result"
+            );
+            if panic {
+                settle().await;
+                let log = log.take();
+                let dropped = format!("drop share {} of a cancelled caller", share_id(a));
+                assert!(
+                    log.lines()
+                        .any(|l| l.contains(&dropped) && l.contains("planted panic")),
+                    "the panic of a drop whose caller was cancelled was lost: {log}"
+                );
+            }
+        } else if panic {
+            let e = dropped
+                .expect("drop task")
+                .expect_err("the drop reports the panic of its task");
+            assert!(
+                format!("{e:#}").contains("planted panic"),
+                "the drop does not name the panic: {e:#}"
+            );
+        } else {
+            dropped
+                .expect("drop task")
+                .unwrap_or_else(|e| panic!("the drop: {e:#}"));
+        }
+        if let Err(e) = &ended {
+            assert!(
+                panic && format!("{e:#}").contains("planted panic"),
+                "the end by {by:?} failed: {e:#}"
+            );
+        }
+        let vv = self.shares[a].doc.oplog_vv();
+        bounded("held dial", held).await.expect("held task").ok();
+        assert_eq!(
+            self.shares[a].doc.oplog_vv(),
+            vv,
+            "a write into a dropped share after the end by {by:?}"
+        );
+        self.start(b).await;
+    }
+
+    /// Drop A with an import held, start A, drop A again: the second drop
+    /// waits for the first one's import.
+    async fn drop_start_drop_held(&mut self, a: usize) {
+        let b = (a + 1) % SHARES;
+        if !self.m.served.contains(&b) {
+            self.start(b).await;
+        }
+        if !self.m.served.contains(&a) {
+            self.start(a).await;
+        }
+        let Some(p) = self.admitted_peer(a) else {
+            return;
+        };
+        self.count("DropStartDropHeld");
+        let import = arm_import(&self.shares[a].doc);
+        let k = self.fresh_key("peer");
+        edit(&self.peers[p].docs[a], &k);
+        let held = tokio::spawn(self.peer_dial(p, a, Cap::Own));
+        bounded("import hold", import.reached()).await;
+        self.m.enrolled[p][a] = true;
+        let waiting = self.dev.holds().arm(Hold::DropWaiting);
+        let dev = self.dev.clone();
+        let id = self.shares[a].id.clone();
+        let first = tokio::spawn(async move { dev.drop_share(&id).await });
+        bounded("the first drop waits", waiting.reached()).await;
+        self.m.served.remove(&a);
+        waiting.release();
+        self.start(a).await;
+        let await_drop = self.dev.holds().arm(Hold::AwaitDrop);
+        let dev = self.dev.clone();
+        let id = self.shares[a].id.clone();
+        let mut second = tokio::spawn(async move { dev.drop_share(&id).await });
+        tokio::select! {
+            r = &mut second => panic!(
+                "the second drop of a share returned while the first one's import was held: {r:?}"
+            ),
+            () = bounded("the second drop waits for the first", await_drop.reached()) => {}
+        }
+        self.m.served.remove(&a);
+        await_drop.release();
+        settle().await;
+        assert!(
+            !second.is_finished(),
+            "the second drop returned after it reached the wait for the first one"
+        );
+        import.release();
+        for (what, drop) in [("first drop", first), ("second drop", second)] {
+            bounded(what, drop)
+                .await
+                .expect("drop task")
+                .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        }
+        self.assert_quiet(a, "the second drop").await;
+        let vv = self.shares[a].doc.oplog_vv();
+        bounded("held peer", held).await.expect("peer task").ok();
+        assert_eq!(
+            self.shares[a].doc.oplog_vv(),
+            vv,
+            "a write after the second drop returned"
+        );
+    }
+
+    /// A dial of A begins while A is not served and holds its import; A
+    /// starts and drops. The drop waits for that dial.
+    async fn dial_start_drop(&mut self, a: usize, other_served: bool) {
+        let (b, scratch) = ((a + 1) % SHARES, (a + 2) % SHARES);
+        if !self.peer_admits(a, 0) {
+            return;
+        }
+        self.count(format!("DialStartDrop/other_served={other_served}"));
+        self.serve_nothing().await;
+        if self.m.stopped {
+            self.start(scratch).await;
+            self.drop_share(scratch).await;
+        }
+        if other_served {
+            self.start(b).await;
+        }
+        let import = arm_import(&self.shares[a].doc);
+        let k = self.fresh_key("peer");
+        edit(&self.peers[0].docs[a], &k);
+        let dial = tokio::spawn(self.dev_dial(a, self.peers[0].addr()));
+        bounded("import hold", import.reached()).await;
+        self.m.pinned_at_peer[0][a] = true;
+        self.start(a).await;
+        let waiting = self.dev.holds().arm(Hold::DropWaiting);
+        let dev = self.dev.clone();
+        let id = self.shares[a].id.clone();
+        let dropping = tokio::spawn(async move { dev.drop_share(&id).await });
+        bounded("the drop waits", waiting.reached()).await;
+        self.m.served.remove(&a);
+        waiting.release();
+        settle().await;
+        assert!(
+            !dropping.is_finished(),
+            "the drop returned while a dial begun before the start of its share was in its import"
+        );
+        let blocking = BlockingHeld::take().await;
+        import.release();
+        bounded("the drop", dropping)
+            .await
+            .expect("drop task")
+            .unwrap_or_else(|e| panic!("the drop: {e:#}"));
+        self.port_free_when_unbound("a drop beside a dial begun before the start");
+        blocking.release().await;
+        self.assert_quiet(a, "a drop beside a dial begun before the start")
+            .await;
+        let vv = self.shares[a].doc.oplog_vv();
+        bounded("the dial", dial).await.expect("dial task").ok();
+        assert_eq!(
+            self.shares[a].doc.oplog_vv(),
+            vv,
+            "a dial begun before the start wrote after the drop returned"
+        );
+    }
+
+    /// A handshake is held before its route while the endpoint ends by `by`:
+    /// the end waits for it; after it the port is free and A is untouched.
+    async fn end_beside_held_handshake(&mut self, by: End) {
+        let (a, b, p, q) = (0, 1, 0, 1);
+        if !self.dev_admits(a, p, Cap::Own)
+            || (by == End::LastUnservedDial && !self.peer_admits(b, q))
+        {
+            return;
+        }
+        self.count(format!("EndBesideHeldHandshake/{by:?}"));
+        self.serve_nothing().await;
+        let unserved = if by == End::LastUnservedDial {
+            if self.m.stopped {
+                self.start(a).await;
+                self.drop_share(a).await;
+            }
+            let import_b = arm_import(&self.shares[b].doc);
+            let k = self.fresh_key("peer");
+            edit(&self.peers[q].docs[b], &k);
+            let dial = tokio::spawn(self.dev_dial(b, self.peers[q].addr()));
+            bounded("unserved import hold", import_b.reached()).await;
+            self.new_bind();
+            Some((import_b, dial))
+        } else {
+            self.start(a).await;
+            None
+        };
+        let hold = self.dev.holds().arm(Hold::Handshake);
+        let held = tokio::spawn(self.peer_dial(p, a, Cap::Own));
+        bounded("handshake hold", hold.reached()).await;
+        let roster = self.dev_roster(a).await;
+        let dev_vv = self.shares[a].doc.oplog_vv();
+        let peer_vv = self.peers[p].docs[a].oplog_vv();
+        let ending: tokio::task::JoinHandle<Result<()>> = match unserved {
+            None => {
+                let dev = self.dev.clone();
+                let id = self.shares[a].id.clone();
+                tokio::spawn(async move {
+                    if by == End::CloseAll {
+                        dev.close_all().await
+                    } else {
+                        dev.drop_share(&id).await
+                    }
+                })
+            }
+            Some((import_b, dial)) => {
+                import_b.release();
+                let verdict = bounded("the unserved dial", dial)
+                    .await
+                    .expect("dial task")
+                    .unwrap_or_else(|e| panic!("the unserved dial: {e:#}"));
+                assert!(matches!(verdict, Verdict::Admitted), "{verdict:?}");
+                self.m.pinned_at_peer[q][b] = true;
+                let dev = self.dev.clone();
+                tokio::spawn(async move { dev.closed().await })
+            }
+        };
+        settle().await;
+        assert!(
+            !ending.is_finished(),
+            "the end by {by:?} returned while a handshake was held"
+        );
+        hold.release();
+        bounded("the end", ending)
+            .await
+            .expect("end task")
+            .unwrap_or_else(|e| panic!("the end by {by:?}: {e:#}"));
+        self.m.served.clear();
+        self.m.stopped = by == End::CloseAll;
+        self.port_free_when_unbound(&format!("the end by {by:?} beside a held handshake"));
+        settle().await;
+        if held.is_finished() {
+            let verdict = held.await.expect("held peer");
+            assert!(
+                !matches!(verdict, Ok(Verdict::Admitted)),
+                "the held peer was admitted beside the end by {by:?}"
+            );
+        } else {
+            // The closed endpoint never answers this handshake.
+            held.abort();
+        }
+        self.assert_untouched(p, a, &roster, &dev_vv, &peer_vv)
+            .await;
+        self.check().await;
+        self.start(a).await;
+    }
+
+    /// The task of a dial for a share that is not served panics; the end of
+    /// that dial closes the endpoint, and the panic reaches the log.
+    async fn unserved_dial_panics(&mut self) {
+        let (b, q) = (1, 1);
+        if !self.peer_admits(b, q) {
+            return;
+        }
+        self.count("UnservedDialPanics");
+        self.serve_nothing().await;
+        if self.m.stopped {
+            self.start(0).await;
+            self.drop_share(0).await;
+        }
+        let (log, _subscriber) = CapturedLog::install();
+        let planted = "planted panic in an unserved dial";
+        let dialed = bounded(
+            "a panicking unserved dial",
+            self.dev.dial(
+                &self.shares[b].id,
+                self.peers[q].addr(),
+                self.m.stored_port,
+                move |_conn: Connection| async move {
+                    if !planted.is_empty() {
+                        panic!("{planted}");
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .await;
+        dialed.expect_err("a dial whose task panicked is Ok");
+        self.m.close_panicked = true;
+        bounded("the close after the panicked dial", self.dev.closed())
+            .await
+            .expect_err("the close keeps the panic of the dial");
+        settle().await;
+        let log = log.take();
+        assert!(
+            log.lines().any(|l| l.contains(planted)),
+            "the panic of an unserved dial that closed the endpoint was lost: {log}"
+        );
     }
 }
 
@@ -2180,6 +2690,52 @@ fn fixed_sequences() -> Vec<Vec<Op>> {
             cap: Cap::ForeignProof,
         },
     ]);
+    for by in [End::CloseAll, End::LastDrop, End::LastUnservedDial] {
+        for inbound in [true, false] {
+            for panic in [false, true] {
+                seqs.push(vec![EndBesideHeldDrop {
+                    by,
+                    inbound,
+                    panic,
+                    cancel: false,
+                }]);
+            }
+        }
+    }
+    seqs.push(vec![Overlap(Pair::DropStartDropHeld(0))]);
+    for other_served in [false, true] {
+        seqs.push(vec![Overlap(Pair::DialStartDrop(0, other_served))]);
+    }
+    seqs.push(vec![Start(0), Start(1), own(0, 0), Drop(0), own(0, 0)]);
+    for by in [End::CloseAll, End::LastDrop, End::LastUnservedDial] {
+        seqs.push(vec![EndBesideHeldDrop {
+            by,
+            inbound: true,
+            panic: true,
+            cancel: true,
+        }]);
+    }
+    seqs.push(vec![UnservedDialPanics]);
+    for by in [End::CloseAll, End::LastDrop, End::LastUnservedDial] {
+        seqs.push(vec![EndBesideHeldHandshake { by }]);
+    }
+    seqs.push(vec![
+        UnservedDialPanics,
+        Dial { share: 0, peer: 0 },
+        UnservedDialPanics,
+        DialTimesOut(0),
+        UnservedDialPanics,
+        EndBesideHeldHandshake {
+            by: End::LastUnservedDial,
+        },
+    ]);
+    seqs.push(vec![
+        UnservedDialPanics,
+        DialNoHandshake {
+            share: 0,
+            by: StopBy::Caller,
+        },
+    ]);
     seqs
 }
 
@@ -2216,6 +2772,13 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         Just(Pair::CloseAllCloseAll),
         s.clone().prop_map(Pair::DropStartSame),
         (s.clone(), s.clone()).prop_map(|(a, b)| Pair::DialUnservedStart(a, b)),
+        s.clone().prop_map(Pair::DropStartDropHeld),
+        (s.clone(), any::<bool>()).prop_map(|(a, other)| Pair::DialStartDrop(a, other)),
+    ];
+    let end = prop_oneof![
+        Just(End::CloseAll),
+        Just(End::LastDrop),
+        Just(End::LastUnservedDial)
     ];
     prop_oneof![
         6 => s.clone().prop_map(Op::Start),
@@ -2241,12 +2804,27 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => (any::<bool>(), any::<bool>()).prop_map(|(by_close_all, dial)| Op::BeforeCloseThenBind { by_close_all, dial }),
         1 => Just(Op::GateHeld),
         1 => any::<bool>().prop_map(|dial| Op::CloseDuringBind { dial }),
+        1 => (end.clone(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(by, inbound, panic, cancel)| Op::EndBesideHeldDrop { by, inbound, panic, cancel }),
+        1 => end.prop_map(|by| Op::EndBesideHeldHandshake { by }),
+        1 => Just(Op::UnservedDialPanics),
     ]
 }
 
 fn is_dial_no_handshake(ops: &[Op]) -> bool {
     ops.iter()
         .any(|op| matches!(op, Op::DialNoHandshake { .. }))
+}
+
+fn is_stop_wait(ops: &[Op]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::EndBesideHeldDrop { .. }
+                | Op::EndBesideHeldHandshake { .. }
+                | Op::UnservedDialPanics
+                | Op::Overlap(Pair::DropStartDropHeld(_) | Pair::DialStartDrop(..))
+        )
+    })
 }
 
 /// Runs the fixed sequences that `pick` selects; `DEVICE_ENDPOINT_SEQ=<index>`
@@ -2294,13 +2872,94 @@ fn device_endpoint_dial_no_handshake() {
     run_fixed(is_dial_no_handshake);
 }
 
+/// A stop of the endpoint or a drop of a share returns only after every
+/// earlier work of that share or endpoint ended: the fixed sequences of the
+/// three ends beside a held drop, the second drop of a share and the dial
+/// from before the start.
+#[test]
+#[serial]
+fn device_endpoint_stop_waits_for_earlier_work() {
+    let Some(counts) = run_fixed(is_stop_wait) else {
+        return;
+    };
+    let counts = counts.lock().unwrap();
+    let mut required = vec![
+        "DropStartDropHeld".to_owned(),
+        "DialStartDrop/other_served=false".to_owned(),
+        "DialStartDrop/other_served=true".to_owned(),
+    ];
+    required.push("UnservedDialPanics".to_owned());
+    for by in ["CloseAll", "LastDrop", "LastUnservedDial"] {
+        for inbound in [true, false] {
+            for panic in [false, true] {
+                required.push(format!(
+                    "EndBesideHeldDrop/{by}/inbound={inbound}/panic={panic}/cancel=false"
+                ));
+            }
+        }
+        required.push(format!(
+            "EndBesideHeldDrop/{by}/inbound=true/panic=true/cancel=true"
+        ));
+        required.push(format!("EndBesideHeldHandshake/{by}"));
+    }
+    for required in required {
+        assert!(
+            counts.get(&required).copied().unwrap_or(0) > 0,
+            "draw {required} never ran"
+        );
+    }
+}
+
+/// A dial task that the runtime refuses at its shutdown is dropped where it
+/// spawns, under the device lock; that drop must not take the lock again.
+#[test]
+#[serial]
+fn a_dial_task_refused_at_shutdown_leaves_the_device_lock_free() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let dev = IrohAdvertiser::new();
+    let registered = dev.holds().arm(Hold::DialRegistered);
+    let dialing = dev.clone();
+    let peer = EndpointAddr::new(iroh::SecretKey::generate().public());
+    let _dial = rt.spawn(async move {
+        dialing
+            .dial("share-c2", peer, None, |_conn| async { Ok(()) })
+            .await
+    });
+    rt.block_on(bounded("the dial registers", registered.reached()));
+    let handle = rt.handle().clone();
+    rt.shutdown_background();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while !handle.spawn(std::future::pending::<()>()).is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.send(()).expect("the test waits");
+    });
+    rx.recv_timeout(BOUND)
+        .unwrap_or_else(|e| panic!("the runtime never refused a task: {e}"));
+    registered.release();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(futures::executor::block_on(dev.is_active("share-c2")))
+            .expect("the test waits");
+    });
+    let active = rx
+        .recv_timeout(BOUND)
+        .unwrap_or_else(|e| panic!("the device lock stays taken after a refused dial task: {e}"));
+    assert!(!active, "a share that never started is served");
+}
+
 /// One device endpoint serves every share, admits exactly the peers each
 /// share's roster admits, and stops every connection, task and dial of a
 /// share before its drop returns: the fixed sequences, one per required draw.
 #[test]
 #[serial]
 fn device_endpoint_fixed_sequences() {
-    let Some(counts) = run_fixed(|ops| !is_dial_no_handshake(ops)) else {
+    let Some(counts) = run_fixed(|ops| !is_dial_no_handshake(ops) && !is_stop_wait(ops)) else {
         return;
     };
     let counts = counts.lock().unwrap();
@@ -2439,4 +3098,123 @@ proptest! {
             .and_then(|rest| std::str::from_utf8(rest).ok());
         prop_assert_eq!(routed, expected);
     }
+}
+
+/// Runs `work` on a fresh rig, on a stack that holds two binds.
+fn on_a_rig<Fut: Future<Output = ()>>(work: impl FnOnce(Rig) -> Fut + Send) {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(s, || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(async { work(Rig::new(Arc::default()).await.expect("rig")).await });
+                rt.shutdown_timeout(Duration::from_secs(1));
+            })
+            .expect("spawn the case thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+}
+
+/// True when `stop` ended although an import that it must wait for is held.
+async fn returned_early(stop: &mut tokio::task::JoinHandle<Result<()>>) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), stop)
+        .await
+        .is_ok()
+}
+
+/// Every import of a dial that began before its share was served, with and
+/// without another served share: the drop of the share waits for it.
+#[test]
+#[serial]
+fn a_drop_waits_for_a_dial_begun_before_the_start() {
+    let early: Vec<bool> = [true, false]
+        .into_iter()
+        .filter(|&other_served| {
+            let mut early = false;
+            on_a_rig(|mut rig| {
+                let early = &mut early;
+                async move {
+                    if other_served {
+                        rig.start(1).await;
+                    }
+                    let import = arm_import(&rig.shares[0].doc);
+                    let k = rig.fresh_key("peer");
+                    edit(&rig.peers[0].docs[0], &k);
+                    let dial = tokio::spawn(rig.dev_dial(0, rig.peers[0].addr()));
+                    bounded("import hold", import.reached()).await;
+                    bounded("start", rig.start_raw(0, None))
+                        .await
+                        .expect("start");
+                    let (dev, id) = (rig.dev.clone(), rig.shares[0].id.clone());
+                    let mut dropping = tokio::spawn(async move { dev.drop_share(&id).await });
+                    *early = returned_early(&mut dropping).await;
+                    import.release();
+                    bounded("dial", dial).await.expect("dial task").ok();
+                }
+            });
+            early
+        })
+        .collect();
+    assert!(
+        early.is_empty(),
+        "the drop returned while a dial of the share was in its import, other share served: {early:?}"
+    );
+}
+
+/// Every stop (`close_all`, the last drop) beside another share that still
+/// drops, its import inbound or outbound: the stop waits for that import.
+#[test]
+#[serial]
+fn a_stop_waits_for_a_share_that_still_drops() {
+    let early: Vec<(bool, bool)> = [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .filter(|&(by_close_all, inbound)| {
+            let mut early = false;
+            on_a_rig(|mut rig| {
+                let early = &mut early;
+                async move {
+                    rig.start(0).await;
+                    rig.start(1).await;
+                    let import = arm_import(&rig.shares[0].doc);
+                    let k = rig.fresh_key("peer");
+                    edit(&rig.peers[0].docs[0], &k);
+                    let held = if inbound {
+                        tokio::spawn(rig.peer_dial(0, 0, Cap::Own))
+                    } else {
+                        tokio::spawn(rig.dev_dial(0, rig.peers[0].addr()))
+                    };
+                    bounded("import hold", import.reached()).await;
+                    let waiting = rig.dev.holds().arm(Hold::DropWaiting);
+                    let (dev, id) = (rig.dev.clone(), rig.shares[0].id.clone());
+                    let dropping = tokio::spawn(async move { dev.drop_share(&id).await });
+                    bounded("the first drop waits", waiting.reached()).await;
+                    waiting.release();
+                    let (dev, id) = (rig.dev.clone(), rig.shares[1].id.clone());
+                    let mut stopping = tokio::spawn(async move {
+                        if by_close_all {
+                            dev.close_all().await
+                        } else {
+                            dev.drop_share(&id).await
+                        }
+                    });
+                    *early = returned_early(&mut stopping).await;
+                    import.release();
+                    bounded("first drop", dropping)
+                        .await
+                        .expect("drop task")
+                        .expect("first drop");
+                    held.abort();
+                }
+            });
+            early
+        })
+        .collect();
+    assert!(
+        early.is_empty(),
+        "the stop returned while a dropping share was in its import, (by close_all, inbound): {early:?}"
+    );
 }

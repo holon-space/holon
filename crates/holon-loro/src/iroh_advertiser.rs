@@ -161,11 +161,12 @@ struct Bound {
     endpoint: Endpoint,
     accept: JoinHandle<()>,
     handshakes: JoinSet<()>,
-    shares: HashMap<String, ServedShare>,
-    /// Running dials for shares that are not served.
-    unserved: usize,
-    unserved_tasks: JoinSet<()>,
-    unserved_dials: Vec<Arc<DialCtl>>,
+    /// The ALPN of a connection picks one of these.
+    shares: HashMap<String, Serve>,
+    /// The running work of each share id, served or not.
+    work: HashMap<String, Work>,
+    /// Drops that still wait for the work they took out of `work`.
+    draining: Vec<Drain>,
     failures: Vec<String>,
 }
 
@@ -179,8 +180,19 @@ impl Bound {
         );
     }
 
+    /// No share is served and no dial runs.
     fn idle(&self) -> bool {
-        self.shares.is_empty() && self.unserved == 0
+        self.shares.is_empty()
+            && self
+                .work
+                .values()
+                .all(|w| w.dials.iter().all(|d| d.ended()))
+    }
+
+    fn work(&mut self, id: &str) -> &mut Work {
+        let work = self.work.entry(id.to_owned()).or_default();
+        work.reap();
+        work
     }
 }
 
@@ -194,8 +206,8 @@ struct Serve {
     degraded_bus: Option<Arc<ConditionBus>>,
 }
 
-struct ServedShare {
-    serve: Serve,
+#[derive(Default)]
+struct Work {
     /// Weak, so that a connection closes when its task ends.
     conns: Vec<WeakConnectionHandle>,
     dials: Vec<Arc<DialCtl>>,
@@ -203,7 +215,15 @@ struct ServedShare {
     failures: Vec<String>,
 }
 
-impl ServedShare {
+/// A drop of share `id` that still waits for its work; `done` turns true at
+/// its end.
+#[derive(Clone)]
+struct Drain {
+    id: String,
+    done: watch::Receiver<bool>,
+}
+
+impl Work {
     fn reap(&mut self) {
         reap(&mut self.tasks, &mut self.failures);
         self.conns
@@ -351,15 +371,17 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Counts one running dial for a share that is not served; the last one to
-/// end closes an endpoint that serves nothing.
-struct UnservedDial {
+/// Ends one dial, also when its task unwinds. The end of the last dial
+/// closes an endpoint that serves nothing.
+struct DialEnd {
     inner: Weak<Inner>,
     life: u64,
+    ctl: Arc<DialCtl>,
 }
 
-impl Drop for UnservedDial {
+impl Drop for DialEnd {
     fn drop(&mut self) {
+        self.ctl.finish();
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
@@ -367,14 +389,7 @@ impl Drop for UnservedDial {
         let Phase::Bound(bound) = &mut device.phase else {
             return;
         };
-        if bound.life != self.life {
-            return;
-        }
-        bound.unserved = bound
-            .unserved
-            .checked_sub(1)
-            .expect("an unserved dial ends once");
-        if !bound.idle() {
+        if bound.life != self.life || !bound.idle() {
             return;
         }
         let (signal, closed) = CloseSignal::new();
@@ -384,7 +399,14 @@ impl Drop for UnservedDial {
         };
         drop(device);
         let closer = inner.clone();
-        tokio::spawn(async move { closer.close_bound(*bound, signal).await });
+        let closed = signal.0.subscribe();
+        tokio::spawn(async move {
+            closer.close_bound(*bound, signal).await;
+            // No caller waits for this close.
+            if let Err(e) = wait_closed(closed).await {
+                warn!("[advertiser] the close after the last dial failed: {e:#}");
+            }
+        });
     }
 }
 
@@ -403,15 +425,50 @@ impl std::fmt::Display for Binder {
     }
 }
 
+/// The result of `owned` work on its way to the caller; an error that no
+/// caller takes goes to the log, but not the stop that a cancel asks for.
+struct Unread<T> {
+    what: String,
+    result: Option<Result<T>>,
+}
+
+impl<T> Drop for Unread<T> {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = &self.result
+            && e.downcast_ref::<DialStopped>().is_none()
+        {
+            warn!(
+                "[advertiser] {} of a cancelled caller failed: {e:#}",
+                self.what
+            );
+        }
+    }
+}
+
 /// The work runs in a task the runtime owns, so a cancelled caller leaves
-/// it to end on its own.
+/// it to end on its own. `what` names the work and its share in each error.
 async fn owned<T: Send + 'static>(
-    what: &str,
+    what: String,
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    tokio::spawn(work)
-        .await
-        .map_err(|e| anyhow!("{what} task failed: {e}"))?
+    let task = tokio::spawn(work);
+    let (tx, rx) = oneshot::channel();
+    let name = what.clone();
+    tokio::spawn(async move {
+        let result = task
+            .await
+            .map_err(|e| anyhow!("{what} task failed: {e}"))
+            .and_then(|r| r);
+        drop(tx.send(Unread {
+            what,
+            result: Some(result),
+        }));
+    });
+    rx.await
+        .map_err(|_| anyhow!("the {name} task ended without a result"))?
+        .result
+        .take()
+        .expect("only the caller takes the result")
 }
 
 impl IrohAdvertiser {
@@ -510,7 +567,7 @@ impl IrohAdvertiser {
     /// snapshot the pinned-peer set into the signed sidecar.
     pub async fn roster_for(&self, shared_tree_id: &str) -> Option<SharedRoster> {
         match &self.inner.device().phase {
-            Phase::Bound(bound) => match &bound.shares.get(shared_tree_id)?.serve.admission {
+            Phase::Bound(bound) => match &bound.shares.get(shared_tree_id)?.admission {
                 ShareAdmission::Enrolled { roster, .. } => Some(roster.clone()),
                 #[cfg(test)]
                 ShareAdmission::Ungated { .. } => None,
@@ -557,23 +614,14 @@ impl IrohAdvertiser {
             degraded_bus: self.inner.degraded_bus.clone(),
         };
         let inner = self.inner.clone();
-        owned("start share", async move {
+        owned(format!("start share {}", serve.id), async move {
             inner
                 .with_bound(Binder::Start, preferred_port, move |bound| {
                     let id = serve.id.clone();
                     if bound.shares.contains_key(&id) {
                         return Err(anyhow!("share {id} is already being advertised"));
                     }
-                    bound.shares.insert(
-                        id,
-                        ServedShare {
-                            serve,
-                            conns: Vec::new(),
-                            dials: Vec::new(),
-                            tasks: JoinSet::new(),
-                            failures: Vec::new(),
-                        },
-                    );
+                    bound.shares.insert(id, serve);
                     bound.offer_alpns();
                     Ok(bound.endpoint.addr())
                 })
@@ -582,21 +630,29 @@ impl IrohAdvertiser {
         .await
     }
 
-    /// Stop serving one share. When it returns, no connection of the share is
-    /// open and none of its tasks runs. The endpoint closes if it then serves
-    /// nothing and no dial for an unserved share runs. A panic of a task of
-    /// the share is returned as an error.
+    /// Stop serving one share. When it returns, no work of the share that
+    /// began before runs: no connection, no dial (also one begun before the
+    /// start) and no task of an earlier drop of it. The endpoint closes if it
+    /// then serves nothing and no dial runs. A panic of a task of the share is
+    /// returned as an error.
     pub async fn drop_share(&self, shared_tree_id: &str) -> Result<()> {
         let inner = self.inner.clone();
         let id = shared_tree_id.to_owned();
-        owned("drop share", async move { inner.drop_share(&id).await }).await
+        owned(format!("drop share {id}"), async move {
+            inner.drop_share(&id).await
+        })
+        .await
     }
 
     /// Stop the device endpoint: every share, connection and dial ends, and
     /// dials fail until a share starts again. Used on shutdown.
     pub async fn close_all(&self) -> Result<()> {
         let inner = self.inner.clone();
-        owned("close all", async move { inner.close_all().await }).await
+        owned(
+            "close all".to_owned(),
+            async move { inner.close_all().await },
+        )
+        .await
     }
 
     pub async fn is_active(&self, shared_tree_id: &str) -> bool {
@@ -645,42 +701,35 @@ impl IrohAdvertiser {
         let _stop = StopOnDrop(ctl.clone());
         let inner = self.inner.clone();
         let id = shared_tree_id.to_owned();
-        owned("dial", async move {
+        owned(format!("dial share {id}"), async move {
             let weak = Arc::downgrade(&inner);
             let result = inner
                 .with_bound(Binder::Dial, preferred_port, move |bound| {
                     let (tx, rx) = oneshot::channel();
                     let alpn = make_alpn(ALPN_PREFIX, &id);
                     let dial = run_dial(bound.endpoint.clone(), peer, alpn, ctl.clone(), run);
-                    let deliver = |result: Result<T>| {
+                    let life = bound.life;
+                    let work = bound.work(&id);
+                    work.dials.push(ctl.clone());
+                    #[cfg(test)]
+                    if let Some(inner) = weak.upgrade() {
+                        inner.holds.at_blocking(holds::Hold::DialRegistered);
+                    }
+                    work.tasks.spawn(async move {
+                        // Made in the task: a task that the runtime refuses at
+                        // its shutdown drops under the device lock.
+                        let end = DialEnd {
+                            inner: weak,
+                            life,
+                            ctl,
+                        };
+                        let result = dial.await;
+                        // Ended before the caller sees the result.
+                        drop(end);
                         if let Err(Err(e)) = tx.send(result) {
                             warn!("[advertiser] dial of a cancelled caller failed: {e:#}");
                         }
-                    };
-                    match bound.shares.get_mut(&id) {
-                        Some(share) => {
-                            share.reap();
-                            share.dials.push(ctl);
-                            share.tasks.spawn(async move { deliver(dial.await) });
-                        }
-                        None => {
-                            reap(&mut bound.unserved_tasks, &mut bound.failures);
-                            bound.unserved_dials.retain(|d| !d.ended());
-                            bound.unserved += 1;
-                            bound.unserved_dials.push(ctl);
-                            let counted = UnservedDial {
-                                inner: weak,
-                                life: bound.life,
-                            };
-                            // The count is down before the caller sees the
-                            // result.
-                            bound.unserved_tasks.spawn(async move {
-                                let result = dial.await;
-                                drop(counted);
-                                deliver(result);
-                            });
-                        }
-                    }
+                    });
                     Ok(rx)
                 })
                 .await?;
@@ -709,24 +758,19 @@ where
     F: FnOnce(Connection) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let result = async {
-        let mut stop = ctl.0.subscribe();
-        let conn = tokio::select! {
-            biased;
-            _ = async { stop.wait_for(|p| matches!(p, DialPhase::Ended)).await.map(|_| ()) } => {
-                return Err(DialStopped.into());
-            }
-            conn = endpoint.connect(peer, &alpn) => conn.context("connect to peer")?,
-        };
-        if !ctl.connected(&conn) {
-            conn.close(SHARE_STOPPED_CODE.into(), b"dial stopped");
+    let mut stop = ctl.0.subscribe();
+    let conn = tokio::select! {
+        biased;
+        _ = async { stop.wait_for(|p| matches!(p, DialPhase::Ended)).await.map(|_| ()) } => {
             return Err(DialStopped.into());
         }
-        run(conn).await
+        conn = endpoint.connect(peer, &alpn) => conn.context("connect to peer")?,
+    };
+    if !ctl.connected(&conn) {
+        conn.close(SHARE_STOPPED_CODE.into(), b"dial stopped");
+        return Err(DialStopped.into());
     }
-    .await;
-    ctl.finish();
-    result
+    run(conn).await
 }
 
 impl Inner {
@@ -810,9 +854,8 @@ impl Inner {
                     accept,
                     handshakes: JoinSet::new(),
                     shares: HashMap::new(),
-                    unserved: 0,
-                    unserved_tasks: JoinSet::new(),
-                    unserved_dials: Vec::new(),
+                    work: HashMap::new(),
+                    draining: Vec::new(),
                     failures: Vec::new(),
                 });
                 let registered = register(&mut bound)
@@ -828,33 +871,49 @@ impl Inner {
     }
 
     async fn drop_share(self: &Arc<Self>, shared_tree_id: &str) -> Result<()> {
-        let (share, closing) = {
+        let (work, earlier, closing, done) = {
             let mut device = self.device();
             let Phase::Bound(bound) = &mut device.phase else {
                 anyhow::bail!("no active share {shared_tree_id}");
             };
-            let share = bound
+            bound
                 .shares
                 .remove(shared_tree_id)
                 .ok_or_else(|| anyhow!("no active share {shared_tree_id}"))?;
             bound.offer_alpns();
-            share.stop();
-            let closing = if bound.idle() {
+            let work = bound.work.remove(shared_tree_id).unwrap_or_default();
+            work.stop();
+            bound.draining.retain(|d| !*d.done.borrow());
+            let earlier: Vec<Drain> = bound
+                .draining
+                .iter()
+                .filter(|d| d.id == shared_tree_id)
+                .cloned()
+                .collect();
+            if bound.idle() {
                 let (signal, closed) = CloseSignal::new();
                 let Phase::Bound(bound) =
                     std::mem::replace(&mut device.phase, Phase::Unbound(closed))
                 else {
                     unreachable!("matched Bound above")
                 };
-                Some((bound, signal))
+                (work, earlier, Some((bound, signal)), None)
             } else {
-                None
-            };
-            (share, closing)
+                let (done, rx) = watch::channel(false);
+                bound.draining.push(Drain {
+                    id: shared_tree_id.to_owned(),
+                    done: rx,
+                });
+                (work, earlier, None, Some(done))
+            }
         };
         #[cfg(test)]
         self.holds.at(holds::Hold::DropWaiting).await;
-        let mut failures = share.join().await;
+        let mut failures = work.join().await;
+        failures.extend(self.drained(earlier).await);
+        if let Some(done) = done {
+            done.send_replace(true);
+        }
         if let Some((bound, signal)) = closing {
             let closed = signal.0.subscribe();
             self.close_bound(*bound, signal).await;
@@ -896,12 +955,26 @@ impl Inner {
         wait_closed(closed).await
     }
 
-    async fn close_bound(&self, mut bound: Bound, signal: CloseSignal) {
-        for share in bound.shares.values() {
-            share.stop();
+    /// Waits for each drop in `drains`; the drop itself returns the panics of
+    /// its tasks.
+    async fn drained(&self, drains: Vec<Drain>) -> Vec<String> {
+        let mut failures = Vec::new();
+        for mut drain in drains {
+            #[cfg(test)]
+            self.holds.at(holds::Hold::AwaitDrop).await;
+            if drain.done.wait_for(|done| *done).await.is_err() {
+                failures.push(format!(
+                    "the drop of share {} ended before its tasks ended",
+                    drain.id
+                ));
+            }
         }
-        for dial in &bound.unserved_dials {
-            dial.stop();
+        failures
+    }
+
+    async fn close_bound(&self, mut bound: Bound, signal: CloseSignal) {
+        for work in bound.work.values() {
+            work.stop();
         }
         #[cfg(test)]
         self.holds.at(holds::Hold::BeforeClose).await;
@@ -911,12 +984,10 @@ impl Inner {
         while let Some(r) = bound.handshakes.join_next().await {
             record(r, &mut failures);
         }
-        while let Some(r) = bound.unserved_tasks.join_next().await {
-            record(r, &mut failures);
+        for (_, work) in bound.work.drain() {
+            failures.extend(work.join().await);
         }
-        for (_, share) in bound.shares.drain() {
-            failures.extend(share.join().await);
-        }
+        failures.extend(self.drained(std::mem::take(&mut bound.draining)).await);
         release(bound.endpoint);
         signal.set(failures_result(failures));
     }
@@ -1004,17 +1075,19 @@ async fn handshake(inner: Weak<Inner>, incoming: iroh::endpoint::Incoming, life:
         return;
     };
     let mut device = inner.device();
-    let share = match &mut device.phase {
-        Phase::Bound(bound) if bound.life == life => {
-            share_id_of_alpn(conn.alpn()).and_then(|id| bound.shares.get_mut(id))
-        }
+    let bound = match &mut device.phase {
+        Phase::Bound(bound) if bound.life == life => Some(bound),
         _ => None,
     };
-    match share {
-        Some(share) => {
-            share.reap();
-            share.conns.push(conn.weak_handle());
-            share.tasks.spawn(serve(conn, share.serve.clone()));
+    let served = bound.and_then(|bound| {
+        let id = share_id_of_alpn(conn.alpn())?;
+        let share = bound.shares.get(id)?.clone();
+        Some((bound.work(id), share))
+    });
+    match served {
+        Some((work, share)) => {
+            work.conns.push(conn.weak_handle());
+            work.tasks.spawn(serve(conn, share));
         }
         None => {
             warn!(
@@ -1131,6 +1204,9 @@ pub(crate) mod holds {
         BoundNotInstalled,
         BeforeClose,
         DropWaiting,
+        AwaitDrop,
+        /// Blocks the thread under the device lock, before a dial task spawns.
+        DialRegistered,
     }
 
     pub(crate) struct HoldPoint {
@@ -1188,6 +1264,13 @@ pub(crate) mod holds {
                 point.pass().await;
             }
         }
+
+        pub(crate) fn at_blocking(&self, hold: Hold) {
+            let point = self.armed.lock().unwrap().remove(&hold);
+            if let Some(point) = point {
+                futures::executor::block_on(point.pass());
+            }
+        }
     }
 
     /// Imports into an armed doc stop before the import, once.
@@ -1227,6 +1310,98 @@ mod tests {
     use crate::iroh_sync_adapter::sync_doc_initiate;
     use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
     use crate::loro_backend::TREE_NAME;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Succeeds,
+        Fails,
+        Stopped,
+        Panics,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CallerLeaves {
+        BeforeTheResult,
+        WithTheResultUnread,
+        Never,
+    }
+
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// An error of [`owned`] work is seen exactly once: by its caller, or in
+    /// one log line that names the work when the caller goes away first. Only
+    /// `DialStopped`, which such a caller asked for, is never logged. The loop
+    /// covers the whole input space, so nothing is drawn at random.
+    #[tokio::test]
+    async fn an_error_of_owned_work_is_seen_exactly_once() {
+        use CallerLeaves::*;
+        use Outcome::*;
+        for outcome in [Succeeds, Fails, Stopped, Panics] {
+            for leaves in [BeforeTheResult, WithTheResultUnread, Never] {
+                let (log, _subscriber) = crate::device_endpoint_pbt::CapturedLog::install();
+                let (go, gate) = oneshot::channel::<()>();
+                let mut call = Box::pin(owned("drop share s-7".to_owned(), async move {
+                    gate.await.expect("the test opens the gate");
+                    match outcome {
+                        Succeeds => Ok(()),
+                        Fails => Err(anyhow!("planted")),
+                        Stopped => Err(DialStopped.into()),
+                        Panics => panic!("planted"),
+                    }
+                }));
+                let woken = Arc::new(Woken::default());
+                let waker = std::task::Waker::from(woken.clone());
+                let mut cx = std::task::Context::from_waker(&waker);
+                assert!(call.as_mut().poll(&mut cx).is_pending());
+                let mut call = Some(call);
+                if let BeforeTheResult = leaves {
+                    call = None;
+                }
+                go.send(()).expect("the work waits at the gate");
+                for _ in 0..32 {
+                    tokio::task::yield_now().await;
+                }
+                if call.is_some() {
+                    assert!(
+                        woken.0.load(std::sync::atomic::Ordering::SeqCst),
+                        "the result is not in the channel: {outcome:?}, caller leaves {leaves:?}"
+                    );
+                }
+                let returned = match leaves {
+                    Never => call.take().expect("the caller stays").await.err(),
+                    BeforeTheResult | WithTheResultUnread => None,
+                };
+                drop(call);
+                let log = log.take();
+                let logged = log
+                    .lines()
+                    .filter(|l| l.contains("drop share s-7") && l.contains("planted"))
+                    .count();
+                let returned = usize::from(returned.is_some_and(|e| match outcome {
+                    Stopped => e.downcast_ref::<DialStopped>().is_some(),
+                    _ => format!("{e:#}").contains("planted"),
+                }));
+                let failed = usize::from(!matches!(outcome, Succeeds));
+                let to_log = usize::from(matches!(outcome, Fails | Panics));
+                assert_eq!(
+                    (returned, logged, log.lines().count()),
+                    match leaves {
+                        Never => (failed, 0, 0),
+                        _ => (0, to_log, to_log),
+                    },
+                    "an error of owned work is not seen exactly once (returned, logged, lines): \
+                     {outcome:?}, caller leaves {leaves:?}: {log}"
+                );
+            }
+        }
+    }
 
     /// Enrolled dial granting the peer a full writer — what every enrollment
     /// test here is about, so the capability argument stays out of the way of

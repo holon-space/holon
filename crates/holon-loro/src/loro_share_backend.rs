@@ -1654,13 +1654,6 @@ impl LoroShareBackend {
         })
     }
 
-    /// Start advertising with a restart-stable UDP port.
-    ///
-    /// Loads the port sidecar (if any), binds the advertiser to it, and
-    /// persists the actually-bound port for the next restart. Keeping
-    /// the port stable is what keeps the addrs peers persisted for us
-    /// dialable across our restarts — relay and discovery are disabled,
-    /// so a changed port partitions us until WE dial THEM first.
     /// Build the acceptor roster for a share whose capability this device has
     /// just minted (author) or just received in a ticket (recipient), and
     /// write the signed sidecar a later restart rebuilds it from.
@@ -1801,6 +1794,10 @@ impl LoroShareBackend {
         Ok(was_enrolled)
     }
 
+    /// Serve the share from the device endpoint. A start that binds the
+    /// endpoint asks for the stored device port, and the bound port is
+    /// stored: the addresses that peers keep for us stay dialable after a
+    /// restart.
     async fn start_advertising_stable(
         &self,
         identity: &ShareIdentity,
@@ -10893,33 +10890,6 @@ mod tests {
         save_fails: bool,
     }
 
-    /// The WARN lines of the current thread, for the oracles on the port warns.
-    #[derive(Clone, Default)]
-    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
-        type Writer = CapturedLog;
-        fn make_writer(&'a self) -> CapturedLog {
-            self.clone()
-        }
-    }
-
-    impl CapturedLog {
-        fn take(&self) -> String {
-            String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
-        }
-    }
-
     fn ipv4_ports(
         backend: &LoroShareBackend,
     ) -> std::result::Result<std::collections::BTreeSet<u16>, String> {
@@ -10961,14 +10931,7 @@ mod tests {
     /// the share. Runs on a current-thread runtime, so the thread's log
     /// subscriber sees every warn of the backend.
     fn device_port_case(lives: &[PortLife]) -> std::result::Result<Vec<&'static str>, String> {
-        let log = CapturedLog::default();
-        let _subscriber = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        );
+        let (log, _subscriber) = crate::device_endpoint_pbt::CapturedLog::install();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
