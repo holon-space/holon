@@ -9,7 +9,6 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,17 +58,13 @@ pub const SUBJECT_PARAM_KEYS: [&str; 2] = ["id", "parent_id"];
 /// Observers can filter by entity_name or use "*" to observe all operations.
 #[derive(Default)]
 pub struct OperationDispatcher {
-    providers: Vec<Arc<dyn OperationProvider>>,
-    /// Write authorities registered AFTER composition, when a type is declared
-    /// at runtime (`crate::core::type_declaration::declare_type`). A declared
-    /// type's writes route here exactly as a wired entity's route to
-    /// `providers`; the two lists differ only in when they were filled.
-    declared_providers: std::sync::RwLock<Vec<Arc<dyn OperationProvider>>>,
-    /// Every provider's descriptors, collected when a provider is added:
-    /// admission reads them for each op it orders, and the profile resolver
-    /// follows it so rendered rows offer what dispatch accepts. A provider's
-    /// `operations()` is fixed once it is registered.
-    op_catalog: futures_signals::signal::Mutable<Arc<Vec<OperationDescriptor>>>,
+    providers: Vec<RegisteredProvider>,
+    /// A composed list with a wrong entity reference refuses every later
+    /// registration.
+    composed_reference_error: bool,
+    registry: std::sync::RwLock<Registry>,
+    #[cfg(test)]
+    registration_hook: std::sync::OnceLock<RegistrationHook>,
     observers: Vec<Arc<dyn OperationObserver>>,
     sync_token_store: Option<Arc<dyn SyncTokenStore>>,
     view_rebuild: Option<ViewRebuild>,
@@ -96,6 +91,67 @@ pub struct OperationDispatcher {
     /// Which integration owns an entity's table, and how far it got. An
     /// integration entity has no provider until its integration connects.
     integration_attribution: holon_core::integration_attribution::IntegrationAttribution,
+}
+
+/// A provider and its list of operations. The list is read here and nowhere
+/// else, so all checks, the catalog and each dispatch see the same one.
+#[derive(Clone)]
+struct RegisteredProvider {
+    provider: Arc<dyn OperationProvider>,
+    ops: Arc<[OperationDescriptor]>,
+}
+
+impl RegisteredProvider {
+    fn new(provider: Arc<dyn OperationProvider>) -> Self {
+        let ops = provider.operations().into();
+        Self { provider, ops }
+    }
+}
+
+/// What a registration changes. It checks and changes all of it under one
+/// write lock, so two registrations cannot both become the writer of one
+/// operation. No lock is held while a provider runs.
+#[derive(Default)]
+struct Registry {
+    /// Write authorities registered AFTER composition, when a type is declared
+    /// at runtime (`crate::core::type_declaration::declare_type`) or an
+    /// integration connects. They route exactly as the composed `providers`;
+    /// the two lists differ only in when they were filled.
+    declared: Vec<RegisteredProvider>,
+    /// Who runs an operation: the first provider that has it, the composed ones
+    /// before the declared ones.
+    routes: HashMap<EntityName, HashMap<String, Arc<dyn OperationProvider>>>,
+    /// The lists of all providers in registration order: admission reads them
+    /// for each op it orders, and the profile resolver follows the signal so
+    /// rendered rows offer what dispatch accepts.
+    catalog: futures_signals::signal::Mutable<Arc<Vec<OperationDescriptor>>>,
+}
+
+impl Registry {
+    fn add_routes(&mut self, added: &RegisteredProvider) {
+        for op in added.ops.iter() {
+            self.routes
+                .entry(op.entity_name.clone())
+                .or_default()
+                .entry(op.name.clone())
+                .or_insert_with(|| added.provider.clone());
+        }
+    }
+
+    fn route(&self, entity: &EntityName, op_name: &str) -> Option<&Arc<dyn OperationProvider>> {
+        self.routes.get(entity)?.get(op_name)
+    }
+}
+
+#[cfg(test)]
+type RegistrationHook = Box<dyn Fn(RegistrationPoint) + Send + Sync>;
+
+/// Where a test can start another registration in the middle of one.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationPoint {
+    Checked,
+    CatalogNotSet,
 }
 
 /// What the shape gate (Model.md invariant 17) judges with: the registered
@@ -217,34 +273,42 @@ impl OperationDispatcher {
         providers: Vec<Arc<dyn OperationProvider>>,
         observers: Vec<Arc<dyn OperationObserver>>,
     ) -> Self {
-        let dispatcher = Self {
-            providers,
-            observers,
+        let providers: Vec<_> = providers.into_iter().map(RegisteredProvider::new).collect();
+        let catalog: Vec<_> = providers
+            .iter()
+            .flat_map(|p| p.ops.iter().cloned())
+            .collect();
+        let composed_reference_error = holon_api::validate_entity_references(&catalog).is_err();
+        let mut registry = Registry {
+            catalog: futures_signals::signal::Mutable::new(Arc::new(catalog)),
             ..Default::default()
         };
-        dispatcher.collect_op_catalog();
-        dispatcher
+        for provider in &providers {
+            registry.add_routes(provider);
+        }
+        Self {
+            providers,
+            composed_reference_error,
+            registry: std::sync::RwLock::new(registry),
+            observers,
+            ..Default::default()
+        }
     }
 
-    fn collect_op_catalog(&self) {
-        let catalog = self
-            .all_providers()
-            .iter()
-            .flat_map(|p| p.operations())
-            .collect();
-        self.op_catalog.set(Arc::new(catalog));
+    fn registry(&self) -> std::sync::RwLockReadGuard<'_, Registry> {
+        self.registry.read().expect("provider registry poisoned")
     }
 
     /// Every registered provider's descriptors.
     pub fn catalog(&self) -> Arc<Vec<OperationDescriptor>> {
-        self.op_catalog.get_cloned()
+        self.registry().catalog.get_cloned()
     }
 
     /// The operation catalog now and after every registration.
     pub fn catalog_signal(
         &self,
     ) -> impl futures_signals::signal::Signal<Item = Arc<Vec<OperationDescriptor>>> + use<> {
-        self.op_catalog.signal_cloned()
+        self.registry().catalog.signal_cloned()
     }
 
     pub fn set_sync_token_store(&mut self, store: Arc<dyn SyncTokenStore>) {
@@ -432,50 +496,26 @@ impl OperationDispatcher {
         // Canonicalized first: descriptors carry `EntityName`, whose `_`→`-`
         // fold means a raw `gen_1` compares unequal to the `gen-1` a provider
         // for that very type advertises.
-        let entity_name = EntityName::new(entity_name);
-        self.all_providers().iter().any(|provider| {
-            provider
-                .operations()
-                .iter()
-                .any(|op| op.entity_name == entity_name)
-        })
+        self.registry()
+            .routes
+            .contains_key(&EntityName::new(entity_name))
     }
 
     /// Get list of registered entity names
     pub fn registered_entities(&self) -> Vec<EntityName> {
-        let mut entity_names = HashSet::new();
-        for provider in &self.all_providers() {
-            for op in provider.operations() {
-                entity_names.insert(op.entity_name);
-            }
-        }
-        entity_names.into_iter().collect()
+        self.registry().routes.keys().cloned().collect()
     }
 
     /// Get the number of registered providers
     pub fn provider_count(&self) -> usize {
-        self.all_providers().len()
+        self.providers.len() + self.registry().declared.len()
     }
 
     /// Get a copy of all providers (for reconstructing dispatcher with
     /// additional providers)
     pub fn providers(&self) -> Vec<Arc<dyn OperationProvider>> {
-        self.all_providers()
-    }
-
-    /// Every provider routing decisions consult: the composed ones plus the
-    /// ones runtime type declarations added. Cloned out so no lock is held
-    /// across an `await`.
-    fn all_providers(&self) -> Vec<Arc<dyn OperationProvider>> {
-        let declared = self
-            .declared_providers
-            .read()
-            .expect("declared-provider registry poisoned");
-        self.providers
-            .iter()
-            .chain(declared.iter())
-            .cloned()
-            .collect()
+        let registered = self.snapshot(&self.registry()).providers;
+        registered.into_iter().map(|p| p.provider).collect()
     }
 
     /// The entities a dispatch of `op_name` on `entity_name` names: the values
@@ -489,7 +529,7 @@ impl OperationDispatcher {
         op_name: &str,
         param: impl Fn(&str) -> Option<&'p holon_api::Value>,
     ) -> Result<BTreeSet<holon_api::EntityUri>> {
-        let available_ops = self.op_catalog.get_cloned();
+        let available_ops = self.catalog();
         let advertised = available_ops
             .iter()
             .any(|op| op.entity_name == entity_name && op.name == op_name);
@@ -525,24 +565,42 @@ impl OperationDispatcher {
     /// a type is not a recoverable path, and the error says so rather than
     /// naming a teardown that would not help.
     pub fn register_provider(&self, provider: Arc<dyn OperationProvider>) -> Result<()> {
-        self.check_provider(provider.as_ref())?;
-        self.declared_providers
-            .write()
-            .expect("declared-provider registry poisoned")
-            .push(provider);
-        self.collect_op_catalog();
+        let added = RegisteredProvider::new(provider);
+        let mut registry = self.registry.write().expect("provider registry poisoned");
+        self.check_operations(&registry, &added.ops)?;
+        #[cfg(test)]
+        self.at_registration_point(RegistrationPoint::Checked);
+        registry.add_routes(&added);
+        registry.declared.push(added.clone());
+        #[cfg(test)]
+        self.at_registration_point(RegistrationPoint::CatalogNotSet);
+        Arc::make_mut(&mut *registry.catalog.lock_mut()).extend_from_slice(&added.ops);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn at_registration_point(&self, point: RegistrationPoint) {
+        if let Some(hook) = self.registration_hook.get() {
+            hook(point);
+        }
     }
 
     /// The refusals of [`Self::register_provider`], without registering.
     pub fn check_provider(&self, provider: &dyn OperationProvider) -> Result<()> {
-        let registered: HashSet<(EntityName, String)> = self
-            .operations()
-            .into_iter()
-            .map(|op| (op.entity_name, op.name))
-            .collect();
-        for op in provider.operations() {
-            if registered.contains(&(op.entity_name.clone(), op.name.clone())) {
+        let ops = provider.operations();
+        self.check_operations(&self.registry(), &ops)
+    }
+
+    fn check_operations(&self, registry: &Registry, ops: &[OperationDescriptor]) -> Result<()> {
+        let runs_as_broadcast = |op: &OperationDescriptor| {
+            op.entity_name.is_wildcard()
+                && self
+                    .offered_broadcasts(&self.snapshot(registry))
+                    .iter()
+                    .any(|offered| offered.op().as_str() == op.name)
+        };
+        for op in ops {
+            if registry.route(&op.entity_name, &op.name).is_some() || runs_as_broadcast(op) {
                 let entity = &op.entity_name;
                 let name = &op.name;
                 return Err(format!(
@@ -562,10 +620,13 @@ impl OperationDispatcher {
         // will parse. Check them where they arrive rather than at the first
         // dispatch: a `String`-typed entity reference, or two descriptors
         // disagreeing about one parameter, is a wiring error the caller can
-        // still fix.
-        let mut declared = self.operations();
-        declared.extend(provider.operations());
-        holon_api::validate_entity_references(&declared)?;
+        // still fix. The new pairs are not in the registry, so the new list is
+        // judged alone; only the error text needs all lists.
+        if self.composed_reference_error || holon_api::validate_entity_references(ops).is_err() {
+            let mut all = registry.catalog.get_cloned().to_vec();
+            all.extend_from_slice(ops);
+            holon_api::validate_entity_references(&all)?;
+        }
         Ok(())
     }
 
@@ -588,6 +649,7 @@ impl OperationDispatcher {
     /// a no-op when no `block` provider is registered at all (a read-only /
     /// nav-only backend never dispatches block writes).
     pub fn assert_content_write_capability(&self) -> Result<()> {
+        assert_one_advertiser(&self.catalog());
         // No block pipeline => nothing dispatches block writes => nothing to
         // guard. A read-only / nav-only backend never reaches the check.
         if !self.has_provider("block") {
@@ -610,23 +672,24 @@ impl OperationDispatcher {
 
         // Canonicalized: see `has_provider`.
         let entity = EntityName::new(entity);
-        let entity_ops: HashSet<String> = self
-            .operations()
+        let registry = self.registry();
+        let mut present: Vec<&str> = registry
+            .routes
+            .get(&entity)
             .into_iter()
-            .filter(|op| op.entity_name == entity)
-            .map(|op| op.name)
+            .flat_map(HashMap::keys)
+            .map(String::as_str)
             .collect();
 
         let missing: Vec<&str> = REQUIRED_WRITE_OPS
             .into_iter()
-            .filter(|op| !entity_ops.contains(*op))
+            .filter(|op| !present.contains(op))
             .collect();
 
         if missing.is_empty() {
             return Ok(());
         }
 
-        let mut present: Vec<&str> = entity_ops.iter().map(String::as_str).collect();
         present.sort_unstable();
 
         Err(format!(
@@ -655,10 +718,11 @@ impl OperationDispatcher {
         extra_ops: &[OperationDescriptor],
     ) -> Result<()> {
         let available_ops: Vec<_> = self
-            .all_providers()
+            .catalog()
             .iter()
-            .flat_map(|p| p.operations())
-            .chain(extra_ops.iter().cloned())
+            .chain(extra_ops)
+            .filter(|op| op.entity_name == *entity_name && op.name == op_name)
+            .cloned()
             .collect();
         Self::parse_entity_references(&available_ops, entity_name.as_str(), op_name, params)
     }
@@ -1325,16 +1389,14 @@ impl OperationDispatcher {
     /// is a declaration that can never be violated and never red. Refuse the
     /// registration instead of carrying the string.
     pub fn assert_declared_arcs_match_schema(&self, schemas: &dyn SchemaSource) -> Result<()> {
-        for provider in &self.all_providers() {
-            for op in provider.operations() {
-                op.arcs.validate_against(schemas).map_err(|e| {
-                    format!(
-                        "[OperationDispatcher] operation '{}' on entity '{}' declares an arc that \
-                         its entity's schema does not have: {e}",
-                        op.name, op.entity_name
-                    )
-                })?;
-            }
+        for op in self.catalog().iter() {
+            op.arcs.validate_against(schemas).map_err(|e| {
+                format!(
+                    "[OperationDispatcher] operation '{}' on entity '{}' declares an arc that its \
+                     entity's schema does not have: {e}",
+                    op.name, op.entity_name
+                )
+            })?;
         }
         Ok(())
     }
@@ -1359,18 +1421,15 @@ impl OperationDispatcher {
         offered
     }
 
-    /// One read of every provider's `operations()`, for a dispatch that must
-    /// decide, judge and run from the same answer.
-    fn snapshot_operations(&self) -> OperationSnapshot {
+    fn snapshot(&self, registry: &Registry) -> OperationSnapshot {
         OperationSnapshot {
             providers: self
-                .all_providers()
-                .into_iter()
-                .map(|provider| {
-                    let ops = provider.operations();
-                    (provider, ops)
-                })
+                .providers
+                .iter()
+                .chain(&registry.declared)
+                .cloned()
                 .collect(),
+            catalog: registry.catalog.get_cloned(),
         }
     }
 
@@ -1413,16 +1472,15 @@ impl OperationDispatcher {
         params: &'a StorageEntity,
         origin: &OpOrigin,
     ) -> Result<JudgedFanOut<'a>> {
-        let available_ops = snapshot.all_ops();
         let mut members = Vec::new();
         let mut refused = Vec::new();
-        for (provider, ops) in &snapshot.providers {
+        for RegisteredProvider { provider, ops } in &snapshot.providers {
             let Some(op) = ops.iter().find(|op| op.name == op_name).cloned() else {
                 continue;
             };
             match self
                 .judge_fan_out_member(
-                    &available_ops,
+                    &snapshot.catalog,
                     op.entity_name.as_str(),
                     op_name,
                     params,
@@ -1651,7 +1709,7 @@ impl OperationDispatcher {
             if entity_name.is_wildcard() {
                 let broadcast = BroadcastOp::parse(op_name)?;
                 broadcast.reject_subject_params(&params)?;
-                let snapshot = self.snapshot_operations();
+                let snapshot = self.snapshot(&self.registry());
                 let offered = self
                     .offered_broadcasts(&snapshot)
                     .into_iter()
@@ -1670,11 +1728,7 @@ impl OperationDispatcher {
                 }
             } else {
                 // Regular operation - route to specific provider
-                let available_ops: Vec<_> = self
-                    .all_providers()
-                    .iter()
-                    .flat_map(|p| p.operations())
-                    .collect();
+                let available_ops = self.catalog();
                 let entity_name_str = entity_name.as_str();
                 let matching_ops: Vec<_> = available_ops
                     .iter()
@@ -1914,14 +1968,9 @@ impl OperationDispatcher {
                 }
 
                 let provider = self
-                    .all_providers()
-                    .into_iter()
-                    .find(|provider| {
-                        provider
-                            .operations()
-                            .iter()
-                            .any(|op| op.entity_name == resolved_entity_name && op.name == op_name)
-                    })
+                    .registry()
+                    .route(&EntityName::new(resolved_entity_name), op_name)
+                    .cloned()
                     .ok_or_else(|| format!("No provider registered for entity: {}", entity_name))?;
 
                 if provider.user_gesture_only_ops().contains(&op_name) && !origin.is_user() {
@@ -2210,12 +2259,35 @@ fn entity_by_id_scheme(
         .then(|| scheme.to_string())
 }
 
+/// Debug and test builds: no two providers advertise the same (entity, op),
+/// except the structural block ops of [`STRUCTURAL_BLOCK_OP_DUP_ALLOWLIST`].
+/// The registry unions the lists WITHOUT dedup and the first registered
+/// provider wins, so a stray duplicate leaks a second identical slash-menu
+/// entry.
+fn assert_one_advertiser(ops: &[OperationDescriptor]) {
+    #[cfg(debug_assertions)]
+    {
+        let unexpected: Vec<String> = duplicate_operations(ops)
+            .into_iter()
+            .filter(|d| {
+                !STRUCTURAL_BLOCK_OP_DUP_ALLOWLIST.contains(&d.strip_prefix("block::").unwrap_or(d))
+            })
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "duplicate operation registrations (two providers advertise the same op — narrow the \
+             redundant provider, see holon_core::OperationSubset): {unexpected:?}"
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = ops;
+}
+
 /// Return the `entity::op` keys advertised more than once across `ops`.
 ///
-/// Pure helper for the fail-loud registry-uniqueness invariant in
-/// [`OperationDispatcher::operations`]. Empty result == the invariant holds.
-/// Keyed on `(entity_name, name)` so per-provider `sync` ops (each carries a
-/// distinct `"<provider>.sync"` entity_name) never false-positive.
+/// Pure helper for [`assert_one_advertiser`]. Empty result == the invariant
+/// holds. Keyed on `(entity_name, name)` so per-provider `sync` ops (each
+/// carries a distinct `"<provider>.sync"` entity_name) never false-positive.
 fn duplicate_operations(ops: &[OperationDescriptor]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut dups = Vec::new();
@@ -2262,27 +2334,16 @@ impl FanOut {
     }
 }
 
-/// Every provider paired with the operations it advertised in ONE read.
-///
-/// A broadcast is offered, judged and run from the same snapshot, so a
-/// provider whose `operations()` changes between reads cannot make an offered
-/// broadcast find nobody to run.
+/// The registry at one moment. A broadcast is offered, judged and run from the
+/// same snapshot, so it never runs a provider that registered meanwhile.
 struct OperationSnapshot {
-    providers: Vec<(Arc<dyn OperationProvider>, Vec<OperationDescriptor>)>,
+    providers: Vec<RegisteredProvider>,
+    catalog: Arc<Vec<OperationDescriptor>>,
 }
 
 impl OperationSnapshot {
-    fn all_ops(&self) -> Vec<OperationDescriptor> {
-        self.providers
-            .iter()
-            .flat_map(|(_, ops)| ops.iter().cloned())
-            .collect()
-    }
-
     fn advertises(&self, op_name: &str) -> bool {
-        self.providers
-            .iter()
-            .any(|(_, ops)| ops.iter().any(|op| op.name == op_name))
+        self.catalog.iter().any(|op| op.name == op_name)
     }
 }
 
@@ -2566,7 +2627,10 @@ impl OperationProvider for OperationDispatcher {
     /// own table, never the block store whose version a batch is measured
     /// against.
     fn batch_rollback(&self) -> Option<&dyn holon_core::batch_rollback::BatchRollback> {
-        let mut found = self.providers.iter().filter_map(|p| p.batch_rollback());
+        let mut found = self
+            .providers
+            .iter()
+            .filter_map(|p| p.provider.batch_rollback());
         let first = found.next();
         assert!(
             found.next().is_none(),
@@ -2581,8 +2645,8 @@ impl OperationProvider for OperationDispatcher {
     /// Aggregates operations from all providers and includes wildcard
     /// operations.
     fn operations(&self) -> Vec<OperationDescriptor> {
-        let snapshot = self.snapshot_operations();
-        let mut ops = snapshot.all_ops();
+        let snapshot = self.snapshot(&self.registry());
+        let mut ops = snapshot.catalog.to_vec();
 
         // The wildcard ops this container can run — the same decision the
         // wildcard arm reads, so the menu offers no broadcast that arm refuses
@@ -2593,38 +2657,7 @@ impl OperationProvider for OperationDispatcher {
                 .map(|offered| offered.op().descriptor()),
         );
 
-        // Registry-uniqueness invariant (fail-loud, debug/test builds): no two
-        // providers may advertise the same (entity, op) EXCEPT the known,
-        // pre-existing structural-block-op overlap. The registry unions
-        // provider `operations()` WITHOUT dedup and dispatch is
-        // first-registered-wins, so a stray duplicate leaks a second identical
-        // slash-menu entry (BugFunnel N1 — 12 block CRUD ops listed twice in
-        // SqlOnly). This fix removes the N1 CRUD duplicate at its source
-        // (holon_core::OperationSubset in holon-app turso_seams); the assertion
-        // guards against it regressing.
-        //
-        // The STRUCTURAL block ops (indent/outdent/split/join/move…) are ALSO
-        // double-advertised under Loro authority (SqlBlockOperations +
-        // LoroBlockOperations), a SEPARATE pre-existing dup surfaced by the
-        // keystone. Removing it is a structural-op authority/routing decision
-        // out of this fix's scope; it is explicitly tolerated here (named
-        // allowlist) so the guard stays loud for every OTHER duplicate.
-        #[cfg(debug_assertions)]
-        {
-            let unexpected: Vec<String> = duplicate_operations(&ops)
-                .into_iter()
-                .filter(|d| {
-                    !STRUCTURAL_BLOCK_OP_DUP_ALLOWLIST
-                        .contains(&d.strip_prefix("block::").unwrap_or(d))
-                })
-                .collect();
-            assert!(
-                unexpected.is_empty(),
-                "duplicate operation registrations (two providers advertise the same op — narrow \
-                 the redundant provider, see holon_core::OperationSubset): {unexpected:?}"
-            );
-        }
-
+        assert_one_advertiser(&ops);
         ops
     }
 
@@ -4053,79 +4086,6 @@ mod tests {
         }
     }
 
-    /// Advertises `sync` on the first `operations()` call after
-    /// [`Self::arm`] and on no other, so a dispatch that reads its operations
-    /// more than once sees the provider vanish.
-    struct FlappingProvider {
-        armed: std::sync::atomic::AtomicBool,
-        ran: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl FlappingProvider {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                armed: std::sync::atomic::AtomicBool::new(false),
-                ran: std::sync::Mutex::new(Vec::new()),
-            })
-        }
-
-        fn arm(&self) {
-            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        fn ran(&self) -> Vec<String> {
-            self.ran.lock().expect("no test panics holding it").clone()
-        }
-    }
-
-    #[async_trait]
-    impl OperationProvider for FlappingProvider {
-        fn operations(&self) -> Vec<OperationDescriptor> {
-            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                vec![create_test_operation("flap", "sync")]
-            } else {
-                Vec::new()
-            }
-        }
-
-        async fn execute_operation(
-            &self,
-            _: &EntityName,
-            op_name: &str,
-            _: StorageEntity,
-        ) -> Result<OperationResult> {
-            self.ran
-                .lock()
-                .expect("no test panics holding it")
-                .push(op_name.to_string());
-            Ok(OperationResult::irreversible(Vec::new()))
-        }
-    }
-
-    /// The broadcast the dispatcher offered is the broadcast it judges and
-    /// runs: a provider whose `operations()` changes between two reads inside
-    /// one dispatch must not turn an offered `sync` into an empty fan-out.
-    #[tokio::test]
-    async fn a_provider_that_stops_advertising_sync_mid_dispatch_is_still_run() {
-        for broadcast in ["sync", "full_sync"] {
-            let flap = FlappingProvider::new();
-            let dispatcher = OperationDispatcher::new(vec![flap.clone()]);
-            flap.arm();
-
-            dispatcher
-                .execute_operation(&EntityName::new("*"), broadcast, StorageEntity::new())
-                .await
-                .unwrap_or_else(|e| panic!("`*::{broadcast}` was offered, so it must run: {e}"));
-
-            assert_eq!(
-                flap.ran(),
-                vec!["sync".to_string()],
-                "`*::{broadcast}` is offered on the strength of one read of the provider's \
-                 operations, so that read decides who runs"
-            );
-        }
-    }
-
     /// Records whether the sync tokens were cleared — `full_sync`'s first
     /// effect, and so the proof that some of it ran.
     #[derive(Default)]
@@ -4384,6 +4344,7 @@ mod tests {
 
     /// The provider registry against a plain scan of the provider lists.
     mod registry {
+        use std::collections::HashSet;
         use std::sync::Mutex;
         use std::sync::OnceLock;
         use std::sync::Weak;
@@ -5207,29 +5168,112 @@ mod tests {
             });
         }
 
-        /// One registration stopped inside a read of its list, while another
-        /// one runs from start to end.
+        #[derive(Clone, Copy, Debug)]
+        enum Stop {
+            /// Inside this read of its list.
+            Read(usize),
+            At(RegistrationPoint),
+        }
+
+        /// One registration stopped on its way, while another one runs from
+        /// start to end, or as far as the registry lets it.
         #[derive(Clone, Debug)]
         struct HeldCase {
             composed: List,
             held: List,
             other: List,
-            at_read: usize,
+            stop: Stop,
         }
 
         fn register_past_a_held_one(case: &HeldCase) {
             let rig = Arc::new(Rig::default());
             let composed = Listed::new(0, &case.composed, &rig);
             let dispatcher = dispatcher_of(std::slice::from_ref(&composed), &rig);
+            let attempts = match case.stop {
+                Stop::Read(at_read) => stopped_in_a_read(case, at_read, &dispatcher, &rig),
+                Stop::At(point) => stopped_at_a_point(case, point, &dispatcher, &rig),
+            };
+            check_settled(&dispatcher, &composed, &attempts);
+        }
+
+        type Attempt = (Arc<Listed>, std::result::Result<(), String>);
+
+        fn stopped_at_a_point(
+            case: &HeldCase,
+            point: RegistrationPoint,
+            dispatcher: &Arc<OperationDispatcher>,
+            rig: &Arc<Rig>,
+        ) -> [Attempt; 2] {
+            let held = Listed::new(1, &case.held, rig);
+            let other = Listed::new(2, &case.other, rig);
+            let register = |dispatcher: &OperationDispatcher, provider: &Arc<Listed>| {
+                dispatcher
+                    .register_provider(provider.clone())
+                    .map_err(|e| e.to_string())
+            };
+            let (started, second) = mpsc::channel();
+            let pending = Arc::new(Mutex::new(Some((other.clone(), started))));
+            let at_the_point = pending.clone();
+            let registering = Arc::downgrade(dispatcher);
+            let hook = move |at| {
+                if at != point {
+                    return;
+                }
+                let Some((other, started)) = at_the_point.lock().expect("pending").take() else {
+                    return;
+                };
+                let dispatcher = registering.upgrade().expect("it registers a provider");
+                // The other registration can only end now if the lock is free.
+                let locked = dispatcher.registry.try_write().is_err();
+                let (done, ended) = mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    let outcome = register(&dispatcher, &other);
+                    let _ = done.send(());
+                    outcome
+                });
+                started.send(thread).expect("the test waits");
+                if !locked {
+                    ended
+                        .recv_timeout(LIMIT)
+                        .expect("the other registration ends");
+                }
+            };
+            assert!(dispatcher.registration_hook.set(Box::new(hook)).is_ok());
+
+            let first = register(dispatcher, &held);
+            // A refused registration never comes to the point. Then the second
+            // one must not start itself again there.
+            let not_started = pending.lock().expect("pending").take();
+            let second_outcome = match not_started {
+                None => second
+                    .recv()
+                    .expect("the point started it")
+                    .join()
+                    .expect("the second registration ends"),
+                Some(_) => register(dispatcher, &other),
+            };
+            assert!(
+                second.try_recv().is_err(),
+                "the second registration starts one time"
+            );
+            [(held, first), (other, second_outcome)]
+        }
+
+        fn stopped_in_a_read(
+            case: &HeldCase,
+            at_read: usize,
+            dispatcher: &Arc<OperationDispatcher>,
+            rig: &Arc<Rig>,
+        ) -> [Attempt; 2] {
             let (reached, reports) = mpsc::channel();
             let (go_on, go) = mpsc::channel();
             let hold = Hold {
-                at_read: case.at_read,
+                at_read,
                 reached: reached.clone(),
                 go_on: Mutex::new(go),
             };
-            let held = Listed::holding(1, &case.held, &rig, Some(hold));
-            let other = Listed::new(2, &case.other, &rig);
+            let held = Listed::holding(1, &case.held, rig, Some(hold));
+            let other = Listed::new(2, &case.other, rig);
 
             let register = |provider: Arc<Listed>, reached: mpsc::Sender<Reached>| {
                 let dispatcher = dispatcher.clone();
@@ -5244,7 +5288,7 @@ mod tests {
             };
             let first = register(held.clone(), reached);
             let at = reports.recv_timeout(LIMIT).expect("the first registration");
-            println!("  read {} of the held list: {at:?}", case.at_read);
+            println!("  read {at_read} of the held list: {at:?}");
             let (reached, ended) = mpsc::channel();
             let second = register(other.clone(), reached);
             ended.recv_timeout(LIMIT).expect(
@@ -5253,18 +5297,17 @@ mod tests {
             if at == Reached::Hold {
                 go_on.send(()).expect("the held call waits");
             }
-            let attempts = [
+            [
                 (held, first.join().expect("the first registration ends")),
                 (other, second.join().expect("the second registration ends")),
-            ];
-            check_settled(&dispatcher, &composed, &attempts);
+            ]
         }
 
         /// What holds after registrations that ran side by side.
         fn check_settled(
             dispatcher: &OperationDispatcher,
             composed: &Arc<Listed>,
-            attempts: &[(Arc<Listed>, std::result::Result<(), String>)],
+            attempts: &[Attempt],
         ) {
             let registered: Vec<Arc<Listed>> = dispatcher
                 .providers()
@@ -5321,25 +5364,37 @@ mod tests {
 
         #[test]
         fn a_registration_past_a_held_one_leaves_one_writer_and_the_whole_catalog() {
-            let held = |at_read, held, other| HeldCase {
-                composed: vec![],
-                held,
-                other,
-                at_read,
-            };
+            let points = [RegistrationPoint::Checked, RegistrationPoint::CatalogNotSet];
             let mut fixed = Vec::new();
-            for at_read in 1..=4 {
-                fixed.push(held(at_read, crud("ent_a"), crud("ent_a")));
-                fixed.push(held(at_read, crud("ent_a"), crud("ent_b")));
+            for stop in (1..=4).map(Stop::Read).chain(points.map(Stop::At)) {
+                for other in ["ent_a", "ent_b"] {
+                    fixed.push(HeldCase {
+                        composed: vec![],
+                        held: crud("ent_a"),
+                        other: crud(other),
+                        stop,
+                    });
+                }
             }
-            let drawn = (list(), list(), list(), 1..=4usize).prop_map(
-                |(composed, held, other, at_read)| HeldCase {
+            // The held registration is refused before the point, and nothing
+            // refuses an empty list.
+            fixed.extend(points.map(|point| HeldCase {
+                composed: crud("ent_a"),
+                held: crud("ent_a"),
+                other: vec![],
+                stop: Stop::At(point),
+            }));
+            let stop = prop_oneof![
+                1 => (1..=4usize).prop_map(Stop::Read),
+                2 => select(points.to_vec()).prop_map(Stop::At),
+            ];
+            let drawn =
+                (list(), list(), list(), stop).prop_map(|(composed, held, other, stop)| HeldCase {
                     composed,
                     held,
                     other,
-                    at_read,
-                },
-            );
+                    stop,
+                });
             for_all(fixed, drawn, 256, register_past_a_held_one);
         }
 

@@ -42,8 +42,8 @@ fn rules() -> Vec<RuleSource> {
     ]
 }
 
-/// The reports are a function of the declared sources, not of the order
-/// `all_providers()` happened to register them in.
+/// The reports are a function of the declared sources, not of the order in
+/// which the providers were registered.
 #[test]
 fn reports_do_not_depend_on_the_derivation_order() {
     let ops = block_catalog();

@@ -2028,7 +2028,7 @@ impl BackendEngine {
     ///
     /// Two sources, because the engine has two: the dispatcher's registered
     /// providers, plus the engine-synthetic `block` compounds, which are not
-    /// providers and so appear in neither `operations()` nor `all_providers()`.
+    /// providers and so do not appear in its `operations()`.
     ///
     /// Both sync fan-out layers are EXCLUDED. The wildcard `*::sync` /
     /// `*::full_sync` re-dispatch to each syncable provider, and each of those
