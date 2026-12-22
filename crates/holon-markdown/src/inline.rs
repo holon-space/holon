@@ -15,6 +15,7 @@ use holon_api::inline_mark::EntityRef;
 use holon_api::inline_mark::InlineMark;
 use holon_api::inline_mark::MarkSpan;
 
+use crate::build::FenceSearch;
 use crate::build::block_id;
 
 /// Result of scanning one block's inline text.
@@ -133,10 +134,10 @@ const EMPHASIS: &[EmphasisPair] = &[
     (&['`'], || InlineMark::Code),
 ];
 
-/// Scan one block's inline text.
+/// Scan one block's inline text. A closed code fence in it is copied as it is.
 pub fn scan_inline(text: &str) -> InlineParse {
     let mut s = Scanner {
-        src: text.chars().collect(),
+        src: Vec::new(),
         next: NextIndex::default(),
         i: 0,
         out: String::new(),
@@ -145,7 +146,35 @@ pub fn scan_inline(text: &str) -> InlineParse {
         tags: Vec::new(),
         seen_tags: Default::default(),
     };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut fences = FenceSearch::default();
+    let (mut n, mut at, mut scanned) = (0, 0, 0);
+    while n < lines.len() {
+        let below = lines[n + 1..].iter().copied();
+        let fence = fences.lines_below(lines[n], below).map_or(0, |b| b + 1);
+        let end = n + fence.max(1);
+        let start = at;
+        at += lines[n..end].iter().map(|l| l.len()).sum::<usize>();
+        if fence > 0 {
+            scan_text(&mut s, &text[scanned..start]);
+            s.push_str(&text[start..at]);
+            scanned = at;
+        }
+        n = end;
+    }
+    scan_text(&mut s, &text[scanned..]);
 
+    InlineParse {
+        content: s.out,
+        marks: s.marks,
+        tags: s.tags,
+    }
+}
+
+fn scan_text(s: &mut Scanner, text: &str) {
+    s.src = text.chars().collect();
+    s.next = NextIndex::default();
+    s.i = 0;
     while s.i < s.src.len() {
         // --- Inline embed `![[`: copied verbatim, so its `[[` is not read as a
         //     wikilink. `![alt](url)` falls through to the link arm.
@@ -272,12 +301,6 @@ pub fn scan_inline(text: &str) -> InlineParse {
         s.out.push(s.src[s.i]);
         s.out_len += 1;
         s.i += 1;
-    }
-
-    InlineParse {
-        content: s.out,
-        marks: s.marks,
-        tags: s.tags,
     }
 }
 
