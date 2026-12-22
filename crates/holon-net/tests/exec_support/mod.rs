@@ -713,6 +713,17 @@ fn with_twin(_: Executor, name: &str) -> Executor {
     panic!("HOLON_NET_TWIN={name} needs --features naive-twins")
 }
 
+/// Where [`Driver::step_at_due`] steps, relative to `next_due`.
+#[derive(Clone, Copy, Debug)]
+pub enum AtDue {
+    Exact,
+    /// One nanosecond before; with no due time, an hour later.
+    Before,
+    After(Duration),
+}
+
+const NO_DUE_HORIZON: Duration = Duration::from_secs(3600);
+
 /// Runs every operation on the executor and on the reference model, and
 /// compares their answers and their full observable state after each one.
 pub struct Driver {
@@ -726,6 +737,8 @@ pub struct Driver {
     pub pending: VecDeque<EffectRequest>,
     /// Every effect request ever returned.
     pub requests: Vec<EffectRequest>,
+    /// The last call that ran rounds ran out of them.
+    ran_out: bool,
 }
 
 /// The call answer without its handed-out outcomes, and those outcomes.
@@ -777,6 +790,7 @@ impl Driver {
             now: Duration::ZERO,
             pending: VecDeque::new(),
             requests: Vec::new(),
+            ran_out: false,
         };
         d.step().expect("the initial marking quiesces");
         d
@@ -806,6 +820,7 @@ impl Driver {
     ) -> Result<T, E> {
         let (sut, sut_settled) = split_settled(sut);
         let (model, model_settled) = split_settled(model);
+        self.note_rounds(&sut);
         self.hand_out(op, sut_settled, model_settled);
         let r = if self.compare {
             self.properties(op);
@@ -820,6 +835,15 @@ impl Driver {
             self.pending.extend(q.requests);
             q.value
         })
+    }
+
+    /// A refused call runs no round, so it leaves the answer as it is.
+    fn note_rounds<T, E: Debug>(&mut self, answer: &Result<T, E>) {
+        match answer {
+            Ok(_) => self.ran_out = false,
+            Err(e) if format!("{e:?}").starts_with("NoQuiescence") => self.ran_out = true,
+            Err(_) => {}
+        }
     }
 
     /// The two sides hand out the same outcomes in one call, in any order.
@@ -851,6 +875,7 @@ impl Driver {
         let op = format!("step at {:?}", self.now);
         let (sut, sut_settled) = split_stepped(self.exec.step(self.now));
         let (model, model_settled) = split_stepped(self.model.step(self.now));
+        self.note_rounds(&sut);
         self.hand_out(&op, sut_settled, model_settled);
         let new = if self.compare {
             self.properties(&op);
@@ -861,9 +886,61 @@ impl Driver {
             sut
         };
         let new = new?;
+        if let Some(due) = self.exec.next_due() {
+            assert!(
+                due > self.now,
+                "next_due {due:?} after {op} is not later than the step: a driver loops"
+            );
+        }
         self.requests.extend(new.iter().cloned());
         self.pending.extend(new);
         Ok(())
+    }
+
+    /// Steps at a time drawn around `next_due` (#1462), and checks it with a
+    /// copy of the model stepped at the same time: before `next_due` nothing
+    /// changes, at it something does. Returns the kinds of the model's timers
+    /// due at the time stepped; `None` when the draw has no time to step at.
+    pub fn step_at_due(&mut self, at: AtDue) -> Option<Vec<&'static str>> {
+        let due = self.exec.next_due();
+        let t = match (at, due) {
+            (AtDue::Exact, Some(d)) => d,
+            (AtDue::Before, Some(d)) => d - Duration::from_nanos(1),
+            (AtDue::Before, None) => self.now + NO_DUE_HORIZON,
+            (AtDue::After(by), Some(d)) => d + by,
+            (AtDue::Exact | AtDue::After(_), None) => return None,
+        };
+        let fired = self
+            .model
+            .timer_dues()
+            .into_iter()
+            .filter(|(_, d)| *d <= t)
+            .map(|(kind, _)| kind)
+            .collect();
+        let mut copy = self.model.clone();
+        let stepped = copy.step(t).expect("the model quiesces");
+        let changed = !stepped.requests.is_empty()
+            || !stepped.settled.is_empty()
+            || copy.snapshot() != self.model.snapshot();
+        match at {
+            AtDue::Before => assert!(
+                !changed,
+                "nothing before next_due: the model changes at {t:?}, next_due {due:?}"
+            ),
+            AtDue::Exact => assert!(changed, "the step at next_due {t:?} changes nothing"),
+            AtDue::After(_) => {}
+        }
+        let before = (format!("{:?}", observable(&self.exec)), self.requests.len());
+        self.now = t;
+        self.step().expect("the net quiesces");
+        if let AtDue::Before = at {
+            assert_eq!(
+                (format!("{:?}", observable(&self.exec)), self.requests.len()),
+                before,
+                "nothing before next_due: the executor changes at {t:?}, next_due {due:?}"
+            );
+        }
+        Some(fired)
     }
 
     pub fn tick(&mut self, secs: u64) -> Result<(), ExecError> {
@@ -1004,29 +1081,11 @@ impl Driver {
             "P1 soundness after {op}: a commit on a view that differs from the committed front: {:?}",
             self.model.dirty_commits()
         );
-        for c in self.exec.conditions() {
-            let Condition::WaitsOnParkedTake {
-                reader_occurrence,
-                take_occurrence,
-                ..
-            } = c
-            else {
-                continue;
-            };
-            assert!(
-                matches!(
-                    self.exec.settled(take_occurrence),
-                    Ok(Some(Settled::OutcomeUnknown(_)))
-                ),
-                "P4 wait condition after {op}: {c}, but the take is not parked"
-            );
-            assert!(
-                matches!(
-                    self.exec.settled(reader_occurrence),
-                    Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(UnknownOccurrence::Never(_))
-                ),
-                "P4 wait condition after {op}: {c}, but the reader's wait ended"
-            );
+        // The executor derives these conditions when a call quiesces.
+        if !self.ran_out {
+            if let Some(fault) = self.wait_condition_faults().first() {
+                panic!("P4 wait condition after {op}: {fault}");
+            }
         }
         for (occ, edges) in self.exec.held() {
             assert_eq!(
@@ -1047,6 +1106,34 @@ impl Driver {
                 );
             }
         }
+    }
+
+    /// Each disclosed wait on a parked take that is no such wait now.
+    pub fn wait_condition_faults(&self) -> Vec<String> {
+        let mut faults = Vec::new();
+        for c in self.exec.conditions() {
+            let Condition::WaitsOnParkedTake {
+                reader_occurrence,
+                take_occurrence,
+                ..
+            } = c
+            else {
+                continue;
+            };
+            if !matches!(
+                self.exec.settled(take_occurrence),
+                Ok(Some(Settled::OutcomeUnknown(_)))
+            ) {
+                faults.push(format!("{c}, but the take is not parked"));
+            }
+            if !matches!(
+                self.exec.settled(reader_occurrence),
+                Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(UnknownOccurrence::Never(_))
+            ) {
+                faults.push(format!("{c}, but the reader's wait ended"));
+            }
+        }
+        faults
     }
 
     fn check(&self, op: &str) {

@@ -403,7 +403,7 @@ fn fired_send(receiver: Receiver) -> (Driver, EffectRequest) {
     .consumes("Msg")
     .abandon(Duration::from_secs(ABANDON));
     let send = if receiver == Receiver::Keyed {
-        send.retry(Duration::ZERO, 2)
+        send.retry(Duration::from_millis(1), 2)
     } else {
         send
     };

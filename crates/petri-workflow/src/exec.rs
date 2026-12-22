@@ -876,6 +876,17 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> NetDef<V> {
             if matches!(t.body, Body::Effectful(Receiver::Keyed)) && t.retry.is_none() {
                 return Err(LoadError::KeyedWithoutCountBound(t.name.to_string()));
             }
+            let timers = [
+                ("backoff", t.retry.map(|r| r.backoff)),
+                ("run timer", t.run_timer),
+                ("abandon timer", t.abandon),
+            ];
+            if let Some((timer, _)) = timers.iter().find(|(_, d)| *d == Some(Duration::ZERO)) {
+                return Err(LoadError::ZeroTimer {
+                    transition: t.name.to_string(),
+                    timer,
+                });
+            }
         }
         let longest = self
             .transitions
@@ -1021,6 +1032,13 @@ pub enum LoadError {
     DerivedCycle(Vec<Place>),
     #[error("transition '{transition}' has a timer of {timer:?}, past the i64 nanosecond range")]
     TimerOutOfRange { transition: String, timer: Duration },
+    #[error(
+        "transition '{transition}' has a {timer} of zero; it would be due again at once after each step"
+    )]
+    ZeroTimer {
+        transition: String,
+        timer: &'static str,
+    },
 }
 
 /// The deepest nesting of derived rows one evaluation runs: the bound keeps
@@ -3247,6 +3265,13 @@ fn outcome(attempts: &BTreeMap<AttemptId, Seen>) -> Outcome {
     }
 }
 
+/// A timer of [`Executor::due_timers`].
+enum Timer {
+    Abandon(AttemptId),
+    Run((Arc<str>, Subject)),
+    Retry((Arc<str>, Subject)),
+}
+
 struct Run {
     started: Duration,
     attempts: u32,
@@ -3734,6 +3759,36 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         self.in_flight
             .iter()
             .map(|(id, a)| (*id, &*a.transition, &a.subject, a.started))
+    }
+
+    /// The earliest time at which [`step`](Self::step) fires a timer if no
+    /// input comes before; `None` when no timer waits. After `step(t)` it is
+    /// later than `t`. One call reads every attempt in flight and every run,
+    /// as `step` does.
+    pub fn next_due(&self) -> Option<Duration> {
+        self.due_timers().map(|(_, due)| due).min()
+    }
+
+    /// Every timer that waits, with its due time: [`timers`](Self::timers)
+    /// fires the ones due and [`next_due`](Self::next_due) takes the earliest.
+    fn due_timers(&self) -> impl Iterator<Item = (Timer, Duration)> + '_ {
+        let abandon = self.in_flight.iter().filter_map(|(id, a)| {
+            let after = self.net.transition_def(&a.transition).abandon?;
+            Some((Timer::Abandon(*id), a.started + after))
+        });
+        let runs = self.runs.iter().flat_map(|(key, run)| {
+            let run_timer = self
+                .net
+                .transition_def(&key.0)
+                .run_timer
+                .map(|after| (Timer::Run(key.clone()), run.started + after));
+            let retry = self
+                .marking()
+                .retry_due(&key.0, &key.1)
+                .map(|due| (Timer::Retry(key.clone()), due));
+            run_timer.into_iter().chain(retry)
+        });
+        abandon.chain(runs)
     }
 
     /// The occurrences the executor keeps, with their outcome (`None` while
@@ -5481,15 +5536,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
 
     fn timers(&mut self, now: Duration) {
         let hung: Vec<AttemptId> = self
-            .in_flight
-            .iter()
-            .filter(|(_, a)| {
-                self.net
-                    .transition_def(&a.transition)
-                    .abandon
-                    .is_some_and(|d| a.started + d <= now)
+            .due_timers()
+            .filter_map(|(timer, due)| match timer {
+                Timer::Abandon(id) if due <= now => Some(id),
+                _ => None,
             })
-            .map(|(id, _)| *id)
             .collect();
         for id in hung {
             let a = self.in_flight.remove(&id).expect("listed above");
@@ -5504,25 +5555,31 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 now,
             );
         }
-        let keys: Vec<_> = self.runs.keys().cloned().collect();
-        for key in keys {
-            let t = self.net.transition_def(&key.0);
-            let (on_timeout, run_timer) = (t.on_timeout.clone(), t.run_timer);
-            let run = &self.runs[&key];
-            if run_timer.is_some_and(|d| run.started + d <= now) {
-                self.end_run(&key);
-                if let Some(port) = on_timeout {
-                    let cause = Cause::definite(format!("run timer of '{}' expired", key.0));
-                    self.put_port(&port, &key.1, cause, &key.0);
+        let mut ended = BTreeSet::new();
+        let mut retried = BTreeSet::new();
+        for (timer, due) in self.due_timers() {
+            match timer {
+                _ if due > now => {}
+                Timer::Abandon(id) => panic!("{id:?} is abandoned at {now:?} and due again"),
+                Timer::Run(key) => {
+                    ended.insert(key);
                 }
-            } else if self
-                .marking()
-                .retry_due(&key.0, &key.1)
-                .is_some_and(|due| due <= now)
-            {
-                self.set_retry_due(&key, None);
-                self.set_mark_token(&key.0, &key.1, None);
+                Timer::Retry(key) => {
+                    retried.insert(key);
+                }
             }
+        }
+        for key in &ended {
+            let on_timeout = self.net.transition_def(&key.0).on_timeout.clone();
+            self.end_run(key);
+            if let Some(port) = on_timeout {
+                let cause = Cause::definite(format!("run timer of '{}' expired", key.0));
+                self.put_port(&port, &key.1, cause, &key.0);
+            }
+        }
+        for key in retried.difference(&ended) {
+            self.set_retry_due(key, None);
+            self.set_mark_token(&key.0, &key.1, None);
         }
     }
 }
