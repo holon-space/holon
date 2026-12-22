@@ -436,7 +436,7 @@ const FIXED_MINUTES: &[f64] = &[
 ];
 
 fn arb_whole_minutes() -> impl Strategy<Value = f64> {
-    prop_oneof![1u32..=600, 1u32..=LONGEST_MINUTES as u32].prop_map(f64::from)
+    prop_oneof![Just(1u32), 1u32..=600, 1u32..=LONGEST_MINUTES as u32].prop_map(f64::from)
 }
 
 fn arb_minutes() -> impl Strategy<Value = f64> {

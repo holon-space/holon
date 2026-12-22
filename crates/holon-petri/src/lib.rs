@@ -380,10 +380,12 @@ impl PrototypeValue {
     }
 }
 
+const DEFAULT_DELEGATE_MINUTES: f64 = 5.0;
+
 /// Default task prototype. Literal values are inherited defaults.
 pub const DEFAULT_TASK_PROTOTYPE: &[(&str, f64)] = &[
     ("default_duration_minutes", 60.0),
-    ("delegate_duration_minutes", 5.0),
+    ("delegate_duration_minutes", DEFAULT_DELEGATE_MINUTES),
     ("deadline_buffer_days", 3.0),
     ("deadline_penalty", 200.0),
 ];
@@ -1125,7 +1127,7 @@ fn prototype_durations(
         Some(PrototypeValue::Computed(_)) => {
             Err("a computed value is not supported (expected a number of minutes)".to_string())
         }
-        None => Ok(5.0),
+        None => Ok(DEFAULT_DELEGATE_MINUTES),
     };
     Ok((
         parse("default_duration_minutes", Ok(own))?,

@@ -676,7 +676,7 @@ fn check_all_invariants(
     check_transition_durations(ref_state, net, prototype_props);
     check_dependency_arcs(ref_state, net);
     check_wiki_link_tokens(ref_state, marking);
-    check_delegation(ref_state, net, marking, prototype_props);
+    check_delegation(ref_state, net, marking);
     check_question_knowledge(ref_state, net);
     check_output_arcs(net);
     check_net_constraints(net);
@@ -989,16 +989,16 @@ fn check_wiki_link_tokens(ref_state: &PetriRefState, marking: &TaskMarking) {
     }
 }
 
-fn check_delegation(
-    ref_state: &PetriRefState,
-    net: &TaskNet,
-    marking: &TaskMarking,
-    prototype_props: &BTreeMap<String, PrototypeValue>,
-) {
-    let delegate_minutes = prototype_props
-        .get("delegate_duration_minutes")
-        .and_then(|v| v.as_literal())
-        .unwrap_or(5.0);
+/// The duration of a delegation step when the prototype names none: written out
+/// so that a changed default in the product disagrees with it.
+const DELEGATE_MINUTES: f64 = 5.0;
+
+fn check_delegation(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMarking) {
+    let delegate_minutes = ref_state
+        .prototype_block
+        .as_ref()
+        .and_then(|block| block.properties.get("delegate_duration_minutes"))
+        .map_or(DELEGATE_MINUTES, |v| v.as_literal().unwrap());
 
     for block in ref_state.blocks.values() {
         if block.is_completed() {
@@ -1529,11 +1529,16 @@ fn check_stored_duration(name: &str, stored: &HValue) {
     if let Some(minutes) = expected {
         let ranked = outcome.expect("whole minutes are accepted").ranked;
         let of_delegation = name == "delegate_duration_minutes";
-        let task = ranked
-            .iter()
-            .find(|t| t.label.starts_with("Delegate to") == of_delegation)
-            .unwrap();
-        assert_eq!(task.duration_minutes, minutes, "'{}'", task.label);
+        let step = |delegation: bool| {
+            ranked
+                .iter()
+                .find(|t| t.label.starts_with("Delegate to") == delegation)
+                .unwrap()
+        };
+        assert_eq!(step(of_delegation).duration_minutes, minutes, "{name}");
+        if !of_delegation {
+            assert_eq!(step(true).duration_minutes, DELEGATE_MINUTES, "{name}");
+        }
     } else {
         let Err(err) = outcome else {
             panic!("{name} = {stored:?} was accepted")

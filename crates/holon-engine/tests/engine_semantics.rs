@@ -375,9 +375,9 @@ fn rank_orders_by_objective_delta_per_minute() {
         r#"
 transitions:
   quick:
-    duration: 2
+    duration: 1
     inputs: [{ bind: x, token_type: a, consume: false }]
-    outputs: [{ from: x, postcond: { v: "x.v + 4.0" } }]
+    outputs: [{ from: x, postcond: { v: "x.v + 2.0" } }]
   slow:
     duration: 10
     inputs: [{ bind: y, token_type: b, consume: false }]
@@ -404,7 +404,7 @@ objective:
     );
     assert!((ranked[0].delta_per_minute - 3.0).abs() < 1e-9);
     assert!(
-        (ranked[1].delta_obj - 4.0).abs() < 1e-9,
+        (ranked[1].delta_obj - 2.0).abs() < 1e-9,
         "quick delta_obj = {}",
         ranked[1].delta_obj
     );
