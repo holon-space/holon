@@ -13,15 +13,19 @@
 
         <!-- Soft-keyboard design: GpuiTextInputView hosts the platform IME and
              hops every view/IMM call onto the UI thread (JNI calls it from the
-             android_main thread). GpuiNativeActivity exists solely to
-             System.loadLibrary the native code so that view's native methods
-             resolve — NativeActivity's own dlopen does not register them. -->
+             android_main thread). GpuiNativeActivity handles Back and
+             loads the native code with System.loadLibrary so that view's native methods
+             resolve — NativeActivity's own dlopen does not register them.
+             configChanges: Android would replace the window for each setting
+             that is not in the list. `density` is left out on purpose: the
+             renderer reads it only when its surface is made. -->
         <activity
             android:name="dev.gpui.mobile.GpuiNativeActivity"
             android:exported="true"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+            android:enableOnBackInvokedCallback="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|fontScale|fontWeightAdjustment|locale|layoutDirection">
 
             <meta-data
                 android:name="android.app.lib_name"

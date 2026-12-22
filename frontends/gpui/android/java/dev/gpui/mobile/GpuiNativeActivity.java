@@ -1,7 +1,9 @@
 package dev.gpui.mobile;
 
 import android.app.NativeActivity;
+import android.os.Bundle;
 import android.view.WindowInsetsController;
+import android.window.OnBackInvokedDispatcher;
 
 /**
  * NativeActivity that loads the native library through the classloader.
@@ -13,6 +15,14 @@ import android.view.WindowInsetsController;
 public class GpuiNativeActivity extends NativeActivity {
     static {
         System.loadLibrary("holon_gpui");
+    }
+
+    /** Back leaves the app as Home does: the window and its text stay. */
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> moveTaskToBack(true));
     }
 
     /**
