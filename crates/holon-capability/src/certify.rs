@@ -256,9 +256,9 @@ pub trait CertifiableFormat {
         Ok(None)
     }
 
-    /// Whether EVERY entity this format produces is hierarchical (has a place
-    /// in a tree). Answers axis 1 from what ingest actually yields.
-    fn all_entities_hierarchical(&self) -> anyhow::Result<Option<bool>> {
+    /// The kinds of the entities that ingest produced. An empty set is an
+    /// answer: ingest produced no entity of either kind.
+    fn observed_kinds(&self) -> anyhow::Result<Option<BTreeSet<HostedKind>>> {
         Ok(None)
     }
 
@@ -1705,7 +1705,8 @@ fn certify_misc(
 
     // axis 1 — hosted_kinds. Answered from what ingest YIELDS: a format that
     // only ever produces hierarchical entities cannot host a free-standing one.
-    if let Some(all_hier) = format.all_entities_hierarchical()? {
+    if let Some(observed) = format.observed_kinds()? {
+        let all_hier = !observed.contains(&HostedKind::FreeStanding);
         report.probed.insert(ClauseId::HostedKinds);
         let declares_free = profile.hosted_kinds().contains(&HostedKind::FreeStanding);
         if all_hier && declares_free {
@@ -2437,7 +2438,17 @@ fn certify_tags(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use proptest::strategy::Strategy;
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestCaseError;
+    use proptest::test_runner::TestRunner;
+
     use super::*;
+    use crate::fixture::Answers;
+    use crate::fixture::Declaration;
+    use crate::fixture::strategies;
 
     /// A format that carries EVERYTHING back unchanged.
     ///
@@ -2753,47 +2764,788 @@ mod tests {
         );
     }
 
-    /// A format that keeps sibling order WITHOUT an order key, and hosts only
-    /// hierarchical entities.
-    ///
-    /// Both observations live in `certify_misc`, in that order. The stub exists
-    /// to prove the first one does not swallow the second.
-    struct OrderedStub {
+    /// The carriers a [`ScriptedStub`] can have; it uses the first `n`.
+    const SCRIPTED_LEGS: [Carrier; 3] = [
+        Carrier {
+            leg: Leg("leg-a"),
+            description: "the first scripted carrier",
+        },
+        Carrier {
+            leg: Leg("leg-b"),
+            description: "the second scripted carrier",
+        },
+        Carrier {
+            leg: Leg("leg-c"),
+            description: "the third scripted carrier",
+        },
+    ];
+
+    /// A format that answers each probe from [`Answers`].
+    struct ScriptedStub {
         profile: CapabilityProfile,
+        answers: Answers,
+        authored_ingests: Cell<usize>,
     }
 
-    impl CertifiableFormat for OrderedStub {
+    impl ScriptedStub {
+        fn new(yaml: &str, answers: Answers) -> Self {
+            Self {
+                profile: CapabilityProfile::from_yaml(yaml).expect("stub profile parses"),
+                answers,
+                authored_ingests: Cell::new(0),
+            }
+        }
+    }
+
+    impl CertifiableFormat for ScriptedStub {
         fn profile(&self) -> &CapabilityProfile {
             &self.profile
         }
 
         fn carriers(&self) -> &'static [Carrier] {
-            &[STUB_LEG]
+            &SCRIPTED_LEGS[..self.answers.boundaries.len()]
         }
 
         fn round_trip_property(
             &self,
-            _: Carrier,
-            _: &str,
+            carrier: Carrier,
+            key: &str,
             value: &Value,
         ) -> anyhow::Result<Readback> {
-            Ok(Readback::Present(value.clone()))
+            let leg = SCRIPTED_LEGS
+                .iter()
+                .position(|c| *c == carrier)
+                .expect("a scripted carrier");
+            if let Some(reason) = &self.answers.boundaries[leg] {
+                return Ok(Readback::Refused {
+                    reason: reason.clone(),
+                });
+            }
+            Ok(match (key, value) {
+                ("NeverDeclaredBefore", _) => self.answers.novel_key.clone(),
+                ("Probe", Value::Null) => self.answers.null.clone(),
+                ("Probe", Value::String(s)) if s == "alpha,beta" => self.answers.joined.clone(),
+                _ => Readback::Present(value.clone()),
+            })
         }
 
-        fn round_trip_sibling_order(
-            &self,
-            siblings: &[&str],
-        ) -> anyhow::Result<Option<Vec<String>>> {
-            Ok(Some(siblings.iter().map(|s| s.to_string()).collect()))
+        fn collide_key(&self, _: &Value, _: &Value) -> anyhow::Result<Option<Readback>> {
+            Ok(self.answers.collide_key.clone())
+        }
+
+        fn id_after_ingest(&self, id: &str) -> anyhow::Result<Option<String>> {
+            if id != "authored-identity" {
+                return Ok(self.answers.opaque_id.clone());
+            }
+            let n = self
+                .authored_ingests
+                .replace(self.authored_ingests.get() + 1);
+            Ok(self.answers.authored_id[n].clone())
+        }
+
+        fn round_trip_sibling_order(&self, _: &[&str]) -> anyhow::Result<Option<Vec<String>>> {
+            Ok(self.answers.sibling_order.clone())
         }
 
         fn writes_explicit_order_key(&self) -> anyhow::Result<Option<bool>> {
-            Ok(Some(false))
+            Ok(self.answers.writes_order_key)
         }
 
-        fn all_entities_hierarchical(&self) -> anyhow::Result<Option<bool>> {
-            Ok(Some(true))
+        fn observed_kinds(&self) -> anyhow::Result<Option<BTreeSet<HostedKind>>> {
+            Ok(self.answers.observed_kinds.clone())
         }
+
+        fn round_trip_multi_value(
+            &self,
+            _: &[&str],
+            separator: &str,
+        ) -> anyhow::Result<Option<MultiValueReadback>> {
+            Ok(self.answers.multi_value.clone().map(|answer| {
+                if separator == "," {
+                    answer
+                } else {
+                    MultiValueReadback::Refused {
+                        reason: "only a comma separates".to_string(),
+                    }
+                }
+            }))
+        }
+    }
+
+    type Script = (Declaration, Answers);
+
+    fn certified((declared, answers): &Script) -> anyhow::Result<CertificationReport> {
+        certify(&ScriptedStub::new(&declared.yaml(), answers.clone()))
+    }
+
+    /// The optional probes that [`Answers`] scripts, one for each clause.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Probe {
+        CollideKey,
+        AuthoredId,
+        OpaqueId,
+        SiblingOrder,
+        OrderKey,
+        ObservedKinds,
+        MultiValue,
+    }
+
+    const PROBES: [Probe; 7] = [
+        Probe::CollideKey,
+        Probe::AuthoredId,
+        Probe::OpaqueId,
+        Probe::SiblingOrder,
+        Probe::OrderKey,
+        Probe::ObservedKinds,
+        Probe::MultiValue,
+    ];
+
+    /// What one report says about the clause of one probe.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Finding {
+        probed: bool,
+        violations: Vec<(String, Outcome)>,
+        /// The key of each prompt.
+        prompts: Vec<String>,
+    }
+
+    impl Probe {
+        fn clause(self) -> (ClauseId, Clause) {
+            match self {
+                Probe::CollideKey => (ClauseId::PropertyKeysCollision, Clause::Collision),
+                Probe::AuthoredId => (ClauseId::IdentityIdOrigin, Clause::IdOrigin),
+                Probe::OpaqueId => (ClauseId::IdentityIdSpace, Clause::IdSpace),
+                Probe::SiblingOrder => (ClauseId::OrderingSiblingOrder, Clause::SiblingOrder),
+                Probe::OrderKey => (ClauseId::OrderingOrderKeyDurable, Clause::OrderKeyDurable),
+                Probe::ObservedKinds => (ClauseId::HostedKinds, Clause::HostedKinds),
+                Probe::MultiValue => (ClauseId::PropertyValuesMultiValue, Clause::MultiValue),
+            }
+        }
+
+        /// What this probe sends, as the findings about it quote it.
+        fn sends(self, sent: &Value) -> bool {
+            let Value::String(sent) = sent else {
+                return false;
+            };
+            match self {
+                Probe::CollideKey => sent == "colliding key",
+                Probe::AuthoredId => sent == "authored-identity",
+                Probe::OpaqueId => sent == "not-a-uuid-just-text",
+                Probe::SiblingOrder => sent == "First,Second,Third",
+                Probe::OrderKey => sent == "order key",
+                Probe::ObservedKinds => ["hierarchical", "free_standing"].contains(&sent.as_str()),
+                // The scope question sends `alpha,beta` through another probe.
+                Probe::MultiValue => sent.starts_with("beta") && sent.ends_with("alpha"),
+            }
+        }
+
+        fn silence(self, answers: &Answers) -> Answers {
+            let mut silent = answers.clone();
+            match self {
+                Probe::CollideKey => silent.collide_key = None,
+                Probe::AuthoredId => silent.authored_id = [None, None],
+                Probe::OpaqueId => silent.opaque_id = None,
+                Probe::SiblingOrder => silent.sibling_order = None,
+                Probe::OrderKey => silent.writes_order_key = None,
+                Probe::ObservedKinds => silent.observed_kinds = None,
+                Probe::MultiValue => silent.multi_value = None,
+            }
+            silent
+        }
+
+        fn finding(self, report: &CertificationReport) -> Finding {
+            let (id, clause) = self.clause();
+            Finding {
+                probed: report.probed.contains(&id),
+                violations: report
+                    .violations
+                    .iter()
+                    .filter(|v| v.clause == clause && self.sends(&v.sent))
+                    .map(|v| (v.key.clone(), v.outcome.clone()))
+                    .collect(),
+                prompts: report
+                    .prompts
+                    .iter()
+                    .filter(|p| self.sends(&p.sent))
+                    .map(|p| p.key.clone())
+                    .collect(),
+            }
+        }
+    }
+
+    fn is_unmarked_gap(report: &CertificationReport, clause: ClauseId) -> bool {
+        report.gaps.contains(&CoverageGap {
+            clause,
+            reason: GapReason::UnmarkedAndUndriven,
+        })
+    }
+
+    macro_rules! demand {
+        ($holds:expr, $($message:tt)+) => {
+            if !$holds {
+                return Err(format!($($message)+));
+            }
+        };
+    }
+
+    /// Run `law` over the fixed cases, then over drawn ones. Each case is
+    /// printed before it runs and each red before the search for a smaller one.
+    fn hold<S: Strategy>(
+        fixed: Vec<S::Value>,
+        drawn: S,
+        law: impl Fn(&S::Value) -> Result<(), String>,
+    ) {
+        let told = |case: &S::Value| {
+            println!("CASE {case:?}");
+            law(case).inspect_err(|red| println!("RED {red}"))
+        };
+        let reds: Vec<String> = fixed.iter().filter_map(|case| told(case).err()).collect();
+        let search = TestRunner::new(Config::default())
+            .run(&drawn, |case| told(&case).map_err(TestCaseError::fail));
+        assert!(
+            reds.is_empty() && search.is_ok(),
+            "fixed cases: {reds:#?}\ndrawn cases: {search:#?}"
+        );
+    }
+
+    fn kinds<const N: usize>(kinds: [HostedKind; N]) -> BTreeSet<HostedKind> {
+        BTreeSet::from(kinds)
+    }
+
+    fn kept() -> Option<Vec<String>> {
+        Some(["First", "Second", "Third"].map(String::from).to_vec())
+    }
+
+    fn split() -> Option<MultiValueReadback> {
+        Some(MultiValueReadback::Values(
+            ["beta", "alpha"].map(String::from).to_vec(),
+        ))
+    }
+
+    fn script(edit: impl FnOnce(&mut Declaration, &mut Answers)) -> Script {
+        let (mut declared, mut answers) = (Declaration::minimal(), Answers::unimplemented());
+        edit(&mut declared, &mut answers);
+        (declared, answers)
+    }
+
+    /// The verdict a fixed case demands for the clause of one probe.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Demand {
+        finding: Finding,
+        /// What the answer of this probe adds to `confirmed`.
+        confirmed: usize,
+    }
+
+    fn undriven() -> Demand {
+        Demand {
+            finding: Finding {
+                probed: false,
+                violations: vec![],
+                prompts: vec![],
+            },
+            confirmed: 0,
+        }
+    }
+
+    fn driven(confirmed: usize, violations: &[(&str, Outcome)], prompts: &[&str]) -> Demand {
+        Demand {
+            finding: Finding {
+                probed: true,
+                violations: violations
+                    .iter()
+                    .map(|(key, outcome)| (key.to_string(), outcome.clone()))
+                    .collect(),
+                prompts: prompts.iter().map(|key| key.to_string()).collect(),
+            },
+            confirmed,
+        }
+    }
+
+    fn fixed_cases() -> Vec<(&'static str, Script, Probe, Demand)> {
+        use HostedKind::FreeStanding;
+        use HostedKind::Hierarchical;
+
+        let changed = |got: &str| Outcome::Changed {
+            got: Value::String(got.to_string()),
+        };
+        let refused = || Readback::Refused {
+            reason: "taken".to_string(),
+        };
+        let order = |declared, order: Option<Vec<String>>, key| {
+            script(|d, a| {
+                d.sibling_order = declared;
+                a.sibling_order = order;
+                a.writes_order_key = key;
+            })
+        };
+        let collide = |declared, back| {
+            script(|d, a| {
+                d.collision = declared;
+                a.collide_key = Some(back);
+            })
+        };
+        let host = |declared: BTreeSet<HostedKind>, observed| {
+            script(|d, a| {
+                d.hosted_kinds = declared;
+                a.observed_kinds = Some(observed);
+            })
+        };
+        let siblings = "First,Second,Third";
+        vec![
+            (
+                "4: the first id is unanswered",
+                script(|d, _| d.id_origin = IdOrigin::DerivedFromPosition),
+                Probe::AuthoredId,
+                undriven(),
+            ),
+            (
+                "5: a kept order, no key answer, a key mechanism",
+                order(SiblingOrder::FractionalIndex, kept(), None),
+                Probe::SiblingOrder,
+                undriven(),
+            ),
+            (
+                "6a: a kept order without a key, a key mechanism",
+                order(SiblingOrder::FractionalIndex, kept(), Some(false)),
+                Probe::SiblingOrder,
+                driven(
+                    0,
+                    &[(
+                        siblings,
+                        changed(
+                            "order survives with NO explicit key on disk, which is \
+                             file_position, not FractionalIndex",
+                        ),
+                    )],
+                    &[],
+                ),
+            ),
+            (
+                "6b: a kept order with a key, a key mechanism",
+                order(SiblingOrder::FractionalIndex, kept(), Some(true)),
+                Probe::SiblingOrder,
+                driven(1, &[], &[]),
+            ),
+            (
+                "7: a lost order, no key answer, a key mechanism",
+                order(
+                    SiblingOrder::FractionalIndex,
+                    Some(vec!["Second".to_string(), "First".to_string()]),
+                    None,
+                ),
+                Probe::SiblingOrder,
+                driven(0, &[(siblings, changed("Second,First"))], &[]),
+            ),
+            (
+                "8a: a kept order, no key answer, file_position",
+                order(SiblingOrder::FilePosition, kept(), None),
+                Probe::SiblingOrder,
+                driven(1, &[], &[]),
+            ),
+            (
+                "8b: a kept order, no key answer, unordered",
+                order(SiblingOrder::Unordered, kept(), None),
+                Probe::SiblingOrder,
+                driven(0, &[], &[siblings]),
+            ),
+            (
+                "9a: the colliding key is gone",
+                collide(Collision::LastWins, Readback::Absent),
+                Probe::CollideKey,
+                driven(0, &[("colliding key", Outcome::Dropped)], &[]),
+            ),
+            (
+                "9b: the colliding key is refused",
+                collide(Collision::LastWins, refused()),
+                Probe::CollideKey,
+                driven(
+                    0,
+                    &[(
+                        "colliding key",
+                        Outcome::Refused {
+                            reason: "taken".to_string(),
+                        },
+                    )],
+                    &[],
+                ),
+            ),
+            (
+                "9c: the colliding key comes back null",
+                collide(Collision::LastWins, Readback::Present(Value::Null)),
+                Probe::CollideKey,
+                driven(
+                    0,
+                    &[("colliding key", Outcome::Changed { got: Value::Null })],
+                    &[],
+                ),
+            ),
+            (
+                "10: a declared collision error is refused",
+                collide(Collision::Error, refused()),
+                Probe::CollideKey,
+                driven(1, &[], &[]),
+            ),
+            (
+                "11a: collision multi_valued",
+                collide(
+                    Collision::MultiValued,
+                    Readback::Present(Value::String("second".to_string())),
+                ),
+                Probe::CollideKey,
+                undriven(),
+            ),
+            (
+                "11b: id_space name_derived",
+                script(|d, a| {
+                    d.id_space = IdSpace::NameDerived;
+                    a.opaque_id = Some("block:minted-3".to_string());
+                }),
+                Probe::OpaqueId,
+                undriven(),
+            ),
+            (
+                "12: hierarchical declared, free_standing observed",
+                host(kinds([Hierarchical]), kinds([FreeStanding])),
+                Probe::ObservedKinds,
+                driven(0, &[("hierarchical", Outcome::Dropped)], &["free_standing"]),
+            ),
+            (
+                "13: hierarchical declared, both observed",
+                host(kinds([Hierarchical]), kinds([Hierarchical, FreeStanding])),
+                Probe::ObservedKinds,
+                driven(1, &[], &["free_standing"]),
+            ),
+            (
+                "14: both declared, hierarchical observed",
+                host(kinds([Hierarchical, FreeStanding]), kinds([Hierarchical])),
+                Probe::ObservedKinds,
+                driven(1, &[("free_standing", Outcome::Dropped)], &[]),
+            ),
+            (
+                "15: both declared, nothing observed",
+                host(kinds([Hierarchical, FreeStanding]), kinds([])),
+                Probe::ObservedKinds,
+                driven(
+                    0,
+                    &[
+                        ("hierarchical", Outcome::Dropped),
+                        ("free_standing", Outcome::Dropped),
+                    ],
+                    &[],
+                ),
+            ),
+            (
+                "16: scope all_properties, the separator splits",
+                script(|d, a| {
+                    d.multi_value =
+                        Some((MultiValueScope::AllProperties, MultiValueSemantics::List));
+                    a.multi_value = split();
+                }),
+                Probe::MultiValue,
+                Demand {
+                    confirmed: 1,
+                    finding: Finding {
+                        probed: false,
+                        violations: vec![],
+                        prompts: vec![],
+                    },
+                },
+            ),
+        ]
+    }
+
+    /// The laws below say when a verdict is permitted. This table is by example
+    /// because it says WHICH verdict one input gets; its inputs also run
+    /// through the first law.
+    #[test]
+    fn each_fixed_case_gets_its_demanded_verdict() {
+        let mut reds = Vec::new();
+        for (name, script, probe, demanded) in fixed_cases() {
+            println!("CASE {name}: {script:?}");
+            let (declared, answers) = &script;
+            let silent = (declared.clone(), probe.silence(answers));
+            let report = certified(&script).expect("certification runs");
+            let without = certified(&silent).expect("certification runs");
+            let got = Demand {
+                finding: probe.finding(&report),
+                confirmed: report.confirmed - without.confirmed,
+            };
+            let gap = is_unmarked_gap(&report, probe.clause().0);
+            if got != demanded || gap == demanded.finding.probed {
+                println!("RED {name}: demanded {demanded:?}, got {got:?}, gap {gap}");
+                reds.push(name);
+            }
+        }
+        assert!(reds.is_empty(), "red cases: {reds:#?}");
+    }
+
+    /// `confirmed` counts what a probe showed, so a probe without an answer
+    /// leaves its clause a gap with no verdict, and an answer adds to
+    /// `confirmed` only when the report also says that it drove the clause.
+    fn an_unanswered_probe_proves_nothing(script: &Script) -> Result<(), String> {
+        let (declared, answers) = script;
+        let run = certified(script);
+        if let [Some(first), None] = &answers.authored_id {
+            let Err(e) = run else {
+                return Err("the second ingest gave no id, and the run went on".to_string());
+            };
+            let text = format!("{e:#}");
+            for part in ["id_after_ingest", "authored-identity", first] {
+                demand!(
+                    text.contains(part),
+                    "the error does not name {part}: {text}"
+                );
+            }
+            return Ok(());
+        }
+        let run = run.map_err(|e| format!("{e:#}"))?;
+
+        for probe in PROBES {
+            let (id, _) = probe.clause();
+            let silent = certified(&(declared.clone(), probe.silence(answers)))
+                .map_err(|e| format!("{e:#}"))?;
+            // The scope of a multi-valued field is a question to another probe,
+            // so that clause is judged by its members.
+            let scope_driven = probe == Probe::MultiValue
+                && matches!(
+                    declared.multi_value,
+                    Some((MultiValueScope::EdgeFieldsOnly, _))
+                );
+            let nothing = Finding {
+                probed: scope_driven,
+                violations: vec![],
+                prompts: vec![],
+            };
+            let got = probe.finding(&silent);
+            demand!(got == nothing, "{probe:?} gave no answer, but {got:?}");
+            demand!(
+                !silent.probed_members.contains_key(&id),
+                "{probe:?} gave no answer, but members of its clause count as driven"
+            );
+            for report in [&run, &silent] {
+                demand!(
+                    is_unmarked_gap(report, id) != report.probed.contains(&id),
+                    "{id} is unmarked: it is either driven or a gap\n{}",
+                    report.render()
+                );
+            }
+
+            let driven = if probe == Probe::MultiValue {
+                demand!(
+                    run.probed.contains(&id) == scope_driven,
+                    "{id} counts as driven, but nothing judged its scope"
+                );
+                run.probed_members.contains_key(&id)
+            } else {
+                run.probed.contains(&id)
+            };
+            demand!(
+                driven || run.confirmed == silent.confirmed,
+                "the answer of {probe:?} added {} to confirmed, but its clause is not driven",
+                run.confirmed - silent.confirmed
+            );
+        }
+        Ok(())
+    }
+
+    /// Without the key answer, `sibling_order` is confirmed or violated exactly
+    /// when both possible key answers give that same verdict.
+    fn sibling_order_needs_the_key_only_where_the_key_decides(
+        (declared, answers): &Script,
+    ) -> Result<(), String> {
+        let verdict = |writes_order_key| {
+            let answers = Answers {
+                writes_order_key,
+                authored_id: [None, None],
+                ..answers.clone()
+            };
+            certified(&(declared.clone(), answers))
+                .map(|report| Probe::SiblingOrder.finding(&report))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let (with, without) = (verdict(Some(true))?, verdict(Some(false))?);
+        let unknown = verdict(None)?;
+        if with == without {
+            demand!(
+                unknown == with,
+                "each key answer gives {with:?}, no key answer gives {unknown:?}"
+            );
+        } else {
+            demand!(
+                !unknown.probed || !unknown.prompts.is_empty(),
+                "the key answer decides between {with:?} and {without:?}, but without it: \
+                 {unknown:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_without_an_answer_changes_no_verdict() {
+        let mut fixed: Vec<Script> = fixed_cases()
+            .into_iter()
+            .map(|(_, script, ..)| script)
+            .collect();
+        fixed.push(script(|d, a| {
+            d.id_origin = IdOrigin::DerivedFromPosition;
+            a.authored_id = [Some("pos-1".to_string()), None];
+        }));
+        hold(
+            fixed,
+            (strategies::declaration(), strategies::answers()),
+            |script| {
+                an_unanswered_probe_proves_nothing(script)?;
+                sibling_order_needs_the_key_only_where_the_key_decides(script)
+            },
+        );
+    }
+
+    /// Each probe that returns one [`Readback`] is violated exactly when the
+    /// declaration does not permit that readback, and the violation shows it.
+    fn a_violation_shows_the_readback((declared, answers): &Script) -> Result<(), String> {
+        let text = |s: &str| Readback::Present(Value::String(s.to_string()));
+        let came_back = |readback: &Readback| match readback {
+            Readback::Present(got) => Outcome::Changed { got: got.clone() },
+            Readback::Absent => Outcome::Dropped,
+            Readback::Refused { reason } => Outcome::Refused {
+                reason: reason.clone(),
+            },
+        };
+        let carried = |back: &Readback, sent: Readback| (*back != sent).then(|| came_back(back));
+        let is_refused = |back: &Readback| matches!(back, Readback::Refused { .. });
+        let refusal = |back: &Readback| (!is_refused(back)).then_some(Outcome::NotRefused);
+
+        let collision = answers
+            .collide_key
+            .as_ref()
+            .and_then(|back| match declared.collision {
+                Collision::LastWins => carried(back, text("second")),
+                Collision::FirstWins => carried(back, text("first")),
+                Collision::Error => (!is_refused(back)).then(|| came_back(back)),
+                Collision::MultiValued => None,
+            });
+        let scope = match declared.multi_value {
+            Some((MultiValueScope::EdgeFieldsOnly, _)) => {
+                carried(&answers.joined, text("alpha,beta"))
+            }
+            Some((MultiValueScope::AllProperties, _)) | None => None,
+        };
+        let null = match declared.null {
+            Representability::Representable => {
+                carried(&answers.null, Readback::Present(Value::Null))
+            }
+            Representability::Dropped => None,
+            Representability::Error => refusal(&answers.null),
+        };
+        let schema = match declared.schema_required {
+            SchemaRequirement::Open => carried(&answers.novel_key, text("carried")),
+            SchemaRequirement::Declared => refusal(&answers.novel_key),
+        };
+
+        let report = certified(&(
+            declared.clone(),
+            Answers {
+                authored_id: [None, None],
+                multi_value: None,
+                ..answers.clone()
+            },
+        ))
+        .map_err(|e| format!("{e:#}"))?;
+        for (clause, demanded) in [
+            (Clause::Collision, collision),
+            (Clause::MultiValue, scope),
+            (Clause::Null, null),
+            (Clause::SchemaRequired, schema),
+        ] {
+            let got: Vec<&Outcome> = report
+                .violations
+                .iter()
+                .filter(|v| v.clause == clause)
+                .map(|v| &v.outcome)
+                .collect();
+            demand!(
+                got == demanded.iter().collect::<Vec<_>>(),
+                "{clause}: demanded {demanded:?}, got {got:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_violation_reports_what_came_back() {
+        let judged = |back: Readback| {
+            script(|d, a| {
+                d.null = Representability::Representable;
+                d.multi_value = Some((MultiValueScope::EdgeFieldsOnly, MultiValueSemantics::List));
+                a.collide_key = Some(back.clone());
+                a.joined = back.clone();
+                a.null = back.clone();
+                a.novel_key = back;
+            })
+        };
+        hold(
+            vec![
+                judged(Readback::Absent),
+                judged(Readback::Refused {
+                    reason: "taken".to_string(),
+                }),
+                judged(Readback::Present(Value::Null)),
+            ],
+            (strategies::declaration(), strategies::answers()),
+            a_violation_shows_the_readback,
+        );
+    }
+
+    fn a_closed_carrier_is_named_with_its_reason(
+        boundaries: &Vec<Option<String>>,
+    ) -> Result<(), String> {
+        let report = certified(&script(|_, a| a.boundaries = boundaries.clone()))
+            .map_err(|e| format!("{e:#}"))?;
+        let demanded: Vec<String> = SCRIPTED_LEGS
+            .iter()
+            .zip(boundaries)
+            .filter_map(|(carrier, closed)| {
+                closed.as_ref().map(|reason| {
+                    format!(
+                        "{}/create: refuses an ordinary property write ({reason}), so \
+                         property_keys and property_values are NOT driven over it",
+                        carrier.leg
+                    )
+                })
+            })
+            .collect();
+        demand!(
+            report.undriven_routes == demanded,
+            "demanded {demanded:#?}, got {:#?}",
+            report.undriven_routes
+        );
+        let any_open = boundaries.iter().any(|closed| closed.is_none());
+        for clause in [
+            ClauseId::PropertyKeysReservedPrefixes,
+            ClauseId::PropertyKeysCase,
+            ClauseId::PropertyKeysSchemaRequired,
+            ClauseId::PropertyValuesTypes,
+            ClauseId::PropertyValuesEmptyString,
+            ClauseId::PropertyValuesNull,
+        ] {
+            demand!(
+                report.probed.contains(&clause) == any_open
+                    && is_unmarked_gap(&report, clause) != any_open,
+                "{clause} must be driven exactly when a carrier is open ({any_open})\n{}",
+                report.render()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_closed_carrier_is_reported_once_with_its_reason() {
+        let closed = || Some("read only".to_string());
+        hold(
+            vec![vec![None, closed()], vec![closed(), closed()], vec![]],
+            strategies::boundaries(),
+            a_closed_carrier_is_named_with_its_reason,
+        );
     }
 
     /// A sibling-order violation must not abort the rest of its pass: an
@@ -2801,28 +3553,30 @@ mod tests {
     /// GAP against a clause the format does drive.
     #[test]
     fn a_sibling_order_violation_still_leaves_the_later_clauses_probed() {
-        let yaml = crate::fixture::MINIMAL
-            .replace(
-                "\n  - clause: ordering_sibling_order\n    reason: no stub in this crate drives it; the org harness does",
-                "",
-            )
-            .replace(
-                "\n  - clause: hosted_kinds\n    reason: no stub in this crate drives it; the org harness does",
-                "",
-            )
+        let yaml = [
+            "ordering_sibling_order",
+            "hosted_kinds",
             // The order-key observation drives this one as a side effect.
-            .replace(
-                "\n  - clause: ordering_order_key_durable\n    reason: no stub in this crate drives it; the org harness does",
-                "",
-            )
-            .replace(
+            "ordering_order_key_durable",
+        ]
+        .iter()
+        .fold(
+            crate::fixture::minimal_with(
                 "sibling_order: file_position",
                 "sibling_order: fractional_index",
-            );
-        let stub = OrderedStub {
-            profile: CapabilityProfile::from_yaml(&yaml).expect("stub profile parses"),
-        };
-        let report = certify(&stub).expect("certification runs");
+            ),
+            |yaml, clause| crate::fixture::without_marker(&yaml, clause),
+        );
+        let report = certify(&ScriptedStub::new(
+            &yaml,
+            Answers {
+                sibling_order: kept(),
+                writes_order_key: Some(false),
+                observed_kinds: Some(kinds([HostedKind::Hierarchical])),
+                ..Answers::unimplemented()
+            },
+        ))
+        .expect("certification runs");
 
         assert_eq!(
             report

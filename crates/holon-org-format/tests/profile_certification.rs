@@ -24,6 +24,7 @@
 //!
 //! Both legs erase `_`-prefixed keys (`models.rs:886`, `:894`, `:909`).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use holon_api::EntityUri;
@@ -37,6 +38,7 @@ use holon_capability::ConstraintId;
 use holon_capability::ConstructOutcome;
 use holon_capability::DisagreementOutcome;
 use holon_capability::Extension;
+use holon_capability::HostedKind;
 use holon_capability::IdCarrier;
 use holon_capability::InlineConstruct;
 use holon_capability::Leg;
@@ -895,7 +897,7 @@ impl CertifiableFormat for OrgFormat {
     /// Block-only (`crates/holon-core/src/file_format.rs:26-35`), so every
     /// entity it produces has a place in a tree and a free-standing typed row
     /// has no org representation at all.
-    fn all_entities_hierarchical(&self) -> anyhow::Result<Option<bool>> {
+    fn observed_kinds(&self) -> anyhow::Result<Option<BTreeSet<HostedKind>>> {
         let parsed = parse_org_file(
             Path::new(FILE),
             BASE_FIXTURE,
@@ -903,10 +905,18 @@ impl CertifiableFormat for OrgFormat {
             Path::new(ROOT),
         )
         .map_err(|e| anyhow::anyhow!("the base fixture must parse: {e}"))?;
-        // Every parsed block names a parent; nothing free-standing can come
-        // out.
         Ok(Some(
-            parsed.blocks.iter().all(|b| !b.parent_id.id().is_empty()),
+            parsed
+                .blocks
+                .iter()
+                .map(|b| {
+                    if b.parent_id.is_no_parent() {
+                        HostedKind::FreeStanding
+                    } else {
+                        HostedKind::Hierarchical
+                    }
+                })
+                .collect(),
         ))
     }
 

@@ -4,6 +4,22 @@
 //! and a drifted fixture is how a test starts certifying something other than
 //! what it claims.
 
+use std::collections::BTreeSet;
+
+use holon_api::Value;
+
+use crate::axes::Collision;
+use crate::axes::HostedKind;
+use crate::axes::IdOrigin;
+use crate::axes::IdSpace;
+use crate::axes::MultiValueScope;
+use crate::axes::MultiValueSemantics;
+use crate::axes::Representability;
+use crate::axes::SchemaRequirement;
+use crate::axes::SiblingOrder;
+use crate::certify::MultiValueReadback;
+use crate::certify::Readback;
+
 /// A complete, deliberately UNREMARKABLE profile: every axis present, nothing
 /// declared that a lossless format would contradict.
 pub const MINIMAL: &str = r#"
@@ -210,11 +226,160 @@ fidelity_axes:
 /// `MINIMAL` with one `old` substring swapped for `new` — the way every test
 /// states the ONE clause it is about.
 pub fn minimal_with(old: &str, new: &str) -> String {
+    swapped(MINIMAL, old, new)
+}
+
+fn swapped(yaml: &str, old: &str, new: &str) -> String {
     assert!(
-        MINIMAL.contains(old),
+        yaml.contains(old),
         "fixture drift: {old:?} is no longer in the minimal profile"
     );
-    MINIMAL.replace(old, new)
+    yaml.replace(old, new)
+}
+
+/// `yaml` without the `not_yet_certified` marker of `clause`.
+pub fn without_marker(yaml: &str, clause: &str) -> String {
+    let head = format!("  - clause: {clause}\n    reason: ");
+    let start = yaml
+        .find(&head)
+        .unwrap_or_else(|| panic!("fixture drift: {clause} carries no marker"));
+    let reason = start + head.len();
+    let end = reason + yaml[reason..].find('\n').expect("a reason ends its line") + 1;
+    format!("{}{}", &yaml[..start], &yaml[end..])
+}
+
+/// The clauses whose probes [`Answers`] scripts. [`Declaration::yaml`] strips
+/// their markers, so each one that a run does not drive is a gap.
+const SCRIPTED_CLAUSES: [&str; 7] = [
+    "hosted_kinds",
+    "property_keys_collision",
+    "property_values_multi_value",
+    "ordering_sibling_order",
+    "ordering_order_key_durable",
+    "identity_id_space",
+    "identity_id_origin",
+];
+
+/// The declarations that the answers in [`Answers`] can confirm or falsify.
+#[derive(Debug, Clone)]
+pub struct Declaration {
+    pub collision: Collision,
+    pub schema_required: SchemaRequirement,
+    pub null: Representability,
+    /// `None` is `kind: none`; `Some` is one comma-delimited field.
+    pub multi_value: Option<(MultiValueScope, MultiValueSemantics)>,
+    pub sibling_order: SiblingOrder,
+    pub hosted_kinds: BTreeSet<HostedKind>,
+    pub id_space: IdSpace,
+    pub id_origin: IdOrigin,
+}
+
+impl Declaration {
+    /// What [`MINIMAL`] declares.
+    pub fn minimal() -> Self {
+        Self {
+            collision: Collision::LastWins,
+            schema_required: SchemaRequirement::Open,
+            null: Representability::Dropped,
+            multi_value: None,
+            sibling_order: SiblingOrder::FilePosition,
+            hosted_kinds: BTreeSet::from([HostedKind::Hierarchical]),
+            id_space: IdSpace::OpaqueString,
+            id_origin: IdOrigin::Authored,
+        }
+    }
+
+    pub fn yaml(&self) -> String {
+        fn word(value: impl serde::Serialize) -> String {
+            serde_json::to_string(&value).expect("a declaration serialises")
+        }
+        let multi_value = match self.multi_value {
+            None => "multi_value:\n      kind: none".to_string(),
+            Some((scope, semantics)) => format!(
+                "multi_value:\n      kind: delimited\n      separators: [\",\"]\n      \
+                 semantics: {}\n      scope: {}",
+                word(semantics),
+                word(scope)
+            ),
+        };
+        let unmarked = SCRIPTED_CLAUSES
+            .iter()
+            .fold(MINIMAL.to_string(), |yaml, clause| {
+                without_marker(&yaml, clause)
+            });
+        [
+            (
+                "collision: last_wins",
+                format!("collision: {}", word(self.collision)),
+            ),
+            (
+                "schema_required: open",
+                format!("schema_required: {}", word(self.schema_required)),
+            ),
+            ("null: dropped", format!("null: {}", word(self.null))),
+            ("multi_value:\n      kind: none", multi_value),
+            (
+                "sibling_order: file_position",
+                format!("sibling_order: {}", word(self.sibling_order)),
+            ),
+            (
+                "hosted_kinds: [hierarchical]",
+                format!("hosted_kinds: {}", word(&self.hosted_kinds)),
+            ),
+            (
+                "id_space: opaque_string",
+                format!("id_space: {}", word(self.id_space)),
+            ),
+            (
+                "id_origin: authored",
+                format!("id_origin: {}", word(self.id_origin)),
+            ),
+        ]
+        .iter()
+        .fold(unmarked, |yaml, (old, new)| swapped(&yaml, old, new))
+    }
+}
+
+/// What a scripted format answers. An `Option` is `None` when the format does
+/// not implement that probe.
+#[derive(Debug, Clone)]
+pub struct Answers {
+    /// One entry for each carrier; `Some` is the reason a closed one gives.
+    pub boundaries: Vec<Option<String>>,
+    pub collide_key: Option<Readback>,
+    /// The ids that two ingests of the same authored id end up with.
+    pub authored_id: [Option<String>; 2],
+    /// The id that a non-uuid, non-path id ends up with.
+    pub opaque_id: Option<String>,
+    pub sibling_order: Option<Vec<String>>,
+    pub writes_order_key: Option<bool>,
+    pub observed_kinds: Option<BTreeSet<HostedKind>>,
+    pub multi_value: Option<MultiValueReadback>,
+    /// An ordinary property whose value contains the separator.
+    pub joined: Readback,
+    pub null: Readback,
+    /// A key that no schema declares.
+    pub novel_key: Readback,
+}
+
+impl Answers {
+    /// One open carrier that keeps what [`MINIMAL`] says it keeps, and no
+    /// answer to any optional probe.
+    pub fn unimplemented() -> Self {
+        Self {
+            boundaries: vec![None],
+            collide_key: None,
+            authored_id: [None, None],
+            opaque_id: None,
+            sibling_order: None,
+            writes_order_key: None,
+            observed_kinds: None,
+            multi_value: None,
+            joined: Readback::Present(Value::String("alpha,beta".to_string())),
+            null: Readback::Absent,
+            novel_key: Readback::Present(Value::String("carried".to_string())),
+        }
+    }
 }
 
 /// The three property-key lists of axis 3, drawn together.
@@ -259,7 +424,7 @@ pub mod strategies {
     use proptest::sample::select;
     use proptest::strategy::Union;
 
-    use super::KeyLists;
+    use super::*;
 
     /// A small alphabet so that a fresh key collides with a listed one often
     /// enough to exercise the boundary between "listed" and "not listed".
@@ -298,6 +463,176 @@ pub mod strategies {
             }
         }
         Union::new_weighted(sources).boxed()
+    }
+
+    pub fn declaration() -> impl Strategy<Value = Declaration> {
+        let multi_value = proptest::option::of((
+            select(vec![
+                MultiValueScope::AllProperties,
+                MultiValueScope::EdgeFieldsOnly,
+            ]),
+            select(vec![MultiValueSemantics::List, MultiValueSemantics::Set]),
+        ));
+        (
+            select(vec![
+                Collision::LastWins,
+                Collision::FirstWins,
+                Collision::Error,
+                Collision::MultiValued,
+            ]),
+            select(vec![SchemaRequirement::Open, SchemaRequirement::Declared]),
+            select(vec![
+                Representability::Representable,
+                Representability::Dropped,
+                Representability::Error,
+            ]),
+            multi_value,
+            select(vec![
+                SiblingOrder::FilePosition,
+                SiblingOrder::FractionalIndex,
+                SiblingOrder::ExplicitInteger,
+                SiblingOrder::LinkedList,
+                SiblingOrder::Unordered,
+            ]),
+            kinds(),
+            select(vec![
+                IdSpace::Uuid,
+                IdSpace::OpaqueString,
+                IdSpace::PathDerived,
+                IdSpace::NameDerived,
+                IdSpace::None,
+            ]),
+            select(vec![
+                IdOrigin::Authored,
+                IdOrigin::MintedOnWrite,
+                IdOrigin::DerivedFromPosition,
+            ]),
+        )
+            .prop_map(
+                |(
+                    collision,
+                    schema_required,
+                    null,
+                    multi_value,
+                    sibling_order,
+                    hosted_kinds,
+                    id_space,
+                    id_origin,
+                )| Declaration {
+                    collision,
+                    schema_required,
+                    null,
+                    multi_value,
+                    sibling_order,
+                    hosted_kinds,
+                    id_space,
+                    id_origin,
+                },
+            )
+    }
+
+    /// Answers of a format with one open carrier. Each optional probe is
+    /// unanswered in about one case of four.
+    pub fn answers() -> impl Strategy<Value = Answers> {
+        let word = |words: &[&str]| select(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        let words = |lists: &[&[&str]]| {
+            select(
+                lists
+                    .iter()
+                    .map(|l| l.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let authored = || {
+            answered(word(&[
+                "block:authored-identity",
+                "block:pos-1",
+                "block:minted-2",
+            ]))
+        };
+        (
+            answered(readback()),
+            (authored(), authored()),
+            answered(word(&["block:not-a-uuid-just-text", "block:minted-3"])),
+            answered(words(&[
+                &["First", "Second", "Third"],
+                &["Second", "First", "Third"],
+                &[],
+            ])),
+            answered(any::<bool>()),
+            answered(kinds()),
+            answered(prop_oneof![
+                3 => words(&[&["beta", "alpha"], &["alpha", "beta"], &["beta,alpha"]])
+                    .prop_map(MultiValueReadback::Values),
+                1 => Just(MultiValueReadback::Refused { reason: "not an id".to_string() }),
+            ]),
+            readback(),
+            readback(),
+            readback(),
+        )
+            .prop_map(
+                |(
+                    collide_key,
+                    (first_id, second_id),
+                    opaque_id,
+                    sibling_order,
+                    writes_order_key,
+                    observed_kinds,
+                    multi_value,
+                    joined,
+                    null,
+                    novel_key,
+                )| Answers {
+                    boundaries: vec![None],
+                    collide_key,
+                    authored_id: [first_id, second_id],
+                    opaque_id,
+                    sibling_order,
+                    writes_order_key,
+                    observed_kinds,
+                    multi_value,
+                    joined,
+                    null,
+                    novel_key,
+                },
+            )
+    }
+
+    /// None to three carriers, each open or closed with a reason.
+    pub fn boundaries() -> impl Strategy<Value = Vec<Option<String>>> {
+        vec(proptest::option::of("[a-z]{1,8} [a-z]{1,8}"), 0..=3)
+    }
+
+    /// Present with any value, among them each value that a probe sends.
+    pub fn readback() -> impl Strategy<Value = Readback> {
+        let sent = ["first", "second", "carried", "alpha,beta"].map(|s| s.to_string());
+        prop_oneof![
+            4 => prop_oneof![
+                2 => Just(Value::Null),
+                4 => select(sent.to_vec()).prop_map(Value::String),
+                1 => "[a-z]{0,3}".prop_map(Value::String),
+                1 => any::<i64>().prop_map(Value::Integer),
+                1 => any::<bool>().prop_map(Value::Boolean),
+            ]
+            .prop_map(Readback::Present),
+            1 => Just(Readback::Absent),
+            1 => "[a-z]{1,8}".prop_map(|reason| Readback::Refused { reason }),
+        ]
+    }
+
+    fn kinds() -> impl Strategy<Value = BTreeSet<HostedKind>> {
+        proptest::sample::subsequence(
+            vec![HostedKind::Hierarchical, HostedKind::FreeStanding],
+            0..=2,
+        )
+        .prop_map(|kinds| kinds.into_iter().collect())
+    }
+
+    fn answered<S: Strategy>(answer: S) -> impl Strategy<Value = Option<S::Value>>
+    where
+        S::Value: Clone,
+    {
+        proptest::option::weighted(0.75, answer)
     }
 
     /// A key list set together with a key asked about.
