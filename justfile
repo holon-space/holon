@@ -1537,15 +1537,28 @@ check-web-arm:
 # cargo command allowed here is `cargo fmt` (it reads the tree and builds
 # nothing): any other fails scripts/test-cargo-free-checks.py.
 # Every script runs and prints one `PASS <name>` or `FAIL <name> (exit N)` line.
-cargo-free-checks:
+# `skip` names steps that the caller's diff cannot turn red: only `lane-checks` gives it, a gate never does.
+cargo-free-checks *skip:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p target/gate-logs
     failed=""
+    for step in {{skip}}; do
+        case $step in
+            model-checking-trigger | model-checking-cache | known-reds-fixture | known-reds-property-checks) ;;
+            *) echo "cargo-free-checks: $step is no step that a caller may skip"; exit 1 ;;
+        esac
+    done
     # check <name> <log> <command...>: the exit is the command's, or tee's when only tee failed.
     check() {
         local name=$1 log=$2 st rc
         shift 2
+        case " {{skip}} " in *" $name "*)
+            # An empty diff gives the skip line. The log gets it too, so no earlier PASS stays there.
+            ./scripts/lane-check-map.py "$name" </dev/null | tee "$log"
+            return
+            ;;
+        esac
         set +e
         "$@" 2>&1 | tee "$log"
         st=("${PIPESTATUS[@]}")
@@ -1635,8 +1648,9 @@ cargo-free-checks:
 
 # The fast checks a lane runs before verify: the cargo-free checks, machete,
 # arch-validate and
-# deny always; archlint and deny's advisories only when the diff from the fork
-# point of `base` reaches them (scripts/lane-check-map.py), so a new advisory on an unchanged
+# deny always; archlint, deny's advisories and the cargo-free checks' tests of their own
+# scripts only when the diff from the fork point of `base` reaches them
+# (scripts/lane-check-map.py), so a new advisory on an unchanged
 # lock file stays the gate's. Each mapped check it skips prints why.
 lane-checks base:
     #!/usr/bin/env bash
@@ -1653,7 +1667,13 @@ lane-checks base:
             failed+=" $name"
         fi
     }
-    run cargo-free-checks env MODEL_CHECK_BASE={{base}} just cargo-free-checks
+    skip=""
+    for step in model-checking-trigger model-checking-cache known-reds-fixture known-reds-property-checks; do
+        verdict=$(./scripts/lane-check-map.py "$step" <<<"$changed")
+        [ "$verdict" = run ] || skip+=" $step"
+    done
+    # shellcheck disable=SC2086 # one word per step
+    run cargo-free-checks env MODEL_CHECK_BASE={{base}} just cargo-free-checks $skip
     run machete just machete
     run arch-validate just arch-validate
     advisories=$(./scripts/lane-check-map.py deny-advisories <<<"$changed")
