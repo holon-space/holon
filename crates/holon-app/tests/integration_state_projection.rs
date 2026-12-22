@@ -26,8 +26,12 @@
 //! PLACEMENT (below the hierarchy, behind a divider) and its deletion
 //! stickiness; this one pins what the section RESOLVES TO
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -39,13 +43,23 @@ use holon_app::integration_projection::IntegrationStatus;
 use holon_app::integration_projection::TABLE_COLUMNS;
 use holon_app::integration_projection::integration_row_id;
 use holon_app::integration_projection::set_integration_status;
+use holon_app::integrations_settings::ConfigureProgress;
 use holon_app::integrations_settings::IntegrationsSettingsVm;
 use holon_loro_wiring::EventInfraModule;
+use holon_mcp_client::BUNDLED_SIDECARS;
+use holon_mcp_client::BundledSidecar;
 use holon_mcp_client::IntegrationConfigStore;
+use holon_mcp_client::IntegrationFileConfig;
 use holon_mcp_client::integration_state::Configuration;
 use holon_mcp_client::integration_state::CredentialRef;
 use holon_mcp_client::integration_state::Credentials;
 use holon_mcp_client::integration_state::IntegrationState;
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 
 const LEFT_SIDEBAR_ID: &str = "block:default-left-sidebar";
 
@@ -1025,12 +1039,8 @@ fn the_mirror_is_quiet_once_start_returns() {
     });
 }
 
-/// A quit while the watchers' first runs are pending must not fail the boot
-/// step: `start` is `.expect`ed at the wiring site.
-///
-/// Single-threaded, so the pumps (spawned inside `start`) are each polled once
-/// up to their first database await before the canceller task runs: the
-/// cancellation always lands before any first run finishes.
+/// A quit as soon as `start` has registered its background work must not fail
+/// the boot step: `start` is `.expect`ed at the wiring site.
 #[test]
 fn a_shutdown_during_start_does_not_fail_it() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1046,13 +1056,12 @@ fn a_shutdown_during_start_does_not_fail_it() {
         let state_dir = dir.path().join("integrations");
         std::fs::create_dir_all(&state_dir).expect("state dir");
         let store = store_with(&state_dir, &["todoist"]);
-        let pumps = store.providers().len() * 2;
         let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
 
         let canceller = tokio::spawn({
             let shutdown = shutdown.clone();
             async move {
-                while shutdown.registered().len() < pumps {
+                while shutdown.registered().is_empty() {
                     tokio::task::yield_now().await;
                 }
                 shutdown.token().cancel();
@@ -1145,5 +1154,881 @@ fn a_shutdown_from_another_thread_while_the_watchers_spawn_does_not_fail_start()
                 .unwrap_or_else(|e| panic!("attempt {attempt}: start panicked on shutdown: {e}"))
                 .unwrap_or_else(|e| panic!("attempt {attempt}: start failed on shutdown: {e:#}"));
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The mirror follows the store, whatever changes and in whatever order.
+// ---------------------------------------------------------------------------
+
+/// How long a held run waits for another run to overtake it. A projector that
+/// never runs two projections at once always uses it up.
+const OVERTAKE_BOUND: Duration = Duration::from_secs(1);
+const SETTLE_BOUND: Duration = Duration::from_secs(10);
+
+const CONSENT_PROVIDERS: [&str; 2] = ["gcal", "gmail"];
+const PROVIDER_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// What the projector sends to the database, seen at `DbHandle::execute`.
+#[derive(Default)]
+struct Statements {
+    upserts: usize,
+    /// Projections whose last statement, the prune, was answered.
+    finished: usize,
+    side_by_side: bool,
+    hold_next: bool,
+    held: bool,
+}
+
+/// Counts the statements of the projector, and can stop one projection between
+/// its read of the store and its first write.
+#[derive(Default)]
+struct StatementWatch {
+    statements: Mutex<Statements>,
+    released: Condvar,
+}
+
+impl StatementWatch {
+    fn lock(&self) -> MutexGuard<'_, Statements> {
+        self.statements.lock().expect("the statement watch")
+    }
+
+    fn upsert_begins(&self) {
+        let mut s = self.lock();
+        // Projections in turn finish one prune per full set of rows; two at
+        // once send the first row of the next set before that prune.
+        s.side_by_side |= s.upserts / BUNDLED_SIDECARS.len() != s.finished;
+        s.upserts += 1;
+        if std::mem::take(&mut s.hold_next) {
+            s.held = true;
+            while s.held {
+                s = self.released.wait(s).expect("the statement watch");
+            }
+        }
+    }
+
+    fn hold_next_run(self: &Arc<Self>) -> Hold {
+        self.lock().hold_next = true;
+        Hold(self.clone())
+    }
+
+    async fn until(&self, what: &str, seen: impl Fn(&Statements) -> bool) {
+        let deadline = Instant::now() + SETTLE_BOUND;
+        while !seen(&self.lock()) {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// Releases the held run when dropped, so a failing assertion cannot leave a
+/// worker thread blocked.
+struct Hold(Arc<StatementWatch>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.hold_next = false;
+        s.held = false;
+        self.0.released.notify_all();
+    }
+}
+
+struct Prune;
+
+#[derive(Default)]
+struct SqlField(String);
+
+impl tracing::field::Visit for SqlField {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "sql" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+struct WatchLayer(Arc<StatementWatch>);
+
+impl<S> tracing_subscriber::Layer<S> for WatchLayer
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() != "execute" {
+            return;
+        }
+        let mut sql = SqlField::default();
+        attrs.record(&mut sql);
+        if sql.0.starts_with("INSERT INTO integration_state") {
+            self.0.upsert_begins();
+        } else if sql
+            .0
+            .starts_with("DELETE FROM integration_state WHERE id NOT IN")
+        {
+            ctx.span(id)
+                .expect("a new span is registered")
+                .extensions_mut()
+                .insert(Prune);
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        let span = ctx.span(&id).expect("a closing span is registered");
+        if span.extensions().get::<Prune>().is_some() {
+            self.0.lock().finished += 1;
+        }
+    }
+}
+
+/// A runtime whose every thread reports to the returned watch. The watch is per
+/// thread rather than global: other tests may share this process.
+fn watched_runtime() -> (
+    tokio::runtime::Runtime,
+    Arc<StatementWatch>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let watch = Arc::new(StatementWatch::default());
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::INFO)
+            .with(WatchLayer(watch.clone())),
+    );
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        // A held run blocks one worker; the others carry on.
+        .worker_threads(4)
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
+        .enable_all()
+        .build()
+        .expect("runtime");
+    (rt, watch, guard)
+}
+
+/// The user's own file for a provider that this build ships.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserFile {
+    Absent,
+    SameText,
+    Override,
+    OldFormat,
+    Broken,
+}
+
+impl UserFile {
+    /// The file's text. An override sends the code exchange to `token_url`.
+    fn text(self, bundled: &BundledSidecar, token_url: &str) -> Option<String> {
+        match self {
+            Self::Absent => None,
+            Self::SameText => Some(bundled.yaml.to_string()),
+            Self::Override => Some(
+                bundled
+                    .yaml
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with("display_name:") {
+                            format!("display_name: \"My {}\"\n", bundled.provider)
+                        } else {
+                            format!("{}\n", line.replace(PROVIDER_TOKEN_URL, token_url))
+                        }
+                    })
+                    .collect(),
+            ),
+            Self::OldFormat => Some(
+                bundled
+                    .yaml
+                    .replace("\nschema_version: 2\n", "\nschema_version: 1\n"),
+            ),
+            Self::Broken => Some("schema_version: 2\nholon: [".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Change {
+    Switch {
+        provider: &'static str,
+        on: bool,
+    },
+    /// Starts the provider's consent flow, or answers the one that waits.
+    /// Consent is given only to a provider whose file is an override: any other
+    /// text names the real token endpoint.
+    Consent {
+        provider: &'static str,
+        grant: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Step {
+    changes: Vec<Change>,
+    /// Made while the projection that `changes` causes has read the store and
+    /// written nothing.
+    while_held: Option<Change>,
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    on: Vec<bool>,
+    files: Vec<UserFile>,
+    /// Made while the first projection of `start` has read the store and
+    /// written nothing.
+    during_start: Option<Change>,
+    steps: Vec<Step>,
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    let names: Vec<&'static str> = BUNDLED_SIDECARS.iter().map(|b| b.provider).collect();
+    prop_oneof![
+        (prop::sample::select(names), any::<bool>())
+            .prop_map(|(provider, on)| Change::Switch { provider, on }),
+        (
+            prop::sample::select(CONSENT_PROVIDERS.to_vec()),
+            any::<bool>()
+        )
+            .prop_map(|(provider, grant)| Change::Consent { provider, grant }),
+    ]
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let n = BUNDLED_SIDECARS.len();
+    let file = prop_oneof![
+        2 => Just(UserFile::Absent),
+        1 => Just(UserFile::SameText),
+        2 => Just(UserFile::Override),
+        1 => Just(UserFile::OldFormat),
+        1 => Just(UserFile::Broken),
+    ];
+    let step = (
+        prop::collection::vec(change(), 1..=2),
+        prop::option::weighted(0.3, change()),
+    )
+        .prop_map(|(changes, while_held)| Step {
+            changes,
+            while_held,
+        });
+    (
+        prop::collection::vec(any::<bool>(), n),
+        prop::collection::vec(file, n),
+        prop::option::weighted(0.3, change()),
+        prop::collection::vec(step, 0..=4),
+    )
+        .prop_map(|(on, files, during_start, steps)| Case {
+            on,
+            files,
+            during_start,
+            steps,
+        })
+}
+
+fn fixed_cases() -> Vec<(&'static str, Case)> {
+    let n = BUNDLED_SIDECARS.len();
+    let untouched = Case {
+        on: vec![false; n],
+        files: vec![UserFile::Absent; n],
+        during_start: None,
+        steps: vec![],
+    };
+    let switch_on = |provider| Change::Switch { provider, on: true };
+    let consent = |grant| Change::Consent {
+        provider: "gcal",
+        grant,
+    };
+    let alone = |change| Step {
+        changes: vec![change],
+        while_held: None,
+    };
+    vec![
+        (
+            "a run that read the store before a change is overtaken by the run of that change",
+            Case {
+                steps: vec![Step {
+                    changes: vec![switch_on("todoist")],
+                    while_held: Some(switch_on("gcal")),
+                }],
+                ..untouched.clone()
+            },
+        ),
+        (
+            "a switch turns on while the first projection of start is under way",
+            Case {
+                during_start: Some(switch_on("todoist")),
+                ..untouched.clone()
+            },
+        ),
+        (
+            "a consent flow starts while the first projection of start is under way",
+            Case {
+                during_start: Some(consent(false)),
+                ..untouched.clone()
+            },
+        ),
+        (
+            "a consent flow starts and is refused",
+            Case {
+                steps: vec![alone(consent(false)), alone(consent(false))],
+                ..untouched.clone()
+            },
+        ),
+        (
+            "a consent flow starts and is granted",
+            Case {
+                files: vec![UserFile::Override; n],
+                steps: vec![alone(consent(true)), alone(consent(true))],
+                ..untouched.clone()
+            },
+        ),
+        (
+            "every kind of user file, and nothing changes",
+            Case {
+                files: [
+                    UserFile::Absent,
+                    UserFile::SameText,
+                    UserFile::Override,
+                    UserFile::OldFormat,
+                    UserFile::Broken,
+                ]
+                .into_iter()
+                .cycle()
+                .take(n)
+                .collect(),
+                ..untouched
+            },
+        ),
+    ]
+}
+
+/// Hands the consent page's address to the test in place of a browser.
+struct ConsentPage(Mutex<Option<tokio::sync::oneshot::Sender<String>>>);
+
+impl holon_mcp_client::oauth_bootstrap::BrowserOpener for ConsentPage {
+    fn open(&self, url: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .expect("consent page")
+            .take()
+            .expect("one flow opens one page")
+            .send(url.to_string())
+            .map_err(|url| anyhow::anyhow!("nobody waits for the consent page {url}"))
+    }
+}
+
+struct WaitingFlow {
+    page: String,
+    outcome: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl WaitingFlow {
+    /// The user's answer: the redirect that a browser would follow.
+    async fn answer(self, grant: bool) {
+        let param = |name: &str| {
+            self.page
+                .split(['?', '&'])
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_else(|| panic!("the consent page has no {name}: {}", self.page))
+        };
+        let port: u16 = param("redirect_uri")
+            .strip_prefix("http%3A%2F%2F127.0.0.1%3A")
+            .expect("a loopback redirect")
+            .parse()
+            .expect("a port");
+        let answer = if grant {
+            "code=granted"
+        } else {
+            "error=access_denied"
+        };
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the flow listens for its redirect");
+        sock.write_all(
+            format!(
+                "GET /?{answer}&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                param("state")
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send the redirect");
+        let outcome = self.outcome.await.expect("the consent flow must not panic");
+        assert_eq!(outcome.is_ok(), grant, "consent flow outcome: {outcome:?}");
+    }
+}
+
+/// A token endpoint that grants every exchange.
+async fn token_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the token endpoint");
+    let addr = listener.local_addr().expect("token endpoint address");
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut request = vec![0u8; 8192];
+            let _read = sock.read(&mut request).await.expect("read the exchange");
+            let body = r#"{"access_token":"a","expires_in":3599,"refresh_token":"r"}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("grant the exchange");
+        }
+    });
+    format!("http://{addr}/token")
+}
+
+fn write_private(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).expect("write credential");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict credential");
+    }
+}
+
+/// What the user did, kept beside the product's own state.
+struct Expected {
+    enabled: bool,
+    configured: bool,
+    progress: ConfigureProgress,
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    vm: Arc<IntegrationsSettingsVm>,
+    store: Arc<IntegrationConfigStore>,
+    files: BTreeMap<&'static str, UserFile>,
+    /// The text that governs each provider.
+    winners: BTreeMap<&'static str, String>,
+    expected: BTreeMap<&'static str, Expected>,
+    flows: BTreeMap<&'static str, WaitingFlow>,
+}
+
+impl World {
+    fn new(case: &Case, token_url: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = BTreeMap::new();
+        let mut winners = BTreeMap::new();
+        let mut expected = BTreeMap::new();
+        let mut on = Vec::new();
+        for ((bundled, &file), &enabled) in BUNDLED_SIDECARS.iter().zip(&case.files).zip(&case.on) {
+            let provider = bundled.provider;
+            let text = file.text(bundled, token_url);
+            if let Some(text) = &text {
+                std::fs::write(dir.path().join(format!("{provider}.yaml")), text)
+                    .expect("install the user's file");
+            }
+            let winner = match file {
+                UserFile::Override => text.expect("an override has a text"),
+                _ => bundled.yaml.to_string(),
+            };
+            files.insert(provider, file);
+            winners.insert(provider, winner);
+            expected.insert(
+                provider,
+                Expected {
+                    enabled,
+                    configured: false,
+                    progress: ConfigureProgress::Idle,
+                },
+            );
+            if enabled {
+                on.push(provider);
+            }
+        }
+        for provider in CONSENT_PROVIDERS {
+            for part in ["id", "secret"] {
+                write_private(&dir.path().join(format!("{provider}-client-{part}")), "x");
+            }
+        }
+        let store = store_with(dir.path(), &on);
+        let vm = Arc::new(IntegrationsSettingsVm::new(
+            store.clone(),
+            holon_mcp_client::CredentialRoot::new(dir.path()),
+        ));
+        Self {
+            dir,
+            vm,
+            store,
+            files,
+            winners,
+            expected,
+            flows: BTreeMap::new(),
+        }
+    }
+
+    async fn apply(&mut self, change: &Change) {
+        match *change {
+            Change::Switch { provider, on } => {
+                self.vm.set_enabled(provider, on).expect("switch");
+                self.expected.get_mut(provider).expect("bundled").enabled = on;
+            }
+            Change::Consent { provider, grant } => {
+                let grant = grant && self.files[provider] == UserFile::Override;
+                let row = self.expected.get_mut(provider).expect("bundled");
+                if let Some(flow) = self.flows.remove(provider) {
+                    flow.answer(grant).await;
+                    row.progress = if grant {
+                        row.enabled = true;
+                        row.configured = true;
+                        ConfigureProgress::Succeeded
+                    } else {
+                        ConfigureProgress::Failed(String::new())
+                    };
+                } else {
+                    let (page_tx, page_rx) = tokio::sync::oneshot::channel();
+                    let vm = self.vm.clone();
+                    let outcome = tokio::spawn(async move {
+                        let browser = ConsentPage(Mutex::new(Some(page_tx)));
+                        vm.configure(provider, &browser, Duration::from_secs(600))
+                            .await
+                    });
+                    let page = page_rx.await.expect("the flow opens the consent page");
+                    self.flows.insert(provider, WaitingFlow { page, outcome });
+                    row.progress = ConfigureProgress::AwaitingConsent;
+                }
+            }
+        }
+    }
+
+    /// Each provider's content is the parse of the text that governs it.
+    fn content_faults(&self) -> Vec<String> {
+        let installed =
+            holon_mcp_client::integration_config::scan_installed_sidecars(self.dir.path())
+                .expect("scan the user's files");
+        let value = |config: &IntegrationFileConfig| {
+            (
+                serde_yaml::to_value(config).expect("config serializes"),
+                serde_yaml::to_value(config.sidecar()).expect("sidecar serializes"),
+            )
+        };
+        let mut faults = Vec::new();
+        for entry in self.store.roster().entries() {
+            let provider = entry.name.as_str();
+            let content = holon_mcp_client::provider_content_from(entry, &installed)
+                .unwrap_or_else(|e| panic!("'{provider}' has content: {e:#}"));
+            let winner =
+                IntegrationFileConfig::from_yaml(&self.winners[provider]).expect("winner parses");
+            if value(&content.config) != value(&winner) {
+                faults.push(format!(
+                    "content: '{provider}' does not carry the text that governs it"
+                ));
+            }
+            let passed_over =
+                matches!(self.files[provider], UserFile::OldFormat | UserFile::Broken);
+            if content.superseded.is_some() != passed_over {
+                faults.push(format!(
+                    "content: '{provider}' with {:?} discloses {:?}",
+                    self.files[provider], content.superseded
+                ));
+            }
+        }
+        faults
+    }
+
+    /// Where `table` contradicts what the user did.
+    fn row_faults(&self, table: &Mirror) -> Vec<String> {
+        let mut faults = Vec::new();
+        for (provider, expected) in &self.expected {
+            let row = &table[&integration_row_id(provider)];
+            let winner =
+                IntegrationFileConfig::from_yaml(&self.winners[provider]).expect("winner parses");
+            let said = row["configure_progress"].as_string().expect("text");
+            let progress = expected.progress.message().unwrap_or_default();
+            let progress_fits = match expected.progress {
+                ConfigureProgress::Failed(_) => said.starts_with(&progress),
+                _ => said == progress,
+            };
+            let config_status = if expected.configured {
+                "configured"
+            } else {
+                "unconfigured"
+            };
+            if row["enabled"] != holon_api::Value::Integer(i64::from(expected.enabled))
+                || row["config_status"].as_string() != Some(config_status)
+                || row["display_name"].as_string() != winner.display_name.as_deref()
+                || !progress_fits
+            {
+                faults.push(format!(
+                    "at rest: the row of '{provider}' contradicts the user's actions: {row:?}"
+                ));
+            }
+        }
+        faults
+    }
+}
+
+/// The derived columns of `integration_state`, by row id. `status` belongs to
+/// the connect tasks and the two stamps are not derived from the store.
+type Mirror = BTreeMap<String, BTreeMap<&'static str, holon_api::Value>>;
+
+async fn mirror(db: &holon::storage::DbHandle) -> Mirror {
+    let columns: Vec<&'static str> = TABLE_COLUMNS
+        .iter()
+        .copied()
+        .filter(|c| !["status", "updated_at", "_change_origin"].contains(c))
+        .collect();
+    db.query(
+        &format!("SELECT {} FROM integration_state", columns.join(", ")),
+        HashMap::new(),
+    )
+    .await
+    .expect("read the mirror")
+    .into_iter()
+    .map(|row| {
+        let id = row["id"].as_string().expect("a row id").to_string();
+        (id, columns.iter().map(|&c| (c, row[c].clone())).collect())
+    })
+    .collect()
+}
+
+struct Rig {
+    db: holon::storage::DbHandle,
+    /// A second database, which only [`Rig::fresh_projection`] writes.
+    scratch: holon::storage::DbHandle,
+    watch: Arc<StatementWatch>,
+    token_url: String,
+}
+
+impl Rig {
+    /// What one projection writes over the current state.
+    async fn fresh_projection(&self, world: &World) -> Mirror {
+        IntegrationStateProjector::new(self.scratch.clone(), world.vm.clone())
+            .project()
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await
+            .expect("fresh projection");
+        mirror(&self.scratch).await
+    }
+
+    /// Waits until no projection is under way and the table equals the store.
+    async fn settles(&self, world: &World, when: &str) -> Vec<String> {
+        let expected = self.fresh_projection(world).await;
+        let deadline = Instant::now() + SETTLE_BOUND;
+        loop {
+            let idle = {
+                let s = self.watch.lock();
+                s.upserts == s.finished * BUNDLED_SIDECARS.len()
+            };
+            let table = mirror(&self.db).await;
+            if idle && table == expected {
+                return world.row_faults(&table);
+            }
+            if Instant::now() > deadline {
+                let stale: Vec<_> = expected
+                    .iter()
+                    .filter(|(id, row)| table.get(*id) != Some(*row))
+                    .collect();
+                return vec![format!(
+                    "at rest: {when} the table never equals a fresh projection (idle: {idle}); \
+                     expected {stale:?}"
+                )];
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Every property that `case` breaks.
+    async fn faults(&self, case: &Case) -> Vec<String> {
+        self.db
+            .execute_values("DELETE FROM integration_state", vec![])
+            .await
+            .expect("empty the mirror");
+        *self.watch.lock() = Statements::default();
+
+        let mut world = World::new(case, &self.token_url);
+        let mut faults = world.content_faults();
+        let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
+        let start = {
+            let projector = Arc::new(IntegrationStateProjector::new(
+                self.db.clone(),
+                world.vm.clone(),
+            ));
+            let shutdown = shutdown.clone();
+            async move { projector.start(&shutdown).await }
+        };
+
+        if let Some(change) = &case.during_start {
+            let hold = self.watch.hold_next_run();
+            let started = tokio::spawn(start);
+            self.watch
+                .until("start's first projection is held", |s| s.held)
+                .await;
+            world.apply(change).await;
+            drop(hold);
+            started.await.expect("start panicked").expect("start");
+            faults.extend(self.settles(&world, "after start").await);
+        } else {
+            start.await.expect("start");
+            let upserts = self.watch.lock().upserts;
+            if mirror(&self.db).await != self.fresh_projection(&world).await {
+                faults.push("at rest: the table is not built when start returns".to_string());
+            }
+            if upserts != BUNDLED_SIDECARS.len() {
+                faults.push(format!(
+                    "one projection per start: start sent {upserts} upserts for {} rows",
+                    BUNDLED_SIDECARS.len()
+                ));
+            }
+        }
+
+        for (nr, step) in case.steps.iter().enumerate() {
+            let hold = step
+                .while_held
+                .is_some()
+                .then(|| self.watch.hold_next_run());
+            for change in &step.changes {
+                world.apply(change).await;
+            }
+            if let Some(change) = &step.while_held {
+                self.watch
+                    .until("the projection of a change is held", |s| s.held)
+                    .await;
+                let finished = self.watch.lock().finished;
+                world.apply(change).await;
+                let deadline = Instant::now() + OVERTAKE_BOUND;
+                while self.watch.lock().finished == finished && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            drop(hold);
+            let stale = self.settles(&world, &format!("after step {nr}")).await;
+            if !stale.is_empty() {
+                faults.extend(stale);
+                break;
+            }
+        }
+
+        for flow in world.flows.values() {
+            flow.outcome.abort();
+        }
+        shutdown
+            .shutdown(SETTLE_BOUND)
+            .await
+            .expect("the projector stops");
+        if self.watch.lock().side_by_side {
+            faults.push("in turn: two projections ran side by side".to_string());
+        }
+        faults
+    }
+}
+
+/// After `start`, and after every change of the store or of a consent flow, the
+/// table comes to rest equal to the store; `start` projects once; projections
+/// run in turn; and each provider's content is the text that governs it.
+///
+/// Not drawn: connections that a file introduces, and files that change while
+/// the app runs — no signal announces either.
+#[test]
+fn the_mirror_follows_the_store() {
+    let (rt, watch, _guard) = watched_runtime();
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The engines own the databases' actors, so they live as long as the rig.
+    let (rig, _engines) = rt.block_on(async {
+        let (engine, _) = fresh_engine(dir.path().join("mirror.db")).await;
+        let (scratch, _) = fresh_engine(dir.path().join("scratch.db")).await;
+        let rig = Rig {
+            db: engine.db_handle().clone(),
+            scratch: scratch.db_handle().clone(),
+            watch,
+            token_url: token_endpoint().await,
+        };
+        (rig, [engine, scratch])
+    });
+
+    let broken: Vec<String> = fixed_cases()
+        .into_iter()
+        .filter_map(|(name, case)| {
+            let faults = rt.block_on(rig.faults(&case));
+            (!faults.is_empty()).then(|| format!("{name}:\n    {}", faults.join("\n    ")))
+        })
+        .collect();
+    assert!(broken.is_empty(), "\n{}", broken.join("\n"));
+
+    TestRunner::new(ProptestConfig {
+        cases: 16,
+        max_shrink_iters: 40,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&case(), |case| {
+        let faults = rt.block_on(rig.faults(&case));
+        prop_assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A mirror that was never built leaves the section silently empty, so the boot
+/// step must hear of it. One case: the refusal has no input to vary.
+#[test]
+fn start_gives_back_the_error_of_its_first_projection() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, _) = fresh_engine(dir.path().join("fresh.db")).await;
+        let db = engine.db_handle();
+        db.execute_ddl("DROP TABLE integration_state")
+            .await
+            .expect("take the table away");
+        let store = store_with(dir.path(), &["todoist"]);
+        let error = Arc::new(projector_over(db.clone(), store))
+            .start(&holon_api::lifecycle::SessionShutdown::new())
+            .await
+            .expect_err("start must not succeed without its table");
+        assert!(
+            format!("{error:#}").contains("integration_state"),
+            "the error names what failed: {error:#}"
+        );
+    });
+}
+
+/// A quit while the first projection writes: `start` succeeds, and a change
+/// after the quit starts no projection. One case: the hold fixes the moment.
+#[test]
+fn no_projection_starts_after_a_quit() {
+    let (rt, watch, _guard) = watched_runtime();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, _) = fresh_engine(dir.path().join("fresh.db")).await;
+        let store = store_with(dir.path(), &[]);
+        let vm = Arc::new(IntegrationsSettingsVm::new(
+            store,
+            holon_mcp_client::CredentialRoot::new(dir.path()),
+        ));
+        let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
+        let hold = watch.hold_next_run();
+        let started = tokio::spawn({
+            let projector = Arc::new(IntegrationStateProjector::new(
+                engine.db_handle().clone(),
+                vm.clone(),
+            ));
+            let shutdown = shutdown.clone();
+            async move { projector.start(&shutdown).await }
+        });
+        watch
+            .until("start's first projection is held", |s| s.held)
+            .await;
+        shutdown.token().cancel();
+        vm.set_enabled("todoist", true).expect("switch");
+        drop(hold);
+        started
+            .await
+            .expect("start panicked on a quit")
+            .expect("start failed on a quit");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let upserts = watch.lock().upserts;
+        assert!(
+            upserts <= BUNDLED_SIDECARS.len(),
+            "a second projection ran after the quit: {upserts} upserts"
+        );
     });
 }

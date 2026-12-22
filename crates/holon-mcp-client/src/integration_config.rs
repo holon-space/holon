@@ -1989,6 +1989,36 @@ mod bundled_command_portability {
         }
     }
 
+    /// The same message on every read: an entry that failed once must not read
+    /// as usable later. An example, because no shipped text is broken.
+    #[test]
+    fn a_bundled_sidecar_that_does_not_parse_is_refused_on_every_read() {
+        let bundled: &'static BundledSidecar = Box::leak(Box::new(BundledSidecar {
+            provider: "example",
+            source_path: "assets/integrations/example.yaml",
+            yaml: "schema_version: 2\nholon: [",
+        }));
+        let entry = crate::roster::ConnectionEntry {
+            name: crate::provider_name::ProviderName::parse("example").expect("a provider name"),
+            source: crate::roster::ConnectionSource::Bundled(bundled),
+        };
+        let parse_error = IntegrationFileConfig::from_yaml(bundled.yaml)
+            .expect_err("the text is broken")
+            .to_string();
+        for read in 1..=3 {
+            let refusal = format!(
+                "{:#}",
+                provider_content_from(&entry, &InstalledSidecars::new())
+                    .expect_err("a broken entry has no content")
+            );
+            assert!(
+                refusal.contains("'assets/integrations/example.yaml' does not parse")
+                    && refusal.contains(&parse_error),
+                "read {read}: {refusal}"
+            );
+        }
+    }
+
     /// The shape that shipped: an absolute path into one developer's `target/`
     /// directory. Refused with a message naming the path and the three forms
     /// that would have worked.
