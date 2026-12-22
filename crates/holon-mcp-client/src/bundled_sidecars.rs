@@ -10,6 +10,10 @@
 //! the installed file declares [`SIDECAR_SCHEMA_VERSION`] (see
 //! [`crate::integration_config::load_integration_configs`]).
 
+use std::sync::OnceLock;
+
+use crate::integration_config::IntegrationFileConfig;
+
 /// Schema generation of the sidecar format this build understands.
 ///
 /// Bump it whenever a sidecar-format requirement lands that a previously valid
@@ -26,6 +30,8 @@ pub struct BundledSidecar {
     /// names something a reader can actually open.
     pub source_path: &'static str,
     pub yaml: &'static str,
+    /// What `yaml` parses to, filled by the first read of this entry.
+    pub(crate) parsed: OnceLock<anyhow::Result<IntegrationFileConfig>>,
 }
 
 macro_rules! bundled {
@@ -34,11 +40,14 @@ macro_rules! bundled {
             provider: $provider,
             source_path: concat!("assets/integrations/", $provider, ".yaml"),
             yaml: include_str!(concat!("../../../assets/integrations/", $provider, ".yaml")),
+            parsed: OnceLock::new(),
         }
     };
 }
 
-pub static BUNDLED_SIDECARS: &[BundledSidecar] = &[
+pub static BUNDLED_SIDECARS: &[BundledSidecar] = &SHIPPED;
+
+static SHIPPED: [BundledSidecar; 7] = [
     bundled!("claude-history"),
     bundled!("gcal"),
     bundled!("gmail"),

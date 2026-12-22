@@ -248,14 +248,11 @@ impl IntegrationsSettingsVm {
     /// Ordered by name rather than by bundle position: presence is becoming a
     /// union of the bundle and the user's own files, and a file that arrived
     /// after the bundle was compiled has no position in it.
-    /// ONE directory scan for the whole list, not one per row.
     ///
-    /// Each row needs its provider's content three times over (the name and
-    /// icon, whether a consent flow exists, and an introduced connection's
-    /// hosts). Resolving that through `provider_content` per use re-read the
-    /// directory twice each time — 36 `read_dir` calls to draw six rows, on
-    /// every render of the settings modal. The roster the store already holds
-    /// plus one scan here answers all of it.
+    /// ONE directory scan for the whole list, not one per row: the settings
+    /// modal calls this on every render. The scan and the parse of the user's
+    /// files repeat on every call because those files can change; the text this
+    /// build ships is parsed once per process.
     pub fn rows(&self) -> Vec<IntegrationRow> {
         let installed =
             match holon_mcp_client::integration_config::scan_installed_sidecars(&self.dir) {

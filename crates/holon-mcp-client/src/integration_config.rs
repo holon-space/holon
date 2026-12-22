@@ -930,13 +930,13 @@ fn choose_content(
 ) -> anyhow::Result<(IntegrationFileConfig, Option<String>)> {
     let provider = bundled.provider;
     let Some((path, content)) = file else {
-        return Ok((parse_bundled(bundled)?, None));
+        return Ok((parse_bundled(bundled)?.clone(), None));
     };
 
     // Byte-identical to what we ship: the same file, not an override. Nothing
     // drifted, so nothing to log and nothing to disclose.
     if content == bundled.yaml {
-        return Ok((parse_bundled(bundled)?, None));
+        return Ok((parse_bundled(bundled)?.clone(), None));
     }
 
     let incompatibility = match IntegrationFileConfig::from_yaml(content) {
@@ -951,7 +951,7 @@ fn choose_content(
         }
         other => incompatibility(content, other.as_ref().err()),
     };
-    Ok((parse_bundled(bundled)?, Some(incompatibility)))
+    Ok((parse_bundled(bundled)?.clone(), Some(incompatibility)))
 }
 
 /// Why one file's text is not usable as a sidecar of this build's format.
@@ -1416,7 +1416,19 @@ fn orphan_state_files(
     Ok(orphans)
 }
 
-fn parse_bundled(bundled: &'static BundledSidecar) -> anyhow::Result<IntegrationFileConfig> {
+/// The content of `bundled`, parsed once per process.
+fn parse_bundled(
+    bundled: &'static BundledSidecar,
+) -> anyhow::Result<&'static IntegrationFileConfig> {
+    match bundled.parsed.get_or_init(|| read_bundled(bundled)) {
+        Ok(config) => Ok(config),
+        // The stored error cannot be cloned; the text is constant, so a second
+        // read gives the same one.
+        Err(_) => Err(read_bundled(bundled).expect_err("a constant text fails on every read")),
+    }
+}
+
+fn read_bundled(bundled: &BundledSidecar) -> anyhow::Result<IntegrationFileConfig> {
     let config = IntegrationFileConfig::from_yaml(bundled.yaml)
         .with_context(|| format!("Bundled sidecar '{}' does not parse", bundled.source_path))?;
     refuse_machine_specific_command(&config, bundled.source_path)?;
@@ -1989,6 +2001,20 @@ mod bundled_command_portability {
         }
     }
 
+    /// Every shipped entry is tried, so there is nothing to draw.
+    #[test]
+    fn a_bundled_sidecar_is_parsed_once() {
+        for bundled in crate::bundled_sidecars::BUNDLED_SIDECARS {
+            let first = parse_bundled(bundled).expect("a shipped sidecar parses");
+            let second = parse_bundled(bundled).expect("a shipped sidecar parses");
+            assert!(
+                std::ptr::eq(first, second),
+                "'{}' was parsed again",
+                bundled.provider
+            );
+        }
+    }
+
     /// The same message on every read: an entry that failed once must not read
     /// as usable later. An example, because no shipped text is broken.
     #[test]
@@ -1997,6 +2023,7 @@ mod bundled_command_portability {
             provider: "example",
             source_path: "assets/integrations/example.yaml",
             yaml: "schema_version: 2\nholon: [",
+            parsed: std::sync::OnceLock::new(),
         }));
         let entry = crate::roster::ConnectionEntry {
             name: crate::provider_name::ProviderName::parse("example").expect("a provider name"),

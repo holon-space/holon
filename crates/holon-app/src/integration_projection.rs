@@ -20,6 +20,9 @@
 
 use std::sync::Arc;
 
+use futures::Stream;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use futures_signals::signal::SignalExt;
 use holon::storage::DbHandle;
 use holon::storage::now_utc;
@@ -218,13 +221,15 @@ impl IntegrationStateProjector {
 
     /// Project now, then keep the mirror in step with the store.
     ///
-    /// Returns once every watcher's first re-projection has finished, so none
-    /// of those runs writes after `start` returns. Later store changes still
-    /// re-project, and `set_integration_status` still updates rows.
+    /// Returns once the first projection has finished; after that the mirror is
+    /// written only when the store or a consent flow changes, and by
+    /// `set_integration_status`.
     ///
-    /// One watcher per provider re-projects the WHOLE store on any change,
-    /// rather than patching the row that moved: routing every change through
-    /// the same full re-derivation is what makes the mirror self-repairing.
+    /// One task follows every cell and re-projects the WHOLE store on any
+    /// change, rather than patching the row that moved: routing every change
+    /// through the same full re-derivation is what makes the mirror
+    /// self-repairing. It runs one projection at a time, so a run that read old
+    /// rows cannot write after a run that read newer ones.
     ///
     /// A projection failure after boot is logged, not fatal — the section goes
     /// stale rather than the app going down, and the next change repairs it.
@@ -235,87 +240,71 @@ impl IntegrationStateProjector {
         self: Arc<Self>,
         shutdown: &holon_api::lifecycle::SessionShutdown,
     ) -> anyhow::Result<()> {
-        self.project().await?;
-
-        let mut first_runs = Vec::new();
-        for (provider, signal) in self.vm.signals() {
-            let watchers = [
-                self.clone().reproject_on(signal.signal_cloned(), shutdown),
-                self.clone().reproject_on(
-                    self.vm.configure_progress(&provider).signal_cloned(),
-                    shutdown,
-                ),
-            ];
-            for watcher in watchers {
-                match watcher {
-                    Some(first_run) => first_runs.push(first_run),
-                    None => {
-                        tracing::info!(
-                            "[IntegrationStateProjector] session shut down before the watchers were spawned"
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        // Each watcher re-projects once on subscribing; returning before those
-        // runs finish would leave the mirror being rewritten after boot.
-        for first_run in first_runs {
-            // A dropped sender means the session was cancelled mid-boot; the
-            // mirror then needs no further work, and a quit must not fail boot.
-            if first_run.await.is_err() {
-                tracing::info!(
-                    "[IntegrationStateProjector] session shut down before the watchers' first run"
-                );
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Re-project whenever `signal` fires. The returned receiver resolves once
-    /// the first re-projection (the signal's initial value) has finished.
-    ///
-    /// Session-scoped: a re-projection writes into the store, so it must not
-    /// outlive it. `None` means the session was already shutting down.
-    fn reproject_on<S>(
-        self: Arc<Self>,
-        signal: S,
-        shutdown: &holon_api::lifecycle::SessionShutdown,
-    ) -> Option<tokio::sync::oneshot::Receiver<()>>
-    where
-        S: futures_signals::signal::Signal + Send + 'static,
-        S::Item: Send,
-    {
-        let cancelled = shutdown.cancelled();
+        let mut changes = self.changes();
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
-        let mut first_tx = Some(first_tx);
-        let pump = signal.for_each(move |_| {
-            let projector = self.clone();
-            let first_tx = first_tx.take();
-            async move {
-                if let Err(e) = projector.project().await {
+        let follow = async move {
+            // The cells' current values are taken before the store is read, so
+            // a change during the first projection causes another one.
+            changes.next().await;
+            let first = self.project().await;
+            let built = first.is_ok();
+            if first_tx.send(first).is_err() || !built {
+                return;
+            }
+            while changes.next().await.is_some() {
+                if let Err(e) = self.project().await {
                     tracing::warn!(
                         "[IntegrationStateProjector] re-projection after a state change failed; \
                          the Integrations section is stale until the next change: {e:#}"
                     );
                 }
-                if let Some(first_tx) = first_tx {
-                    let _ = first_tx.send(());
-                }
             }
-        });
+        };
+        // Session-scoped: a re-projection writes into the store, so it must not
+        // outlive it.
+        let cancelled = shutdown.cancelled();
         let spawned = shutdown.try_spawn("integration-reprojector", async move {
             tokio::select! {
                 biased;
                 () = cancelled => {}
-                () = pump => {}
+                () = follow => {}
             }
         });
-        if spawned.is_err() {
-            return None;
+        if spawned.is_ok() {
+            if let Ok(first) = first_rx.await {
+                return first;
+            }
         }
-        Some(first_rx)
+        // Without a result the task was refused or cut short: by a quit, which
+        // must not fail boot, or by a panic, which must.
+        anyhow::ensure!(
+            shutdown.token().is_cancelled(),
+            "the first projection into integration_state ended without a result"
+        );
+        tracing::info!(
+            "[IntegrationStateProjector] session shut down before the first projection finished"
+        );
+        Ok(())
+    }
+
+    /// Yields when a store cell or a consent-flow cell changed, and once at
+    /// first. Changes that are ready together arrive as one item.
+    fn changes(&self) -> impl Stream<Item = Vec<()>> + Send + Unpin {
+        let cells: Vec<BoxStream<'static, ()>> = self
+            .vm
+            .signals()
+            .into_iter()
+            .flat_map(|(provider, state)| {
+                let progress = self.vm.configure_progress(&provider);
+                [
+                    state.signal_cloned().map(|_| ()).to_stream().boxed(),
+                    progress.signal_cloned().map(|_| ()).to_stream().boxed(),
+                ]
+            })
+            .collect();
+        // Every cell yields its current value at once: one full chunk.
+        let all = cells.len();
+        futures::stream::select_all(cells).ready_chunks(all)
     }
 }
 

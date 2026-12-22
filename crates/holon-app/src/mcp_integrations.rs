@@ -103,7 +103,7 @@ pub(crate) fn status_for_sync_health(
 /// Registered on `shutdown` because it holds a `DbHandle` and writes through
 /// it — an unregistered task would outlive the store it writes to, the same
 /// contract every other integration watcher keeps
-/// (`IntegrationStateProjector::reproject_on`).
+/// (`IntegrationStateProjector::start`).
 fn spawn_status_from_sync_health(
     db: holon::storage::DbHandle,
     attribution: holon_core::integration_attribution::IntegrationAttribution,
