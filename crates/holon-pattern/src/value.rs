@@ -174,10 +174,16 @@ impl Value {
         }
     }
 
+    /// A float is an integer only when it holds exactly that integer.
     pub fn as_i64(&self) -> Option<i64> {
+        // `i64::MAX as f64` rounds up to this, so it is out of range itself.
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
         match self {
             Value::Integer(i) => Some(*i),
-            Value::Float(f) => Some(*f as i64),
+            Value::Float(f) => {
+                let whole = f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(f);
+                whole.then_some(*f as i64)
+            }
             // SQLite TEXT-affinity columns store integers as strings
             // ALLOW(ok): SQLite TEXT-affinity int parse
             Value::String(s) => s.parse::<i64>().ok(),
@@ -687,15 +693,7 @@ impl NotJson {
 
     /// The same refusal for a value filed under `key`.
     pub fn under(self, key: &str) -> Self {
-        let nest = |path: String| {
-            if path.is_empty() {
-                key.to_string()
-            } else if path.starts_with('[') {
-                format!("{key}{path}")
-            } else {
-                format!("{key}.{path}")
-            }
-        };
+        let nest = |path: String| full_key_path(key, &path);
         match self {
             NotJson::Removal { path } => NotJson::Removal { path: nest(path) },
             NotJson::NonFiniteFloat { path, value } => NotJson::NonFiniteFloat {
@@ -875,6 +873,8 @@ impl TryFrom<Value> for HashMap<String, Value> {
 fn full_key_path(key: &str, path: &str) -> String {
     if path.is_empty() {
         key.to_string()
+    } else if path.starts_with('[') {
+        format!("{key}{path}")
     } else {
         format!("{key}.{path}")
     }

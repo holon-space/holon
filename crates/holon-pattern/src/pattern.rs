@@ -438,6 +438,12 @@ impl Pattern {
         row: &dyn GuardRowValues,
         relation: &str,
     ) -> Result<bool, GuardEvalError> {
+        let needs_block = |predicate: &'static str| {
+            Err(GuardEvalError::NeedsBlockSubject {
+                predicate,
+                subject: format!("relation {relation:?}"),
+            })
+        };
         match self {
             Pattern::Field {
                 field: FieldRef::Column { name, .. },
@@ -474,15 +480,12 @@ impl Pattern {
                 Ok(false)
             }
             Pattern::Not(p) => Ok(!p.matches_row(row, relation)?),
-            Pattern::Field { .. }
-            | Pattern::HasTag(_)
-            | Pattern::BlockExists(_)
-            | Pattern::Parent(_)
-            | Pattern::Child(_)
-            | Pattern::Sibling(_) => Err(GuardEvalError::NeedsBlockSubject {
-                predicate: "this predicate",
-                subject: format!("relation {relation:?}"),
-            }),
+            Pattern::Field { .. } => needs_block("a field comparison"),
+            Pattern::HasTag(_) => needs_block("has_tag"),
+            Pattern::BlockExists(_) => needs_block("block_exists"),
+            Pattern::Parent(_) => needs_block("parent"),
+            Pattern::Child(_) => needs_block("child"),
+            Pattern::Sibling(_) => needs_block("sibling"),
         }
     }
 
@@ -594,8 +597,8 @@ fn field_value(block: &WorldBlock, field: &FieldRef) -> Option<Value> {
 /// is exactly "not `==`", so an absent cell satisfies it. The ordered operators
 /// hold only between numbers.
 ///
-/// One limit: a list or a map is neither kind here, while SQL reads a property
-/// that holds one as its JSON text.
+/// One limit: a list, a map, a JSON value and a quantity are neither kind here,
+/// while SQL compares the text or the number that is stored for them.
 pub fn compare_2valued(lhs: Option<&Value>, op: CmpOp, rhs: &GuardLiteral) -> bool {
     let ordering = match rhs {
         GuardLiteral::String(literal) => {
@@ -780,7 +783,7 @@ enum SqlSubject {
 }
 
 impl Guard {
-    /// Compile this guard to a `SELECT` (ADR 0024 P1b). Returns exactly the
+    /// Compile this guard to a `SELECT` (ADR 0024). Returns exactly the
     /// rows the in-memory [`Guard::evaluate`] binds: the clock row
     /// (enabled/disabled) for a clock subject, matching block ids for a block
     /// subject. Deterministic — `{today}` reads the `clock` relation, never

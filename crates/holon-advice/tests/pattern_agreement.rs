@@ -620,8 +620,8 @@ fn binding_sets_agree(world: &InMemoryWorld, guard: &Guard) -> Result<(), String
     ))
 }
 
-/// The SUBJECT-BOUND form the dispatcher gate actually issues (ADR 0031
-/// Inc 3) gives the in-memory verdict per subject — including for an id absent
+/// The SUBJECT-BOUND form the dispatcher gate actually issues (ADR 0031)
+/// gives the in-memory verdict per subject — including for an id absent
 /// from the world, the fail-shut case a naive `enabled()` gate gets wrong.
 fn gate_verdicts_agree(world: &InMemoryWorld, guard: &Guard) -> Result<(), String> {
     let inmem = inmem_bindings(guard, world);
