@@ -337,11 +337,13 @@ impl PetriRefState {
     fn gen_set_prototype() -> BoxedStrategy<PetriTransition> {
         (
             prop::sample::select(vec![30.0, 60.0, 90.0, 120.0]),
+            prop::option::of(prop::sample::select(vec![1.0, 2.0, 15.0])),
             prop::sample::select(vec![1.0, 3.0, 5.0, 7.0]),
             prop::sample::select(vec![50.0, 100.0, 200.0, 500.0]),
         )
-            .prop_map(|(dur, buf, pen)| PetriTransition::SetPrototype {
+            .prop_map(|(dur, delegate, buf, pen)| PetriTransition::SetPrototype {
                 default_duration_minutes: dur,
+                delegate_duration_minutes: delegate,
                 deadline_buffer_days: buf,
                 deadline_penalty: pen,
             })
@@ -414,6 +416,7 @@ enum PetriTransition {
     },
     SetPrototype {
         default_duration_minutes: f64,
+        delegate_duration_minutes: Option<f64>,
         deadline_buffer_days: f64,
         deadline_penalty: f64,
     },
@@ -519,6 +522,7 @@ impl ReferenceStateMachine for PetriRefState {
             }
             PetriTransition::SetPrototype {
                 default_duration_minutes,
+                delegate_duration_minutes,
                 deadline_buffer_days,
                 deadline_penalty,
             } => {
@@ -527,6 +531,12 @@ impl ReferenceStateMachine for PetriRefState {
                     "default_duration_minutes".to_string(),
                     PrototypeValue::Literal(*default_duration_minutes),
                 );
+                if let Some(minutes) = delegate_duration_minutes {
+                    props.insert(
+                        "delegate_duration_minutes".to_string(),
+                        PrototypeValue::Literal(*minutes),
+                    );
+                }
                 props.insert(
                     "deadline_buffer_days".to_string(),
                     PrototypeValue::Literal(*deadline_buffer_days),
@@ -666,7 +676,7 @@ fn check_all_invariants(
     check_transition_durations(ref_state, net, prototype_props);
     check_dependency_arcs(ref_state, net);
     check_wiki_link_tokens(ref_state, marking);
-    check_delegation(ref_state, net, marking);
+    check_delegation(ref_state, net, marking, prototype_props);
     check_question_knowledge(ref_state, net);
     check_output_arcs(net);
     check_net_constraints(net);
@@ -979,7 +989,17 @@ fn check_wiki_link_tokens(ref_state: &PetriRefState, marking: &TaskMarking) {
     }
 }
 
-fn check_delegation(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMarking) {
+fn check_delegation(
+    ref_state: &PetriRefState,
+    net: &TaskNet,
+    marking: &TaskMarking,
+    prototype_props: &BTreeMap<String, PrototypeValue>,
+) {
+    let delegate_minutes = prototype_props
+        .get("delegate_duration_minutes")
+        .and_then(|v| v.as_literal())
+        .unwrap_or(5.0);
+
     for block in ref_state.blocks.values() {
         if block.is_completed() {
             continue;
@@ -996,11 +1016,16 @@ fn check_delegation(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMark
 
             // Delegate sub-transition must exist
             let delegate_id = format!("{}_delegate", sut_id(&block.id));
-            assert!(
-                net.transition(&delegate_id).is_some(),
-                "Delegated task {} must have delegate transition {}",
-                block.id,
-                delegate_id
+            let delegate = net.transition(&delegate_id).unwrap_or_else(|| {
+                panic!(
+                    "Delegated task {} must have delegate transition {delegate_id}",
+                    block.id
+                )
+            });
+            assert_eq!(
+                f64::from(delegate.duration_minutes()),
+                delegate_minutes,
+                "duration of the delegate transition {delegate_id}"
             );
 
             // Main transition must have waiting arc
@@ -1270,6 +1295,13 @@ fn check_rank_tasks_e2e(ref_state: &PetriRefState, blocks: &[Block]) {
             "Ranked task {} must correspond to an active task",
             rt.block_id
         );
+        assert_eq!(
+            rt.delta_per_minute,
+            rt.delta_obj / rt.duration_minutes,
+            "score of '{}' ({} min) is not delta / duration",
+            rt.label,
+            rt.duration_minutes
+        );
     }
 
     // Ranked tasks sorted by delta_per_minute descending
@@ -1456,5 +1488,74 @@ prop_state_machine! {
         5..20
         =>
         PetriSUT
+    );
+}
+
+/// `rank_tasks` over one delegated and one own task takes a stored duration
+/// exactly when it is a whole number of minutes, from one minute up to ten
+/// years. `duration` is a property of the own task, the other names are
+/// properties of the prototype.
+fn check_stored_duration(name: &str, minutes: f64) {
+    println!("case: {name} = {minutes:?}");
+    let mut state = PetriRefState::with_canaries();
+    for block in state.blocks.values_mut() {
+        block.duration_minutes = None;
+    }
+    let task = state.blocks.get_mut("canary_aaa").unwrap();
+    task.executor = Executor::Delegated {
+        person: "Ada".to_string(),
+    };
+    task.content = "@[[Ada]]: write the report".to_string();
+    state.prototype_block = Some(RefPrototypeBlock {
+        properties: BTreeMap::from([(name.to_string(), PrototypeValue::Literal(minutes))]),
+    });
+
+    let mut blocks = PetriSUT::rebuild_blocks(&state);
+    if name == "duration" {
+        let own_task = EntityUri::from_raw("canary_zzz");
+        let block = blocks.iter_mut().find(|b| b.id == own_task).unwrap();
+        block.set_property(name, HValue::Float(minutes));
+    }
+    let outcome = rank_tasks(&blocks);
+    let in_range = (1.0..=5_256_000.0).contains(&minutes) && minutes.trunc() == minutes;
+    if in_range {
+        let ranked = outcome.expect("whole minutes are accepted").ranked;
+        let of_delegation = name == "delegate_duration_minutes";
+        let task = ranked
+            .iter()
+            .find(|t| t.label.starts_with("Delegate to") == of_delegation)
+            .unwrap();
+        assert_eq!(task.duration_minutes, minutes, "'{}'", task.label);
+    } else {
+        let Err(err) = outcome else {
+            panic!("{name} = {minutes:?} was accepted")
+        };
+        assert!(err.contains(name), "names no property: {err}");
+    }
+}
+
+#[test]
+fn stored_durations_are_whole_minutes_in_range() {
+    let names = [
+        "duration",
+        "default_duration_minutes",
+        "delegate_duration_minutes",
+    ];
+    let failed: Vec<(&str, f64)> = names
+        .iter()
+        .flat_map(|name| [0.5, 22.5, -10.0, 0.0, 1.0, 5_256_000.0, 5_256_001.0].map(|m| (*name, m)))
+        .filter(|(name, m)| std::panic::catch_unwind(|| check_stored_duration(name, *m)).is_err())
+        .collect();
+    assert!(failed.is_empty(), "fixed cases that fail: {failed:?}");
+    proptest!(
+        ProptestConfig { failure_persistence: None, ..ProptestConfig::default() },
+        |(
+            name in prop::sample::select(names.to_vec()),
+            minutes in prop_oneof![
+                (1u32..=5_256_000).prop_map(f64::from),
+                (-20i32..=20).prop_map(|quarters| f64::from(quarters) / 4.0),
+                proptest::num::f64::NORMAL,
+            ],
+        )| check_stored_duration(name, minutes)
     );
 }

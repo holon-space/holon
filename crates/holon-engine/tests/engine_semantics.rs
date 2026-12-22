@@ -639,3 +639,43 @@ transitions:
         .expect_err("2e11 minutes must be an Err, not a chrono panic");
     assert!(err.contains("overflow"), "got: {err}");
 }
+
+/// Example-based: the exit code of the process is one wire, not an input space.
+#[test]
+fn cli_reports_an_unreplayable_history_and_exits_non_zero() {
+    let last = DateTime::<Utc>::MAX_UTC;
+    for (time, duration, shown) in [
+        (last, "60", "step 3"),
+        (t0(), "0.5", "events[0]"),
+        (t0(), "0", "events[0]"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: String| std::fs::write(dir.path().join(name), text).unwrap();
+        write("net.yaml", "transitions: {}\n".to_string());
+        write(
+            "state.yaml",
+            format!("clock: {}\ntokens: {{}}\n", t0().to_rfc3339()),
+        );
+        write(
+            "history.yaml",
+            format!(
+                "events:\n- {{ step: 3, time: \"{}\", transition: walk, duration: {duration}, \
+                 changes: [] }}\n",
+                time.to_rfc3339()
+            ),
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_holon-engine"))
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("state")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "duration {duration}: {stderr}"
+        );
+        assert!(stderr.contains(shown), "duration {duration}: {stderr}");
+    }
+}
