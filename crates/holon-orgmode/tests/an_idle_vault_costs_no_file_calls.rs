@@ -22,6 +22,7 @@ use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
 use holon_api::lifecycle::SessionShutdown;
 use holon_core::block_ordering::BlockOrdering;
+use holon_core::consolidator::Seen;
 use holon_core::traits::Result as OrderingResult;
 use holon_filesystem::FileSystem;
 use holon_filesystem::InMemoryFileSystem;
@@ -563,6 +564,14 @@ impl BlockOrdering for RefusingOrdering {
     async fn children(&self, parent: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
         self.1.fetch_add(1, Ordering::SeqCst);
         self.0.children(parent).await
+    }
+    async fn ever_seen(&self, id: &EntityUri) -> OrderingResult<Seen> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.ever_seen(id).await
+    }
+    async fn reseed_content(&self, blocks: &[(EntityUri, String)]) -> OrderingResult<usize> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.reseed_content(blocks).await
     }
 }
 
@@ -1509,9 +1518,9 @@ struct JobFiles {
     /// Whether the row of the file Holon wrote had a hash `JOB_BOUND` after
     /// the boot, when the case counts its bound from the boot.
     stamped_in_bound: Option<bool>,
-    /// When the fault of the job began, and the count of its failing call
+    /// When the fault of the job began, and the counts of `calls_of_a_try`
     /// then.
-    fault: Option<(tokio::time::Instant, u64)>,
+    fault: Option<(tokio::time::Instant, Vec<u64>)>,
 }
 
 impl JobFiles {
@@ -1591,18 +1600,18 @@ impl JobFiles {
     }
 }
 
-/// The call that the fault of `job` makes fail. A try ends at its first
-/// failing call, so each try makes it once.
-fn failing_call(job: Job, f: &JobFiles, root: &Path) -> Option<(Kind, PathBuf)> {
+/// The calls of one try while the fault of `job` stands. The call made most
+/// often counts the tries.
+fn calls_of_a_try(job: Job, f: &JobFiles, root: &Path) -> Vec<(Kind, PathBuf)> {
     match job {
-        Job::RefusedWrite => Some((Kind::Write, f.a.clone())),
-        // Each try reads the waiting file, which exists only since the fault.
-        Job::UnsettledIdentity => Some((Kind::Read, f.b.clone())),
-        Job::OwedMove => Some((Kind::Write, f.titled(root, &f.moved_title()))),
-        Job::DiskReadRetry | Job::LongDiskReadFault => Some((Kind::Read, f.a.clone())),
+        Job::RefusedWrite | Job::StalledNotice => vec![(Kind::Write, f.a.clone())],
+        // A try reads the waiting file again, or only asks for its claimant.
+        Job::UnsettledIdentity => vec![(Kind::Read, f.b.clone()), (Kind::Stat, f.a.clone())],
+        Job::OwedMove => vec![(Kind::Write, f.titled(root, &f.moved_title()))],
+        Job::DiskReadRetry | Job::LongDiskReadFault => vec![(Kind::Read, f.a.clone())],
         // A save creates `.loro` before it writes the file in it.
-        Job::UndoneDeletionsSave => Some((Kind::Write, root.join(".loro"))),
-        _ => None,
+        Job::UndoneDeletionsSave => vec![(Kind::Write, root.join(".loro"))],
+        _ => vec![],
     }
 }
 
@@ -1675,19 +1684,28 @@ impl Run {
             .any(|call| call.starts_with(&refused) && call.contains(reason))
     }
 
-    fn failing_calls(&self, job: Job, f: &JobFiles) -> u64 {
-        let (kind, path) = failing_call(job, f, &self.planted.root)
-            .unwrap_or_else(|| panic!("{job:?} has no failing call"));
-        self.fs.calls_on(kind, &path)
+    /// How often each of `calls_of_a_try` was made.
+    fn calls_of_tries(&self, job: Job, f: &JobFiles) -> Vec<u64> {
+        calls_of_a_try(job, f, &self.planted.root)
+            .into_iter()
+            .map(|(kind, path)| self.fs.calls_on(kind, &path))
+            .collect()
     }
 
-    /// The tries of the failing call of `job` since its fault, and the time
-    /// since its fault.
+    /// The tries of `job` since its fault, and the time since its fault.
     fn since_fault(&self, job: Job, f: &JobFiles) -> (u64, Duration) {
         let (from, before) = f
             .fault
+            .as_ref()
             .unwrap_or_else(|| panic!("{job:?}: the fault has not begun"));
-        (self.failing_calls(job, f) - before, from.elapsed())
+        let tries = self
+            .calls_of_tries(job, f)
+            .iter()
+            .zip(before)
+            .map(|(now, before)| now - before)
+            .max()
+            .unwrap_or_else(|| panic!("{job:?} has no failing call"));
+        (tries, from.elapsed())
     }
 
     fn undone_record(&self) -> PathBuf {
@@ -2212,9 +2230,9 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
         start(*job, f, &run).await;
         f.fault = match job {
             // Armed before the boot, when the counting began.
-            Job::RefusedWrite => Some((cause_from, 0)),
-            _ if failing_call(*job, f, &run.planted.root).is_some() => {
-                Some((tokio::time::Instant::now(), run.failing_calls(*job, f)))
+            Job::RefusedWrite | Job::StalledNotice => Some((cause_from, vec![0])),
+            _ if !calls_of_a_try(*job, f, &run.planted.root).is_empty() => {
+                Some((tokio::time::Instant::now(), run.calls_of_tries(*job, f)))
             }
             _ => None,
         };
@@ -2235,7 +2253,7 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
     tokio::time::sleep_until(started + WINDOW_START - SHORT_FAULT).await;
     for (job, f) in &mut files {
         if *job == Job::DiskReadRetry {
-            f.fault = Some((tokio::time::Instant::now(), run.failing_calls(*job, f)));
+            f.fault = Some((tokio::time::Instant::now(), run.calls_of_tries(*job, f)));
             run.fs.fail(Kind::Read, &f.a);
             run.planted
                 .mem
@@ -2258,7 +2276,7 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
     let mut over_tried = Vec::new();
     // The short read fault ends within the three tries of the net.
     for (job, f) in files.iter().filter(|(job, f)| {
-        *job != Job::DiskReadRetry && failing_call(*job, f, &run.planted.root).is_some()
+        *job != Job::DiskReadRetry && !calls_of_a_try(*job, f, &run.planted.root).is_empty()
     }) {
         let (tries, since) = run.since_fault(*job, f);
         let allowed = since.as_secs() / POLL_PERIOD.as_secs() + 2;
@@ -2506,6 +2524,7 @@ fn a_page_move_the_start_could_not_make_is_tried_again() {
 fn a_failing_call_is_tried_at_most_once_per_poll() {
     let faults: Vec<String> = [
         Job::RefusedWrite,
+        Job::StalledNotice,
         Job::UnsettledIdentity,
         Job::OwedMove,
         Job::LongDiskReadFault,
