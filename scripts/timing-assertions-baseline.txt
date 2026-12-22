@@ -71,6 +71,7 @@ crates/holon-integration-tests/src/pbt/ui_harness.rs	liveness	Instant::now() < d
 crates/holon-integration-tests/src/pbt_mcp_fake.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/src/polling.rs	lower-bound	assert!(hung.waited >= Duration::from_millis(50), "{message}");
 crates/holon-integration-tests/src/test_environment.rs	liveness	start.elapsed() < timeout,
+crates/holon-loro/src/device_endpoint_pbt.rs	liveness	started.elapsed() < STOP_BOUND,
 crates/holon-loro/src/loro_backend.rs	lower-bound	waited >= Duration::from_millis(WIDENED_BIRTH_MS / 4),
 crates/holon-loro/src/loro_backend.rs	lower-bound	guarded_waited >= Duration::from_millis(WIDENED_BIRTH_MS / 4),
 crates/holon-loro/src/loro_share_backend.rs	timing	holon_api::duration_budget::DurationBudget::small(
