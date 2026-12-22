@@ -805,4 +805,191 @@ mod tests {
         );
         assert!(refused.get() > 0 && compared.get() > 0);
     }
+
+    /// Two name chains asked for under one root.
+    #[derive(Debug, Clone)]
+    struct ChainPair {
+        root: &'static str,
+        chains: [Vec<String>; 2],
+    }
+
+    type NamedProperty = (&'static str, fn(&ChainPair));
+
+    fn is_refused(segment: &str) -> bool {
+        matches!(segment, "" | "." | "..")
+    }
+
+    fn has_separator(chain: &[String]) -> bool {
+        chain.iter().any(|s| s.contains(std::path::is_separator))
+    }
+
+    /// The file `chain` spells under `root`, whether or not the chain is
+    /// refused.
+    fn spelled_page_file(root: &str, chain: &[String]) -> PathBuf {
+        spelled(Path::new(&format!("{root}/{}.org", chain.join("/"))))
+    }
+
+    fn entry_name() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => prop::sample::select(vec!["a", "b", "a.org", ".a", "...", " "])
+                .prop_map(str::to_string),
+            1 => "[^/]{1,6}".prop_filter("names an entry", |s| !is_refused(s)),
+        ]
+    }
+
+    fn any_chain() -> impl proptest::strategy::Strategy<Value = Vec<String>> {
+        use proptest::prelude::*;
+        let segment = prop_oneof![
+            4 => entry_name(),
+            2 => prop::sample::select(vec!["", ".", ".."]).prop_map(str::to_string),
+            1 => prop::sample::select(vec!["a/b", "a/../b", "../../x", "/etc", "/vault/b", "a/"])
+                .prop_map(str::to_string),
+        ];
+        prop::collection::vec(segment, 0..5)
+    }
+
+    /// A chain of entry names, and the same chain with detours before its
+    /// leaf that spell the same file.
+    fn chain_with_detours() -> impl proptest::strategy::Strategy<Value = [Vec<String>; 2]> {
+        use proptest::prelude::*;
+        let detour = prop_oneof![
+            Just(vec![String::new()]),
+            Just(vec![".".to_string()]),
+            entry_name().prop_map(|name| vec![name, "..".to_string()]),
+        ];
+        (
+            prop::collection::vec(entry_name(), 1..4),
+            prop::collection::vec((any::<prop::sample::Index>(), detour), 1..3),
+        )
+            .prop_map(|(plain, detours)| {
+                let mut winding = plain.clone();
+                for (at, detour) in detours {
+                    let at = at.index(winding.len());
+                    winding.splice(at..at, detour);
+                }
+                [winding, plain]
+            })
+    }
+
+    fn chain_pair() -> impl proptest::strategy::Strategy<Value = ChainPair> {
+        use proptest::prelude::*;
+        (
+            prop::sample::select(vec!["/vault", "/", "/data/../vault/", "/data/./vault"]),
+            prop_oneof![chain_with_detours(), [any_chain(), any_chain()]],
+        )
+            .prop_map(|(root, chains)| ChainPair { root, chains })
+    }
+
+    fn page_file(root: &str, chain: &[String]) -> Result<VaultPath> {
+        VaultPath::page_file_from_name_chain(Path::new(root), chain)
+    }
+
+    /// A derived file is strictly inside the root, and a chain of entry names
+    /// derives the file it spells.
+    fn derives_only_inside_the_root(pair: &ChainPair) {
+        let root = spelled(Path::new(pair.root));
+        for chain in &pair.chains {
+            let derived = page_file(pair.root, chain);
+            if let Ok(file) = &derived {
+                let file = file.as_path();
+                assert!(
+                    file != root && file.starts_with(&root) && file == spelled(file),
+                    "{chain:?} derives '{}', not strictly inside '{}'",
+                    file.display(),
+                    root.display()
+                );
+            }
+            if !chain.is_empty() && !has_separator(chain) && !chain.iter().any(|s| is_refused(s)) {
+                let file = derived.expect("a chain of entry names derives a file");
+                assert_eq!(file.as_path(), spelled_page_file(pair.root, chain));
+            }
+        }
+    }
+
+    fn names_one_file_per_chain(pair: &ChainPair) {
+        let [a, b] = &pair.chains;
+        if a == b || has_separator(a) || has_separator(b) {
+            return;
+        }
+        if let (Ok(file_a), Ok(file_b)) = (page_file(pair.root, a), page_file(pair.root, b)) {
+            assert_ne!(file_a, file_b, "{a:?} and {b:?} share one file");
+        }
+    }
+
+    fn names_the_refused_segment(pair: &ChainPair) {
+        for chain in &pair.chains {
+            let Some(segment) = chain.iter().find(|s| is_refused(s)) else {
+                continue;
+            };
+            let text = match page_file(pair.root, chain) {
+                Ok(file) => panic!("{chain:?} derives '{}'", file.as_path().display()),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                text.contains(&format!("segment '{segment}'"))
+                    && text.contains(&format!("{chain:?}")),
+                "the refusal of {chain:?} does not name segment '{segment}' and the chain: {text}"
+            );
+        }
+    }
+
+    /// Each property runs on its own, so one red run shows every property
+    /// that fails.
+    #[test]
+    fn a_name_chain_derives_its_own_file_inside_the_root_or_is_refused() {
+        use proptest::prelude::*;
+
+        let properties: [NamedProperty; 3] = [
+            ("containment", derives_only_inside_the_root),
+            ("one chain, one file", names_one_file_per_chain),
+            ("the refusal names the segment", names_the_refused_segment),
+        ];
+        let examples: [(&[&str], &[&str]); 5] = [
+            (&["a", "..", "b"], &["b"]),
+            (&["a", ".", "b"], &["a", "b"]),
+            (&["a", "", "b"], &["a", "b"]),
+            (&["..", "x"], &["x"]),
+            (&["/etc"], &["etc"]),
+        ];
+        let examples = examples.map(|(a, b)| ChainPair {
+            root: "/vault",
+            chains: [chain(a), chain(b)],
+        });
+        page_file("/vault", &chain(&["/etc"])).expect_err("an absolute segment leaves the root");
+
+        each_example(&properties, |(name, holds)| {
+            each_example(&examples, |pair| {
+                eprintln!("{name}: example {pair:?}");
+                holds(pair);
+            });
+        });
+        each_example(&properties, |(name, holds)| {
+            let [drawn, colliding, separated] = [0; 3].map(std::cell::Cell::new);
+            let outcome = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(512))
+                .run(&chain_pair(), |pair| {
+                    eprintln!("{name}: {pair:?}");
+                    let [a, b] = &pair.chains;
+                    drawn.set(drawn.get() + 1);
+                    if has_separator(a) || has_separator(b) {
+                        separated.set(separated.get() + 1);
+                    } else if a != b
+                        && spelled_page_file(pair.root, a) == spelled_page_file(pair.root, b)
+                    {
+                        colliding.set(colliding.get() + 1);
+                    }
+                    holds(&pair);
+                    Ok(())
+                });
+            eprintln!(
+                "{name}: {} pairs, {} of them spell one file, {} hold a separator in a segment \
+                 ('one chain, one file' does not cover these)",
+                drawn.get(),
+                colliding.get(),
+                separated.get()
+            );
+            outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(colliding.get() > 0, "{name}: no colliding pair was drawn");
+        });
+    }
 }
