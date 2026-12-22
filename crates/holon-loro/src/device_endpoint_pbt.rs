@@ -609,7 +609,7 @@ impl Rig {
         }
     }
 
-    /// I6: with nothing bound, the stored port is free.
+    /// With nothing bound, the stored port is free.
     fn port_free_when_unbound(&self, after: &str) {
         if self.dev.endpoint_addr().is_some() {
             return;
@@ -1183,7 +1183,7 @@ impl Rig {
         );
     }
 
-    /// I4: a connection of `held` survives a start or drop of `other`.
+    /// A connection of `held` survives a start or drop of `other`.
     async fn keep_other(&mut self, held: usize, other: usize) {
         if held == other || !self.m.served.contains(&held) {
             return;

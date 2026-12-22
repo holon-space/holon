@@ -279,7 +279,8 @@ from the same endpoint, so a peer always sees the device key.
   after the tasks of that share have ended.
 - After `close_all` a dial fails with "endpoint stopped"; only a new start
   binds again.
-- The device port is in `shares/.device.port`. The next bind uses it again. If
+- The device port is in the file `.device.port` of the shares directory. The
+  next bind uses it again. If
   that port is taken, the endpoint binds another port, logs a warning and
   stores the new port.
 
@@ -575,7 +576,7 @@ divergent edits.
 7. **Shares survive restart via `rehydrate_shared_trees`** (mount nodes are
    authoritative; snapshots + peer sidecars reload). The remaining gap: a
    changed device port partitions peers until this device dials out first.
-   `sweep_stale_tmps` removes any `*.tmp` under `shares/` at startup.
+   `sweep_stale_tmps` removes any `*.tmp` in the shares directory at startup.
 
 ## Validation status
 

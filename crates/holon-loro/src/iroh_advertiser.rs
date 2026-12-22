@@ -1035,7 +1035,7 @@ async fn serve(conn: Connection, serve: Serve) {
         versions,
         degraded_bus,
     } = serve;
-    // ENROLLMENT GATE (ADR 0028 H5). When this share is gated, the dialer
+    // ENROLLMENT GATE. When this share is gated, the dialer
     // must prove the capability (or present an owner-signed device entry) on
     // a dedicated stream BEFORE we run sync. A peer that merely knows the
     // (leaky) `shared_tree_id` — a forged ticket — cannot pass this and never
@@ -1045,7 +1045,7 @@ async fn serve(conn: Connection, serve: Serve) {
     //
     // The decision's OUTCOME is what the sync leg then runs on: the
     // `AdmittedPeer` below is the only thing that can carry a peer's delta
-    // into the doc (D86.a), so an enrollment that never happened cannot be
+    // into the doc, so an enrollment that never happened cannot be
     // silently followed by an import.
     let admitted = match &admission {
         ShareAdmission::Enrolled {
