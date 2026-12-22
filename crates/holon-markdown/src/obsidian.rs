@@ -1,12 +1,16 @@
 //! `ObsidianMarkdownAdapter` — Tier R/O ingest of Obsidian-flavored `.md`.
 //!
 //! Obsidian is free-form Markdown, so it maps at **paragraph/heading-block**
-//! granularity (not one-block-per-line like LogSeq): headings form the tree,
-//! each paragraph / list item is a child block. YAML frontmatter → document
-//! properties + `tags`/`aliases`. Wikilinks / embeds / `#tags` → marks + tag
-//! edge field. Callouts (`> [!note]`) and `%% comments %%` become disclosed
-//! opaque blocks (verbatim). Trailing `^blockid` anchors are captured as ids.
+//! granularity (not one-block-per-line like LogSeq): headings and the
+//! indentation of list items form the tree, each paragraph / list item is a
+//! child block. YAML frontmatter → document properties + `tags`/`aliases`; a
+//! value that is no scalar and no flat list keeps its YAML source, and comments
+//! are not stored. Wikilinks / `#tags` → marks + tag edge field. Callouts
+//! (`> [!note]`), `%% comments %%`, code fences, and embeds and images on a
+//! line of their own become disclosed opaque blocks (verbatim). Trailing
+//! `^blockid` anchors are captured as ids.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -18,13 +22,17 @@ use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::FileFormatParseResult;
 use holon_core::file_format::WriteTier;
 
+use crate::build::CodeFence;
 use crate::build::IdLedger;
 use crate::build::declared_block_id;
 use crate::build::file_title;
+use crate::build::indent_of;
 use crate::build::opaque_block;
+use crate::build::plain_block;
 use crate::build::read_only_render;
 use crate::build::refuse_unstorable_key;
 use crate::build::relative_name;
+use crate::build::strip_indent;
 use crate::build::text_block;
 use crate::params::build_block_params;
 
@@ -42,68 +50,131 @@ impl Default for ObsidianMarkdownAdapter {
     }
 }
 
-/// Minimal frontmatter model: scalar values, inline `[a, b]` lists, and block
-/// `-`-lists. Sufficient for `tags` / `aliases` / typed scalar properties.
-struct Frontmatter {
-    scalars: Vec<(String, String)>,
-    lists: Vec<(String, Vec<String>)>,
+/// Markdown puts a tab stop at each fourth column.
+const TAB: usize = 4;
+
+#[derive(Debug, PartialEq)]
+enum FrontmatterValue {
+    /// A scalar, or the YAML source of a value that is no flat list.
+    Text(String),
+    List(Vec<String>),
 }
 
-fn parse_frontmatter(content: &str) -> Frontmatter {
-    let mut fm = Frontmatter {
-        scalars: Vec::new(),
-        lists: Vec::new(),
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.first().map(|l| l.trim_end()) != Some("---") {
-        return fm;
+/// The properties of the frontmatter, and the index of the first line of the
+/// body. Lines that are no frontmatter as a whole are body.
+fn split_frontmatter(lines: &[&str]) -> (Vec<(String, FrontmatterValue)>, usize) {
+    let is_fence = |l: &&str| l.trim_end() == "---";
+    if !lines.first().is_some_and(is_fence) {
+        return (Vec::new(), 0);
     }
-    let mut i = 1;
-    let mut cur_list_key: Option<String> = None;
-    let mut cur_list: Vec<String> = Vec::new();
-    while i < lines.len() {
-        let l = lines[i];
-        if l.trim_end() == "---" {
-            break;
-        }
-        let list_item = l.trim_start();
-        if let Some(item) = list_item.strip_prefix("- ") {
-            if cur_list_key.is_some() {
-                cur_list.push(strip_quotes(item.trim()));
-                i += 1;
-                continue;
-            }
-        }
-        // flush a pending block-list before a new key
-        if let Some(k) = cur_list_key.take() {
-            fm.lists.push((k, std::mem::take(&mut cur_list)));
-        }
-        if let Some((k, v)) = l.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim();
-            if val.is_empty() {
-                cur_list_key = Some(key); // block list follows
-            } else if val.starts_with('[') && val.ends_with(']') {
-                let items = val[1..val.len() - 1]
-                    .split(',')
-                    .map(|s| strip_quotes(s.trim()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                fm.lists.push((key, items));
-            } else {
-                fm.scalars.push((key, strip_quotes(val)));
-            }
-        }
-        i += 1;
-    }
-    if let Some(k) = cur_list_key.take() {
-        fm.lists.push((k, cur_list));
-    }
-    fm
+    let end = lines[1..].iter().position(is_fence).map(|n| n + 1);
+    end.and_then(|end| Some((parse_frontmatter(&lines[1..end])?, end + 1)))
+        .unwrap_or_default()
 }
 
-fn strip_quotes(s: &str) -> String {
-    s.trim().trim_matches('"').trim_matches('\'').to_string()
+/// `None` when a line has no place in the YAML of a property list, or a key
+/// occurs twice.
+fn parse_frontmatter(lines: &[&str]) -> Option<Vec<(String, FrontmatterValue)>> {
+    let mut entries: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    let mut keys = HashSet::new();
+    for line in lines {
+        let below_key = entries.last().is_some_and(|(_, value, _)| {
+            line.starts_with([' ', '\t']) || (value.is_empty() && line.starts_with("- "))
+        });
+        if line.trim().is_empty() || below_key {
+            if let Some((_, _, below)) = entries.last_mut() {
+                below.push(*line);
+            }
+        } else if line.starts_with([' ', '\t', '-']) {
+            return None;
+        } else if !line.starts_with('#') {
+            let (key, value) = match line.split_once(": ") {
+                Some((key, value)) => (key.trim(), value.trim()),
+                None => (line.trim_end().strip_suffix(':')?.trim(), ""),
+            };
+            if key.is_empty() || !keys.insert(key.to_lowercase()) {
+                return None;
+            }
+            entries.push((key, value, Vec::new()));
+        }
+    }
+    let entries = entries.into_iter();
+    Some(
+        entries
+            .map(|(key, value, below)| (key.to_string(), frontmatter_value(value, below)))
+            .collect(),
+    )
+}
+
+fn frontmatter_value(value: &str, mut below: Vec<&str>) -> FrontmatterValue {
+    while below.last().is_some_and(|l| l.trim().is_empty()) {
+        below.pop();
+    }
+    if below.is_empty() {
+        let list = value.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
+        return match list.and_then(split_flow_list) {
+            Some(items) => FrontmatterValue::List(items),
+            None if value.is_empty() => FrontmatterValue::List(Vec::new()),
+            None => FrontmatterValue::Text(unquote(value)),
+        };
+    }
+    let written = || below.iter().filter(|l| !l.trim().is_empty());
+    let indent = written().map(|l| indent_of(l, TAB)).min().unwrap_or(0);
+    let items: Option<Vec<String>> = written()
+        .map(|l| strip_indent(l, indent, TAB).strip_prefix("- ").map(unquote))
+        .collect();
+    match items {
+        Some(items) if value.is_empty() => FrontmatterValue::List(items),
+        _ => {
+            let first = (!value.is_empty()).then_some(value);
+            let below = below.iter().map(|l| strip_indent(l, indent, TAB));
+            FrontmatterValue::Text(
+                first
+                    .into_iter()
+                    .chain(below)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+    }
+}
+
+/// The items of an inline list `a, "b, c"`; `None` when an item is a list or a
+/// map of its own.
+fn split_flow_list(list: &str) -> Option<Vec<String>> {
+    let mut items = Vec::new();
+    let mut rest = list;
+    loop {
+        rest = rest.trim_start();
+        let quoted = rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))
+            .and_then(|quote| rest[1..].find(quote))
+            .map_or(0, |end| end + 2);
+        let end = rest[quoted..].find(',').map(|n| quoted + n);
+        let item = rest[..end.unwrap_or(rest.len())].trim();
+        if item[quoted.min(item.len())..].contains(['[', ']', '{', '}']) {
+            return None;
+        }
+        if !item.is_empty() {
+            items.push(unquote(item));
+        }
+        match end {
+            Some(end) => rest = &rest[end + 1..],
+            None => return Some(items),
+        }
+    }
+}
+
+/// `text` without the one pair of quotes around it.
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    let inner = ['"', '\''].into_iter().find_map(|quote| {
+        let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains(quote)).then_some(inner)
+    });
+    inner.unwrap_or(text).to_string()
 }
 
 /// Split a trailing ` ^blockid` anchor off a line. Returns (content, id?).
@@ -137,65 +208,60 @@ impl FileFormatAdapter for ObsidianMarkdownAdapter {
         parent_dir_id: &EntityUri,
         root: &Path,
     ) -> Result<FileFormatParseResult> {
-        let fm = parse_frontmatter(content);
+        let all: Vec<&str> = content.lines().collect();
+        let (frontmatter, body_start) = split_frontmatter(&all);
 
         let rel = relative_name(path, root)?;
-        let title = match fm
-            .scalars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("title"))
-        {
-            Some((_, v)) => v.clone(),
+        let is_title = |key: &str, text: &str| {
+            key.eq_ignore_ascii_case("title") && !text.is_empty() && !text.contains('\n')
+        };
+        let title = frontmatter.iter().find_map(|(key, value)| match value {
+            FrontmatterValue::Text(text) if is_title(key, text) => Some(text.clone()),
+            _ => None,
+        });
+        let title = match title {
+            Some(title) => title,
             None => file_title(path)?.to_string(),
         };
 
         let file_id = EntityUri::file(rel);
         let mut document = Block::new_text(file_id.clone(), parent_dir_id.clone(), title);
         document.set_page(true);
-        for (k, v) in &fm.scalars {
-            if k.eq_ignore_ascii_case("title") {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("aliases") {
-                // A scalar `tags: a, b` / `tags: project` is a shorthand list.
-                for t in v
-                    .split([',', ' '])
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    document.tags.insert(t.to_string());
+        for (key, value) in frontmatter {
+            let names_page =
+                key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("aliases");
+            let text = match value {
+                FrontmatterValue::Text(text) if is_title(&key, &text) => continue,
+                FrontmatterValue::Text(text) if names_page => {
+                    // A scalar `tags: a, b` / `tags: project` is a shorthand
+                    // list.
+                    let names = text.split(|c: char| c == ',' || c.is_whitespace());
+                    for name in names.filter(|n| !n.is_empty()) {
+                        document.tags.insert(name.to_string());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            refuse_unstorable_key(k, "the frontmatter")
+                FrontmatterValue::List(names) if names_page => {
+                    for name in names {
+                        document.tags.insert(name);
+                    }
+                    continue;
+                }
+                FrontmatterValue::Text(text) => text,
+                FrontmatterValue::List(items) => items.join(", "),
+            };
+            refuse_unstorable_key(&key, "the frontmatter")
                 .with_context(|| path.display().to_string())?;
-            document.set_property(k.clone(), v.clone());
-        }
-        for (k, items) in &fm.lists {
-            if k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("aliases") {
-                for it in items {
-                    document.tags.insert(it.clone());
-                }
-            } else {
-                refuse_unstorable_key(k, "the frontmatter")
-                    .with_context(|| path.display().to_string())?;
-                document.set_property(k.clone(), items.join(", "));
-            }
+            document.set_property(key, text);
         }
 
-        // Body starts after the frontmatter block.
-        let all: Vec<&str> = content.lines().collect();
-        let mut body_start = 0;
-        if all.first().map(|l| l.trim_end()) == Some("---") {
-            if let Some(end) = all.iter().skip(1).position(|l| l.trim_end() == "---") {
-                body_start = end + 2;
-            }
-        }
         let body = &all[body_start..];
 
         let mut blocks: Vec<Block> = Vec::new();
         let mut seq = 0usize;
         let mut heading_stack: Vec<(usize, EntityUri)> = Vec::new();
+        // Text column and id of the list items around the current position.
+        let mut items: Vec<(usize, EntityUri)> = Vec::new();
         let mut i = 0;
 
         let mut ids = IdLedger::default();
@@ -241,17 +307,21 @@ impl FileFormatAdapter for ObsidianMarkdownAdapter {
                     .map(|(_, id)| id.clone())
                     .unwrap_or_else(|| file_id.clone());
                 let id = mint(&mut seq, &file_id, anchor, body_start + i + 1)?;
-                let block = text_block(id.clone(), parent, &text);
+                blocks.push(plain_block(id.clone(), parent, &text));
                 heading_stack.push((level, id));
-                blocks.push(block);
+                items.clear();
                 i += 1;
                 continue;
             }
 
-            let parent = heading_stack
-                .last()
-                .map(|(_, id)| id.clone())
-                .unwrap_or_else(|| file_id.clone());
+            let indent = indent_of(line, TAB);
+            while items.last().is_some_and(|(column, _)| *column > indent) {
+                items.pop();
+            }
+            let around = items.last().or(heading_stack.last());
+            let parent = around.map_or(&file_id, |(_, id)| id).clone();
+            // The column where the lines of the item around this block start.
+            let column = items.last().map_or(0, |(column, _)| *column);
 
             // --- Callout `> [!type]` (+ following `>` lines) → opaque
             if trimmed.starts_with("> [!") {
@@ -287,8 +357,8 @@ impl FileFormatAdapter for ObsidianMarkdownAdapter {
                 continue;
             }
 
-            // --- Embed `![[...]]` on its own line → opaque
-            if trimmed.starts_with("![[") {
+            // --- Embed `![[...]]` or image on its own line → opaque
+            if is_embed(trimmed) {
                 let id = mint(&mut seq, &file_id, None, body_start + i + 1)?;
                 blocks.push(opaque_block(id, parent, "embed", trimmed));
                 i += 1;
@@ -297,52 +367,52 @@ impl FileFormatAdapter for ObsidianMarkdownAdapter {
 
             // --- List item (task or plain) → one block per item
             if let Some(rest) = list_item_body(trimmed) {
-                let (text, task) = checkbox_state(rest);
-                let (text, anchor) = split_block_anchor(&text);
+                let marker = trimmed.len() - rest.len();
+                let column = indent + marker;
+                let (first, task) = checkbox_state(rest);
+                let mut text = vec![first];
+                let mut j = i + 1;
+                if let Some((below, true)) = fence_below(first, &body[j..], column) {
+                    let fence = &body[j..j + below];
+                    text.extend(fence.iter().map(|l| strip_indent(l, column, TAB)));
+                    j += below;
+                }
+                while j < body.len() && indent_of(body[j], TAB) >= column && !starts_block(body[j])
+                {
+                    text.push(strip_indent(body[j], column, TAB));
+                    j += 1;
+                }
+                let (text, anchor) = split_block_anchor(&text.join("\n"));
                 let id = mint(&mut seq, &file_id, anchor, body_start + i + 1)?;
-                blocks.push(text_block(id, parent, &prefix_task(task, &text)));
-                i += 1;
+                blocks.push(match task {
+                    // `text_block` reads the marker back as the task state.
+                    Some(marker) => text_block(id.clone(), parent, &format!("{marker} {text}")),
+                    None => plain_block(id.clone(), parent, &text),
+                });
+                items.push((column, id));
+                i = j;
                 continue;
             }
 
             // --- Fenced code block → preserved verbatim as one block
-            if trimmed.starts_with("```") {
-                let mut src = vec![line.to_string()];
-                let mut j = i + 1;
-                while j < body.len() {
-                    src.push(body[j].to_string());
-                    if body[j].trim_start().starts_with("```") {
-                        break;
-                    }
-                    j += 1;
-                }
+            if let Some((below, _)) = fence_below(line, &body[i + 1..], column) {
                 let id = mint(&mut seq, &file_id, None, body_start + i + 1)?;
-                blocks.push(opaque_block(id, parent, "code", &src.join("\n")));
-                i = j + 1;
+                let source = body[i..=i + below].join("\n");
+                blocks.push(opaque_block(id, parent, "code", &source));
+                i += below + 1;
                 continue;
             }
 
             // --- Paragraph: gather consecutive plain lines.
-            let mut para = vec![line.to_string()];
             let mut j = i + 1;
-            while j < body.len() {
-                let t = body[j].trim_start();
-                if t.is_empty()
-                    || heading_level(t).is_some()
-                    || list_item_body(t).is_some()
-                    || t.starts_with("> [!")
-                    || t.starts_with("```")
-                    || t.starts_with("![[")
-                {
-                    break;
-                }
-                para.push(body[j].to_string());
+            while j < body.len() && !starts_block(body[j]) {
                 j += 1;
             }
-            let joined = para.join("\n");
+            let paragraph = body[i..j].iter().map(|l| strip_indent(l, column, TAB));
+            let joined = paragraph.collect::<Vec<_>>().join("\n");
             let (text, anchor) = split_block_anchor(joined.trim_end());
             let id = mint(&mut seq, &file_id, anchor, body_start + i + 1)?;
-            blocks.push(text_block(id, parent, &text));
+            blocks.push(plain_block(id, parent, &text));
             i = j;
         }
 
@@ -435,25 +505,53 @@ fn list_item_body(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn checkbox_state(body: &str) -> (String, Option<bool>) {
+/// The text of a list item, and the task marker its checkbox stands for.
+fn checkbox_state(body: &str) -> (&str, Option<&'static str>) {
     if let Some(rest) = body.strip_prefix("[ ] ") {
-        (rest.to_string(), Some(false))
+        (rest, Some("TODO"))
     } else if let Some(rest) = body
         .strip_prefix("[x] ")
         .or_else(|| body.strip_prefix("[X] "))
     {
-        (rest.to_string(), Some(true))
+        (rest, Some("DONE"))
     } else {
-        (body.to_string(), None)
+        (body, None)
     }
 }
 
-/// Encode a checkbox as a leading task marker so `text_block` lifts it into
-/// `task_state` (unifying with LogSeq/org task handling).
-fn prefix_task(task: Option<bool>, text: &str) -> String {
-    match task {
-        Some(false) => format!("TODO {text}"),
-        Some(true) => format!("DONE {text}"),
-        None => text.to_string(),
+/// An embed `![[...]]` at the start of a line, or an image `![alt](url)` that
+/// is the whole line.
+fn is_embed(trimmed: &str) -> bool {
+    let is_image = || {
+        let (_, url) = trimmed.strip_prefix("![")?.split_once("](")?;
+        (url.trim_end().find(')')? + 1 == url.trim_end().len()).then_some(())
+    };
+    trimmed.starts_with("![[") || is_image().is_some()
+}
+
+/// Whether `line` ends the paragraph above it.
+fn starts_block(line: &str) -> bool {
+    let line = line.trim_start();
+    line.is_empty()
+        || heading_level(line).is_some()
+        || list_item_body(line).is_some()
+        || line.starts_with("> [!")
+        || is_embed(line)
+        || CodeFence::open(line).is_some()
+}
+
+/// How many of the lines `below` belong to the code fence that `line` opens,
+/// and whether the last one closes it. The fence ends with the list item whose
+/// text starts at `column`, or with the text.
+fn fence_below(line: &str, below: &[&str], column: usize) -> Option<(usize, bool)> {
+    let fence = CodeFence::open(line)?;
+    for (n, line) in below.iter().enumerate() {
+        if !line.trim().is_empty() && indent_of(line, TAB) < column {
+            return Some((n, false));
+        }
+        if fence.closed_by(line) {
+            return Some((n + 1, true));
+        }
     }
+    Some((below.len(), false))
 }
