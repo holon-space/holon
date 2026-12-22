@@ -1,3 +1,4 @@
+mod authored_text_survives;
 mod documents;
 mod explicit_id_contract;
 mod inline_scan_properties;

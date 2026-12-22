@@ -1,11 +1,14 @@
-//! Shared enumerated documents for the adapter contract tests: every sequence
-//! of up to `max_pieces` pieces, each a bullet or paragraph that declares at
-//! most one block id the test knows. Exhaustive enumeration stands in for a
-//! random generator: the space is small enough to cover in full.
+//! Shared enumerated documents for the adapter contract tests: a page header
+//! followed by every sequence of up to `max_pieces` pieces. Each header and
+//! piece states by hand the blocks its text must become. Exhaustive
+//! enumeration stands in for a random generator: the space is small enough to
+//! cover in full.
 
 use std::path::Path;
 
 use holon_api::EntityUri;
+use holon_api::inline_mark::EntityRef;
+use holon_api::inline_mark::InlineMark;
 use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::FileFormatParseResult;
 use holon_markdown::LogseqMarkdownAdapter;
@@ -36,48 +39,488 @@ impl Flavor {
     }
 }
 
-/// One bullet or paragraph and the id it declares.
+/// One block a piece of text must become, in full.
+#[derive(Clone, Copy, Debug)]
+pub struct Want {
+    /// The declared id.
+    pub id: Option<&'static str>,
+    /// Where the block starts; it closes every open block that `holds` only
+    /// what starts further right.
+    pub at: usize,
+    /// Where a child of this block starts at the earliest; `None` for a leaf.
+    pub holds: Option<usize>,
+    pub content: &'static str,
+    pub opaque: Option<&'static str>,
+    pub props: &'static [(&'static str, &'static str)],
+    pub tags: &'static [&'static str],
+    /// Char range and [`mark_name`] of each mark.
+    pub marks: &'static [(usize, usize, &'static str)],
+    pub task: Option<&'static str>,
+    pub scheduled: Option<&'static str>,
+    pub deadline: Option<&'static str>,
+}
+
+const LEAF: Want = Want {
+    id: None,
+    at: 0,
+    holds: None,
+    content: "",
+    opaque: None,
+    props: &[],
+    tags: &[],
+    marks: &[],
+    task: None,
+    scheduled: None,
+    deadline: None,
+};
+
+/// A LogSeq bullet in column 0.
+const BULLET: Want = Want {
+    holds: Some(1),
+    ..LEAF
+};
+
+/// A LogSeq bullet in column 2.
+const NESTED: Want = Want {
+    at: 2,
+    holds: Some(3),
+    ..LEAF
+};
+
+/// `H1`, then the column of the text: an Obsidian heading holds everything
+/// that is no heading of its own level or above.
+const H1: Want = Want {
+    at: 1,
+    holds: Some(2),
+    ..LEAF
+};
+const COLUMN_0: usize = 10;
+const TEXT: Want = Want {
+    at: COLUMN_0,
+    ..LEAF
+};
+const ITEM: Want = Want {
+    at: COLUMN_0,
+    holds: Some(COLUMN_0 + 2),
+    ..LEAF
+};
+
+/// A mark as the pieces spell it: its kind, or `link:` and the link target.
+pub fn mark_name(mark: &InlineMark) -> String {
+    match mark {
+        InlineMark::Link { target, .. } => match target {
+            EntityRef::Name { name } => format!("link:{name}"),
+            EntityRef::Scheme { raw } => format!("link:{raw}"),
+            EntityRef::External { url } => format!("link:{url}"),
+        },
+        other => other.loro_key().to_string(),
+    }
+}
+
+/// Text that starts a block of its own, with the blocks it becomes. Only the
+/// first line may declare an id.
 pub struct Piece {
     pub text: &'static str,
-    pub declares: Option<&'static str>,
+    pub wants: &'static [Want],
 }
 
-const fn piece(text: &'static str, declares: Option<&'static str>) -> Piece {
-    Piece { text, declares }
+const fn piece(text: &'static str, wants: &'static [Want]) -> Piece {
+    Piece { text, wants }
 }
+
+/// The text of a page above its first bullet or paragraph.
+pub struct Header {
+    pub text: &'static str,
+    pub id: Option<&'static str>,
+    pub title: &'static str,
+    pub props: &'static [(&'static str, &'static str)],
+    pub tags: &'static [&'static str],
+    pub wants: &'static [Want],
+}
+
+const NO_HEADER: Header = Header {
+    text: "",
+    id: None,
+    title: "P",
+    props: &[],
+    tags: &[],
+    wants: &[],
+};
+
+const DATE: &str = "<2026-07-15 Wed>";
 
 const LOGSEQ_PIECES: &[Piece] = &[
-    piece("- a", None),
-    piece("- a\n  id:: x", Some("x")),
-    piece("- b\n  id:: y", Some("y")),
-    piece("  - c", None),
-    piece("  - c\n    id:: x", Some("x")),
-    piece("- {{query (todo TODO)}}", None),
-    piece("- see ((a b))", None),
-    piece("- see ((é)) and ((a|b))", None),
+    piece(
+        "- a",
+        &[Want {
+            content: "a",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- a\n  id:: x",
+        &[Want {
+            id: Some("x"),
+            content: "a",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- b\n  id:: y",
+        &[Want {
+            id: Some("y"),
+            content: "b",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "  - c",
+        &[Want {
+            content: "c",
+            ..NESTED
+        }],
+    ),
+    piece(
+        "  - c\n    id:: x",
+        &[Want {
+            id: Some("x"),
+            content: "c",
+            ..NESTED
+        }],
+    ),
+    piece(
+        "- {{query (todo TODO)}}",
+        &[Want {
+            content: "{{query (todo TODO)}}",
+            opaque: Some("query"),
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- see ((a b))",
+        &[Want {
+            content: "see ((a b))",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- see ((é)) and ((a|b))",
+        &[Want {
+            content: "see ((é)) and ((a|b))",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- s\n  std::cout << x;\n  http://a::b\n  a/b:: c",
+        &[Want {
+            content: "s\nstd::cout << x;\nhttp://a::b\na/b:: c",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- m\n  mood:: high\n  empty::\n  logseq.order-list-type:: number\n  größe:: 3",
+        &[Want {
+            content: "m",
+            props: &[
+                ("mood", "high"),
+                ("empty", ""),
+                ("logseq.order-list-type", "number"),
+                ("größe", "3"),
+            ],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- r\n  mood:: a\n  mood:: b",
+        &[Want {
+            content: "r\nmood:: b",
+            props: &[("mood", "a")],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- f\n  ```rust\n  a:: b\n  - x\n\n    SCHEDULED: <2026-07-15 Wed>\n  **b** #t\n  ```\n  mood:: high",
+        &[Want {
+            content: "f\n```rust\na:: b\n- x\n\n  SCHEDULED: <2026-07-15 Wed>\n**b** #t\n```",
+            props: &[("mood", "high")],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- ```\n  c:: d\n  ```",
+        &[Want {
+            content: "```\nc:: d\n```",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- u\n  ```\n  k:: v",
+        &[Want {
+            content: "u\n```",
+            props: &[("k", "v")],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- d\n  :LOGBOOK:\n  CLOCK: [x]\n  :END:\n  more",
+        &[
+            Want {
+                content: "d\nmore",
+                ..BULLET
+            },
+            Want {
+                at: 1,
+                content: "  :LOGBOOK:\n  CLOCK: [x]\n  :END:",
+                opaque: Some("logbook"),
+                ..LEAF
+            },
+        ],
+    ),
+    piece(
+        "- e\n  :LOGBOOK:\n  CLOCK: [x]",
+        &[Want {
+            content: "e\n:LOGBOOK:\nCLOCK: [x]",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- p\n  SCHEDULED: <tomorrow>\n  DEADLINE: call Bob\n  z",
+        &[Want {
+            content: "p\nSCHEDULED: <tomorrow>\nDEADLINE: call Bob\nz",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- TODO q\n  SCHEDULED: <2026-07-15 Wed>\n  DEADLINE: 2026-07-16",
+        &[Want {
+            content: "q",
+            task: Some("TODO"),
+            scheduled: Some(DATE),
+            deadline: Some("2026-07-16"),
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- w\n  SCHEDULED: <2026-07-15 Wed>\n  SCHEDULED: <2026-07-16 Thu>\n  DEADLINE: <2026-07-17 Fri> call Bob",
+        &[Want {
+            content: "w\nSCHEDULED: <2026-07-16 Thu>\nDEADLINE: <2026-07-17 Fri> call Bob",
+            scheduled: Some(DATE),
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- i\n    deep\nlazy",
+        &[Want {
+            content: "i\n  deep\nlazy",
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- t\n  tags:: [[a b]], c, [[d, e]]",
+        &[Want {
+            content: "t",
+            tags: &["a b", "c", "d, e"],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "- k\n  blocked-by:: a\n  REQUIRES:: b\n  blocked-by:: c\n  tags:: d\n  tags:: e",
+        &[Want {
+            content: "k",
+            props: &[("REQUIRES", "a b c")],
+            tags: &["d", "e"],
+            ..BULLET
+        }],
+    ),
+    piece(
+        "\t- g\n\t  more",
+        &[Want {
+            content: "g\nmore",
+            ..NESTED
+        }],
+    ),
 ];
 
 const OBSIDIAN_PIECES: &[Piece] = &[
-    piece("a", None),
-    piece("a ^x", Some("x")),
-    piece("b ^y", Some("y")),
-    piece("# H ^x", Some("x")),
-    piece("- item ^y", Some("y")),
-    piece("> [!note] n", None),
-    piece("see ((a b)) and ((x\"y))", None),
+    piece(
+        "a",
+        &[Want {
+            content: "a",
+            ..TEXT
+        }],
+    ),
+    piece(
+        "a ^x",
+        &[Want {
+            id: Some("x"),
+            content: "a",
+            ..TEXT
+        }],
+    ),
+    piece(
+        "b ^y",
+        &[Want {
+            id: Some("y"),
+            content: "b",
+            ..TEXT
+        }],
+    ),
+    piece(
+        "# H ^x",
+        &[Want {
+            id: Some("x"),
+            content: "H",
+            ..H1
+        }],
+    ),
+    piece(
+        "- item ^y",
+        &[Want {
+            id: Some("y"),
+            content: "item",
+            ..ITEM
+        }],
+    ),
+    piece(
+        "> [!note] n",
+        &[Want {
+            content: "> [!note] n",
+            opaque: Some("callout"),
+            ..TEXT
+        }],
+    ),
+    piece(
+        "see ((a b)) and ((x\"y))",
+        &[Want {
+            content: "see ((a b)) and ((x\"y))",
+            ..TEXT
+        }],
+    ),
 ];
 
-const LOGSEQ_HEADERS: &[(&str, Option<&str>)] = &[
-    ("", None),
-    ("id:: x\n\n", Some("x")),
-    ("title:: T\n\n", None),
+const LOGSEQ_HEADERS: &[Header] = &[
+    NO_HEADER,
+    Header {
+        text: "id:: x\n\n",
+        id: Some("x"),
+        ..NO_HEADER
+    },
+    Header {
+        text: "title:: T\n\n",
+        title: "T",
+        props: &[("title", "T")],
+        ..NO_HEADER
+    },
+    Header {
+        text: "\n\n",
+        ..NO_HEADER
+    },
+    Header {
+        text: "Intro\n",
+        wants: &[Want {
+            content: "Intro",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "p1\np2\n\n  p3\n",
+        wants: &[
+            Want {
+                content: "p1\np2",
+                ..LEAF
+            },
+            Want {
+                content: "  p3",
+                ..LEAF
+            },
+        ],
+        ..NO_HEADER
+    },
+    Header {
+        text: "NOW is the time.\n",
+        wants: &[Want {
+            content: "NOW is the time.",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "prose\nid:: abc\n",
+        wants: &[Want {
+            content: "prose\nid:: abc",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "std::cout << x;\nid:: abc\n",
+        wants: &[Want {
+            content: "std::cout << x;\nid:: abc",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "~~~\n- q\n\nr:: s\n~~~\n",
+        wants: &[Want {
+            content: "~~~\n- q\n\nr:: s\n~~~",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "mood:: high\n\nempty::\nIntro\n",
+        props: &[("mood", "high"), ("empty", "")],
+        wants: &[Want {
+            content: "Intro",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "mood:: a\nmood:: b\n",
+        props: &[("mood", "a")],
+        wants: &[Want {
+            content: "mood:: b",
+            ..LEAF
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "tags:: [[a]], b, [[c, d]], [[e f]]\n",
+        tags: &["a", "b", "c, d", "e f"],
+        ..NO_HEADER
+    },
+    Header {
+        text: "blocked-by:: a\nREQUIRES:: b\nblocked-by:: c d\n",
+        props: &[("blocked-by", "a c d"), ("REQUIRES", "b")],
+        ..NO_HEADER
+    },
+    Header {
+        text: "REQUIRES::\n\nREQUIRES:: a\nREQUIRES:: b\ntags:: t\ntags:: u\n",
+        props: &[("REQUIRES", "a b")],
+        tags: &["t", "u"],
+        ..NO_HEADER
+    },
+    Header {
+        text: "blocked-by:: [[Page X]]\n",
+        props: &[("blocked-by", "[[Page X]]")],
+        ..NO_HEADER
+    },
 ];
 
-/// A generated document, with the ids it declares in source order and the
-/// 1-based line each is declared on.
+const OBSIDIAN_HEADERS: &[Header] = &[NO_HEADER];
+
+/// A generated document with everything its header and pieces demand.
 pub struct Doc {
     pub source: String,
+    pub header: &'static Header,
+    /// The blocks in source order.
+    pub wants: Vec<Want>,
+    /// The declared ids in source order, each with its 1-based line.
     pub declared: Vec<(&'static str, usize)>,
+    pub pieces: usize,
 }
 
 impl Doc {
@@ -95,40 +538,49 @@ impl Doc {
     }
 }
 
-pub fn every_doc(flavor: Flavor, max_pieces: usize) -> Vec<Doc> {
-    let (pieces, headers): (&[Piece], &[(&str, Option<&str>)]) = match flavor {
+pub fn every_doc(flavor: Flavor, max_pieces: usize) -> impl Iterator<Item = Doc> {
+    let (pieces, headers) = match flavor {
         Flavor::Logseq => (LOGSEQ_PIECES, LOGSEQ_HEADERS),
-        Flavor::Obsidian => (OBSIDIAN_PIECES, &[("", None)]),
+        Flavor::Obsidian => (OBSIDIAN_PIECES, OBSIDIAN_HEADERS),
     };
-    let mut docs = Vec::new();
-    for len in 0..=max_pieces {
-        for mut n in 0..pieces.len().pow(len as u32) {
-            let chosen: Vec<&Piece> = (0..len)
-                .map(|_| {
+    (0..=max_pieces).flat_map(move |len| {
+        (0..pieces.len().pow(len as u32)).flat_map(move |n| {
+            headers.iter().map(move |header| {
+                let mut n = n;
+                let chosen = (0..len).map(|_| {
                     let p = &pieces[n % pieces.len()];
                     n /= pieces.len();
                     p
-                })
-                .collect();
-            for (header, header_id) in headers {
-                let mut source = header.to_string();
-                let mut declared: Vec<(&'static str, usize)> =
-                    header_id.map(|id| (id, 1)).into_iter().collect();
-                let mut line = header.lines().count();
-                for p in &chosen {
-                    if let Some(id) = p.declares {
-                        declared.push((id, line + 1));
-                    }
-                    source.push_str(p.text);
-                    source.push_str(match flavor {
-                        Flavor::Logseq => "\n",
-                        Flavor::Obsidian => "\n\n",
-                    });
-                    line += p.text.lines().count() + usize::from(flavor == Flavor::Obsidian);
-                }
-                docs.push(Doc { source, declared });
-            }
-        }
+                });
+                build(flavor, header, chosen)
+            })
+        })
+    })
+}
+
+fn build(
+    flavor: Flavor,
+    header: &'static Header,
+    pieces: impl Iterator<Item = &'static Piece>,
+) -> Doc {
+    let mut doc = Doc {
+        source: header.text.to_string(),
+        header,
+        wants: header.wants.to_vec(),
+        declared: header.id.map(|id| (id, 1)).into_iter().collect(),
+        pieces: 0,
+    };
+    for p in pieces {
+        let line = doc.source.lines().count() + 1;
+        doc.declared
+            .extend(p.wants.iter().filter_map(|w| w.id).map(|id| (id, line)));
+        doc.wants.extend(p.wants);
+        doc.source.push_str(p.text);
+        doc.source.push_str(match flavor {
+            Flavor::Logseq => "\n",
+            Flavor::Obsidian => "\n\n",
+        });
+        doc.pieces += 1;
     }
-    docs
+    doc
 }

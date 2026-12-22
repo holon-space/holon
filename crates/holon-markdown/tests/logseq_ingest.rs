@@ -179,10 +179,10 @@ fn journal_file_recognized() {
 #[test]
 fn no_block_loss_all_bullets_ingested() {
     let r = parse("pages/Compat.md");
-    // 7 top-level bullets + 2 children + 1 grandchild = 10 blocks.
+    // 7 top-level bullets + 2 children + 1 grandchild + 1 drawer = 11 blocks.
     assert_eq!(
         r.blocks.len(),
-        10,
+        11,
         "block count drifted: {}",
         r.blocks.len()
     );
