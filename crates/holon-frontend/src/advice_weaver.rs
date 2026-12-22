@@ -96,18 +96,20 @@ fn advice_read_all_sql(view: &str) -> String {
 /// same join + suppression anti-join as [`advice_read_all_sql`], but projecting
 /// `lesson_id AS id` (so every row enriches cleanly — no id-less junction rows
 /// at the `row_id` boundary) and WITHOUT `ORDER BY` / top-K (both are read-time
-/// / Rust-side; a watched multiset is unordered anyway). Watched purely as a
-/// reactive trigger: its transitive deps (the rule matview +
-/// `advice_suppressed`) mean one watch fires on every advice-relevant change.
+/// / Rust-side; a watched multiset is unordered anyway). It carries the columns
+/// the read orders by, because the watch reports a row only when one of its
+/// selected columns changes. Watched purely as a reactive trigger: its
+/// transitive deps (the rule matview + `advice_suppressed`) mean one watch
+/// fires on every advice-relevant change.
 /// The suppression anti-join IS incrementally maintained in this
 /// non-aggregating outer view — see holon-advice
 /// `probe_outer_antijoin_is_incrementally_maintained` (contrast the aggregate
 /// form, `probe_ivm_shape_findings` FINDING 2, which IVM cannot maintain).
 fn advice_watch_sql(view: &str) -> String {
     format!(
-        "SELECT v.lesson_id AS id, v.anchor_id, c.content FROM {view} v LEFT JOIN \
-         advice_suppressed s ON s.anchor_id = v.anchor_id AND s.lesson_id = v.lesson_id JOIN \
-         block_raw c ON c.id = v.lesson_id WHERE s.lesson_id IS NULL"
+        "SELECT v.lesson_id AS id, v.anchor_id, c.content, v.shared_tag_count, c.updated_at FROM \
+         {view} v LEFT JOIN advice_suppressed s ON s.anchor_id = v.anchor_id AND s.lesson_id = \
+         v.lesson_id JOIN block_raw c ON c.id = v.lesson_id WHERE s.lesson_id IS NULL"
     )
 }
 
@@ -626,9 +628,9 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Change {
             SetRule(Option<Rule>),
-            /// Adds a candidate to the view of rule `slug`. Its score never
-            /// changes later: the watch does not carry the score.
-            AddLesson {
+            /// Adds a candidate to the view of rule `slug`, or changes its
+            /// score.
+            Score {
                 slug: u8,
                 anchor: u8,
                 lesson: u8,
@@ -642,9 +644,14 @@ mod tests {
                 lesson: u8,
                 text: u8,
             },
+            /// Changes `updated_at` only.
+            Touch {
+                lesson: u8,
+                at: u8,
+            },
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         enum Call {
             RuleWatch,
             DataWatch,
@@ -695,6 +702,39 @@ mod tests {
             candidates: BTreeMap<(u8, u8, u8), u8>,
             dismissed: BTreeSet<(u8, u8)>,
             texts: BTreeMap<u8, u8>,
+            updated: BTreeMap<u8, u8>,
+        }
+
+        struct Candidate {
+            anchor: u8,
+            lesson: u8,
+            score: u8,
+            updated: u8,
+            text: String,
+        }
+
+        impl Candidate {
+            /// Best first.
+            fn rank(&self) -> impl Ord {
+                use std::cmp::Reverse;
+                (Reverse(self.score), Reverse(self.updated), self.lesson)
+            }
+        }
+
+        /// The names of the columns that a query of the weaver selects.
+        fn selected(sql: &str) -> Vec<&str> {
+            let (columns, _) = sql
+                .split_once(" FROM ")
+                .expect("a query selects from a view");
+            columns
+                .split(", ")
+                .map(|column| {
+                    column
+                        .rsplit(['.', ' '])
+                        .next()
+                        .expect("a column has a name")
+                })
+                .collect()
         }
 
         type Shown = BTreeMap<String, Vec<(String, String)>>;
@@ -703,15 +743,13 @@ mod tests {
             fn apply(&mut self, change: &Change) {
                 match *change {
                     Change::SetRule(rule) => self.rule = rule,
-                    Change::AddLesson {
+                    Change::Score {
                         slug,
                         anchor,
                         lesson,
                         score,
                     } => {
-                        self.candidates
-                            .entry((slug, anchor, lesson))
-                            .or_insert(score);
+                        self.candidates.insert((slug, anchor, lesson), score);
                     }
                     Change::Dismiss { anchor, lesson } => {
                         self.dismissed.insert((anchor, lesson));
@@ -719,17 +757,26 @@ mod tests {
                     Change::Retext { lesson, text } => {
                         self.texts.insert(lesson, text);
                     }
+                    Change::Touch { lesson, at } => {
+                        self.updated.insert(lesson, at);
+                    }
                 }
             }
 
-            /// (anchor, score, lesson, text) of the candidates not dismissed.
-            fn candidates_of(&self, slug: u8) -> Vec<(u8, u8, u8, String)> {
+            /// The candidates not dismissed.
+            fn candidates_of(&self, slug: u8) -> Vec<Candidate> {
                 self.candidates
                     .iter()
                     .filter(|((s, a, l), _)| *s == slug && !self.dismissed.contains(&(*a, *l)))
-                    .map(|((_, a, l), score)| {
-                        let text = self.texts.get(l).copied().unwrap_or(0);
-                        (*a, *score, *l, format!("lesson {l} text {text}"))
+                    .map(|((_, anchor, lesson), score)| Candidate {
+                        anchor: *anchor,
+                        lesson: *lesson,
+                        score: *score,
+                        updated: self.updated.get(lesson).copied().unwrap_or(0),
+                        text: format!(
+                            "lesson {lesson} text {}",
+                            self.texts.get(lesson).copied().unwrap_or(0)
+                        ),
                     })
                     .collect()
             }
@@ -741,13 +788,13 @@ mod tests {
                     return shown;
                 };
                 let mut best = self.candidates_of(rule.slug);
-                best.sort_by_key(|(_, score, lesson, _)| (std::cmp::Reverse(*score), *lesson));
-                for (anchor, _, lesson, text) in best {
+                best.sort_by_key(Candidate::rank);
+                for lesson in best {
                     let rows = shown
-                        .entry(uri(&format!("a{anchor}")).to_string())
+                        .entry(uri(&format!("a{}", lesson.anchor)).to_string())
                         .or_default();
                     if rows.len() < usize::from(rule.k) {
-                        rows.push((uri(&format!("l{lesson}")).to_string(), text));
+                        rows.push((uri(&format!("l{}", lesson.lesson)).to_string(), lesson.text));
                     }
                 }
                 shown
@@ -766,8 +813,9 @@ mod tests {
                 }
             }
 
-            /// The rows of one query of the weaver. The view of a rule is there
-            /// exactly as long as the rule.
+            /// The rows of one query of the weaver, with the columns that the
+            /// query selects. The view of a rule is there exactly as long as
+            /// the rule.
             fn rows(&self, sql: &str) -> Result<Vec<DataRow>> {
                 let row = |cells: Vec<(&str, String)>| -> DataRow {
                     cells
@@ -792,19 +840,27 @@ mod tests {
                     anyhow::bail!("no such table")
                 };
                 let mut found = self.candidates_of(rule.slug);
-                found.sort_by_key(|(a, score, l, _)| (*a, std::cmp::Reverse(*score), *l));
-                let lesson_column = match call {
-                    Call::DataWatch => "id",
-                    _ => "lesson_id",
-                };
+                // A watch is a set of rows: their order is no change.
+                match call {
+                    Call::DataWatch => found.sort_by_key(|c| (c.anchor, c.lesson)),
+                    _ => found.sort_by_key(|c| (c.anchor, c.rank())),
+                }
+                let columns = selected(sql);
                 Ok(found
-                    .into_iter()
-                    .map(|(anchor, _, lesson, text)| {
-                        row(vec![
-                            ("anchor_id", uri(&format!("a{anchor}")).to_string()),
-                            (lesson_column, uri(&format!("l{lesson}")).to_string()),
-                            ("content", text),
-                        ])
+                    .iter()
+                    .map(|c| {
+                        let cell = |column: &&'_ str| match *column {
+                            "anchor_id" => uri(&format!("a{}", c.anchor)).to_string(),
+                            "id" | "lesson_id" => uri(&format!("l{}", c.lesson)).to_string(),
+                            "content" => c.text.clone(),
+                            "shared_tag_count" => c.score.to_string(),
+                            "updated_at" => c.updated.to_string(),
+                            other => panic!("the weaver selects an unknown column: {other}"),
+                        };
+                        row(columns
+                            .iter()
+                            .map(|column| (*column, cell(column)))
+                            .collect())
                     })
                     .collect())
             }
@@ -837,6 +893,8 @@ mod tests {
             fault: Option<Fault>,
             watches: Vec<Watch>,
             calls: Vec<Call>,
+            /// The calls that a drawn change came before.
+            changed_before: BTreeSet<(Call, usize)>,
             rule_batches: usize,
             data_batches: usize,
             /// The messages of the calls the engine refused.
@@ -914,6 +972,7 @@ mod tests {
                 let now: Vec<(When, Change)> = now;
                 for (_, change) in &now {
                     self.change(change);
+                    self.changed_before.insert((call, nth));
                 }
                 let fault = self.fault.filter(|f| (f.call, f.nth) == (call, nth))?;
                 self.fault_hit = true;
@@ -1142,7 +1201,8 @@ mod tests {
             ))
         }
 
-        fn run_case(case: &Case) -> Result<(), String> {
+        /// The store after the run of a case that holds every property.
+        fn run_case(case: &Case) -> Result<Store, String> {
             let mut model = Model::default();
             for change in &case.start {
                 model.apply(change);
@@ -1159,7 +1219,7 @@ mod tests {
             tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(lines.clone()),
                 || {
-                    let mut weaver = Box::pin(run_session_weaver(&engine, &sidecar));
+                    let mut weaver = std::pin::pin!(run_session_weaver(&engine, &sidecar));
                     let mut context = Context::from_waker(futures::task::noop_waker_ref());
                     let mut ended = false;
                     loop {
@@ -1183,10 +1243,10 @@ mod tests {
                     }
                 },
             );
-            let store = engine.0.lock().unwrap();
+            let store = engine.0.into_inner().unwrap();
             wrong.extend(judge_log(&store, &lines.0.lock().unwrap()).err());
             if wrong.is_empty() {
-                return Ok(());
+                return Ok(store);
             }
             Err(wrong.join("\n  "))
         }
@@ -1198,10 +1258,11 @@ mod tests {
             prop_oneof![
                 2 => proptest::option::weighted(0.75, rule).prop_map(Change::SetRule),
                 4 => (0..SLUGS, 0..2u8, 0..4u8, 0..4u8).prop_map(|(slug, anchor, lesson, score)| {
-                    Change::AddLesson { slug, anchor, lesson, score }
+                    Change::Score { slug, anchor, lesson, score }
                 }),
                 2 => (0..2u8, 0..4u8).prop_map(|(anchor, lesson)| Change::Dismiss { anchor, lesson }),
                 1 => (0..4u8, 0..3u8).prop_map(|(lesson, text)| Change::Retext { lesson, text }),
+                1 => (0..4u8, 0..3u8).prop_map(|(lesson, at)| Change::Touch { lesson, at }),
             ]
         }
 
@@ -1242,7 +1303,7 @@ mod tests {
             use Change::*;
             use When::*;
             let rule = |k| SetRule(Some(Rule { slug: 0, k }));
-            let lesson = |lesson, score| AddLesson {
+            let lesson = |lesson, score| Score {
                 slug: 0,
                 anchor: 0,
                 lesson,
@@ -1280,6 +1341,18 @@ mod tests {
                 (
                     "the first rule comes while the weaver waits",
                     case(lessons(), vec![(Waiting, rule(2))], None),
+                ),
+                (
+                    "the score of a lesson changes while the weaver waits",
+                    case(with_rule(), vec![(Waiting, lesson(2, 4))], None),
+                ),
+                (
+                    "only updated_at of a lesson changes while the weaver waits",
+                    case(
+                        vec![rule(1), lesson(0, 1), lesson(1, 1)],
+                        vec![(Waiting, Touch { lesson: 1, at: 1 })],
+                        None,
+                    ),
                 ),
                 (
                     "the rule watch does not start",
@@ -1344,6 +1417,24 @@ mod tests {
             }
             assert!(red.is_empty(), "red fixed cases: {red:#?}");
 
+            let (_, unchanged) = fixed_cases().swap_remove(0);
+            let one_start = run_case(&Case {
+                changes: Vec::new(),
+                ..unchanged
+            })
+            .expect("a start without a change holds");
+            let mut seen = BTreeMap::new();
+            let one_start: BTreeSet<(Call, usize)> = one_start
+                .calls
+                .iter()
+                .map(|call| {
+                    let nth = seen.entry(*call).or_insert(0);
+                    *nth += 1;
+                    (*call, *nth)
+                })
+                .collect();
+            let changed_before = std::cell::RefCell::new(BTreeSet::new());
+
             let mut runner = TestRunner::new(Config {
                 cases: 4096,
                 failure_persistence: None,
@@ -1352,12 +1443,23 @@ mod tests {
             runner
                 .run(&case(), |case| {
                     eprintln!("CASE {case:?}");
-                    run_case(&case).map_err(|wrong| {
+                    let store = run_case(&case).map_err(|wrong| {
                         eprintln!("RED {case:?}:\n  {wrong}");
                         TestCaseError::fail(wrong)
-                    })
+                    })?;
+                    changed_before.borrow_mut().extend(store.changed_before);
+                    Ok(())
                 })
                 .unwrap_or_else(|e| panic!("{e}"));
+
+            let changed_before = changed_before.into_inner();
+            let missed: Vec<_> = one_start.difference(&changed_before).collect();
+            eprintln!(
+                "POSITIONS: one start makes {} engine calls, a drawn change came before {} of them",
+                one_start.len(),
+                one_start.len() - missed.len()
+            );
+            assert!(missed.is_empty(), "no drawn change before {missed:?}");
         }
     }
 }
