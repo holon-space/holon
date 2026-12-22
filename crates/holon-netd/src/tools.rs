@@ -5,11 +5,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use holon_net::exec::CallerId;
 use holon_net::exec::Content;
 use holon_net::exec::Holder;
 use holon_net::exec::OccurrenceId;
 use holon_net::exec::Payload;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::WhyNot;
 use holon_pattern::Value as PValue;
 use rmcp::ErrorData as McpError;
@@ -131,7 +133,7 @@ impl Tools {
             .collect();
         let put = net.shell.apply(|exec, now| {
             exec.write(&args.place, &args.subject, content, now)
-                .map(|q| q.requests)
+                .map(Stepped::from)
         });
         match put {
             Ok(()) => answer(
@@ -157,7 +159,7 @@ impl Tools {
                 args.net, args.transition
             ));
         }
-        let occurrence = OccurrenceId::caller(&args.occurrence);
+        let occurrence = CallerId::new(&args.occurrence);
         match net.shell.fire(&args.transition, &args.subject, occurrence) {
             Ok(_) => answer(
                 format!(

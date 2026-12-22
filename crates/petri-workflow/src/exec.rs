@@ -45,6 +45,7 @@ use petri_net::View;
 
 use crate::ids::AnswerId;
 use crate::ids::AskHash;
+pub use crate::ids::CallerId;
 pub use crate::ids::OccurrenceId;
 
 /// A call fires its enabled auto pairs one at a time; a net still enabled
@@ -2960,6 +2961,27 @@ pub struct Accepted(pub OccurrenceId);
 pub struct Quiesced<T, V> {
     pub value: T,
     pub requests: Vec<EffectRequest<V>>,
+    /// Every terminal outcome the call settled, in settle order: the only
+    /// place the outcome of a minted occurrence is handed out.
+    pub settled: Vec<(OccurrenceId, Settled)>,
+}
+
+/// The effect requests of a [`Executor::step`] and the terminal outcomes it
+/// settled.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use = "the effect requests must run"]
+pub struct Stepped<V> {
+    pub requests: Vec<EffectRequest<V>>,
+    pub settled: Vec<(OccurrenceId, Settled)>,
+}
+
+impl<T, V> From<Quiesced<T, V>> for Stepped<V> {
+    fn from(q: Quiesced<T, V>) -> Self {
+        Self {
+            requests: q.requests,
+            settled: q.settled,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -3023,8 +3045,12 @@ pub enum ExecError {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
-#[error("no occurrence '{0}'")]
-pub struct UnknownOccurrence(pub OccurrenceId);
+pub enum UnknownOccurrence {
+    #[error("no occurrence '{0}'")]
+    Never(OccurrenceId),
+    #[error("{0} settled and is no longer kept, or that transition never minted it")]
+    Dropped(OccurrenceId),
+}
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 #[error("no transition '{0}' in the net")]
@@ -3161,6 +3187,10 @@ pub enum Twin {
     /// A reader records at once, although a take that hid a token of a row
     /// it read is still open.
     NoCommitWait,
+    /// A terminal settle closes the occurrence while an attempt is open.
+    DropWithOpenAttempt,
+    /// `resolve` closes the occurrence while an attempt is open.
+    CloseAtResolve,
 }
 
 /// An auto pair that a check from scratch finds enabled at quiescence: a
@@ -3419,10 +3449,15 @@ pub struct Executor<V: Clone + fmt::Debug + 'static> {
     /// Readers that recorded while a take they read through is open: the
     /// attempt and its outputs, recorded when the last such take settles.
     held: BTreeMap<OccurrenceId, (Attempt<V>, Vec<Output<V>>)>,
+    /// The attempts of the occurrences that are not closed (see [`settle`]).
+    ///
+    /// [`settle`]: Executor::settle
     attempts: BTreeMap<OccurrenceId, BTreeMap<AttemptId, Seen>>,
-    // ponytail: settled occurrences are kept forever; add retention with the
-    // first long-running user.
+    /// Every occurrence but the closed minted ones.
     occurrences: BTreeMap<OccurrenceId, Option<Settled>>,
+    /// The terminal outcomes no call has handed out: like `requests`, a call
+    /// that does not quiesce leaves them for the next one.
+    handed: Vec<(OccurrenceId, Settled)>,
     /// Answer id → (work transition, subject).
     answers: BTreeMap<Arc<str>, (Arc<str>, Subject)>,
     undone: BTreeSet<Arc<str>>,
@@ -3524,6 +3559,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             now: Duration::ZERO,
             next_attempt: 0,
             next_minted: 0,
+            handed: Vec::new(),
             #[cfg(feature = "naive-twins")]
             twin: None,
             #[cfg(feature = "crash-points")]
@@ -3700,13 +3736,90 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .map(|(id, a)| (*id, &*a.transition, &a.subject, a.started))
     }
 
-    /// Every occurrence the executor started, with its outcome (`None` while
-    /// it runs), oldest id order.
+    /// The occurrences the executor keeps, with their outcome (`None` while
+    /// it runs), id order. A minted occurrence goes once it is closed: its
+    /// settle is terminal and no attempt of it runs or may still answer. Its
+    /// outcome is handed out in [`Quiesced::settled`] or [`Stepped::settled`].
+    /// Caller and work occurrences stay for ever, so a duplicate caller id
+    /// stays an error.
     pub fn occurrences(&self) -> impl Iterator<Item = (&OccurrenceId, Option<&Settled>)> {
         self.occurrences.iter().map(|(o, s)| (o, s.as_ref()))
     }
 
-    /// `Ok(None)` while the occurrence runs.
+    /// The occurrences whose effect attempts the executor keeps, id order.
+    #[cfg(feature = "crash-points")]
+    pub fn open_attempts(&self) -> impl Iterator<Item = &OccurrenceId> {
+        self.attempts.keys()
+    }
+
+    /// The size of every collection of the executor. No field is left out by
+    /// `..`, so a new collection does not compile until it is counted here.
+    #[cfg(feature = "crash-points")]
+    pub fn sizes(&self) -> BTreeMap<&'static str, usize> {
+        let Self {
+            net: _,
+            tokens,
+            runs,
+            in_flight,
+            parked,
+            held,
+            attempts,
+            occurrences,
+            handed,
+            answers,
+            undone,
+            deltas,
+            conditions,
+            requests,
+            kernel: _,
+            now: _,
+            next_attempt: _,
+            next_minted: _,
+            #[cfg(feature = "naive-twins")]
+                twin: _,
+            crash_after_take: _,
+        } = self;
+        let Tokens {
+            store,
+            places,
+            meta,
+            next_id: _,
+            fifo,
+            pools,
+            lent,
+            owned,
+        } = tokens;
+        let rows = store
+            .places()
+            .into_iter()
+            .flat_map(|(p, _)| store.keys(&p).into_iter().map(move |s| (p.clone(), s)))
+            .map(|(p, s)| store.row(&p, &s).len())
+            .sum();
+        BTreeMap::from([
+            ("token rows", rows),
+            ("token places", places.len()),
+            ("row versions", meta.len()),
+            ("fifo places", fifo.len()),
+            ("pools", pools.len()),
+            ("lent pool tokens", lent.len()),
+            ("owned places", owned.len()),
+            ("runs", runs.len()),
+            ("in flight", in_flight.len()),
+            ("parked", parked.len()),
+            ("held", held.len()),
+            ("attempts", attempts.values().map(BTreeMap::len).sum()),
+            ("occurrences", occurrences.len()),
+            ("handed", handed.len()),
+            ("answers", answers.len()),
+            ("undone", undone.len()),
+            ("deltas", deltas.values().map(BTreeMap::len).sum()),
+            ("conditions", conditions.len()),
+            ("requests", requests.len()),
+        ])
+    }
+
+    /// `Ok(None)` while the occurrence runs. A minted occurrence that is no
+    /// longer kept is [`UnknownOccurrence::Dropped`].
     ///
     /// An answer settles through the settled chain (NET-manual.a): the
     /// outcome of its work occurrence, `Failed(NoLongerApplies)` when the
@@ -3717,7 +3830,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .occurrences
             .get(occurrence)
             .cloned()
-            .ok_or_else(|| UnknownOccurrence(occurrence.clone()))?;
+            .ok_or_else(|| match occurrence {
+                OccurrenceId::Minted { n, .. } if *n <= self.next_minted => {
+                    UnknownOccurrence::Dropped(occurrence.clone())
+                }
+                _ => UnknownOccurrence::Never(occurrence.clone()),
+            })?;
         let OccurrenceId::Caller(id) = occurrence else {
             return Ok(own);
         };
@@ -3766,10 +3884,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             return Err(UnknownTransition(work.to_string()).into());
         };
         let answer = ask.answer.clone();
-        match self.fire(&answer, subject, OccurrenceId::caller(id), value, now) {
+        match self.fire(&answer, subject, CallerId::new(id), value, now) {
             Ok(fired) => Ok(Quiesced {
                 value: (),
                 requests: fired.requests,
+                settled: fired.settled,
             }),
             Err(FireError::NoQuiescence(steps)) => {
                 self.conditions.push(Condition::NoQuiescence {
@@ -3894,12 +4013,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         now: Duration,
     ) -> Result<Quiesced<Undone, V>, UndoError> {
         self.advance::<UndoError>(now)?;
-        if !self.occurrences.contains_key(answer) {
-            return Err(UndoError::UnknownOccurrence(answer.clone()));
-        }
         let OccurrenceId::Caller(id) = answer else {
             return Err(UndoError::NotAnAnswer(answer.clone()));
         };
+        if !self.occurrences.contains_key(answer) {
+            return Err(UndoError::UnknownOccurrence(answer.clone()));
+        }
         let Some((work, subject)) = self.answers.get(id).cloned() else {
             return Err(UndoError::NotAnAnswer(answer.clone()));
         };
@@ -3961,14 +4080,14 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             );
         }
         self.undone.insert(id.clone());
-        let requests = self.quiesce(now).map_err(UndoError::NoQuiescence)?;
-        Ok(Quiesced {
-            value: Undone {
+        self.quiesced_or(
+            Undone {
                 withdrawn,
                 reversed,
             },
-            requests,
-        })
+            now,
+            UndoError::NoQuiescence,
+        )
     }
 
     /// An outside commit (a user edit, an ingest): a new version when the
@@ -4029,15 +4148,30 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
 
     /// Runs timers due at `now`, then the auto transitions to quiescence.
     /// Returns the effects to run.
-    pub fn step(&mut self, now: Duration) -> Result<Vec<EffectRequest<V>>, ExecError> {
+    pub fn step(&mut self, now: Duration) -> Result<Stepped<V>, ExecError> {
         self.advance::<ExecError>(now)?;
         self.timers(now);
-        self.quiesce(now).map_err(ExecError::NoQuiescence)
+        Ok(self.quiesced((), now)?.into())
     }
 
     fn quiesced<T>(&mut self, value: T, now: Duration) -> Result<Quiesced<T, V>, ExecError> {
-        let requests = self.quiesce(now).map_err(ExecError::NoQuiescence)?;
-        Ok(Quiesced { value, requests })
+        self.quiesced_or(value, now, ExecError::NoQuiescence)
+    }
+
+    /// Quiesces and hands out what the call settled; `no_quiescence` maps a
+    /// net that does not quiesce to the call's error.
+    fn quiesced_or<T, E>(
+        &mut self,
+        value: T,
+        now: Duration,
+        no_quiescence: impl FnOnce(usize) -> E,
+    ) -> Result<Quiesced<T, V>, E> {
+        let requests = self.quiesce(now).map_err(no_quiescence)?;
+        Ok(Quiesced {
+            value,
+            requests,
+            settled: std::mem::take(&mut self.handed),
+        })
     }
 
     fn takes_failure_port(&self, t: &TransitionDef<V>) -> bool {
@@ -4213,16 +4347,22 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// `value` is the user input (UFT-adopt.a; empty for none). It joins the
     /// bound input after the bind, so no guard reads it; a field the bind
     /// also produces is an impossible state and panics. A fire of `Answer.T`
-    /// takes a [`OccurrenceId::Caller`] id equal to its [`AnswerId`].
+    /// takes a caller id equal to its [`AnswerId`].
+    ///
+    /// The executor keeps every caller id for ever, so a second fire with it
+    /// is [`FireError::DuplicateOccurrence`]: the memory grows with the manual
+    /// fires. A program that fires caller ids at commit rate needs a way to
+    /// release an id first.
     pub fn fire(
         &mut self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
         value: Record<V>,
         now: Duration,
     ) -> Result<Quiesced<Accepted, V>, FireError> {
         self.advance::<FireError>(now)?;
+        let occurrence = OccurrenceId::from(occurrence);
         let t = self.net.find_transition(transition)?;
         if t.trigger != Trigger::Manual {
             return Err(FireError::NotManual(transition.to_string()));
@@ -4272,11 +4412,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         input.extend(value);
         let id = self.start(&name, subject, occurrence.clone(), trace, input, now);
         self.run_body(id, now);
-        let requests = self.quiesce(now).map_err(FireError::NoQuiescence)?;
-        Ok(Quiesced {
-            value: Accepted(occurrence),
-            requests,
-        })
+        self.quiesced_or(Accepted(occurrence), now, FireError::NoQuiescence)
     }
 
     /// Hands back the result of an effect request. The result
@@ -4359,6 +4495,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             if let Some(a) = live {
                 self.release_running(&a);
             }
+            self.close(occurrence, false);
             return Completion::DroppedLate;
         }
         if self.held.contains_key(occurrence) {
@@ -4509,11 +4646,11 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                 }
                 self.release_running(&a);
                 let cause = Cause::definite("dropped by the user");
-                self.occurrences
-                    .insert(occurrence.clone(), Some(Settled::Failed(cause.clone())));
+                self.settle(occurrence, Settled::Failed(cause.clone()));
                 self.run_failed(&a.transition, &a.subject, &cause, now);
             }
         }
+        self.close(occurrence, true);
         self.quiesced((), now)
     }
 
@@ -4892,7 +5029,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
                     (o.place, o.subject, payload)
                 })
                 .collect();
-            return self.commit(a, rows);
+            return self.commit(a, rows, Settled::Done);
         };
         let cause = Cause::definite(format!(
             "stale inputs: {place} of {subject} changed since '{}' read it",
@@ -4907,8 +5044,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             {
                 run.attempts -= 1;
             }
-            self.occurrences
-                .insert(a.occurrence.clone(), Some(Settled::Failed(cause)));
+            self.settle(&a.occurrence, Settled::Failed(cause));
             return;
         }
         let (mut kept, mut routes) = (Vec::new(), Vec::new());
@@ -4969,14 +5105,9 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         {
             self.set_mark_token(&run_key.0, &run_key.1, None);
         }
-        let occurrence = a.occurrence.clone();
         // No kept row can bypass the compare-and-set: a candidate place is
         // FIFO by the load check, and a data-class place merges.
-        self.commit(a, kept);
-        self.occurrences.insert(
-            occurrence,
-            Some(Settled::OverChangedInputs { cause, routes }),
-        );
+        self.commit(a, kept, Settled::OverChangedInputs { cause, routes });
     }
 
     /// Commits one fact. A fact into a row the firing READ is a
@@ -5084,7 +5215,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
     }
 
-    fn commit(&mut self, a: Attempt<V>, rows: Vec<(Place, Subject, Payload<V>)>) {
+    fn commit(&mut self, a: Attempt<V>, rows: Vec<(Place, Subject, Payload<V>)>, settled: Settled) {
         let mut before = BTreeMap::new();
         if let OccurrenceId::Work { .. } = &a.occurrence {
             let answered = self.net.answered_of(&a.transition);
@@ -5121,7 +5252,7 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
         }
         self.release_running(&a);
         self.end_run(&(a.transition.clone(), a.subject.clone()));
-        self.occurrences.insert(a.occurrence, Some(Settled::Done));
+        self.settle(&a.occurrence, settled);
     }
 
     /// The consumed token leaves the net; its place changes only now. On a
@@ -5213,12 +5344,52 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
             .mark_slot(&Place::mark(transition), subject, mark.map(Payload::Mark));
     }
 
+    /// The one writer of a terminal outcome: it hands the outcome out and
+    /// closes the occurrence if no attempt of it runs or may still answer.
+    fn settle(&mut self, occurrence: &OccurrenceId, settled: Settled) {
+        let entry = self
+            .occurrences
+            .get_mut(occurrence)
+            .unwrap_or_else(|| panic!("{occurrence} settles {settled:?} with no entry"));
+        assert!(
+            matches!(entry, None | Some(Settled::OutcomeUnknown(_))),
+            "{occurrence} settles twice: {entry:?}, then {settled:?}"
+        );
+        *entry = Some(settled.clone());
+        self.handed.push((occurrence.clone(), settled));
+        self.close(occurrence, false);
+    }
+
+    /// Drops what the executor keeps of a closed occurrence: its attempts,
+    /// and its entry when the id is minted. A caller or work entry stays, so
+    /// a second fire of its id stays a [`FireError::DuplicateOccurrence`].
+    fn close(&mut self, occurrence: &OccurrenceId, by_resolve: bool) {
+        let terminal = matches!(
+            self.occurrences.get(occurrence),
+            Some(Some(
+                Settled::Done | Settled::OverChangedInputs { .. } | Settled::Failed(_)
+            ))
+        );
+        let open_counts = !(self.twin(Twin::DropWithOpenAttempt)
+            || by_resolve && self.twin(Twin::CloseAtResolve));
+        let answers_later = self.attempts.get(occurrence).is_some_and(|a| {
+            a.values()
+                .any(|s| *s == Seen::Running || open_counts && *s == Seen::Open)
+        });
+        if !terminal || answers_later {
+            return;
+        }
+        self.attempts.remove(occurrence);
+        if let OccurrenceId::Minted { .. } = occurrence {
+            self.occurrences.remove(occurrence);
+        }
+    }
+
     /// A definite failure: the inputs go back and the failure mark is set.
     fn fail(&mut self, a: Attempt<V>, cause: Cause, now: Duration) {
         self.rollback(&a);
         self.set_mark(&a, &cause);
-        self.occurrences
-            .insert(a.occurrence.clone(), Some(Settled::Failed(cause.clone())));
+        self.settle(&a.occurrence, Settled::Failed(cause.clone()));
         self.run_failed(&a.transition, &a.subject, &cause, now);
     }
 

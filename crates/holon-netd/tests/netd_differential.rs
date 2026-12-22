@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::Cli;
+use holon_net::exec::CallerId;
 use holon_net::exec::Content;
 use holon_net::exec::Executor;
-use holon_net::exec::OccurrenceId;
 use holon_net::file::NetFile;
 use holon_net::load::net_def;
 use holon_netd::Config;
@@ -121,7 +121,7 @@ fn direct(ops: &[Op]) -> (Vec<bool>, Value) {
                 transition,
                 subject,
             } => {
-                let occurrence = OccurrenceId::caller(&format!("op-{i}"));
+                let occurrence = CallerId::new(&format!("op-{i}"));
                 exec.fire(transition, subject, occurrence, Content::new(), now)
                     .is_ok()
             }

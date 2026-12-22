@@ -40,6 +40,7 @@ pub type EffectRequest = petri_workflow::exec::EffectRequest<Value>;
 pub type EffectResult = petri_workflow::exec::EffectResult<Value>;
 pub type Resolution = petri_workflow::exec::Resolution<Value>;
 pub type Quiesced<T> = petri_workflow::exec::Quiesced<T, Value>;
+pub type Stepped = petri_workflow::exec::Stepped<Value>;
 pub type Executor = petri_workflow::exec::Executor<Value>;
 
 /// The ask identity of `transition` for `subject` over `trace`, with

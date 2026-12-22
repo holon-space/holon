@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectResult;
 use holon_net::exec::Executor;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Read;
 use holon_net::exec::Receiver;
 use holon_net::exec::TransitionDef;
@@ -71,29 +71,22 @@ fn a_subject_dropped_while_a_parked_firing_holds_it_is_retracted_by_a_later_good
     let at = Duration::from_secs;
     let mut tick = |exec: &mut crate::exec_support::Checked, out: &str, now: Duration| {
         assert_eq!(probes.due(now).len(), 1);
-        probes
-            .settle(
-                exec.unchecked(),
-                "live_pids",
-                ProbeOutcome::Output(out.to_owned()),
-                now,
-            )
-            .unwrap();
+        let stepped = probes.settle(
+            exec.unchecked(),
+            "live_pids",
+            ProbeOutcome::Output(out.to_owned()),
+            now,
+        );
+        drop(stepped.unwrap());
         exec.assert_level_dead("probe settle");
     };
 
     tick(&mut exec, "{\"pid\": 41}\n{\"pid\": 42}\n", at(0));
     let q = exec
-        .fire(
-            "Use",
-            "41",
-            OccurrenceId::caller("use#1"),
-            Content::new(),
-            at(1),
-        )
+        .fire("Use", "41", CallerId::new("use#1"), Content::new(), at(1))
         .unwrap();
     let attempt = q.requests[0].attempt;
-    exec.step(at(5)).unwrap();
+    drop(exec.step(at(5)).unwrap());
     assert!(
         exec.in_flight().next().is_none(),
         "the abandoned firing is parked"

@@ -34,12 +34,12 @@ use exec_support::content;
 use exec_support::text;
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Payload;
 use holon_net::exec::Receiver;
@@ -1240,7 +1240,7 @@ impl StateMachineTest for Test {
             Op::Tick(secs) => sut.d.tick(secs),
             Op::Retry => sut
                 .d
-                .fire("RetryProvider", VAULT, OccurrenceId::caller("retry"))
+                .fire("RetryProvider", VAULT, CallerId::new("retry"))
                 .map(|_| ())
                 .or(Ok(())),
         }
@@ -1514,7 +1514,7 @@ fn a_manual_retry_resets_the_tries() {
     };
     assert_eq!(tries(&d), (MAX_TRIES, 0), "Turso spent every try");
 
-    d.fire("RetryProvider", VAULT, OccurrenceId::caller("retry#1"))
+    d.fire("RetryProvider", VAULT, CallerId::new("retry#1"))
         .expect("ProviderTries holds a token");
     assert_eq!(tries(&d), (0, 0), "the manual retry reset the counts");
 }

@@ -19,6 +19,7 @@ use holon_api::Value;
 use holon_api::render_types::TypeHint;
 use holon_net::exec::Asks;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -358,7 +359,7 @@ fn apply_op(mut sut: Sut, m: &Model, op: Op) -> Sut {
             let got = sut.exec.fire(
                 "Saved",
                 SUBJECTS[s],
-                OccurrenceId::caller(&format!("op{tick}")),
+                CallerId::new(&format!("op{tick}")),
                 Content::new(),
                 now,
             );
@@ -373,7 +374,12 @@ fn apply_op(mut sut: Sut, m: &Model, op: Op) -> Sut {
             got.map_or_else(|_| Vec::new(), |q| q.requests)
         }
         Op::Answer { s, value, seen } => answer(&mut sut, &pre, s, value, seen, tick, now),
-        Op::Step => sut.exec.step(now).expect("the lowered net quiesces"),
+        Op::Step => {
+            sut.exec
+                .step(now)
+                .expect("the lowered net quiesces")
+                .requests
+        }
         Op::Complete { s, ok } => {
             let req = sut
                 .requests
@@ -507,7 +513,7 @@ fn answer(
     let got = match sut.exec.fire(
         &answer_transition(T),
         subject,
-        OccurrenceId::caller(&tick.to_string()),
+        CallerId::new(&tick.to_string()),
         input,
         now,
     ) {
@@ -927,7 +933,7 @@ fn a_pure_work_body_reads_the_answer_value_and_id_under_the_adapter_keys() {
         .fire(
             &answer_transition(T),
             "a",
-            OccurrenceId::caller("1"),
+            CallerId::new("1"),
             Content::from([
                 (ANSWER_ID_KEY.to_owned(), text("1")),
                 (SEEN_FIELD.to_owned(), text(&get(&ask, HASH_FIELD))),
@@ -960,7 +966,7 @@ fn answer_as(exec: &mut Checked, id: &str, seen: &str) -> Vec<EffectRequest> {
     exec.fire(
         &answer_transition(T),
         "a",
-        OccurrenceId::caller(id),
+        CallerId::new(id),
         Content::from([
             (ANSWER_ID_KEY.to_owned(), text(id)),
             (SEEN_FIELD.to_owned(), text(seen)),
@@ -1266,7 +1272,7 @@ fn an_undo_waits_while_the_work_it_undoes_runs() {
         .fire(
             &answer_transition(U),
             "a",
-            OccurrenceId::caller("2"),
+            CallerId::new("2"),
             Content::from([
                 (ANSWER_ID_KEY.to_owned(), text("2")),
                 (SEEN_FIELD.to_owned(), text(&seen)),

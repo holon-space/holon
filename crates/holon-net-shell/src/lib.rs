@@ -21,6 +21,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use holon_net::exec::Accepted;
+use holon_net::exec::CallerId;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
@@ -31,6 +32,7 @@ use holon_net::exec::LoadError;
 use holon_net::exec::NetDef;
 use holon_net::exec::OccurrenceId;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::UnknownOccurrence;
 
 #[derive(Clone)]
@@ -88,12 +90,15 @@ impl Shell {
         f(&mut exec, self.now())
     }
 
-    fn queue(&self, requests: Vec<EffectRequest>) {
+    /// Queues the effects of a call and traces what it settled. The executor
+    /// does not keep the outcome of a minted occurrence.
+    fn take(&self, output: Stepped) {
+        trace_settled(&output.settled);
         self.inner
             .pending
             .lock()
             .expect("the net pending-effect lock is poisoned")
-            .extend(requests);
+            .extend(output.requests);
     }
 
     /// Reads the executor: the marking, marks, occurrences.
@@ -109,7 +114,7 @@ impl Shell {
         let quiesced = self
             .at_now(|exec, now| exec.write(place, subject, content, now))
             .unwrap_or_else(|e| panic!("the net has no quiescence after a write to {place}: {e}"));
-        self.queue(quiesced.requests);
+        self.take(quiesced.into());
         self.inner.progress.send_modify(|n| *n += 1);
     }
 
@@ -118,10 +123,10 @@ impl Shell {
     /// [`Shell::drive`], and [`Shell::fired`] wakes the owner for them.
     pub fn apply<E>(
         &self,
-        f: impl FnOnce(&mut Executor, Duration) -> Result<Vec<EffectRequest>, E>,
+        f: impl FnOnce(&mut Executor, Duration) -> Result<Stepped, E>,
     ) -> Result<(), E> {
-        let requests = self.at_now(f)?;
-        self.queue(requests);
+        let output = self.at_now(f)?;
+        self.take(output);
         self.inner.progress.send_modify(|n| *n += 1);
         self.inner.fired.notify_one();
         Ok(())
@@ -133,14 +138,15 @@ impl Shell {
         &self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
     ) -> Result<Accepted, FireError> {
         let accepted = self
             .at_now(|exec, now| exec.fire(transition, subject, occurrence, Content::new(), now))?;
-        self.queue(accepted.requests);
+        let value = accepted.value.clone();
+        self.take(accepted.into());
         self.inner.progress.send_modify(|n| *n += 1);
         self.inner.fired.notify_one();
-        Ok(accepted.value)
+        Ok(value)
     }
 
     /// Completes when a manual fire or an [`Shell::apply`] left an effect for
@@ -155,6 +161,7 @@ impl Shell {
     /// every lifetime.
     pub fn step(&self) -> Result<Vec<EffectRequest>, ExecError> {
         let new = self.at_now(|exec, now| exec.step(now))?;
+        trace_settled(&new.settled);
         let mut requests = std::mem::take(
             &mut *self
                 .inner
@@ -162,7 +169,7 @@ impl Shell {
                 .lock()
                 .expect("the net pending-effect lock is poisoned"),
         );
-        requests.extend(new);
+        requests.extend(new.requests);
         if requests.is_empty() {
             self.inner.progress.send_modify(|n| *n += 1);
         }
@@ -172,7 +179,7 @@ impl Shell {
     /// Hands the result of a [`Shell::step`] effect back.
     pub fn complete(&self, request: &EffectRequest, result: EffectResult) -> Result<(), ExecError> {
         let quiesced = self.at_now(|exec, now| exec.complete(request.attempt, result, now))?;
-        self.queue(quiesced.requests);
+        self.take(quiesced.into());
         self.inner.progress.send_modify(|n| *n += 1);
         Ok(())
     }
@@ -217,6 +224,14 @@ impl Shell {
     }
 }
 
+fn trace_settled(settled: &[(OccurrenceId, Settled)]) {
+    for (occurrence, settled) in settled {
+        if let OccurrenceId::Minted { .. } = occurrence {
+            tracing::debug!(%occurrence, ?settled, "a firing settled");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use holon_net::exec::Body;
@@ -254,7 +269,7 @@ mod tests {
     async fn a_manual_fire_settles_after_the_owner_drives_its_effect() {
         let shell = Shell::new(net()).unwrap();
         shell.write("In", "a", Content::new());
-        let accepted = shell.fire("Go", "a", OccurrenceId::caller("op-1")).unwrap();
+        let accepted = shell.fire("Go", "a", CallerId::new("op-1")).unwrap();
         let waiter = {
             let shell = shell.clone();
             let occ = accepted.0.clone();
@@ -291,7 +306,7 @@ mod tests {
                                 shell
                                     .apply(|exec, now| {
                                         exec.write("In", &format!("{t}-{i}"), Content::new(), now)
-                                            .map(|q| q.requests)
+                                            .map(Stepped::from)
                                     })
                                     .err()
                                     .map(|e| e.to_string())

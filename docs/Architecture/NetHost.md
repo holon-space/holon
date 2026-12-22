@@ -34,6 +34,12 @@ Every answer is plain text in the tool result's content and JSON in its
 structured content (`mcpc --json`). A refusal is a tool error whose text
 names the refused thing: the net, place, transition, subject or occurrence.
 
+`await` works for every occurrence id that `fire` accepted, also long after the
+outcome: the net keeps caller ids for ever, so `fire` refuses a second use of
+one. The memory of a net grows with these ids, and with attempts that never
+answer. Its automatic firings leave no entry
+([what the executor keeps](PetriNetLayers.md#what-the-executor-keeps-of-its-history)).
+
 ## Transitions without Rust
 
 A net file holds no guards, so netd gives every transition the same logic:

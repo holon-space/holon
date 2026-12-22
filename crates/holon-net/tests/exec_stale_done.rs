@@ -10,11 +10,11 @@ use exec_support::bind;
 use exec_support::content;
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::EffectResult;
 use holon_net::exec::FireError;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Receiver;
 use holon_net::exec::Resolution;
 use holon_net::exec::Settled;
@@ -89,11 +89,10 @@ impl Run {
                 .unwrap_or_else(|e| panic!("write: {e}")),
             Op::Fire => {
                 self.fires += 1;
-                match self.d.fire(
-                    "Apply",
-                    S,
-                    OccurrenceId::caller(&format!("f{}", self.fires)),
-                ) {
+                match self
+                    .d
+                    .fire("Apply", S, CallerId::new(&format!("f{}", self.fires)))
+                {
                     Ok(_) | Err(FireError::NotEnabled { .. }) => {}
                     Err(e) => panic!("fire: {e}"),
                 }
