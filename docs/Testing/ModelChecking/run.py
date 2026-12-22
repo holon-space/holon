@@ -23,7 +23,7 @@ that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
 Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
-WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, KEYSTROKE) is one property with its expected outcome. The rows of one
+WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, NET_EXECUTOR, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
@@ -563,6 +563,56 @@ ADVICE_RULE_WATCH = {
            "stopped": ("NoFalseAlarm",),
        }.items()},
 }
+NET_EXECUTOR = {
+    "OccurrenceRetention_rule": {
+        **{p: ("INVARIANT", False, "property") for p in ("KeptEqualsRule", "ResultFindsEntry", "NoSecondRun")},
+        "NeverLateAfterSettle": ("INVARIANT", True, "witness of ResultFindsEntry"),
+        "NeverLateAfterResolve": ("INVARIANT", True, "witness of ResultFindsEntry"),
+        "NeverMintedDropped": ("INVARIANT", True, "witness of KeptEqualsRule"),
+        "NeverKeptByOpen": ("INVARIANT", True, "witness of KeptEqualsRule"),
+    },
+    "OccurrenceRetention_dropopen": {
+        "ResultFindsEntry": ("INVARIANT", True, "teeth: an entry goes while an attempt may still answer")},
+    "OccurrenceRetention_dropcaller": {
+        "ResultFindsEntry": ("INVARIANT", False, "property"),
+        "NoSecondRun": ("INVARIANT", True, "teeth: a closed caller entry goes too"),
+    },
+    "OccurrenceRetention_closeatresolve": {
+        "NoSecondRun": ("INVARIANT", False, "property"),
+        "ResultFindsEntry": ("INVARIANT", True, "teeth: a resolve closes the entry before the late result"),
+    },
+    "OccurrenceRetention_forgeminted": {
+        "NoSecondRun": ("INVARIANT", True, "teeth: a caller may fire a minted id")},
+    "DueWake_subscribefirst": {
+        "DueServed": ("PROPERTY", False, "property"),
+        **{p: ("INVARIANT", False, "property")
+           for p in ("NoMissedWake", "NoWakeWithoutCause", "NeverEarly", "PassedAlsoEndsAtOnce")},
+        "NeverWokenByWrite": ("INVARIANT", True, "witness of NoMissedWake"),
+        "NeverWokenByTimer": ("INVARIANT", True, "witness of NeverEarly"),
+        "NeverWriteInGap": ("INVARIANT", True, "witness of NoMissedWake"),
+        "NeverDropped": ("INVARIANT", True, "witness of DueServed"),
+        "NeverRewaitAfterWake": ("INVARIANT", True, "witness of NoWakeWithoutCause"),
+    },
+    "DueWake_alsopassed": {
+        "DueServed": ("PROPERTY", False, "property"),
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "PassedAlsoEndsAtOnce": ("INVARIANT", False, "property"),
+        "NeverReturnOnAlsoOnly": ("INVARIANT", True, "witness of PassedAlsoEndsAtOnce"),
+    },
+    "DueWake_readfirst": {
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "DueServed": ("PROPERTY", True, "teeth: the due time is read before the subscription"),
+    },
+    "DueWake_poll": {"NoWakeWithoutCause": ("INVARIANT", True, "teeth: the owner polls")},
+    "DueWake_early": {
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "NeverEarly": ("INVARIANT", True, "teeth: the wait ends before the due time"),
+    },
+    "DueWake_nowakecomplete": {
+        "NoWakeWithoutCause": ("INVARIANT", False, "property"),
+        "DueServed": ("PROPERTY", True, "teeth: complete does not wake the wait"),
+    },
+}
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[
         ("NoStaleEcho", "NoLostKeystroke"),
@@ -1101,7 +1151,7 @@ def all_rows() -> list[Row]:
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
     out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
             for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR,
-                                **ADVICE_RULE_WATCH, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+                                **ADVICE_RULE_WATCH, **NET_EXECUTOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
     keys = [r.key for r in out]
     assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
     return out
