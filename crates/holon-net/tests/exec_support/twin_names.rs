@@ -24,6 +24,8 @@ const TWINS: &[(&str, Twin)] = &[
     ("no-quiescence", Twin::NoQuiescence),
     ("keep-work-failed", Twin::KeepWorkFailed),
     ("no-commit-wait", Twin::NoCommitWait),
+    ("drop-with-open-attempt", Twin::DropWithOpenAttempt),
+    ("close-at-resolve", Twin::CloseAtResolve),
 ];
 
 const LOWER_TWINS: &[(&str, LowerTwin)] = &[
@@ -79,7 +81,9 @@ mod tests {
                 | Twin::SettledFromAnswer
                 | Twin::NoQuiescence
                 | Twin::KeepWorkFailed
-                | Twin::NoCommitWait => t,
+                | Twin::NoCommitWait
+                | Twin::DropWithOpenAttempt
+                | Twin::CloseAtResolve => t,
             }
         }
         let all = [

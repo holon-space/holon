@@ -18,12 +18,12 @@ use exec_support::int;
 use exec_support::twin_name;
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectResult;
 use holon_net::exec::FireError;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Receiver;
 use holon_net::exec::Subject;
@@ -223,7 +223,7 @@ impl StorageSut {
             return;
         }
         self.fires += 1;
-        let occ = OccurrenceId::caller(&format!("op#{}", self.fires));
+        let occ = CallerId::new(&format!("op#{}", self.fires));
         match self.d.fire(transition, APP, occ) {
             Ok(_) | Err(FireError::NotEnabled { .. }) => {}
             Err(e) => panic!("fire {transition}: {e}"),

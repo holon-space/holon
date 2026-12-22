@@ -40,6 +40,33 @@ impl OccurrenceId {
     }
 }
 
+/// The id a caller fires with: only [`OccurrenceId::Caller`], so a fire
+/// cannot take the number of a minted occurrence or a work id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallerId(Arc<str>);
+
+impl CallerId {
+    pub fn new(id: &str) -> Self {
+        Self(Arc::from(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<CallerId> for OccurrenceId {
+    fn from(id: CallerId) -> Self {
+        Self::Caller(id.0)
+    }
+}
+
+impl fmt::Display for CallerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&OccurrenceId::from(self.clone()), f)
+    }
+}
+
 impl fmt::Display for OccurrenceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

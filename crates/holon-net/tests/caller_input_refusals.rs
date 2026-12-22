@@ -17,6 +17,7 @@ use holon_api::Value;
 use holon_net::exec::AskMetas;
 use holon_net::exec::Asks;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -384,7 +385,7 @@ proptest! {
         let _ = premise("the write into In is accepted", w)?;
         if manual {
             let r = no_panic(&format!("fire with an output into {target:?}"), || {
-                exec.fire("T", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1))
+                exec.fire("T", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1))
             })?;
             let _ = premise("the fire is taken", r)?;
         }
@@ -400,7 +401,7 @@ proptest! {
         let _ = premise("the write", no_panic("write", || exec.write("In", &s, Content::new(), Duration::ZERO))?)?;
         if manual {
             let r = no_panic("fire", || {
-                exec.fire("T", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1))
+                exec.fire("T", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1))
             })?;
             prop_assert!(r.is_ok(), "the fire into Out was refused: {r:?}");
         }
@@ -427,11 +428,8 @@ fn effect_output_net(trigger: Trigger) -> NetDef {
 
 /// The occurrence of `T` settled Failed with a definite cause naming
 /// `target`, nothing of it was put, its input went back and it is marked.
-fn check_failed_output(exec: &Executor, target: &str, s: &str) -> Result<(), TestCaseError> {
-    let settled: Vec<_> = exec
-        .occurrences()
-        .map(|(o, st)| (o.clone(), st.cloned()))
-        .collect();
+fn check_failed_output(exec: &Checked, target: &str, s: &str) -> Result<(), TestCaseError> {
+    let settled: Vec<_> = exec.outcomes().into_iter().collect();
     prop_assert_eq!(settled.len(), 1, "one firing: {:?}", settled);
     match &settled[0].1 {
         Some(Settled::Failed(cause)) => {
@@ -642,7 +640,7 @@ proptest! {
         let mut exec = load(ask_net(holon_net::exec::new_net(), bind_true(), false)?)?;
         let _ = premise("the write", no_panic("write", || exec.write("P", &s, Content::new(), Duration::ZERO))?)?;
         let clock = Duration::from_nanos(clock_ns);
-        premise("the step", no_panic("step", || exec.step(clock))?)?;
+        let _ = premise("the step", no_panic("step", || exec.step(clock))?)?;
         let seen = match offered(&exec, &s)? {
             Some(h) if offered_hash => h,
             _ => AskHash([7; 32]),
@@ -803,13 +801,7 @@ fn start_effect(exec: &mut Checked, manual: bool, s: &str) -> Result<EffectReque
         premise(
             "the fire",
             no_panic("fire", || {
-                exec.fire(
-                    "T",
-                    s,
-                    OccurrenceId::caller("o1"),
-                    Content::new(),
-                    Duration::ZERO,
-                )
+                exec.fire("T", s, CallerId::new("o1"), Content::new(), Duration::ZERO)
             })?,
         )?
         .requests
@@ -849,7 +841,7 @@ proptest! {
         check_pools(&exec, n, m)?;
         if manual {
             let _ = no_panic("fire", || {
-                exec.fire("T", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1))
+                exec.fire("T", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1))
             })?;
             check_pools(&exec, n, m)?;
         }
@@ -910,7 +902,7 @@ proptest! {
         check_pools(&exec, n, n)?;
         let _ = premise("the result is taken", r)?;
         check_full_and_disclosed(&exec, n, n, "Pool")?;
-        prop_assert_eq!(exec.settled(&req.occurrence).ok().flatten(), Some(Settled::Done));
+        prop_assert_eq!(exec.outcome(&req.occurrence).ok().flatten(), Some(Settled::Done));
         prop_assert_eq!(exec.tokens().subjects("Out").len(), usize::from(other), "the other output commits");
     }
 
@@ -1308,7 +1300,7 @@ proptest! {
         let seen = offered(&exec, &s)?.unwrap_or(AskHash([0; 32]));
         let r = no_panic("answer", || exec.answer(answer_call(&s, seen, "a1"), Duration::from_secs(1)))?;
         let mut requests = r.map(|q| q.requests).unwrap_or_default();
-        requests.extend(no_panic("step", || exec.step(Duration::from_secs(2)))?.unwrap_or_default());
+        requests.extend(no_panic("step", || exec.step(Duration::from_secs(2)))?.map(|s| s.requests).unwrap_or_default());
         prop_assert!(exec.tokens().subjects("Out").is_empty(), "{W} fired although its binding produces {field:?}");
         prop_assert_eq!(effect_requests_of(&requests, W), 0, "{} was requested although its binding produces {:?}", W, field);
         let why = no_panic("why_not", || exec.why_not(W, &s))?;
@@ -1346,7 +1338,7 @@ proptest! {
         let shown = owned_shown();
         let before = snapshot(&exec, &shown);
         let r = no_panic(&format!("call {which} at {now:?}"), || match which {
-            0 => format!("{:?}", exec.fire("T", &s, OccurrenceId::caller("o2"), Content::new(), now)),
+            0 => format!("{:?}", exec.fire("T", &s, CallerId::new("o2"), Content::new(), now)),
             1 => format!("{:?}", exec.step(now)),
             2 => format!("{:?}", exec.write("In", &s, Content::new(), now)),
             3 => format!("{:?}", exec.retract("P", &s, now)),
@@ -1513,7 +1505,7 @@ proptest! {
         let _ = no_panic("write", || format!("{:?}", exec.write("In", &s, removal, Duration::ZERO)))?;
         let _ = no_panic("why_not", || format!("{:?}", exec.why_not("T", &s)))?;
         let _ = no_panic("fire", || {
-            format!("{:?}", exec.fire("T", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1)))
+            format!("{:?}", exec.fire("T", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1)))
         })?;
     }
 }
@@ -1521,9 +1513,10 @@ proptest! {
 // ------------------------- a fire of an answer transition whose occurrence is
 // not the answer id of its value
 
-fn answer_occurrence(kind: usize, id: &str) -> OccurrenceId {
-    match kind {
-        0 => OccurrenceId::caller(id),
+/// A caller id: `id`, or the text of a minted or a work id.
+fn answer_occurrence(kind: usize, id: &str) -> CallerId {
+    let other = match kind {
+        0 => return CallerId::new(id),
         1 => OccurrenceId::Minted {
             transition: Arc::from(Generated::Answer.name(W)),
             n: 1,
@@ -1532,7 +1525,8 @@ fn answer_occurrence(kind: usize, id: &str) -> OccurrenceId {
             transition: Arc::from(W),
             answer: Arc::from(id),
         },
-    }
+    };
+    CallerId::new(&other.to_string())
 }
 
 proptest! {
@@ -1763,7 +1757,7 @@ proptest! {
         let _ = premise("the write into In2", no_panic("write In2", || exec.write("In2", &s, Content::new(), Duration::ZERO))?)?;
         let fired = !exec.tokens().subjects("Out").is_empty();
         prop_assert_eq!(fired, (place == "T.Running") != inhibit, "T3 with {} on {:?}", if inhibit { "inhibit" } else { "read" }, place);
-        let _ = no_panic("fire T2", || format!("{:?}", exec.fire("T2", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_millis(500))))?;
+        let _ = no_panic("fire T2", || format!("{:?}", exec.fire("T2", &s, CallerId::new("o1"), Content::new(), Duration::from_millis(500))))?;
         let _ = no_panic("step past the run timer", || format!("{:?}", exec.step(Duration::from_secs(2))))?;
         let _ = no_panic("why_not T3", || format!("{:?}", exec.why_not("T3", &s)))?;
         let _ = no_panic("step", || format!("{:?}", exec.step(Duration::from_secs(3))))?;

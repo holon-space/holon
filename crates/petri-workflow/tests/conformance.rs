@@ -12,6 +12,7 @@ mod drawn_net;
 #[allow(dead_code)]
 mod generate;
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use generate::Disc;
 use generate::Shape;
+use petri_workflow::CallerId;
 use petri_workflow::OccurrenceId;
 use petri_workflow::exec::Cause;
 use petri_workflow::exec::Condition;
@@ -32,6 +34,7 @@ use petri_workflow::exec::OUTCOME_UNKNOWN;
 use petri_workflow::exec::Payload;
 use petri_workflow::exec::Record;
 use petri_workflow::exec::Resolution;
+use petri_workflow::exec::Settled;
 use petri_workflow::exec::Subject;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -385,6 +388,8 @@ struct Harness {
     /// waits on while another attempt of its transition and subject is
     /// parked or runs.
     front_commits: Vec<(String, String)>,
+    /// The occurrences the calls of the current op settled terminally.
+    handed: Vec<OccurrenceId>,
 }
 
 impl Harness {
@@ -407,6 +412,7 @@ impl Harness {
             resolves_beside: 0,
             refused_retries: 0,
             front_commits: vec![],
+            handed: vec![],
         }
     }
 
@@ -428,7 +434,12 @@ impl Harness {
         }
     }
 
-    fn take_requests(&mut self, requests: Vec<EffectRequest<V>>) {
+    fn take_requests(
+        &mut self,
+        requests: Vec<EffectRequest<V>>,
+        settled: Vec<(OccurrenceId, Settled)>,
+    ) {
+        self.handed.extend(settled.into_iter().map(|(id, _)| id));
         self.open.extend(requests);
         let live: Vec<_> = self.exec.in_flight().map(|(id, ..)| id).collect();
         self.open.retain(|r| live.contains(&r.attempt));
@@ -486,7 +497,7 @@ impl Harness {
         }
         let q = self.exec.complete(r.attempt, result, self.now);
         let q = self.quiesced(q, "complete")?;
-        self.take_requests(q.requests);
+        self.take_requests(q.requests, q.settled);
         Some(format!(
             "complete {} {} {outcome:?}",
             r.transition, r.subject
@@ -520,7 +531,7 @@ impl Harness {
                     .exec
                     .write(&place, subject(s), fresh_content(), self.now);
                 let q = self.quiesced(q, "write")?;
-                self.take_requests(q.requests);
+                self.take_requests(q.requests, q.settled);
                 Some(format!("write {place} {}", subject(s)))
             }
             Op::Retract(p, s) => {
@@ -528,15 +539,15 @@ impl Harness {
                 self.exec.tokens().token(&place, subject(s))?;
                 let q = self.exec.retract(&place, subject(s), self.now);
                 let q = self.quiesced(q, "retract")?;
-                self.take_requests(q.requests);
+                self.take_requests(q.requests, q.settled);
                 Some(format!("retract {place} {}", subject(s)))
             }
             Op::Fire(t, s) => {
                 self.next_caller += 1;
-                let id = OccurrenceId::Caller(Arc::from(format!("call-{}", self.next_caller)));
+                let id = CallerId::new(&format!("call-{}", self.next_caller));
                 match self.exec.fire(t, subject(s), id, Record::new(), self.now) {
                     Ok(q) => {
-                        self.take_requests(q.requests);
+                        self.take_requests(q.requests, q.settled);
                         Some(format!("fire {t} {}", subject(s)))
                     }
                     Err(FireError::NotEnabled { .. }) => None,
@@ -572,7 +583,7 @@ impl Harness {
                     }
                     Err(e) => panic!("step: {e:?}"),
                 };
-                self.take_requests(requests);
+                self.take_requests(requests.requests, requests.settled);
                 Some(format!("tick {seconds}s"))
             }
             Op::Resolve(i, how) => {
@@ -605,7 +616,7 @@ impl Harness {
                 };
                 self.resolves_beside += usize::from(running);
                 let q = self.quiesced(q, "resolve")?;
-                self.take_requests(q.requests);
+                self.take_requests(q.requests, q.settled);
                 Some(format!("resolve {t} {s} {how:?}"))
             }
         }
@@ -948,7 +959,6 @@ fn run(mut h: Harness, ops: &[Op]) -> Run {
         outside: None,
     };
     for op in ops {
-        let before = h.exec.occurrences().count();
         let ids_before: Vec<OccurrenceId> =
             h.exec.occurrences().map(|(id, _)| id.clone()).collect();
         let timers: usize = h
@@ -981,19 +991,24 @@ fn run(mut h: Harness, ops: &[Op]) -> Run {
                 }
             }
         }
+        let started: BTreeSet<OccurrenceId> = h
+            .exec
+            .occurrences()
+            .map(|(id, _)| id.clone())
+            .chain(std::mem::take(&mut h.handed))
+            .filter(|id| !ids_before.contains(id))
+            .collect();
         r.auto_fired.push(
-            h.exec
-                .occurrences()
-                .filter_map(|(id, _)| match id {
-                    OccurrenceId::Minted { transition, .. } if !ids_before.contains(id) => {
-                        Some(transition.to_string())
-                    }
+            started
+                .iter()
+                .filter_map(|id| match id {
+                    OccurrenceId::Minted { transition, .. } => Some(transition.to_string()),
                     _ => None,
                 })
                 .collect(),
         );
         let Some(call) = call else { continue };
-        let fired = h.exec.occurrences().count() - before;
+        let fired = started.len();
         let own = usize::from(call.starts_with("fire "));
         let tick = call.starts_with("tick");
         r.need = r.need.max(fired - own + if tick { timers } else { 1 });

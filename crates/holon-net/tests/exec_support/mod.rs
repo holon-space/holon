@@ -8,6 +8,7 @@
 pub mod model;
 pub mod names;
 
+pub mod tally;
 pub mod twin_names;
 pub mod values;
 
@@ -25,6 +26,7 @@ use holon_net::exec::AskMetas;
 use holon_net::exec::Asks;
 use holon_net::exec::AttemptId;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Capacity;
 use holon_net::exec::Class;
 use holon_net::exec::Completion;
@@ -50,11 +52,13 @@ use holon_net::exec::Receiver;
 use holon_net::exec::Resolution;
 use holon_net::exec::Retry;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
 use holon_net::exec::UndoError;
 use holon_net::exec::Undone;
+use holon_net::exec::UnknownOccurrence;
 use holon_net::exec::WhyNot;
 use holon_net::exec::ask_places;
 use holon_transition_contract::AnswerCall;
@@ -429,6 +433,28 @@ pub fn load(net: NetDef) -> Result<Checked, LoadError> {
 pub struct Checked {
     exec: Executor,
     crashed: Option<Executor>,
+    /// Every terminal outcome the executor handed out.
+    handed: BTreeMap<OccurrenceId, Settled>,
+}
+
+/// The outcomes one call hands out.
+pub type Handed = Vec<(OccurrenceId, Settled)>;
+
+/// A call answer that hands out settled outcomes.
+trait HandsOut {
+    fn settled(&self) -> &[(OccurrenceId, Settled)];
+}
+
+impl<T> HandsOut for Quiesced<T> {
+    fn settled(&self) -> &[(OccurrenceId, Settled)] {
+        &self.settled
+    }
+}
+
+impl HandsOut for Stepped {
+    fn settled(&self) -> &[(OccurrenceId, Settled)] {
+        &self.settled
+    }
 }
 
 impl From<Executor> for Checked {
@@ -440,6 +466,7 @@ impl From<Executor> for Checked {
         Self {
             exec,
             crashed: Some(crashed),
+            handed: BTreeMap::new(),
         }
     }
 }
@@ -535,15 +562,41 @@ impl Checked {
         }
     }
 
+    /// The outcome of `occurrence`: the kept one, or the one handed out if
+    /// the executor no longer keeps it.
+    pub fn outcome(&self, occurrence: &OccurrenceId) -> Result<Option<Settled>, UnknownOccurrence> {
+        match self.exec.settled(occurrence) {
+            Err(UnknownOccurrence::Dropped(id)) => match self.handed.get(&id) {
+                Some(settled) => Ok(Some(settled.clone())),
+                None => Err(UnknownOccurrence::Dropped(id)),
+            },
+            kept => kept,
+        }
+    }
+
+    /// The outcome of every occurrence of the run, kept or handed out.
+    pub fn outcomes(&self) -> BTreeMap<OccurrenceId, Option<Settled>> {
+        let handed = self
+            .handed
+            .iter()
+            .map(|(o, s)| (o.clone(), Some(s.clone())));
+        let kept = self
+            .exec
+            .occurrences()
+            .map(|(o, s)| (o.clone(), s.cloned()));
+        handed.chain(kept).collect()
+    }
+
     /// The executor with no check, for a test that counts the bind calls of
     /// one operation: the checks run every bind again. Its changes reach
-    /// only this executor, so the crash check ends here.
+    /// only this executor, so the crash check ends here, and what it hands
+    /// out is not recorded.
     pub fn unchecked(&mut self) -> &mut Executor {
         self.crashed = None;
         &mut self.exec
     }
 
-    fn run<T: Debug + PartialEq, E: Debug + PartialEq>(
+    fn run<T: Debug + PartialEq + HandsOut, E: Debug + PartialEq>(
         &mut self,
         op: &str,
         call: impl Fn(&mut Executor) -> Result<T, E>,
@@ -555,8 +608,12 @@ impl Checked {
             assert_same(op, &r, &c);
             assert_same(op, &observable(&self.exec), &observable(crashed));
         }
-        if r.is_ok() {
+        if let Ok(answer) = &r {
             self.assert_level_dead(op);
+            for (id, settled) in answer.settled() {
+                let before = self.handed.insert(id.clone(), settled.clone());
+                assert_eq!(before, None, "{id} is handed out a second time by {op}");
+            }
         }
         r
     }
@@ -584,7 +641,7 @@ impl Checked {
         })
     }
 
-    pub fn step(&mut self, now: Duration) -> Result<Vec<EffectRequest>, ExecError> {
+    pub fn step(&mut self, now: Duration) -> Result<Stepped, ExecError> {
         self.run(&format!("step at {now:?}"), |e| e.step(now))
     }
 
@@ -592,7 +649,7 @@ impl Checked {
         &mut self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
         value: Content,
         now: Duration,
     ) -> Result<Quiesced<Accepted>, FireError> {
@@ -671,6 +728,24 @@ pub struct Driver {
     pub requests: Vec<EffectRequest>,
 }
 
+/// The call answer without its handed-out outcomes, and those outcomes.
+fn split_settled<T, E>(r: Result<Quiesced<T>, E>) -> (Result<Quiesced<T>, E>, Handed) {
+    match r {
+        Ok(mut q) => {
+            let settled = std::mem::take(&mut q.settled);
+            (Ok(q), settled)
+        }
+        Err(e) => (Err(e), Vec::new()),
+    }
+}
+
+fn split_stepped(r: Result<Stepped, ExecError>) -> (Result<Vec<EffectRequest>, ExecError>, Handed) {
+    match r {
+        Ok(s) => (Ok(s.requests), s.settled),
+        Err(e) => (Err(e), Vec::new()),
+    }
+}
+
 fn diverge<T: Debug>(op: &str, what: &str, sut: T, model: T) -> ! {
     panic!("model divergence after {op}: {what}\n  SUT:   {sut:?}\n  model: {model:?}")
 }
@@ -708,8 +783,13 @@ impl Driver {
     }
 
     /// The executor, read-only: every change goes through the driver.
-    pub fn exec(&self) -> &Executor {
+    pub fn exec(&self) -> &Checked {
         &self.exec
+    }
+
+    /// The reference model: it keeps the full history.
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     pub fn asks(&self) -> Result<Vec<AskRow>, DeriveError> {
@@ -724,6 +804,9 @@ impl Driver {
         sut: Result<Quiesced<T>, E>,
         model: Result<Quiesced<T>, E>,
     ) -> Result<T, E> {
+        let (sut, sut_settled) = split_settled(sut);
+        let (model, model_settled) = split_settled(model);
+        self.hand_out(op, sut_settled, model_settled);
         let r = if self.compare {
             self.properties(op);
             let r = agree(op, "answer", sut, model);
@@ -739,6 +822,22 @@ impl Driver {
         })
     }
 
+    /// The two sides hand out the same outcomes in one call, in any order.
+    fn hand_out(&self, op: &str, sut: Handed, model: Handed) {
+        if self.compare {
+            let sorted = |mut v: Handed| {
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
+            };
+            agree(
+                op,
+                "settled outcomes handed out",
+                sorted(sut),
+                sorted(model),
+            );
+        }
+    }
+
     /// An outside commit.
     pub fn write(&mut self, place: &str, subject: &str, content: Content) -> Result<(), ExecError> {
         let op = format!("write {place}/{subject} {content:?}");
@@ -750,8 +849,9 @@ impl Driver {
     /// Fires the timers due at `now`, then quiesces.
     pub fn step(&mut self) -> Result<(), ExecError> {
         let op = format!("step at {:?}", self.now);
-        let sut = self.exec.step(self.now);
-        let model = self.model.step(self.now);
+        let (sut, sut_settled) = split_stepped(self.exec.step(self.now));
+        let (model, model_settled) = split_stepped(self.model.step(self.now));
+        self.hand_out(&op, sut_settled, model_settled);
         let new = if self.compare {
             self.properties(&op);
             let new = agree(&op, "effect requests", sut, model);
@@ -775,7 +875,7 @@ impl Driver {
         &mut self,
         transition: &str,
         subject: &str,
-        occurrence: OccurrenceId,
+        occurrence: CallerId,
     ) -> Result<Accepted, FireError> {
         let op = format!("fire {transition}/{subject} as {occurrence}");
         let sut = self.exec.fire(
@@ -785,9 +885,13 @@ impl Driver {
             Content::new(),
             self.now,
         );
-        let model = self
-            .model
-            .fire(transition, subject, occurrence, Content::new(), self.now);
+        let model = self.model.fire(
+            transition,
+            subject,
+            OccurrenceId::from(occurrence),
+            Content::new(),
+            self.now,
+        );
         self.quiesced(&op, sut, model)
     }
 
@@ -919,7 +1023,7 @@ impl Driver {
             assert!(
                 matches!(
                     self.exec.settled(reader_occurrence),
-                    Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(_)
+                    Ok(None | Some(Settled::OutcomeUnknown(_))) | Err(UnknownOccurrence::Never(_))
                 ),
                 "P4 wait condition after {op}: {c}, but the reader's wait ended"
             );
@@ -1126,7 +1230,18 @@ impl Driver {
             .occurrences()
             .map(|(o, s)| (o.clone(), s.cloned()))
             .collect();
-        agree(op, "occurrences", sut_occs, self.model.occurrences());
+        agree(
+            op,
+            "kept occurrences (closed minted ones dropped)",
+            sut_occs,
+            self.model.kept_occurrences(),
+        );
+        agree(
+            op,
+            "occurrences with kept attempts",
+            self.exec.open_attempts().cloned().collect::<Vec<_>>(),
+            self.model.kept_attempts(),
+        );
         agree(op, "held readers", self.exec.held(), self.model.held());
 
         let sut_flight: Vec<_> = self

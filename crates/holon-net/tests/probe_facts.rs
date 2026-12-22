@@ -82,10 +82,10 @@ fn run(exec: &mut Executor, probes: &mut Probes, outcome: ProbeOutcome, now: Dur
         ["live_pids"],
         "the probe is due at {now:?}"
     );
-    let requests = probes
+    let stepped = probes
         .settle(exec, "live_pids", outcome, now)
         .expect("the net quiesces");
-    assert_eq!(requests, vec![], "the test net runs no effect");
+    assert_eq!(stepped.requests, vec![], "the test net runs no effect");
 }
 
 fn good(stdout: &str) -> ProbeOutcome {
@@ -211,9 +211,11 @@ fn a_probe_runs_once_at_start_and_then_one_interval_after_each_settle() {
         "a running probe is not due again"
     );
 
-    probes
-        .settle(&mut exec, "live_pids", good(""), at(3))
-        .expect("the net quiesces");
+    drop(
+        probes
+            .settle(&mut exec, "live_pids", good(""), at(3))
+            .expect("the net quiesces"),
+    );
     assert_eq!(
         probes.due(at(12)),
         vec![],

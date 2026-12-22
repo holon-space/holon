@@ -24,6 +24,7 @@ use holon_net::exec::AskMetas;
 use holon_net::exec::Asks;
 use holon_net::exec::AttemptId;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -97,6 +98,7 @@ mod forms;
 use forms::Answer;
 
 use crate::exec_support::Checked;
+use crate::exec_support::Handed;
 use crate::exec_support::names::other_name;
 use crate::exec_support::values::value;
 
@@ -1783,6 +1785,14 @@ impl Machine {
         }
     }
 
+    /// A drawn minted or work id fires as the caller id of the same text.
+    fn caller_id(&mut self, g: &OccGen) -> CallerId {
+        match self.occurrence(g) {
+            OccurrenceId::Caller(id) => CallerId::new(&id),
+            other => CallerId::new(&other.to_string()),
+        }
+    }
+
     fn picked_occurrence(&self, p: &Pick) -> OccurrenceId {
         match p {
             Pick::Known(i) if !self.occurrences.is_empty() => {
@@ -1801,9 +1811,18 @@ impl Machine {
         }
     }
 
-    fn take_requests(&mut self, requests: Option<&Vec<EffectRequest>>) {
-        self.requests
-            .extend(requests.into_iter().flatten().cloned());
+    /// The requests of a call, and the occurrences it settled: a closed
+    /// minted one is in no later `occurrences()`.
+    fn take_output(&mut self, output: Option<(&Vec<EffectRequest>, &Handed)>) {
+        let Some((requests, settled)) = output else {
+            return;
+        };
+        for (o, _) in settled {
+            if self.known.insert(o.clone()) {
+                self.occurrences.push(o.clone());
+            }
+        }
+        self.requests.extend(requests.iter().cloned());
     }
 
     /// A call before the clock is refused for the clock and changes
@@ -1972,7 +1991,7 @@ impl Machine {
                 let r = no_panic(&format!("write({place:?}, {subject:?}, {now:?})"), || {
                     exec.write(&place, subject, content, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if !self.check_clock("write", now, &before, &r)? {
                     self.check_place_refusal("write", &place, &before, &r)?;
                     let unanswered = self.net.answered_places().contains(&place)
@@ -2008,7 +2027,7 @@ impl Machine {
                 let r = no_panic(&format!("retract({place:?}, {subject:?}, {now:?})"), || {
                     exec.retract(&place, subject, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if !self.check_clock("retract", now, &before, &r)? {
                     self.check_place_refusal("retract", &place, &before, &r)?;
                     self.check_unchanged_if_refused("retract", &before, &r)?;
@@ -2038,20 +2057,17 @@ impl Machine {
             } => {
                 let transition = transition.of(&transitions);
                 let now = now(self.clock, dt);
-                let occurrence = self.occurrence(occurrence);
+                let occurrence = self.caller_id(occurrence);
                 let value_fields: BTreeSet<String> = value.iter().map(|(k, _)| k.clone()).collect();
                 let value: Content = value.iter().cloned().collect();
-                let answer_ok = matches!(
-                    &occurrence,
-                    OccurrenceId::Caller(id)
-                        if value.get(ANSWER_ID_KEY) == Some(&Value::String(id.to_string()))
-                );
+                let answer_ok = value.get(ANSWER_ID_KEY)
+                    == Some(&Value::String(occurrence.as_str().to_owned()));
                 let exec = &mut self.exec;
                 let r = no_panic(
                     &format!("fire({transition:?}, {subject:?}, {occurrence}, {value:?}, {now:?})"),
                     || exec.fire(&transition, subject, occurrence.clone(), value, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 if self.check_clock("fire", now, &before, &r)? {
                 } else if !transitions.contains(&transition) {
                     self.check_refused(
@@ -2083,7 +2099,7 @@ impl Machine {
                 let now = now(self.clock, dt);
                 let exec = &mut self.exec;
                 let r = no_panic(&format!("step({now:?})"), || exec.step(now))?;
-                self.take_requests(r.as_ref().ok());
+                self.take_output(r.as_ref().ok().map(|s| (&s.requests, &s.settled)));
                 self.check_clock("step", now, &before, &r)?;
             }
             Op::WhyNot {
@@ -2128,7 +2144,7 @@ impl Machine {
                     &format!("complete({attempt:?}, {result:?}, {now:?})"),
                     || exec.complete(attempt, result, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("complete", now, &before, &r)?;
             }
             Op::Resolve {
@@ -2152,7 +2168,7 @@ impl Machine {
                 let r = no_panic(&format!("resolve({occurrence}, {now:?})"), || {
                     exec.resolve(&occurrence, resolution, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("resolve", now, &before, &r)?;
             }
             Op::Answer {
@@ -2188,7 +2204,7 @@ impl Machine {
                     &format!("answer({work:?}, {subject:?}, {id:?}, {now:?})"),
                     || exec.answer(call, now),
                 )?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 let lowered = self.net.is_lowered(&work);
                 // A hand-built `Answer` has its own binding, which does not
                 // read what the work's binding reads.
@@ -2242,7 +2258,7 @@ impl Machine {
                 let r = no_panic(&format!("undo({answer}, {now:?})"), || {
                     exec.undo(&answer, now)
                 })?;
-                self.take_requests(r.as_ref().ok().map(|q| &q.requests));
+                self.take_output(r.as_ref().ok().map(|q| (&q.requests, &q.settled)));
                 self.check_clock("undo", now, &before, &r)?;
             }
             Op::Asks => {
@@ -2756,7 +2772,7 @@ proptest! {
             prop_assert!(!names_error(&w, "ClockWentBack"));
             let first = if manual {
                 format!("{:?}", no_panic("fire", || {
-                    exec.fire("T0", &s, OccurrenceId::caller("o1"), Content::new(), Duration::from_secs(1))
+                    exec.fire("T0", &s, CallerId::new("o1"), Content::new(), Duration::from_secs(1))
                 })?)
             } else {
                 format!("{:?}", no_panic("step", || exec.step(Duration::from_secs(1)))?)

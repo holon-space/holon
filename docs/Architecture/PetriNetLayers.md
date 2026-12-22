@@ -218,6 +218,32 @@ Constraints:
   semantics, the net file format, the loader, probes.
 - The crate doc states that it does not check workflow-net soundness.
 
+### What the executor keeps of its history
+
+The executor uses memory for its open work, not for the firings of the past.
+- **Closed.** An occurrence is closed when its settle is terminal (`Done`,
+  `OverChangedInputs`, `Failed`) and no attempt of it runs or may still answer.
+- **Dropped.** A closed occurrence loses its attempts. A closed minted
+  occurrence also loses its entry. Caller and work entries stay.
+- **Handed out.** The call that settles an occurrence returns the outcome, once,
+  in `Quiesced::settled` or `Stepped::settled`. For a minted occurrence this is
+  the only place that gives it.
+- **Old ids.** `settled` of a dropped number is `UnknownOccurrence::Dropped`, a
+  late result for a closed occurrence is `UnknownAttempt`, and a second fire of
+  a caller id stays a `DuplicateOccurrence`.
+
+The entries are at most: the open occurrences (running, held, parked), the
+settled ones with an attempt that may still answer, and all caller and work
+occurrences. Two parts of this grow with time:
+- **Caller and work ids** stay for ever, with their answers and undos. A person
+  fires them. A program that fires caller ids at commit rate needs a way to
+  release an id first.
+- **An attempt that never answers** keeps its occurrence. This also holds when a
+  person resolves the parked occurrence: the entry goes with the late result,
+  and stays if none comes.
+
+`docs/Testing/ModelChecking/OccurrenceRetention.tla` models the rule.
+
 ### Reader isolation during a take
 
 Worked example. `T0` takes the token `k` from `P0[s]` and runs an effect.

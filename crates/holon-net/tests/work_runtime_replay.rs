@@ -600,9 +600,9 @@ fn marking(exec: &Executor, place: &str) -> BTreeMap<String, Content> {
         .collect()
 }
 
-fn firings(exec: &Executor) -> BTreeMap<String, usize> {
+fn firings(exec: &Checked) -> BTreeMap<String, usize> {
     let mut by_name = BTreeMap::new();
-    for (id, _) in exec.occurrences() {
+    for id in exec.outcomes().into_keys() {
         if let OccurrenceId::Minted { transition, .. } = id {
             *by_name.entry(transition.to_string()).or_insert(0) += 1;
         }
@@ -955,11 +955,13 @@ fn every_auto_transition_fires_at_most_once_per_evidence_token(exec: &mut Checke
         );
     }
 
-    let before = exec.occurrences().count();
-    exec.step(Duration::from_secs(SNAPSHOT_S as u64))
-        .expect("a second step");
+    let before = exec.outcomes().len();
+    drop(
+        exec.step(Duration::from_secs(SNAPSHOT_S as u64))
+            .expect("a second step"),
+    );
     assert_eq!(
-        exec.occurrences().count(),
+        exec.outcomes().len(),
         before,
         "quiescence is not stable: a step on unchanged evidence fired again",
     );

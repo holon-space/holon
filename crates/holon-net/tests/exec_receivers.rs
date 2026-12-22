@@ -17,6 +17,7 @@ use exec_support::content;
 use holon_api::Value;
 use holon_net::exec::Accepted;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::EffectResult;
@@ -189,10 +190,14 @@ impl StateMachineTest for Test {
             }
             Op::Fire(kind) => {
                 sut.fires += 1;
-                let occ = OccurrenceId::caller(&format!("user#{}", sut.fires));
+                let occ = CallerId::new(&format!("user#{}", sut.fires));
                 match sut.d.fire(kind.transition(), MSG, occ.clone()) {
                     Ok(Accepted(id)) => {
-                        assert_eq!(id, occ, "ACCEPTED names the caller's occurrence");
+                        assert_eq!(
+                            id,
+                            OccurrenceId::from(occ),
+                            "ACCEPTED names the caller's occurrence"
+                        );
                         sut.accepted.push(id);
                     }
                     Err(FireError::NotEnabled { .. }) => {}
@@ -246,7 +251,7 @@ impl StateMachineTest for Test {
         let never = OccurrenceId::caller("never-fired");
         assert_eq!(
             sut.d.exec().settled(&never),
-            Err(UnknownOccurrence(never.clone())),
+            Err(UnknownOccurrence::Never(never.clone())),
             "settled of an unknown id is an error"
         );
     }
@@ -265,7 +270,7 @@ fn a_stale_done_send_is_a_fact() {
     d.complete_oldest(|req| EffectResult::Done(sent(req)))
         .expect("the net quiesces");
 
-    let again = d.fire("Send", MSG, OccurrenceId::caller("send#2"));
+    let again = d.fire("Send", MSG, CallerId::new("send#2"));
     assert_eq!(
         d.requests_of("Send").count(),
         1,
@@ -308,7 +313,7 @@ fn send_over_changed_config() -> (Driver, OccurrenceId) {
     d.write("Msg", MSG, n(1)).expect("the net quiesces");
     d.write("Config", MSG, n(1)).expect("the net quiesces");
     let first = OccurrenceId::caller("send#1");
-    d.fire("Send", MSG, first.clone())
+    d.fire("Send", MSG, CallerId::new("send#1"))
         .expect("Msg holds a message");
     d.write("Config", MSG, n(2)).expect("the net quiesces");
     (d, first)
@@ -363,11 +368,12 @@ fn caller_and_minted_occurrence_ids_never_collide() {
     let n = |v: i64| content(&[("n", Value::Integer(v))]);
     d.write("In", MSG, n(1)).expect("the net quiesces");
     let manual = OccurrenceId::caller("A#1");
-    d.fire("M", MSG, manual.clone()).expect("In holds a token");
+    d.fire("M", MSG, CallerId::new("A#1"))
+        .expect("In holds a token");
     d.write("Go", MSG, n(1)).expect("the net quiesces");
     assert_eq!(d.exec().settled(&manual), Ok(Some(Settled::Done)));
     assert_eq!(
-        d.exec().occurrences().count(),
+        d.exec().outcomes().len(),
         2,
         "the manual and the minted occurrence are distinct"
     );
@@ -378,7 +384,7 @@ fn caller_and_minted_occurrence_ids_never_collide() {
 
     d.write("In", MSG, n(2)).expect("the net quiesces");
     assert_eq!(
-        d.fire("M", MSG, manual.clone()),
+        d.fire("M", MSG, CallerId::new("A#1")),
         Err(FireError::DuplicateOccurrence(manual)),
         "a duplicate caller id is an error"
     );

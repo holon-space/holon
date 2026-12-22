@@ -29,6 +29,7 @@ use exec_support::int;
 use exec_support::text;
 use holon_api::Value;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Condition;
@@ -466,7 +467,7 @@ fn a_held_row_the_work_consumed_is_counted() {
     let mut sut = init_sut(&spec, Driver::new(spec.clone()));
     sut = apply_op(sut, Op::WriteItem { s: "y", n: 0 });
     sut.d
-        .fire("Grab", "y", OccurrenceId::caller("g0"))
+        .fire("Grab", "y", CallerId::new("g0"))
         .expect("Grab fires");
     sut = apply_op(sut, Op::WriteItem { s: "y", n: 0 });
     sut = apply_op(
@@ -729,7 +730,7 @@ fn a_work_takes_the_front_its_answer_saw_while_a_take_holds_it() {
     let mut d = Driver::new(spec);
     d.write("Item", "y", content(&[("n", Value::Integer(1))]))
         .expect("the net quiesces");
-    d.fire("Grab", "y", OccurrenceId::caller("g0"))
+    d.fire("Grab", "y", CallerId::new("g0"))
         .expect("Grab fires");
     d.write("Item", "y", content(&[("n", Value::Integer(2))]))
         .expect("the net quiesces");
@@ -818,7 +819,8 @@ fn work_waits_on_a_parked_front_until(label: &str, resolution: Resolution) {
     d.write("Item", "y", content(&[("n", Value::Integer(1))]))
         .expect("the net quiesces");
     let take = OccurrenceId::caller("g0");
-    d.fire("Grab", "y", take.clone()).expect("Grab fires");
+    d.fire("Grab", "y", CallerId::new("g0"))
+        .expect("Grab fires");
     let grab = d.pending.pop_front().expect("Grab runs");
     d.complete(
         grab.attempt,

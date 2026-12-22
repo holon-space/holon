@@ -37,17 +37,18 @@ use holon_loro::share_identity::IdentityAbsent;
 use holon_loro::share_identity::IdentitySlot;
 use holon_loro::share_identity::ShareIdentity;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
 use holon_net::exec::NetDef;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -349,7 +350,7 @@ impl DeviceKeyNet {
         self.shell
             .apply(|exec, now| {
                 exec.write(place, DEVICE_KEY_SUBJECT, Content::new(), now)
-                    .map(|q| q.requests)
+                    .map(Stepped::from)
             })
             .unwrap_or_else(|e| panic!("the device-key net takes a {place} token: {e}"));
     }
@@ -378,13 +379,13 @@ impl DeviceKeyNet {
 
     /// Fires the manual `transition` and waits for its outcome.
     pub async fn fire_and_settle(&self, transition: &str, occurrence: &str) -> anyhow::Result<()> {
-        let occurrence = OccurrenceId::caller(occurrence);
+        let occurrence = CallerId::new(occurrence);
         self.shell
             .fire(transition, DEVICE_KEY_SUBJECT, occurrence.clone())
             .map_err(|e| anyhow::anyhow!("{transition}: {e}"))?;
         match self
             .shell
-            .settled(&occurrence)
+            .settled(&occurrence.into())
             .await
             .map_err(|e| anyhow::anyhow!("{transition}: {e}"))?
         {

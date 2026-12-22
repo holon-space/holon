@@ -19,7 +19,7 @@ use holon_core::OperationResult;
 use holon_core::Result;
 use holon_core::storage::types::StorageEntity;
 use holon_filesystem::writeback_net;
-use holon_net::exec::OccurrenceId;
+use holon_net::exec::CallerId;
 use holon_orgmode::OrgSyncIdleSignal;
 
 const OPS: [(OpId, &str, &str, &str); 5] = [
@@ -144,7 +144,7 @@ impl OperationProvider for WritebackRemedyProvider {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let occurrence = format!("{}:{doc}:{n}", op.op());
         idle.writeback_net()
-            .fire(transition, &doc, OccurrenceId::caller(&occurrence))
+            .fire(transition, &doc, CallerId::new(&occurrence))
             .map_err(|e| format!("{} for {doc}: {e}", op.op()))?;
         Ok(OperationResult::declared_irreversible(
             Vec::new(),

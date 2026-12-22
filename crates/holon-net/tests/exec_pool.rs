@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -16,7 +17,6 @@ use holon_net::exec::EffectResult;
 use holon_net::exec::ExecError;
 use holon_net::exec::Executor;
 use holon_net::exec::NetDef;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Read;
 use holon_net::exec::Receiver;
@@ -72,7 +72,7 @@ fn release(ex: &mut Checked, subject: &str) {
         ex.fire(
             "Release",
             subject,
-            OccurrenceId::Caller(format!("release-{subject}-{}", ex.tokens().free("Slots")).into()),
+            CallerId::new(&format!("release-{subject}-{}", ex.tokens().free("Slots"))),
             Content::new(),
             NOW,
         )

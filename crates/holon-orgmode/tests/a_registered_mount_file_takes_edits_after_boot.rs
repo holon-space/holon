@@ -4840,7 +4840,7 @@ impl Run {
             .fire(
                 transition,
                 EntityUri::block(DOC_ID).as_str(),
-                holon_net::exec::OccurrenceId::caller(&format!("{transition} {occurrence}")),
+                holon_net::exec::CallerId::new(&format!("{transition} {occurrence}")),
             )
             .map_err(|e| format!("the {transition} remedy does not fire: {e}"))?;
         self.drive().await?;
@@ -7500,7 +7500,7 @@ fn a_mount_file_without_a_base_is_adopted_when_equal_and_held_when_not() {
                 net.fire(
                     transition,
                     EntityUri::block(DOC_ID).as_str(),
-                    holon_net::exec::OccurrenceId::caller(&format!("{exit:?}")),
+                    holon_net::exec::CallerId::new(&format!("{exit:?}")),
                 )
                 .unwrap_or_else(|e| panic!("{exit:?}: the hold remedy does not fire: {e}"));
                 controller
@@ -7657,7 +7657,7 @@ async fn a_hold_exit_reads_only_its_own_slot(
     net.fire(
         transition,
         EntityUri::block(DOC_ID).as_str(),
-        holon_net::exec::OccurrenceId::caller(&format!("{exit:?}")),
+        holon_net::exec::CallerId::new(&format!("{exit:?}")),
     )
     .map_err(|e| format!("the hold remedy does not fire: {e}"))?;
     controller

@@ -43,6 +43,7 @@ use holon_net::exec::ReversalOutcome;
 use holon_net::exec::Route;
 use holon_net::exec::Routed;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::Trigger;
 use holon_net::exec::UndoError;
@@ -259,6 +260,8 @@ pub struct Model {
     /// `<T>.UndoPending`: per (work, answer), the rows the undo of that
     /// answer still owes because a later firing held them (#191).
     pending_undos: BTreeMap<Key, Vec<(String, String, Arc<str>)>>,
+    /// The terminal outcomes settled since the last call returned.
+    handed: Vec<(OccurrenceId, Settled)>,
 }
 
 pub struct Reader<'a> {
@@ -413,6 +416,7 @@ impl Model {
             dirty: Vec::new(),
             deltas: BTreeMap::new(),
             pending_undos: BTreeMap::new(),
+            handed: Vec::new(),
         }
     }
 
@@ -680,6 +684,37 @@ impl Model {
             .collect()
     }
 
+    /// The retention rule over the full history: an occurrence is closed when
+    /// its settle is terminal and no attempt of it is running or open.
+    fn closed(o: &Occ) -> bool {
+        matches!(
+            o.settled,
+            Some(Settled::Done | Settled::OverChangedInputs { .. } | Settled::Failed(_))
+        ) && o
+            .attempts
+            .values()
+            .all(|a| !matches!(a, Answer::Running | Answer::Open))
+    }
+
+    /// The occurrences an executor keeps: all but the closed minted ones.
+    pub fn kept_occurrences(&self) -> Vec<(OccurrenceId, Option<Settled>)> {
+        self.occs
+            .iter()
+            .filter(|(id, o)| !(matches!(id, OccurrenceId::Minted { .. }) && Self::closed(o)))
+            .map(|(id, o)| (id.clone(), o.settled.clone()))
+            .collect()
+    }
+
+    /// The occurrences whose attempts an executor keeps: those with an
+    /// effect attempt that are not closed.
+    pub fn kept_attempts(&self) -> Vec<OccurrenceId> {
+        self.occs
+            .iter()
+            .filter(|(_, o)| !o.attempts.is_empty() && !Self::closed(o))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn in_flight(&self) -> Vec<(AttemptId, String, String, OccurrenceId)> {
         self.in_flight
             .iter()
@@ -716,7 +751,7 @@ impl Model {
             .occs
             .get(occurrence)
             .map(|o| o.settled.clone())
-            .ok_or_else(|| holon_net::exec::UnknownOccurrence(occurrence.clone()))?;
+            .ok_or_else(|| holon_net::exec::UnknownOccurrence::Never(occurrence.clone()))?;
         let OccurrenceId::Caller(id) = occurrence else {
             return Ok(own);
         };
@@ -785,6 +820,7 @@ impl Model {
             Ok(fired) => Ok(Quiesced {
                 value: call.answer,
                 requests: fired.requests,
+                settled: fired.settled,
             }),
             Err(
                 FireError::DuplicateOccurrence(_)
@@ -930,12 +966,12 @@ impl Model {
         now: Duration,
     ) -> Result<Quiesced<Undone>, UndoError> {
         self.advance(now);
-        if !self.occs.contains_key(answer) {
-            return Err(UndoError::UnknownOccurrence(answer.clone()));
-        }
         let OccurrenceId::Caller(id) = answer else {
             return Err(UndoError::NotAnAnswer(answer.clone()));
         };
+        if !self.occs.contains_key(answer) {
+            return Err(UndoError::UnknownOccurrence(answer.clone()));
+        }
         let Some((work, subject)) = self.answers.get(id.as_ref()).cloned() else {
             return Err(UndoError::NotAnAnswer(answer.clone()));
         };
@@ -1005,6 +1041,7 @@ impl Model {
         self.undone.insert(id.to_string());
         let requests = self.quiesce(now).map_err(UndoError::NoQuiescence)?;
         Ok(Quiesced {
+            settled: std::mem::take(&mut self.handed),
             value: Undone {
                 withdrawn,
                 reversed,
@@ -1113,15 +1150,24 @@ impl Model {
         self.now = now;
     }
 
-    pub fn step(&mut self, now: Duration) -> Result<Vec<EffectRequest>, ExecError> {
+    pub fn step(&mut self, now: Duration) -> Result<Stepped, ExecError> {
         self.advance(now);
         self.timers(now);
-        self.quiesce(now).map_err(ExecError::NoQuiescence)
+        let q = self.quiesced((), now)?;
+        Ok(Stepped {
+            requests: q.requests,
+            settled: q.settled,
+        })
     }
 
     fn quiesced<T>(&mut self, value: T, now: Duration) -> Result<Quiesced<T>, ExecError> {
         let requests = self.quiesce(now).map_err(ExecError::NoQuiescence)?;
-        Ok(Quiesced { value, requests })
+        let settled = std::mem::take(&mut self.handed);
+        Ok(Quiesced {
+            value,
+            requests,
+            settled,
+        })
     }
 
     /// Settles what an undo could not reverse while a later firing held the
@@ -1303,6 +1349,7 @@ impl Model {
         Ok(Quiesced {
             value: Accepted(occurrence),
             requests,
+            settled: std::mem::take(&mut self.handed),
         })
     }
 
@@ -1362,7 +1409,7 @@ impl Model {
             Resolution::Drop => {
                 self.commit_consumption(occurrence);
                 let cause = Cause::definite("dropped by the user");
-                self.occ_mut(occurrence).settled = Some(Settled::Failed(cause.clone()));
+                self.settle(occurrence, Settled::Failed(cause.clone()));
                 self.run_failed(occurrence, &cause, now);
             }
         }
@@ -1809,7 +1856,8 @@ impl Model {
             let run_key = self.run_key(occ);
             self.marks.remove(&run_key);
             let rows = rows.into_iter().map(|r| (Head::default(), r)).collect();
-            return self.commit(occ, rows);
+            self.commit(occ, rows);
+            return self.settle(occ, Settled::Done);
         };
         let cause = Cause::definite(format!(
             "stale inputs: {place} of {subject} changed since '{}' read it",
@@ -1822,7 +1870,7 @@ impl Model {
             if let Some(run) = self.runs.get_mut(&run_key) {
                 run.attempts -= 1;
             }
-            self.occ_mut(occ).settled = Some(Settled::Failed(cause));
+            self.settle(occ, Settled::Failed(cause));
             return;
         }
         let mut routes = Vec::new();
@@ -1888,7 +1936,7 @@ impl Model {
             self.marks.remove(&run_key);
         }
         self.commit(occ, kept);
-        self.occ_mut(occ).settled = Some(Settled::OverChangedInputs { cause, routes });
+        self.settle(occ, Settled::OverChangedInputs { cause, routes });
     }
 
     fn commit(&mut self, occ: &OccurrenceId, rows: Vec<(Head, Output)>) {
@@ -1924,7 +1972,11 @@ impl Model {
         }
         let run_key = self.run_key(occ);
         self.end_run(&run_key);
-        self.occ_mut(occ).settled = Some(Settled::Done);
+    }
+
+    fn settle(&mut self, occ: &OccurrenceId, settled: Settled) {
+        self.occ_mut(occ).settled = Some(settled.clone());
+        self.handed.push((occ.clone(), settled));
     }
 
     /// The taken tokens leave the net: their places get a new version, unless
@@ -2010,7 +2062,7 @@ impl Model {
     fn fail(&mut self, occ: &OccurrenceId, cause: Cause, now: Duration) {
         self.rollback(occ);
         self.set_mark(occ, &cause);
-        self.occ_mut(occ).settled = Some(Settled::Failed(cause.clone()));
+        self.settle(occ, Settled::Failed(cause.clone()));
         self.run_failed(occ, &cause, now);
     }
 

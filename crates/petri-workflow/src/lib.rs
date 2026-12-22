@@ -17,4 +17,5 @@ pub mod probe;
 
 pub use ids::AnswerId;
 pub use ids::AskHash;
+pub use ids::CallerId;
 pub use ids::OccurrenceId;
