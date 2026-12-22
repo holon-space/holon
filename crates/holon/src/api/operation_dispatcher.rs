@@ -4381,4 +4381,1046 @@ mod tests {
             );
         }
     }
+
+    /// The provider registry against a plain scan of the provider lists.
+    mod registry {
+        use std::sync::Mutex;
+        use std::sync::OnceLock;
+        use std::sync::Weak;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use futures::FutureExt;
+        use futures::StreamExt;
+        use futures_signals::signal::SignalExt;
+        use holon_api::ArcEmit;
+        use holon_api::ArcPlace;
+        use holon_api::OperationParam;
+        use holon_api::TransitionArcs;
+        use holon_api::TypeHint;
+        use holon_api::Value;
+        use proptest::prelude::Just;
+        use proptest::prelude::Strategy;
+        use proptest::prelude::any;
+        use proptest::prop_oneof;
+        use proptest::sample::select;
+        use proptest::test_runner::Config;
+        use proptest::test_runner::TestCaseError;
+        use proptest::test_runner::TestRunner;
+
+        use super::*;
+
+        /// Bounds a wait that ends at once unless the registry deadlocks.
+        const LIMIT: Duration = Duration::from_secs(60);
+
+        const SPELLINGS: [&str; 6] = ["ent_a", "ent-a", "ent_b", "ent-b", "block", "ent_none"];
+        const OPS: [&str; 7] = [
+            "create",
+            "set_field",
+            "delete",
+            "sync",
+            "clear_cache",
+            "indent",
+            "outdent",
+        ];
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Parent {
+            Absent,
+            Names(&'static str),
+            /// An entity reference declared as text: a registration refuses it.
+            Untyped,
+        }
+
+        #[derive(Clone, Debug)]
+        struct OpSpec {
+            entity: &'static str,
+            name: &'static str,
+            parent: Parent,
+            needs_value: bool,
+            unknown_arc: bool,
+        }
+
+        impl OpSpec {
+            const fn plain(entity: &'static str, name: &'static str) -> Self {
+                Self {
+                    entity,
+                    name,
+                    parent: Parent::Absent,
+                    needs_value: false,
+                    unknown_arc: false,
+                }
+            }
+
+            const fn parent(mut self, parent: Parent) -> Self {
+                self.parent = parent;
+                self
+            }
+
+            fn pair(&self) -> (EntityName, &'static str) {
+                (EntityName::new(self.entity), self.name)
+            }
+
+            fn descriptor(&self) -> OperationDescriptor {
+                let reference = |entity: &str| TypeHint::EntityId {
+                    entity_name: EntityName::new(entity),
+                };
+                let mut op = create_test_operation(self.entity, self.name);
+                op.required_params = vec![OperationParam::from_hint(
+                    "id",
+                    reference(self.entity),
+                    "The subject",
+                )];
+                if self.needs_value {
+                    op.required_params.push(OperationParam::from_hint(
+                        "value",
+                        TypeHint::String,
+                        "The value",
+                    ));
+                }
+                op.optional_params = match self.parent {
+                    Parent::Absent => vec![],
+                    Parent::Names(entity) => vec![reference(entity)],
+                    Parent::Untyped => vec![TypeHint::String],
+                }
+                .into_iter()
+                .map(|hint| OperationParam::from_hint("parent_id", hint, "The parent"))
+                .collect();
+                if self.unknown_arc {
+                    op.arcs = TransitionArcs::Declared {
+                        reads: vec![],
+                        emits: vec![ArcEmit::Writes(ArcPlace::new("no_such_relation", "field"))],
+                    };
+                }
+                op
+            }
+        }
+
+        type List = Vec<OpSpec>;
+
+        fn op_spec() -> impl Strategy<Value = OpSpec> {
+            let pair = prop_oneof![
+                4 => (select(&SPELLINGS[..4]), select(&OPS[..5])),
+                1 => (Just("block"), select(&OPS[5..])),
+            ];
+            let parent = prop_oneof![
+                12 => Just(Parent::Absent),
+                4 => select(&["ent_a", "block"][..]).prop_map(Parent::Names),
+                1 => Just(Parent::Untyped),
+            ];
+            (pair, parent, any::<bool>(), proptest::bool::weighted(0.05)).prop_map(
+                |((entity, name), parent, needs_value, unknown_arc)| OpSpec {
+                    entity,
+                    name,
+                    parent,
+                    needs_value,
+                    unknown_arc,
+                },
+            )
+        }
+
+        /// One provider's list. It never repeats a pair of its own.
+        fn list() -> impl Strategy<Value = List> {
+            prop_oneof![
+                4 => proptest::collection::vec(op_spec(), 0..4).prop_map(|ops| {
+                    let mut seen = HashSet::new();
+                    ops.into_iter().filter(|op| seen.insert(op.pair())).collect()
+                }),
+                1 => select(&SPELLINGS[..4]).prop_map(crud),
+            ]
+        }
+
+        fn crud(entity: &'static str) -> List {
+            OPS[..3]
+                .iter()
+                .map(|op| OpSpec::plain(entity, op))
+                .collect()
+        }
+
+        fn descriptors(list: &List) -> Vec<OperationDescriptor> {
+            list.iter().map(OpSpec::descriptor).collect()
+        }
+
+        /// What the providers of one dispatcher share.
+        #[derive(Default)]
+        struct Rig {
+            dispatcher: OnceLock<Weak<OperationDispatcher>>,
+            ran: Mutex<Vec<(usize, String, String)>>,
+            /// Registered from inside the next operation that runs.
+            nested: Mutex<Option<Arc<Listed>>>,
+            nested_outcome: Mutex<Option<std::result::Result<(), String>>>,
+        }
+
+        /// Stops one call of `operations()` until the test lets it go on.
+        struct Hold {
+            at_read: usize,
+            reached: mpsc::Sender<Reached>,
+            go_on: Mutex<mpsc::Receiver<()>>,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Reached {
+            Hold,
+            End,
+        }
+
+        struct Listed {
+            id: usize,
+            ops: Vec<OperationDescriptor>,
+            reads: AtomicUsize,
+            rig: Arc<Rig>,
+            hold: Option<Hold>,
+        }
+
+        impl Listed {
+            fn new(id: usize, list: &List, rig: &Arc<Rig>) -> Arc<Self> {
+                Self::holding(id, list, rig, None)
+            }
+
+            fn holding(id: usize, list: &List, rig: &Arc<Rig>, hold: Option<Hold>) -> Arc<Self> {
+                Arc::new(Self {
+                    id,
+                    ops: descriptors(list),
+                    reads: AtomicUsize::new(0),
+                    rig: rig.clone(),
+                    hold,
+                })
+            }
+
+            fn reads(&self) -> usize {
+                self.reads.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl OperationProvider for Listed {
+            fn operations(&self) -> Vec<OperationDescriptor> {
+                let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(hold) = self.hold.as_ref().filter(|hold| hold.at_read == read) {
+                    hold.reached.send(Reached::Hold).expect("the test waits");
+                    hold.go_on
+                        .lock()
+                        .expect("one call holds")
+                        .recv_timeout(LIMIT)
+                        .expect("the test lets the held call go on");
+                }
+                self.ops.clone()
+            }
+
+            async fn execute_operation(
+                &self,
+                entity: &EntityName,
+                op_name: &str,
+                _: StorageEntity,
+            ) -> Result<OperationResult> {
+                self.rig.ran.lock().expect("ran").push((
+                    self.id,
+                    entity.to_string(),
+                    op_name.to_string(),
+                ));
+                let nested = self.rig.nested.lock().expect("nested").take();
+                if let Some(nested) = nested {
+                    let dispatcher = self.rig.dispatcher.get().expect("wired").upgrade();
+                    let outcome = dispatcher
+                        .expect("the dispatcher runs this operation")
+                        .register_provider(nested)
+                        .map_err(|e| e.to_string());
+                    *self.rig.nested_outcome.lock().expect("outcome") = Some(outcome);
+                }
+                Ok(OperationResult::irreversible(Vec::new()))
+            }
+        }
+
+        fn dispatcher_of(composed: &[Arc<Listed>], rig: &Arc<Rig>) -> Arc<OperationDispatcher> {
+            let dispatcher = Arc::new(OperationDispatcher::new(
+                composed
+                    .iter()
+                    .map(|p| p.clone() as Arc<dyn OperationProvider>)
+                    .collect(),
+            ));
+            rig.dispatcher
+                .set(Arc::downgrade(&dispatcher))
+                .expect("one dispatcher per rig");
+            dispatcher
+        }
+
+        fn second_writer(op: &OperationDescriptor) -> String {
+            format!(
+                "[OperationDispatcher] operation '{}' on entity '{}' already has a write \
+                 authority; registering a second one would make the routing scan decide which of \
+                 the two a dispatch lands in. Re-declaring a live type is NOT SUPPORTED in this \
+                 increment: this registry is append-only, and `TursoAdapter::teardown` drops only \
+                 the SQL artifacts, so no sequence of calls frees the name. Declaring over a live \
+                 type arrives with the migrate primitive (OQ-5), which retires this error. Until \
+                 then, use a name that is not yet declared.",
+                op.name, op.entity_name
+            )
+        }
+
+        /// The accepted providers in registration order, each answer a scan.
+        #[derive(Default)]
+        struct Model(Vec<Arc<Listed>>);
+
+        impl Model {
+            fn ops(&self) -> Vec<OperationDescriptor> {
+                self.0.iter().flat_map(|p| p.ops.clone()).collect()
+            }
+
+            fn has(&self, entity: &EntityName, op_name: &str) -> bool {
+                self.ops()
+                    .iter()
+                    .any(|op| op.entity_name == *entity && op.name == op_name)
+            }
+
+            fn refusal(&self, new: &[OperationDescriptor]) -> Option<String> {
+                if let Some(op) = new.iter().find(|op| {
+                    self.has(&op.entity_name, &op.name)
+                        || op.entity_name.is_wildcard()
+                            && ["sync", "full_sync"].contains(&op.name.as_str())
+                            && !self.fan_out("sync").is_empty()
+                }) {
+                    return Some(second_writer(op));
+                }
+                let mut all = self.ops();
+                all.extend_from_slice(new);
+                holon_api::validate_entity_references(&all).err()
+            }
+
+            /// The dispatcher's debug check refuses to list these.
+            fn has_refused_doubles(&self) -> bool {
+                duplicate_operations(&self.ops()).iter().any(|double| {
+                    !double
+                        .strip_prefix("block::")
+                        .is_some_and(|op| STRUCTURAL_BLOCK_OP_DUP_ALLOWLIST.contains(&op))
+                })
+            }
+
+            /// Who runs one leg of a broadcast, in order.
+            fn fan_out(&self, op_name: &str) -> Vec<(usize, String, String)> {
+                self.0
+                    .iter()
+                    .filter_map(|p| {
+                        let op = p.ops.iter().find(|op| op.name == op_name)?;
+                        Some((p.id, op.entity_name.to_string(), op_name.to_string()))
+                    })
+                    .collect()
+            }
+
+            fn check_answers(&self, dispatcher: &OperationDispatcher) {
+                let ops = self.ops();
+                assert_eq!(*dispatcher.catalog(), ops, "the catalog is the kept lists");
+                assert_eq!(dispatcher.provider_count(), self.0.len(), "provider count");
+                assert_eq!(
+                    dispatcher
+                        .providers()
+                        .iter()
+                        .map(|p| Arc::as_ptr(p).cast::<()>())
+                        .collect::<Vec<_>>(),
+                    self.0
+                        .iter()
+                        .map(|p| Arc::as_ptr(p).cast::<()>())
+                        .collect::<Vec<_>>(),
+                    "providers in registration order"
+                );
+                let sorted = |names: Vec<EntityName>| {
+                    let mut names: Vec<_> = names.iter().map(EntityName::to_string).collect();
+                    names.sort();
+                    names
+                };
+                let entities: HashSet<_> = ops.iter().map(|op| op.entity_name.clone()).collect();
+                assert_eq!(
+                    sorted(dispatcher.registered_entities()),
+                    sorted(entities.into_iter().collect()),
+                    "registered entities"
+                );
+                let unknown_arc = ops
+                    .iter()
+                    .find(|op| op.arcs.validate_against(&BuiltinSchemas).is_err());
+                match (
+                    dispatcher.assert_declared_arcs_match_schema(&BuiltinSchemas),
+                    unknown_arc,
+                ) {
+                    (Ok(()), None) => {}
+                    (Err(e), Some(op)) => assert!(
+                        e.to_string().contains(&format!(
+                            "operation '{}' on entity '{}'",
+                            op.name, op.entity_name
+                        )),
+                        "the arc check names the first wrong list entry {op:?}: {e}"
+                    ),
+                    (got, want) => panic!("arc check: got {got:?}, the lists say {want:?}"),
+                }
+
+                let extra = [OpSpec::plain("ent_b", "create")
+                    .parent(Parent::Names("ent_a"))
+                    .descriptor()];
+                let with_extra: Vec<_> = ops.iter().chain(&extra).cloned().collect();
+                for raw in SPELLINGS {
+                    let entity = EntityName::new(raw);
+                    assert_eq!(
+                        dispatcher.has_provider(raw),
+                        ops.iter().any(|op| op.entity_name == entity),
+                        "has_provider({raw})"
+                    );
+                    for op_name in OPS {
+                        for (params, extra, all) in [
+                            (params("ent-a:1", Some("block:1")), &[][..], &ops),
+                            (params("bare", None), &extra[..], &with_extra),
+                        ] {
+                            assert_eq!(
+                                dispatcher
+                                    .parse_entity_references_of(&entity, op_name, &params, extra)
+                                    .map_err(|e| e.to_string()),
+                                OperationDispatcher::parse_entity_references(
+                                    all,
+                                    entity.as_str(),
+                                    op_name,
+                                    &params
+                                )
+                                .map_err(|e| e.to_string()),
+                                "entity references of {raw}.{op_name} with {params:?}"
+                            );
+                        }
+                    }
+                }
+
+                if self.has_refused_doubles() {
+                    return;
+                }
+                let mut listed = ops.clone();
+                if !self.fan_out("sync").is_empty() {
+                    listed.push(BroadcastOp::Sync.descriptor());
+                    listed.push(BroadcastOp::FullSync.descriptor());
+                }
+                assert_eq!(dispatcher.operations(), listed, "operations()");
+                for raw in SPELLINGS {
+                    let entity = EntityName::new(raw);
+                    for args in [&[][..], &["id"], &["id", "value"]] {
+                        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                        let findable: Vec<_> = ops
+                            .iter()
+                            .filter(|op| op.entity_name == entity)
+                            .filter(|op| {
+                                op.required_params.iter().all(|p| {
+                                    args.contains(&p.name)
+                                        || (op.name == "set_field" && p.name != "id")
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        assert_eq!(
+                            dispatcher.find_operations(&entity, &args),
+                            findable,
+                            "find_operations({raw}, {args:?})"
+                        );
+                    }
+                    assert_eq!(
+                        dispatcher.assert_write_capability_for(raw).is_ok(),
+                        OPS[..3].iter().all(|op| self.has(&entity, op)),
+                        "assert_write_capability_for({raw})"
+                    );
+                }
+            }
+        }
+
+        fn params(id: &str, parent: Option<&str>) -> StorageEntity {
+            [("id", Some(id)), ("parent_id", parent)]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.into(), Value::String(value?.into()))))
+                .collect()
+        }
+
+        #[derive(Clone, Debug)]
+        enum Step {
+            Check(List),
+            Register(List),
+            /// `nested` is registered from inside the operation.
+            Dispatch {
+                entity: &'static str,
+                op: &'static str,
+                id: &'static str,
+                parent: Option<&'static str>,
+                nested: Option<List>,
+            },
+            Broadcast {
+                op: BroadcastOp,
+                nested: Option<List>,
+            },
+        }
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            composed: Vec<List>,
+            steps: Vec<Step>,
+        }
+
+        fn case() -> impl Strategy<Value = Case> {
+            let nested = || proptest::option::weighted(0.4, list());
+            let dispatch = (
+                select(&SPELLINGS[..]),
+                select(&OPS[..]),
+                select(&["ent-a:1", "ent-b:1", "block:1", "bare"][..]),
+                proptest::option::weighted(0.3, select(&["ent-a:2", "block:2", "bare"][..])),
+                nested(),
+            )
+                // The block field vocabulary is judged before routing.
+                .prop_filter("block.set_field", |(entity, op, ..)| {
+                    (*entity, *op) != ("block", "set_field")
+                })
+                .prop_map(|(entity, op, id, parent, nested)| Step::Dispatch {
+                    entity,
+                    op,
+                    id,
+                    parent,
+                    nested,
+                });
+            let broadcast = (
+                select(&[BroadcastOp::Sync, BroadcastOp::FullSync][..]),
+                nested(),
+            )
+                .prop_map(|(op, nested)| Step::Broadcast { op, nested });
+            let step = prop_oneof![
+                1 => list().prop_map(Step::Check),
+                4 => list().prop_map(Step::Register),
+                4 => dispatch,
+                2 => broadcast,
+            ];
+            (
+                proptest::collection::vec(list(), 0..4),
+                proptest::collection::vec(step, 1..8),
+            )
+                .prop_map(|(composed, steps)| Case { composed, steps })
+        }
+
+        /// Drives one case, compares every answer with the model after each
+        /// step, and returns the accepted providers.
+        fn drive(case: &Case) -> Vec<Arc<Listed>> {
+            let rig = Arc::new(Rig::default());
+            let mut next_id = 0;
+            let mut provider = |list: &List| {
+                next_id += 1;
+                Listed::new(next_id, list, &rig)
+            };
+            let mut model = Model(case.composed.iter().map(&mut provider).collect());
+            let dispatcher = dispatcher_of(&model.0, &rig);
+            let mut catalogs = dispatcher.catalog_signal().to_stream();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            catalogs.next().now_or_never().expect("the first catalog");
+            model.check_answers(&dispatcher);
+
+            for step in &case.steps {
+                let before = dispatcher.catalog();
+                let accepted = model.0.len();
+                match step {
+                    // The debug check panics on such a composition.
+                    Step::Check(_) | Step::Register(_) if model.has_refused_doubles() => continue,
+                    Step::Check(list) => {
+                        let new = provider(list);
+                        assert_eq!(
+                            dispatcher
+                                .check_provider(new.as_ref())
+                                .err()
+                                .map(|e| e.to_string()),
+                            model.refusal(&new.ops),
+                            "check_provider at {step:?}"
+                        );
+                    }
+                    Step::Register(list) => {
+                        let new = provider(list);
+                        let refusal = model.refusal(&new.ops);
+                        assert_eq!(
+                            dispatcher
+                                .register_provider(new.clone())
+                                .err()
+                                .map(|e| e.to_string()),
+                            refusal,
+                            "register_provider at {step:?}"
+                        );
+                        if refusal.is_none() {
+                            model.0.push(new);
+                        }
+                    }
+                    Step::Dispatch { nested, .. } | Step::Broadcast { nested, .. } => {
+                        let nested = nested
+                            .as_ref()
+                            .filter(|_| !model.has_refused_doubles())
+                            .map(&mut provider);
+                        *rig.nested.lock().expect("nested") = nested.clone();
+                        run_step(step, &dispatcher, &model, &rig, &runtime);
+                        let left = rig.nested.lock().expect("nested").take();
+                        let outcome = rig.nested_outcome.lock().expect("outcome").take();
+                        if let Some(nested) = nested.filter(|_| left.is_none()) {
+                            let refusal = model.refusal(&nested.ops);
+                            assert_eq!(
+                                outcome.expect("the nested registration ended").err(),
+                                refusal,
+                                "the registration from inside {step:?}"
+                            );
+                            if refusal.is_none() {
+                                model.0.push(nested);
+                            }
+                        }
+                    }
+                }
+                model.check_answers(&dispatcher);
+                let signalled = catalogs.next().now_or_never().map(|c| c.expect("alive"));
+                if model.0.len() == accepted {
+                    assert!(
+                        signalled.is_none() && Arc::ptr_eq(&before, &dispatcher.catalog()),
+                        "nothing was registered, so the catalog signal is silent at {step:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        *signalled.expect("a registration signals its catalog"),
+                        model.ops(),
+                        "the signalled catalog at {step:?}"
+                    );
+                }
+            }
+            model.0
+        }
+
+        fn run_step(
+            step: &Step,
+            dispatcher: &OperationDispatcher,
+            model: &Model,
+            rig: &Rig,
+            runtime: &tokio::runtime::Runtime,
+        ) {
+            let ops = model.ops();
+            let (entity, op_name, params, expected) = match step {
+                Step::Dispatch {
+                    entity,
+                    op,
+                    id,
+                    parent,
+                    ..
+                } => {
+                    let entity = EntityName::new(*entity);
+                    let params = params(id, *parent);
+                    let routed = if model.has(&entity, op) {
+                        entity.to_string()
+                    } else {
+                        entity_by_id_scheme(&ops, op, params.get("id"))
+                            .unwrap_or_else(|| entity.to_string())
+                    };
+                    let runner = model.0.iter().find(|p| {
+                        p.ops
+                            .iter()
+                            .any(|o| o.entity_name == routed.as_str() && o.name == *op)
+                    });
+                    let expected =
+                        OperationDispatcher::parse_entity_references(&ops, &routed, op, &params)
+                            .map_err(|e| e.to_string())
+                            .and_then(|()| {
+                                let runner = runner.ok_or(format!(
+                            "No provider registered for entity: {entity} (operation: '{op}')"
+                        ))?;
+                                Ok(vec![(runner.id, routed.clone(), op.to_string())])
+                            });
+                    (entity, *op, params, expected)
+                }
+                Step::Broadcast { op, .. } => {
+                    let syncing = model.fan_out("sync");
+                    let expected = if syncing.is_empty() {
+                        Err(BroadcastNotOffered {
+                            op: *op,
+                            requires: op.requires(),
+                        }
+                        .to_string())
+                    } else if *op == BroadcastOp::FullSync {
+                        Ok([model.fan_out("clear_cache"), syncing].concat())
+                    } else {
+                        Ok(syncing)
+                    };
+                    let all = EntityName::Wildcard;
+                    (all, op.as_str(), StorageEntity::new(), expected)
+                }
+                Step::Check(_) | Step::Register(_) => unreachable!("runs no operation"),
+            };
+            let result = runtime.block_on(dispatcher.execute_operation(&entity, op_name, params));
+            let ran = std::mem::take(&mut *rig.ran.lock().expect("ran"));
+            match expected {
+                Ok(expected) => {
+                    result.unwrap_or_else(|e| panic!("{step:?} has a provider: {e}"));
+                    assert_eq!(ran, expected, "who runs {step:?}");
+                }
+                Err(expected) => {
+                    let e = result
+                        .err()
+                        .unwrap_or_else(|| panic!("{step:?} is refused"));
+                    assert_eq!(e.to_string(), expected, "the refusal of {step:?}");
+                    assert!(ran.is_empty(), "a refused {step:?} ran {ran:?}");
+                }
+            }
+        }
+
+        /// Names a deadlock instead of waiting for it.
+        fn on_its_own_thread<C: Send + 'static>(
+            case: C,
+            property: fn(&C),
+        ) -> std::result::Result<(), String> {
+            let (done, ended) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _done = done;
+                property(&case);
+            });
+            if ended.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                return Err(format!("DEADLOCK: no end after {LIMIT:?}"));
+            }
+            thread.join().map_err(|panic| {
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .expect("a panic with a message")
+            })
+        }
+
+        /// Runs `property` on the fixed cases, then on drawn ones.
+        fn for_all<C>(fixed: Vec<C>, drawn: impl Strategy<Value = C>, cases: u32, property: fn(&C))
+        where
+            C: Clone + fmt::Debug + Send + 'static,
+        {
+            let red = AtomicBool::new(false);
+            let check = |case: C| {
+                println!("case: {case:?}");
+                let shown = format!("{case:?}");
+                on_its_own_thread(case, property).map_err(|e| {
+                    if !red.swap(true, Ordering::SeqCst) {
+                        println!("RED before shrinking: {e}\n  in {shown}");
+                    }
+                    TestCaseError::fail(e)
+                })
+            };
+            for case in fixed {
+                check(case.clone()).unwrap_or_else(|e| panic!("fixed case {case:?}: {e}"));
+            }
+            TestRunner::new(Config {
+                cases,
+                failure_persistence: None,
+                ..Config::default()
+            })
+            .run(&drawn, check)
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+
+        fn fixed_cases() -> Vec<Case> {
+            let one = |entity, op| vec![OpSpec::plain(entity, op)];
+            let wrong = |entity, op| vec![OpSpec::plain(entity, op).parent(Parent::Untyped)];
+            let dispatch = |entity, op, id, nested| Step::Dispatch {
+                entity,
+                op,
+                id,
+                parent: None,
+                nested,
+            };
+            vec![
+                // Two composed providers have the operation: the first one
+                // runs.
+                Case {
+                    composed: vec![one("ent_a", "create"), one("ent-a", "create")],
+                    steps: vec![dispatch("ent_a", "create", "ent-a:1", None)],
+                },
+                Case {
+                    composed: vec![one("block", "indent"), one("block", "indent")],
+                    steps: vec![
+                        Step::Register(crud("ent_a")),
+                        dispatch("ent_none", "indent", "block:1", None),
+                    ],
+                },
+                // A wrong reference in a composed list refuses each
+                // registration.
+                Case {
+                    composed: vec![wrong("ent_b", "delete")],
+                    steps: vec![
+                        Step::Check(one("ent_a", "create")),
+                        Step::Register(one("ent_a", "create")),
+                        Step::Register(wrong("ent_a", "create")),
+                        Step::Register(wrong("ent_b", "sync")),
+                    ],
+                },
+                // The dispatcher itself writes a broadcast that it offers.
+                Case {
+                    composed: vec![one("ent_a", "sync")],
+                    steps: vec![
+                        Step::Check(one("*", "sync")),
+                        Step::Register(one("*", "full_sync")),
+                    ],
+                },
+                // A refusal leaves nothing behind.
+                Case {
+                    composed: vec![],
+                    steps: vec![
+                        Step::Register(crud("ent_a")),
+                        Step::Register(vec![
+                            OpSpec::plain("ent_b", "create"),
+                            OpSpec::plain("ent-a", "delete"),
+                        ]),
+                        Step::Register(wrong("ent_b", "create")),
+                        Step::Register(crud("ent_b")),
+                    ],
+                },
+                // A registration from inside an operation and from inside each
+                // broadcast. The broadcast runs only whom it was offered for.
+                Case {
+                    composed: vec![one("ent_a", "sync"), one("ent_a", "clear_cache")],
+                    steps: vec![
+                        dispatch("ent_a", "sync", "ent-a:1", Some(crud("ent_a"))),
+                        Step::Broadcast {
+                            op: BroadcastOp::Sync,
+                            nested: Some(one("ent_b", "sync")),
+                        },
+                        Step::Broadcast {
+                            op: BroadcastOp::FullSync,
+                            nested: Some(vec![
+                                OpSpec::plain("ent_b", "clear_cache"),
+                                OpSpec::plain("block", "outdent"),
+                            ]),
+                        },
+                    ],
+                },
+            ]
+        }
+
+        #[test]
+        fn every_answer_is_a_scan_of_the_accepted_lists() {
+            for_all(fixed_cases(), case(), 256, |case| {
+                drive(case);
+            });
+        }
+
+        #[test]
+        fn the_list_of_an_accepted_provider_is_read_once() {
+            for_all(fixed_cases(), case(), 256, |case| {
+                let reads: Vec<_> = drive(case).iter().map(|p| (p.id, p.reads())).collect();
+                assert!(
+                    reads.iter().all(|(_, reads)| *reads == 1),
+                    "operations() is called one time per accepted provider; (provider, calls): \
+                     {reads:?}"
+                );
+            });
+        }
+
+        /// One registration stopped inside a read of its list, while another
+        /// one runs from start to end.
+        #[derive(Clone, Debug)]
+        struct HeldCase {
+            composed: List,
+            held: List,
+            other: List,
+            at_read: usize,
+        }
+
+        fn register_past_a_held_one(case: &HeldCase) {
+            let rig = Arc::new(Rig::default());
+            let composed = Listed::new(0, &case.composed, &rig);
+            let dispatcher = dispatcher_of(std::slice::from_ref(&composed), &rig);
+            let (reached, reports) = mpsc::channel();
+            let (go_on, go) = mpsc::channel();
+            let hold = Hold {
+                at_read: case.at_read,
+                reached: reached.clone(),
+                go_on: Mutex::new(go),
+            };
+            let held = Listed::holding(1, &case.held, &rig, Some(hold));
+            let other = Listed::new(2, &case.other, &rig);
+
+            let register = |provider: Arc<Listed>, reached: mpsc::Sender<Reached>| {
+                let dispatcher = dispatcher.clone();
+                std::thread::spawn(move || {
+                    let outcome = dispatcher
+                        .register_provider(provider)
+                        .map_err(|e| e.to_string());
+                    // The test may have failed already.
+                    let _ = reached.send(Reached::End);
+                    outcome
+                })
+            };
+            let first = register(held.clone(), reached);
+            let at = reports.recv_timeout(LIMIT).expect("the first registration");
+            println!("  read {} of the held list: {at:?}", case.at_read);
+            let (reached, ended) = mpsc::channel();
+            let second = register(other.clone(), reached);
+            ended.recv_timeout(LIMIT).expect(
+                "DEADLOCK: a registration waits for another one that reads its provider's list",
+            );
+            if at == Reached::Hold {
+                go_on.send(()).expect("the held call waits");
+            }
+            let attempts = [
+                (held, first.join().expect("the first registration ends")),
+                (other, second.join().expect("the second registration ends")),
+            ];
+            check_settled(&dispatcher, &composed, &attempts);
+        }
+
+        /// What holds after registrations that ran side by side.
+        fn check_settled(
+            dispatcher: &OperationDispatcher,
+            composed: &Arc<Listed>,
+            attempts: &[(Arc<Listed>, std::result::Result<(), String>)],
+        ) {
+            let registered: Vec<Arc<Listed>> = dispatcher
+                .providers()
+                .iter()
+                .map(|p| {
+                    attempts
+                        .iter()
+                        .map(|(listed, _)| listed)
+                        .chain([composed])
+                        .find(|listed| {
+                            std::ptr::eq(Arc::as_ptr(p).cast::<()>(), Arc::as_ptr(listed).cast())
+                        })
+                        .expect("only these providers were offered")
+                        .clone()
+                })
+                .collect();
+            let settled = Model(registered);
+            let doubles = duplicate_operations(&settled.ops());
+            assert!(
+                doubles.is_empty(),
+                "two writers for one operation: {doubles:?}"
+            );
+            assert_eq!(
+                *dispatcher.catalog(),
+                settled.ops(),
+                "the catalog has the list of every accepted provider"
+            );
+            let composition = Model(vec![composed.clone()]);
+            for (listed, outcome) in attempts {
+                let times = settled.0.iter().filter(|p| p.id == listed.id).count();
+                assert_eq!(
+                    times,
+                    usize::from(outcome.is_ok()),
+                    "provider {} is registered exactly when its call said so: {outcome:?}",
+                    listed.id
+                );
+                if let Err(refusal) = outcome {
+                    let mut reasons: Vec<_> = listed
+                        .ops
+                        .iter()
+                        .filter(|op| settled.has(&op.entity_name, &op.name))
+                        .map(second_writer)
+                        .collect();
+                    reasons.extend(composition.refusal(&listed.ops));
+                    assert!(
+                        reasons.contains(refusal),
+                        "provider {} was refused with {refusal:?}; the registry gives only \
+                         {reasons:?}",
+                        listed.id
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_registration_past_a_held_one_leaves_one_writer_and_the_whole_catalog() {
+            let held = |at_read, held, other| HeldCase {
+                composed: vec![],
+                held,
+                other,
+                at_read,
+            };
+            let mut fixed = Vec::new();
+            for at_read in 1..=4 {
+                fixed.push(held(at_read, crud("ent_a"), crud("ent_a")));
+                fixed.push(held(at_read, crud("ent_a"), crud("ent_b")));
+            }
+            let drawn = (list(), list(), list(), 1..=4usize).prop_map(
+                |(composed, held, other, at_read)| HeldCase {
+                    composed,
+                    held,
+                    other,
+                    at_read,
+                },
+            );
+            for_all(fixed, drawn, 256, register_past_a_held_one);
+        }
+
+        #[derive(Clone, Debug)]
+        struct SideBySide {
+            composed: List,
+            registering: Vec<List>,
+        }
+
+        fn register_side_by_side(case: &SideBySide) {
+            let rig = Arc::new(Rig::default());
+            let composed = Listed::new(0, &case.composed, &rig);
+            let dispatcher = dispatcher_of(std::slice::from_ref(&composed), &rig);
+            let start = std::sync::Barrier::new(case.registering.len() + 1);
+            let ended = AtomicBool::new(false);
+            let (attempts, seen) = std::thread::scope(|scope| {
+                let registering: Vec<_> = case
+                    .registering
+                    .iter()
+                    .enumerate()
+                    .map(|(i, list)| {
+                        let provider = Listed::new(i + 1, list, &rig);
+                        let (dispatcher, start) = (&dispatcher, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            let outcome = dispatcher
+                                .register_provider(provider.clone())
+                                .map_err(|e| e.to_string());
+                            (provider, outcome)
+                        })
+                    })
+                    .collect();
+                let reader = scope.spawn(|| {
+                    start.wait();
+                    let mut seen = vec![dispatcher.catalog()];
+                    while !ended.load(Ordering::SeqCst) {
+                        let now = dispatcher.catalog();
+                        if !Arc::ptr_eq(&now, &seen[seen.len() - 1]) {
+                            seen.push(now);
+                        }
+                    }
+                    seen
+                });
+                let attempts: Vec<_> = registering.into_iter().map(|t| t.join()).collect();
+                ended.store(true, Ordering::SeqCst);
+                (attempts, reader.join().expect("the reader ends"))
+            });
+            let attempts: Vec<_> = attempts
+                .into_iter()
+                .map(|t| t.expect("a registration ends"))
+                .collect();
+            check_settled(&dispatcher, &composed, &attempts);
+            for pair in seen.windows(2) {
+                assert!(
+                    pair[1].starts_with(&pair[0]),
+                    "a later catalog lost a list: {:?} then {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        #[test]
+        fn registrations_side_by_side_leave_one_writer_and_the_whole_catalog() {
+            let fixed = vec![
+                SideBySide {
+                    composed: vec![],
+                    registering: vec![crud("ent_a"), crud("ent-a")],
+                },
+                SideBySide {
+                    composed: vec![],
+                    registering: vec![crud("ent_a"), crud("ent_b")],
+                },
+            ];
+            let drawn = (list(), proptest::collection::vec(list(), 2..=4)).prop_map(
+                |(composed, registering)| SideBySide {
+                    composed,
+                    registering,
+                },
+            );
+            for_all(fixed, drawn, 256, register_side_by_side);
+        }
+    }
 }
