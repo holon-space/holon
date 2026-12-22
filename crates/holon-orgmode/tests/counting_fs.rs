@@ -108,6 +108,11 @@ impl CountingFs {
             .unwrap_or(0)
     }
 
+    /// The calls of each kind on each path.
+    pub(crate) fn calls_by_path(&self) -> HashMap<(Kind, PathBuf), u64> {
+        self.calls_on.lock().unwrap().clone()
+    }
+
     /// Each call of `kind` on `path` or below it fails until `heal`.
     pub(crate) fn fail(&self, kind: Kind, path: &Path) {
         assert!(

@@ -52,6 +52,7 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 const PROBE_BOUND: Duration = Duration::from_secs(30);
 static PROBES: AtomicUsize = AtomicUsize::new(0);
 const COPIES: usize = 4;
+const STOPPED: &str = "file sync has stopped";
 
 /// The calls a window may add for each added file: one slow scan per slow
 /// period stats each file once and walks over it once.
@@ -256,6 +257,8 @@ struct Store {
     rows: Rows,
     refusals: Refusals,
     keeps_records: Arc<AtomicBool>,
+    /// The calls of the loop on the store doubles.
+    calls: Arc<AtomicUsize>,
     docs: PageStore,
     /// Each boot fails its first load of the file rows.
     forgets_homes: Arc<AtomicBool>,
@@ -307,9 +310,11 @@ impl holon_filesystem::DocumentManager for OneDatabase {
         parent_id: &EntityUri,
         title: &str,
     ) -> anyhow::Result<Option<Block>> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         self.0.docs.find_by_parent_and_name(parent_id, title).await
     }
     async fn create(&self, doc: Block) -> anyhow::Result<Block> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         self.0
             .ordering
             .store
@@ -319,9 +324,11 @@ impl holon_filesystem::DocumentManager for OneDatabase {
         self.0.docs.create(doc).await
     }
     async fn get_by_id(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         self.0.docs.get_by_id(id).await
     }
     async fn update_metadata(&self, doc: &Block) -> anyhow::Result<()> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         self.0
             .ordering
             .store
@@ -336,29 +343,35 @@ impl holon_filesystem::DocumentManager for OneDatabase {
 /// `forgets` is set.
 struct ForgetsHomes {
     inner: StoreReader,
+    calls: Arc<AtomicUsize>,
     forgets: AtomicBool,
 }
 
 #[async_trait]
 impl holon_filesystem::BlockReader for ForgetsHomes {
     async fn get_blocks(&self, doc_id: &EntityUri) -> anyhow::Result<Vec<Block>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get_blocks(doc_id).await
     }
     async fn doc_block_topology(
         &self,
         doc_id: &EntityUri,
     ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.doc_block_topology(doc_id).await
     }
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get_block_authoritative(id).await
     }
     async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.iter_documents_with_blocks().await
     }
     async fn load_file_projections(
         &self,
     ) -> anyhow::Result<Vec<(EntityUri, holon_filesystem::FileProjection)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         match self.forgets.swap(false, Ordering::SeqCst) {
             true => anyhow::bail!("[double] the store cannot load the file rows"),
             false => self.inner.load_file_projections().await,
@@ -371,6 +384,7 @@ impl holon_filesystem::BlockReader for ForgetsHomes {
         b: &str,
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .persist_file_projection(file, a, b, projection)
             .await
@@ -381,11 +395,13 @@ impl holon_filesystem::BlockReader for ForgetsHomes {
         hash: &str,
         base_hash: &str,
     ) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.record_file_hash(file, hash, base_hash).await
     }
     async fn load_ingest_refusals(
         &self,
     ) -> anyhow::Result<Vec<(EntityUri, holon_filesystem::sync_ports::IngestRefusal)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.load_ingest_refusals().await
     }
     async fn record_ingest_refusal(
@@ -395,10 +411,20 @@ impl holon_filesystem::BlockReader for ForgetsHomes {
         b: &str,
         refusal: &holon_filesystem::sync_ports::IngestRefusal,
     ) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.record_ingest_refusal(file, a, b, refusal).await
     }
     async fn clear_ingest_refusal(&self, file: &EntityUri) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.clear_ingest_refusal(file).await
+    }
+    async fn wait_for_blocks_in_feed(&self, ids: &[String], timeout_ms: u64) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.wait_for_blocks_in_feed(ids, timeout_ms).await
+    }
+    async fn blocks_in_feed_count(&self, ids: &[String]) -> usize {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.blocks_in_feed_count(ids).await
     }
 }
 
@@ -475,7 +501,7 @@ impl holon_core::FileFormatAdapter for RefusedRecipes {
     }
 }
 
-struct RefusingOrdering(ApplyingOrdering);
+struct RefusingOrdering(ApplyingOrdering, Arc<AtomicUsize>);
 
 fn refuses(id: &EntityUri) -> OrderingResult<()> {
     match id.as_str().contains(STORE_REFUSES) {
@@ -492,18 +518,23 @@ impl BlockOrdering for RefusingOrdering {
         parent: &EntityUri,
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.place(id, parent, after).await
     }
     async fn prev_sibling(&self, id: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.prev_sibling(id).await
     }
     async fn next_sibling(&self, id: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.next_sibling(id).await
     }
     async fn first_child(&self, parent: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.first_child(parent).await
     }
     async fn last_child(&self, parent: &EntityUri) -> OrderingResult<Option<EntityUri>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.last_child(parent).await
     }
     async fn create_in_tree(
@@ -515,18 +546,22 @@ impl BlockOrdering for RefusingOrdering {
         properties: &std::collections::HashMap<String, holon_api::Value>,
         edges: &holon_api::BlockEdges,
     ) -> OrderingResult<bool> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         refuses(id)?;
         self.0
             .create_in_tree(parent_id, after, id, content, properties, edges)
             .await
     }
     async fn update_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.update_in_tree(params).await
     }
     async fn delete_in_tree(&self, params: holon_api::StorageEntity) -> OrderingResult<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.delete_in_tree(params).await
     }
     async fn children(&self, parent: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.children(parent).await
     }
 }
@@ -567,6 +602,7 @@ async fn boot(
         injector.provide::<dyn holon_filesystem::BlockReader>(Provider::root(move |_| {
             Arc::new(ForgetsHomes {
                 inner: s.reader(),
+                calls: s.calls.clone(),
                 forgets: AtomicBool::new(s.forgets_homes.load(Ordering::SeqCst)),
             }) as Arc<dyn holon_filesystem::BlockReader>
         }));
@@ -587,9 +623,9 @@ async fn boot(
         injector.provide::<dyn holon_filesystem::DocumentManager>(Provider::root(move |_| {
             Arc::new(OneDatabase(s.clone())) as Arc<dyn holon_filesystem::DocumentManager>
         }));
-        let ordering = store.ordering.clone();
+        let (ordering, calls) = (store.ordering.clone(), store.calls.clone());
         injector.provide::<dyn BlockOrdering>(Provider::root(move |_| {
-            Arc::new(RefusingOrdering(ordering.clone())) as Arc<dyn BlockOrdering>
+            Arc::new(RefusingOrdering(ordering.clone(), calls.clone())) as Arc<dyn BlockOrdering>
         }));
         let d = disclosures.clone();
         injector.provide::<dyn holon_filesystem::WritebackDisclosure>(Provider::root(move |_| {
@@ -658,7 +694,7 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Err(format!(
-            "file sync has stopped: {} has no :ID: line and no disclosure {PROBE_BOUND:?} after it was written; disclosures: {:?}",
+            "{STOPPED}: {} has no :ID: line and no disclosure {PROBE_BOUND:?} after it was written; disclosures: {:?}",
             probe.display(),
             self.disclosures.calls()
         ))
@@ -672,10 +708,16 @@ impl Session {
         drop(self.injector);
     }
 
-    fn net_occurrences(&self) -> usize {
-        self.idle
-            .writeback_net()
-            .read(|exec| exec.occurrences().count())
+    /// The occurrences of the write-back net, or only those it minted for an
+    /// auto firing.
+    fn net_occurrences(&self, minted_only: bool) -> usize {
+        self.idle.writeback_net().read(|exec| {
+            exec.occurrences()
+                .filter(|(id, _)| {
+                    !minted_only || matches!(id, holon_net::exec::OccurrenceId::Minted { .. })
+                })
+                .count()
+        })
     }
 
     /// Which drawn file is not in its class, if one is not.
@@ -800,6 +842,9 @@ struct Rest {
     before: Counts,
     calls: Counts,
     net_occurrences: usize,
+    store_calls: usize,
+    /// Each (kind, path, calls) over the budget of one added file.
+    over_on_one_path: Vec<(Kind, PathBuf, u64)>,
 }
 
 async fn apply_change(change: Change, mem: &InMemoryFileSystem, copy: &Copy, tag: usize) {
@@ -953,15 +998,39 @@ async fn rest_of(case: &Case, copies: usize) -> Result<Rest, String> {
             unrest.join("; ")
         ));
     }
-    let (calls_before, net_before) = (fs.counts(), session.net_occurrences());
+    let (calls_before, net_before) = (fs.counts(), session.net_occurrences(false));
+    let (paths_before, store_before) = (fs.calls_by_path(), store.calls.load(Ordering::SeqCst));
     tokio::time::sleep(WINDOW).await;
+    let mut over_on_one_path: Vec<(Kind, PathBuf, u64)> = fs
+        .calls_by_path()
+        .into_iter()
+        .map(|((kind, path), n)| {
+            let before = paths_before
+                .get(&(kind, path.clone()))
+                .copied()
+                .unwrap_or(0);
+            (kind, path, n - before)
+        })
+        .filter(|(kind, _, n)| *n > budget_per_added_file(*kind))
+        .collect();
+    over_on_one_path.sort_by(|a, b| (a.0.name(), &a.1).cmp(&(b.0.name(), &b.1)));
     let rest = Rest {
         files: mem.scan_directory(&root).await.unwrap().files.len() as u64,
         before: calls_before,
         calls: fs.counts().since(&calls_before),
-        net_occurrences: session.net_occurrences() - net_before,
+        net_occurrences: session.net_occurrences(false) - net_before,
+        store_calls: store.calls.load(Ordering::SeqCst) - store_before,
+        over_on_one_path,
     };
+    // A meter that cannot see the probe cannot see a firing in the window.
+    let minted = session.net_occurrences(true);
     session.lives(&root, &mem).await?;
+    if session.net_occurrences(true) <= minted {
+        return Err(format!(
+            "the net meter is blind: {minted} minted occurrence(s) of the write-back net before the probe file and {} after it",
+            session.net_occurrences(true)
+        ));
+    }
     session.stop().await;
     Ok(rest)
 }
@@ -1016,6 +1085,25 @@ fn idle_cost_holds(case: &Case) -> Result<(), String> {
             faults.push(format!(
                 "net occurrences: {} new occurrence(s) of the write-back net in the window for {} files; budget 0",
                 rest.net_occurrences, rest.files
+            ));
+        }
+        if rest.store_calls > 0 {
+            faults.push(format!(
+                "store calls: {} call(s) on the store doubles in the window for {} files; budget 0",
+                rest.store_calls, rest.files
+            ));
+        }
+        if !rest.over_on_one_path.is_empty() {
+            let over: Vec<String> = rest
+                .over_on_one_path
+                .iter()
+                .map(|(kind, path, n)| format!("{} {} {n}", kind.name(), path.display()))
+                .collect();
+            faults.push(format!(
+                "one path: over the limit of one path in the window for {} files (stat {}, read 0, write 0): {}",
+                rest.files,
+                budget_per_added_file(Kind::Stat),
+                over.join(", ")
             ));
         }
     }
@@ -1119,6 +1207,24 @@ fn the_counts_of_one_fixed_vault_are_those_of_its_files() {
     );
 }
 
+/// Fails with each section that has lines. A line of a stopped loop goes
+/// under a header of its own: it is no fault of a living loop.
+fn assert_no_lines(sections: Vec<(&str, Vec<String>)>) {
+    let (mut text, mut stopped) = (Vec::new(), Vec::new());
+    for (header, lines) in sections {
+        let (dead, lines): (Vec<String>, Vec<String>) =
+            lines.into_iter().partition(|l| l.contains(STOPPED));
+        stopped.extend(dead);
+        if !lines.is_empty() {
+            text.push(format!("{header}:\n{}", lines.join("\n")));
+        }
+    }
+    if !stopped.is_empty() {
+        text.push(format!("FILE SYNC HAS STOPPED:\n{}", stopped.join("\n")));
+    }
+    assert!(text.is_empty(), "{}", text.join("\n"));
+}
+
 /// The red of each class alone, so one class does not hide another.
 #[test]
 fn each_class_alone_costs_nothing_at_rest() {
@@ -1130,7 +1236,7 @@ fn each_class_alone_costs_nothing_at_rest() {
                 .map(|e| format!("{class:?}: {e}"))
         })
         .collect();
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert_no_lines(vec![("IDLE COST", faults)]);
 }
 
 #[test]
@@ -1195,6 +1301,8 @@ fn an_idle_vault_costs_no_file_calls() {
 /// real time. The drive is the 5 s tick of the loop.
 #[test]
 fn a_paused_clock_moves_a_retry_of_the_net() {
+    // The clock has one origin per process: set it before this paused runtime.
+    holon_api::Clock::now(&holon_api::SystemClock);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -1251,6 +1359,25 @@ enum Claim {
     UnrecordedHome,
 }
 
+/// Why the file of `Job::LostEditOfWaiting` waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Waiting {
+    /// A good `#+ID:` and another fault in its text, so its claim is known.
+    RefusedByParser,
+    /// The file had a page and was emptied.
+    Emptied,
+    ClaimedDocument,
+}
+
+/// How the `#+ID:` that does not parse ends, with its event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ParseEnd {
+    TakenIn,
+    StillRefused,
+    IdRemoved,
+    Deleted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Job {
     LostEdit,
@@ -1266,12 +1393,17 @@ enum Job {
     HashOfRename,
     DiskReadRetry,
     UndoneDeletionsSave,
+    /// A file that waits in its class, edited with its event lost.
+    LostEditOfWaiting(Waiting),
+    /// A file that takes its page by its name, beside a file whose `#+ID:`
+    /// does not parse.
+    UnsettledByParse(ParseEnd),
     /// Not in `ALL`: a read fault that outlasts the tries of the net.
     LongDiskReadFault,
 }
 
 impl Job {
-    const ALL: [Job; 16] = [
+    const ALL: [Job; 23] = [
         Job::LostEdit,
         Job::LostDeletion,
         Job::LostNewFile,
@@ -1288,11 +1420,20 @@ impl Job {
         Job::HashOfRename,
         Job::DiskReadRetry,
         Job::UndoneDeletionsSave,
+        Job::LostEditOfWaiting(Waiting::RefusedByParser),
+        Job::LostEditOfWaiting(Waiting::Emptied),
+        Job::LostEditOfWaiting(Waiting::ClaimedDocument),
+        Job::UnsettledByParse(ParseEnd::TakenIn),
+        Job::UnsettledByParse(ParseEnd::StillRefused),
+        Job::UnsettledByParse(ParseEnd::IdRemoved),
+        Job::UnsettledByParse(ParseEnd::Deleted),
     ];
 
     fn bound(self) -> Duration {
         match self {
-            Job::LostEdit | Job::LostDeletion | Job::LostNewFile => LOST_CHANGE_BOUND,
+            Job::LostEdit | Job::LostDeletion | Job::LostNewFile | Job::LostEditOfWaiting(_) => {
+                LOST_CHANGE_BOUND
+            }
             Job::LostClaimantDeletion => LOST_CLAIMANT_BOUND,
             _ => JOB_BOUND,
         }
@@ -1312,6 +1453,8 @@ impl Job {
             Job::HashOfRename => "a renamed file",
             Job::DiskReadRetry | Job::LongDiskReadFault => "a disk read that failed",
             Job::UndoneDeletionsSave => "a save of the undone deletions that failed",
+            Job::LostEditOfWaiting(_) => "an edit of a waiting file whose event was lost",
+            Job::UnsettledByParse(_) => "a file whose `#+ID:` does not parse",
         }
     }
 
@@ -1327,7 +1470,9 @@ impl Job {
     /// After a restart none of these waits. A block claim lives in memory
     /// only; the start tries the move once, and a refused try is not owed; a
     /// boot takes in the file whose claimant's stat fails. The hash of
-    /// Holon's write is due before the restart.
+    /// Holon's write is due before the restart. #1900: when the question of an
+    /// empty file is open at the stop and its page has text in Holon, the
+    /// start writes this text into the file.
     fn waits_after_a_restart(self) -> bool {
         !matches!(
             self,
@@ -1335,6 +1480,7 @@ impl Job {
                 | Job::OwedMove
                 | Job::UnsettledIdentity
                 | Job::HashOfHolonWrite
+                | Job::LostEditOfWaiting(Waiting::Emptied)
         )
     }
 }
@@ -1363,7 +1509,9 @@ struct JobFiles {
     /// Whether the row of the file Holon wrote had a hash `JOB_BOUND` after
     /// the boot, when the case counts its bound from the boot.
     stamped_in_bound: Option<bool>,
-    reads_before_fault: u64,
+    /// When the fault of the job began, and the count of its failing call
+    /// then.
+    fault: Option<(tokio::time::Instant, u64)>,
 }
 
 impl JobFiles {
@@ -1375,7 +1523,7 @@ impl JobFiles {
             waiting: None,
             premise: false,
             stamped_in_bound: None,
-            reads_before_fault: 0,
+            fault: None,
         }
     }
 
@@ -1423,9 +1571,38 @@ impl JobFiles {
         )
     }
 
+    /// A page whose `#+ID:` does not parse.
+    fn unparsed(&self) -> String {
+        page(&format!("block:{}", self.id), &self.id)
+    }
+
+    /// A page with a good `#+ID:` that the parser refuses: its priority
+    /// cookie and drawer key disagree.
+    fn refused_by_parser(&self) -> String {
+        format!(
+            "#+ID: {}\n* [#A] A headline\n:PROPERTIES:\n:ID: {}-h\n:priority: B\n:END:\n",
+            self.id, self.id
+        )
+    }
+
     /// The headline of a waiting file whose blocks have no id.
     fn headline(&self, of: &str) -> String {
         format!("{of} {}", self.id)
+    }
+}
+
+/// The call that the fault of `job` makes fail. A try ends at its first
+/// failing call, so each try makes it once.
+fn failing_call(job: Job, f: &JobFiles, root: &Path) -> Option<(Kind, PathBuf)> {
+    match job {
+        Job::RefusedWrite => Some((Kind::Write, f.a.clone())),
+        // Each try reads the waiting file, which exists only since the fault.
+        Job::UnsettledIdentity => Some((Kind::Read, f.b.clone())),
+        Job::OwedMove => Some((Kind::Write, f.titled(root, &f.moved_title()))),
+        Job::DiskReadRetry | Job::LongDiskReadFault => Some((Kind::Read, f.a.clone())),
+        // A save creates `.loro` before it writes the file in it.
+        Job::UndoneDeletionsSave => Some((Kind::Write, root.join(".loro"))),
+        _ => None,
     }
 }
 
@@ -1498,6 +1675,21 @@ impl Run {
             .any(|call| call.starts_with(&refused) && call.contains(reason))
     }
 
+    fn failing_calls(&self, job: Job, f: &JobFiles) -> u64 {
+        let (kind, path) = failing_call(job, f, &self.planted.root)
+            .unwrap_or_else(|| panic!("{job:?} has no failing call"));
+        self.fs.calls_on(kind, &path)
+    }
+
+    /// The tries of the failing call of `job` since its fault, and the time
+    /// since its fault.
+    fn since_fault(&self, job: Job, f: &JobFiles) -> (u64, Duration) {
+        let (from, before) = f
+            .fault
+            .unwrap_or_else(|| panic!("{job:?}: the fault has not begun"));
+        (self.failing_calls(job, f) - before, from.elapsed())
+    }
+
     fn undone_record(&self) -> PathBuf {
         self.planted
             .root
@@ -1524,7 +1716,13 @@ async fn before_boot(job: Job, f: &JobFiles, p: &Planted) {
         | Job::LostDeletion
         | Job::HashOfRename
         | Job::DiskReadRetry
-        | Job::LongDiskReadFault => write(f.a.clone(), page(&f.id, &format!("{}-h", f.id))).await,
+        | Job::LongDiskReadFault
+        | Job::LostEditOfWaiting(Waiting::Emptied) => {
+            write(f.a.clone(), page(&f.id, &format!("{}-h", f.id))).await
+        }
+        Job::LostEditOfWaiting(Waiting::RefusedByParser) => {
+            write(f.a.clone(), f.refused_by_parser()).await
+        }
         Job::LostNewFile => {}
         Job::HashOfHolonWrite => p.store.put_page(&f.id),
         Job::OwedMove => {
@@ -1538,7 +1736,9 @@ async fn before_boot(job: Job, f: &JobFiles, p: &Planted) {
             write(f.a.clone(), NO_ID.to_string()).await;
             p.mem.arm_write_failure(&f.a);
         }
-        Job::RefusedFile(Claim::Document) | Job::LostClaimantDeletion => {
+        Job::RefusedFile(Claim::Document)
+        | Job::LostClaimantDeletion
+        | Job::LostEditOfWaiting(Waiting::ClaimedDocument) => {
             write(f.a.clone(), page(&f.id, &format!("{}-ha", f.id))).await;
             write(f.b.clone(), page(&f.id, &format!("{}-hb", f.id))).await;
         }
@@ -1565,6 +1765,18 @@ async fn before_boot(job: Job, f: &JobFiles, p: &Planted) {
         }
         Job::UnsettledIdentity => write(f.a.clone(), page(&f.id, &format!("{}-ha", f.id))).await,
         Job::UndoneDeletionsSave => write(f.a.clone(), f.with_copy("a")).await,
+        // The files of an unrecorded home without the recipe: once the
+        // `#+ID:` ends, no rival is left.
+        Job::UnsettledByParse(_) => {
+            write(f.a.clone(), f.unparsed()).await;
+            write(
+                f.unrecorded(&p.root, "org"),
+                format!("* {}\n", f.headline("Unrecorded")),
+            )
+            .await;
+            p.store.put_page(&format!("{}-u", f.id));
+            p.store.forgets_homes.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1600,6 +1812,7 @@ async fn start(job: Job, f: &JobFiles, run: &Run) {
             let repaired = page(&f.id, &format!("{}-h", f.id));
             mem.write(&old, repaired.as_bytes()).await.unwrap();
         }
+        Job::LostEditOfWaiting(Waiting::Emptied) => mem.write(&f.a, b"").await.unwrap(),
         Job::LongDiskReadFault => {
             run.fs.fail(Kind::Read, &f.a);
             mem.write(&f.a, f.edited().as_bytes()).await.unwrap();
@@ -1621,13 +1834,19 @@ async fn start(job: Job, f: &JobFiles, run: &Run) {
 /// file in.
 fn own_block(job: Job, f: &JobFiles, waiting: &Path) -> Own {
     match job {
-        Job::RefusedFile(Claim::Document) | Job::LostClaimantDeletion | Job::UnsettledIdentity => {
+        Job::RefusedFile(Claim::Document)
+        | Job::LostClaimantDeletion
+        | Job::UnsettledIdentity
+        | Job::LostEditOfWaiting(Waiting::ClaimedDocument) => {
             let side = if waiting == f.a { "a" } else { "b" };
             Own::Id(format!("{}-h{side}", f.id))
         }
         Job::RefusedFile(Claim::BlockSlug) => Own::Id(format!("{}-b", f.id)),
         Job::RefusedFile(Claim::NamedPage) => Own::Content(f.headline("Named")),
-        Job::RefusedFile(Claim::UnrecordedHome) => Own::Content(f.headline("Unrecorded")),
+        Job::RefusedFile(Claim::UnrecordedHome) | Job::UnsettledByParse(_) => {
+            Own::Content(f.headline("Unrecorded"))
+        }
+        Job::LostEditOfWaiting(Waiting::RefusedByParser) => Own::Id(format!("{}-h", f.id)),
         _ => panic!("{job:?} has no waiting file"),
     }
 }
@@ -1720,16 +1939,46 @@ async fn in_place(job: Job, f: &mut JobFiles, run: &Run, vault: &Case) -> Result
             let b = [f.b.clone()];
             waits_refused(f, &b, "UNSETTLED DOCUMENT IDENTITY")
         }
+        Job::UnsettledByParse(_) => {
+            let org = [f.unrecorded(&run.planted.root, "org")];
+            waits_refused(f, &org, "UNSETTLED DOCUMENT IDENTITY")
+        }
+        Job::LostEditOfWaiting(Waiting::Emptied) => {
+            f.waiting = Some(f.a.clone());
+            let text = run.text(&f.a).await;
+            let page = run.has_block(&f.id);
+            let headline = run.has_block(&format!("{}-h", f.id));
+            let notice = run
+                .session
+                .disclosures
+                .calls()
+                .contains(&format!("emptied {}", f.a.display()));
+            if !(notice && text.as_deref() == Some("") && page && headline) {
+                return Err(format!(
+                    "{job:?}: the cause ({}) is not in place at the end of the cause: {} on disk {text:?}; the store has the page {}: {page}, its headline {}-h: {headline}; disclosures: {:?}",
+                    job.cause(),
+                    f.a.display(),
+                    f.id,
+                    f.id,
+                    run.session.disclosures.calls()
+                ));
+            }
+            true
+        }
+        Job::LostEditOfWaiting(Waiting::RefusedByParser) => {
+            let a = [f.a.clone()];
+            waits_refused(f, &a, Class::RefusedByParser.reason(&vault.classes))
+        }
+        Job::LostEditOfWaiting(Waiting::ClaimedDocument) => {
+            let both = [f.a.clone(), f.b.clone()];
+            waits_refused(f, &both, Class::ClaimedDocument.reason(&vault.classes))
+        }
         Job::DiskReadRetry | Job::LongDiskReadFault => {
-            !run.has_block(&format!("{}-edit", f.id))
-                && run.fs.reads_of(&f.a) > f.reads_before_fault
+            !run.has_block(&format!("{}-edit", f.id)) && run.since_fault(job, f).0 > 0
         }
         Job::UndoneDeletionsSave => {
             run.has_document(&f.b)
-                && run
-                    .fs
-                    .calls_on(Kind::Write, &run.planted.root.join(".loro"))
-                    > 0
+                && run.since_fault(job, f).0 > 0
                 && !run
                     .text(&run.undone_record())
                     .await
@@ -1795,6 +2044,33 @@ async fn end(job: Job, f: &JobFiles, run: &Run) {
         Job::HashOfRename => mem.rename(&f.a, &f.b).await.unwrap(),
         Job::DiskReadRetry | Job::LongDiskReadFault => run.fs.heal(Kind::Read, &f.a),
         Job::UndoneDeletionsSave => run.fs.heal(Kind::Write, &run.planted.root.join(".loro")),
+        Job::LostEditOfWaiting(waiting) => {
+            // The claimed file takes an id of its own; the claimant keeps its.
+            let id = match waiting {
+                Waiting::ClaimedDocument => format!("{}-own", f.id),
+                Waiting::RefusedByParser | Waiting::Emptied => f.id.clone(),
+            };
+            let waiting = f.waiting.as_ref().expect("the waiting file is known");
+            mem.lose_next_change(waiting);
+            let text = page(&id, &format!("{}-lost", f.id));
+            mem.write(waiting, text.as_bytes()).await.unwrap();
+        }
+        Job::UnsettledByParse(ParseEnd::TakenIn) => {
+            let parsed = page(&f.id, &format!("{}-h", f.id));
+            mem.write(&f.a, parsed.as_bytes()).await.unwrap();
+        }
+        Job::UnsettledByParse(ParseEnd::StillRefused) => {
+            mem.write(&f.a, f.refused_by_parser().as_bytes())
+                .await
+                .unwrap();
+        }
+        Job::UnsettledByParse(ParseEnd::IdRemoved) => {
+            let unparsed = f.unparsed();
+            let (id_line, rest) = unparsed.split_once('\n').unwrap();
+            assert!(id_line.starts_with("#+ID:"), "{unparsed:?}");
+            mem.write(&f.a, rest.as_bytes()).await.unwrap();
+        }
+        Job::UnsettledByParse(ParseEnd::Deleted) => mem.remove(&f.a).await.unwrap(),
     }
 }
 
@@ -1845,7 +2121,14 @@ async fn open(job: Job, f: &JobFiles, run: &Run) -> Option<String> {
                 ),
             )
         }
-        Job::RefusedFile(_) | Job::LostClaimantDeletion | Job::UnsettledIdentity => (
+        Job::LostEditOfWaiting(_) => (
+            run.has_block(&format!("{}-lost", f.id)),
+            format!("the store has no block {}-lost", f.id),
+        ),
+        Job::RefusedFile(_)
+        | Job::LostClaimantDeletion
+        | Job::UnsettledIdentity
+        | Job::UnsettledByParse(_) => (
             run.holds(&own_block(job, f, &waiting())),
             format!(
                 "the store holds nothing of {} that waited",
@@ -1926,8 +2209,15 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
         }
     }
     for (job, f) in &mut files {
-        f.reads_before_fault = run.fs.reads_of(&f.a);
         start(*job, f, &run).await;
+        f.fault = match job {
+            // Armed before the boot, when the counting began.
+            Job::RefusedWrite => Some((cause_from, 0)),
+            _ if failing_call(*job, f, &run.planted.root).is_some() => {
+                Some((tokio::time::Instant::now(), run.failing_calls(*job, f)))
+            }
+            _ => None,
+        };
     }
     tokio::time::sleep_until(started + JOB_BOUND).await;
     for (job, f) in &mut files {
@@ -1945,7 +2235,7 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
     tokio::time::sleep_until(started + WINDOW_START - SHORT_FAULT).await;
     for (job, f) in &mut files {
         if *job == Job::DiskReadRetry {
-            f.reads_before_fault = run.fs.reads_of(&f.a);
+            f.fault = Some((tokio::time::Instant::now(), run.failing_calls(*job, f)));
             run.fs.fail(Kind::Read, &f.a);
             run.planted
                 .mem
@@ -1965,23 +2255,18 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
         }
     }
     let ended = tokio::time::Instant::now();
-    let tries = |job: Job, f: &JobFiles| match job {
-        Job::RefusedWrite => Some(run.fs.calls_on(Kind::Write, &f.a)),
-        // Each try reads the waiting file, which exists only since the fault.
-        Job::UnsettledIdentity => Some(run.fs.reads_of(&f.b)),
-        _ => None,
-    };
     let mut over_tried = Vec::new();
-    for (job, f) in &files {
-        if let Some(tries) = tries(*job, f) {
-            let allowed = (ended - cause_from).as_secs() / POLL_PERIOD.as_secs() + 2;
-            if tries > allowed {
-                over_tried.push(format!(
-                    "{job:?}: {tries} tries of the failing call in {:?} while {}; at most one per {POLL_PERIOD:?} plus 2 = {allowed}",
-                    ended - cause_from,
-                    job.cause()
-                ));
-            }
+    // The short read fault ends within the three tries of the net.
+    for (job, f) in files.iter().filter(|(job, f)| {
+        *job != Job::DiskReadRetry && failing_call(*job, f, &run.planted.root).is_some()
+    }) {
+        let (tries, since) = run.since_fault(*job, f);
+        let allowed = since.as_secs() / POLL_PERIOD.as_secs() + 2;
+        if tries > allowed {
+            over_tried.push(format!(
+                "{job:?}: {tries} tries of the failing call in {since:?} while {}; at most one per {POLL_PERIOD:?} plus 2 = {allowed}",
+                job.cause()
+            ));
         }
     }
     for (job, f) in &files {
@@ -2101,9 +2386,13 @@ fn job_alone(job: Job, restart: bool) -> JobCase {
 /// Each event of another job drives the net, so the three tries of a short
 /// read fault pass before the fault heals. A failed save of the undone
 /// deletions fails the ingest of the file that changed, which is then skipped
-/// until its content changes again.
+/// until its content changes again. A file whose `#+ID:` does not parse makes
+/// each file wait that takes its page by its name alone.
 fn drawn_beside_others(job: Job) -> bool {
-    !matches!(job, Job::DiskReadRetry | Job::UndoneDeletionsSave)
+    !matches!(
+        job,
+        Job::DiskReadRetry | Job::UndoneDeletionsSave | Job::UnsettledByParse(_)
+    )
 }
 
 fn mixed_pairs() -> Vec<(Job, bool)> {
@@ -2165,12 +2454,10 @@ fn each_job_alone_is_done_after_its_cause_ends() {
             Err(e) => not_in_place.push(format!("restart {restart}: {e}")),
         }
     }
-    assert!(
-        lost.is_empty() && not_in_place.is_empty(),
-        "LOST JOBS:\n{}\nCAUSE NOT IN PLACE (no job to lose):\n{}",
-        lost.join("\n"),
-        not_in_place.join("\n")
-    );
+    assert_no_lines(vec![
+        ("LOST JOBS", lost),
+        ("CAUSE NOT IN PLACE (no job to lose)", not_in_place),
+    ]);
 }
 
 /// A read that fails past the tries of the net is read again once the fault
@@ -2186,7 +2473,7 @@ fn a_long_read_fault_is_read_again_after_it_heals() {
             },
         )
         .collect();
-    assert!(lost.is_empty(), "LOST JOBS:\n{}", lost.join("\n"));
+    assert_no_lines(vec![("LOST JOBS", lost)]);
 }
 
 /// A file whose save fails holds nothing but its own job.
@@ -2200,7 +2487,7 @@ fn a_broken_file_does_not_hold_the_hashes_of_the_others() {
         Ok(outcome) => outcome.lost,
         Err(e) => vec![e],
     };
-    assert!(lost.is_empty(), "LOST JOBS:\n{}", lost.join("\n"));
+    assert_no_lines(vec![("LOST JOBS", lost)]);
 }
 
 /// A move that the start tries once and the disk refuses is still owed.
@@ -2210,21 +2497,27 @@ fn a_page_move_the_start_could_not_make_is_tried_again() {
         Ok(outcome) => outcome.lost,
         Err(e) => vec![e],
     };
-    assert!(lost.is_empty(), "LOST JOBS:\n{}", lost.join("\n"));
+    assert_no_lines(vec![("LOST JOBS", lost)]);
 }
 
 /// A call that keeps failing is tried at the rate of the poll, not of a
 /// backoff.
 #[test]
 fn a_failing_call_is_tried_at_most_once_per_poll() {
-    let faults: Vec<String> = [Job::RefusedWrite, Job::UnsettledIdentity]
-        .into_iter()
-        .flat_map(|job| match jobs_paused(&job_alone(job, false)) {
-            Ok(outcome) => outcome.over_tried,
-            Err(e) => vec![e],
-        })
-        .collect();
-    assert!(faults.is_empty(), "TRIES:\n{}", faults.join("\n"));
+    let faults: Vec<String> = [
+        Job::RefusedWrite,
+        Job::UnsettledIdentity,
+        Job::OwedMove,
+        Job::LongDiskReadFault,
+        Job::UndoneDeletionsSave,
+    ]
+    .into_iter()
+    .flat_map(|job| match jobs_paused(&job_alone(job, false)) {
+        Ok(outcome) => outcome.over_tried,
+        Err(e) => vec![e],
+    })
+    .collect();
+    assert_no_lines(vec![("TRIES", faults)]);
 }
 
 #[test]
