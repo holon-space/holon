@@ -436,10 +436,17 @@ fn engine_rule_violation(cte: &FoundCte) -> Option<String> {
 
 /// CTEs only a plain query reads, never a matview: the engine runs a bare
 /// `UNION` there, and its de-duplication is what stops a parent cycle.
-const PLAIN_QUERY_CTES: &[(&str, &str)] = &[(
-    "crates/holon/src/core/sql_operation_provider.rs",
-    "descendants",
-)];
+const PLAIN_QUERY_CTES: &[(&str, &str)] = &[
+    (
+        "crates/holon/src/core/sql_operation_provider.rs",
+        "descendants",
+    ),
+    (
+        "crates/holon-file-sync-ports/src/sql_store/reads.rs",
+        "down",
+    ),
+    ("crates/holon-file-sync-ports/src/sql_store/reads.rs", "up"),
+];
 
 #[test]
 fn every_production_recursive_cte_uses_union_all_and_a_seed_with_a_from() {

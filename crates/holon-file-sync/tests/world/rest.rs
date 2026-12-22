@@ -1,0 +1,1702 @@
+//! The rest of a case: the world settles, and the oracle checks O1-O4, O6,
+//! O7 and that an edit of one side arrives.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use holon_api::Block;
+use holon_api::EntityUri;
+use holon_api::Value;
+use holon_file_sync::notice::About;
+use holon_file_sync::notice::Notice;
+use holon_file_sync::notice::What;
+use holon_file_sync::record::Base;
+use holon_file_sync::record::Overruled;
+use holon_file_sync::store_port::Place;
+use holon_file_sync::store_port::StoredBlock;
+use holon_file_sync::types::FileKey;
+use holon_file_sync::types::PageId;
+
+use super::calls::Kind;
+use super::case::BUFFERS;
+use super::case::Case;
+use super::case::Expect;
+use super::case::FILE;
+use super::case::NO_BASE;
+use super::case::OLD_MARK;
+use super::case::SAVE_UNDER_WRITE;
+use super::case::bare_is_checked;
+use super::case::page_id;
+use super::driver::names_page;
+use super::editors::page_lines;
+use super::format::CATEGORY;
+use super::format::OutlineLine;
+use super::format::SHOWN;
+use super::format::STATE;
+use super::format::category_of;
+use super::format::marks_of;
+use super::format::read_outline;
+use super::format::shown_part;
+use super::oracle::Line;
+use super::oracle::Why;
+use super::oracle::block_words;
+use super::oracle::check_agree;
+use super::oracle::check_hidden_kept;
+use super::oracle::copied_words;
+use super::oracle::hidden_values;
+use super::oracle::hidden_with_its_line;
+use super::oracle::store_full;
+use super::oracle::store_full_without;
+use super::oracle::store_lines;
+use super::oracle::store_word_list;
+use super::oracle::store_words;
+use super::oracle::words_in;
+use super::quality::Quality;
+use super::sides::Rows;
+use super::sides::Sides;
+use super::unknown_end::PASTED_ABOVE_UNKNOWN;
+
+/// Without a fault both sides agree after this time.
+const REST_IN: Duration = Duration::from_secs(15);
+/// The time to the next listing for a page without a file whose first write
+/// could not be made.
+const HOMELESS_TRY: Duration = Duration::from_secs(60);
+/// The wait before the next try of a call that failed.
+const RETRY: Duration = Duration::from_secs(5);
+/// After this time without a change the files that came off are gone, and a
+/// slow listing has run.
+const SLOTS_END: Duration = Duration::from_secs(11 * 60);
+
+/// The one line `line` without an id in the file `text` has another parent in
+/// `store`, or another nearest line before it that both sides have.
+fn has_another_place(text: &str, store: &[StoredBlock], line: &str) -> bool {
+    let Ok(outline) = read_outline(text) else {
+        return false;
+    };
+    let page = page_id();
+    // A line without an id is the one of the store with its text.
+    let same = |l: &OutlineLine| match &l.id {
+        Some(id) => Some(EntityUri::block(id)),
+        None => {
+            let mut found = store
+                .iter()
+                .filter(|s| super::format::shown_text(&s.block) == l.text);
+            found
+                .next()
+                .filter(|_| found.next().is_none())
+                .map(|s| s.block.id.clone())
+        }
+    };
+    let ids: Vec<_> = outline.lines.iter().map(same).collect();
+    let mut here = outline.lines.iter().enumerate();
+    let Some((at, there)) = here
+        .find(|(_, l)| l.id.is_none() && l.text == line)
+        .and_then(|(i, _)| {
+            Some((
+                i,
+                store
+                    .iter()
+                    .position(|s| Some(&s.block.id) == ids[i].as_ref())?,
+            ))
+        })
+    else {
+        return false;
+    };
+    let depth = outline.lines[at].depth;
+    let above = (0..at).rev().find(|&i| outline.lines[i].depth < depth);
+    let parent = above.map_or(Some(page), |i| ids[i].clone());
+    let in_store = |id: &EntityUri| store.iter().any(|s| s.block.id == *id);
+    let before = (above.map_or(0, |i| i + 1)..at)
+        .rev()
+        .filter(|&i| outline.lines[i].depth == depth)
+        .find_map(|i| ids[i].clone().filter(in_store));
+    let place = &store[there].place;
+    let before_there = store[..there]
+        .iter()
+        .rev()
+        .find(|s| s.place.parent == place.parent && ids.contains(&Some(s.block.id.clone())))
+        .map(|s| s.block.id.clone());
+    parent.as_ref() != Some(&place.parent) || before != before_there
+}
+
+/// The lines without an id in the file `text` that have another place in
+/// `store`, and that Holon moved (`moved`) or gave a value that the file does
+/// not show.
+fn lines_not_matched(
+    text: &str,
+    store: &[StoredBlock],
+    moved: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let lines = read_outline(text).map(|o| o.lines).unwrap_or_default();
+    let other_value = |line: &OutlineLine| {
+        let mut same = (store.iter().map(|s| &s.block))
+            .filter(|block| super::format::shown_text(block) == line.text);
+        same.any(|block| {
+            let value = block.properties.get(SHOWN).and_then(shown_part);
+            value.is_some() && value != line.shown
+        })
+    };
+    lines
+        .into_iter()
+        .filter(|l| l.id.is_none() && (moved.contains(&l.text) || other_value(l)))
+        .map(|l| l.text)
+        .filter(|line| has_another_place(text, store, line))
+        .collect()
+}
+
+pub const CHANGED_TWICE: &str =
+    "a line without an id that a program changed stands beside its old text";
+
+/// The texts of the store that the file `text` lacks, by id and by text, when
+/// the file has a line without an id whose text the store lacks: a program
+/// changed that line, and without a base nothing pairs the two.
+fn lines_changed_without_id(text: &str, store: &[StoredBlock]) -> BTreeSet<String> {
+    let lines = read_outline(text).map(|o| o.lines).unwrap_or_default();
+    let texts: Vec<String> = store
+        .iter()
+        .map(|s| super::format::shown_text(&s.block))
+        .collect();
+    if !lines
+        .iter()
+        .any(|l| l.id.is_none() && !texts.contains(&l.text))
+    {
+        return BTreeSet::new();
+    }
+    let in_file = |s: &StoredBlock, text: &String| {
+        let id = s.block.id.id();
+        lines
+            .iter()
+            .any(|l| l.id.as_deref() == Some(id) || &l.text == text)
+    };
+    store
+        .iter()
+        .zip(texts.iter())
+        .filter(|(s, text)| !in_file(s, text))
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+/// The changed line has an id or not, its text is changed or not, and the
+/// store line has an id that the file has or not; the excuse then permits one
+/// more copy of the old words, and a third copy stays red.
+#[test]
+fn a_changed_line_without_an_id_excuses_one_copy_of_its_old_text() {
+    let block = |id: &str, text: &str, after: Option<&str>| StoredBlock {
+        block: Block::new_text(EntityUri::block(id), page_id(), text),
+        place: Place {
+            parent: page_id(),
+            after: after.map(EntityUri::block),
+        },
+    };
+    let store = vec![block("l1", "w1", None), block("l3", "w3", Some("l1"))];
+    for form in 0..8 {
+        let [named, changed, has_l3] = [1, 2, 4].map(|bit| form & bit != 0);
+        let line = match (changed, named, has_l3) {
+            (false, _, true) => "w3 <<l3>>".to_string(),
+            (false, false, false) => "w3".to_string(),
+            (false, true, false) => "w3 <<l9>>".to_string(),
+            (true, false, _) => "w3 w4".to_string(),
+            (true, true, _) => "w3 w4 <<l9>>".to_string(),
+        };
+        let other = if has_l3 && changed {
+            "- w5 <<l3>>\n"
+        } else {
+            ""
+        };
+        let text = format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n- {line}\n{other}");
+        let want = changed && !named && !has_l3;
+        let want = BTreeSet::from_iter(want.then(|| "w3".to_string()));
+        assert_eq!(
+            lines_changed_without_id(&text, &store),
+            want,
+            "form {form}: {text}"
+        );
+    }
+    let mut ledger = super::oracle::Ledger::default();
+    ledger.copies.insert("w3".into(), 1);
+    let words = |n: usize| vec!["w3".to_string(); n];
+    assert!(ledger.check_copies("file", &words(2), "").is_ok());
+    assert!(ledger.check_copies("file", &words(3), "").is_err());
+}
+
+#[test]
+fn a_line_is_not_matched_only_at_another_place_with_its_move_or_a_value() {
+    let block = |id: &str, text: &str, after: Option<&str>| StoredBlock {
+        block: Block::new_text(EntityUri::block(id), page_id(), text),
+        place: Place {
+            parent: page_id(),
+            after: after.map(EntityUri::block),
+        },
+    };
+    for form in 0..16 {
+        let [named, first, moved, shown] = [1, 2, 4, 8].map(|bit| form & bit != 0);
+        for value in [
+            None,
+            Some(Value::String("w5".into())),
+            Some(Value::String("w6".into())),
+            Some(Value::Integer(7)),
+        ] {
+            let line = match (named, shown) {
+                (false, false) => "- w3",
+                (false, true) => "- w3 :p=w5:",
+                (true, false) => "- w3 <<l3>>",
+                (true, true) => "- w3 :p=w5: <<l3>>",
+            };
+            let text = format!("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n{line}\n");
+            let mut store = match first {
+                true => vec![block("l3", "w3", None), block("l1", "w1", Some("l3"))],
+                false => vec![block("l1", "w1", None), block("l3", "w3", Some("l1"))],
+            };
+            let l3 = store.iter_mut().find(|s| s.block.content == "w3").unwrap();
+            if let Some(value) = &value {
+                l3.block.properties.insert(SHOWN.into(), value.clone());
+            }
+            let moved = BTreeSet::from_iter(moved.then(|| "w3".to_string()));
+            let other = match &value {
+                Some(Value::String(v)) => !shown || v != "w5",
+                _ => false,
+            };
+            let want = !named && first && (!moved.is_empty() || other);
+            let want = BTreeSet::from_iter(want.then(|| "w3".to_string()));
+            let lines = lines_not_matched(&text, &store, &moved);
+            assert_eq!(lines, want, "form {form}, value {value:?}");
+        }
+    }
+}
+
+/// Excuses for the last of two saves, and for a value beside an old buffer.
+pub const UNDONE_WORD: &str = "a typed word stands over a word that its program took back";
+pub const IN_A_NEW_LINE: &str = "a word of a line without its id stands in a new line";
+pub const BESIDE_REFUSED: &str =
+    "the later slot text is in a copy, the page of Holon has a refused text";
+pub const ANSWERS_WAIT: &str = "a rest has one job more for each answer that waits";
+pub const TYPED_WORD_LAST: &str =
+    "the last typed word stands, not the word that another program saved again later";
+pub const SAVED_AGAIN_OVER_IN_STEP: &str =
+    "a word that was saved again went from the page before, under a program that never read it";
+pub const SYNCED_WORD_LOST: &str = "the last save of the page has the word of the last sync, an earlier slot word stands, and the last one is nowhere";
+pub const WORD_SAVED_AGAIN: &str =
+    "a word that its program saved again without a change stands, not the last typed one";
+/// Limit #2082.
+pub const BARE_OVER: &str =
+    "a word of a line without an id goes from the page under a program that never read it (#2082)";
+pub const NO_TITLE_LINE: &str =
+    "a program takes the title line away, the page has no title of its own";
+/// Holon changed the typed text after the store had it.
+pub const TYPED_THEN_HOLON: &str =
+    "a line typed over in a slot, brought back in Holon; Holon edits after the typing arrived";
+pub const OLDER_VALUE: &str = "a line keeps the shown value of an older store";
+
+pub const NOTED_THEN_DELETED: &str =
+    "O4 excused: Holon deletes a line after the note about its new line";
+pub const NOTED_BEFORE: &str =
+    "O4 excused: a saved note about an older store is there again after a crash";
+pub const ANOTHER_BEFORE: &str =
+    "O4 excused: Holon moves a line, and the file has another line before it";
+
+/// Both texts have the line, and the line before it under the same parent is
+/// not the same one.
+fn another_line_before(old: &str, new: &str, id: &EntityUri) -> bool {
+    let before = |text: &str| {
+        let lines = read_outline(text).ok()?.lines;
+        let at = lines
+            .iter()
+            .position(|l| l.id.as_deref() == Some(id.id()))?;
+        let mut beside = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|l| l.depth >= lines[at].depth);
+        Some(
+            beside
+                .find(|l| l.depth == lines[at].depth)
+                .map(|l| l.id.clone()),
+        )
+    };
+    matches!((before(old), before(new)), (Some(old), Some(new)) if old != new)
+}
+
+#[test]
+fn only_another_line_before_excuses_a_note_about_the_place() {
+    let text = |lines: &str| format!("#+ID: p1\n#+TITLE: page\n{lines}- w3 <<l3>>\n");
+    let old = text("- w1 <<l1>>\n  - w2 <<l2>>\n");
+    let l3 = EntityUri::block("l3");
+    let excused = |lines: &str| another_line_before(&old, &text(lines), &l3);
+    assert!(excused("- w2 <<l2>>\n"));
+    assert!(excused(""));
+    // The same line before it: changed, or without the line under it.
+    assert!(!excused("- w9 <<l1>>\n  - w2 <<l2>>\n"));
+    assert!(!excused("- w1 <<l1>>\n"));
+    assert!(!another_line_before(&old, "#+ID: p1\n#+TITLE: page\n", &l3));
+}
+
+/// The line in the store is the saved one, or it has beside it only the shown
+/// value `older` of the older store.
+fn is_older_value(saved: &Line, now: &Line, older: Option<&String>) -> bool {
+    saved == now
+        || (saved.0, &saved.1) == (now.0, &now.1)
+            && saved.2.is_none()
+            && now.2.is_some()
+            && now.2.as_ref() == older
+}
+
+/// Without the lines that the saved base has.
+fn not_in_base<T>(older: &mut BTreeMap<EntityUri, T>, base: &Rows) {
+    older.retain(|id, _| !base.has(id));
+}
+
+#[test]
+fn a_line_of_an_older_store_is_open_until_the_saved_base_has_it() {
+    let base = Rows::of_text("#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n", &page_id()).unwrap();
+    let ids = |older: &BTreeMap<EntityUri, ()>| older.keys().cloned().collect::<Vec<_>>();
+    let (l1, l3) = (EntityUri::block("l1"), EntityUri::block("l3"));
+    let mut older = BTreeMap::from([(l1.clone(), ()), (l3.clone(), ())]);
+    not_in_base(&mut older, &Rows::default());
+    assert_eq!(ids(&older), [l1, l3.clone()]);
+    not_in_base(&mut older, &base);
+    assert_eq!(ids(&older), [l3]);
+}
+
+#[test]
+fn only_a_value_that_the_older_store_had_may_stay() {
+    let line = |text: &str, value: Option<&str>| (0, text.to_string(), value.map(str::to_string));
+    let saved = line("w1", None);
+    let w4 = "w4".to_string();
+    assert!(is_older_value(&saved, &line("w1", Some("w4")), Some(&w4)));
+    // The older store had no value, or another one.
+    assert!(!is_older_value(&saved, &line("w1", Some("w4")), None));
+    assert!(!is_older_value(&saved, &line("w1", Some("w5")), Some(&w4)));
+    // The text differs too, or the file has a value.
+    assert!(!is_older_value(&saved, &line("w2", Some("w4")), Some(&w4)));
+    assert!(!is_older_value(
+        &line("w1", Some("w5")),
+        &line("w1", Some("w4")),
+        Some(&w4)
+    ));
+}
+
+impl Case<'_> {
+    /// The store differs from the saved text only in shown values that the
+    /// file lacks and that the older store had at its start, and in
+    /// the lines `without`.
+    fn older_value_stays(&self, saved: &[Line], without: &BTreeSet<EntityUri>) -> bool {
+        let mut lines = page_lines(&self.world.store, &page_id());
+        lines.retain(|l| !without.contains(&l.block.id));
+        let now = store_full_without(&self.world.store, &page_id(), without);
+        saved.len() == now.len()
+            && lines
+                .iter()
+                .zip(saved.iter().zip(&now))
+                .all(|(line, (saved, (now, _)))| {
+                    let older = self.older_values.get(&line.block.id);
+                    is_older_value(saved, now, older.and_then(|(_, value)| value.as_ref()))
+                })
+    }
+
+    /// The clock goes on after a rest: the slots go, and nothing else changes.
+    pub fn slots_end(&mut self) -> Result<(), String> {
+        let disk = &self.world.disk;
+        let hung: Vec<Rows> = disk
+            .hung_looks
+            .iter()
+            .filter_map(|slot| Rows::of_text(disk.text(slot)?, &page_id()))
+            .collect();
+        // A look that hangs holds its own slot back.
+        self.world.end_hung();
+        self.settle()?;
+        let mut before = (self.file_text(), store_full(&self.world.store, &page_id()));
+        if self.world.counts.get("LookAtSlot Hang") + self.world.counts.get("LookAtSlot Late") > 0 {
+            let rows = |case: &Self| {
+                let file = Rows::of_text(&case.file_text(), &page_id());
+                [file, Some(Rows::of_store(&case.world.store, &page_id()))]
+            };
+            let rows_before = rows(self);
+            // The time of a slot starts again after a look that hung.
+            self.world.pass(SLOTS_END);
+            let now = (self.file_text(), store_full(&self.world.store, &page_id()));
+            let only_hung = rows_before.iter().zip(rows(self)).all(|pair| match pair {
+                (Some(old), Some(new)) => only_slot_lines(old, &new, &hung),
+                _ => false,
+            });
+            if now != before && only_hung {
+                self.world.counts.add(HUNG_SLOT_TAKEN_LATE);
+                before = now;
+            }
+        }
+        self.world.count_jobs_from_here();
+        let count =
+            |case: &Self| ["List None", "Follow None"].map(|what| case.world.counts.get(what));
+        let [lists, follows] = count(self);
+        self.world.pass(SLOTS_END);
+        let now = count(self);
+        if self.world.jobs > 0 || now[0] > lists + 4 || now[1] > follows {
+            return Err(format!(
+                "work after the rest with nobody typing: {} jobs, {} listings, {} follows\n",
+                self.world.jobs,
+                now[0] - lists,
+                now[1] - follows
+            ));
+        }
+        self.settle()?;
+        let after = (self.file_text(), store_full(&self.world.store, &page_id()));
+        if before != after {
+            return Err(format!(
+                "a change after the rest with nobody typing\nbefore {before:?}\nafter  {after:?}"
+            ));
+        }
+        // Nothing may remove a file of the slot folder that no row names.
+        let mut slots = self.world.disk.slots();
+        slots.retain(|slot| !self.world.records.lost_slot_rows.contains(slot));
+        if !slots.is_empty() {
+            return Err(format!("files that came off stay for ever: {slots:?}"));
+        }
+        Ok(())
+    }
+
+    /// A line without an id, in a file without a base, that the first take-in
+    /// did not match after a move in Holon: it can stand two times from then on
+    ///.
+    fn moved_lines_twice(&mut self, file: &str) {
+        if self.no_base_yet == Some(NO_BASE) {
+            let early = self.world.early.iter();
+            let changed: BTreeSet<String> = early
+                .flat_map(|(text, store)| lines_changed_without_id(text, store))
+                .collect();
+            for line in changed {
+                for word in words_in(&line).intersection(&words_in(file)) {
+                    let copies = self.ledger.copies.entry(word.clone()).or_default();
+                    *copies = (*copies).max(1);
+                }
+                self.world.counts.add(CHANGED_TWICE);
+            }
+        }
+        if self.moved_early.is_empty() {
+            return;
+        }
+        let mut times: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, text, _) in store_lines(&self.world.store, &page_id()) {
+            *times.entry(text).or_default() += 1;
+        }
+        let early = self.world.early.iter();
+        let lines: BTreeSet<String> = early
+            .flat_map(|(text, store)| lines_not_matched(text, store, &self.moved_early))
+            .collect();
+        for line in lines.iter().filter(|line| times.get(*line) == Some(&2)) {
+            for word in words_in(line).intersection(&words_in(file)) {
+                *self.ledger.copies.entry(word.clone()).or_default() += 1;
+            }
+            self.world
+                .counts
+                .add("a moved line without an id stands two times");
+        }
+    }
+
+    /// The store has `expect`, and beside it once each old text of a line
+    /// without an id that a program changed before the first take-in.
+    fn old_line_beside(&self, expect: &[Line], now: &[Line]) -> bool {
+        if self.no_base_yet != Some(NO_BASE) {
+            return false;
+        }
+        let early = self.world.early.iter();
+        let changed: BTreeSet<String> = early
+            .flat_map(|(text, store)| lines_changed_without_id(text, store))
+            .collect();
+        let mut now = now.to_vec();
+        for text in &changed {
+            if let Some(at) = now.iter().rposition(|(_, t, _)| t == text) {
+                now.remove(at);
+            }
+        }
+        now == expect
+    }
+
+    /// A person typed over a line in a file that came off; then Holon deleted
+    /// the line and brought the same text back before the core took that file
+    /// in: the typing stands.
+    fn typed_over_in_slot(&mut self) -> Result<(), String> {
+        let now = Rows::of_store(&self.world.store, &page_id());
+        let judged = self.faults == 0 && !self.restarted && self.sides.not_judged.is_none();
+        let in_slot = std::mem::take(&mut self.overs.slot)
+            .into_iter()
+            .map(|over| (over, true));
+        let in_page = std::mem::take(&mut self.overs.page)
+            .into_iter()
+            .map(|over| (over, false));
+        for ((id, over), slot) in in_slot.chain(in_page) {
+            let judged = judged && (slot || !self.late_in_slot);
+            if !over.back || !now.has(&id) {
+                continue;
+            }
+            if now.text_of(&id) == over.typed || over.arrived {
+                let gone = words_in(&over.old)
+                    .difference(&words_in(&over.typed))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !slot {
+                    self.ledger.excuse(gone, Why::Removed);
+                }
+                self.world.counts.add(match slot {
+                    _ if over.arrived => TYPED_THEN_HOLON,
+                    true => "a line typed over in a slot, deleted and brought back in Holon",
+                    false => "a line typed over in the page, deleted and brought back in Holon",
+                });
+            } else if judged {
+                return Err(format!(
+                    "{id} was typed over in the page or in a file that came off, at rest it is {:?}: {over:?}",
+                    now.text_of(&id)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Known limit: the core cannot see that the page got the old text of a
+    /// slot back after the save into this slot, so the text of the slot stands.
+    fn old_text_of_a_slot_back(&mut self) {
+        // Without the row of the slot the store stands whole.
+        if self.world.records.slot_row_lost {
+            return;
+        }
+        let now = Rows::of_store(&self.world.store, &page_id());
+        let there = store_words(&self.world.store, &page_id());
+        for (id, saved) in &self.overs.old_back {
+            if !saved.back
+                || saved.typed == saved.old
+                || !now.has(id)
+                || now.text_of(id) != saved.typed
+            {
+                continue;
+            }
+            let gone: Vec<_> = words_in(&saved.old).difference(&there).cloned().collect();
+            if !gone.is_empty() {
+                self.world.counts.add("the old text of a slot comes back in the page, the older save in the slot stands");
+                self.ledger.excuse(gone, Why::OldTextBack);
+            }
+        }
+    }
+
+    /// The user deletes a line that Holon changed, and the same save brings its
+    /// words back in another line: the notice of the line that was put back
+    /// tells of the two.
+    fn put_back_twice(&mut self, notices: &[Notice]) {
+        let lines: Vec<(EntityUri, Vec<String>)> = page_lines(&self.world.store, &page_id())
+            .into_iter()
+            .map(|l| (l.block.id.clone(), block_words(&l.block)))
+            .collect();
+        for n in notices.iter().filter(|n| !self.notices_at_rest.contains(n)) {
+            let (What::PutBack, About::Line(line)) = (&n.what, &n.about) else {
+                continue;
+            };
+            let Some((_, words)) = lines.iter().find(|(id, _)| id == line) else {
+                continue;
+            };
+            for word in words {
+                let holds = |l: &&(EntityUri, Vec<String>)| l.1.contains(word);
+                let copies = self.ledger.copies.entry(word.clone()).or_default();
+                if *copies == 0 && lines.iter().filter(holds).count() == 2 {
+                    *copies = 1;
+                    self.world
+                        .counts
+                        .add("a line that was put back stands beside its copy");
+                }
+            }
+        }
+    }
+
+    /// The lines that the file deleted against another value of an older store,
+    /// with the deleted lines above them.
+    pub fn older_put_back(&self) -> BTreeSet<EntityUri> {
+        let now = Rows::of_store(&self.world.store, &page_id());
+        let gone = &self.sides.file.gone;
+        let edits = self.older_edits.iter().filter(|id| gone.contains(id));
+        edits
+            .flat_map(|id| now.up_from(id))
+            .filter(|id| gone.contains(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Without the lines of `back` the page is as the file, and each edit of
+    /// the older store that came back is told.
+    fn only_put_back(
+        &self,
+        back: &BTreeSet<EntityUri>,
+        expect: &[Line],
+        notices: &[Notice],
+    ) -> bool {
+        let rest = store_full_without(&self.world.store, &page_id(), back);
+        self.put_back_told(back, notices) && rest.iter().map(|(line, _)| line).eq(expect)
+    }
+
+    fn put_back_told(&self, back: &BTreeSet<EntityUri>, notices: &[Notice]) -> bool {
+        let told = |id: &EntityUri| {
+            notices
+                .iter()
+                .any(|n| n.what == What::PutBack && n.about == About::Line(id.clone()))
+        };
+        !back.is_empty()
+            && back
+                .iter()
+                .filter(|id| self.older_edits.contains(id))
+                .all(told)
+    }
+
+    pub fn settle(&mut self) -> Result<(), String> {
+        for buffer in 0..BUFFERS {
+            self.finish(buffer);
+        }
+        if self.world.store.damage.is_some() {
+            self.world.set_damage(None);
+        }
+        let disk = &mut self.world.disk;
+        (disk.folder_gone, disk.second_name) = (false, false);
+        self.world.back_unlisted = false;
+        let disk = &mut self.world.disk;
+        (disk.not_still, disk.part_unreadable, disk.page_unreadable) = (false, false, false);
+        while !self.world.settle() {
+            // An even call ends late, an odd one hangs until the process ends.
+            if self.world.hung[0].0 % 2 == 0 {
+                self.world.end_hung();
+            } else {
+                self.world.counts.add("restart because a call hangs");
+                self.crash(0);
+            }
+        }
+        let notices = self.world.core.as_ref().unwrap().notices();
+        if notices.iter().any(|n| n.what == What::VaultNotThere) {
+            return Err("the vault is there, and at rest a notice says that it is not".into());
+        }
+        if let Some(v) = self.world.violations.first() {
+            return Err(v.clone());
+        }
+        // The org tests have their own check of marks and keywords.
+        for line in page_lines(&self.world.store, &page_id())
+            .iter()
+            .filter(|_| !super::format::is_org())
+        {
+            let block = &line.block;
+            if block.marks != marks_of(&block.content) {
+                return Err(format!(
+                    "the text and the marks of {} come from two sides: {block:?}",
+                    block.id
+                ));
+            }
+            let value = |key| block.properties.get(key).cloned();
+            let category = match value(STATE) {
+                Some(Value::String(state)) => Some(Value::String(category_of(&state).into())),
+                _ => None,
+            };
+            if value(CATEGORY) != category {
+                return Err(format!(
+                    "the keyword and the category of {} come from two sides: {block:?}",
+                    block.id
+                ));
+            }
+        }
+        if self.world.max_stale_run > 3 {
+            return Err(format!(
+                "{} Stale ends of apply in a row: after three the change is decided under the lock",
+                self.world.max_stale_run
+            ));
+        }
+        Ok(())
+    }
+
+    fn true_notice(&self, n: &Notice, now: &Rows, sides: &Sides, page: &PageId) -> bool {
+        let copy = match &n.what {
+            What::KeptCopy { at } => self.world.disk.text(at.as_str()),
+            _ => None,
+        };
+        let deleted = (&self.world.holon_deleted, &self.file_deleted);
+        let in_store = super::oracle::store_words(&self.world.store, page);
+        notice_is_true(n, now, copy, &in_store, deleted, sides, page)
+    }
+
+    /// Lets the world come to rest, then checks O3, O1, O2, O4, O7 and that
+    /// an edit of one side arrives.
+    pub fn rest(&mut self) -> Result<(), String> {
+        let sides = u64::from(self.typed_holon) + u64::from(self.typed_file);
+        let was_restarted = self.restarted;
+        let answers = self.world.answers_waiting.len() as u64;
+        if answers > 0 {
+            self.world.counts.add(ANSWERS_WAIT);
+        }
+        let unsaved = std::mem::take(&mut self.world.saves_without_folder);
+        if unsaved > 0 {
+            self.faults += unsaved;
+            self.failed.insert(Kind::SaveRecords);
+        }
+        self.world.count_jobs_from_here();
+        let from = self.world.now.awake;
+        let homeless =
+            self.world.store.mem.is_live(&page_id()) && self.world.disk.inode_of(FILE).is_none();
+        self.settle()?;
+        if self.slow || self.missed {
+            // Only the slow listing and the looks at the slots find it.
+            self.world.pass(SLOTS_END);
+            self.settle()?;
+        } else {
+            let (took, most) = (
+                self.world.now.awake.saturating_sub(from),
+                REST_IN
+                    + RETRY * self.faults as u32
+                    + if homeless {
+                        HOMELESS_TRY
+                    } else {
+                        Duration::ZERO
+                    },
+            );
+            if took > most {
+                return Err(format!("the way to a rest took {took:?}, at most {most:?}"));
+            }
+        }
+        if self.faults == 0 && !self.world.hung.is_empty() {
+            // A notice about a call stands as long as it hangs.
+            self.world.end_hung();
+            self.world.pass(SLOTS_END);
+            self.settle()?;
+            self.world
+                .counts
+                .add("a call that hung since an earlier rest ends");
+        }
+        let changed = if was_restarted { 2 } else { sides };
+        let hang_restart = u64::from(self.restarted && !was_restarted);
+        // O3: one read, one write and one more read for each changed side,
+        // one more job for each call that failed, and all of a start again
+        // for a restart inside this rest.
+        // Each different answer that waits has one job.
+        // The repair of a damaged page is one more changed side.
+        let repaired = u64::from(std::mem::take(&mut self.page_was_damaged));
+        if repaired == 1 {
+            self.world
+                .counts
+                .add("a rest after a damaged page has the jobs of one more changed side");
+        }
+        let mut bound = 3 * (changed + repaired) + 2 + self.faults + 8 * hang_restart + answers;
+        if self.bad_line().is_some() {
+            let notices = self.world.core.as_ref().unwrap().notices();
+            if !notices.iter().any(|n| matches!(n.what, What::Refused(_))) {
+                return Err(
+                    "the page holds a line the format cannot write, and no notice says so".into(),
+                );
+            }
+            self.check_unwritable()?;
+            self.world.counts.add("page the format cannot write");
+            self.fix_bad();
+            self.settle()?;
+        }
+        bound += 4 * self.help()?;
+        if std::mem::take(&mut self.own_file_due) {
+            let disk = &self.world.disk;
+            let mut files = disk.vault_files().into_iter();
+            let of_page =
+                |f: String| !f.contains(".kept-") && disk.text(&f).is_some_and(names_page);
+            if !files.any(of_page) {
+                return Err(format!(
+                    "a page whose file was refused without a question has no file: {:?}",
+                    disk.vault_files()
+                ));
+            }
+        }
+        if self.world.jobs > bound {
+            return Err(format!(
+                "O3: {} jobs to rest, bound {bound}",
+                self.world.jobs
+            ));
+        }
+        self.trace_texts();
+        let text = self.file_text();
+        self.ledger.saw_file(&text);
+        let notices = self.world.core.as_ref().unwrap().notices();
+        let page = page_id();
+        let here = store_words(&self.world.store, &page);
+        let given_up = std::mem::take(&mut self.given_up);
+        self.ledger.excuse(
+            given_up
+                .into_iter()
+                .filter(|w| !here.contains(w) && !words_in(&text).contains(w)),
+            Why::Removed,
+        );
+        if self.faults == 0
+            && !was_restarted
+            && let Some((_, owed)) = &self.world.rows_owed
+        {
+            // A follow that failed takes the text of now at its next try.
+            return Err(format!(
+                "the rows of a take-in were not taken: last {:?}\ntaken in\n{owed}",
+                self.world.followed
+            ));
+        }
+        let hidden = self.sides.hidden_gone(
+            &self.hidden_before,
+            &Rows::of_store(&self.world.store, &page),
+            &self.world.since_rest.hidden_back,
+        );
+        let accepted = self.world.since_rest.hidden_accepted.values();
+        self.ledger.excuse(
+            hidden.iter().chain(accepted).flat_map(|v| words_in(v)),
+            Why::Removed,
+        );
+        for save in &self.page_saves {
+            let gone = hidden_with_its_line(&save.allows.hidden_over, |id| {
+                self.world.store.mem.is_live(id)
+            });
+            self.ledger.excuse(gone, Why::OldBuffer);
+        }
+        self.typed_over_in_slot()?;
+        self.old_text_of_a_slot_back();
+        self.moved_lines_twice(&text);
+        self.put_back_twice(&notices);
+        for (slot, text) in self.world.disk.left_aside() {
+            if notices
+                .iter()
+                .any(|n| n.what == What::TextWaitsInSlot(slot.clone()))
+            {
+                self.ledger.excuse(words_in(&text), Why::NotPutBack);
+                self.world
+                    .counts
+                    .add("a text that did not come back into its slot is told");
+            }
+        }
+        for (line, _) in std::mem::take(&mut self.world.deleted_again) {
+            if !self.world.store.mem.is_live(&line) && !super::format::has_id(&text, line.id()) {
+                let words = block_words(&self.world.store.mem.deleted[&line].block);
+                self.ledger.excuse(words, Why::Removed);
+                self.world
+                    .counts
+                    .add("a line that Holon brought back is deleted again");
+            }
+        }
+        let pasted_over = self.world.after_apply.permitted(
+            &store_word_list(&self.world.store, &page),
+            &self.world.disk,
+            &notices,
+            &self.told_copies,
+        );
+        for word in &pasted_over {
+            *self.ledger.copies.entry(word.clone()).or_default() += 1;
+        }
+        if !pasted_over.is_empty() {
+            self.world.counts.add(PASTED_ABOVE_UNKNOWN);
+        }
+        self.synced_ended();
+        let twice = self.ledger.check_no_loss(
+            &self.world.store,
+            &page,
+            &text,
+            &self.world.disk,
+            &notices,
+            &self.told_copies,
+        )?;
+        self.quality.extend(twice);
+        for word in &pasted_over {
+            *self.ledger.copies.get_mut(word).unwrap() -= 1;
+        }
+        if check_agree(&self.world.store, &page, &text, self.title_line_gone)? {
+            self.world.counts.add(NO_TITLE_LINE);
+        }
+        if self
+            .world
+            .disk
+            .waiting_words(&notices)
+            .iter()
+            .any(|w| !here.contains(w))
+        {
+            self.world
+                .counts
+                .add("a word waits in a slot that a notice names");
+        }
+        let copied = copied_words(&self.world.disk, &notices, &self.told_copies);
+        for word in std::mem::take(&mut self.copy_needed) {
+            if !copied.contains(&word) && !here.contains(&word) {
+                return Err(format!(
+                    "{word} was only in the open write of the record, and no kept copy has it: {notices:?}"
+                ));
+            }
+            self.world
+                .counts
+                .add("a word that only the open write had is kept");
+        }
+        for title in std::mem::take(&mut self.title_copies) {
+            if let Some(word) = words_in(&title)
+                .into_iter()
+                .find(|w| !copied.contains(w) && !here.contains(w))
+            {
+                return Err(format!(
+                    "{word} of a title in a slot is in no kept copy: {notices:?}"
+                ));
+            }
+            self.world
+                .counts
+                .add("a title of a slot beside another one of Holon is kept");
+        }
+        for word in std::mem::take(&mut self.discarded_again) {
+            if !copied.contains(&word) && !here.contains(&word) {
+                return Err(format!(
+                    "{word} of a text that an answer put aside is in no kept copy: {notices:?}"
+                ));
+            }
+            if copied.contains(&word) {
+                self.world
+                    .counts
+                    .add("a typed word of a text that an answer put aside is kept");
+            }
+        }
+        let one_side = !(self.typed_holon && self.typed_file);
+        let older_back = self.older_put_back();
+        let world = &mut self.world;
+        let doubt = world.in_doubt.take();
+        let doubt = std::mem::take(&mut world.doubt_used)
+            || doubt.is_some_and(|d| d.of_another(world.taken_in.as_ref()));
+        if doubt {
+            self.world
+                .counts
+                .add("another text after a take-in in doubt");
+        }
+        let under = (self.world.save_under_write.take()).filter(|save| save.came_off);
+        if under.is_some() && !self.sides.sure_gone.is_empty() {
+            self.sides.sure_gone.clear();
+            self.world.counts.add("a deletion came off into a slot");
+        }
+        match self
+            .expect
+            .take()
+            .filter(|e| one_side && !(doubt && matches!(e, Expect::File(_))))
+        {
+            Some(Expect::Holon(expect)) => {
+                let now = store_full(&self.world.store, &page);
+                if now != expect {
+                    return Err(format!(
+                        "an edit in Holon did not arrive\nexpected {expect:?}\nat rest  {now:?}"
+                    ));
+                }
+            }
+            Some(Expect::File(_)) if let Some(save) = &under => {
+                self.older_extra.clear();
+                self.world.counts.add(SAVE_UNDER_WRITE);
+                let mut lacks = save.lacks.iter();
+                if let Some(gone) = lacks.find(|id| !self.world.store.mem.is_live(id)) {
+                    return Err(format!(
+                        "the file of a save came off by a write that was open, and the line {gone} that it lacks is deleted"
+                    ));
+                }
+            }
+            Some(Expect::File(expect)) => {
+                let now = store_lines(&self.world.store, &page);
+                let extra = std::mem::take(&mut self.older_extra);
+                if !extra.is_empty() {
+                    let there = Rows::of_store(&self.world.store, &page).values();
+                    let lost = extra
+                        .iter()
+                        .find(|(id, value)| there.get(id) != Some(value));
+                    let mut back = older_back.clone();
+                    back.extend(extra.keys().cloned());
+                    let exact = self.only_put_back(&back, &expect, &notices);
+                    let older_value = !exact
+                        && self.put_back_told(&back, &notices)
+                        && self.older_value_stays(&expect, &back);
+                    if older_value {
+                        self.world.counts.add(OLDER_VALUE);
+                    }
+                    if lost.is_some() || !exact && !older_value {
+                        return Err(format!(
+                            "an older store: the file and the lines that only the store has are expected\nfile {expect:?}\nonly the store {extra:?}\nat rest {now:?}"
+                        ));
+                    }
+                    self.world
+                        .counts
+                        .add("lines that only an older store has are back");
+                }
+                let now = match extra.is_empty() {
+                    true => now,
+                    false => expect.clone(),
+                };
+                if now != expect && self.only_put_back(&older_back, &expect, &notices) {
+                    self.world
+                        .counts
+                        .add("a deleted line of an older store is put back");
+                } else if now != expect && self.older_value_stays(&expect, &BTreeSet::new()) {
+                    self.world.counts.add(OLDER_VALUE);
+                } else if now != expect && self.old_line_beside(&expect, &now) {
+                    self.world.counts.add(CHANGED_TWICE);
+                } else if now != expect {
+                    return Err(format!(
+                        "an edit in the file did not arrive\nexpected {expect:?}\nat rest  {now:?}\ndeleted against an edit of an older store {older_back:?}, notices {notices:?}"
+                    ));
+                }
+            }
+            None => {}
+        }
+        if !self.typed_holon && !self.restarted {
+            let accepted = self.world.since_rest.hidden_accepted.keys().cloned();
+            let gone = self.dropped.iter().cloned().chain(accepted).collect();
+            check_hidden_kept(&self.hidden_before, &self.world.store, &page, &gone)?;
+        }
+        self.hidden_before = hidden_values(&self.world.store, &page);
+        if self.world.store.saved != self.world.store.mem {
+            return Err(format!(
+                "at rest a change of the store is not saved: the store has {:?}, the saved store {:?}",
+                self.world.store.mem.version, self.world.store.saved.version
+            ));
+        }
+        let refused = notices.iter().any(|n| matches!(n.what, What::Refused(_)));
+        if self.faults == 0
+            && !refused
+            && self
+                .world
+                .records
+                .disk
+                .files
+                .iter()
+                .any(|r| r.being_taken_in.is_some())
+        {
+            return Err("a record says at rest that its file is being taken in".into());
+        }
+        let untouched = !self.typed_holon && !self.typed_file;
+        if let Some((text, inode)) = self.quiet.take().filter(|_| untouched) {
+            if self.file_text() != text || self.world.disk.inode_of(FILE) != Some(inode) {
+                return Err(format!(
+                    "a start after the update changed the file:\n{}",
+                    self.file_text()
+                ));
+            }
+            if let Some(copy) = self
+                .world
+                .disk
+                .vault_files()
+                .iter()
+                .find(|f| f.contains(".kept-"))
+            {
+                return Err(format!("a start after the update made the copy {copy}"));
+            }
+        }
+        // A record without a mark ended the doubt before the core read the
+        // save: it is judged as each other save.
+        let after_doubt = self.doubt.take().filter(|_| doubt);
+        if let Some(doubt) = after_doubt.as_ref().filter(|_| one_side) {
+            let lines = Rows::of_store(&self.world.store, &page);
+            doubt.check(
+                &lines,
+                &copied_words(&self.world.disk, &notices, &self.told_copies),
+            )?;
+            self.world
+                .counts
+                .add("a save after a stop in a take-in judged");
+        }
+        let mut sides = std::mem::take(&mut self.sides);
+        self.file_deleted.extend(sides.file.gone.iter().cloned());
+        if sides.twice_deletes > 0 {
+            self.world
+                .counts
+                .add("a text with an id two times deletes a line");
+        }
+        let not_judged = sides
+            .not_judged
+            .or(self.restarted.then_some("a restart"))
+            .or(doubt.then_some("a take-in in doubt"));
+        let last_saves = std::mem::take(&mut self.last_saves);
+        let edited = last_saves.deleted_and_edited();
+        let mut beside_bare = BTreeSet::new();
+        if bare_is_checked(sides.not_judged) {
+            let (store, disk) = (&self.world.store, &self.world.disk);
+            let over_new;
+            (beside_bare, over_new) =
+                last_saves.check_bare(&sides.holon.lines, store, disk, &notices)?;
+            if over_new > 0 {
+                self.world.counts.add(BARE_OVER);
+            }
+        }
+        if not_judged.is_none() {
+            let (store, disk) = (&self.world.store, &self.world.disk);
+            let (judged, over_holon, over_new, used) = last_saves.check(
+                &sides.holon.lines,
+                store,
+                disk,
+                &notices,
+                &self.world.kept_beside_bad,
+            )?;
+            for (used, what) in [
+                (used.undone, UNDONE_WORD),
+                (used.refused, BESIDE_REFUSED),
+                (used.new_line, IN_A_NEW_LINE),
+                (used.typed_last, TYPED_WORD_LAST),
+                (used.written_last, WORD_SAVED_AGAIN),
+                (used.over_in_step, SAVED_AGAIN_OVER_IN_STEP),
+            ] {
+                if used > 0 {
+                    self.world.counts.add(what);
+                    self.copy_allowed = Some("two programs saved one line");
+                }
+            }
+            if !used.quality.is_empty() {
+                self.copy_allowed = Some("two programs saved one line");
+            }
+            self.quality.extend(used.quality);
+            // This one permits no copy: the last word is in none.
+            if used.synced_lost > 0 {
+                self.world.counts.add(SYNCED_WORD_LOST);
+            }
+            if over_new > 0 {
+                self.world.counts.add(
+                    "a program saves its last text over a word in the page that it never read",
+                );
+            }
+            if over_holon > 0 {
+                self.world.counts.add(
+                    "two saves of a line that Holon changed after the last program opened the page",
+                );
+            }
+            if judged > 0 {
+                self.world.counts.add("the last of two saves judged");
+                self.copy_allowed = Some("two programs saved one line");
+            }
+        }
+        let overlap = self.old_buffer_conflict
+            || self.page_saves.iter().any(|s| s.allows.old_buffer)
+            || self.typed_holon && self.typed_file && (not_judged.is_some() || sides.shared());
+        if not_judged.is_none() {
+            if sides.leave_out_taken(&Rows::of_store(&self.world.store, &page)) > 0 {
+                self.world.counts.add(super::case::TAKEN_OUT_UNSEEN);
+            }
+            let copies = super::quality::noticed_copies(&self.world.disk, &notices);
+            let copy_rows: Vec<Rows> = copies
+                .iter()
+                .filter_map(|c| Rows::of_text(c, &page))
+                .collect();
+            let hung: Vec<Rows> = self
+                .world
+                .disk
+                .texts_behind_a_hang(&notices)
+                .into_iter()
+                .filter_map(|t| Rows::of_text(t, &page))
+                .collect();
+            let mut excused = Vec::new();
+            let judged = sides
+                .check(
+                    &Rows::of_store(&self.world.store, &page),
+                    &copy_rows,
+                    &hung,
+                    &mut self.quality,
+                    &mut excused,
+                )
+                .map_err(|e| {
+                    format!("{e}\n{sides:?}\nfile\n{text}\ncopies {copies:?}\nnotices {notices:?}")
+                })?;
+            for what in excused {
+                self.world.counts.add(what);
+            }
+            if judged > 0 {
+                self.world.counts.add("values of one side judged");
+                if self.typed_holon && self.typed_file {
+                    self.world.counts.add("values of one side beside the other");
+                }
+            }
+        }
+        let notes_lost =
+            |n: &Notice| n.about == About::Vault && matches!(n.what, What::CannotRead(_));
+        if std::mem::take(&mut self.notes_lost) {
+            if !notices.iter().any(notes_lost) {
+                return Err(format!(
+                    "the saved notes were damaged, and no vault notice says so: {notices:?}"
+                ));
+            }
+            self.world.counts.add("notes lost shown");
+        }
+        let row = |n: &Notice| match (&n.about, &n.what) {
+            (About::Vault, What::CannotRead(why)) => {
+                Some(why.0.to_string()).filter(|why| why.starts_with("the row"))
+            }
+            _ => None,
+        };
+        let mut shown: Vec<String> = notices.iter().filter_map(row).collect();
+        let mut damaged: Vec<String> = self
+            .world
+            .records
+            .damaged_at_start
+            .iter()
+            .map(|r| r.0.to_string())
+            .collect();
+        shown.sort();
+        damaged.sort();
+        if shown != damaged {
+            return Err(format!(
+                "the start found the damaged rows {damaged:?}, the notices tell {shown:?}"
+            ));
+        }
+        if !damaged.is_empty() {
+            self.world.counts.add("damaged rows shown");
+        }
+        if self.faults == 0 {
+            if let Some(n) = self.fault_notices.iter().find(|n| notices.contains(n)) {
+                return Err(format!(
+                    "O6: a notice that a fault caused is still shown at a rest without a fault: {n:?}"
+                ));
+            }
+            self.fault_notices.clear();
+            if let Some(n) = notices.iter().find(|n| {
+                matches!(
+                    n.what,
+                    What::CannotRead(_)
+                        | What::WriteWaits(_)
+                        | What::VaultNotThere
+                        | What::RecordNotSaved(_)
+                        | What::TextWaitsInSlot(_)
+                ) && !notes_lost(n)
+                    && !matches!(&n.what, What::TextWaitsInSlot(slot) if self.world.records.lost_slot_rows.contains(slot))
+            }) {
+                return Err(format!(
+                    "O6: a notice of a trouble that is over, at a rest without a fault: {n:?}"
+                ));
+            }
+        }
+        let mut pasted_back = BTreeSet::new();
+        for (line, _) in std::mem::take(&mut self.world.pasted_deleted) {
+            if self.world.store.mem.is_live(&line) {
+                let told = |n: &Notice| {
+                    n.what == What::Overruled(Overruled::Life)
+                        && n.about == About::Line(line.clone())
+                };
+                if !notices.iter().any(told) {
+                    return Err(format!(
+                        "{line} is live again after Holon deleted it, and no notice says so: {notices:?}"
+                    ));
+                }
+                pasted_back.insert(line);
+                self.world
+                    .counts
+                    .add("a pasted line that Holon deleted is live again");
+            }
+        }
+        let back =
+            |id: &EntityUri| self.no_old_text == Some(OLD_MARK) && sides.holon.gone.contains(id);
+        let now = Rows::of_store(&self.world.store, &page);
+        let file = Rows::of_text(&self.file_text(), &page).unwrap_or_default();
+        for _ in 0..sides.check_sure_gone(&now, &file, &notices)? {
+            self.world
+                .counts
+                .add("a sure deletion of a program is judged at rest");
+        }
+        // Nobody deleted these lines: the store did not change after the
+        // record.
+        let surely_new: BTreeSet<EntityUri> = now
+            .ids()
+            .filter(|id| {
+                !self.world.store.mem.deleted.contains_key(*id)
+                    && self.world.new_in_marked(id, now.text_of(id)) == Some(false)
+            })
+            .cloned()
+            .collect();
+        if sides.holon.gone.iter().any(|id| back(id) && now.has(id)) {
+            self.world.counts.add("a deleted line is live again");
+        }
+        let mut holds_value = BTreeSet::new();
+        for (id, value) in std::mem::take(&mut self.over_shown) {
+            let Some(line) = self
+                .world
+                .store
+                .mem
+                .blocks
+                .get(&id)
+                .filter(|_| now.has(&id))
+            else {
+                continue;
+            };
+            if line.properties.get(SHOWN) == Some(&value) {
+                continue;
+            }
+            if went_with_its_line(&id, &self.deleted_over, &notices) {
+                self.world.counts.add(DELETED_VALUE_BACK);
+                continue;
+            }
+            let value = match value {
+                Value::String(v) => v,
+                Value::Integer(n) => n.to_string(),
+                other => panic!("Holon sets no such value: {other:?}"),
+            };
+            let has = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric() && c != '~')
+                    .any(|part| part == value)
+            };
+            let copies: Vec<_> = notices
+                .iter()
+                .filter_map(|n| match &n.what {
+                    What::KeptCopy { at } => Some((at.clone(), self.world.disk.text(at.as_str())?)),
+                    _ => None,
+                })
+                .collect();
+            let with: Vec<_> = copies
+                .iter()
+                .filter(|(_, text)| has(text))
+                .map(|(at, _)| at.clone())
+                .collect();
+            if with.is_empty() && !copies.is_empty() {
+                // Each value here is one that the outline cannot show.
+                self.world
+                    .counts
+                    .add("a value that the file does not show, set after the save, is in no copy");
+                holds_value.extend(copies.into_iter().map(|(at, _)| at));
+                continue;
+            }
+            if with.is_empty() {
+                return Err(format!(
+                    "the value {value} of Holon at {id} is not in the store and in no kept copy: {copies:?}"
+                ));
+            }
+            holds_value.extend(with);
+        }
+        for n in notices
+            .iter()
+            .filter(|n| !self.notices_at_rest.contains(n) && !notes_lost(n))
+        {
+            match self
+                .failed
+                .iter()
+                .find_map(|&kind| super::notices::fault_allows(kind, n, &self.world.file, &page))
+            {
+                Some(why) => {
+                    self.world.counts.add(format!("O4 excused: {why}"));
+                    // A kept copy stays until the user reads it.
+                    if !matches!(n.what, What::KeptCopy { .. }) {
+                        self.fault_notices.push(n.clone());
+                    }
+                }
+                // Two sides explain only what a conflict leaves.
+                None if overlap
+                    && !(n.what == What::Overruled(Overruled::Life)
+                        && matches!(&n.about, About::Line(id) if surely_new.contains(id)))
+                    && matches!(
+                        n.what,
+                        What::PutBack | What::Overruled(_) | What::KeptCopy { .. }
+                    ) => {}
+                None if n.what == What::PutBack
+                    && matches!(&n.about, About::Line(id) if older_back.contains(id)) => {}
+                None if n.what == What::PutBack
+                    && matches!(&n.about, About::Line(id) if self.noted_put_back.contains(id)) =>
+                {
+                    self.world.counts.add(NOTED_BEFORE);
+                }
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if back(id) || pasted_back.contains(id)) =>
+                    {}
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if self.world.failed_back.contains(id)) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a deleted line in a text whose Apply had no known end");
+                }
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if now.has(id)
+                        && !self.world.store.mem.deleted.contains_key(id)
+                        && (self.world.failed_new_ids.contains(id)
+                            || self.world.new_in_failed(id, now.text_of(id)))) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a new line in a text whose Apply had no known end");
+                }
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if now.has(id)
+                        && self.world.unsaved.again.contains(id)) =>
+                {
+                    self.world.counts.add(
+                        "O4 excused: a line comes in again, the record of its take-in was not saved",
+                    );
+                }
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if now.has(id)
+                        && !self.world.store.mem.deleted.contains_key(id)
+                        && self.world.new_in_marked(id, now.text_of(id)) == Some(true)) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a new line in a text whose mark was saved");
+                }
+                None if n.what == What::Overruled(Overruled::Life)
+                    && matches!(&n.about, About::Line(id) if self.world.since_rest.noted_then_deleted.contains(id)) =>
+                {
+                    self.world.counts.add(NOTED_THEN_DELETED);
+                }
+                None if n.what == What::Overruled(Overruled::Place)
+                    && matches!(&n.about, About::Line(id) if sides.holon_moved_under(id)
+                        && self.page_saves.iter().any(|s| another_line_before(&s.texts[0], &s.texts[2], id))) =>
+                {
+                    self.world.counts.add(ANOTHER_BEFORE);
+                }
+                None if n.what == What::PutBack
+                    && matches!(&n.about, About::Line(id) if edited.contains_key(id)) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a slot edits a deleted line");
+                }
+                None if n.what == What::PutBack
+                    && matches!(&n.about, About::Line(id) if last_saves.deleted_before_shown(&now).contains(id)) =>
+                {
+                    self.world.counts.add(
+                        "O4 excused: a program deletes a line before the page shows the word of a slot",
+                    );
+                }
+                None if n.what == What::PutBack
+                    && matches!(&n.about, About::Line(id) if sides.file.gone.contains(id)
+                        && edited.keys().any(|below| now.up_from(below).any(|up| up == id))) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a slot edits a line under a deleted one");
+                }
+                None if matches!(&n.what, What::TextWaitsInSlot(slot) if self.world.records.lost_slot_rows.contains(slot)) =>
+                {
+                    self.world
+                        .counts
+                        .add("O4 excused: a text waits in a slot whose row was cut");
+                }
+                None if matches!(&n.what, What::KeptCopy { at } if holds_value.contains(at)) => {}
+                None if matches!(&n.what, What::KeptCopy { at }
+                    if self.world.disk.text(at.as_str()).is_some_and(|text| !words_in(text).is_disjoint(&beside_bare))) =>
+                {
+                    self.world.counts.add(
+                        "O4 excused: two programs saved one line, and one shows it without an id",
+                    );
+                }
+                None if matches!(&n.what, What::KeptCopy { at }
+                    if self.world.disk.text(at.as_str()).is_some_and(|text| self.world.disk.came_off_cut(text))) =>
+                {
+                    self.world.counts.add(CUT_COPY);
+                }
+                None if matches!(n.what, What::KeptCopy { .. })
+                    && let Some(why) = self
+                        .copy_allowed
+                        .or(self.page_saves.iter().find_map(|s| s.allows.copy))
+                        .or(self.no_old_text) =>
+                {
+                    self.world.counts.add(format!("O4 excused: {why}"));
+                }
+                None if self.true_notice(n, &now, &sides, &page) => {
+                    self.quality.push((
+                        Quality::NeedlessNotice,
+                        format!("O4: a true notice that no reason asks for: {n:?}"),
+                    ));
+                }
+                None => {
+                    let copy = match &n.what {
+                        What::KeptCopy { at } => self.world.disk.text(at.as_str()),
+                        _ => None,
+                    };
+                    return Err(format!(
+                        "O4: a notice without two sides or a fault that allows it (failed: {:?}): {n:?} {copy:?}",
+                        self.failed
+                    ));
+                }
+            }
+        }
+        self.notices_at_rest = notices;
+        (self.typed_holon, self.typed_file, self.restarted) = (false, false, false);
+        (self.faults, self.missed, self.slow) = (0, false, false);
+        self.failed.clear();
+        self.late_in_slot = false;
+        self.overs = Default::default();
+        self.over_shown.clear();
+        self.deleted_over.clear();
+        self.page_saves.clear();
+        self.copy_allowed = None;
+        (self.no_old_text, self.no_base_yet) = (None, None);
+        self.moved_early.clear();
+        self.world.early.clear();
+        self.old_buffer_conflict = false;
+        (self.never, self.refuses) = (false, false);
+        (self.answered, self.answer_waits) = (None, false);
+        self.answer_beside_edit = false;
+        self.noted_put_back.clear();
+        self.marked_back.clear();
+        self.world.marked_new.clear();
+        self.world.failed_back.clear();
+        self.world.failed_new.clear();
+        self.world.unsaved.again.clear();
+        self.world.failed_twice.clear();
+        self.world.failed_new_ids.clear();
+        self.world.failed_lines.clear();
+        self.discarded = None;
+        self.only_slot.clear();
+        self.world.slot_reads.clear();
+        self.world.since_rest = Default::default();
+        self.world.kept_beside_bad.clear();
+        self.asked_before.clear();
+        self.at_answer = None;
+        if self.world.first_taken {
+            self.older_edits.clear();
+            self.older_only.clear();
+            self.older_values.clear();
+        }
+        // From now on a text without such a line deletes it.
+        let base = self.saved_base();
+        not_in_base(&mut self.older_only, &base);
+        not_in_base(&mut self.older_values, &base);
+        Ok(())
+    }
+
+    /// The lines of the last text that both sides had, as the saved record of
+    /// the page has them.
+    pub fn saved_base(&self) -> Rows {
+        Rows::of_text(&self.saved_text(), &page_id()).unwrap_or_default()
+    }
+
+    /// Empty when the saved record has no such text.
+    pub fn saved_text(&self) -> String {
+        let mut files = self.world.records.disk.files.iter();
+        match files.find(|r| r.file == self.world.file).map(|r| &r.base) {
+            Some(Base::Known { text, .. }) => text.to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+pub const HUNG_SLOT_TAKEN_LATE: &str =
+    "a slot behind a look that hung at the last rest is taken in after the rest";
+
+/// Each line that `new` has in another form than `old` stands so in one of
+/// the `slots`, and no line goes.
+fn only_slot_lines(old: &Rows, new: &Rows, slots: &[Rows]) -> bool {
+    let in_slot = |id: &EntityUri| {
+        slots
+            .iter()
+            .any(|s| s.has(id) && s.text_of(id) == new.text_of(id))
+    };
+    old.gone_in(new).next().is_none()
+        && new
+            .ids()
+            .all(|id| old.has(id) && old.text_of(id) == new.text_of(id) || in_slot(id))
+}
+
+#[test]
+fn only_a_line_of_a_hung_slot_may_change_after_the_rest() {
+    let rows = |text: &str| {
+        Rows::of_text(&format!("#+ID: p1\n#+TITLE: page\n{text}"), &page_id()).unwrap()
+    };
+    let old = rows("- w4 <<l1>>\n- w2 <<l2>>\n");
+    let slot = rows("- w1 <<l1>>\n- w5 <<l2>>\n");
+    let new = rows("- w4 <<l1>>\n- w5 <<l2>>\n");
+    assert!(only_slot_lines(&old, &new, std::slice::from_ref(&slot)));
+    assert!(!only_slot_lines(&old, &new, &[]));
+    assert!(!only_slot_lines(
+        &old,
+        &rows("- w4 <<l1>>\n- w6 <<l2>>\n"),
+        std::slice::from_ref(&slot)
+    ));
+    assert!(!only_slot_lines(&old, &rows("- w5 <<l2>>\n"), &[slot]));
+}
+
+/// The core cannot parse such a text, so it keeps each one.
+pub const CUT_COPY: &str = "O4 excused: the copy has a text that ended in a letter";
+
+/// Known limit.
+pub const DELETED_VALUE_BACK: &str =
+    "a value of a line that Holon deleted goes when a program brings the line back";
+
+/// Holon deleted the line after it set the value, and the line is live again
+/// because a program changed it: the value went with the deletion.
+fn went_with_its_line(id: &EntityUri, deleted: &BTreeSet<EntityUri>, notices: &[Notice]) -> bool {
+    deleted.contains(id)
+        && notices.iter().any(|n| {
+            n.what == What::Overruled(Overruled::Life) && n.about == About::Line(id.clone())
+        })
+}
+
+#[test]
+fn a_value_goes_with_its_line_only_after_holon_deleted_it_and_a_notice_says_it_is_back() {
+    let l2 = EntityUri::block("l2");
+    let notice = |id: &EntityUri| Notice {
+        about: About::Line(id.clone()),
+        what: What::Overruled(Overruled::Life),
+        question: None,
+    };
+    let life = notice(&l2);
+    let deleted = BTreeSet::from([l2.clone()]);
+    assert!(went_with_its_line(
+        &l2,
+        &deleted,
+        std::slice::from_ref(&life)
+    ));
+    assert!(!went_with_its_line(
+        &l2,
+        &BTreeSet::new(),
+        std::slice::from_ref(&life)
+    ));
+    assert!(!went_with_its_line(&l2, &deleted, &[]));
+    let of_other = notice(&EntityUri::block("l1"));
+    assert!(!went_with_its_line(&l2, &deleted, &[of_other]));
+}
+
+/// A kept copy that is there and has something that the page lacks; a line
+/// that lives on after Holon or a program deleted it, or that stands after a
+/// program deleted it; a line that both sides moved. `deleted`: the lines that
+/// Holon and that a program deleted.
+fn notice_is_true(
+    n: &Notice,
+    now: &Rows,
+    copy: Option<&str>,
+    in_store: &BTreeSet<String>,
+    deleted: (&BTreeSet<EntityUri>, &BTreeSet<EntityUri>),
+    sides: &Sides,
+    page: &PageId,
+) -> bool {
+    match (&n.what, &n.about) {
+        (What::KeptCopy { .. }, _) => copy.is_some_and(|copy| {
+            let rows = Rows::of_text(copy, page).unwrap_or_default().values();
+            let stored = now.values();
+            !words_in(copy).is_subset(in_store)
+                || rows.iter().any(|(id, v)| stored.get(id) != Some(v))
+        }),
+        (What::Overruled(Overruled::Life), About::Line(id)) => {
+            now.has(id) && (deleted.0.contains(id) || deleted.1.contains(id))
+        }
+        (What::Overruled(Overruled::Place), About::Line(id)) => sides.both_moved(id),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_notice_is_true_only_when_its_line_or_copy_bears_it_out() {
+    let page = page_id();
+    let text = "#+ID: p1\n#+TITLE: page\n- w1 <<l1>>\n";
+    let now = Rows::of_text(text, &page).unwrap();
+    let in_store = BTreeSet::from(["w1".to_string()]);
+    let sides = Sides::default();
+    for form in 0..16 {
+        let [stands, by_holon, by_file, new_word] = [0, 1, 2, 3].map(|b| form >> b & 1 == 1);
+        let id = EntityUri::block(if stands { "l1" } else { "l2" });
+        let holon = BTreeSet::from_iter(by_holon.then(|| id.clone()));
+        let file = BTreeSet::from_iter(by_file.then(|| id.clone()));
+        let notice = |what| Notice {
+            about: About::Line(id.clone()),
+            what,
+            question: None,
+        };
+        let is_true = |n: &Notice, copy| {
+            notice_is_true(n, &now, copy, &in_store, (&holon, &file), &sides, &page)
+        };
+        let case = format!("stands {stands}, by Holon {by_holon}, by a program {by_file}");
+        let life = notice(What::Overruled(Overruled::Life));
+        assert_eq!(
+            is_true(&life, None),
+            stands && (by_holon || by_file),
+            "{case}"
+        );
+        assert!(!is_true(&notice(What::PutBack), None), "{case}");
+        let vault = Notice {
+            about: About::Vault,
+            what: What::PutBack,
+            question: None,
+        };
+        assert!(!is_true(&vault, None), "{case}");
+        let at = FileKey::parse("page.kept-1.outline").unwrap();
+        let kept = notice(What::KeptCopy { at });
+        let copy = if new_word {
+            "#+ID: p1\n#+TITLE: page\n- w5 <<l1>>\n"
+        } else {
+            text
+        };
+        assert_eq!(is_true(&kept, Some(copy)), new_word, "{case}");
+        assert!(!is_true(&kept, None), "{case}");
+    }
+}

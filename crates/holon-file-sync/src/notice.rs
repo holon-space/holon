@@ -1,0 +1,107 @@
+//! What the user is told, and what they can answer. A notice is a function of
+//! facts that are there again after a restart, so it ends with its cause.
+
+use holon_api::RenderLoss;
+
+use crate::decide::Asked;
+use crate::file_port::SlotName;
+use crate::record::Cause;
+use crate::record::Overruled;
+use crate::record::WhyNoFile;
+use crate::types::FileKey;
+use crate::types::LineId;
+use crate::types::PageId;
+use crate::types::Reason;
+use crate::types::TextHash;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub about: About,
+    pub what: What,
+    pub question: Option<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum About {
+    Vault,
+    File(FileKey),
+    Page(PageId),
+    Line(LineId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum What {
+    CannotRead(Reason),
+    Refused(Cause),
+    /// The file is a second one of a page. `same_text`: it can be deleted
+    /// without a loss.
+    SecondFile {
+        home: FileKey,
+        same_text: bool,
+    },
+    KeptCopy {
+        at: FileKey,
+    },
+    /// The user deleted the line, and it stays because Holon had changed it.
+    PutBack,
+    Overruled(Overruled),
+    NoFile(WhyNoFile),
+    /// The file does not hold these values.
+    NotInFormat(Vec<RenderLoss>),
+    ShareInFileOf(PageId),
+    VaultNotThere,
+    WriteWaits(Reason),
+    /// The file of a folder page names another page.
+    OtherPageInFolderFile(PageId),
+    SyncConflictFile,
+    OrderNotKnown,
+    RecordNotSaved(Reason),
+    /// A text of the user waits in a file that came off.
+    TextWaitsInSlot(SlotName),
+    /// The line is in Holon, but below no page. It stays in the file.
+    NotReachable,
+}
+
+/// The answer carries `saw` back. When one of the two texts changed since, the
+/// answer does nothing, and the question stands again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub asked: Asked,
+    pub choices: Vec<Choice>,
+    pub saw: Versions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Versions {
+    /// `None`: there was no file.
+    pub file: Option<TextHash>,
+    /// `None`: the page was not in the store.
+    pub page: Option<TextHash>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Choice {
+    /// What the file says counts: its lines, or the page, go.
+    AcceptRemoval,
+    /// The file is made again from the store.
+    RewriteFromStore,
+    /// The text of the file goes to a kept copy, and the store's text stands.
+    DiscardFileEdit,
+    KeepFileCopy,
+    /// The lines of another page get new ids and belong to this page.
+    PublishHere,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub choice: Choice,
+    pub saw: Versions,
+    pub by: By,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum By {
+    User,
+    /// An agent never deletes a page.
+    Agent(String),
+}
