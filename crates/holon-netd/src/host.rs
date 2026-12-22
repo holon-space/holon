@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
-use std::time::Duration;
 
 use holon_net::exec::Cause;
 use holon_net::exec::EffectRequest;
@@ -26,11 +25,6 @@ use holon_net_shell::probe;
 use tokio::sync::mpsc;
 
 use crate::NetdError;
-
-/// How often the loop looks at the clock for due probes and timers.
-// shortcut: a fixed tick instead of sleeping until the next due time, until a
-// net needs timers finer than the tick or many idle nets cost CPU.
-const TICK: Duration = Duration::from_millis(100);
 
 pub struct HostedNet {
     pub(crate) file: NetFile,
@@ -156,6 +150,7 @@ impl HostedNet {
                     let _ = ended.send(RunEnded::Probe(probe, outcome));
                 });
             }
+            let probe_due = self.probes().next_due();
             tokio::select! {
                 end = ends.recv() => match end.expect("the loop holds a sender") {
                     RunEnded::Effect(request, result) => self
@@ -164,8 +159,7 @@ impl HostedNet {
                         .map_err(|e| self.stopped(e))?,
                     RunEnded::Probe(probe, outcome) => self.settle_probe(&probe, outcome)?,
                 },
-                () = self.shell.fired() => {}
-                () = tokio::time::sleep(TICK) => {}
+                () = self.shell.due(probe_due) => {}
             }
         }
     }
@@ -199,5 +193,88 @@ impl HostedNet {
                 "{ended:?} without an exit code, log {log}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// More than the grain of tokio's timers.
+    const MARGIN: Duration = Duration::from_millis(10);
+
+    /// Not a property test: at rest the loop has one input, the time of the
+    /// next probe, and the property test of `Shell::due` draws that time.
+    ///
+    /// The clock is paused only while no probe runs. A paused clock jumps to
+    /// the command's timeout while the runtime waits for the process.
+    #[tokio::test]
+    async fn the_loop_makes_no_step_until_the_next_probe() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let seen = dir.path().join("seen.jsonl");
+        let net = dir.path().join("rest.yaml");
+        let text = format!(
+            r#"name: rest
+places:
+  Seen:
+    capacity: register
+transitions: {{}}
+probes:
+  seen:
+    command:
+      argv: [/bin/cat, seen.jsonl]
+      working_dir: {}
+      env_allow: []
+      timeout: 10s
+    interval: 1h
+    facts_into: Seen
+    subject_field: id
+"#,
+            dir.path().display()
+        );
+        fs::write(&net, text).expect("the net file is writable");
+        fs::write(&seen, "{\"id\":\"first\"}\n").expect("the probe file is writable");
+        let host = HostedNet::load(&net, dir.path(), &BTreeMap::new()).expect("the net loads");
+        let host = Arc::new(host);
+        let facts = |host: &HostedNet| {
+            assert_eq!(
+                host.probes().conditions(),
+                vec![],
+                "every probe run is good"
+            );
+            host.shell.read(|exec| {
+                ["first", "second"].map(|id| exec.tokens().token("Seen", id).is_some())
+            })
+        };
+        host.probe_once().await.expect("the net quiesces");
+        assert_eq!(facts(&host), [true, false]);
+
+        tokio::time::pause();
+        let due = host.probes().next_due().expect("the probe waits");
+        let loop_ = tokio::spawn(Arc::clone(&host).drive());
+        tokio::time::sleep(MARGIN).await;
+        let mut steps = host.shell.subscribe();
+        let at_start = *steps.borrow_and_update();
+        tokio::time::sleep(due - host.shell.now() - MARGIN).await;
+        assert!(host.shell.now() >= HOUR - MARGIN, "the hour passed");
+        assert_eq!(
+            *steps.borrow_and_update() - at_start,
+            0,
+            "the steps of the loop in an hour at rest"
+        );
+
+        fs::write(&seen, "{\"id\":\"second\"}\n").expect("the probe file is writable");
+        tokio::time::resume();
+        while facts(&host) != [false, true] {
+            tokio::time::timeout(Duration::from_secs(30), steps.changed())
+                .await
+                .expect("the probe runs again after its interval")
+                .expect("the shell lives");
+        }
+        loop_.abort();
     }
 }

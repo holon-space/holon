@@ -319,7 +319,7 @@ async fn drive(shell: Shell, effects: Arc<Effects>) {
                     .unwrap_or_else(|e| panic!("the share-credential net stopped: {e}"));
             });
         }
-        shell.fired().await;
+        shell.due(None).await;
     }
 }
 

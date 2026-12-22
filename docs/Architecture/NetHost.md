@@ -9,6 +9,10 @@
 executor behind the tokio shell of `crates/holon-net-shell`, starts the shell
 effects the executor asks for, and runs the probes on their intervals.
 
+Each net waits for its next due time: the earliest timer of the net or the next
+run of a probe. A call or an ended run wakes it earlier. At rest it makes no step.
+`docs/Testing/ModelChecking/DueWake.tla` models the wait.
+
 ```
 netd --listen 127.0.0.1:7411 --state-dir ~/.local/state/netd nets/work.yaml nets/disk.yaml
 ```

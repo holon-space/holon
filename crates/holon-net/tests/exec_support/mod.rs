@@ -1082,10 +1082,10 @@ impl Driver {
             self.model.dirty_commits()
         );
         // The executor derives these conditions when a call quiesces.
-        if !self.ran_out {
-            if let Some(fault) = self.wait_condition_faults().first() {
-                panic!("P4 wait condition after {op}: {fault}");
-            }
+        if !self.ran_out
+            && let Some(fault) = self.wait_condition_faults().first()
+        {
+            panic!("P4 wait condition after {op}: {fault}");
         }
         for (occ, edges) in self.exec.held() {
             assert_eq!(

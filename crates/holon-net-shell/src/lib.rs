@@ -18,8 +18,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::time::Duration;
-use std::time::Instant;
 
+use holon_api::Clock;
+use holon_api::Mono;
+use holon_api::SystemClock;
 use holon_net::exec::Accepted;
 use holon_net::exec::CallerId;
 use holon_net::exec::Content;
@@ -51,21 +53,31 @@ struct Inner {
     /// The effects a `write`, `fire` or `complete` quiesced into, oldest
     /// first: the next [`Shell::step`] hands them to the owner.
     pending: Mutex<Vec<EffectRequest>>,
-    epoch: Instant,
+    clock: Arc<dyn Clock>,
+    epoch: Mono,
     /// Woken by a manual fire: its effect runs on the next [`Shell::drive`].
     fired: tokio::sync::Notify,
+    /// Woken by every call that may make an earlier time due or queue an
+    /// effect: the waits of [`Shell::due`] read the net again.
+    changed: tokio::sync::Notify,
     /// Bumped whenever an occurrence may have settled.
     progress: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shell {
     pub fn new(net: NetDef) -> Result<Self, LoadError> {
+        Self::with_clock(net, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(net: NetDef, clock: Arc<dyn Clock>) -> Result<Self, LoadError> {
         Ok(Self {
             inner: Arc::new(Inner {
                 exec: Mutex::new(Executor::new(net)?),
                 pending: Mutex::new(Vec::new()),
-                epoch: Instant::now(),
+                epoch: clock.now(),
+                clock,
                 fired: tokio::sync::Notify::new(),
+                changed: tokio::sync::Notify::new(),
                 progress: tokio::sync::watch::Sender::new(0),
             }),
         })
@@ -73,7 +85,7 @@ impl Shell {
 
     /// The shell's clock: the time since it started.
     pub fn now(&self) -> Duration {
-        self.inner.epoch.elapsed()
+        self.inner.clock.now() - self.inner.epoch
     }
 
     fn exec(&self) -> MutexGuard<'_, Executor> {
@@ -99,6 +111,7 @@ impl Shell {
             .lock()
             .expect("the net pending-effect lock is poisoned")
             .extend(output.requests);
+        self.inner.changed.notify_waiters();
     }
 
     /// Reads the executor: the marking, marks, occurrences.
@@ -155,6 +168,40 @@ impl Shell {
         self.inner.fired.notified().await;
     }
 
+    /// Completes when the owner has work: an effect waits for the next
+    /// [`Shell::step`], or the earlier of the executor's next due time and
+    /// `also` is reached on the shell's clock. `also` is a time of the owner
+    /// on [`Shell::now`]'s scale. A time that has passed completes at once,
+    /// so the owner hands in a later one after each step, or it loops.
+    ///
+    /// A call that changes the net wakes the wait, on whatever thread; a
+    /// dropped wait loses no wake, because each call reads the net again.
+    pub async fn due(&self, also: Option<Duration>) {
+        loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let queued = !self
+                .inner
+                .pending
+                .lock()
+                .expect("the net pending-effect lock is poisoned")
+                .is_empty();
+            if queued {
+                return;
+            }
+            let next = self.exec().next_due();
+            match next.into_iter().chain(also).min() {
+                None => changed.await,
+                Some(at) if at <= self.now() => return,
+                Some(at) => tokio::select! {
+                    () = changed => {}
+                    () = self.inner.clock.sleep_until(self.inner.epoch + at) => return,
+                },
+            }
+        }
+    }
+
     /// One step of the net: the effects it asks for. Each is handed back
     /// with [`Shell::complete`]; an empty step means the net is quiescent.
     /// [`Shell::drive`] is the loop for an owner whose effects are `Send` in
@@ -170,6 +217,7 @@ impl Shell {
                 .expect("the net pending-effect lock is poisoned"),
         );
         requests.extend(new.requests);
+        self.inner.changed.notify_waiters();
         if requests.is_empty() {
             self.inner.progress.send_modify(|n| *n += 1);
         }
