@@ -13,11 +13,11 @@ use holon_net::ArcOrigin;
 use holon_net::MAX_HOP_CHAIN;
 use holon_net::MAX_MODES;
 use holon_net::guards::classify_guard;
-use holon_pattern::Value;
 use holon_pattern::pattern::BuiltinRef;
 use holon_pattern::pattern::CmpOp;
 use holon_pattern::pattern::FieldRef;
 use holon_pattern::pattern::Guard;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::Operand;
 use holon_pattern::pattern::PathPattern;
 use holon_pattern::pattern::PathSegment;
@@ -36,8 +36,8 @@ fn arb_field() -> impl Strategy<Value = FieldRef> {
 
 fn arb_operand() -> impl Strategy<Value = Operand> {
     prop_oneof![
-        "[a-z]{0,6}".prop_map(|s| Operand::Lit(Value::String(s))),
-        any::<i64>().prop_map(|n| Operand::Lit(Value::Integer(n))),
+        "[a-z]{0,6}".prop_map(|s| Operand::Lit(GuardLiteral::String(s))),
+        any::<i64>().prop_map(|n| Operand::Lit(GuardLiteral::Integer(n))),
         Just(Operand::Builtin(BuiltinRef::Today)),
     ]
 }

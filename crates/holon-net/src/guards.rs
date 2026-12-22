@@ -510,9 +510,9 @@ fn dedupe(arcs: &mut Vec<NetArc>) {
 }
 #[cfg(test)]
 mod tests {
-    use holon_pattern::Value;
     use holon_pattern::pattern::CmpOp;
     use holon_pattern::pattern::Guard;
+    use holon_pattern::pattern::GuardLiteral;
 
     use super::*;
     use crate::net::NetCompileError;
@@ -532,7 +532,7 @@ mod tests {
                 name: name.to_string(),
             },
             op: CmpOp::Eq,
-            rhs: Operand::Lit(Value::String(value.to_string())),
+            rhs: Operand::Lit(GuardLiteral::String(value.to_string())),
         }
     }
 

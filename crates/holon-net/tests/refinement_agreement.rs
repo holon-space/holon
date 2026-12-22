@@ -27,6 +27,7 @@ use holon_pattern::arcs::ArcRelation;
 use holon_pattern::pattern::CmpOp;
 use holon_pattern::pattern::FieldRef;
 use holon_pattern::pattern::Guard;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::InMemoryWorld;
 use holon_pattern::pattern::Operand;
 use holon_pattern::pattern::Pattern;
@@ -152,7 +153,7 @@ fn property(key: &str, value: &str) -> Pattern {
     Pattern::Field {
         field: FieldRef::Property(key.to_string()),
         op: CmpOp::Eq,
-        rhs: Operand::Lit(Value::String(value.to_string())),
+        rhs: Operand::Lit(GuardLiteral::String(value.to_string())),
     }
 }
 
@@ -298,8 +299,8 @@ fn arb_comparison() -> impl Strategy<Value = Pattern> {
         CmpOp::Lte,
     ]);
     let rhs = prop_oneof![
-        "[xy]".prop_map(Value::String),
-        prop::sample::select(NUMBERS).prop_map(Value::Integer),
+        "[xy]".prop_map(GuardLiteral::String),
+        prop::sample::select(NUMBERS).prop_map(GuardLiteral::Integer),
     ];
     (field, op, rhs).prop_map(|(field, op, rhs)| Pattern::Field {
         field,

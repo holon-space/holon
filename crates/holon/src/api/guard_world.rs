@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 use holon_api::pattern::Guard;
+use holon_api::pattern::GuardEvalError;
 use holon_api::pattern::SchemaAbstraction;
 use holon_api::pattern::Subject;
 use holon_api::schema::block;
@@ -116,12 +117,12 @@ impl SchemaAbstraction for ProjectionSchema {
     fn name_column(&self, alias: &str) -> String {
         format!("{alias}.{}", block::CONTENT)
     }
-    fn property_expr(&self, alias: &str, key: &str) -> String {
-        format!(
-            "json_extract({alias}.{}, '$.{}')",
-            block::PROPERTIES,
-            holon_api::pattern::sql_ident(key)
-        )
+    fn property_expr(&self, alias: &str, key: &str) -> std::result::Result<String, GuardEvalError> {
+        let path = holon_api::pattern::sql_property_path(key)?;
+        Ok(format!(
+            "json_extract({alias}.{}, {path})",
+            block::PROPERTIES
+        ))
     }
     fn parent_id_column(&self, alias: &str) -> String {
         format!("{alias}.{}", block::PARENT_ID)

@@ -20,6 +20,9 @@ use holon_api::pattern::CmpOp;
 use holon_api::pattern::CurrentSchema;
 use holon_api::pattern::FieldRef;
 use holon_api::pattern::Guard;
+use holon_api::pattern::GuardEvalError;
+use holon_api::pattern::GuardLiteral;
+use holon_api::pattern::GuardParseError;
 use holon_api::pattern::InMemoryWorld;
 use holon_api::pattern::Operand;
 use holon_api::pattern::PathPattern;
@@ -420,11 +423,11 @@ fn world_strategy() -> impl Strategy<Value = InMemoryWorld> {
 }
 
 fn text(v: &str) -> Operand {
-    Operand::Lit(Value::String(v.to_string()))
+    Operand::Lit(GuardLiteral::String(v.to_string()))
 }
 
 fn int(v: i64) -> Operand {
-    Operand::Lit(Value::Integer(v))
+    Operand::Lit(GuardLiteral::Integer(v))
 }
 
 fn property(key: &str) -> FieldRef {
@@ -815,7 +818,7 @@ impl Reached {
             })
         };
         let is_text = |v: &Value| matches!(v, Value::String(_) | Value::DateTime(_));
-        let text_literal = |rhs: &Operand| matches!(rhs, Operand::Lit(Value::String(_)));
+        let text_literal = |rhs: &Operand| matches!(rhs, Operand::Lit(GuardLiteral::String(_)));
         self.true_ordered += usize::from(comparisons.iter().any(|(field, op, rhs)| {
             !matches!(op, CmpOp::Eq | CmpOp::Ne)
                 && !inmem_bindings(
@@ -923,6 +926,78 @@ fn in_memory_agrees_with_sql() {
 #[test]
 fn gate_bound_form_agrees_with_in_memory() {
     check_agreement(gate_verdicts_agree);
+}
+
+// ─── Refusals: what neither evaluator may answer ──────────────────────────
+
+/// One step around a comparison. `And`/`Or` put an accepted part before it, so
+/// a check that stops at the first part misses it.
+fn wrap(inner: Pattern, step: usize) -> Pattern {
+    let accepted = || Pattern::HasTag(TAGS[0].to_string());
+    match step {
+        0 => Pattern::Not(Box::new(inner)),
+        1 => Pattern::Parent(Box::new(inner)),
+        2 => Pattern::Child(Box::new(inner)),
+        3 => Pattern::Sibling(Box::new(inner)),
+        4 => Pattern::And(vec![accepted(), inner]),
+        _ => Pattern::Or(vec![accepted(), inner]),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 400,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn from_body_refuses_an_ordered_text_comparison_at_any_depth(
+        (field, spelled) in prop_oneof![
+            Just((FieldRef::Name, "name".to_string())),
+            prop::sample::select(KEYS).prop_map(|k| (property(k), k.to_string())),
+            Just((block_column("content_type"), "block.content_type".to_string())),
+        ],
+        op in prop::sample::select(vec![CmpOp::Gt, CmpOp::Lt, CmpOp::Gte, CmpOp::Lte]),
+        literal in prop::sample::select(NAMES),
+        steps in prop::collection::vec(0usize..6, 0..5),
+    ) {
+        println!("case: {field:?} {op:?} {literal:?} under {steps:?}");
+        let body = |rhs: Operand| {
+            steps
+                .iter()
+                .fold(cmp(field.clone(), op, rhs), |inner, step| wrap(inner, *step))
+        };
+        prop_assert_eq!(
+            Guard::from_body(body(text(literal))),
+            Err(GuardParseError::OrderedTextComparison {
+                field: spelled,
+                literal: literal.to_string(),
+            })
+        );
+        prop_assert!(Guard::from_body(body(int(1))).is_ok());
+    }
+
+    #[test]
+    fn a_property_key_no_json_path_can_spell_is_refused_by_name(
+        before in "[a-z.']{0,3}",
+        bad in prop_oneof![Just('"'), Just('\\'), prop::char::range('\0', '\u{1f}')],
+        after in "[a-z.']{0,3}",
+        steps in prop::collection::vec(0usize..6, 0..3),
+    ) {
+        let key = format!("{before}{bad}{after}");
+        println!("case: {key:?} under {steps:?}");
+        let guard = Guard {
+            subject: Subject::Block,
+            body: steps
+                .iter()
+                .fold(cmp(property(&key), CmpOp::Eq, int(1)), |inner, step| wrap(inner, *step)),
+        };
+        prop_assert_eq!(
+            guard.to_sql(&CurrentSchema),
+            Err(GuardEvalError::UnsupportedPropertyKey { key })
+        );
+    }
 }
 
 // ─── The relation arm: one guard, two evaluators, over integration_state ───

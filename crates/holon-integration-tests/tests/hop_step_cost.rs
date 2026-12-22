@@ -49,6 +49,7 @@ use holon_api::Value;
 use holon_api::pattern::CmpOp;
 use holon_api::pattern::FieldRef;
 use holon_api::pattern::Guard;
+use holon_api::pattern::GuardLiteral;
 use holon_api::pattern::Operand;
 use holon_api::pattern::Pattern;
 use holon_api::pattern::Subject;
@@ -309,7 +310,7 @@ fn sibling_hop_net(match_content: String) -> CompiledNet {
                 name: "content".to_string(),
             },
             op: CmpOp::Eq,
-            rhs: Operand::Lit(Value::String(match_content)),
+            rhs: Operand::Lit(GuardLiteral::String(match_content)),
         })),
     };
     let classified =

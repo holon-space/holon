@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use holon_pattern::Value;
 use holon_pattern::arcs::ArcPlace;
 use holon_pattern::arcs::ArcRelation;
 use holon_pattern::pattern::CmpOp;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::Pattern;
 use holon_pattern::schema::block;
 use serde::Deserialize;
@@ -123,9 +123,13 @@ pub struct Correlation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Refinement {
     /// The place's cell compares to a literal.
-    Cell { op: CmpOp, rhs: Value },
+    Cell { op: CmpOp, rhs: GuardLiteral },
     /// One KEY inside the place's map compares to a literal.
-    Keyed { key: String, op: CmpOp, rhs: Value },
+    Keyed {
+        key: String,
+        op: CmpOp,
+        rhs: GuardLiteral,
+    },
     /// The place is `block.tags` and it carries this tag.
     HasTag(String),
 }

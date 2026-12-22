@@ -26,6 +26,7 @@ use holon_net::marking::Marking;
 use holon_pattern::arcs::ArcPlace;
 use holon_pattern::arcs::ArcRelation;
 use holon_pattern::pattern::CmpOp;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::Pattern;
 use holon_transition_contract::Offer;
 
@@ -201,7 +202,7 @@ fn refined(field: &str, expected: &str) -> NetArc {
     a.origin = ArcOrigin::GuardRefinement;
     a.refinement = Some(Refinement::Cell {
         op: CmpOp::Eq,
-        rhs: Value::String(expected.to_string()),
+        rhs: GuardLiteral::String(expected.to_string()),
     });
     a
 }

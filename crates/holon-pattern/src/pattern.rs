@@ -3,8 +3,10 @@
 //! One guard *semantics*, two *evaluators* that must agree (ADR 0024 P1b):
 //! - [`Guard::evaluate`] runs the guard in memory over an [`InMemoryWorld`]
 //!   (the standalone / `holon-engine` path);
-//! - [`Guard::to_sql`] compiles the guard to a matview-eligible `SELECT` over a
-//!   projection-owned [`SchemaAbstraction`] (the reactive / Turso-CDC path).
+//! - [`Guard::to_sql`] compiles the guard to a deterministic `SELECT` over a
+//!   projection-owned [`SchemaAbstraction`] (the dispatcher's path). It is a
+//!   plain query: Turso refuses the `EXISTS` of a hop or a tag in a
+//!   materialized view.
 //!
 //! The agreement between the two is pinned by the property test in
 //! `holon-advice`.
@@ -16,8 +18,8 @@
 //! NULL, and `NOT NULL` is NULL (row excluded), whereas in-memory `!(missing ==
 //! v)` is `true` (row kept) — a divergence exactly under negation, which is the
 //! inhibitor arc this ADR leans on. We eliminate the class at the source: every
-//! leaf compiles to a **2-valued** SQL fragment (`x IS NOT NULL AND x = v`,
-//! `EXISTS(...)`, `NOT EXISTS(...)` are all never-NULL), so boolean algebra
+//! leaf compiles to a **2-valued** SQL fragment (`typeof(x) = 'text' AND x =
+//! v`, `EXISTS(...)`, `NOT EXISTS(...)` are all never-NULL), so boolean algebra
 //! over leaves agrees with the in-memory evaluator under arbitrary
 //! `And/Or/Not`.
 //!
@@ -37,6 +39,7 @@
 //! type appears. It is not implemented yet: it would perturb the
 //! `flutter_rust_bridge:non_opaque` bridge that `Predicate` crosses.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -76,8 +79,17 @@ pub enum FieldRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operand {
-    Lit(Value),
+    Lit(GuardLiteral),
     Builtin(BuiltinRef),
+}
+
+/// The literals a guard can compare a field with: the kinds whose comparison
+/// means the same in memory and in SQL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GuardLiteral {
+    String(String),
+    Integer(i64),
 }
 
 /// Comparison operator for [`Pattern::Field`].
@@ -320,6 +332,13 @@ pub enum GuardEvalError {
         "the row carries no column {column:?} of relation {relation:?}, so the guard has no answer"
     )]
     MissingColumn { relation: String, column: String },
+    #[error(
+        "property key {key:?} holds a quote, a backslash or a control character, which a JSON path \
+         cannot spell"
+    )]
+    UnsupportedPropertyKey { key: String },
+    #[error("a path predicate names no block: its path has no segment")]
+    EmptyPath,
 }
 
 impl Subject {
@@ -399,10 +418,10 @@ fn resolve_builtin(b: &BuiltinRef, world: &InMemoryWorld) -> String {
     }
 }
 
-fn resolve_operand(op: &Operand, world: &InMemoryWorld) -> Value {
+fn resolve_operand(op: &Operand, world: &InMemoryWorld) -> GuardLiteral {
     match op {
         Operand::Lit(v) => v.clone(),
-        Operand::Builtin(b) => Value::String(resolve_builtin(b, world)),
+        Operand::Builtin(b) => GuardLiteral::String(resolve_builtin(b, world)),
     }
 }
 
@@ -491,7 +510,7 @@ impl Pattern {
                 let block = block_row("has_tag")?;
                 Ok(block.tags.iter().any(|t| t == tag))
             }
-            Pattern::BlockExists(path) => Ok(path_exists(path, world)),
+            Pattern::BlockExists(path) => path_exists(path, world),
             Pattern::Parent(inner) => {
                 let block = block_row("parent")?;
                 match block
@@ -566,46 +585,74 @@ fn field_value(block: &WorldBlock, field: &FieldRef) -> Option<Value> {
     }
 }
 
-/// Two-valued comparison: an absent left side fails every operator except
-/// `Ne`, which it satisfies — the same verdict as the SQL leaf. Public so the
+/// Two-valued comparison, with the same verdict as the SQL leaf. Public so the
 /// arc evaluator in `holon_net` decides a refinement the same way a guard
 /// decides the conjunct it was compiled from.
-pub fn compare_2valued(lhs: Option<&Value>, op: CmpOp, rhs: &Value) -> bool {
-    match op {
-        CmpOp::Eq => lhs == Some(rhs),
-        CmpOp::Ne => lhs != Some(rhs),
-        CmpOp::Gt | CmpOp::Lt | CmpOp::Gte | CmpOp::Lte => {
-            let (Some(l), Some(r)) = (lhs.and_then(Value::as_f64), rhs.as_f64()) else {
-                return false;
+///
+/// A cell equals a literal only when both are numbers or both are texts. A
+/// boolean is the number 1 or 0, because a SQL column has no boolean type. `!=`
+/// is exactly "not `==`", so an absent cell satisfies it. The ordered operators
+/// hold only between numbers.
+///
+/// One limit: a list or a map is neither kind here, while SQL reads a property
+/// that holds one as its JSON text.
+pub fn compare_2valued(lhs: Option<&Value>, op: CmpOp, rhs: &GuardLiteral) -> bool {
+    let ordering = match rhs {
+        GuardLiteral::String(literal) => {
+            let same = matches!(lhs, Some(Value::String(s) | Value::DateTime(s)) if s == literal);
+            return match op {
+                CmpOp::Eq => same,
+                CmpOp::Ne => !same,
+                CmpOp::Gt | CmpOp::Lt | CmpOp::Gte | CmpOp::Lte => false,
             };
-            match op {
-                CmpOp::Gt => l > r,
-                CmpOp::Lt => l < r,
-                CmpOp::Gte => l >= r,
-                CmpOp::Lte => l <= r,
-                _ => unreachable!(),
-            }
         }
+        GuardLiteral::Integer(literal) => match lhs {
+            Some(Value::Integer(i)) => Some(i.cmp(literal)),
+            Some(Value::Boolean(b)) => Some(i64::from(*b).cmp(literal)),
+            Some(Value::Float(f)) => cmp_float_with_integer(*f, *literal),
+            _ => None,
+        },
+    };
+    match op {
+        CmpOp::Eq => ordering == Some(Ordering::Equal),
+        CmpOp::Ne => ordering != Some(Ordering::Equal),
+        CmpOp::Gt => ordering == Some(Ordering::Greater),
+        CmpOp::Lt => ordering == Some(Ordering::Less),
+        CmpOp::Gte => ordering.is_some_and(Ordering::is_ge),
+        CmpOp::Lte => ordering.is_some_and(Ordering::is_le),
     }
+}
+
+/// Compare by exact value; `None` for NaN. Going through `i as f64` would make
+/// 2^53 + 1 equal to 2^53.
+fn cmp_float_with_integer(f: f64, i: i64) -> Option<Ordering> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if f >= TWO_POW_63 {
+        return Some(Ordering::Greater);
+    }
+    if f < -TWO_POW_63 {
+        return Some(Ordering::Less);
+    }
+    let fraction = f.fract().partial_cmp(&0.0)?;
+    Some((f.trunc() as i64).cmp(&i).then(fraction))
 }
 
 /// Does some block in the world match `path`? Suffix-matches the parent chain:
 /// the leaf's name equals the last segment, its parent's name the previous,
 /// etc.
-fn path_exists(path: &PathPattern, world: &InMemoryWorld) -> bool {
-    assert!(
-        !path.segments.is_empty(),
-        "path_exists: empty path pattern is ill-formed (parser must reject)"
-    );
+fn path_exists(path: &PathPattern, world: &InMemoryWorld) -> Result<bool, GuardEvalError> {
+    if path.segments.is_empty() {
+        return Err(GuardEvalError::EmptyPath);
+    }
     let names: Vec<String> = path
         .segments
         .iter()
         .map(|s| resolve_segment(s, world))
         .collect();
-    world
+    Ok(world
         .blocks
         .iter()
-        .any(|leaf| block_matches_chain(leaf, &names, world))
+        .any(|leaf| block_matches_chain(leaf, &names, world)))
 }
 
 fn block_matches_chain(leaf: &WorldBlock, names: &[String], world: &InMemoryWorld) -> bool {
@@ -637,7 +684,7 @@ pub trait SchemaAbstraction {
     /// SQL for a block alias's name column.
     fn name_column(&self, alias: &str) -> String;
     /// SQL reading a JSON property of a block alias.
-    fn property_expr(&self, alias: &str, key: &str) -> String;
+    fn property_expr(&self, alias: &str, key: &str) -> Result<String, GuardEvalError>;
     /// SQL for a block alias's parent-id column (path chain joins).
     fn parent_id_column(&self, alias: &str) -> String;
     /// A 2-valued `EXISTS(...)` fragment: block `alias` carries `tag`.
@@ -661,8 +708,9 @@ impl SchemaAbstraction for CurrentSchema {
     fn name_column(&self, alias: &str) -> String {
         format!("{alias}.name")
     }
-    fn property_expr(&self, alias: &str, key: &str) -> String {
-        format!("json_extract({alias}.properties, '$.{}')", sql_ident(key))
+    fn property_expr(&self, alias: &str, key: &str) -> Result<String, GuardEvalError> {
+        let path = sql_property_path(key)?;
+        Ok(format!("json_extract({alias}.properties, {path})"))
     }
     fn parent_id_column(&self, alias: &str) -> String {
         format!("{alias}.parent_id")
@@ -732,11 +780,11 @@ enum SqlSubject {
 }
 
 impl Guard {
-    /// Compile this guard to a matview-eligible `SELECT` (ADR 0024 P1b reactive
-    /// path). Returns exactly the rows the in-memory [`Guard::evaluate`] binds:
-    /// the clock row (enabled/disabled) for a clock subject, matching block ids
-    /// for a block subject. Deterministic — `{today}` reads the `clock`
-    /// relation, never `date('now')`.
+    /// Compile this guard to a `SELECT` (ADR 0024 P1b). Returns exactly the
+    /// rows the in-memory [`Guard::evaluate`] binds: the clock row
+    /// (enabled/disabled) for a clock subject, matching block ids for a block
+    /// subject. Deterministic — `{today}` reads the `clock` relation, never
+    /// `date('now')`.
     pub fn to_sql(&self, schema: &dyn SchemaAbstraction) -> Result<String, GuardEvalError> {
         match &self.subject {
             Subject::Clock => {
@@ -827,39 +875,32 @@ impl Pattern {
             }),
         };
         Ok(match self {
-            Pattern::Field {
-                field: FieldRef::Column { relation, name },
-                op,
-                rhs,
-            } => {
-                // A block subject reads the block relation's own columns;
-                // any other relation needs a relation subject to iterate.
-                let alias = match &ctx.subject {
-                    SqlSubject::Relation { alias } => alias.clone(),
-                    SqlSubject::Block { alias } if relation == crate::schema::block::RELATION => {
-                        alias.clone()
-                    }
-                    _ => {
-                        return Err(GuardEvalError::WrongWorld {
-                            relation: relation.clone(),
-                        });
-                    }
-                };
-                let alias = &alias;
-                // The column is checked against the relation's declared field
-                // list when the guard parses, so it is an identifier here.
-                let rhs = operand_sql(rhs, ctx)?;
-                cmp_2valued_sql(&format!("{alias}.{name}"), *op, &rhs)
-            }
             Pattern::Field { field, op, rhs } => {
-                let alias = block_alias("a field comparison")?;
                 let lhs = match field {
-                    FieldRef::Name => ctx.schema.name_column(&alias),
-                    FieldRef::Property(k) => ctx.schema.property_expr(&alias, k),
-                    FieldRef::Column { .. } => unreachable!("matched by the arm above"),
+                    FieldRef::Name => ctx.schema.name_column(&block_alias("a field comparison")?),
+                    FieldRef::Property(k) => ctx
+                        .schema
+                        .property_expr(&block_alias("a field comparison")?, k)?,
+                    // A block subject reads the block relation's own columns;
+                    // any other relation needs a relation subject to iterate.
+                    // The column is checked against the relation's declared
+                    // field list when the guard parses, so it is an
+                    // identifier here.
+                    FieldRef::Column { relation, name } => match &ctx.subject {
+                        SqlSubject::Relation { alias } => format!("{alias}.{name}"),
+                        SqlSubject::Block { alias }
+                            if relation == crate::schema::block::RELATION =>
+                        {
+                            format!("{alias}.{name}")
+                        }
+                        _ => {
+                            return Err(GuardEvalError::WrongWorld {
+                                relation: relation.clone(),
+                            });
+                        }
+                    },
                 };
-                let rhs = operand_sql(rhs, ctx)?;
-                cmp_2valued_sql(&lhs, *op, &rhs)
+                cmp_2valued_sql(&lhs, *op, rhs, ctx)?
             }
             Pattern::HasTag(tag) => {
                 let alias = block_alias("has_tag")?;
@@ -929,13 +970,6 @@ impl Pattern {
     }
 }
 
-fn operand_sql(op: &Operand, ctx: &SqlCtx) -> Result<String, GuardEvalError> {
-    match op {
-        Operand::Lit(v) => Ok(sql_value(v)),
-        Operand::Builtin(b) => builtin_sql(b, ctx),
-    }
-}
-
 fn builtin_sql(b: &BuiltinRef, ctx: &SqlCtx) -> Result<String, GuardEvalError> {
     match b {
         BuiltinRef::Today => match &ctx.subject {
@@ -950,26 +984,43 @@ fn builtin_sql(b: &BuiltinRef, ctx: &SqlCtx) -> Result<String, GuardEvalError> {
     }
 }
 
-/// 2-valued comparison SQL, the same verdict as [`compare_2valued`]: a NULL lhs
-/// fails every operator except `<>`.
-fn cmp_2valued_sql(lhs: &str, op: CmpOp, rhs: &str) -> String {
-    match op {
-        CmpOp::Eq => format!("({lhs} IS NOT NULL AND {lhs} = {rhs})"),
-        CmpOp::Ne => format!("({lhs} IS NULL OR {lhs} <> {rhs})"),
-        CmpOp::Gt => format!("({lhs} IS NOT NULL AND {lhs} > {rhs})"),
-        CmpOp::Lt => format!("({lhs} IS NOT NULL AND {lhs} < {rhs})"),
-        CmpOp::Gte => format!("({lhs} IS NOT NULL AND {lhs} >= {rhs})"),
-        CmpOp::Lte => format!("({lhs} IS NOT NULL AND {lhs} <= {rhs})"),
-    }
+/// 2-valued comparison SQL, the same verdict as [`compare_2valued`]. The kind
+/// test comes first: without it SQLite converts the literal to the column's
+/// affinity, so an INTEGER 1 would equal the text `'1'`.
+fn cmp_2valued_sql(
+    lhs: &str,
+    op: CmpOp,
+    rhs: &Operand,
+    ctx: &SqlCtx,
+) -> Result<String, GuardEvalError> {
+    let text = |sql: String| (format!("typeof({lhs}) = 'text'"), sql, false);
+    let (kind, rhs, ordered) = match rhs {
+        Operand::Lit(GuardLiteral::String(s)) => text(sql_string(s)),
+        Operand::Builtin(b) => text(builtin_sql(b, ctx)?),
+        Operand::Lit(GuardLiteral::Integer(i)) => (
+            format!("typeof({lhs}) IN ('integer', 'real')"),
+            i.to_string(),
+            true,
+        ),
+    };
+    let leaf = |op: &str| format!("({kind} AND {lhs} {op} {rhs})");
+    Ok(match op {
+        CmpOp::Eq => leaf("="),
+        CmpOp::Ne => format!("NOT {}", leaf("=")),
+        CmpOp::Gt | CmpOp::Lt | CmpOp::Gte | CmpOp::Lte if !ordered => "0".to_string(),
+        CmpOp::Gt => leaf(">"),
+        CmpOp::Lt => leaf("<"),
+        CmpOp::Gte => leaf(">="),
+        CmpOp::Lte => leaf("<="),
+    })
 }
 
 /// A `[NOT] EXISTS` anti-join over a chain of parent self-joins. The leaf alias
 /// is `p0`; each ancestor is `p1`, `p2`, … up the `parent_id` chain.
 fn block_exists_sql(path: &PathPattern, ctx: &SqlCtx) -> Result<String, GuardEvalError> {
-    assert!(
-        !path.segments.is_empty(),
-        "block_exists_sql: empty path pattern is ill-formed (parser must reject)"
-    );
+    if path.segments.is_empty() {
+        return Err(GuardEvalError::EmptyPath);
+    }
     let block = ctx.schema.block_relation();
     // segments: nearest-parent last, so the leaf is the *last* segment → p0.
     // Each ancestor pN joins on pN.id = p{N-1}.parent_id.
@@ -1002,32 +1053,21 @@ fn segment_sql(seg: &PathSegment, ctx: &SqlCtx) -> Result<String, GuardEvalError
     }
 }
 
-/// SQL literal for a [`Value`].
-fn sql_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => sql_string(s),
-        Value::Integer(i) => i.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
-        Value::Null => "NULL".to_string(),
-        other => panic!("sql_value: unsupported literal variant for a guard operand: {other:?}"),
-    }
-}
-
 pub fn sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// A JSON path key inside `json_extract(..., '$.KEY')`. Rejects `'` so it
-/// cannot break out of the surrounding SQL string literal
-/// (parse-don't-validate: the key is an identifier position, validated not
-/// escaped).
-pub fn sql_ident(key: &str) -> String {
-    assert!(
-        !key.contains('\'') && !key.contains('$'),
-        "sql_ident: property key {key:?} contains a reserved character"
-    );
-    key.to_string()
+/// The SQL string of the JSON path that reads exactly the key `key`. The key is
+/// quoted in the path, so a `.` or `[` in it does not walk into a nested value.
+/// Turso compares a quoted path key byte for byte, so a key that needs a JSON
+/// escape is refused.
+pub fn sql_property_path(key: &str) -> Result<String, GuardEvalError> {
+    if key.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
+        return Err(GuardEvalError::UnsupportedPropertyKey {
+            key: key.to_string(),
+        });
+    }
+    Ok(sql_string(&format!("$.\"{key}\"")))
 }
 
 // ─── Guard-string parser (the `when:` sugar) ──────────────────────────────
@@ -1085,6 +1125,11 @@ pub enum GuardParseError {
          cannot be evaluated"
     )]
     UnboundRelation { relation: String },
+    #[error(
+        "guard orders {field:?} against the text {literal:?}; `>`, `<`, `>=` and `<=` compare \
+         numbers only"
+    )]
+    OrderedTextComparison { field: String, literal: String },
 }
 
 impl Guard {
@@ -1102,10 +1147,12 @@ impl Guard {
 
     /// Wrap a body [`Pattern`] into a [`Guard`], inferring the [`Subject`] from
     /// builtin usage (any [`BuiltinRef`] ⇒ [`Subject::Clock`]) and rejecting a
-    /// body that mixes a builtin with a subject-block predicate. The single
+    /// body that mixes a builtin with a subject-block predicate or orders a
+    /// field against a text. The single
     /// source of truth both the `when:` sugar and the canonical arc form use,
     /// so the two authoring surfaces yield identical guards.
     pub fn from_body(body: Pattern) -> Result<Guard, GuardParseError> {
+        refuse_ordered_text(&body)?;
         let uses_builtin = pattern_uses_builtin(&body);
         let uses_block = pattern_uses_block_predicate(&body);
 
@@ -1143,6 +1190,29 @@ impl Guard {
             Subject::Block
         };
         Ok(Guard { subject, body })
+    }
+}
+
+fn refuse_ordered_text(p: &Pattern) -> Result<(), GuardParseError> {
+    match p {
+        Pattern::Field {
+            field,
+            op: CmpOp::Gt | CmpOp::Lt | CmpOp::Gte | CmpOp::Lte,
+            rhs: Operand::Lit(GuardLiteral::String(literal)),
+        } => Err(GuardParseError::OrderedTextComparison {
+            field: match field {
+                FieldRef::Name => "name".to_string(),
+                FieldRef::Property(key) => key.clone(),
+                FieldRef::Column { relation, name } => format!("{relation}.{name}"),
+            },
+            literal: literal.clone(),
+        }),
+        Pattern::Field { .. } | Pattern::HasTag(_) | Pattern::BlockExists(_) => Ok(()),
+        Pattern::And(ps) | Pattern::Or(ps) => ps.iter().try_for_each(refuse_ordered_text),
+        Pattern::Not(inner)
+        | Pattern::Parent(inner)
+        | Pattern::Child(inner)
+        | Pattern::Sibling(inner) => refuse_ordered_text(inner),
     }
 }
 
@@ -1547,12 +1617,12 @@ impl TokenParser {
 /// The tokenizer marks a string literal with a leading `"` (an empty literal
 /// is that marker alone). Anything that is neither that nor a run of digits is
 /// refused by name.
-fn parse_literal(raw: &str) -> Result<Value, GuardParseError> {
+fn parse_literal(raw: &str) -> Result<GuardLiteral, GuardParseError> {
     if let Some(text) = raw.strip_prefix('"') {
-        return Ok(Value::String(text.to_string()));
+        return Ok(GuardLiteral::String(text.to_string()));
     }
     raw.parse::<i64>()
-        .map(Value::Integer)
+        .map(GuardLiteral::Integer)
         .map_err(|_| GuardParseError::UnexpectedToken {
             token: raw.to_string(),
         })
@@ -1617,7 +1687,7 @@ mod tests {
                     name: "config_status".to_string(),
                 },
                 op: CmpOp::Eq,
-                rhs: Operand::Lit(Value::String("unconfigured".to_string())),
+                rhs: Operand::Lit(GuardLiteral::String("unconfigured".to_string())),
             }
         );
 
@@ -1630,7 +1700,7 @@ mod tests {
                     name: "configurable".to_string(),
                 },
                 op: CmpOp::Ne,
-                rhs: Operand::Lit(Value::Integer(1)),
+                rhs: Operand::Lit(GuardLiteral::Integer(1)),
             }
         );
 
@@ -1644,7 +1714,7 @@ mod tests {
                     name: "configure_progress".to_string(),
                 },
                 op: CmpOp::Eq,
-                rhs: Operand::Lit(Value::String(String::new())),
+                rhs: Operand::Lit(GuardLiteral::String(String::new())),
             }
         );
 
@@ -1866,25 +1936,37 @@ mod tests {
         assert!(sql.contains("block_tags"), "tag anti-join: {sql}");
     }
 
+    /// A closed list of JSON kinds, so no property test: the other kinds have
+    /// no comparison that means the same in memory and in SQL.
     #[test]
-    fn field_eq_is_two_valued_under_negation() {
-        // A property-eq that is missing must be *false* (not NULL) so `Not`
-        // agrees.
+    fn a_guard_literal_is_a_string_or_an_integer() {
+        for (json, literal) in [
+            ("\"x\"", GuardLiteral::String("x".to_string())),
+            ("-3", GuardLiteral::Integer(-3)),
+        ] {
+            let operand: Operand = serde_json::from_str(&format!("{{\"lit\":{json}}}")).unwrap();
+            assert_eq!(operand, Operand::Lit(literal));
+            assert_eq!(
+                serde_json::to_string(&operand).unwrap(),
+                format!("{{\"lit\":{json}}}")
+            );
+        }
+        for json in ["null", "true", "1.5", "[]", "{}"] {
+            let refused = serde_json::from_str::<GuardLiteral>(json);
+            assert!(refused.is_err(), "{json} became {refused:?}");
+        }
+    }
+
+    /// One state, so no property test.
+    #[test]
+    fn a_path_without_a_segment_is_an_error_in_both_evaluators() {
         let g = Guard {
             subject: Subject::Block,
-            body: Pattern::Not(Box::new(Pattern::Field {
-                field: FieldRef::Property("kind".to_string()),
-                op: CmpOp::Eq,
-                rhs: Operand::Lit(Value::String("note".to_string())),
-            })),
+            body: Pattern::BlockExists(PathPattern { segments: vec![] }),
         };
-        let sql = g
-            .to_sql(&CurrentSchema)
-            .expect("a block/clock guard compiles");
-        assert!(sql.contains("IS NOT NULL"), "2-valued eq: {sql}");
         let world = InMemoryWorld::new(vec![wb("a", "A", None, &[])], "d");
-        // kind is missing ⇒ eq is false ⇒ NOT is true ⇒ block matches.
-        assert!(g.evaluate(&world).expect("a guard evaluates").enabled());
+        assert_eq!(g.evaluate(&world), Err(GuardEvalError::EmptyPath));
+        assert_eq!(g.to_sql(&CurrentSchema), Err(GuardEvalError::EmptyPath));
     }
 
     #[test]
@@ -1917,7 +1999,7 @@ mod tests {
                 name: "task_state".to_string(),
             },
             op,
-            rhs: Operand::Lit(Value::String("DONE".to_string())),
+            rhs: Operand::Lit(GuardLiteral::String("DONE".to_string())),
         };
         assert_eq!(g.subject, Subject::Block);
         assert_eq!(

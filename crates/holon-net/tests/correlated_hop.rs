@@ -12,10 +12,10 @@
 
 use holon_net::NetCompileError;
 use holon_net::guards::classify_guard;
-use holon_pattern::Value;
 use holon_pattern::pattern::CmpOp;
 use holon_pattern::pattern::FieldRef;
 use holon_pattern::pattern::Guard;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::OpGuard;
 use holon_pattern::pattern::Operand;
 use holon_pattern::pattern::Pattern;
@@ -33,7 +33,7 @@ fn a_parent_hop_conjunct_compiles_to_an_arc_rather_than_residue() {
                 name: "source_language".to_string(),
             },
             op: CmpOp::Eq,
-            rhs: Operand::Lit(Value::String("holon_rule".to_string())),
+            rhs: Operand::Lit(GuardLiteral::String("holon_rule".to_string())),
         })),
     };
     let classified = classify_guard(&guard, "op:block.probe").expect("within the bounds");

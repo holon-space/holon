@@ -24,9 +24,9 @@ use holon_net::TransitionMode;
 use holon_net::TransitionSource;
 use holon_net::conflicts;
 use holon_net::cycles;
-use holon_pattern::Value;
 use holon_pattern::arcs::ArcPlace;
 use holon_pattern::pattern::CmpOp;
+use holon_pattern::pattern::GuardLiteral;
 
 fn arc(field: &str, flow: Flow) -> NetArc {
     NetArc {
@@ -82,7 +82,7 @@ fn contended_net() -> CompiledNet {
 fn a_refinement() -> Refinement {
     Refinement::Cell {
         op: CmpOp::Eq,
-        rhs: Value::String("source".to_string()),
+        rhs: GuardLiteral::String("source".to_string()),
     }
 }
 

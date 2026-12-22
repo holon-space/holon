@@ -24,6 +24,7 @@ use holon_pattern::arcs::ArcRelation;
 use holon_pattern::pattern::CmpOp;
 use holon_pattern::pattern::FieldRef;
 use holon_pattern::pattern::Guard;
+use holon_pattern::pattern::GuardLiteral;
 use holon_pattern::pattern::Operand;
 use holon_pattern::pattern::Pattern;
 use holon_pattern::pattern::Subject;
@@ -47,7 +48,7 @@ fn col(name: &str, value: &str) -> Pattern {
             name: name.to_string(),
         },
         op: CmpOp::Eq,
-        rhs: Operand::Lit(Value::String(value.to_string())),
+        rhs: Operand::Lit(GuardLiteral::String(value.to_string())),
     }
 }
 

@@ -1,0 +1,26 @@
+id: no-panic-in-guard-sql
+language: rust
+severity: error
+message: |
+  A function that builds guard SQL must return an `Err`, not panic: a guard can
+  arrive deserialized, so a bad part is data and not a programming error.
+files:
+  - "**/crates/holon-pattern/src/**"
+rule:
+  kind: macro_invocation
+  has:
+    field: macro
+    regex: '^(panic|assert|unreachable)$'
+  inside:
+    kind: function_item
+    has:
+      field: name
+      regex: 'sql'
+    stopBy: end
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: '^tests$'
+      stopBy: end
