@@ -519,6 +519,11 @@ impl Drop for BackgroundStep {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    use proptest::prelude::*;
+
     use super::*;
 
     fn steps_of(report: &BootReport, reason: SkipReason) -> Vec<BootStep> {
@@ -739,5 +744,288 @@ mod tests {
                 BootStep::FileWatcherReadySignal,
             ]
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Call {
+        Performed,
+        Absent(&'static str),
+        InBackground,
+        Failed(&'static str),
+        HandlePerformed,
+        HandleFailed(&'static str),
+        HandleDropped,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Demanded {
+        Performed,
+        Absent(&'static str),
+        InBackground,
+        Failed(&'static str),
+    }
+
+    impl Demanded {
+        fn word(self) -> &'static str {
+            match self {
+                Self::Performed => "performed",
+                Self::Absent(_) => "absent by config",
+                Self::InBackground => "in background",
+                Self::Failed(_) => "failed",
+            }
+        }
+    }
+
+    /// What the report demands of a step, and the call that decided it.
+    type Model = [Option<(usize, Demanded)>; 2];
+
+    #[derive(PartialEq, Debug)]
+    struct Observed {
+        skipped: Vec<SkippedStep>,
+        failed: Vec<(BootStep, String)>,
+        in_background: Vec<BootStep>,
+        ended: u64,
+    }
+
+    fn demanded_report(
+        capabilities: PlatformCapabilities,
+        steps: [BootStep; 2],
+        model: &Model,
+        ended: u64,
+    ) -> Observed {
+        let mut recorded: Vec<(usize, BootStep, Demanded)> = steps
+            .into_iter()
+            .zip(model)
+            .filter_map(|(step, entry)| entry.map(|(call, result)| (call, step, result)))
+            .collect();
+        recorded.sort_by_key(|(call, ..)| *call);
+        let skipped = BootStep::ALL
+            .into_iter()
+            .filter_map(|step| {
+                let reason = match recorded.iter().find(|(_, s, _)| *s == step) {
+                    Some((_, _, Demanded::Absent(why))) => SkipReason::ConfigAbsent(why),
+                    Some(_) => return None,
+                    None => match step.requires() {
+                        Some(capability) if !capabilities.has(capability) => {
+                            SkipReason::MissingCapability(capability)
+                        }
+                        _ => SkipReason::NoPlatformReason,
+                    },
+                };
+                Some(SkippedStep { step, reason })
+            })
+            .collect();
+        Observed {
+            skipped,
+            failed: recorded
+                .iter()
+                .filter_map(|(_, step, result)| match result {
+                    Demanded::Failed(why) => Some((*step, why.to_string())),
+                    _ => None,
+                })
+                .collect(),
+            in_background: recorded
+                .iter()
+                .filter(|(_, _, result)| *result == Demanded::InBackground)
+                .map(|(_, step, _)| *step)
+                .collect(),
+            ended,
+        }
+    }
+
+    /// Runs `calls`, each on one of the two `steps`, against the model. A
+    /// handle call on a step without a live handle is no call.
+    fn check_calls(
+        capabilities: PlatformCapabilities,
+        steps: [BootStep; 2],
+        calls: &[(usize, Call)],
+    ) -> Result<(), String> {
+        let disclosure = BootDisclosure::new(capabilities);
+        // Closed before the first call, so its live lists must follow each one.
+        let early = disclosure.clone().finish();
+        let mut handles: [Option<BackgroundStep>; 2] = [None, None];
+        let mut model: Model = [None, None];
+        let mut ended = 0;
+
+        let mut run = || {
+            for (n, &(i, call)) in calls.iter().enumerate() {
+                let step = steps[i];
+                let red = |what: String| Err(format!("call {n} {call:?} on `{step}`: {what}"));
+                let (new, ends_handle) = match call {
+                    Call::Performed => (Demanded::Performed, false),
+                    Call::Absent(why) => (Demanded::Absent(why), false),
+                    Call::InBackground => (Demanded::InBackground, false),
+                    Call::Failed(why) => (Demanded::Failed(why), false),
+                    Call::HandlePerformed => (Demanded::Performed, true),
+                    Call::HandleFailed(why) => (Demanded::Failed(why), true),
+                    Call::HandleDropped => (
+                        Demanded::Failed("its task ended without reporting an outcome"),
+                        true,
+                    ),
+                };
+                if ends_handle && handles[i].is_none() {
+                    continue;
+                }
+                let handle = ends_handle.then(|| handles[i].take()).flatten();
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    match call {
+                        Call::Performed => disclosure.performed(step),
+                        Call::Absent(why) => disclosure.absent_by_config(step, why),
+                        Call::InBackground => return Some(disclosure.in_background(step)),
+                        Call::Failed(why) => disclosure.failed(step, why),
+                        Call::HandlePerformed => handle.unwrap().performed(),
+                        Call::HandleFailed(why) => handle.unwrap().failed(why),
+                        Call::HandleDropped => drop(handle),
+                    }
+                    None
+                }));
+
+                let refused = match (model[i], new) {
+                    _ if ends_handle => None,
+                    (None, _)
+                    | (Some((_, Demanded::Performed)), Demanded::Performed)
+                    | (Some((_, Demanded::Absent(_))), Demanded::Absent(_)) => None,
+                    (Some((_, recorded)), _) => Some(recorded),
+                };
+                match (outcome, refused) {
+                    (Ok(handle), None) => {
+                        if handle.is_some() {
+                            handles[i] = handle;
+                        }
+                        if ends_handle || model[i].is_none() {
+                            model[i] = Some((n, new));
+                        }
+                        ended += u64::from(ends_handle);
+                    }
+                    (Err(payload), Some(recorded)) => {
+                        let text = payload
+                            .downcast_ref::<String>()
+                            .expect("a formatted panic text");
+                        for part in [step.label(), recorded.word(), new.word()] {
+                            if !text.contains(part) {
+                                return red(format!("the panic {text:?} does not name {part:?}"));
+                            }
+                        }
+                    }
+                    (Ok(handle), Some(recorded)) => {
+                        std::mem::forget(handle);
+                        return red(format!("no panic, but the step is already {recorded:?}"));
+                    }
+                    (Err(_), None) => return red("a panic, but the call is legal".to_string()),
+                }
+
+                let demanded = demanded_report(capabilities, steps, &model, ended);
+                for (name, report) in [("early", None), ("new", Some(disclosure.clone()))] {
+                    let observed = catch_unwind(AssertUnwindSafe(|| {
+                        let new = report.map(BootDisclosure::finish);
+                        let live = new.as_ref().unwrap_or(&early);
+                        let ended = lock(&live.state).ended.get();
+                        Observed {
+                            skipped: match &new {
+                                Some(new) => new.skipped().to_vec(),
+                                None => demanded.skipped.clone(),
+                            },
+                            failed: live.failed(),
+                            in_background: live.in_background(),
+                            ended,
+                        }
+                    }));
+                    match observed {
+                        Ok(observed) if observed == demanded => {}
+                        Ok(observed) => {
+                            return red(format!(
+                                "the {name} report says {observed:?}, demanded {demanded:?}"
+                            ));
+                        }
+                        Err(_) => return red(format!("the {name} report cannot be read")),
+                    }
+                }
+            }
+            Ok(())
+        };
+        let result = run();
+        if result.is_err() {
+            // A handle dropped on a broken ledger can abort the process and
+            // take the red with it.
+            for handle in handles {
+                std::mem::forget(handle);
+            }
+        }
+        result
+    }
+
+    /// Each step has one result: the first call decides it, only the live
+    /// handle of a background step changes it, and a different second call
+    /// panics and leaves the ledger readable.
+    #[test]
+    fn each_boot_step_has_exactly_one_result() {
+        const STEPS: [BootStep; 2] = [BootStep::SeedDefaultLayout, BootStep::OrgModeIngest];
+        let first = [
+            Call::Performed,
+            Call::Absent("no vault root"),
+            Call::InBackground,
+            Call::Failed("disk full"),
+        ];
+        let second = [
+            Call::Performed,
+            Call::Absent("no integrations"),
+            Call::InBackground,
+            Call::Failed("no network"),
+        ];
+        let mut fixed: Vec<Vec<Call>> = first
+            .iter()
+            .flat_map(|a| second.iter().map(|b| vec![*a, *b]))
+            .collect();
+        fixed.extend([
+            vec![],
+            vec![Call::InBackground, Call::HandlePerformed, Call::Performed],
+            vec![Call::InBackground, Call::HandleFailed("disk full")],
+            vec![Call::InBackground, Call::HandleDropped],
+            vec![
+                Call::InBackground,
+                Call::Failed("no network"),
+                Call::HandlePerformed,
+            ],
+        ]);
+
+        let mut reds = Vec::new();
+        for calls in fixed {
+            println!("fixed case {calls:?}");
+            let on_first_step: Vec<_> = calls.iter().map(|call| (0, *call)).collect();
+            if let Err(why) = check_calls(PlatformCapabilities::NATIVE, STEPS, &on_first_step) {
+                println!("RED {calls:?}: {why}");
+                reds.push(format!("{calls:?}: {why}"));
+            }
+        }
+        assert!(reds.is_empty(), "red fixed cases:\n{}", reds.join("\n"));
+
+        let why = || prop::sample::select(vec!["no vault root", "disk full"]);
+        let call = prop_oneof![
+            Just(Call::Performed),
+            why().prop_map(Call::Absent),
+            Just(Call::InBackground),
+            why().prop_map(Call::Failed),
+            Just(Call::HandlePerformed),
+            why().prop_map(Call::HandleFailed),
+            Just(Call::HandleDropped),
+        ];
+        let config = ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        proptest!(config, |(
+            capabilities in prop::sample::select(vec![
+                PlatformCapabilities::NATIVE,
+                PlatformCapabilities::BROWSER_WORKER,
+            ]),
+            steps in prop::sample::subsequence(BootStep::ALL.to_vec(), 2),
+            calls in prop::collection::vec((0..2usize, call), 0..=8),
+        )| {
+            println!("drawn case {capabilities:?} {steps:?} {calls:?}");
+            if let Err(why) = check_calls(capabilities, [steps[0], steps[1]], &calls) {
+                println!("RED {why}");
+                return Err(TestCaseError::fail(why));
+            }
+        });
     }
 }
