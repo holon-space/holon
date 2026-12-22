@@ -11,3 +11,5 @@ publish = false
 
 [dev-dependencies]
 serde_json.workspace = true
+syn.workspace = true
+proc-macro2 = { workspace = true, features = ["span-locations"] }

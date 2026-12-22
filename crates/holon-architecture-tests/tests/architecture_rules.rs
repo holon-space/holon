@@ -17,6 +17,13 @@ use std::process::Command;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use proc_macro2::Delimiter;
+use proc_macro2::Group;
+use proc_macro2::Ident;
+use proc_macro2::TokenStream;
+use proc_macro2::TokenTree;
+use syn::ext::IdentExt;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR at run time"),
@@ -436,8 +443,6 @@ fn a_dependency_guard_judges_the_crate_and_not_the_text() {
     assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
-const LATENCY_TARGET_MARKER: &str = r#"target: "holon_latency""#;
-
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("readable source dir") {
         let path = entry.expect("readable dir entry").path();
@@ -452,20 +457,83 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The lines of the `holon_latency` targets in `src` whose event is below INFO.
-fn latency_events_below_info(_file: &str, src: &str) -> Vec<usize> {
-    let lines: Vec<&str> = src.lines().collect();
-    let mut found = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if !line.contains(LATENCY_TARGET_MARKER) || line.trim_start().starts_with("//") {
-            continue;
-        }
-        let window = lines[i.saturating_sub(3)..=i].join("\n");
-        let sub_info = ["debug!(", "trace!(", "Level::DEBUG", "Level::TRACE"];
-        if sub_info.iter().any(|m| window.contains(m)) {
-            found.push(i + 1);
+fn tokens(file: &str, src: &str) -> TokenStream {
+    src.parse().unwrap_or_else(|e: proc_macro2::LexError| {
+        panic!(
+            "{file}:{} does not parse as Rust: {e}",
+            e.span().start().line
+        )
+    })
+}
+
+/// Calls `visit` with the token sequence of `stream`, then with that of each
+/// group in it, at every depth. Comments are gone and a literal is one token,
+/// so only code matches. A name behind a renamed import, a constant or a
+/// `concat!` passes unseen.
+fn walk(stream: TokenStream, visit: &mut dyn FnMut(&[TokenTree])) {
+    let sequence: Vec<TokenTree> = stream.into_iter().collect();
+    visit(&sequence);
+    for token in sequence {
+        if let TokenTree::Group(group) = token {
+            walk(group.stream(), visit);
         }
     }
+}
+
+fn is_ident(token: &TokenTree, name: &str) -> bool {
+    matches!(token, TokenTree::Ident(ident) if ident.unraw() == name)
+}
+
+fn is_punct(token: &TokenTree, c: char) -> bool {
+    matches!(token, TokenTree::Punct(punct) if punct.as_char() == c)
+}
+
+fn is_string(token: &TokenTree, value: &str) -> bool {
+    matches!(token, TokenTree::Literal(_))
+        && syn::parse2::<syn::LitStr>(token.clone().into()).is_ok_and(|s| s.value() == value)
+}
+
+/// Each `name ! group` in `sequence`, with the position of the name.
+fn macro_calls(sequence: &[TokenTree]) -> impl Iterator<Item = (usize, &Ident, &Group)> {
+    sequence
+        .windows(3)
+        .enumerate()
+        .filter_map(|(at, window)| match window {
+            [TokenTree::Ident(name), bang, TokenTree::Group(group)] if is_punct(bang, '!') => {
+                Some((at, name, group))
+            }
+            _ => None,
+        })
+}
+
+/// The lines of the `holon_latency` targets in `src` whose event is below INFO.
+fn latency_events_below_info(file: &str, src: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    // Not the target's value: an escape in the literal hides it from the text.
+    if !src.contains("target") {
+        return found;
+    }
+    walk(tokens(file, src), &mut |sequence| {
+        for (_, name, group) in macro_calls(sequence) {
+            let arguments: Vec<TokenTree> = group.stream().into_iter().collect();
+            let Some(target) = arguments.windows(3).find(|w| {
+                is_ident(&w[0], "target")
+                    && (is_punct(&w[1], ':') || is_punct(&w[1], '='))
+                    && is_string(&w[2], "holon_latency")
+            }) else {
+                continue;
+            };
+            let level_below_info = arguments.windows(4).any(|w| {
+                is_ident(&w[0], "Level")
+                    && is_punct(&w[1], ':')
+                    && is_punct(&w[2], ':')
+                    && (is_ident(&w[3], "DEBUG") || is_ident(&w[3], "TRACE"))
+            });
+            if level_below_info || name.unraw() == "debug" || name.unraw() == "trace" {
+                found.push(target[0].span().start().line);
+            }
+        }
+    });
     found
 }
 
@@ -697,12 +765,35 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     ("crates/holon/tests/sync_import_read_only_adoption.rs", 1),
 ];
 
-/// The `doc()` calls in `src`, whichever type they belong to.
-fn doc_calls(_file: &str, src: &str) -> usize {
-    src.lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .map(|l| l.matches(".doc()").count() + l.matches("LoroDocument::doc").count())
-        .sum()
+/// The `doc()` calls in `src`, whichever type they belong to: `.doc()`, and
+/// `LoroDocument::doc` as a call or as a value.
+fn doc_calls(file: &str, src: &str) -> usize {
+    let mut found = 0;
+    if !src.contains("doc") {
+        return found;
+    }
+    walk(tokens(file, src), &mut |sequence| {
+        for at in 0..sequence.len() {
+            let is_call = match &sequence[at..] {
+                [dot, doc, TokenTree::Group(arguments), ..] if is_punct(dot, '.') => {
+                    is_ident(doc, "doc")
+                        && arguments.delimiter() == Delimiter::Parenthesis
+                        && arguments.stream().is_empty()
+                }
+                [owner, rest @ ..] if is_ident(owner, "LoroDocument") => {
+                    let rest = match rest {
+                        [close, rest @ ..] if is_punct(close, '>') => rest,
+                        _ => rest,
+                    };
+                    matches!(rest, [a, b, doc, ..]
+                        if is_punct(a, ':') && is_punct(b, ':') && is_ident(doc, "doc"))
+                }
+                _ => false,
+            };
+            found += usize::from(is_call);
+        }
+    });
+    found
 }
 
 /// Every `doc()` call per file, whichever type it belongs to.
@@ -718,11 +809,6 @@ fn doc_calls_by_file(root: &Path) -> BTreeMap<String, usize> {
             .expect("source under repo root")
             .to_string_lossy()
             .replace('\\', "/");
-        // This file names the accessor in prose, on lines the comment filter
-        // misses. It has no Loro dependency, so nothing here can be an escape.
-        if rel == file!() {
-            continue;
-        }
         let src = std::fs::read_to_string(file).expect("readable rust source");
         let count = doc_calls(&rel, &src);
         if count > 0 {
@@ -736,14 +822,12 @@ fn doc_calls_by_file(root: &Path) -> BTreeMap<String, usize> {
 /// doc-boundary lock, so every call site can observe a write batch's interior.
 /// The blessed set is pinned per file by `DOC_ESCAPES`.
 ///
-/// Matching rule: on non-comment lines of every `.rs` under `crates/` and
+/// Matching rule: in the tokens of every `.rs` under `crates/` and
 /// `frontends/`, each `.doc()` and each `LoroDocument::doc` (the UFCS and
 /// method-reference forms) counts as an escape, less the per-file pins in
 /// `WRITE_TXN_DOC_SITES` and `UNRELATED_DOC_ACCESSOR_SITES`. Those two pin
 /// counts, not files and not receiver names, so an escape added next to a
-/// blessed call still lands in the diff. Definitions read `fn doc(` and so
-/// never match; a `.doc()` in a trailing `//` comment does match, which
-/// over-reports rather than under-reports.
+/// blessed call still lands in the diff.
 #[test]
 fn loro_doc_escapes_match_the_allow_list() {
     let root = repo_root();
@@ -845,7 +929,7 @@ const PROFILED_FORMAT_CRATES: &[&str] = &["holon-org-format", "holon", "holon-lo
 /// file. Production writes only through the chokepoint, which tells the doc's
 /// stable-id index about a write its commit announces only later. The others
 /// are tests building raw doc states (a peer's write, a merge) on purpose.
-/// The match is lexical (an aliased key passes); the index's
+/// The match is on tokens (an aliased key passes); the index's
 /// `open_batch_scans` cost tests catch a bypass the match misses.
 const STABLE_ID_WRITERS: &[(&str, usize)] = &[
     // The chokepoint itself.
@@ -889,23 +973,39 @@ const STABLE_ID_WRITERS: &[(&str, usize)] = &[
     ("crates/holon/tests/sync_import_read_only_adoption.rs", 3),
 ];
 
-/// `.insert(STABLE_ID` calls in `src` (any path prefix, any whitespace or line
-/// break after the parenthesis), skipping `//` comment lines.
-fn stable_id_inserts(_file: &str, src: &str) -> usize {
-    let code: String = src
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    code.match_indices(".insert(")
-        .filter(|(at, call)| {
-            let arg = code[at + call.len()..].trim_start();
-            let name =
-                arg.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
-            let path = &arg[..arg.len() - name.len()];
-            path == "STABLE_ID" || path.ends_with("::STABLE_ID")
-        })
-        .count()
+/// The `insert` calls in `src` whose key is a path that ends in `STABLE_ID`:
+/// the first argument of a method call, the second of `LoroMap::insert`.
+fn stable_id_inserts(file: &str, src: &str) -> usize {
+    let mut found = 0;
+    if !src.contains("STABLE_ID") {
+        return found;
+    }
+    walk(tokens(file, src), &mut |sequence| {
+        for at in 0..sequence.len() {
+            let [insert, TokenTree::Group(arguments), ..] = &sequence[at..] else {
+                continue;
+            };
+            if !is_ident(insert, "insert") || arguments.delimiter() != Delimiter::Parenthesis {
+                continue;
+            }
+            let key_position = match &sequence[..at] {
+                [.., dot] if is_punct(dot, '.') => 0,
+                [.., a, b] if is_punct(a, ':') && is_punct(b, ':') => 1,
+                _ => continue,
+            };
+            let arguments: Vec<TokenTree> = arguments.stream().into_iter().collect();
+            let key = arguments
+                .split(|token| is_punct(token, ','))
+                .nth(key_position);
+            found += usize::from(key.is_some_and(|key| {
+                key.last().is_some_and(|name| is_ident(name, "STABLE_ID"))
+                    && key
+                        .iter()
+                        .all(|t| matches!(t, TokenTree::Ident(_)) || is_punct(t, ':'))
+            }));
+        }
+    });
+    found
 }
 
 #[test]
@@ -922,10 +1022,6 @@ fn stable_ids_are_written_only_through_the_index_chokepoint() {
             .expect("source under repo root")
             .to_string_lossy()
             .replace('\\', "/");
-        // This file names the call in its failure message.
-        if rel == file!() {
-            continue;
-        }
         let src = std::fs::read_to_string(file).expect("readable rust source");
         let count = stable_id_inserts(&rel, &src);
         if count > 0 {
@@ -1280,47 +1376,52 @@ fn the_loro_document_store_reads_time_only_through_the_clock_port() {
 
 const MANIFEST_DIR_MACRO: &str = r#"env!("CARGO_MANIFEST_DIR")"#;
 
-/// Lines of `src` that use the compile-time manifest dir for anything but an
-/// `include_str!`/`include_bytes!` argument, skipping `//` comment lines.
-fn compile_time_manifest_dir_lines(_file: &str, src: &str) -> Vec<usize> {
-    src.match_indices("CARGO_MANIFEST_DIR")
-        .filter(|(i, name)| src[i + name.len()..].starts_with('"'))
-        .filter_map(|(i, _)| env_macro_start(&src[..i]))
-        .filter(|&start| {
-            let before = &src[..start];
-            let line_start = before.rfind('\n').map_or(0, |n| n + 1);
-            if before[line_start..].trim_start().starts_with("//") {
-                return false;
-            }
-            let included = before
-                .trim_end()
-                .strip_suffix("concat!(")
-                .map(str::trim_end)
-                .is_some_and(|b| b.ends_with("include_str!(") || b.ends_with("include_bytes!("));
-            !included
-        })
-        .map(|start| src[..start].matches('\n').count() + 1)
-        .collect()
+/// The first macro call of `sequence` when only its own path stands before it.
+fn leading_macro_call(sequence: &[TokenTree]) -> Option<(&Ident, &Group)> {
+    let (at, name, group) = macro_calls(sequence).next()?;
+    sequence[..at]
+        .iter()
+        .all(|t| matches!(t, TokenTree::Ident(_)) || is_punct(t, ':'))
+        .then_some((name, group))
 }
 
-/// Where the macro starts when `before` ends in `[path::]env!<delimiter>"`
-/// (a raw string allowed; `option_env!` matches too), the shape of a macro
-/// whose first argument is the string that follows.
-fn env_macro_start(before: &str) -> Option<usize> {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    let b = before.strip_suffix('"')?.trim_end_matches('#');
-    let b = b.strip_suffix('r').unwrap_or(b);
-    let mut b = b
-        .trim_end()
-        .strip_suffix(['(', '[', '{'])?
-        .trim_end()
-        .strip_suffix('!')?
-        .trim_end()
-        .strip_suffix("env")?;
-    while let Some(path) = b.trim_end().strip_suffix("::") {
-        b = path.trim_end().trim_end_matches(is_ident);
+/// Lines of `src` that use the compile-time manifest dir for anything but the
+/// start of an `include_str!`/`include_bytes!` path.
+fn compile_time_manifest_dir_lines(file: &str, src: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    // Not the variable name: an escape in the literal hides it from the text.
+    if !src.contains("env") {
+        return found;
     }
-    Some(b.len())
+    let mut included = Vec::new();
+    walk(tokens(file, src), &mut |sequence| {
+        for (at, name, group) in macro_calls(sequence) {
+            let arguments: Vec<TokenTree> = group.stream().into_iter().collect();
+            if (name.unraw() == "include_str" || name.unraw() == "include_bytes")
+                && let Some((concat, parts)) = leading_macro_call(&arguments)
+                && concat.unraw() == "concat"
+            {
+                let parts: Vec<TokenTree> = parts.stream().into_iter().collect();
+                included.extend(leading_macro_call(&parts).map(|(name, _)| name.span().start()));
+            }
+            let reads_manifest_dir = (name.unraw() == "env" || name.unraw() == "option_env")
+                && arguments
+                    .first()
+                    .is_some_and(|variable| is_string(variable, "CARGO_MANIFEST_DIR"));
+            if !reads_manifest_dir || included.contains(&name.span().start()) {
+                continue;
+            }
+            let mut path_start = at;
+            while let [.., TokenTree::Ident(_), a, b] = &sequence[..path_start]
+                && is_punct(a, ':')
+                && is_punct(b, ':')
+            {
+                path_start -= 3;
+            }
+            found.push(sequence[path_start].span().start().line);
+        }
+    });
+    found
 }
 
 /// `env!("CARGO_MANIFEST_DIR")` is the crate dir of the tree that BUILT the
@@ -1342,9 +1443,6 @@ fn files_are_located_through_the_run_time_manifest_dir() {
             .expect("source under repo root")
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == file!() {
-            continue;
-        }
         let src = std::fs::read_to_string(file).expect("readable rust source");
         for line in compile_time_manifest_dir_lines(&rel, &src) {
             offenders.push(format!("  {rel}:{line}"));
