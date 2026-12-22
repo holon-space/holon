@@ -452,6 +452,23 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The lines of the `holon_latency` targets in `src` whose event is below INFO.
+fn latency_events_below_info(_file: &str, src: &str) -> Vec<usize> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains(LATENCY_TARGET_MARKER) || line.trim_start().starts_with("//") {
+            continue;
+        }
+        let window = lines[i.saturating_sub(3)..=i].join("\n");
+        let sub_info = ["debug!(", "trace!(", "Level::DEBUG", "Level::TRACE"];
+        if sub_info.iter().any(|m| window.contains(m)) {
+            found.push(i + 1);
+        }
+    }
+    found
+}
+
 /// `holon_latency` events must be emitted at INFO or above.
 ///
 /// The turso fork's `workspace-hack` enables `tracing/release_max_level_info`,
@@ -471,16 +488,8 @@ fn latency_events_are_emitted_above_the_release_level_ceiling() {
     let mut offenders = Vec::new();
     for file in &files {
         let src = std::fs::read_to_string(file).expect("readable rust source");
-        let lines: Vec<&str> = src.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            if !line.contains(LATENCY_TARGET_MARKER) || line.trim_start().starts_with("//") {
-                continue;
-            }
-            let window = lines[i.saturating_sub(3)..=i].join("\n");
-            let sub_info = ["debug!(", "trace!(", "Level::DEBUG", "Level::TRACE"];
-            if sub_info.iter().any(|m| window.contains(m)) {
-                offenders.push(format!("{}:{}", file.display(), i + 1));
-            }
+        for line in latency_events_below_info(&file.display().to_string(), &src) {
+            offenders.push(format!("{}:{line}", file.display()));
         }
     }
 
@@ -688,6 +697,14 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     ("crates/holon/tests/sync_import_read_only_adoption.rs", 1),
 ];
 
+/// The `doc()` calls in `src`, whichever type they belong to.
+fn doc_calls(_file: &str, src: &str) -> usize {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| l.matches(".doc()").count() + l.matches("LoroDocument::doc").count())
+        .sum()
+}
+
 /// Every `doc()` call per file, whichever type it belongs to.
 fn doc_calls_by_file(root: &Path) -> BTreeMap<String, usize> {
     let mut files = Vec::new();
@@ -707,11 +724,7 @@ fn doc_calls_by_file(root: &Path) -> BTreeMap<String, usize> {
             continue;
         }
         let src = std::fs::read_to_string(file).expect("readable rust source");
-        let count: usize = src
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .map(|l| l.matches(".doc()").count() + l.matches("LoroDocument::doc").count())
-            .sum();
+        let count = doc_calls(&rel, &src);
         if count > 0 {
             found.insert(rel, count);
         }
@@ -878,7 +891,7 @@ const STABLE_ID_WRITERS: &[(&str, usize)] = &[
 
 /// `.insert(STABLE_ID` calls in `src` (any path prefix, any whitespace or line
 /// break after the parenthesis), skipping `//` comment lines.
-fn stable_id_inserts(src: &str) -> usize {
+fn stable_id_inserts(_file: &str, src: &str) -> usize {
     let code: String = src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -913,8 +926,8 @@ fn stable_ids_are_written_only_through_the_index_chokepoint() {
         if rel == file!() {
             continue;
         }
-        let count =
-            stable_id_inserts(&std::fs::read_to_string(file).expect("readable rust source"));
+        let src = std::fs::read_to_string(file).expect("readable rust source");
+        let count = stable_id_inserts(&rel, &src);
         if count > 0 {
             found.insert(rel, count);
         }
@@ -1269,7 +1282,7 @@ const MANIFEST_DIR_MACRO: &str = r#"env!("CARGO_MANIFEST_DIR")"#;
 
 /// Lines of `src` that use the compile-time manifest dir for anything but an
 /// `include_str!`/`include_bytes!` argument, skipping `//` comment lines.
-fn compile_time_manifest_dir_lines(src: &str) -> Vec<usize> {
+fn compile_time_manifest_dir_lines(_file: &str, src: &str) -> Vec<usize> {
     src.match_indices("CARGO_MANIFEST_DIR")
         .filter(|(i, name)| src[i + name.len()..].starts_with('"'))
         .filter_map(|(i, _)| env_macro_start(&src[..i]))
@@ -1333,7 +1346,7 @@ fn files_are_located_through_the_run_time_manifest_dir() {
             continue;
         }
         let src = std::fs::read_to_string(file).expect("readable rust source");
-        for line in compile_time_manifest_dir_lines(&src) {
+        for line in compile_time_manifest_dir_lines(&rel, &src) {
             offenders.push(format!("  {rel}:{line}"));
         }
     }
@@ -1374,7 +1387,7 @@ fn the_manifest_dir_lint_flags_exactly_the_run_time_paths() {
                         stmt
                     };
                     let src = format!("fn f() {{}}\n{stmt}\n");
-                    let flagged = compile_time_manifest_dir_lines(&src);
+                    let flagged = compile_time_manifest_dir_lines("case.rs", &src);
                     let want = if comment || included {
                         vec![]
                     } else {
@@ -1387,19 +1400,16 @@ fn the_manifest_dir_lint_flags_exactly_the_run_time_paths() {
     }
 }
 
-/// Each spelling of the macro that compiles and that rustfmt keeps as written.
+/// Each spelling of the macro that compiles.
 fn manifest_dir_macro_spellings() -> Vec<String> {
-    let mut spellings = Vec::new();
-    for path in ["", "std::", "core::"] {
-        for (open, close) in [("(", ")"), (" {", "}"), ("[", "]")] {
-            for tail in ["", ",", r#", "set by cargo""#] {
-                spellings.push(format!(
-                    r#"{path}env!{open}"CARGO_MANIFEST_DIR"{tail}{close}"#
-                ));
-            }
-        }
-    }
-    spellings
+    macro_spellings(&["", "std::", "core::"], "env", |gap| {
+        string_literals("CARGO_MANIFEST_DIR")
+            .into_iter()
+            .flat_map(|name| {
+                ["", ",", r#", "set by cargo""#].map(|tail| format!("{name}{gap}{tail}"))
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -1407,11 +1417,279 @@ fn every_spelling_of_the_compile_time_manifest_dir_is_flagged() {
     for spelling in manifest_dir_macro_spellings() {
         let src = format!("fn f() {{}}\nlet _ = PathBuf::from({spelling});\n");
         assert_eq!(
-            compile_time_manifest_dir_lines(&src),
+            compile_time_manifest_dir_lines("case.rs", &src),
             vec![2],
             "lint verdict on:\n{src}"
         );
     }
+}
+
+/// What may stand between two tokens.
+const TOKEN_GAPS: &[&str] = &["", " ", "\n    ", "/* c */"];
+
+/// Each way to write `value` as a string literal: plain, raw, and with the
+/// `_` as an escape.
+fn string_literals(value: &str) -> [String; 4] {
+    [
+        format!("\"{value}\""),
+        format!("r\"{value}\""),
+        format!("r#\"{value}\"#"),
+        format!("\"{}\"", value.replacen('_', r"\u{5f}", 1)),
+    ]
+}
+
+/// Each spelling of a call of the macro `name`: every path prefix, delimiter,
+/// token gap and argument text. `arguments` gets the gap.
+fn macro_spellings(
+    paths: &[&str],
+    name: &str,
+    arguments: impl Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut spellings = Vec::new();
+    for gap in TOKEN_GAPS {
+        for path in paths {
+            let path = path.replace("::", &format!("{gap}::{gap}"));
+            for (open, close) in [("(", ")"), ("{", "}"), ("[", "]")] {
+                for args in arguments(gap) {
+                    spellings.push(format!(
+                        "{path}{name}{gap}!{gap}{open}{gap}{args}{gap}{close}"
+                    ));
+                }
+            }
+        }
+    }
+    spellings
+}
+
+/// `spelling` in each place where it is text and no code: a line comment, a
+/// block comment, a doc comment and two string literals.
+fn as_text_only(spelling: &str) -> String {
+    let with_prefix = |prefix: &str| -> String {
+        spelling
+            .lines()
+            .map(|line| format!("{prefix} {line}\n"))
+            .collect()
+    };
+    format!(
+        "{}/* {spelling} */\n{}fn f() {{\n    let _ = {spelling:?};\n    let _ = \
+         r###\"{spelling}\"###;\n}}\n",
+        with_prefix("//"),
+        with_prefix("///"),
+    )
+}
+
+/// Runs `lint` on each source and compares its verdict with the wanted one.
+fn assert_verdicts<V: PartialEq + std::fmt::Debug>(
+    lint: impl Fn(&str, &str) -> V,
+    cases: Vec<(String, V)>,
+) {
+    let mut wrong = 0;
+    for (src, want) in &cases {
+        println!("case {src:?}");
+        let got = lint("case.rs", src);
+        if got != *want {
+            println!("RED  {src:?}: got {got:?}, want {want:?}");
+            wrong += 1;
+        }
+    }
+    assert!(
+        wrong == 0,
+        "{wrong} of {} sources got a wrong verdict, see the RED lines above",
+        cases.len(),
+    );
+}
+
+/// The full product of the spellings, so there is nothing left to draw at
+/// random.
+#[test]
+fn an_event_below_info_is_found_in_every_macro_spelling() {
+    let mut cases = Vec::new();
+    for (name, level, below) in [
+        ("debug", "", true),
+        ("trace", "", true),
+        ("event", "Level::DEBUG", true),
+        ("event", "tracing::Level::TRACE", true),
+        ("info", "", false),
+        ("error", "", false),
+        ("event", "Level::INFO", false),
+    ] {
+        let spellings = macro_spellings(&["", "tracing::"], name, |gap| {
+            let level = level.replace("::", &format!("{gap}::{gap}"));
+            let level = if level.is_empty() {
+                level
+            } else {
+                format!(",{gap}{level}")
+            };
+            string_literals("holon_latency")
+                .into_iter()
+                .flat_map(|target| {
+                    ["", ",", ", stage = 1, \"x\""]
+                        .map(|tail| format!("target{gap}:{gap}{target}{gap}{level}{gap}{tail}"))
+                })
+                .collect()
+        });
+        for spelling in spellings {
+            let src = format!("fn f() {{\n    {spelling};\n}}\n");
+            let line = src[..src.find("target").expect("the case has a target")]
+                .matches('\n')
+                .count()
+                + 1;
+            cases.push((src, if below { vec![line] } else { vec![] }));
+            cases.push((as_text_only(&spelling), vec![]));
+        }
+    }
+    let fixed: [(&str, &[usize]); 8] = [
+        (
+            "fn f() {\n    trace! {\n        a = 1,\n        b = 2,\n        c = 3,\n        d = 4,\n        \
+             target: \"holon_latency\"\n    }\n}\n",
+            &[7],
+        ),
+        (
+            "fn f() {\n    debug!(\"x\");\n    info!(target: \"holon_latency\", a = 1);\n}\n",
+            &[],
+        ),
+        (
+            "fn f() {\n    info!(target: \"holon_latency\", a = 1);\n    debug!(\"x\");\n}\n",
+            &[],
+        ),
+        (
+            "fn f() { debug!(target: \"holon_latency_other\", a = 1); }",
+            &[],
+        ),
+        (
+            "fn f() { debug!(target = \"holon_latency\", a = 1); }",
+            &[1],
+        ),
+        (
+            "fn f() { run(|| { debug!(target: \"holon_latency\", a = 1) }); }",
+            &[1],
+        ),
+        ("fn f() { debug!(a = \"holon_latency\"); }", &[]),
+        ("", &[]),
+    ];
+    cases.extend(fixed.map(|(src, want)| (src.to_string(), want.to_vec())));
+    assert_verdicts(latency_events_below_info, cases);
+}
+
+/// Each call shape in `calls` across the token gaps, as a statement and inside
+/// a macro argument, and as text only. `~` in a shape stands for the gap.
+fn call_cases(calls: &[String]) -> Vec<(String, usize)> {
+    let mut cases = Vec::new();
+    for call in calls {
+        for gap in TOKEN_GAPS {
+            let call = call.replace('~', gap);
+            cases.push((format!("fn f() {{ let _ = {call}; }}"), 1));
+            cases.push((format!("fn f() {{ assert!({call}.is_empty()); }}"), 1));
+            cases.push((format!("fn f() {{ {call}; run(|| {{ {call} }}); }}"), 2));
+            cases.push((as_text_only(&call), 0));
+        }
+    }
+    cases
+}
+
+/// The full product of the spellings, so there is nothing left to draw at
+/// random.
+#[test]
+fn a_doc_call_is_found_in_every_spelling() {
+    let mut calls = Vec::new();
+    for name in ["doc", "r#doc"] {
+        calls.push(format!("d~.~{name}~(~)"));
+        calls.push(format!("self.d()~.~{name}~(~)"));
+        for path in ["", "crate~::~", "holon_loro~::~"] {
+            calls.push(format!("{path}LoroDocument~::~{name}~(~&d~)"));
+            calls.push(format!("<~{path}LoroDocument~>~::~{name}~(~&d~)"));
+            calls.push(format!("ds.map(~{path}LoroDocument~::~{name}~)"));
+        }
+    }
+    let mut cases = call_cases(&calls);
+    for (src, want) in [
+        ("fn f() { assert!(d.doc().is_empty()); }", 1),
+        ("fn f() { LoroDocument::doc_id(&d); }", 0),
+        ("fn f() { d.docs(); }", 0),
+        ("fn f() { d.doc(x); }", 0),
+        ("fn f() { d.doc; }", 0),
+        ("impl A { fn doc(&self) -> &LoroDoc { &self.0 } }", 0),
+        ("", 0),
+    ] {
+        cases.push((src.to_string(), want));
+    }
+    assert_verdicts(doc_calls, cases);
+}
+
+/// The full product of the spellings, so there is nothing left to draw at
+/// random.
+#[test]
+fn a_stable_id_insert_is_found_in_every_spelling() {
+    let mut calls = Vec::new();
+    for insert in ["insert", "r#insert"] {
+        for key in [
+            "STABLE_ID",
+            "crate~::~STABLE_ID",
+            "holon_loro~::~stable_id_index~::~STABLE_ID",
+        ] {
+            for tail in ["", "~,"] {
+                calls.push(format!("m~.~{insert}~(~{key}~,~v{tail}~)"));
+                for map in ["LoroMap", "loro~::~LoroMap", "<~LoroMap~>"] {
+                    calls.push(format!("{map}~::~{insert}~(~&m~,~{key}~,~v{tail}~)"));
+                }
+            }
+        }
+    }
+    let mut cases = call_cases(&calls);
+    for (src, want) in [
+        ("fn f() { m.insert(\"k\", STABLE_ID); }", 0),
+        ("fn f() { m.insert(STABLE_ID_OLD, v); }", 0),
+        // Only a path is a key; a value built from the constant is not.
+        ("fn f() { m.insert(STABLE_ID.to_string(), v); }", 0),
+        ("fn f() { LoroMap::insert(&m, \"k\", STABLE_ID); }", 0),
+        ("fn f() { m.insert_container(STABLE_ID, v); }", 0),
+        ("fn f() { m.get(STABLE_ID); }", 0),
+        ("fn f() { m.insert(f(1, 2), STABLE_ID); }", 0),
+        ("fn f() { m.insert(); }", 0),
+        ("fn f() { S { a: insert(m, STABLE_ID) }; }", 0),
+        ("", 0),
+    ] {
+        cases.push((src.to_string(), want));
+    }
+    assert_verdicts(stable_id_inserts, cases);
+}
+
+/// Text that names the macro and calls that name another variable. The
+/// layouts of a real use are in the two tests above.
+#[test]
+fn the_manifest_dir_lint_passes_text_and_other_variables() {
+    let mut cases: Vec<(String, Vec<usize>)> = manifest_dir_macro_spellings()
+        .iter()
+        .map(|spelling| (as_text_only(spelling), vec![]))
+        .collect();
+    for (src, want) in [
+        ("fn f() { env!(\"CARGO_MANIFEST_DIR_X\"); }", vec![]),
+        ("fn f() { env!(\"CARGO\"); }", vec![]),
+        ("fn f() { std::env::var(\"CARGO_MANIFEST_DIR\"); }", vec![]),
+        ("fn f() { option_env!(\"CARGO_MANIFEST_DIR\"); }", vec![1]),
+        ("", vec![]),
+    ] {
+        cases.push((src.to_string(), want));
+    }
+    assert_verdicts(compile_time_manifest_dir_lines, cases);
+}
+
+/// A file that does not parse has no verdict, so each lint refuses it by name.
+#[test]
+fn a_file_that_is_not_rust_stops_each_token_lint() {
+    let src = "fn f( { target env doc STABLE_ID";
+    let panics = [
+        panic_text(|| latency_events_below_info("bad.rs", src)),
+        panic_text(|| doc_calls("bad.rs", src)),
+        panic_text(|| stable_id_inserts("bad.rs", src)),
+        panic_text(|| compile_time_manifest_dir_lines("bad.rs", src)),
+    ];
+    assert!(
+        panics
+            .iter()
+            .all(|p| p.as_ref().is_some_and(|text| text.contains("bad.rs"))),
+        "want four panics that name bad.rs, got {panics:?}"
+    );
 }
 
 /// This binary, run in a tree it was not built in, scans that tree. An
