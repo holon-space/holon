@@ -59,44 +59,48 @@ fn archlint_all_passes() {
 const NO_HOLON_CRATE: &[&str] = &["holon", "workspace-hack"];
 const NO_LORO_CRATE: &[&str] = &["holon-loro"];
 
+/// The crate names of the dependencies that `package` declares, whatever key
+/// renames them: every kind, every target, optional ones too. Read from cargo,
+/// so each form that cargo accepts counts.
+fn direct_dependencies(manifest: &Path, package: &str) -> Vec<String> {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata of {} failed:\n{}",
+        manifest.display(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
+    let packages = metadata["packages"].as_array().expect("a package list");
+    packages
+        .iter()
+        .find(|p| p["name"] == package)
+        .unwrap_or_else(|| panic!("{} has no package `{package}`", manifest.display()))["dependencies"]
+        .as_array()
+        .expect("a dependency list")
+        .iter()
+        .map(|d| d["name"].as_str().expect("a dependency name").to_owned())
+        .collect()
+}
+
 /// The direct dependencies of `package` whose name starts with one of
 /// `prefixes`.
 fn forbidden_dependencies(manifest: &Path, package: &str, prefixes: &[&str]) -> Vec<String> {
-    let manifest = manifest
-        .with_file_name("crates")
-        .join(package)
-        .join("Cargo.toml");
-    let text = std::fs::read_to_string(&manifest)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
-    let name_at = |text: &str| -> String {
-        text.chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '-')
-            .collect()
-    };
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .flat_map(|line| {
-            prefixes.iter().filter_map(move |prefix| {
-                [
-                    String::new(),
-                    "dep:".to_string(),
-                    r#"package = ""#.to_string(),
-                ]
-                .iter()
-                .find_map(|before| {
-                    let marker = format!("{before}{prefix}");
-                    let at = if before.is_empty() {
-                        line.starts_with(&marker).then_some(0)
-                    } else {
-                        line.find(&marker)
-                    };
-                    at.map(|at| name_at(&line[at + before.len()..]))
-                })
-            })
-        })
-        .collect::<BTreeSet<_>>()
+    direct_dependencies(manifest, package)
         .into_iter()
+        .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
         .collect()
 }
 
