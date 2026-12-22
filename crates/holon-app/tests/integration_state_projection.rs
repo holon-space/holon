@@ -989,7 +989,7 @@ fn a_drifted_mirror_reconverges_on_the_next_projection() {
 }
 
 /// `start` is the boot step after which the mirror is only written in response
-/// to a store change. A watcher's first run still pending when `start` returns
+/// to a store change. A projection still under way when `start` returns
 /// rewrites the mirror (and prunes rows it does not bundle) behind whoever
 /// writes next.
 #[test]
@@ -1034,7 +1034,7 @@ fn the_mirror_is_quiet_once_start_returns() {
         assert_eq!(
             rows.len(),
             1,
-            "a watcher's first re-projection ran after `start` returned and pruned the row"
+            "a projection ran after `start` returned and pruned the row"
         );
     });
 }
@@ -1114,10 +1114,10 @@ fn a_shutdown_during_the_initial_projection_does_not_fail_start() {
     });
 }
 
-/// A quit from another thread while `start` spawns its watchers must not fail
+/// A quit from another thread while `start` spawns its task must not fail
 /// the boot step.
 #[test]
-fn a_shutdown_from_another_thread_while_the_watchers_spawn_does_not_fail_start() {
+fn a_shutdown_from_another_thread_while_the_task_spawns_does_not_fail_start() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
