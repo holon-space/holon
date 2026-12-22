@@ -1494,9 +1494,9 @@ prop_state_machine! {
 /// `rank_tasks` over one delegated and one own task takes a stored duration
 /// exactly when it is a whole number of minutes, from one minute up to ten
 /// years. `duration` is a property of the own task, the other names are
-/// properties of the prototype.
-fn check_stored_duration(name: &str, minutes: f64) {
-    println!("case: {name} = {minutes:?}");
+/// properties of the prototype. A refusal names the block and the property.
+fn check_stored_duration(name: &str, stored: &HValue) {
+    println!("case: {name} = {stored:?}");
     let mut state = PetriRefState::with_canaries();
     for block in state.blocks.values_mut() {
         block.duration_minutes = None;
@@ -1507,18 +1507,26 @@ fn check_stored_duration(name: &str, minutes: f64) {
     };
     task.content = "@[[Ada]]: write the report".to_string();
     state.prototype_block = Some(RefPrototypeBlock {
-        properties: BTreeMap::from([(name.to_string(), PrototypeValue::Literal(minutes))]),
+        properties: BTreeMap::new(),
     });
 
     let mut blocks = PetriSUT::rebuild_blocks(&state);
-    if name == "duration" {
-        let own_task = EntityUri::from_raw("canary_zzz");
-        let block = blocks.iter_mut().find(|b| b.id == own_task).unwrap();
-        block.set_property(name, HValue::Float(minutes));
-    }
+    let holder = blocks
+        .iter_mut()
+        .find(|b| match name {
+            "duration" => b.id == EntityUri::from_raw("canary_zzz"),
+            _ => b.properties.contains_key("prototype_for"),
+        })
+        .unwrap();
+    holder.set_property(name, stored.clone());
+    let holder_id = holder.id.to_string();
     let outcome = rank_tasks(&blocks);
-    let in_range = (1.0..=5_256_000.0).contains(&minutes) && minutes.trunc() == minutes;
-    if in_range {
+    let expected = match (name, stored) {
+        (_, HValue::Float(m)) => ((1.0..=5_256_000.0).contains(m) && m.trunc() == *m).then_some(*m),
+        ("default_duration_minutes", HValue::String(_)) => Some(60.0),
+        _ => None,
+    };
+    if let Some(minutes) = expected {
         let ranked = outcome.expect("whole minutes are accepted").ranked;
         let of_delegation = name == "delegate_duration_minutes";
         let task = ranked
@@ -1528,9 +1536,11 @@ fn check_stored_duration(name: &str, minutes: f64) {
         assert_eq!(task.duration_minutes, minutes, "'{}'", task.label);
     } else {
         let Err(err) = outcome else {
-            panic!("{name} = {minutes:?} was accepted")
+            panic!("{name} = {stored:?} was accepted")
         };
+        println!("refused: {err}");
         assert!(err.contains(name), "names no property: {err}");
+        assert!(err.contains(&holder_id), "does not name {holder_id}: {err}");
     }
 }
 
@@ -1541,21 +1551,33 @@ fn stored_durations_are_whole_minutes_in_range() {
         "default_duration_minutes",
         "delegate_duration_minutes",
     ];
-    let failed: Vec<(&str, f64)> = names
+    let mut fixed: Vec<(&str, HValue)> = names
         .iter()
-        .flat_map(|name| [0.5, 22.5, -10.0, 0.0, 1.0, 5_256_000.0, 5_256_001.0].map(|m| (*name, m)))
-        .filter(|(name, m)| std::panic::catch_unwind(|| check_stored_duration(name, *m)).is_err())
+        .flat_map(|name| {
+            [0.5, 22.5, -10.0, 0.0, 1.0, 5_256_000.0, 5_256_001.0]
+                .map(|m| (*name, HValue::Float(m)))
+        })
         .collect();
-    assert!(failed.is_empty(), "fixed cases that fail: {failed:?}");
+    for name in &names[1..] {
+        fixed.push((name, HValue::String("=2.0 + 3.0".to_string())));
+    }
+    fixed.retain(|(name, stored)| {
+        std::panic::catch_unwind(|| check_stored_duration(name, stored)).is_err()
+    });
+    assert!(fixed.is_empty(), "fixed cases that fail: {fixed:?}");
+    let number = prop_oneof![
+        (1u32..=5_256_000).prop_map(f64::from),
+        (-20i32..=20).prop_map(|quarters| f64::from(quarters) / 4.0),
+        proptest::num::f64::NORMAL,
+    ]
+    .prop_map(HValue::Float);
+    let computed = (1u32..=500).prop_map(|m| HValue::String(format!("={m}.0 * 1.0")));
+    let case = prop_oneof![
+        3 => (prop::sample::select(names.to_vec()), number),
+        1 => (prop::sample::select(names[1..].to_vec()), computed),
+    ];
     proptest!(
         ProptestConfig { failure_persistence: None, ..ProptestConfig::default() },
-        |(
-            name in prop::sample::select(names.to_vec()),
-            minutes in prop_oneof![
-                (1u32..=5_256_000).prop_map(f64::from),
-                (-20i32..=20).prop_map(|quarters| f64::from(quarters) / 4.0),
-                proptest::num::f64::NORMAL,
-            ],
-        )| check_stored_duration(name, minutes)
+        |((name, stored) in case)| check_stored_duration(name, &stored)
     );
 }
