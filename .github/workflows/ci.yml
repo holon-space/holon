@@ -75,7 +75,7 @@ jobs:
         uses: actions/checkout@v5
 
       # The ubuntu image ships ~20 GB of toolchains this workspace never uses
-      # (Android SDK, .NET, GHC, CodeQL, Swift). `cargo test --workspace` plus
+      # (Android SDK, .NET, GHC, CodeQL, Swift). `cargo nextest run --workspace` plus
       # `cargo clippy --all-targets` over 43 crates outgrew what was left and
       # died mid-compile with ENOSPC — the runner could not even write its own
       # _diag log, so the failure surfaced as an unrelated rust-cache error.
@@ -154,17 +154,24 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       # Tests and the worker rot-guard run BEFORE clippy on purpose: lint debt
       # must never mask test or build signal. Formatting stays first only
       # because it is seconds, not minutes.
       # Integration test binaries (tests/*.rs) are not built here: linking them
       # all exhausts the runner disk (ENOSPC, #56). `cargo clippy --all-targets`
       # below still type-checks them.
+      # nextest gives each test its own process, as every local gate does; in one
+      # shared process, tests that set process-wide state make each other fail.
       - name: Run Rust tests (lib and bin targets only)
         run: |
-          echo "::notice title=Integration tests skipped::CI runs only --lib --bins in this job. Integration tests (tests/*.rs) and doctests are NOT run here; clippy --all-targets only type-checks the tests. Other CI jobs run a few named suites (see gated-suites and devex-gates.yml). The steward landing gate runs the integration suites of the crates a landing touches plus their reverse deps. A nightly full-workspace run of all integration suites will post its result on #56 (starts soon, not yet running)."
-          echo "NOTICE: this job runs only --lib --bins; integration tests and doctests are NOT run here; see the landing gate and the nightly run (#56)."
-          cargo test --workspace --exclude rust_lib_holon --lib --bins
+          echo "::notice title=Integration tests skipped::CI runs only --lib --bins in this job, with cargo nextest (one process per test). Integration tests (tests/*.rs) and doctests are NOT run here; clippy --all-targets only type-checks the tests. Other CI jobs run a few named suites (see gated-suites and devex-gates.yml). The steward landing gate runs the integration suites of the crates a landing touches plus their reverse deps. A nightly full-workspace run of all integration suites will post its result on #56 (starts soon, not yet running)."
+          echo "NOTICE: this job runs only --lib --bins with cargo nextest (one process per test); integration tests and doctests are NOT run here; see the landing gate and the nightly run (#56)."
+          cargo nextest run --workspace --exclude rust_lib_holon --lib --bins
 
       - name: Install just
         uses: taiki-e/install-action@v2

@@ -244,7 +244,7 @@ fn pseudo_terminal() -> (OwnedFd, OwnedFd) {
             &mut process_side,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &raw mut size,
         )
     };
     assert_eq!(
