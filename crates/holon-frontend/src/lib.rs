@@ -138,6 +138,8 @@ pub mod param_collection;
 /// behind the `pbt` feature so production builds never pull `holon-pbt-core`.
 #[cfg(feature = "pbt")]
 pub mod pbt_caps;
+#[cfg(feature = "pbt")]
+pub mod pbt_edit_keys;
 pub mod platform;
 pub mod popup_menu;
 pub mod preferences;

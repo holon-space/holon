@@ -97,6 +97,29 @@ pub struct EditState {
     pub cursor: usize,
 }
 
+impl EditState {
+    /// The current text. Any other writer may have replaced the text the
+    /// cursor was set in, so each use of `cursor` starts here.
+    fn synced_text(&mut self) -> String {
+        let text = self.vm.current_text().unwrap_or_default();
+        if self.cursor > text.len() {
+            self.cursor = text.len();
+        }
+        text
+    }
+
+    /// What a frame hands to the renderer.
+    fn frame_view(&mut self) -> crate::render::EditView {
+        let buffer = self.vm.current_text().unwrap_or_default();
+        crate::render::EditView {
+            block_id: self.block_id.clone(),
+            field: self.field.clone(),
+            buffer,
+            cursor: self.cursor,
+        }
+    }
+}
+
 /// Sentinel for "no selectable focused yet" stored in `focus_index`.
 pub const NO_FOCUS: usize = usize::MAX;
 
@@ -205,13 +228,8 @@ impl TuiState {
             .edit_state
             .lock()
             .unwrap()
-            .as_ref()
-            .map(|e| crate::render::EditView {
-                block_id: e.block_id.clone(),
-                field: e.field.clone(),
-                buffer: e.vm.current_text().unwrap_or_default(),
-                cursor: e.cursor,
-            });
+            .as_mut()
+            .map(EditState::frame_view);
         // The status message leads: a narrow terminal clips the help, not the
         // message.
         let help_text = format!(
@@ -869,10 +887,7 @@ fn enter_pressed(state: &mut TuiState) -> EnterAction {
             let mut guard = edit_state_arc.lock().unwrap();
             match guard.as_mut() {
                 Some(es) if es.block_id == block_id_for_task && es.field == field_for_task => {
-                    let new_text = es.vm.current_text().unwrap_or_default();
-                    if es.cursor > new_text.len() {
-                        es.cursor = new_text.len();
-                    }
+                    es.synced_text();
                 }
                 _ => break,
             }
@@ -943,18 +958,10 @@ pub(crate) fn edit_buffer(current: &str, cursor: usize, key: &AppKey) -> BufferE
     }
 }
 
-/// Edit-mode key handler. Routes keystrokes into MutableText (CRDT-backed).
-/// Changes are committed to Loro immediately — no flush/save step needed.
-/// Enter / Alt+s / Backspace-at-0 trigger structural operations without a
-/// prior set_field because the CRDT→SQL CDC pipeline already propagates
-/// every keystroke.
-fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
-    let mut edit = state.edit_state.lock().unwrap();
-    let Some(edit_state) = edit.as_mut() else {
-        return;
-    };
+/// Applies one key to the edit buffer. `Some` when the key ends edit mode;
+/// the caller then closes the editor and runs the structural operation.
+fn edit_key(edit_state: &mut EditState, key: &AppKey) -> Option<EditExit> {
     let current = edit_state.vm.current_text().unwrap_or_default();
-
     match edit_buffer(&current, edit_state.cursor, key) {
         BufferEdit::Text { op, cursor } => {
             let shown = format!("{op:?}");
@@ -965,18 +972,34 @@ fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
         }
         BufferEdit::Cursor(cursor) => edit_state.cursor = cursor,
         BufferEdit::Ignored => {}
-        BufferEdit::Exit(EditExit::Leave) => {
-            *edit = None;
-            drop(edit);
-            state.status_message = "Edit exited".to_string();
-        }
-        BufferEdit::Exit(EditExit::Split) => {
+        BufferEdit::Exit(exit) => return Some(exit),
+    }
+    None
+}
+
+/// Edit-mode key handler. Routes keystrokes into MutableText (CRDT-backed).
+/// Changes are committed to Loro immediately — no flush/save step needed.
+/// Enter / Alt+s / Backspace-at-0 trigger structural operations without a
+/// prior set_field because the CRDT→SQL CDC pipeline already propagates
+/// every keystroke.
+fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
+    let mut edit = state.edit_state.lock().unwrap();
+    let Some(edit_state) = edit.as_mut() else {
+        return;
+    };
+    let Some(exit) = edit_key(edit_state, key) else {
+        return;
+    };
+    let block_id = edit_state.block_id.clone();
+    let cursor = edit_state.cursor as i64;
+    *edit = None;
+    drop(edit);
+
+    match exit {
+        EditExit::Leave => state.status_message = "Edit exited".to_string(),
+        EditExit::Split => {
             // With MutableText the content is already committed to CRDT,
             // so no pre-flush is needed — just dispatch.
-            let block_id = edit_state.block_id.clone();
-            let cursor = edit_state.cursor as i64;
-            *edit = None;
-            drop(edit);
             let mut params = std::collections::HashMap::new();
             params.insert("id".to_string(), Value::String(block_id));
             params.insert("position".to_string(), Value::Integer(cursor));
@@ -993,10 +1016,7 @@ fn handle_edit_key(state: &mut TuiState, key: &AppKey) {
             });
             state.status_message = "Split block".to_string();
         }
-        BufferEdit::Exit(EditExit::Join) => {
-            let block_id = edit_state.block_id.clone();
-            *edit = None;
-            drop(edit);
+        EditExit::Join => {
             let mut params = std::collections::HashMap::new();
             params.insert("id".to_string(), Value::String(block_id));
             params.insert("position".to_string(), Value::Integer(0));
@@ -1442,5 +1462,73 @@ mod burst_tests {
             let cursor = cursor.min(before.chars().count());
             check(&before, cursor, &runs);
         }
+    }
+}
+
+#[cfg(test)]
+mod outside_edit_pbt {
+    use holon_frontend::pbt_edit_keys::Exit;
+    use holon_frontend::pbt_edit_keys::KeyEditor;
+    use holon_frontend::pbt_edit_keys::Stroke;
+    use holon_frontend::pbt_edit_keys::check_keys_after_an_outside_edit;
+
+    use super::*;
+
+    impl KeyEditor for EditState {
+        fn open(vm: EditorViewModel, cursor: usize) -> Self {
+            EditState {
+                block_id: "block:edited".to_string(),
+                field: "content".to_string(),
+                vm,
+                cursor,
+            }
+        }
+
+        fn on_remote_delta(&mut self) {
+            self.synced_text();
+        }
+
+        fn press(&mut self, stroke: Stroke) -> Option<Exit> {
+            let bound = |key, ctrl| {
+                AppKey::Bound(KeyMatch {
+                    key,
+                    modifiers: Modifiers {
+                        ctrl,
+                        ..Modifiers::default()
+                    },
+                })
+            };
+            let special = |key| bound(KeyKind::Special(key), false);
+            let key = match stroke {
+                Stroke::Char(c) => bound(KeyKind::Char(c), false),
+                Stroke::Backspace => special(SpecialKey::Backspace),
+                Stroke::Delete => AppKey::Delete,
+                Stroke::Left => special(SpecialKey::Left),
+                Stroke::Right => special(SpecialKey::Right),
+                Stroke::Home => AppKey::Home,
+                Stroke::End => AppKey::End,
+                Stroke::Enter => special(SpecialKey::Enter),
+                Stroke::CtrlX => bound(KeyKind::Char('x'), true),
+            };
+            edit_key(self, &key).map(|exit| match exit {
+                EditExit::Leave => Exit::Leave,
+                EditExit::Split => Exit::Split,
+                EditExit::Join => Exit::Join,
+            })
+        }
+
+        fn frame(&mut self) -> (String, usize) {
+            let view = self.frame_view();
+            (view.buffer, view.cursor)
+        }
+
+        fn cursor(&self) -> usize {
+            self.cursor
+        }
+    }
+
+    #[test]
+    fn keys_after_an_outside_edit_act_at_a_character_boundary() {
+        check_keys_after_an_outside_edit::<EditState>();
     }
 }

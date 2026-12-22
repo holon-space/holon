@@ -124,6 +124,29 @@ pub struct EditState {
     pub cursor: usize,
 }
 
+impl EditState {
+    /// The current text. Any other writer may have replaced the text the
+    /// cursor was set in, so each use of `cursor` starts here.
+    fn synced_text(&mut self) -> String {
+        let text = self.vm.current_text().unwrap_or_default();
+        if self.cursor > text.len() {
+            self.cursor = text.len();
+        }
+        text
+    }
+
+    /// What a frame hands to the renderer.
+    fn frame_view(&mut self) -> crate::render::EditView {
+        let buffer = self.vm.current_text().unwrap_or_default();
+        crate::render::EditView {
+            block_id: self.block_id.clone(),
+            field: self.field.clone(),
+            buffer,
+            cursor: self.cursor,
+        }
+    }
+}
+
 /// Sentinel for "no selectable focused yet" stored in `focus_index`.
 pub const NO_FOCUS: usize = usize::MAX;
 
@@ -468,13 +491,8 @@ impl App for AppMain {
                     let focus_pin = state.focus_pin.lock().unwrap().clone();
                     // Snapshot edit_state under its lock so the view borrow
                     // stays valid for the duration of the render walk.
-                    let edit_guard = state.edit_state.lock().unwrap();
-                    let edit_view = edit_guard.as_ref().map(|e| crate::render::EditView {
-                        block_id: e.block_id.clone(),
-                        field: e.field.clone(),
-                        buffer: e.vm.current_text().unwrap_or_default(),
-                        cursor: e.cursor,
-                    });
+                    let mut edit_guard = state.edit_state.lock().unwrap();
+                    let edit_view = edit_guard.as_mut().map(EditState::frame_view);
                     let mut ctx = RenderCtx::new(&state.engine, &mut registry, focus_pin)
                         .with_edit(edit_view);
                     render_view_model(
@@ -1040,10 +1058,7 @@ fn enter_pressed(state: &mut TuiState) -> EnterAction {
             let mut guard = edit_state_arc.lock().unwrap();
             match guard.as_mut() {
                 Some(es) if es.block_id == block_id_for_task && es.field == field_for_task => {
-                    let new_text = es.vm.current_text().unwrap_or_default();
-                    if es.cursor > new_text.len() {
-                        es.cursor = new_text.len();
-                    }
+                    es.synced_text();
                 }
                 _ => break,
             }
@@ -1052,15 +1067,20 @@ fn enter_pressed(state: &mut TuiState) -> EnterAction {
     EnterAction::EnteredEdit
 }
 
-/// Edit-mode key handler. Routes keystrokes into MutableText (CRDT-backed).
-/// Changes are committed to Loro immediately — no flush/save step needed.
-/// Enter / Alt+s / Backspace-at-0 trigger structural operations without a
-/// prior set_field because the CRDT→SQL CDC pipeline already propagates
-/// every keystroke.
-fn handle_edit_input(state: &mut TuiState, input_event: InputEvent) -> EventPropagation {
-    let InputEvent::Keyboard(kp) = input_event else {
-        return EventPropagation::ConsumedRender;
-    };
+/// How a key ends edit mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditExit {
+    /// Esc or Enter: leave edit mode.
+    Leave,
+    /// Ctrl+x: split the block at the cursor.
+    Split,
+    /// Backspace at column 0: join with the previous sibling.
+    Join,
+}
+
+/// Applies one key to the edit buffer. `Some` when the key ends edit mode;
+/// the caller then closes the editor and runs the structural operation.
+fn edit_key(edit_state: &mut EditState, kp: KeyPress) -> Option<EditExit> {
     let key = match kp {
         KeyPress::Plain { key } => key,
         KeyPress::WithModifiers { key, .. } => key,
@@ -1077,77 +1097,20 @@ fn handle_edit_input(state: &mut TuiState, input_event: InputEvent) -> EventProp
             if mask.ctrl_key_state == r3bl_tui::KeyState::Pressed
     );
 
-    let mut edit = state.edit_state.lock().unwrap();
-    let Some(edit_state) = edit.as_mut() else {
-        return EventPropagation::ConsumedRender;
-    };
-
     let current = edit_state.vm.current_text().unwrap_or_default();
 
     match key {
-        Key::SpecialKey(SpecialKey::Esc) => {
-            *edit = None;
-            drop(edit);
-            state.status_message = "Edit exited".to_string();
-        }
-        Key::Character('x') if ctrl_key => {
-            // Ctrl+x: split at cursor (Vim-style).
-            // With MutableText the content is already committed to CRDT,
-            // so no pre-flush is needed — just dispatch.
-            let block_id = edit_state.block_id.clone();
-            let cursor = edit_state.cursor as i64;
-            *edit = None;
-            drop(edit);
-            let mut params = std::collections::HashMap::new();
-            params.insert("id".to_string(), Value::String(block_id));
-            params.insert("position".to_string(), Value::Integer(cursor));
-            let split = OperationIntent::new(
-                EntityName::Named("block".to_string()),
-                "split_block".to_string(),
-                params,
-            );
-            let run = state.engine.dispatch_intent_sync(split);
-            state.rt_handle.spawn(async move {
-                if let Err(e) = run.await {
-                    tracing::error!("split_block failed: {e}");
-                }
-            });
-            state.status_message = "Split block".to_string();
-        }
-        Key::SpecialKey(SpecialKey::Enter) => {
-            *edit = None;
-            drop(edit);
-            state.status_message = "Edit exited".to_string();
-        }
+        Key::SpecialKey(SpecialKey::Esc | SpecialKey::Enter) => return Some(EditExit::Leave),
+        Key::Character('x') if ctrl_key => return Some(EditExit::Split),
         Key::SpecialKey(SpecialKey::Backspace) if edit_state.cursor == 0 => {
-            // Backspace at column 0: join with previous sibling.
-            let block_id = edit_state.block_id.clone();
-            *edit = None;
-            drop(edit);
-            let mut params = std::collections::HashMap::new();
-            params.insert("id".to_string(), Value::String(block_id));
-            params.insert("position".to_string(), Value::Integer(0));
-            let join = OperationIntent::new(
-                EntityName::Named("block".to_string()),
-                "join_block".to_string(),
-                params,
-            );
-            let run = state.engine.dispatch_intent_sync(join);
-            state.rt_handle.spawn(async move {
-                if let Err(e) = run.await {
-                    tracing::error!("join_block failed: {e}");
-                }
-            });
-            state.status_message = "Join block".to_string();
+            return Some(EditExit::Join);
         }
         Key::SpecialKey(SpecialKey::Backspace) => {
-            if edit_state.cursor > 0 {
-                let (op, new_cursor) = backspace_op(&current, edit_state.cursor);
-                if let Err(e) = edit_state.vm.apply_local(op) {
-                    tracing::error!("MutableText delete failed: {e}");
-                }
-                edit_state.cursor = new_cursor;
+            let (op, new_cursor) = backspace_op(&current, edit_state.cursor);
+            if let Err(e) = edit_state.vm.apply_local(op) {
+                tracing::error!("MutableText delete failed: {e}");
             }
+            edit_state.cursor = new_cursor;
         }
         Key::SpecialKey(SpecialKey::Delete) => {
             if edit_state.cursor < current.len() {
@@ -1191,6 +1154,70 @@ fn handle_edit_input(state: &mut TuiState, input_event: InputEvent) -> EventProp
                 edit_state.cursor = new_cursor;
             }
         _ => {}
+    }
+    None
+}
+
+/// Edit-mode key handler. Routes keystrokes into MutableText (CRDT-backed).
+/// Changes are committed to Loro immediately — no flush/save step needed.
+/// Enter / Alt+s / Backspace-at-0 trigger structural operations without a
+/// prior set_field because the CRDT→SQL CDC pipeline already propagates
+/// every keystroke.
+fn handle_edit_input(state: &mut TuiState, input_event: InputEvent) -> EventPropagation {
+    let InputEvent::Keyboard(kp) = input_event else {
+        return EventPropagation::ConsumedRender;
+    };
+
+    let mut edit = state.edit_state.lock().unwrap();
+    let Some(edit_state) = edit.as_mut() else {
+        return EventPropagation::ConsumedRender;
+    };
+    let Some(exit) = edit_key(edit_state, kp) else {
+        return EventPropagation::ConsumedRender;
+    };
+    let block_id = edit_state.block_id.clone();
+    let cursor = edit_state.cursor as i64;
+    *edit = None;
+    drop(edit);
+
+    match exit {
+        EditExit::Leave => state.status_message = "Edit exited".to_string(),
+        EditExit::Split => {
+            // With MutableText the content is already committed to CRDT,
+            // so no pre-flush is needed — just dispatch.
+            let mut params = std::collections::HashMap::new();
+            params.insert("id".to_string(), Value::String(block_id));
+            params.insert("position".to_string(), Value::Integer(cursor));
+            let split = OperationIntent::new(
+                EntityName::Named("block".to_string()),
+                "split_block".to_string(),
+                params,
+            );
+            let run = state.engine.dispatch_intent_sync(split);
+            state.rt_handle.spawn(async move {
+                if let Err(e) = run.await {
+                    tracing::error!("split_block failed: {e}");
+                }
+            });
+            state.status_message = "Split block".to_string();
+        }
+        EditExit::Join => {
+            let mut params = std::collections::HashMap::new();
+            params.insert("id".to_string(), Value::String(block_id));
+            params.insert("position".to_string(), Value::Integer(0));
+            let join = OperationIntent::new(
+                EntityName::Named("block".to_string()),
+                "join_block".to_string(),
+                params,
+            );
+            let run = state.engine.dispatch_intent_sync(join);
+            state.rt_handle.spawn(async move {
+                if let Err(e) = run.await {
+                    tracing::error!("join_block failed: {e}");
+                }
+            });
+            state.status_message = "Join block".to_string();
+        }
     }
     EventPropagation::ConsumedRender
 }
@@ -1503,5 +1530,77 @@ mod tests {
             }
             other => panic!("expected Delete, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod outside_edit_pbt {
+    use holon_frontend::pbt_edit_keys::Exit;
+    use holon_frontend::pbt_edit_keys::KeyEditor;
+    use holon_frontend::pbt_edit_keys::Stroke;
+    use holon_frontend::pbt_edit_keys::check_keys_after_an_outside_edit;
+    use r3bl_tui::KeyState;
+    use r3bl_tui::ModifierKeysMask;
+
+    use super::*;
+
+    impl KeyEditor for EditState {
+        fn open(vm: EditorViewModel, cursor: usize) -> Self {
+            EditState {
+                block_id: "block:edited".to_string(),
+                field: "content".to_string(),
+                vm,
+                cursor,
+            }
+        }
+
+        fn on_remote_delta(&mut self) {
+            self.synced_text();
+        }
+
+        fn press(&mut self, stroke: Stroke) -> Option<Exit> {
+            let special = |key| KeyPress::Plain {
+                key: Key::SpecialKey(key),
+            };
+            let kp = match stroke {
+                Stroke::Char(c) => KeyPress::Plain {
+                    key: Key::Character(c),
+                },
+                Stroke::Backspace => special(SpecialKey::Backspace),
+                Stroke::Delete => special(SpecialKey::Delete),
+                Stroke::Left => special(SpecialKey::Left),
+                Stroke::Right => special(SpecialKey::Right),
+                Stroke::Home => special(SpecialKey::Home),
+                Stroke::End => special(SpecialKey::End),
+                Stroke::Enter => special(SpecialKey::Enter),
+                Stroke::CtrlX => KeyPress::WithModifiers {
+                    key: Key::Character('x'),
+                    mask: ModifierKeysMask {
+                        ctrl_key_state: KeyState::Pressed,
+                        shift_key_state: KeyState::NotPressed,
+                        alt_key_state: KeyState::NotPressed,
+                    },
+                },
+            };
+            edit_key(self, kp).map(|exit| match exit {
+                EditExit::Leave => Exit::Leave,
+                EditExit::Split => Exit::Split,
+                EditExit::Join => Exit::Join,
+            })
+        }
+
+        fn frame(&mut self) -> (String, usize) {
+            let view = self.frame_view();
+            (view.buffer, view.cursor)
+        }
+
+        fn cursor(&self) -> usize {
+            self.cursor
+        }
+    }
+
+    #[test]
+    fn keys_after_an_outside_edit_act_at_a_character_boundary() {
+        check_keys_after_an_outside_edit::<EditState>();
     }
 }

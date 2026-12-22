@@ -61,6 +61,7 @@ tracing-core.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+holon-frontend = { workspace = true, features = ["pbt"] }
 holon-integration-tests = { path = "../../crates/holon-integration-tests" }
 holon-pbt-core = { path = "../../crates/holon-pbt-core" }
 proptest.workspace = true
