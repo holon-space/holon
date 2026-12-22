@@ -591,11 +591,13 @@ pub fn refused_docs(exec: &Executor) -> Vec<String> {
 mod tests {
     use std::time::Duration;
 
+    use holon_net::exec::CallerId;
     use holon_net::exec::EffectRequest;
     use holon_net::exec::EffectResult;
     use holon_net::exec::OccurrenceId;
     use holon_net::exec::Route;
     use holon_net::exec::Settled;
+    use holon_net::exec::Stepped;
 
     use super::*;
 
@@ -607,6 +609,7 @@ mod tests {
     struct Net {
         exec: Executor,
         pending: Vec<EffectRequest>,
+        settled: Vec<(OccurrenceId, Settled)>,
         now: Duration,
     }
 
@@ -619,12 +622,25 @@ mod tests {
     }
 
     impl Net {
+        fn take(&mut self, stepped: Stepped) {
+            self.pending.extend(stepped.requests);
+            self.settled.extend(stepped.settled);
+        }
+
+        /// The outcome the net handed out for `occurrence`.
+        fn outcome(&self, occurrence: &OccurrenceId) -> &Settled {
+            let mut handed_out = self.settled.iter().filter(|(o, _)| o == occurrence);
+            let (_, outcome) = handed_out.next().expect("the occurrence settled");
+            assert!(handed_out.next().is_none(), "{occurrence} settled twice");
+            outcome
+        }
+
         fn write(&mut self, place: &str, subject: &str, content: Content) {
             let quiesced = self
                 .exec
                 .write(place, subject, content, self.now)
                 .expect("the net terminates");
-            self.pending.extend(quiesced.requests);
+            self.take(quiesced.into());
         }
 
         fn complete(
@@ -635,7 +651,7 @@ mod tests {
         ) -> Result<(), holon_net::exec::ExecError> {
             self.now = at;
             let quiesced = self.exec.complete(attempt, result, at)?;
-            self.pending.extend(quiesced.requests);
+            self.take(quiesced.into());
             Ok(())
         }
     }
@@ -648,6 +664,7 @@ mod tests {
         let mut net = Net {
             exec: Executor::new(net_with_backoff(backoff)).expect("the write-back net loads"),
             pending: Vec::new(),
+            settled: Vec::new(),
             now: Duration::ZERO,
         };
         net.write(ON_DISK, DOC, content([("hash", "h1")]));
@@ -659,9 +676,8 @@ mod tests {
     fn one(net: &mut Net, at: u64) -> Vec<EffectRequest> {
         net.now = Duration::from_millis(at);
         let new = net.exec.step(net.now).expect("the net terminates");
-        let mut requests = std::mem::take(&mut net.pending);
-        requests.extend(new);
-        requests
+        net.take(new);
+        std::mem::take(&mut net.pending)
     }
 
     #[test]
@@ -694,8 +710,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            exec.settled(&reqs[0].occurrence).unwrap(),
-            Some(Settled::OverChangedInputs { .. })
+            exec.outcome(&reqs[0].occurrence),
+            Settled::OverChangedInputs { .. }
         ));
         assert_eq!(token_field(&exec, BASE, DOC, "hash").as_deref(), Some("h2"));
         assert!(is_behind(&exec, DOC));
@@ -925,7 +941,7 @@ mod tests {
             .fire(
                 REWRITE_FROM_STORE,
                 DOC,
-                OccurrenceId::caller("rewrite:doc:a:0"),
+                CallerId::new("rewrite:doc:a:0"),
                 Content::new(),
                 Duration::from_millis(1),
             )
@@ -984,10 +1000,8 @@ mod tests {
             "a fact must not drop the token written while its effect was in \
              flight"
         );
-        let settled = exec
-            .settled(&reqs[0].occurrence)
-            .expect("the occurrence is known");
-        let Some(Settled::OverChangedInputs { routes, .. }) = &settled else {
+        let settled = exec.outcome(&reqs[0].occurrence);
+        let Settled::OverChangedInputs { routes, .. } = settled else {
             panic!("the withheld fact is not disclosed: {settled:?}");
         };
         assert_eq!(
@@ -1014,10 +1028,8 @@ mod tests {
         let mut exec = seeded();
         let doc = Subject::new(DOC);
         let withheld = |exec: &Net, req: &EffectRequest| {
-            let settled = exec
-                .settled(&req.occurrence)
-                .expect("the occurrence is known");
-            let Some(Settled::OverChangedInputs { routes, .. }) = &settled else {
+            let settled = exec.outcome(&req.occurrence);
+            let Settled::OverChangedInputs { routes, .. } = settled else {
                 panic!(
                     "{} settled without a withheld fact: {settled:?}",
                     req.transition
@@ -1227,6 +1239,7 @@ mod tests {
                 let mut net = Net {
                     exec: Executor::new(net()).expect("the write-back net loads"),
                     pending: Vec::new(),
+                    settled: Vec::new(),
                     now: Duration::ZERO,
                 };
                 for doc in DOCS {
@@ -1933,12 +1946,12 @@ mod tests {
                                 .fire(
                                     failing,
                                     DOC,
-                                    OccurrenceId::caller("remedy:doc:a:0"),
+                                    CallerId::new("remedy:doc:a:0"),
                                     Content::new(),
                                     Duration::ZERO,
                                 )
                                 .expect("the remedy is enabled for a refused file");
-                            exec.pending.extend(quiesced.requests);
+                            exec.take(quiesced.into());
                             one(&mut exec, 0)
                                 .into_iter()
                                 .find(|r| &*r.transition == failing)
@@ -2661,6 +2674,7 @@ mod tests {
             Net {
                 exec: Executor::new(net()).expect("the write-back net loads"),
                 pending: Vec::new(),
+                settled: Vec::new(),
                 now: Duration::ZERO,
             }
         }

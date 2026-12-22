@@ -18,6 +18,7 @@ use holon_net::exec::Cause;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
 use holon_net::exec::Output;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::WhyNot;
 use tracing::info;
@@ -115,7 +116,7 @@ impl FileSyncController {
         // read.
         if self.net_token(wn::ON_DISK, doc, "hash").is_some() {
             self.net
-                .apply(|exec, now| exec.retract(wn::ON_DISK, subject, now).map(|q| q.requests))
+                .apply(|exec, now| exec.retract(wn::ON_DISK, subject, now).map(Stepped::from))
                 .expect("the OnDisk token was just read");
         }
         if self.net_token(wn::AUTHORITY, doc, "hash").is_none() {
@@ -205,10 +206,7 @@ impl FileSyncController {
         let change = self.disk_generations.changed(doc.as_str());
         self.net.write(wn::DISK_CHANGED, doc.as_str(), change);
         self.net
-            .apply(|exec, now| {
-                exec.retract(wn::HELD, doc.as_str(), now)
-                    .map(|q| q.requests)
-            })
+            .apply(|exec, now| exec.retract(wn::HELD, doc.as_str(), now).map(Stepped::from))
             .expect("the Held token was just read");
     }
 
