@@ -363,15 +363,41 @@ pub fn spawn_session_weaver(
     query_engine: Arc<dyn holon_api::QueryEngine>,
     sidecar: AdviceSidecar,
 ) {
-    use futures::StreamExt;
-    runtime.spawn(async move {
-        // Re-established once per active-rule generation.
-        loop {
-            recompute_sidecar(query_engine.as_ref(), &sidecar).await;
+    runtime.spawn(async move { run_session_weaver(query_engine.as_ref(), &sidecar).await });
+}
 
-            let mut rules_stream = match query_engine
+async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
+    use futures::StreamExt;
+    // Re-established once per active-rule generation.
+    loop {
+        recompute_sidecar(query_engine, sidecar).await;
+
+        let mut rules_stream = match query_engine
+            .watch_query(
+                holon_advice::GET_ADVICE_RULES_SQL,
+                QueryLanguage::HolonSql,
+                HashMap::new(),
+                None,
+                RenderRequirements::none(),
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(
+                    "advice weaver: rule-set watch not established ({e:#}); advice will not \
+                     react"
+                );
+                return;
+            }
+        };
+        // Skip the initial snapshot batch (baseline, not a change).
+        let _ = rules_stream.next().await;
+
+        let mut data_stream = match discover_active_rule(query_engine).await {
+            Some(rule) => match query_engine
                 .watch_query(
-                    holon_advice::GET_ADVICE_RULES_SQL,
+                    &advice_watch_sql(&rule.view),
                     QueryLanguage::HolonSql,
                     HashMap::new(),
                     None,
@@ -379,64 +405,40 @@ pub fn spawn_session_weaver(
                 )
                 .await
             {
-                Ok(s) => s,
+                Ok(mut s) => {
+                    let _ = s.next().await; // skip initial snapshot
+                    Some(s)
+                }
                 Err(e) => {
                     tracing::debug!(
-                        "advice weaver: rule-set watch not established ({e:#}); advice will not \
-                         react"
+                        "advice weaver: data watch not established ({e:#}); advice will not \
+                         react to suppression/scoring until the rule set changes"
                     );
-                    return;
+                    None
+                }
+            },
+            None => None,
+        };
+
+        // Recompute on each data change; re-establish when the rule set
+        // changes.
+        loop {
+            let data_next = async {
+                match data_stream.as_mut() {
+                    Some(s) => {
+                        s.next().await;
+                    }
+                    None => std::future::pending::<()>().await,
                 }
             };
-            // Skip the initial snapshot batch (baseline, not a change).
-            let _ = rules_stream.next().await;
-
-            let mut data_stream = match discover_active_rule(query_engine.as_ref()).await {
-                Some(rule) => match query_engine
-                    .watch_query(
-                        &advice_watch_sql(&rule.view),
-                        QueryLanguage::HolonSql,
-                        HashMap::new(),
-                        None,
-                        RenderRequirements::none(),
-                    )
-                    .await
-                {
-                    Ok(mut s) => {
-                        let _ = s.next().await; // skip initial snapshot
-                        Some(s)
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "advice weaver: data watch not established ({e:#}); advice will not \
-                             react to suppression/scoring until the rule set changes"
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
-
-            // Recompute on each data change; re-establish when the rule set
-            // changes.
-            loop {
-                let data_next = async {
-                    match data_stream.as_mut() {
-                        Some(s) => {
-                            s.next().await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    _ = rules_stream.next() => break, // rule set changed → re-establish
-                    _ = data_next => {
-                        recompute_sidecar(query_engine.as_ref(), &sidecar).await;
-                    }
+            tokio::select! {
+                _ = rules_stream.next() => break, // rule set changed → re-establish
+                _ = data_next => {
+                    recompute_sidecar(query_engine, sidecar).await;
                 }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
