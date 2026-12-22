@@ -41,8 +41,8 @@ pub enum LocalIntent {
     TouchWatermark { id: String, at: String },
     /// The key is gone from a complete snapshot: an authoritative deletion.
     Delete { id: String },
-    /// The peer no longer carries a key we had tombstoned, so the tombstone has
-    /// done its job and the row can go.
+    /// A tombstoned row can go: the peer no longer carries its key, or the
+    /// tombstone expired and an `Insert` of the same id follows.
     ReapTombstone { id: String },
 }
 
@@ -154,10 +154,21 @@ impl RemoteListReconciler {
                     }
                     // An expired tombstone has outlived its purpose; the peer
                     // still lists the row, so it comes back on the local id.
-                    Some(_) => outcome.local.push(LocalIntent::Insert {
-                        id: row.id.clone(),
-                        columns: mirrored_columns(&self.compiled, remote, snapshot.fetched_at())?,
-                    }),
+                    // The store refuses a create on an id it holds: the old row
+                    // goes first.
+                    Some(_) => {
+                        outcome
+                            .local
+                            .push(LocalIntent::ReapTombstone { id: row.id.clone() });
+                        outcome.local.push(LocalIntent::Insert {
+                            id: row.id.clone(),
+                            columns: mirrored_columns(
+                                &self.compiled,
+                                remote,
+                                snapshot.fetched_at(),
+                            )?,
+                        });
+                    }
                     None => {
                         let base = base_of(&self.compiled, row)?;
                         let named = || self.compiled.display_name_of(&json_of(&remote.columns)?);
