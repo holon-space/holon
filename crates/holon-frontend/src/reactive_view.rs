@@ -43,6 +43,9 @@ pub(crate) struct DriverProbe {
     pub(crate) suppress_next_diffs: std::sync::atomic::AtomicUsize,
     /// Settle-boundary provider/row_map divergences THIS driver recorded.
     pub(crate) desync_records: std::sync::atomic::AtomicUsize,
+    /// Runs in the partitioned driver between taking a space emission and
+    /// reading the space, where a concurrent write can land.
+    pub(crate) on_partitioned_emission: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Build a per-row `RenderContext` for interpreting a collection's item
@@ -2577,8 +2580,14 @@ impl ReactiveView {
             "space of a partitioned view".into(),
         )
         .owe_rows();
+        #[cfg(any(test, feature = "pbt"))]
+        let probe = self.probe.clone();
 
         let driver = space_signal.for_each(move |_| {
+            #[cfg(any(test, feature = "pbt"))]
+            if let Some(hold) = probe.on_partitioned_emission.lock().unwrap().as_mut() {
+                hold();
+            }
             let mut pass = report.pass();
             let new_items: Vec<Arc<ReactiveViewModel>> =
                 pass.row(|parent_space| match parent_space {
@@ -4673,6 +4682,311 @@ mod tests {
         );
 
         view.stop();
+    }
+
+    /// One write to the parent space of a partitioned view.
+    #[derive(Clone, Copy, Debug)]
+    struct SpaceWrite {
+        width: Option<u16>,
+        /// `Mutable::set`, which marks a change also for the shown value;
+        /// else `ReactiveView::set_space`, which writes only a new one.
+        marks_always: bool,
+    }
+
+    /// One run of the driver to idle.
+    #[derive(Clone, Debug)]
+    struct SpaceTurn {
+        /// Written while the driver is idle.
+        idle: Vec<SpaceWrite>,
+        /// Written after the driver took an emission, before it reads the
+        /// space.
+        in_hold: Option<SpaceWrite>,
+        /// Written while the driver interprets its n-th column (modulo their
+        /// number).
+        in_interpret: Option<(usize, SpaceWrite)>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct PartitionedTurns {
+        weights: Vec<u8>,
+        initial: Option<u16>,
+        turns: Vec<SpaceTurn>,
+    }
+
+    fn arb_partitioned_turns() -> impl proptest::strategy::Strategy<Value = PartitionedTurns> {
+        use proptest::prelude::*;
+        let width = || prop::option::of(prop::sample::select(vec![120u16, 300, 700, 1400]));
+        let write = move || {
+            (width(), any::<bool>()).prop_map(|(width, marks_always)| SpaceWrite {
+                width,
+                marks_always,
+            })
+        };
+        let turn = (
+            prop::collection::vec(write(), 0..=2),
+            prop::option::of(write()),
+            prop::option::of((0usize..4, write())),
+        )
+            .prop_map(|(idle, in_hold, in_interpret)| SpaceTurn {
+                idle,
+                in_hold,
+                in_interpret,
+            });
+        (
+            prop::collection::vec(1u8..=2, 1..=4),
+            width(),
+            prop::collection::vec(turn, 1..=4),
+        )
+            .prop_map(|(weights, initial, turns)| PartitionedTurns {
+                weights,
+                initial,
+                turns,
+            })
+    }
+
+    fn drive_partitioned_turns(case: &PartitionedTurns) -> Result<(), String> {
+        use futures::FutureExt as _;
+        use futures::StreamExt as _;
+        use futures_signals::signal_vec::SignalVecExt as _;
+
+        type Armed<T> = Arc<Mutex<Option<T>>>;
+
+        let space = |width: Option<u16>| {
+            width.map(|width| AvailableSpace {
+                width_px: f32::from(width),
+                height_px: 600.0,
+                width_physical_px: f32::from(width),
+                height_physical_px: 600.0,
+                scale_factor: 1.0,
+            })
+        };
+        let columns = case.weights.len();
+        let weight_total: f32 = case.weights.iter().map(|w| f32::from(*w)).sum();
+        let partition = |width: Option<u16>| -> Vec<String> {
+            case.weights
+                .iter()
+                .map(|w| {
+                    let share = width.map(|px| f32::from(px) * f32::from(*w) / weight_total);
+                    format!("{share:?}")
+                })
+                .collect()
+        };
+
+        let view = ReactiveView::new_partitioned_static(
+            Vec::new(),
+            case.weights
+                .iter()
+                .map(|w| {
+                    (
+                        RenderExpr::FunctionCall {
+                            name: "width_column".to_string(),
+                            args: vec![],
+                        },
+                        LayoutHint::Flex {
+                            weight: f32::from(*w),
+                        },
+                    )
+                })
+                .collect(),
+            0.0,
+            space(case.initial),
+            CollectionVariant::from_name("columns", 0.0).expect("`columns` is registered"),
+        );
+        let parent = view
+            .space_mutable()
+            .expect("a partitioned view has a parent space")
+            .clone();
+        let write = move |w: SpaceWrite| {
+            if w.marks_always {
+                parent.set(space(w.width));
+            } else {
+                parent.set_neq(space(w.width));
+            }
+        };
+
+        let in_hold: Armed<SpaceWrite> = Arc::default();
+        *view.probe.on_partitioned_emission.lock().unwrap() = Some(Box::new({
+            let (in_hold, write) = (in_hold.clone(), write.clone());
+            move || {
+                if let Some(w) = in_hold.lock().unwrap().take() {
+                    write(w);
+                }
+            }
+        }));
+
+        let in_interpret: Armed<(usize, SpaceWrite)> = Arc::default();
+        let mut interpreter = crate::shadow_builders::build_shadow_interpreter();
+        interpreter.register("width_column", {
+            let (in_interpret, write) = (in_interpret.clone(), write.clone());
+            move |ba: crate::render_interpreter::BuilderArgs<'_, ReactiveViewModel>| {
+                let mut armed = in_interpret.lock().unwrap();
+                match armed.take() {
+                    Some((0, w)) => write(w),
+                    Some((n, w)) => *armed = Some((n - 1, w)),
+                    None => {}
+                }
+                let shown = ba.ctx.available_space.map(|s| s.width_px);
+                ReactiveViewModel::from_widget(
+                    "text",
+                    HashMap::from([("content".to_string(), Value::String(format!("{shown:?}")))]),
+                )
+            }
+        });
+
+        let mut driver = view.create_driver(Arc::new(
+            StubBuilderServices::new().with_interpreter(interpreter),
+        ));
+        let mut shown = view.items.signal_vec_cloned().to_stream();
+        let mut replaces = move || {
+            let mut replaces = 0;
+            while let Some(Some(diff)) = shown.next().now_or_never() {
+                match diff {
+                    VecDiff::Replace { .. } => replaces += 1,
+                    _ => unreachable!("the partitioned driver only replaces"),
+                }
+            }
+            replaces
+        };
+        // The rows the subscription starts with.
+        replaces();
+
+        let mut width = case.initial;
+        let mut emission = true;
+        for (i, turn) in case.turns.iter().enumerate() {
+            let mut lands = |w: SpaceWrite| {
+                let marked = w.marks_always || w.width != width;
+                width = w.width;
+                marked
+            };
+            for w in &turn.idle {
+                write(*w);
+                emission |= lands(*w);
+            }
+            let mut expected = 0;
+            if emission {
+                expected = 1;
+                *in_hold.lock().unwrap() = turn.in_hold;
+                turn.in_hold.map(&mut lands);
+                let during = turn.in_interpret.map(|(n, w)| (n % columns, w));
+                *in_interpret.lock().unwrap() = during;
+                if during.is_some_and(|(_, w)| lands(w)) {
+                    expected += 1;
+                }
+            }
+            emission = false;
+
+            if driver.as_mut().now_or_never().is_some() {
+                return Err(format!("turn {i}: the driver ended"));
+            }
+            let columns_shown: Vec<String> = view
+                .items
+                .lock_ref()
+                .iter()
+                .map(|c| c.prop_str("content").expect("a width column has content"))
+                .collect();
+            if columns_shown != partition(width) {
+                return Err(format!(
+                    "turn {i}: an idle driver shows {columns_shown:?}, not {:?}",
+                    partition(width)
+                ));
+            }
+            let rebuilds = replaces();
+            if rebuilds != expected {
+                return Err(format!(
+                    "turn {i}: the columns were built {rebuilds} times, not {expected}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A partitioned view builds its columns once for each space it has to
+    /// show, wherever the write lands relative to the driver's emission. The
+    /// test polls the driver itself, so the order is the drawn one.
+    #[test]
+    fn a_partitioned_view_builds_its_columns_once_per_owed_space() {
+        crate::shadow_builders::register_render_dsl_widget_names();
+        let set = |width| SpaceWrite {
+            width: Some(width),
+            marks_always: true,
+        };
+        let turn = |idle: &[SpaceWrite]| SpaceTurn {
+            idle: idle.to_vec(),
+            in_hold: None,
+            in_interpret: None,
+        };
+        let case = |turns| PartitionedTurns {
+            weights: vec![1, 2],
+            initial: Some(300),
+            turns,
+        };
+        let found = [
+            (
+                "write in the hold",
+                case(vec![SpaceTurn {
+                    in_hold: Some(set(1400)),
+                    ..turn(&[])
+                }]),
+            ),
+            (
+                "write while a column is interpreted",
+                case(vec![SpaceTurn {
+                    in_interpret: Some((1, set(1400))),
+                    ..turn(&[])
+                }]),
+            ),
+            (
+                "write after idle",
+                case(vec![turn(&[]), turn(&[set(1400)])]),
+            ),
+            (
+                "space goes to none",
+                case(vec![
+                    turn(&[]),
+                    turn(&[SpaceWrite {
+                        width: None,
+                        marks_always: false,
+                    }]),
+                ]),
+            ),
+            (
+                "same value with set_space",
+                case(vec![
+                    turn(&[]),
+                    turn(&[SpaceWrite {
+                        width: Some(300),
+                        marks_always: false,
+                    }]),
+                ]),
+            ),
+            (
+                "two writes before the driver runs",
+                case(vec![turn(&[]), turn(&[set(1400), set(700)])]),
+            ),
+        ];
+        let red: Vec<String> = found
+            .iter()
+            .filter_map(|(name, case)| {
+                let outcome = drive_partitioned_turns(case);
+                eprintln!("{name}: {case:?}: {outcome:?}");
+                outcome.err().map(|e| format!("{name}: {e}"))
+            })
+            .collect();
+        assert!(red.is_empty(), "{}", red.join("\n"));
+
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })
+        .run(&arb_partitioned_turns(), |case| {
+            eprintln!("{case:?}");
+            drive_partitioned_turns(&case).map_err(|e| {
+                eprintln!("red: {e}");
+                proptest::test_runner::TestCaseError::fail(e)
+            })
+        })
+        .unwrap();
     }
 
     /// Boot-crash reproducer at the driver+tree PAIR level — the layer with no

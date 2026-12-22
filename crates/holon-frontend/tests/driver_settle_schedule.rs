@@ -41,6 +41,7 @@ use holon_frontend::reactive_view_model::CollectionVariant;
 use holon_frontend::render_epoch::UiWatermark;
 use holon_frontend::render_interpreter::RenderInterpreter;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 const PROVIDERS: usize = 2;
 const ROWS: u8 = 4;
@@ -2066,15 +2067,44 @@ fn run_partitioned(case: &PartitionedCase) -> Result<(), String> {
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// A case the generator found.
+fn found_partitioned_case() -> PartitionedCase {
+    let flex = |weight| Column {
+        hint: LayoutHint::Flex { weight },
+        narrow_below: 500,
+    };
+    let overlay = Column {
+        hint: LayoutHint::Fixed { px: 0.0 },
+        narrow_below: 200,
+    };
+    let resize = |width, held| Resize {
+        width: Some(width),
+        held,
+    };
+    PartitionedCase {
+        workers: 1,
+        interpret_delay: Duration::ZERO,
+        gap: 16.0,
+        columns: vec![flex(1.0), overlay, flex(2.0), overlay],
+        initial: None,
+        resizes: vec![resize(1400, false), resize(700, true), resize(300, false)],
+    }
+}
+
+#[test]
+fn a_partitioned_view_settles_on_each_resize() {
+    let settles = |case: &PartitionedCase| {
+        eprintln!("{case:?}");
+        run_partitioned(case).inspect_err(|e| eprintln!("red: {e}"))
+    };
+    settles(&found_partitioned_case()).unwrap();
+    TestRunner::new(ProptestConfig {
         cases: 32,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    #[test]
-    fn a_partitioned_view_settles_on_each_resize(case in partitioned_case()) {
-        run_partitioned(&case).map_err(TestCaseError::fail)?;
-    }
+    })
+    .run(&partitioned_case(), |case| {
+        settles(&case).map_err(TestCaseError::fail)
+    })
+    .unwrap();
 }
