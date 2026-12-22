@@ -254,48 +254,67 @@ fn a_properties_place_that_is_not_a_map_is_unknown_not_refused() {
 
 // ------------------------------------------------------------------ the law
 
+const NUMBERS: &[i64] = &[0, 1, (1 << 53) + 1];
+
+fn arb_cell() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        "[xy]".prop_map(Value::String),
+        prop::sample::select(NUMBERS).prop_map(Value::Integer),
+        prop::sample::select(vec![0.5, 1.0, 9_007_199_254_740_992.0]).prop_map(Value::Float),
+        any::<bool>().prop_map(Value::Boolean),
+    ]
+}
+
 fn arb_block() -> impl Strategy<Value = OneBlock> {
     (
         "[ab]{0,2}",
-        prop::collection::hash_map("[ab]", "[xy]", 0..3),
+        prop::collection::hash_map("[ab]", arb_cell(), 0..3),
         prop::collection::vec("[pq]", 0..2),
-        prop::collection::hash_map("[cd]", "[xy]", 0..3),
+        prop::collection::hash_map("[cd]", arb_cell(), 0..3),
     )
         .prop_map(|(name, properties, tags, columns)| OneBlock {
             name,
-            properties: properties
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect(),
+            properties,
             tags,
-            columns: columns
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect(),
+            columns,
         })
+}
+
+fn arb_comparison() -> impl Strategy<Value = Pattern> {
+    let field = prop_oneof![
+        2 => "[ab]".prop_map(FieldRef::Property),
+        1 => Just(FieldRef::Name),
+        2 => "[cd]".prop_map(|name| FieldRef::Column {
+            relation: "block".to_string(),
+            name,
+        }),
+    ];
+    let op = prop::sample::select(vec![
+        CmpOp::Eq,
+        CmpOp::Ne,
+        CmpOp::Gt,
+        CmpOp::Lt,
+        CmpOp::Gte,
+        CmpOp::Lte,
+    ]);
+    let rhs = prop_oneof![
+        "[xy]".prop_map(Value::String),
+        prop::sample::select(NUMBERS).prop_map(Value::Integer),
+    ];
+    (field, op, rhs).prop_map(|(field, op, rhs)| Pattern::Field {
+        field,
+        op,
+        rhs: Operand::Lit(rhs),
+    })
 }
 
 /// Conjuncts over the shapes a one-block world can decide. `c`/`d` are
 /// declared block columns; `a`/`b` are property keys.
 fn arb_conjunct() -> impl Strategy<Value = Pattern> {
     prop_oneof![
-        ("[ab]", "[xy]").prop_map(|(k, v)| property(&k, &v)),
-        "[xy]".prop_map(|v| Pattern::Field {
-            field: FieldRef::Name,
-            op: CmpOp::Eq,
-            rhs: Operand::Lit(Value::String(v)),
-        }),
-        // A block-subject column comparison, which `arb_block` fills.
-        ("[cd]", "[xy]").prop_map(|(k, v)| Pattern::Field {
-            field: FieldRef::Column {
-                relation: "block".to_string(),
-                name: k,
-            },
-            op: CmpOp::Eq,
-            rhs: Operand::Lit(Value::String(v)),
-        }),
-        ("[ab]", "[xy]").prop_map(|(k, v)| Pattern::Not(Box::new(property(&k, &v)))),
-        "[pq]".prop_map(Pattern::HasTag),
+        3 => arb_comparison(),
+        1 => arb_comparison().prop_map(|p| Pattern::Not(Box::new(p))),
+        1 => "[pq]".prop_map(Pattern::HasTag),
     ]
 }
 

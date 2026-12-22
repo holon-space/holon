@@ -10,6 +10,7 @@
 //! If this ever goes red the Pattern AST shape is wrong; that is what the spike
 //! is for (plan §7.1: "If this cannot be made to agree, stop and escalate").
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -51,7 +52,7 @@ async fn setup_db(world: &InMemoryWorld) -> DbHandle {
         // `name`: a `block.<column>` comparison under a block subject reads
         // it, and the in-memory world reads the matching `columns` entry.
         "CREATE TABLE block (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, \
-         content_type TEXT, properties TEXT NOT NULL DEFAULT '{}')",
+         content_type TEXT, collapsed INTEGER, properties TEXT NOT NULL DEFAULT '{}')",
         "CREATE TABLE block_tags (block_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY \
          (block_id, tag))",
         "CREATE TABLE clock (today TEXT PRIMARY KEY)",
@@ -69,8 +70,8 @@ async fn setup_db(world: &InMemoryWorld) -> DbHandle {
         let props = serde_json::to_string(&b.properties).expect("props json");
         handle
             .execute(
-                "INSERT INTO block (id, name, parent_id, content_type, properties) VALUES \
-                 (?, ?, ?, ?, ?)",
+                "INSERT INTO block (id, name, parent_id, content_type, collapsed, properties) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
                 vec![
                     turso::Value::Text(b.id.clone()),
                     turso::Value::Text(b.name.clone()),
@@ -81,6 +82,12 @@ async fn setup_db(world: &InMemoryWorld) -> DbHandle {
                     match b.columns.get("content_type").and_then(Value::as_string) {
                         Some(v) => turso::Value::Text(v.to_string()),
                         None => turso::Value::Null,
+                    },
+                    match b.columns.get("collapsed") {
+                        Some(Value::Boolean(v)) => turso::Value::Integer(i64::from(*v)),
+                        Some(Value::Integer(v)) => turso::Value::Integer(*v),
+                        None => turso::Value::Null,
+                        other => unreachable!("no generator draws a `collapsed` cell {other:?}"),
                     },
                     turso::Value::Text(props),
                 ],
@@ -324,8 +331,32 @@ const NAMES: &[&str] = &[
     "leaf",
 ];
 const TAGS: &[&str] = &["project", "lesson", "urgent"];
-const KINDS: &[&str] = &["note", "task"];
+const KINDS: &[&str] = &["note", "task", "1"];
+const TWO_POW_53: i64 = 1 << 53;
+/// Few integers, so that a cell and a literal are often equal.
+const INTEGERS: &[i64] = &[0, 1, -1, TWO_POW_53, TWO_POW_53 + 1, i64::MIN, i64::MAX];
+const FLOATS: &[f64] = &[
+    0.5,
+    1.0,
+    9_007_199_254_740_992.0,
+    9_223_372_036_854_775_808.0,
+];
+const DATE_TIME: &str = "2026-07-10T00:00:00Z";
+/// `kind` plus every key that a JSON path would read as something else than
+/// one plain key.
+const KEYS: &[&str] = &["kind", "it's", "$x", "a.b", "a[0]", "a b", ""];
 const TODAYS: &[&str] = &["2026-07-10", "2026-07-11"];
+
+fn property_cell() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        Just(Value::Null),
+        prop::sample::select(KINDS).prop_map(|k| Value::String(k.to_string())),
+        prop::sample::select(INTEGERS).prop_map(Value::Integer),
+        prop::sample::select(FLOATS).prop_map(Value::Float),
+        any::<bool>().prop_map(Value::Boolean),
+        Just(Value::DateTime(DATE_TIME.to_string())),
+    ]
+}
 
 /// A world of up to 6 blocks (parents point only at earlier blocks, so no
 /// cycles) plus a clock value. Deliberately dense in `Journals` / date names so
@@ -335,46 +366,109 @@ fn world_strategy() -> impl Strategy<Value = InMemoryWorld> {
         prop::sample::select(NAMES),
         prop::option::of(0usize..6),
         prop::collection::vec(prop::sample::select(TAGS), 0..3),
+        prop::collection::hash_map(prop::sample::select(KEYS), property_cell(), 2..6),
+        // A map under `a`, which an unquoted path to the key `a.b` walks into.
+        prop::option::of(property_cell()),
         prop::option::of(prop::sample::select(KINDS)),
+        prop::option::of(prop_oneof![
+            any::<bool>().prop_map(Value::Boolean),
+            prop::sample::select(INTEGERS).prop_map(Value::Integer),
+        ]),
     );
     (
         prop::collection::vec(block, 0..6),
         prop::sample::select(TODAYS),
     )
         .prop_map(|(specs, today)| {
-            let n = specs.len();
             let blocks = specs
                 .into_iter()
                 .enumerate()
-                .map(|(i, (name, parent_idx, tags, kind))| {
-                    let parent = parent_idx
-                        .filter(|p| *p < i && *p < n)
-                        .map(|p| format!("b{p}"));
-                    let mut properties = HashMap::new();
-                    if let Some(k) = kind {
-                        properties.insert("kind".to_string(), Value::String(k.to_string()));
-                    }
-                    let mut tags: Vec<String> = tags.into_iter().map(str::to_string).collect();
-                    tags.sort();
-                    tags.dedup();
-                    // The block relation's own column, varied with `kind` so
-                    // generated bodies find both matches and misses.
-                    let mut columns = HashMap::new();
-                    if let Some(k) = kind {
-                        columns.insert("content_type".to_string(), Value::String(k.to_string()));
-                    }
-                    WorldBlock {
-                        id: format!("b{i}"),
-                        name: name.to_string(),
-                        parent_id: parent,
-                        properties,
-                        tags,
-                        columns,
-                    }
-                })
+                .map(
+                    |(i, (name, parent_idx, tags, cells, nested, content_type, collapsed))| {
+                        let mut properties: HashMap<String, Value> =
+                            cells.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                        if let Some(cell) = nested {
+                            properties.insert(
+                                "a".to_string(),
+                                Value::Object(HashMap::from([("b".to_string(), cell)])),
+                            );
+                        }
+                        let mut tags: Vec<String> = tags.into_iter().map(str::to_string).collect();
+                        tags.sort();
+                        tags.dedup();
+                        let mut columns = HashMap::new();
+                        if let Some(v) = content_type {
+                            columns
+                                .insert("content_type".to_string(), Value::String(v.to_string()));
+                        }
+                        if let Some(v) = collapsed {
+                            columns.insert("collapsed".to_string(), v);
+                        }
+                        WorldBlock {
+                            id: format!("b{i}"),
+                            name: name.to_string(),
+                            parent_id: parent_idx.filter(|p| *p < i).map(|p| format!("b{p}")),
+                            properties,
+                            tags,
+                            columns,
+                        }
+                    },
+                )
                 .collect();
             InMemoryWorld::new(blocks, today.to_string())
         })
+}
+
+fn text(v: &str) -> Operand {
+    Operand::Lit(Value::String(v.to_string()))
+}
+
+fn int(v: i64) -> Operand {
+    Operand::Lit(Value::Integer(v))
+}
+
+fn property(key: &str) -> FieldRef {
+    FieldRef::Property(key.to_string())
+}
+
+fn block_column(name: &str) -> FieldRef {
+    FieldRef::Column {
+        relation: "block".to_string(),
+        name: name.to_string(),
+    }
+}
+
+fn cmp(field: FieldRef, op: CmpOp, rhs: Operand) -> Pattern {
+    Pattern::Field { field, op, rhs }
+}
+
+const OPS: &[CmpOp] = &[
+    CmpOp::Eq,
+    CmpOp::Ne,
+    CmpOp::Gt,
+    CmpOp::Lt,
+    CmpOp::Gte,
+    CmpOp::Lte,
+];
+
+/// Every field kind against every literal kind with every operator. That
+/// includes the ordered text comparison `Guard::from_body` refuses: a guard
+/// built by hand can hold one, and the evaluators must still agree on it.
+fn comparison_strategy() -> impl Strategy<Value = Pattern> {
+    let field = prop_oneof![
+        1 => Just(FieldRef::Name),
+        3 => prop::sample::select(KEYS).prop_map(property),
+        1 => Just(block_column("content_type")),
+        1 => Just(block_column("collapsed")),
+    ];
+    let literal = prop_oneof![
+        prop::sample::select(NAMES).prop_map(text),
+        prop::sample::select(KINDS).prop_map(text),
+        Just(text(DATE_TIME)),
+        prop::sample::select(INTEGERS).prop_map(int),
+        prop::sample::select(INTEGERS).prop_map(int),
+    ];
+    (field, prop::sample::select(OPS), literal).prop_map(|(field, op, rhs)| cmp(field, op, rhs))
 }
 
 /// A clock-driven guard: BlockExists paths that always carry `{today}`, under
@@ -399,29 +493,9 @@ fn clock_body_strategy() -> impl Strategy<Value = Pattern> {
 /// under arbitrary And/Or/Not. No builtin (block-subject by construction).
 fn block_body_strategy() -> impl Strategy<Value = Pattern> {
     let leaf = prop_oneof![
-        prop::sample::select(TAGS).prop_map(|t| Pattern::HasTag(t.to_string())),
-        (prop::sample::select(NAMES), any::<bool>()).prop_map(|(v, ne)| Pattern::Field {
-            field: FieldRef::Name,
-            op: if ne { CmpOp::Ne } else { CmpOp::Eq },
-            rhs: Operand::Lit(Value::String(v.to_string())),
-        }),
-        (prop::sample::select(KINDS), any::<bool>()).prop_map(|(v, ne)| Pattern::Field {
-            field: FieldRef::Property("kind".to_string()),
-            op: if ne { CmpOp::Ne } else { CmpOp::Eq },
-            rhs: Operand::Lit(Value::String(v.to_string())),
-        }),
-        // A block-subject `block.<column>` comparison: the subject's OWN
-        // column, distinct from its name, and dual-evaluated like every
-        // other leaf.
-        (prop::sample::select(KINDS), any::<bool>()).prop_map(|(v, ne)| Pattern::Field {
-            field: FieldRef::Column {
-                relation: "block".to_string(),
-                name: "content_type".to_string(),
-            },
-            op: if ne { CmpOp::Ne } else { CmpOp::Eq },
-            rhs: Operand::Lit(Value::String(v.to_string())),
-        }),
-        (prop::sample::select(NAMES), prop::sample::select(NAMES)).prop_map(|(a, b)| {
+        1 => prop::sample::select(TAGS).prop_map(|t| Pattern::HasTag(t.to_string())),
+        4 => comparison_strategy(),
+        1 => (prop::sample::select(NAMES), prop::sample::select(NAMES)).prop_map(|(a, b)| {
             Pattern::BlockExists(PathPattern {
                 segments: vec![
                     PathSegment::Lit(a.to_string()),
@@ -461,71 +535,394 @@ fn recursive_bool(
 
 fn guard_strategy() -> impl Strategy<Value = Guard> {
     prop_oneof![
-        clock_body_strategy().prop_map(|body| Guard {
+        1 => clock_body_strategy().prop_map(|body| Guard {
             subject: Subject::Clock,
             body
         }),
-        block_body_strategy().prop_map(|body| Guard {
+        4 => block_body_strategy().prop_map(|body| Guard {
             subject: Subject::Block,
             body
         }),
     ]
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// Every number a cell or a literal is drawn from, in ascending order.
+const ASCENDING: &[Value] = &[
+    Value::Integer(i64::MIN),
+    Value::Integer(-1),
+    Value::Integer(0),
+    Value::Float(0.5),
+    Value::Integer(1),
+    Value::Integer(TWO_POW_53),
+    Value::Integer(TWO_POW_53 + 1),
+    Value::Integer(i64::MAX),
+    Value::Float(9_223_372_036_854_775_808.0),
+];
+
+/// A block whose cell makes a bare ordered comparison true, added to `world`.
+/// Free drawing seldom reaches one, and hides it under other predicates.
+fn true_ordered_case() -> impl Strategy<Value = (InMemoryWorld, Guard)> {
+    let comparison = prop::sample::select(&[
+        (Ordering::Less, CmpOp::Lt),
+        (Ordering::Less, CmpOp::Lte),
+        (Ordering::Equal, CmpOp::Lte),
+        (Ordering::Equal, CmpOp::Gte),
+        (Ordering::Greater, CmpOp::Gte),
+        (Ordering::Greater, CmpOp::Gt),
+    ])
+    .prop_flat_map(|(order, op)| {
+        let pairs: Vec<(Value, i64)> = ASCENDING
+            .iter()
+            .enumerate()
+            .flat_map(|(c, cell)| ASCENDING.iter().enumerate().map(move |l| (c, cell, l)))
+            .filter(|(c, _, (l, _))| c.cmp(l) == order)
+            .filter_map(|(_, cell, (_, literal))| match literal {
+                Value::Integer(i) => Some((cell.clone(), *i)),
+                _ => None,
+            })
+            .collect();
+        (prop::sample::select(pairs), Just(op))
+    });
+    (world_strategy(), prop::sample::select(KEYS), comparison).prop_map(
+        |(mut world, key, ((cell, literal), op))| {
+            let mut block = wb("ordered", "note", None, &[], None);
+            block.properties.insert(key.to_string(), cell);
+            world.blocks.push(block);
+            let guard = Guard {
+                subject: Subject::Block,
+                body: cmp(property(key), op, int(literal)),
+            };
+            (world, guard)
+        },
+    )
+}
+
+fn case_strategy() -> impl Strategy<Value = (InMemoryWorld, Guard)> {
+    prop_oneof![
+        3 => (world_strategy(), guard_strategy()),
+        1 => true_ordered_case(),
+    ]
+}
+
+/// The binding SETS of the two evaluators are equal.
+fn binding_sets_agree(world: &InMemoryWorld, guard: &Guard) -> Result<(), String> {
+    let inmem = inmem_bindings(guard, world);
+    let sql = rt().block_on(sql_bindings(guard, world));
+    if inmem == sql {
+        return Ok(());
+    }
+    Err(format!(
+        "DISAGREEMENT in memory {inmem:?}, in SQL {sql:?}\nsql = {}",
+        guard.to_sql(&CurrentSchema).expect("compiles")
+    ))
+}
+
+/// The SUBJECT-BOUND form the dispatcher gate actually issues (ADR 0031
+/// Inc 3) gives the in-memory verdict per subject — including for an id absent
+/// from the world, the fail-shut case a naive `enabled()` gate gets wrong.
+fn gate_verdicts_agree(world: &InMemoryWorld, guard: &Guard) -> Result<(), String> {
+    let inmem = inmem_bindings(guard, world);
+    let (subjects, expected): (Vec<String>, Vec<bool>) = match &guard.subject {
+        Subject::Relation(r) => unreachable!("guard_strategy generates no relation guard: {r}"),
+        Subject::Clock => (vec![], vec![!inmem.is_empty()]),
+        Subject::Block => world
+            .blocks
+            .iter()
+            .map(|b| b.id.clone())
+            .chain(std::iter::once("b:absent-from-world".to_string()))
+            .map(|id| {
+                let bound = inmem.contains(&id);
+                (id, bound)
+            })
+            .unzip(),
+    };
+    let sql = rt().block_on(sql_gate_verdicts(guard, world, &subjects));
+    if expected == sql {
+        return Ok(());
+    }
+    Err(format!(
+        "GATE DISAGREEMENT for {subjects:?}: in memory {expected:?}, in SQL {sql:?}"
+    ))
+}
+
+/// A fixed state with the verdict it must get: one block with the given cells.
+struct Example {
+    name: String,
+    world: InMemoryWorld,
+    guard: Guard,
+    expected: bool,
+}
+
+fn example(
+    name: &str,
+    properties: &[(&str, Value)],
+    columns: &[(&str, Value)],
+    body: Pattern,
+    expected: bool,
+) -> Example {
+    let owned = |cells: &[(&str, Value)]| {
+        cells
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect::<HashMap<_, _>>()
+    };
+    let mut block = wb("x", "note", None, &[], None);
+    block.properties = owned(properties);
+    block.columns = owned(columns);
+    Example {
+        name: name.to_string(),
+        world: InMemoryWorld::new(vec![block], TODAYS[0]),
+        guard: Guard {
+            subject: Subject::Block,
+            body,
+        },
+        expected,
+    }
+}
+
+/// Fixed states that go through the same property as the drawn ones.
+fn examples() -> Vec<Example> {
+    let words = |v: &str| Value::String(v.to_string());
+    let mut out = vec![
+        example("And([])", &[], &[], Pattern::And(vec![]), true),
+        example("Or([])", &[], &[], Pattern::Or(vec![]), false),
+        example(
+            "name > \"m\"",
+            &[],
+            &[],
+            cmp(FieldRef::Name, CmpOp::Gt, text("m")),
+            false,
+        ),
+    ];
+    for (name, cell, op, literal, expected) in [
+        ("absent == 1", None, CmpOp::Eq, 1, false),
+        ("absent > 1", None, CmpOp::Gt, 1, false),
+        ("absent != 1", None, CmpOp::Ne, 1, true),
+        ("null == 1", Some(Value::Null), CmpOp::Eq, 1, false),
+        ("null > 1", Some(Value::Null), CmpOp::Gt, 1, false),
+        ("null != 1", Some(Value::Null), CmpOp::Ne, 1, true),
+        ("zebra > 1", Some(words("zebra")), CmpOp::Gt, 1, false),
+        ("true == 1", Some(Value::Boolean(true)), CmpOp::Eq, 1, true),
+        ("true > 0", Some(Value::Boolean(true)), CmpOp::Gt, 0, true),
+        ("1.0 == 1", Some(Value::Float(1.0)), CmpOp::Eq, 1, true),
+        ("1.5 == 1", Some(Value::Float(1.5)), CmpOp::Eq, 1, false),
+        ("1.5 > 1", Some(Value::Float(1.5)), CmpOp::Gt, 1, true),
+        ("-1.5 < -1", Some(Value::Float(-1.5)), CmpOp::Lt, -1, true),
+        (
+            "2^53 + 1 > 2^53",
+            Some(Value::Integer(TWO_POW_53 + 1)),
+            CmpOp::Gt,
+            TWO_POW_53,
+            true,
+        ),
+        (
+            "2^63 as a float > i64::MAX",
+            Some(Value::Float(9_223_372_036_854_775_808.0)),
+            CmpOp::Gt,
+            i64::MAX,
+            true,
+        ),
+    ] {
+        let cells: Vec<_> = cell.into_iter().map(|v| ("kind", v)).collect();
+        out.push(example(
+            name,
+            &cells,
+            &[],
+            cmp(property("kind"), op, int(literal)),
+            expected,
+        ));
+    }
+    for (name, column, cell, op, literal, expected) in [
+        (
+            "INTEGER column 1 == \"1\"",
+            "collapsed",
+            Value::Integer(1),
+            CmpOp::Eq,
+            text("1"),
+            false,
+        ),
+        (
+            "INTEGER column 1 != \"1\"",
+            "collapsed",
+            Value::Integer(1),
+            CmpOp::Ne,
+            text("1"),
+            true,
+        ),
+        (
+            "TEXT column \"1\" == 1",
+            "content_type",
+            words("1"),
+            CmpOp::Eq,
+            int(1),
+            false,
+        ),
+    ] {
+        out.push(example(
+            name,
+            &[],
+            &[(column, cell)],
+            cmp(block_column(column), op, literal),
+            expected,
+        ));
+    }
+    let nested = Value::Object(HashMap::from([("b".to_string(), Value::Integer(7))]));
+    out.push(example(
+        "key \"a.b\" beside a: {b}",
+        &[("a.b", Value::Integer(1)), ("a", nested.clone())],
+        &[],
+        cmp(property("a.b"), CmpOp::Eq, int(1)),
+        true,
+    ));
+    out.push(example(
+        "no key \"a.b\" beside a: {b}",
+        &[("a", nested)],
+        &[],
+        cmp(property("a.b"), CmpOp::Eq, int(7)),
+        false,
+    ));
+    for key in ["a[0]", "", "a b", "it's", "$x"] {
+        out.push(example(
+            &format!("key {key:?}"),
+            &[(key, Value::Integer(1))],
+            &[],
+            cmp(property(key), CmpOp::Eq, int(1)),
+            true,
+        ));
+    }
+    out
+}
+
+/// How many drawn cases reached the states a wrong comparison rule gets wrong.
+#[derive(Debug, Default, Clone, Copy)]
+struct Reached {
+    true_ordered: usize,
+    kind_mismatch: usize,
+    special_key: usize,
+}
+
+impl Reached {
+    fn count(&mut self, world: &InMemoryWorld, guard: &Guard) {
+        let mut comparisons = Vec::new();
+        collect_comparisons(&guard.body, &mut comparisons);
+        let any = |f: &dyn Fn(&FieldRef, CmpOp, &Operand, &Value) -> bool| {
+            comparisons.iter().any(|(field, op, rhs)| {
+                world
+                    .blocks
+                    .iter()
+                    .filter_map(|b| cell(b, field))
+                    .any(|v| f(field, *op, rhs, &v))
+            })
+        };
+        let is_text = |v: &Value| matches!(v, Value::String(_) | Value::DateTime(_));
+        let text_literal = |rhs: &Operand| matches!(rhs, Operand::Lit(Value::String(_)));
+        self.true_ordered += usize::from(comparisons.iter().any(|(field, op, rhs)| {
+            !matches!(op, CmpOp::Eq | CmpOp::Ne)
+                && !inmem_bindings(
+                    &Guard {
+                        subject: Subject::Block,
+                        body: cmp(field.clone(), *op, rhs.clone()),
+                    },
+                    world,
+                )
+                .is_empty()
+        }));
+        self.kind_mismatch += usize::from(any(&|_, _, rhs, v| {
+            *v != Value::Null && is_text(v) != text_literal(rhs)
+        }));
+        self.special_key += usize::from(any(
+            &|field, _, _, _| matches!(field, FieldRef::Property(k) if k != "kind"),
+        ));
+    }
+}
+
+fn collect_comparisons(p: &Pattern, out: &mut Vec<(FieldRef, CmpOp, Operand)>) {
+    match p {
+        Pattern::Field { field, op, rhs } => out.push((field.clone(), *op, rhs.clone())),
+        Pattern::HasTag(_) | Pattern::BlockExists(_) => {}
+        Pattern::And(ps) | Pattern::Or(ps) => {
+            ps.iter().for_each(|p| collect_comparisons(p, out));
+        }
+        Pattern::Not(p) | Pattern::Parent(p) | Pattern::Child(p) | Pattern::Sibling(p) => {
+            collect_comparisons(p, out);
+        }
+    }
+}
+
+fn cell(block: &WorldBlock, field: &FieldRef) -> Option<Value> {
+    match field {
+        FieldRef::Name => Some(Value::String(block.name.clone())),
+        FieldRef::Property(k) => block.properties.get(k).cloned(),
+        FieldRef::Column { name, .. } => block.columns.get(name).cloned(),
+    }
+}
+
+/// Run `agree` over the fixed examples, then over drawn worlds and guards.
+fn check_agreement(agree: fn(&InMemoryWorld, &Guard) -> Result<(), String>) {
+    let mut red = Vec::new();
+    for Example {
+        name,
+        world,
+        guard,
+        expected,
+    } in examples()
+    {
+        println!("example {name:?}: {:?} over {:?}", guard.body, world.blocks);
+        // Caught, so that one panic does not hide the examples after it.
+        let verdict = std::panic::catch_unwind(|| {
+            agree(&world, &guard).and_then(|()| {
+                let holds = !inmem_bindings(&guard, &world).is_empty();
+                if holds == expected {
+                    Ok(())
+                } else {
+                    Err(format!("both evaluators say {holds}, demanded {expected}"))
+                }
+            })
+        })
+        .unwrap_or_else(|panic| Err(format!("PANIC {:?}", panic.downcast_ref::<String>())));
+        if let Err(why) = verdict {
+            println!("RED example {name:?}: {why}");
+            red.push(name);
+        }
+    }
+    assert!(red.is_empty(), "red examples: {red:?}");
+
+    let reached = std::cell::Cell::new(Reached::default());
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 400,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
+    });
+    runner
+        .run(&case_strategy(), |(world, guard)| {
+            println!("case: {guard:?} over {:?} on {}", world.blocks, world.today);
+            let mut counts = reached.get();
+            counts.count(&world, &guard);
+            reached.set(counts);
+            agree(&world, &guard).map_err(|why| {
+                println!("RED case: {why}");
+                TestCaseError::fail(why)
+            })
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
 
-    /// The pinned invariant: in-memory ≡ SQL, on every generated world+guard.
-    #[test]
-    fn in_memory_agrees_with_sql(world in world_strategy(), guard in guard_strategy()) {
-        let inmem = inmem_bindings(&guard, &world);
-        let sql = rt().block_on(sql_bindings(&guard, &world));
-        prop_assert_eq!(
-            &inmem, &sql,
-            "DISAGREEMENT\nguard = {:?}\nsql = {}\nworld today = {}\nblocks = {:?}",
-            guard,
-            guard.to_sql(&CurrentSchema).expect("compiles"),
-            world.today,
-            world.blocks
-        );
-    }
+    let reached = reached.get();
+    println!("[agreement] reached {reached:?}");
+    assert!(
+        reached.true_ordered > 0 && reached.kind_mismatch > 0 && reached.special_key > 0,
+        "the generators missed a state the property is about: {reached:?}"
+    );
+}
 
-    /// The SUBJECT-BOUND form the dispatcher gate actually issues (ADR 0031
-    /// Inc 3). The unbound property above proves the binding SET; this proves
-    /// the gate's per-subject verdict — including for an id absent from the
-    /// world, the fail-shut case a naive `enabled()` gate gets wrong.
-    #[test]
-    fn gate_bound_form_agrees_with_in_memory(
-        world in world_strategy(),
-        guard in guard_strategy(),
-    ) {
-        let inmem = inmem_bindings(&guard, &world);
-        let subjects: Vec<String> = match &guard.subject {
-            Subject::Relation(r) => unreachable!("guard_strategy generates no relation guard: {r}"),
-            Subject::Clock => vec![],
-            Subject::Block => world
-                .blocks
-                .iter()
-                .map(|b| b.id.clone())
-                .chain(std::iter::once("b:absent-from-world".to_string()))
-                .collect(),
-        };
-        let sql = rt().block_on(sql_gate_verdicts(&guard, &world, &subjects));
-        let expected: Vec<bool> = match &guard.subject {
-            Subject::Relation(r) => unreachable!("guard_strategy generates no relation guard: {r}"),
-            Subject::Clock => vec![!inmem.is_empty()],
-            Subject::Block => subjects.iter().map(|s| inmem.contains(s)).collect(),
-        };
-        prop_assert_eq!(
-            &expected, &sql,
-            "GATE DISAGREEMENT\nguard = {:?}\nsubjects = {:?}\nbindings = {:?}\nworld today = {}",
-            guard, subjects, inmem, world.today
-        );
-    }
+/// The pinned invariant: in-memory ≡ SQL, on every generated world+guard.
+#[test]
+fn in_memory_agrees_with_sql() {
+    check_agreement(binding_sets_agree);
+}
+
+#[test]
+fn gate_bound_form_agrees_with_in_memory() {
+    check_agreement(gate_verdicts_agree);
 }
 
 // ─── The relation arm: one guard, two evaluators, over integration_state ───
@@ -634,6 +1031,7 @@ fn a_relation_guard_binds_the_matching_row_in_sql() {
         "integration.config_status == \"unconfigured\"",
         "integration.config_status != \"unconfigured\"",
         "integration.configurable == 1",
+        "integration.configurable == \"1\"",
         "integration.configure_progress == \"\"",
         "integration.config_status == \"unconfigured\" and integration.configurable == 1",
         "integration.config_status == \"unconfigured\" and integration.configurable == 1 and \
