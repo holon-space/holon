@@ -129,15 +129,13 @@ impl EditState {
     /// cursor was set in, so each use of `cursor` starts here.
     fn synced_text(&mut self) -> String {
         let text = self.vm.current_text().unwrap_or_default();
-        if self.cursor > text.len() {
-            self.cursor = text.len();
-        }
+        self.cursor = editor_caret::clamp_boundary(&text, self.cursor);
         text
     }
 
     /// What a frame hands to the renderer.
     fn frame_view(&mut self) -> crate::render::EditView {
-        let buffer = self.vm.current_text().unwrap_or_default();
+        let buffer = self.synced_text();
         crate::render::EditView {
             block_id: self.block_id.clone(),
             field: self.field.clone(),
@@ -1097,7 +1095,7 @@ fn edit_key(edit_state: &mut EditState, kp: KeyPress) -> Option<EditExit> {
             if mask.ctrl_key_state == r3bl_tui::KeyState::Pressed
     );
 
-    let current = edit_state.vm.current_text().unwrap_or_default();
+    let current = edit_state.synced_text();
 
     match key {
         Key::SpecialKey(SpecialKey::Esc | SpecialKey::Enter) => return Some(EditExit::Leave),
