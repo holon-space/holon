@@ -2,6 +2,7 @@
 //! rows, and every value the plugin emits is a scalar: JSON text in a property
 //! breaks boot.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -12,6 +13,7 @@ use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::FileFormatParseResult;
 use holon_plugin_host::PluginFormatAdapter;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 use crate::support;
 
@@ -289,17 +291,20 @@ fn no_emitted_value_is_json_text() {
 /// Timer amounts with no duration in them: cooklang refuses the recipe.
 const REFUSED_TIMER_AMOUNTS: [&str; 3] = ["a while", "3%g", ""];
 
-fn timer_amount() -> impl Strategy<Value = String> {
+/// A timer's amount as the cook writes it, and the seconds it lasts: `None` for
+/// a range and for a number without a unit.
+type TimerAmount = (String, Option<f64>);
+
+fn timer_amount() -> impl Strategy<Value = TimerAmount> {
     prop_oneof![
-        (0u32..200).prop_map(|n| n.to_string()),
-        (0u32..200).prop_map(|n| format!("{n}%minutes")),
-        (0u32..200).prop_map(|n| format!("{n}%Minuten")),
-        (0u32..200).prop_map(|n| format!("{n}%h")),
-        (1u32..9, 10u32..20).prop_map(|(a, b)| format!("{a}-{b}%min")),
-        (1u32..9).prop_map(|n| format!("1/{n}%hour")),
-        Just("a while".to_string()),
-        Just("3%g".to_string()),
-        Just(String::new()),
+        (0u32..200).prop_map(|n| (n.to_string(), None)),
+        (0u32..200).prop_map(|n| (format!("{n}%minutes"), Some(f64::from(n) * 60.0))),
+        (0u32..200).prop_map(|n| (format!("{n}%Minuten"), Some(f64::from(n) * 60.0))),
+        (0u32..200).prop_map(|n| (format!("{n}%h"), Some(f64::from(n) * 3600.0))),
+        (1u32..9, 10u32..20).prop_map(|(a, b)| (format!("{a}-{b}%min"), None)),
+        (1u32..9).prop_map(|n| (format!("1/{n}%hour"), Some(3600.0 / f64::from(n)))),
+        proptest::sample::select(REFUSED_TIMER_AMOUNTS.to_vec())
+            .prop_map(|amount| (amount.to_string(), None)),
     ]
 }
 
@@ -318,7 +323,7 @@ enum Piece {
     Text(&'static str),
     Cookware(&'static str, Option<String>),
     Ingredient(&'static str, Option<String>),
-    Timer(Option<&'static str>, String),
+    Timer(Option<&'static str>, TimerAmount),
 }
 
 fn ingredients() -> impl Strategy<Value = &'static str> {
@@ -353,7 +358,7 @@ fn render_piece(piece: &Piece) -> String {
         Piece::Ingredient(name, amount) => {
             format!("@{name}{{{}}} ", amount.as_deref().unwrap_or(""))
         }
-        Piece::Timer(name, amount) => format!("~{}{{{amount}}} ", name.unwrap_or("")),
+        Piece::Timer(name, (amount, _)) => format!("~{}{{{amount}}} ", name.unwrap_or("")),
     }
 }
 
@@ -365,8 +370,11 @@ struct Section {
 
 fn recipe() -> impl Strategy<Value = (Option<String>, Vec<Section>)> {
     let section = (
-        proptest::option::of(proptest::sample::select(vec!["Dough", "Für die Soße", ""])),
-        proptest::collection::vec(proptest::collection::vec(piece(), 0..5), 0..4),
+        proptest::option::weighted(
+            0.8,
+            proptest::sample::select(vec!["Dough", "Für die Soße", ""]),
+        ),
+        proptest::collection::vec(proptest::collection::vec(piece(), 0..8), 0..4),
     )
         .prop_map(|(name, steps)| Section { name, steps });
     (
@@ -401,91 +409,246 @@ fn render_recipe(servings: &Option<String>, sections: &[Section]) -> String {
     out
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+/// Where a row says its component sits: the ordinal of its named section and
+/// its `step_index`.
+type Place = (Option<usize>, Value);
 
-    /// Every component the cook wrote is one row, every section a row names is
-    /// one the recipe projects, and nothing emitted is JSON text.
-    #[test]
-    fn every_component_becomes_one_row(
-        (servings, sections) in recipe(),
-    ) {
-        let text = render_recipe(&servings, &sections);
-        let refused_timer = sections
-            .iter()
-            .flat_map(|s| s.steps.iter().flatten())
-            .any(|p| matches!(p, Piece::Timer(_, amount) if REFUSED_TIMER_AMOUNTS.contains(&amount.as_str())));
-        let parsed = match parse_text(&text) {
-            Ok(parsed) => parsed,
-            Err(refusal) => {
-                prop_assert!(
-                    refused_timer && refusal.contains("cooklang"),
-                    "only a timer that is no duration is refused, by name: {refusal}\n--- recipe ---\n{text}"
-                );
-                return Ok(());
+#[derive(Debug, Default)]
+struct Placed {
+    ingredients: Vec<Place>,
+    cookware: Vec<Place>,
+    timers: Vec<Place>,
+    timer_seconds: Vec<Option<f64>>,
+}
+
+/// The places of all components, in source order. A section without a header
+/// continues the one above it; `==  ==` starts an unnamed one, which projects
+/// no row.
+fn expected_places(sections: &[Section]) -> Placed {
+    let mut placed = Placed::default();
+    let mut header = None;
+    let mut headers = 0;
+    let mut step = 0;
+    for section in sections {
+        match section.name {
+            Some("") => {
+                header = None;
+                step = 0;
             }
-        };
-        prop_assert!(!refused_timer, "a timer that is no duration was accepted\n{}", text);
-        assert_no_json_text(&parsed, &text);
-
-        let pieces = sections.iter().flat_map(|s| s.steps.iter().flatten());
-        let cookware = pieces.clone().filter(|p| matches!(p, Piece::Cookware(..))).count();
-        let timers = pieces.filter(|p| matches!(p, Piece::Timer(..))).count();
-        prop_assert_eq!(rows(&parsed, "cookware").len(), cookware, "{}", text);
-        prop_assert_eq!(rows(&parsed, "recipe_timer").len(), timers, "{}", text);
-
-        // A section without a header continues the one above it; `==  ==`
-        // starts an unnamed one, which projects no row.
-        let mut header = None;
-        let mut headers = 0;
-        let mut expected = Vec::new();
-        for section in &sections {
-            match section.name {
-                Some("") => header = None,
-                Some(_) => {
-                    header = Some(headers);
-                    headers += 1;
-                }
-                None => {}
+            Some(_) => {
+                header = Some(headers);
+                headers += 1;
+                step = 0;
             }
-            for p in section.steps.iter().flatten() {
-                if matches!(p, Piece::Ingredient(..)) {
-                    expected.push(header);
+            None => {}
+        }
+        for pieces in &section.steps {
+            step += 1;
+            let place = (header, Value::Integer(step));
+            for piece in pieces {
+                match piece {
+                    Piece::Text(_) => {}
+                    Piece::Ingredient(..) => placed.ingredients.push(place.clone()),
+                    Piece::Cookware(..) => placed.cookware.push(place.clone()),
+                    Piece::Timer(_, (_, seconds)) => {
+                        placed.timers.push(place.clone());
+                        placed.timer_seconds.push(*seconds);
+                    }
                 }
             }
         }
-        let section_rows = rows(&parsed, "recipe_section");
-        let actual: Vec<Option<usize>> = rows(&parsed, "ingredient_use")
-            .iter()
-            .map(|u| {
-                let section = cell(u, "section_id");
-                section_rows.iter().position(|row| cell(row, "id") == section)
-            })
-            .collect();
-        prop_assert_eq!(actual, expected, "ingredient uses sit in other sections\n{}", text);
+    }
+    placed
+}
 
-        let section_ids: Vec<Value> = rows(&parsed, "recipe_section")
-            .iter()
-            .map(|section| cell(section, "id"))
-            .collect();
-        for type_name in ["ingredient_use", "cookware", "recipe_timer"] {
-            for component in rows(&parsed, type_name) {
-                let section = cell(component, "section_id");
-                prop_assert!(
-                    section == Value::Null || section_ids.contains(&section),
-                    "{} names section {:?} the recipe does not project\n{}",
-                    type_name, section, text
-                );
-            }
+fn projected_places(parsed: &FileFormatParseResult, type_name: &str) -> Vec<Place> {
+    let sections = rows(parsed, "recipe_section");
+    rows(parsed, type_name)
+        .iter()
+        .map(|component| {
+            let section = match cell(component, "section_id") {
+                Value::Null => None,
+                id => Some(
+                    sections
+                        .iter()
+                        .position(|section| cell(section, "id") == id)
+                        .unwrap_or_else(|| {
+                            panic!("{type_name} names section {id:?} the recipe does not project")
+                        }),
+                ),
+            };
+            (section, cell(component, "step_index"))
+        })
+        .collect()
+}
+
+fn same_seconds(actual: &Value, expected: Option<f64>) -> bool {
+    match (actual, expected) {
+        (Value::Null, None) => true,
+        (Value::Float(actual), Some(expected)) => (actual - expected).abs() <= expected * 1e-9,
+        _ => false,
+    }
+}
+
+/// Every component the cook wrote is one row that names its own section, step
+/// and duration, and nothing emitted is JSON text. Returns whether the recipe
+/// was accepted.
+fn check_recipe(servings: &Option<String>, sections: &[Section]) -> bool {
+    let text = render_recipe(servings, sections);
+    println!("--- recipe ---\n{text}");
+    let refused_timer = sections
+        .iter()
+        .flat_map(|s| s.steps.iter().flatten())
+        .any(|p| matches!(p, Piece::Timer(_, (amount, _)) if REFUSED_TIMER_AMOUNTS.contains(&amount.as_str())));
+    let parsed = match parse_text(&text) {
+        Ok(parsed) => parsed,
+        Err(refusal) => {
+            assert!(
+                refused_timer && refusal.contains("cooklang"),
+                "only a timer that is no duration is refused, by name: {refusal}\n{text}"
+            );
+            return false;
         }
-        let mut ids: Vec<Value> = parsed
-            .typed_rows
-            .iter()
-            .flat_map(|set| set.rows.iter().map(|row| cell(row, "id")))
-            .collect();
-        let total = ids.len();
-        ids.sort_by_key(|id| format!("{id:?}"));
-        ids.dedup();
-        prop_assert_eq!(ids.len(), total, "two rows share an id\n{}", text);
+    };
+    assert!(
+        !refused_timer,
+        "a timer that is no duration was accepted\n{text}"
+    );
+    assert_no_json_text(&parsed, &text);
+
+    let expected = expected_places(sections);
+    for (type_name, places) in [
+        ("ingredient_use", &expected.ingredients),
+        ("cookware", &expected.cookware),
+        ("recipe_timer", &expected.timers),
+    ] {
+        assert_eq!(
+            &projected_places(&parsed, type_name),
+            places,
+            "{type_name} rows (left) sit in other sections or steps than the cook wrote\n{text}"
+        );
+    }
+    for (timer, seconds) in rows(&parsed, "recipe_timer")
+        .iter()
+        .zip(&expected.timer_seconds)
+    {
+        assert!(
+            same_seconds(&cell(timer, "seconds"), *seconds),
+            "a timer of {seconds:?} seconds projects {timer:?}\n{text}"
+        );
+    }
+
+    let mut ids: Vec<Value> = parsed
+        .typed_rows
+        .iter()
+        .flat_map(|scope| scope.rows.iter().map(|row| cell(row, "id")))
+        .collect();
+    let total = ids.len();
+    ids.sort_by_key(|id| format!("{id:?}"));
+    ids.dedup();
+    assert_eq!(ids.len(), total, "two rows share an id\n{text}");
+    true
+}
+
+fn fixed_recipes() -> Vec<(&'static str, Vec<Section>)> {
+    let section = |name, steps| Section { name, steps };
+    let pan = || Piece::Cookware("pan", None);
+    let timer = |amount: &str, seconds| Piece::Timer(None, (amount.to_string(), seconds));
+    let one_of_each = || {
+        vec![
+            Piece::Ingredient("salt", None),
+            pan(),
+            timer("1%minutes", Some(60.0)),
+        ]
+    };
+    vec![
+        ("no section", vec![]),
+        (
+            "timer durations",
+            vec![section(
+                None,
+                vec![vec![
+                    timer("0%minutes", Some(0.0)),
+                    timer("5", None),
+                    timer("1-10%min", None),
+                    timer("1/3%hour", Some(1200.0)),
+                ]],
+            )],
+        ),
+        (
+            "a section without steps",
+            vec![section(Some("Dough"), vec![])],
+        ),
+        (
+            "a step without components",
+            vec![section(Some("Dough"), vec![vec![]])],
+        ),
+        (
+            "the same cookware in two sections",
+            vec![
+                section(Some("Dough"), vec![vec![pan()]]),
+                section(Some("Topping"), vec![vec![pan()]]),
+            ],
+        ),
+        (
+            "an unnamed section after a named one",
+            vec![
+                section(Some("Dough"), vec![one_of_each(), one_of_each()]),
+                section(Some(""), vec![one_of_each()]),
+            ],
+        ),
+        (
+            "steps without a header after a named section",
+            vec![
+                section(Some("Dough"), vec![one_of_each()]),
+                section(None, vec![one_of_each()]),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn every_component_becomes_one_row() {
+    for (case, sections) in fixed_recipes() {
+        println!("fixed recipe: {case}");
+        assert!(check_recipe(&None, &sections), "{case} was refused");
+    }
+
+    let accepted = Cell::new(0);
+    let later_section_cookware = Cell::new(0);
+    let timed = Cell::new(0);
+    let tally = |count: &Cell<u32>, hit: bool| count.update(|n| n + u32::from(hit));
+    TestRunner::new(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&recipe(), |(servings, sections)| {
+        if check_recipe(&servings, &sections) {
+            let placed = expected_places(&sections);
+            tally(&accepted, true);
+            tally(
+                &later_section_cookware,
+                placed
+                    .cookware
+                    .iter()
+                    .any(|(section, _)| *section > Some(0)),
+            );
+            tally(&timed, placed.timer_seconds.iter().any(Option::is_some));
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    for (what, count) in [
+        ("accepted", accepted),
+        (
+            "accepted with cookware in a second section",
+            later_section_cookware,
+        ),
+        ("accepted with a timer that has seconds", timed),
+    ] {
+        println!("drawn recipes {what}: {}", count.get());
+        assert!(count.get() > 0, "no drawn recipe was {what}");
     }
 }
