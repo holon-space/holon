@@ -34,6 +34,7 @@ use holon_net::exec::Completion;
 use holon_net::exec::EffectResult;
 use holon_net::exec::ExecError;
 use holon_net::exec::FireError;
+use holon_net::exec::MAX_ROUNDS;
 use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Receiver;
@@ -68,7 +69,8 @@ macro_rules! input {
 
 /// `Item` feeds the ask `Accept` of [`answer_spec`]. `Take` holds `KIn` open
 /// for the two readers; `Push` and the manual `Send` park when abandoned;
-/// `Job` retries for a long time.
+/// `Job` retries for a long time; `Loop` fires on every round while `Gate` is
+/// on, so no call quiesces.
 fn net() -> Spec {
     let abandon = Duration::from_secs(ABANDON);
     let backoff = Duration::from_secs(2);
@@ -79,6 +81,8 @@ fn net() -> Spec {
         .filter(|p| **p != "Item")
         .fold(answer_spec(), |spec, p| spec.place(p, Class::Process))
         .place("JIn", Class::Process)
+        .place("Gate", Class::Process)
+        .place("Spin", Class::Process)
         .transition(
             Transition::new("Take", Trigger::Auto, input!("KIn"), keyed())
                 .consumes("KIn")
@@ -113,6 +117,15 @@ fn net() -> Spec {
             Transition::new("Job", Trigger::Auto, input!("JIn"), keyed())
                 .consumes("JIn")
                 .retry(Duration::from_secs(1), JOB_TRIES),
+        )
+        .transition(
+            Transition::new(
+                "Loop",
+                Trigger::Auto,
+                bind!(|r, s| (r.field("Gate", s, "on")? == Value::Integer(1)).then(|| content(&[]))),
+                Body::pure(|s, input| Ok(vec![Output::new("Spin", s, input.clone())])),
+            )
+            .reads("Gate"),
         )
 }
 
@@ -174,6 +187,8 @@ enum Op {
     Undo(usize),
     /// Fails one job this many times.
     FailJob(u32),
+    /// Completes the nth attempt in flight while no call quiesces.
+    Spin(usize),
     Old(Old),
 }
 
@@ -209,6 +224,7 @@ fn op() -> impl Strategy<Value = Op> {
         6 => any::<bool>().prop_map(|stale| Op::Answer { stale }),
         3 => n().prop_map(Op::Undo),
         1 => (50..=JOB_TRIES).prop_map(Op::FailJob),
+        1 => n().prop_map(Op::Spin),
         16 => old.prop_map(Op::Old),
     ]
 }
@@ -235,6 +251,8 @@ const FIRE_DUPLICATE: &str = "fire of a caller id again";
 const UNDO_KEPT: &str = "undo of a kept minted id";
 const UNDO_DROPPED: &str = "undo of a dropped minted id";
 const COMPLETE_CLOSED: &str = "complete of a closed occurrence";
+const HANDED_AFTER_NO_QUIESCENCE: &str =
+    "an outcome settled by a call without quiescence, handed out by the next";
 
 const REQUIRED: &[&str] = &[
     LATE_AFTER_SETTLE,
@@ -259,6 +277,7 @@ const REQUIRED: &[&str] = &[
     UNDO_KEPT,
     UNDO_DROPPED,
     COMPLETE_CLOSED,
+    HANDED_AFTER_NO_QUIESCENCE,
 ];
 
 fn terminal(s: &Option<Settled>) -> bool {
@@ -440,6 +459,48 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn gate(&mut self, on: bool) -> Result<(), ExecError> {
+        let on = Value::Integer(i64::from(on));
+        self.d.write("Gate", APP, content(&[("on", on)]))
+    }
+
+    /// A call settles a minted occurrence and does not quiesce: the outcome
+    /// waits, and the next call that quiesces hands it out.
+    fn spin(&mut self, n: usize) {
+        let running: Vec<_> = self
+            .d
+            .exec()
+            .in_flight()
+            .filter(|(.., o)| matches!(o, OccurrenceId::Minted { .. }))
+            .map(|(a, .., o)| (a, o.clone()))
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        let (attempt, occurrence) = running[n % running.len()].clone();
+        let spins = Err(ExecError::NoQuiescence(MAX_ROUNDS));
+        assert_eq!(self.gate(true), spins, "Loop spins");
+        assert_eq!(
+            self.d
+                .complete(attempt, EffectResult::Done(vec![]))
+                .map(|_| ()),
+            spins,
+            "Loop spins"
+        );
+        let waiting = self.d.exec().outcome(&occurrence).is_err();
+        self.gate(false).expect("the net quiesces");
+        if waiting {
+            assert!(
+                self.d
+                    .exec()
+                    .outcome(&occurrence)
+                    .is_ok_and(|s| terminal(&s)),
+                "the call after the spin hands out the outcome of {occurrence}"
+            );
+            self.tally.bump(HANDED_AFTER_NO_QUIESCENCE);
+        }
+    }
+
     fn old(&mut self, old: Old) {
         let history = self.history();
         match old {
@@ -565,6 +626,7 @@ impl<'a> Run<'a> {
                 }
             }
             Op::FailJob(tries) => self.fail_job(tries),
+            Op::Spin(n) => self.spin(n),
             Op::Old(old) => self.old(old),
         }
         self.count_state();
@@ -644,6 +706,8 @@ fn examples() -> Vec<Vec<Op>> {
         parked(&[Op::Resolve(0, How::Drop), done(0)]),
         parked(&[Op::Resolve(0, How::Verify)]),
         parked(&[Op::Resolve(0, How::Drop)]),
+        // `Take` settles while `Loop` spins.
+        vec![Op::Write(K), Op::Spin(0)],
         // The same with a caller id: the entry stays, its attempts go.
         vec![
             Op::Write(M),
