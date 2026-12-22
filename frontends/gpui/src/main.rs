@@ -302,7 +302,7 @@ fn main() -> Result<()> {
                 // runs on the main thread before the ack fires.
                 let (reset_tx, mut reset_rx) =
                     futures::channel::mpsc::channel::<holon_mcp::server::ResetRequest>(4);
-                debug.reset_tx.set(reset_tx).ok();
+                debug.reset_tx.set(reset_tx);
                 cx.spawn(async move |cx| {
                     use futures::StreamExt;
                     while let Some(req) = reset_rx.next().await {

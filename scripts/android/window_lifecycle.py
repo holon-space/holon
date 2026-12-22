@@ -9,8 +9,16 @@ Run by hand, on an emulator only:
 
 Each case types "one" into a block, does its steps, and types "two". It passes
 when the window is the expected one, nothing crashed, and the block's file holds
-"anchoronetwo". A picture case compares the screen with the screen of a fresh
-start under the same setting.
+"anchoronetwo". A setting must reach the app: the case first sets another value,
+and fails when Android reports no change. A new window must also join the
+running session, open the keyboard, and paste what the ended window copied. A
+picture case compares the screen with the screen of a fresh start under the same
+setting.
+
+Android can end the process of a removed task after about one second. "recents"
+makes sure of that and wants a new process with its own session.
+"recents-at-once" taps the icon before, and wants a new window in the same
+process.
 """
 
 import argparse
@@ -27,9 +35,10 @@ ADB = Path.home() / "Library/Android/sdk/platform-tools/adb"
 ACTIVITY = "dev.gpui.mobile.GpuiNativeActivity"
 PAGE_FILE = "0 Window lifecycle.org"
 PAGE = "block:window-lifecycle-page"
-PAGE_ORG = "#+ID: window-lifecycle-page\n* anchor\n:PROPERTIES:\n:ID: window-lifecycle-block\n:END:\n"
+PAGE_ORG = "#+ID: window-lifecycle-page\n* anchor\n:PROPERTIES:\n:ID: {block}\n:END:\n"
 CRASH = re.compile(r"PANIC at|panicked at|FATAL EXCEPTION|Fatal signal|must construct App|ANR in")
 ENTERED = "android_main: entered"
+STARTED, JOINED = "join_or_boot: started", "join_or_boot: joined"
 # Where the block "anchor" is drawn at 420 dpi, in px.
 BLOCK_AT = (280, 353)
 STATUS_BAR_DP = 45
@@ -37,7 +46,9 @@ GESTURE_BAR_DP = 24
 # Two fresh starts can draw the edges of the letters with colour values that differ by up to 4 of 255.
 COLOUR_NOISE = 8
 
-KEPT, NEW = "kept", "new"
+PROBE_LETTERS = "bcdfghjklmpq"
+
+KEPT, NEW, NEW_PROCESS = "kept", "new", "new in a new process"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,7 +63,8 @@ class Device:
     def __init__(self, serial, package, out):
         self.serial, self.package, self.out = serial, package, out
         self.vault = f"/storage/emulated/0/Android/data/{package}/files/holon-pkm"
-        self.keyboard = None
+        self.block = None
+        self.plugged = None
         self.rebooted = False
         if not serial.startswith("emulator-") or self.sh("getprop ro.kernel.qemu").strip() != "1":
             raise SystemExit(f"{serial} is not an emulator: this script changes settings and restarts the app")
@@ -79,9 +91,15 @@ class Device:
             line for line in self.sh("dumpsys window").splitlines() if "mCurrentFocus" in line
         )
 
-    def launch(self):
+    def configuration(self):
+        """What Android last reported to the app's window, without its sequence numbers."""
+        record = rf"\* Hist [^\n]*{re.escape(self.package)}/.*?mLastReportedConfigurations:\n([^\n]*\n[^\n]*)"
+        reported = re.search(record, self.sh("dumpsys activity activities"), re.DOTALL)
+        return re.sub(r" a?s\.\d+", "", reported[1]) if reported else ""
+
+    def launch(self, first=""):
         self.sh(
-            "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            f"{first}am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
             f"-n {self.package}/{ACTIVITY}"
         )
 
@@ -136,12 +154,18 @@ class Device:
         return reply["result"]
 
 
-def wait_for(what, condition, timeout=20):
+def happens(condition, timeout):
     end = time.monotonic() + timeout
     while not condition():
         if time.monotonic() > end:
-            raise AssertionError(f"not within {timeout} s: {what}")
+            return False
         time.sleep(0.25)
+    return True
+
+
+def wait_for(what, condition, timeout=20):
+    if not happens(condition, timeout):
+        raise AssertionError(f"not within {timeout} s: {what}")
 
 
 def boot(device):
@@ -160,11 +184,26 @@ def boot(device):
 
 
 def open_page(device):
+    asked = time.monotonic()
     device.mcp(
         "execute_operation",
         {"entity_name": "navigation", "operation": "focus", "params": {"region": "main", "block_id": PAGE}},
     )
-    time.sleep(1.5)
+    block_is_on_screen(device)
+    print(f"the page is on the screen after {time.monotonic() - asked:.1f} s", flush=True)
+
+
+def block_is_on_screen(device):
+    """Wait until the app has drawn the block where the script taps."""
+    x, y = (at / (420 / 160) for at in BLOCK_AT)
+    drawn = re.compile(rf"{device.block}\s+x=(\S+) y=(\S+) w=(\S+) h=(\S+) visible")
+
+    def under_the_tap():
+        report = device.mcp("describe_ui", {"block_id": PAGE})["content"][0]["text"]
+        rects = (map(float, found) for found in drawn.findall(report))
+        return any(left <= x <= left + width and top <= y <= top + height for left, top, width, height in rects)
+
+    wait_for("the block is on the screen", under_the_tap, 60)
 
 
 def fresh_start(device):
@@ -177,16 +216,60 @@ def fresh_start(device):
 
 def reset_page(device):
     device.force_stop()
+    # A new id each time: the clipboard can still hold the id of an earlier run.
+    device.block = f"window-lifecycle-{int(time.time())}"
     local = device.out / PAGE_FILE
-    local.write_text(PAGE_ORG)
+    local.write_text(PAGE_ORG.format(block=device.block))
     device.adb("push", str(local), f"{device.vault}/")
 
 
 def edit_block(device):
+    """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
+    block_is_on_screen(device)
     scale = device.density() / 420
     device.sh(f"input tap {int(BLOCK_AT[0] * scale)} {int(BLOCK_AT[1] * scale)}")
-    time.sleep(1)
+    wait_for("the keyboard is open", lambda: keyboard_shown(device))
     device.sh("input keyevent KEYCODE_MOVE_END")
+    letters_arrive(device)
+
+
+def headline(device):
+    found = re.findall(r"^\* (.*)$", device.file(), re.MULTILINE)
+    assert len(found) == 1, f"the page has {len(found)} blocks: {found}"
+    return found[0]
+
+
+def letters_arrive(device):
+    """Type letters until one arrives, then delete them. Android shows the keyboard before the keyboard has its
+    connection to the editor, and drops the letters that come between."""
+    before = headline(device)
+
+    def arrived():
+        text = headline(device)
+        assert text.startswith(before), f"block {device.block}: a letter is not at the end: {before!r} -> {text!r}"
+        return text[len(before) :]
+
+    for presses, letter in enumerate(PROBE_LETTERS, 1):
+        device.sh(f"input text {letter}")
+        if happens(arrived, 5):
+            break
+    else:
+        raise AssertionError(f"block {device.block}: no letter arrived after {presses} presses in {5 * presses} s")
+    # The letters pressed after the one that arrived can still be on their way, the last one comes last.
+    wait_for("the last letter is in the file", lambda: letter in arrived())
+    letters = arrived()
+    device.sh("input keyevent" + " KEYCODE_DEL" * len(letters))
+    file_holds(device, before)
+    print(f"the keyboard types into the block: {presses - len(letters)} of {presses} presses lost", flush=True)
+
+
+def copy_block_id(device):
+    """Fill the clipboard from the block's menu: the emulator loses its GPU when the app draws a text selection."""
+    x, y = (int(at * device.density() / 420) for at in BLOCK_AT)
+    device.sh(f"input swipe {x} {y} {x} {y} 900")
+    time.sleep(1)
+    device.mcp("click", {"entity_id": f"editor-menu-copy-block-id-block:{device.block}"})
+    time.sleep(1)
 
 
 def type_keys(device, word):
@@ -197,7 +280,7 @@ def type_keys(device, word):
 
 
 def file_holds(device, text):
-    wait_for(f"the file holds {text!r}", lambda: text in device.file())
+    wait_for(f"the file holds {text!r}", lambda: f"* {text}\n" in device.file())
 
 
 # --- steps -----------------------------------------------------------------
@@ -211,13 +294,23 @@ def shell(command, rest=2.0):
     return step
 
 
+def changing(step):
+    """The step, with the check that Android reported another configuration to the app."""
+
+    def checked(device):
+        before = device.configuration()
+        assert before, "Android reported no configuration to the app"
+        step(device)
+        wait_for("Android reports another configuration to the app", lambda: device.configuration() not in ("", before))
+        after = device.configuration()
+        old, new = (" ".join(word for word in one.split() if word not in other.split()) for one, other in ((before, after), (after, before)))
+        print(f"Android reported to the app: {old or '-'} -> {new or '-'}", flush=True)
+
+    return checked
+
+
 def icon(device):
     device.launch()
-    time.sleep(2)
-
-
-def back_gesture(device):
-    device.sh("input swipe 2 1200 700 1200 120")
     time.sleep(2)
 
 
@@ -225,10 +318,32 @@ def in_background(device):
     wait_for("the app is in the background", lambda: not device.focused())
 
 
-def remove_task(device):
+def window_ended(device):
+    def ended():
+        record = re.search(rf"\* Hist .*{re.escape(device.package)}/.*?state=(\w+)", device.sh("dumpsys activity activities"), re.DOTALL)
+        return record is None or record[1] == "DESTROYED"
+
+    wait_for("Android has ended the window", ended)
+
+
+def remove_command(device):
     tasks = re.findall(rf"\* Task\{{\S+ #(\d+) .*{re.escape(device.package)}", device.sh("dumpsys activity activities"))
     assert tasks, "the app has no task"
-    device.sh(f"am stack remove {tasks[0]}")
+    return f"am stack remove {tasks[0]}"
+
+
+def remove_task(device):
+    def ended():
+        # Android does not always end the process of a removed task by itself.
+        device.sh(f"am kill {device.package}")
+        return not device.pid()
+
+    device.sh(remove_command(device))
+    wait_for("Android has ended the process", ended)
+
+
+def remove_task_and_tap_icon(device):
+    device.launch(first=f"{remove_command(device)}; ")
     time.sleep(2)
 
 
@@ -243,51 +358,117 @@ def keyboard_closes(device):
     assert device.focused(), "Back closed the app together with the keyboard"
 
 
-def hardware_keyboard(device):
-    keys = [f"KEY_{c}" for c in "QWERTYUIOPASDFGHJKLZXCVBNM"] + ["KEY_ENTER", "KEY_SPACE"]
-    register = {
-        "id": 1, "command": "register", "name": "lifecycle keyboard", "vid": 0x18D1, "pid": 0x2C42, "bus": "bluetooth",
-        "configuration": [{"type": "UI_SET_EVBIT", "data": ["EV_KEY"]}, {"type": "UI_SET_KEYBIT", "data": keys}],
-    }
-    device.keyboard = subprocess.Popen([ADB, "-s", device.serial, "shell", "uinput", "-"], stdin=subprocess.PIPE, text=True)
-    device.keyboard.stdin.write(json.dumps(register) + "\n")
-    device.keyboard.stdin.flush()
-    wait_for("Android sees the keyboard", lambda: "lifecycle keyboard" in device.sh("dumpsys input"))
+def send(device, *commands):
+    device.plugged.stdin.write("".join(json.dumps({"id": 1, **command}) + "\n" for command in commands))
+    device.plugged.stdin.flush()
+
+
+def plug_in(device, name, bus, codes, **more):
+    """Give Android another input device, until `unplug`."""
+    configuration = [{"type": f"UI_SET_{kind}BIT", "data": data} for kind, data in codes.items()]
+    device.plugged = subprocess.Popen([ADB, "-s", device.serial, "shell", "uinput", "-"], stdin=subprocess.PIPE, text=True)
+    send(device, {"command": "register", "name": name, "vid": 0x18D1, "pid": 0x2C42, "bus": bus, "configuration": configuration, **more})
+    wait_for(f"Android sees the {name}", lambda: name in device.sh("dumpsys input"))
     time.sleep(2)
 
 
-def unplug_keyboard(device):
-    if device.keyboard:
-        device.keyboard.stdin.close()
-        device.keyboard.wait(timeout=10)
-        device.keyboard = None
+def unplug(device):
+    if device.plugged:
+        device.plugged.stdin.close()
+        device.plugged.wait(timeout=10)
+        device.plugged = None
         time.sleep(2)
 
 
+def hardware_keyboard(device):
+    keys = [f"KEY_{c}" for c in "QWERTYUIOPASDFGHJKLZXCVBNM"] + ["KEY_ENTER", "KEY_SPACE"]
+    plug_in(device, "lifecycle keyboard", "bluetooth", {"EV": ["EV_KEY"], "KEY": keys})
+
+
+def back_gesture(device):
+    """Swipe with a finger from the left edge. `input swipe` does not do: it waits for the app after each event, and
+    Android drops a back gesture whose first move comes more than 250 ms after the touch. The finger stays plugged in,
+    because Android cancels the gesture when the device goes before it has read the end of the touch."""
+    largest = {"ABS_MT_SLOT": 9, "ABS_MT_TRACKING_ID": 9, "ABS_MT_POSITION_X": 1079, "ABS_MT_POSITION_Y": 2399}
+    axes = [
+        {"code": axis, "info": {"value": 0, "minimum": 0, "maximum": most, "fuzz": 0, "flat": 0, "resolution": 0}}
+        for axis, most in largest.items()
+    ]
+    codes = {"EV": ["EV_KEY", "EV_ABS"], "KEY": ["BTN_TOUCH"], "ABS": list(largest), "PROP": ["INPUT_PROP_DIRECT"]}
+    plug_in(device, "lifecycle finger", "virtual", codes, abs_info=axes)
+
+    def report(**values):
+        events = [word for code, value in values.items() for word in ("EV_KEY" if code == "BTN_TOUCH" else "EV_ABS", code, value)]
+        return {"command": "inject", "events": [*events, "EV_SYN", "SYN_REPORT", 0]}
+
+    pause = {"command": "delay", "duration": 20}
+    moves = [command for x in range(35, 701, 35) for command in (pause, report(ABS_MT_POSITION_X=x))]
+    send(
+        device,
+        {"command": "updateTimeBase"},
+        report(ABS_MT_TRACKING_ID=1, BTN_TOUCH=1, ABS_MT_POSITION_X=2, ABS_MT_POSITION_Y=1200),
+        *moves,
+        pause,
+        report(ABS_MT_TRACKING_ID=-1, BTN_TOUCH=0),
+    )
+
+
+def keyboard_gone(device):
+    wait_for("Android no longer sees the keyboard", lambda: "lifecycle keyboard" not in device.sh("dumpsys input"))
+
+
 def restart_android(device):
+    # Android writes a changed setting to disk up to two seconds after the command.
+    time.sleep(3)
+    boot = "cat /proc/sys/kernel/random/boot_id"
+    old = device.sh(boot)
     device.adb("reboot")
-    device.adb("wait-for-device")
-    wait_for("Android has started", lambda: device.sh("getprop sys.boot_completed").strip() == "1", 180)
+
+    def restarted():
+        # The old Android still answers for a moment, and then nothing does.
+        try:
+            return device.sh(boot) != old and device.sh("getprop sys.boot_completed").strip() == "1"
+        except RuntimeError:
+            return False
+
+    def at_rest():
+        def times():
+            return [int(ticks) for ticks in device.sh("head -1 /proc/stat").split()[1:]]
+
+        first = times()
+        time.sleep(2)
+        spent = [b - a for a, b in zip(first, times(), strict=True)]
+        return spent[3] > 0.6 * sum(spent)
+
+    wait_for("Android has started again", restarted, 180)
+    wait_for("the storage is there", lambda: device.sh(f"[ -d {device.vault} ] && echo yes || true").strip() == "yes", 60)
     device.sh("input keyevent KEYCODE_MENU")
+    wait_for("Android is at rest", at_rest, 180)
     device.forward_mcp()
     device.rebooted = True
 
 
+def setting(window, value, other):
+    """Give Android the setting `value` while the app runs, after a start with the setting `other`."""
+    return Case(window, (changing(shell(value)),), before=(shell(other),), picture=True)
+
+
 CASES = {
     "home": Case(KEPT, (shell("input keyevent KEYCODE_HOME"), in_background, icon)),
-    "dark-mode": Case(KEPT, (shell("cmd uimode night yes"),), picture=True),
-    "font-size": Case(KEPT, (shell("settings put system font_scale 1.3"),), picture=True),
-    "bold-text": Case(KEPT, (shell("settings put secure font_weight_adjustment 300"),), picture=True),
-    "language": Case(KEPT, (shell("cmd locale set-app-locales {package} --locales ar"),), picture=True),
-    "keyboard": Case(KEPT, (hardware_keyboard, unplug_keyboard)),
+    "dark-mode": setting(KEPT, "cmd uimode night yes", "cmd uimode night no"),
+    "font-size": setting(KEPT, "settings put system font_scale 1.3", "settings put system font_scale 1.0"),
+    "bold-text": setting(KEPT, "settings put secure font_weight_adjustment 300", "settings put secure font_weight_adjustment 0"),
+    "language": setting(KEPT, "cmd locale set-app-locales {package} --locales ar", "cmd locale set-app-locales {package} --locales en-US"),
+    "keyboard": Case(KEPT, (changing(hardware_keyboard), unplug, keyboard_gone)),
     "back-key": Case(KEPT, (keyboard_closes, shell("input keyevent KEYCODE_BACK"), in_background, icon)),
-    "back-gesture": Case(KEPT, (keyboard_closes, back_gesture, in_background, icon)),
-    "display-size": Case(NEW, (shell("wm density 480"),), picture=True),
-    "recents": Case(NEW, (remove_task, icon)),
+    "back-gesture": Case(KEPT, (keyboard_closes, back_gesture, in_background, unplug, icon)),
+    "display-size": setting(NEW, "wm density 480", "wm density reset"),
+    "recents": Case(NEW_PROCESS, (remove_task, icon)),
+    "recents-at-once": Case(NEW, (remove_task_and_tap_icon,)),
     # Android reads this setting only when it starts.
     "finish-activities": Case(
         NEW,
-        (shell("input keyevent KEYCODE_HOME"), icon),
+        (shell("input keyevent KEYCODE_HOME"), window_ended, icon),
         before=(shell("settings put global always_finish_activities 1"), restart_android),
     ),
 }
@@ -295,15 +476,46 @@ CASES = {
 
 def saved_settings(device):
     """The commands that put every setting back that a case changes."""
+    night = re.search(r"Night mode: (\w+)", device.sh("cmd uimode night"))[1]
+    locales = re.search(r"are \[(.*)\]", device.sh(f"cmd locale get-app-locales {device.package}"))[1]
+    density = re.search(r"Override density: (\d+)", device.sh("wm density"))
     commands = [
-        f"cmd uimode night {'yes' if 'yes' in device.sh('cmd uimode night') else 'no'}",
-        f"cmd locale set-app-locales {device.package} --locales ''",
-        "wm density reset",
+        f"cmd uimode night {night}",
+        f"cmd locale set-app-locales {device.package} --locales '{locales}'",
+        f"wm density {density[1] if density else 'reset'}",
     ]
     for table, key in (("system", "font_scale"), ("secure", "font_weight_adjustment"), ("global", "always_finish_activities")):
         value = device.sh(f"settings get {table} {key}").strip()
         commands.append(f"settings delete {table} {key}" if value == "null" else f"settings put {table} {key} {value}")
     return commands
+
+
+def log_without_crash(device, mark):
+    log = device.log_since(mark)
+    crashes = [line for line in log if CRASH.search(line)]
+    assert not crashes, f"crashed: {crashes[0][:200]}"
+    return log
+
+
+def window_in_front(device, mark, new):
+    """Wait until the app's window has the focus, and with `new` until a new window has started."""
+
+    def there():
+        log = log_without_crash(device, mark)
+        return device.focused() and (not new or any(ENTERED in line for line in log))
+
+    wait_for(f"the app's {'new ' if new else ''}window has the focus", there)
+
+
+def sessions(device, mark, windows):
+    """Wait until each new window has its session. Returns how many windows started one and how many joined one."""
+
+    def counts():
+        log = log_without_crash(device, mark)
+        return [sum(text in line for line in log) for text in (STARTED, JOINED)]
+
+    wait_for("each new window starts or joins a session", lambda: sum(counts()) >= windows, 60)
+    return counts()
 
 
 def check(device, name, case):
@@ -314,6 +526,8 @@ def check(device, name, case):
     edit_block(device)
     type_keys(device, "one")
     file_holds(device, "anchorone")
+    if case.window == NEW:
+        copy_block_id(device)
 
     pid, mark = device.pid(), device.now()
     time.sleep(1)
@@ -321,20 +535,28 @@ def check(device, name, case):
         step(device)
     device.save_screen(f"{name}-after")
 
-    log = device.log_since(mark)
-    crashes = [line for line in log if CRASH.search(line)]
-    assert not crashes, f"crashed: {crashes[0][:200]}"
-    assert device.pid() == pid, f"the process changed: {pid} -> {device.pid()}"
-    assert device.focused(), "the app has no window with the focus"
+    window_in_front(device, mark, new=case.window != KEPT)
+    log = log_without_crash(device, mark)
+    ended = any(f"Killing {pid}:{device.package}/" in line for line in log)
+    assert ended == (case.window == NEW_PROCESS), "Android ended the process first" if ended else "Android did not end the process"
+    assert device.pid() and (device.pid() != pid) == ended, f"the process: {pid} -> {device.pid()}"
     entered = sum(ENTERED in line for line in log)
     assert (entered == 0) == (case.window == KEPT), f"expected the window to be {case.window}, {entered} new windows started"
-
-    if case.window == NEW:
+    started, joined = sessions(device, mark, entered)
+    print(f"process {pid} -> {device.pid()}, new windows: {entered}, sessions started: {started}, joined: {joined}", flush=True)
+    assert (started, joined) == ((1, 0) if ended else (0, entered)), f"{entered} new windows: {started} started a session, {joined} joined it"
+    if case.window != KEPT:
         edit_block(device)
     type_keys(device, "two")
     file_holds(device, "anchoronetwo")
     device.mcp("type_text", {"text": "three"})
     file_holds(device, "anchoronetwothree")
+    if case.window == NEW:
+        device.mcp("type_text", {"text": "v", "modifiers": ["ctrl"]})
+        file_holds(device, f"anchoronetwothree{device.block}")
+        # An open editor breaks a line that just fits earlier than the read view: keep the picture to one line.
+        device.sh("input keyevent" + " KEYCODE_DEL" * len(device.block))
+        file_holds(device, "anchoronetwothree")
 
     if case.picture:
         # Eight pictures, because the caret of the open editor blinks.
@@ -359,10 +581,17 @@ def difference(shown, fresh):
 def pictures(device, count):
     """The page without the keyboard."""
     if keyboard_shown(device):
-        device.sh("input keyevent KEYCODE_BACK")
+        keyboard_closes(device)
     open_page(device)
-    time.sleep(2)
-    return [device.screen() for _ in range(count)]
+    shown = None
+
+    def at_rest():
+        nonlocal shown
+        last, shown = shown, device.screen()
+        return last == shown
+
+    wait_for("two pictures in a row are equal", at_rest)
+    return [shown] + [device.screen() for _ in range(count - 1)]
 
 
 def main():
@@ -386,13 +615,15 @@ def main():
                 verdict, failed = f"FAIL {error}", failed + 1
                 device.save_screen(f"{name}-{run}-failed")
             finally:
-                unplug_keyboard(device)
+                # Before the settings go back: a restart of Android clears the log.
+                (args.out / f"{name}-{run}.logcat").write_text("\n".join(device.log_since(mark)))
+                unplug(device)
                 for command in restore:
                     device.sh(command)
                 if device.rebooted:
                     restart_android(device)
                     device.rebooted = False
-            (args.out / f"{name}-{run}.logcat").write_text("\n".join(device.log_since(mark)))
+                assert saved_settings(device) == restore, f"not put back: {saved_settings(device)}"
             print(f"{name} {run}: {verdict}", flush=True)
     print(f"{failed} failed", flush=True)
     return 1 if failed else 0

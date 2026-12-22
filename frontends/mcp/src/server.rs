@@ -189,9 +189,31 @@ pub struct WindowKeyBinding {
     pub context: Option<String>,
 }
 
+/// A value of the newest window: each window sets its own, and a reader gets
+/// the one set last.
+pub struct Replaceable<T>(std::sync::Mutex<Option<T>>);
+
+impl<T: Clone> Replaceable<T> {
+    pub fn get(&self) -> Option<T> {
+        self.0.lock().expect("Replaceable poisoned").clone()
+    }
+
+    pub fn set(&self, value: T) {
+        *self.0.lock().expect("Replaceable poisoned") = Some(value);
+    }
+}
+
+impl<T> Default for Replaceable<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
 /// Optional services for debug/inspection tools.
 /// Fields use `OnceLock` so they can be populated after DI resolution, by
-/// [`crate::di::populate_debug_services`] and by the frontend.
+/// [`crate::di::populate_debug_services`] and by the frontend. The fields of
+/// a window are [`Replaceable`]: a mobile process opens a new window on the
+/// same session.
 pub struct DebugServices {
     /// Shared navigation debug state. Written by the GPUI frontend on each
     /// render, read by the `describe_navigation` MCP tool.
@@ -215,18 +237,18 @@ pub struct DebugServices {
     /// Set by the GPUI frontend after window creation.
     /// Uses `futures::channel::mpsc` so the pump awaits messages instead of
     /// polling at 16ms — eliminates executor starvation during heavy workloads.
-    pub interaction_tx: std::sync::OnceLock<futures::channel::mpsc::Sender<InteractionCommand>>,
+    pub interaction_tx: Replaceable<futures::channel::mpsc::Sender<InteractionCommand>>,
     /// Frontend-supplied `UserDriver` for dispatching real UI mutations
     /// through the same channel used by click/key/scroll MCP tools.
     /// The GPUI frontend installs a channel-based driver here after
     /// window creation; MCP tools read it to stay decoupled from the
     /// concrete frontend.
-    pub user_driver: std::sync::OnceLock<Arc<dyn UserDriver>>,
+    pub user_driver: Replaceable<Arc<dyn UserDriver>>,
     /// Frontend-supplied measured-layout registry. `describe_ui` joins its
     /// nodes against this to report the rects the window actually painted.
     /// Unset in a headless run — the tool then declares geometry unavailable
     /// rather than reporting zeros.
-    pub geometry: std::sync::OnceLock<Arc<dyn holon_frontend::geometry::GeometryProvider>>,
+    pub geometry: Replaceable<Arc<dyn holon_frontend::geometry::GeometryProvider>>,
     /// FileSystem port for org-file reads (ADR 0011): the one the session uses
     /// (in tests: the in-memory filesystem).
     pub org_fs: std::sync::OnceLock<Arc<dyn holon_filesystem::FileSystem>>,
@@ -235,7 +257,7 @@ pub struct DebugServices {
     /// built session+engine; the pump owns the `!Send` `RebindHandle` and
     /// re-points the live window onto them. Installed by the frontend after
     /// window creation. `None` when the frontend didn't wire a reset pump.
-    pub reset_tx: std::sync::OnceLock<futures::channel::mpsc::Sender<ResetRequest>>,
+    pub reset_tx: Replaceable<futures::channel::mpsc::Sender<ResetRequest>>,
     /// Frontend-supplied builder that boots a fresh, seeded SUT WITHOUT
     /// starting a second MCP server (the existing one is reused via the
     /// swappable [`LiveMcpBackend`] cell). Lives in the gpui crate;
@@ -339,11 +361,11 @@ impl Default for DebugServices {
             input_router: Arc::new(InputRouter::new()),
             window_key_bindings: std::sync::OnceLock::new(),
             conditions: std::sync::OnceLock::new(),
-            interaction_tx: std::sync::OnceLock::new(),
-            user_driver: std::sync::OnceLock::new(),
-            geometry: std::sync::OnceLock::new(),
+            interaction_tx: Replaceable::default(),
+            user_driver: Replaceable::default(),
+            geometry: Replaceable::default(),
             org_fs: std::sync::OnceLock::new(),
-            reset_tx: std::sync::OnceLock::new(),
+            reset_tx: Replaceable::default(),
             reset_builder: std::sync::OnceLock::new(),
             live_debug: Arc::new(std::sync::RwLock::new(DebugHandlesCell::default())),
             self_check_suite: std::sync::OnceLock::new(),

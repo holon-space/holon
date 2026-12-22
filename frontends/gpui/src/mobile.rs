@@ -5,17 +5,9 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use gpui::*;
-use holon_app::BootComponent;
 use holon_app::BootError;
-use holon_app::BootStage;
-use holon_frontend::FrontendSession;
-use holon_frontend::HolonConfig;
-use holon_frontend::SessionConfig;
-
-use crate::geometry::BoundsRegistry;
 
 /// Logs `err` on every platform (android_logger bridges `log`; iOS routes
 /// `tracing` to os_log; stderr always) and records it, so the next start
@@ -46,14 +38,6 @@ fn boot_failed(cx: &mut App, err: BootError, vault: Option<&Path>) {
             std::process::exit(1);
         },
     );
-}
-
-/// A boot failure before the platform can open a window: nothing can show
-/// it, so the process ends after the record.
-#[cfg(target_os = "android")]
-fn boot_failed_without_window(err: BootError) -> ! {
-    record_boot_failure(&err);
-    std::process::exit(1);
 }
 
 fn log_boot_failure(message: &str) {
@@ -129,9 +113,10 @@ struct AndroidStoragePaths {
     orgmode_root: Option<PathBuf>,
 }
 
-/// Open the main Holon window, or the boot-error window when the boot fails.
-/// `config_dir` holds `holon.toml` and other app-local config; the entry
-/// point has armed the panic record there.
+/// Open the main Holon window on the session of the process, which this
+/// window boots when none runs; the boot-error window when the boot fails.
+/// The window thread never waits for the boot: a window that ends first
+/// opens nothing, and the boot goes on for the next window.
 fn open_holon_window(
     cx: &mut App,
     db_path: Option<PathBuf>,
@@ -139,191 +124,24 @@ fn open_holon_window(
     config_dir: PathBuf,
 ) {
     let vault = orgmode_root.clone();
-    if let Err(e) = boot_holon_window(cx, db_path, orgmode_root, config_dir) {
-        boot_failed(cx, e, vault.as_deref());
-    }
-}
-
-fn boot_holon_window(
-    cx: &mut App,
-    db_path: Option<PathBuf>,
-    orgmode_root: Option<PathBuf>,
-    config_dir: PathBuf,
-) -> Result<(), BootError> {
-    // Register the embedded icon-coverage font before the window renders any
-    // text, so the toolbar/menu Unicode symbols resolve on their first frame.
-    #[cfg(target_os = "android")]
-    register_android_icon_fonts(cx);
-
-    if let Some(dir) = db_path.as_deref().and_then(Path::parent) {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            BootError::new(
-                BootComponent::Config,
-                BootStage::ConfigLoad,
-                anyhow::anyhow!("create the database dir {}: {e}", dir.display()),
-            )
-        })?;
-    }
-    if let Some(vault) = orgmode_root.as_deref() {
-        holon_app::vault_lock::ensure_vault_dir(vault)
-            .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
-    }
-
-    let rt = tokio::runtime::Runtime::new().map_err(|e| {
-        BootError::new(
-            BootComponent::Platform,
-            BootStage::ConfigLoad,
-            anyhow::anyhow!("Failed to create tokio runtime: {e}"),
-        )
-    })?;
-    let rt_handle = rt.handle().clone();
-
-    let booted = rt.block_on(async {
-        let widgets = crate::render_supported_widgets();
-        let ui_info = holon_api::UiInfo {
-            available_widgets: widgets,
-            screen_size: None,
-        };
-        // Load the PERSISTED config from `config_dir` (not `::default()`), so a
-        // `ui.theme` (and any other preference) saved by the settings UI in a
-        // prior session is applied at boot — desktop reads this via
-        // `load_config`; mobile skipping it booted the built-in `holonLight`
-        // every restart (dogfood 2026-07-19). CRDT is force-enabled: mobile is
-        // a first-class sharing target and without it `LoroModule` is never
-        // configured → `Arc<LoroShareBackend>` unregistered → share/accept ops
-        // fail with "No provider registered for entity: tree".
-        // A malformed holon.toml stops the boot with the parse error. Booting
-        // on defaults would silently run against the wrong vault and drop every
-        // stored credential — the outcome mobile already shipped once.
-        let holon_config = HolonConfig::load_runtime_with_platform_overrides(
-            &config_dir,
-            db_path,
-            orgmode_root,
-            true,
-        )
-        .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
-        let session_config =
-            SessionConfig::new(ui_info, std::sync::Arc::new(holon_api::SystemClock));
-
-        // Bootstrap through `GpuiModule` (same path as desktop `main.rs`)
-        // instead of `holon_app::new_from_config`. This starts the embedded
-        // MCP server in `GpuiModule::on_start`, making mobile a first-class
-        // debuggable / automatable target. The iOS simulator shares the
-        // host's loopback, so the MCP HTTP server (default `:8520`, override
-        // with `MCP_SERVER_PORT`) is reachable from the host — set a distinct
-        // port when a desktop Holon already holds 8520.
-        let mut app = fluxdi::Application::new(crate::di::GpuiModule::new(
-            holon_config,
-            session_config,
-            config_dir,
-            std::collections::HashSet::new(),
-        ));
-        app.bootstrap()
-            .await
-            .map_err(BootError::from_bootstrap_error)?;
-
-        let injector = app.injector();
-        let session = injector.resolve::<FrontendSession>();
-        let engine = injector.resolve::<holon_frontend::reactive::ReactiveEngine>();
-        let debug = injector.resolve::<holon_mcp::server::DebugServices>();
-
-        let degraded_bus =
-            (*injector.resolve::<std::sync::Arc<holon_conditions::ConditionBus>>()).clone();
-        let share_backend = (*injector
-            .try_resolve::<std::sync::Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
-            .map_err(|e| {
-                BootError::new(
-                    BootComponent::Loro,
-                    BootStage::SessionResolve,
-                    anyhow::anyhow!("resolve the subtree share backend: {e}"),
-                )
-            })?)
-        .clone();
-
-        Ok::<_, BootError>((session, engine, debug, degraded_bus, share_backend, app))
+    let joined = crate::running_session::join_or_boot(move || {
+        crate::running_session::boot_session(db_path, orgmode_root, config_dir)
     });
-    let (session, engine, debug, degraded_bus, share_backend, app) = match booted {
-        Ok(booted) => booted,
-        Err(e) => {
-            // A plain drop would wait on this UI thread for the failed boot's
-            // blocking tasks.
-            rt.shutdown_background();
-            return Err(e);
-        }
-    };
-
-    // Keep the runtime AND the DI application alive for the process lifetime:
-    // the spawned MCP server task and background factories hold services
-    // resolved from `app`'s injector, and the `NavigationState` built below
-    // shares `debug.input_router` so MCP-injected input reaches the window.
-    std::thread::spawn(move || {
-        let _app = app;
-        rt.block_on(std::future::pending::<()>());
-    });
-
-    // Phase 1 Option A: open a REBINDABLE window so a per-case `reset_vault`
-    // MCP call can swap the engine+session in place (keeping this one window,
-    // one MCP server). Mirror `launch_holon_window_with_engine`'s nav wiring so
-    // MCP-injected input still reaches the window.
-    let mut nav =
-        crate::navigation_state::NavigationState::with_input_router(debug.input_router.clone());
-    nav.set_navigation_debug(debug.navigation_state.clone());
-    let bounds_registry = BoundsRegistry::new();
-    let handle = crate::launch_holon_window_rebindable_with_share(
-        session,
-        engine,
-        rt_handle,
-        nav,
-        bounds_registry,
-        Some(debug.clone()),
-        degraded_bus,
-        share_backend,
-        "Holon",
-        cx,
-    )
-    .ok_or_else(|| {
-        BootError::new(
-            BootComponent::Platform,
-            BootStage::SessionResolve,
-            anyhow::anyhow!("rebindable Holon window failed to open"),
-        )
-    })?;
-
-    // Install the gpui-side reset builder so the (tokio) `reset_vault` tool can
-    // boot a fresh SUT without a second MCP server. It runs on whatever runtime
-    // the tool awaits it on — the MCP server runs on `rt`, so this lands there.
-    let reset_builder: holon_mcp::server::ResetBuilderFn = Arc::new(|files| {
-        Box::pin(crate::reset::build_fresh_sut_from_files(files))
-            as futures::future::BoxFuture<
-                'static,
-                anyhow::Result<holon_mcp::server::ResetBuildOutput>,
-            >
-    });
-    debug.reset_builder.set(reset_builder).ok();
-
-    // Main-thread reset pump: owns the `!Send` `RebindHandle` and re-points the
-    // live window when a `ResetRequest` arrives. Mirrors
-    // `setup_interaction_pump`.
-    let (reset_tx, mut reset_rx) =
-        futures::channel::mpsc::channel::<holon_mcp::server::ResetRequest>(4);
-    debug.reset_tx.set(reset_tx).ok();
     cx.spawn(async move |cx| {
-        use futures::StreamExt;
-        while let Some(req) = reset_rx.next().await {
-            let holon_mcp::server::ResetRequest {
-                session,
-                engine,
-                ack,
-            } = req;
-            // `AsyncApp::update` is infallible on the gpui-mobile fork (returns
-            // the closure result directly), so the rebind always runs on the
-            // main thread here; report success once it has.
-            cx.update(|cx| handle.rebind(session, engine, cx));
-            ack.send(Ok(())).ok();
+        let opened = match joined.await {
+            Ok(running) => cx.update(|cx| {
+                // Before the first frame, so its icons resolve.
+                #[cfg(target_os = "android")]
+                register_android_icon_fonts(cx);
+                crate::running_session::open_window(cx, &running)
+            }),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = opened {
+            cx.update(|cx| boot_failed(cx, e, vault.as_deref()));
         }
     })
     .detach();
-    Ok(())
 }
 
 // ─── iOS ─────────────────────────────────────────────────────────────────
@@ -395,51 +213,57 @@ pub fn ios_main() {
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
-    // ALLOW(login_keychain_grant_callers): a shipped entry point. This process
-    // is a user's installed app, so it may hold the user's credentials, and
-    // nothing below reaches the platform keychain without the grant.
-    holon_secrets::grant_login_keychain();
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("holon-gpui"),
-    );
-
-    gpui_mobile::android::jni::install_panic_hook();
-    log::info!("android_main: entered");
-
     let internal = app.internal_data_path();
     let external = app.external_data_path();
-    log::info!("android_main: internal_data_path={internal:?}, external_data_path={external:?}");
-
     let AndroidStoragePaths {
         config_dir,
         db_path,
         orgmode_root,
-    } = android_storage_paths(internal, external);
-    log::info!(
-        "android_main: config_dir={config_dir:?}, db_path={db_path:?}, orgmode_root={orgmode_root:?}"
-    );
+    } = android_storage_paths(internal.clone(), external.clone());
     // Only a missing internal data path leaves the relative `.holon` default,
     // on the read-only CWD `/`; `arm` then discloses that it cannot write.
     let config_dir = config_dir.unwrap_or_else(|| holon_frontend::config::resolve_config_dir(None));
-    holon_frontend::panic_record::arm(&config_dir);
 
-    let _platform = gpui_mobile::android::jni::init_platform(&app);
-    log::info!("android_main: platform initialised");
-
-    let shared = gpui_mobile::android::jni::shared_platform().unwrap_or_else(|| {
-        boot_failed_without_window(BootError::new(
-            BootComponent::Platform,
-            BootStage::ContainerConfigure,
-            anyhow::anyhow!("shared_platform() returned None after init_platform"),
-        ))
+    // Android may start a new window in this process; these belong to the
+    // process, and a second panic hook would replace the panic record's.
+    crate::running_session::once_per_process(|| {
+        // ALLOW(login_keychain_grant_callers): a shipped entry point. This
+        // process is a user's installed app, so it may hold the user's
+        // credentials, and nothing below reaches the platform keychain
+        // without the grant.
+        holon_secrets::grant_login_keychain();
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("holon-gpui"),
+        );
+        gpui_mobile::android::jni::install_panic_hook();
+        holon_frontend::panic_record::arm(&config_dir);
     });
+    log::info!("android_main: entered");
+    log::info!("android_main: internal_data_path={internal:?}, external_data_path={external:?}");
+    log::info!(
+        "android_main: config_dir={config_dir:?}, db_path={db_path:?}, orgmode_root={orgmode_root:?}"
+    );
 
-    let gpui_app = Application::with_platform(std::rc::Rc::new(shared));
-    gpui_app.run(move |cx| {
-        open_holon_window(cx, db_path, orgmode_root, config_dir);
+    gpui_mobile::android::jni::run_window(app, |platform| {
+        log::info!("android_main: platform initialised");
+        let shared = gpui_mobile::android::SharedPlatform::new(std::sync::Arc::clone(platform));
+        Application::with_platform(std::rc::Rc::new(shared)).run(move |cx| {
+            open_holon_window(cx, db_path, orgmode_root, config_dir);
+        });
     });
+}
+
+/// `f` on the platform of the newest living window. Only a living window
+/// renders or boots, so none is an impossible state.
+#[cfg(target_os = "android")]
+fn current_window<R>(
+    call: &'static str,
+    f: impl FnOnce(&gpui_mobile::android::AndroidPlatform) -> R,
+) -> R {
+    gpui_mobile::android::jni::with_current_window(call, f)
+        .unwrap_or_else(|e| panic!("{e}, but a window of this process asked"))
 }
 
 /// Paints the Android status bar in `background` with `icons` glyphs, through
@@ -485,10 +309,11 @@ pub fn apply_status_bar(
 pub fn safe_area_top_px() -> f32 {
     #[cfg(target_os = "android")]
     {
-        let from_platform = gpui_mobile::android::jni::platform()
-            .and_then(|p| p.primary_window())
-            .map(|w| w.safe_area_insets_logical().top)
-            .unwrap_or(0.0);
+        let from_platform = current_window("safe_area_top_px", |p| {
+            p.primary_window()
+                .map(|w| w.safe_area_insets_logical().top)
+                .unwrap_or(0.0)
+        });
         return from_platform.max(32.0);
     }
     #[cfg(target_os = "ios")]
@@ -508,7 +333,12 @@ pub fn safe_area_top_px() -> f32 {
 /// the same `gpui_mobile` signal — iOS from its keyboard notifications, Android
 /// from the IME window inset.
 pub fn keyboard_height_px() -> f32 {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    {
+        return gpui_mobile::android::jni::keyboard_height()
+            .unwrap_or_else(|e| panic!("{e}, but a window of this process asked"));
+    }
+    #[cfg(target_os = "ios")]
     {
         return gpui_mobile::keyboard_height();
     }
@@ -519,10 +349,11 @@ pub fn keyboard_height_px() -> f32 {
 pub fn safe_area_bottom_px() -> f32 {
     #[cfg(target_os = "android")]
     {
-        return gpui_mobile::android::jni::platform()
-            .and_then(|p| p.primary_window())
-            .map(|w| w.safe_area_insets_logical().bottom)
-            .unwrap_or(0.0);
+        return current_window("safe_area_bottom_px", |p| {
+            p.primary_window()
+                .map(|w| w.safe_area_insets_logical().bottom)
+                .unwrap_or(0.0)
+        });
     }
     #[cfg(target_os = "ios")]
     {

@@ -1,10 +1,10 @@
-// Vendored from the gpui-mobile fork, origin rev c0685fd:
+// Vendored from the gpui-mobile fork, at the revision that Cargo.toml pins:
 //   example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiTextInputView.java
 // Provides the platform-IME host View (dev.gpui.mobile.GpuiTextInputView) that the
 // GPUI Android runtime looks up via find_app_class + JNI to raise the soft keyboard.
 // Self-contained: imports only android.* (no androidx, no other Gpui* classes).
-// Identical to the fork's copy on branch holon-ime-fixes apart from this header;
-// re-sync from the new rev when bumping the pin.
+// Identical to the fork's copy apart from this header; re-sync it when bumping
+// the pin.
 
 package dev.gpui.mobile;
 
@@ -76,15 +76,16 @@ public final class GpuiTextInputView extends View {
 
     public static void hideKeyboard(Activity activity) {
         activity.runOnUiThread(() -> {
-            if (sView == null) {
+            GpuiTextInputView view = sView;
+            if (view == null || view.getContext() != activity) {
                 return;
             }
             InputMethodManager imm =
                     (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
-                imm.hideSoftInputFromWindow(sView.getWindowToken(), 0);
+                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
             }
-            sView.clearFocus();
+            view.clearFocus();
         });
     }
 
@@ -116,15 +117,30 @@ public final class GpuiTextInputView extends View {
         }
     }
 
+    // Android can replace the activity while the process lives on, so the view
+    // must belong to the activity that asks for it.
     private static GpuiTextInputView ensureView(Activity activity) {
-        if (sView != null) {
-            return sView;
+        GpuiTextInputView current = sView;
+        if (current != null && current.getContext() == activity) {
+            return current;
         }
 
         GpuiTextInputView view = new GpuiTextInputView(activity);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(1, 1);
         ViewGroup content = activity.findViewById(android.R.id.content);
         content.addView(view, params);
+        // The window of a destroyed activity detaches its views.
+        view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {}
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                if (sView == v) {
+                    sView = null;
+                }
+            }
+        });
         sView = view;
         return view;
     }

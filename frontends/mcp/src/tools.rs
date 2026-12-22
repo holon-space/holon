@@ -4094,7 +4094,7 @@ impl HolonMcpServer {
                 None,
             )
         })?;
-        let reset_tx = self.debug.reset_tx.get().cloned().ok_or_else(|| {
+        let reset_tx = self.debug.reset_tx.get().ok_or_else(|| {
             rmcp::ErrorData::internal_error(
                 "reset_vault requires a frontend reset pump (reset_tx not installed)",
                 None,
@@ -4393,7 +4393,7 @@ impl HolonMcpServer {
                        reached_seq. Errors when the frontend publishes no epoch."
     )]
     async fn render_epoch(&self) -> Result<CallToolResult, rmcp::ErrorData> {
-        let geometry = self.debug.geometry.get().cloned();
+        let geometry = self.debug.geometry.get();
         let report = crate::describe_ui_geometry::render_epoch_report(geometry.as_deref())
             .map_err(|e| rmcp::ErrorData::internal_error(format!("render_epoch: {e}"), None))?;
         Ok(CallToolResult::success(vec![Content::text(
@@ -5497,7 +5497,7 @@ impl HolonMcpServer {
         crate::describe_ui_expand::resolve_deferred(&mut display_tree, policy).await;
 
         let output = if params.include_geometry {
-            let geometry = self.debug.geometry.get().cloned();
+            let geometry = self.debug.geometry.get();
             format_display_tree_with_geometry(&display_tree, &params.format, geometry.as_deref())?
         } else {
             format_display_tree(&display_tree, &params.format)?

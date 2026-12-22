@@ -22,6 +22,11 @@ slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
 filter = "binary_id(holon-gpui::main) & test(/^gpui_composed_windowed_loop::/)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# Boots a session and opens 2 or 3 real windows per case, about 4 s each.
+[[profile.default.overrides]]
+filter = "binary_id(holon-gpui::main) & test(/^window_joins_session_windowed_pbt::/)"
+slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
+
 # The blit twin of that loop: one composed SUT per case behind a blit window,
 # 45 s in a loaded sweep and ~30 s per step at load ~58.
 [[profile.default.overrides]]

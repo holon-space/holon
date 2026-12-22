@@ -39,6 +39,7 @@ pub mod prewarm_seam;
 pub mod reactive_vm_poc;
 pub mod render;
 pub mod reset;
+pub mod running_session;
 pub mod search_ui;
 pub mod share_ui;
 pub mod soft_keyboard;
@@ -3874,13 +3875,12 @@ fn launch_holon_window_impl(
     cx.spawn({
         let app_model = app_model.clone();
         async move |cx| {
-            use std::sync::atomic::Ordering;
-            let mut last_bits = gpui_mobile::KEYBOARD_HEIGHT_BITS.load(Ordering::Relaxed);
+            let mut last_bits = crate::mobile::keyboard_height_px().to_bits();
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
-                let bits = gpui_mobile::KEYBOARD_HEIGHT_BITS.load(Ordering::Relaxed);
+                let bits = crate::mobile::keyboard_height_px().to_bits();
                 if bits != last_bits {
                     last_bits = bits;
                     let _ = cx.update_window(wh, |_, window, cx| {
@@ -3950,7 +3950,7 @@ pub fn setup_interaction_pump(
     entity_cache: entity_view_registry::EntityCache,
 ) {
     let (tx, mut rx) = futures::channel::mpsc::channel::<holon_mcp::server::InteractionCommand>(16);
-    debug.interaction_tx.set(tx.clone()).ok();
+    debug.interaction_tx.set(tx.clone());
 
     // Install the channel-based `UserDriver` so MCP tools can dispatch
     // UI mutations through the same pipeline as click/key/scroll. The
@@ -3962,11 +3962,11 @@ pub fn setup_interaction_pump(
         Arc::new(geometry::FlushOnReadGeometry(bounds_registry));
     // `describe_ui` reads the same measured rects, so an agent inspecting the
     // tree sees what the window painted rather than structure alone.
-    debug.geometry.set(geometry.clone()).ok();
+    debug.geometry.set(geometry.clone());
     let driver: Arc<dyn holon_frontend::user_driver::UserDriver> = Arc::new(
         user_driver::GpuiUserDriver::new(tx, geometry, engine.read().unwrap().clone()),
     );
-    debug.user_driver.set(driver).ok();
+    debug.user_driver.set(driver);
 
     let engine_for_pump = engine;
     let entity_cache_for_pump = entity_cache;

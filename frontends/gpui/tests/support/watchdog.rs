@@ -27,6 +27,11 @@ pub const DEFAULT_BUDGET: u64 = 105;
 pub const BUDGETS: &[(&str, &str, u64)] = &[
     ("holon-gpui::main", "watchdog_probe::", 5),
     ("holon-gpui::main", "gpui_composed_windowed_loop::", 570),
+    (
+        "holon-gpui::main",
+        "window_joins_session_windowed_pbt::",
+        270,
+    ),
     ("*", "*", DEFAULT_BUDGET),
 ];
 

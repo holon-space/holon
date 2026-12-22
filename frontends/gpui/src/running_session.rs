@@ -1,0 +1,368 @@
+//! The one Holon session of a process. A mobile process outlives its windows:
+//! each new window joins the session that runs, or boots it when none does.
+
+use std::future::Future;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Once;
+
+use futures::channel::oneshot;
+use gpui::App;
+use holon_app::BootComponent;
+use holon_app::BootError;
+use holon_app::BootStage;
+use holon_frontend::FrontendSession;
+use holon_frontend::HolonConfig;
+use holon_frontend::SessionConfig;
+use holon_frontend::reactive::ReactiveEngine;
+
+use crate::geometry::BoundsRegistry;
+
+/// What every window of the process shares. The runtime and the DI
+/// application stay alive for the life of the process.
+pub struct RunningSession {
+    pub session: Arc<FrontendSession>,
+    pub engine: Arc<ReactiveEngine>,
+    pub debug: Arc<holon_mcp::server::DebugServices>,
+    pub degraded_bus: Arc<holon_conditions::ConditionBus>,
+    pub share_backend: Arc<holon_loro::loro_share_backend::LoroShareBackend>,
+    pub rt_handle: tokio::runtime::Handle,
+}
+
+static SESSION: SessionSlot<RunningSession> = SessionSlot::new();
+
+/// The session of this process: the running one, or the result of `boot`
+/// when none runs. The boot runs on its own thread, so the window that awaits
+/// this stays responsive, and a window that ends drops only its wait.
+pub fn join_or_boot(
+    boot: impl FnOnce() -> Result<RunningSession, BootError> + Send + 'static,
+) -> impl Future<Output = Result<Arc<RunningSession>, BootError>> {
+    SESSION.join_or_boot(boot)
+}
+
+/// Runs `init` for the first window of the process only: the panic hook, the
+/// panic record and the logger belong to the process, and a second panic hook
+/// would replace the panic record's.
+pub fn once_per_process(init: impl FnOnce()) {
+    static PROCESS: Once = Once::new();
+    PROCESS.call_once(init);
+}
+
+/// The slot behind [`join_or_boot`]: at most one boot runs, every caller
+/// during it gets the same session, and a boot that fails or panics leaves
+/// the slot empty for the next caller.
+pub struct SessionSlot<T> {
+    state: Mutex<Slot<T>>,
+}
+
+enum Slot<T> {
+    Empty,
+    Booting(Vec<oneshot::Sender<Arc<T>>>),
+    Running(Arc<T>),
+}
+
+enum Step<T> {
+    Boot(oneshot::Receiver<Result<Arc<T>, BootError>>),
+    Wait(oneshot::Receiver<Arc<T>>),
+}
+
+impl<T: Send + Sync + 'static> Default for SessionSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Send + Sync + 'static> SessionSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(Slot::Empty),
+        }
+    }
+
+    pub fn join_or_boot(
+        &'static self,
+        boot: impl FnOnce() -> Result<T, BootError> + Send + 'static,
+    ) -> impl Future<Output = Result<Arc<T>, BootError>> {
+        let mut boot = Some(boot);
+        async move {
+            loop {
+                let step = {
+                    let mut state = self.state.lock().expect("session slot poisoned");
+                    match &mut *state {
+                        Slot::Running(session) => {
+                            log_join("joined");
+                            return Ok(session.clone());
+                        }
+                        Slot::Booting(waiters) => {
+                            let (tx, rx) = oneshot::channel();
+                            waiters.push(tx);
+                            Step::Wait(rx)
+                        }
+                        Slot::Empty => {
+                            *state = Slot::Booting(Vec::new());
+                            let boot = boot.take().expect("a caller boots at most once");
+                            Step::Boot(self.spawn_boot(boot))
+                        }
+                    }
+                };
+                match step {
+                    Step::Boot(booted) => {
+                        log_join("started");
+                        return booted.await.expect("the boot thread always answers");
+                    }
+                    Step::Wait(running) => {
+                        if let Ok(session) = running.await {
+                            log_join("joined");
+                            return Ok(session);
+                        }
+                        // The boot failed and emptied the slot: boot again.
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_boot(
+        &'static self,
+        boot: impl FnOnce() -> Result<T, BootError> + Send + 'static,
+    ) -> oneshot::Receiver<Result<Arc<T>, BootError>> {
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("holon-session-boot".into())
+            .spawn(move || {
+                let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(boot))
+                    .unwrap_or_else(|payload| {
+                        Err(BootError::new(
+                            BootComponent::Platform,
+                            BootStage::SessionResolve,
+                            anyhow::anyhow!("the session boot panicked: {}", panic_text(&*payload)),
+                        ))
+                    })
+                    .map(Arc::new);
+                let mut state = self.state.lock().expect("session slot poisoned");
+                let waiters = match std::mem::replace(&mut *state, Slot::Empty) {
+                    Slot::Booting(waiters) => waiters,
+                    Slot::Empty | Slot::Running(_) => {
+                        unreachable!("only the boot thread leaves the booting state")
+                    }
+                };
+                if let Ok(session) = &booted {
+                    *state = Slot::Running(session.clone());
+                    for waiter in waiters {
+                        // A waiter whose window ended has dropped its receiver.
+                        let _ = waiter.send(session.clone());
+                    }
+                }
+                drop(state);
+                if let Err(Err(e)) = tx.send(booted) {
+                    log_error(&format!(
+                        "the session boot failed after its window ended: {}",
+                        e.structured_report()
+                    ));
+                }
+            })
+            .expect("spawn the session boot thread");
+        rx
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic without a message")
+}
+
+fn log_error(message: &str) {
+    #[cfg(target_os = "android")]
+    log::error!("{message}");
+    #[cfg(not(target_os = "android"))]
+    tracing::error!("{message}");
+}
+
+fn log_join(outcome: &str) {
+    #[cfg(target_os = "android")]
+    log::info!("join_or_boot: {outcome}");
+    #[cfg(not(target_os = "android"))]
+    tracing::info!("join_or_boot: {outcome}");
+}
+
+/// Boot the session without a window: config, storage, the DI application
+/// and its MCP server.
+pub fn boot_session(
+    db_path: Option<PathBuf>,
+    orgmode_root: Option<PathBuf>,
+    config_dir: PathBuf,
+) -> Result<RunningSession, BootError> {
+    if let Some(dir) = db_path.as_deref().and_then(Path::parent) {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            BootError::new(
+                BootComponent::Config,
+                BootStage::ConfigLoad,
+                anyhow::anyhow!("create the database dir {}: {e}", dir.display()),
+            )
+        })?;
+    }
+    if let Some(vault) = orgmode_root.as_deref() {
+        holon_app::vault_lock::ensure_vault_dir(vault)
+            .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
+    }
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| {
+        BootError::new(
+            BootComponent::Platform,
+            BootStage::ConfigLoad,
+            anyhow::anyhow!("Failed to create tokio runtime: {e}"),
+        )
+    })?;
+    let rt_handle = rt.handle().clone();
+
+    let booted = rt.block_on(async {
+        let ui_info = holon_api::UiInfo {
+            available_widgets: crate::render_supported_widgets(),
+            screen_size: None,
+        };
+        // The persisted config, so a saved `ui.theme` applies. A malformed
+        // holon.toml stops the boot: defaults would run against the wrong
+        // vault without the stored credentials. CRDT is on: mobile shares.
+        let holon_config = HolonConfig::load_runtime_with_platform_overrides(
+            &config_dir,
+            db_path,
+            orgmode_root,
+            true,
+        )
+        .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
+        let session_config = SessionConfig::new(ui_info, Arc::new(holon_api::SystemClock));
+
+        // `GpuiModule` starts the embedded MCP server (default `:8520`,
+        // `MCP_SERVER_PORT` overrides it).
+        let mut app = fluxdi::Application::new(crate::di::GpuiModule::new(
+            holon_config,
+            session_config,
+            config_dir,
+            std::collections::HashSet::new(),
+        ));
+        app.bootstrap()
+            .await
+            .map_err(BootError::from_bootstrap_error)?;
+
+        let injector = app.injector();
+        let session = injector.resolve::<FrontendSession>();
+        let engine = injector.resolve::<ReactiveEngine>();
+        let debug = injector.resolve::<holon_mcp::server::DebugServices>();
+        let degraded_bus = (*injector.resolve::<Arc<holon_conditions::ConditionBus>>()).clone();
+        let share_backend = (*injector
+            .try_resolve::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
+            .map_err(|e| {
+                BootError::new(
+                    BootComponent::Loro,
+                    BootStage::SessionResolve,
+                    anyhow::anyhow!("resolve the subtree share backend: {e}"),
+                )
+            })?)
+        .clone();
+
+        Ok::<_, BootError>((session, engine, debug, degraded_bus, share_backend, app))
+    });
+    let (session, engine, debug, degraded_bus, share_backend, app) = match booted {
+        Ok(booted) => booted,
+        Err(e) => {
+            // A plain drop would wait for the failed boot's blocking tasks.
+            rt.shutdown_background();
+            return Err(e);
+        }
+    };
+
+    let reset_builder: holon_mcp::server::ResetBuilderFn = Arc::new(|files| {
+        Box::pin(crate::reset::build_fresh_sut_from_files(files))
+            as futures::future::BoxFuture<
+                'static,
+                anyhow::Result<holon_mcp::server::ResetBuildOutput>,
+            >
+    });
+    debug.reset_builder.set(reset_builder).map_err(|_| {
+        BootError::new(
+            BootComponent::Platform,
+            BootStage::SessionResolve,
+            anyhow::anyhow!("the reset builder of a fresh session was already set"),
+        )
+    })?;
+
+    // The MCP server task and background factories hold services of `app`.
+    std::thread::Builder::new()
+        .name("holon-session-runtime".into())
+        .spawn(move || {
+            let _app = app;
+            rt.block_on(std::future::pending::<()>());
+        })
+        .map_err(|e| {
+            BootError::new(
+                BootComponent::Platform,
+                BootStage::SessionResolve,
+                anyhow::anyhow!("spawn the session runtime thread: {e}"),
+            )
+        })?;
+
+    Ok(RunningSession {
+        session,
+        engine,
+        debug,
+        degraded_bus,
+        share_backend,
+        rt_handle,
+    })
+}
+
+/// Open a Holon window on `running`. The window is rebindable, so the
+/// `reset_vault` MCP tool can swap its engine and session in place; its MCP
+/// input, geometry and reset channels replace those of any earlier window.
+pub fn open_window(cx: &mut App, running: &RunningSession) -> Result<(), BootError> {
+    let debug = &running.debug;
+    // The focus is the session's, the editor the ended window's: a focus left
+    // on a block makes the new window's click on it seat no caret.
+    holon_frontend::reactive::BuilderServices::set_focus(&*running.engine, None);
+    let mut nav =
+        crate::navigation_state::NavigationState::with_input_router(debug.input_router.clone());
+    nav.set_navigation_debug(debug.navigation_state.clone());
+    let handle = crate::launch_holon_window_rebindable_with_share(
+        running.session.clone(),
+        running.engine.clone(),
+        running.rt_handle.clone(),
+        nav,
+        BoundsRegistry::new(),
+        Some(debug.clone()),
+        running.degraded_bus.clone(),
+        running.share_backend.clone(),
+        "Holon",
+        cx,
+    )
+    .ok_or_else(|| {
+        BootError::new(
+            BootComponent::Platform,
+            BootStage::SessionResolve,
+            anyhow::anyhow!("rebindable Holon window failed to open"),
+        )
+    })?;
+
+    // Owns the `!Send` `RebindHandle` on the main thread.
+    let (reset_tx, mut reset_rx) =
+        futures::channel::mpsc::channel::<holon_mcp::server::ResetRequest>(4);
+    debug.reset_tx.set(reset_tx);
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while let Some(req) = reset_rx.next().await {
+            let holon_mcp::server::ResetRequest {
+                session,
+                engine,
+                ack,
+            } = req;
+            cx.update(|cx| handle.rebind(session, engine, cx));
+            ack.send(Ok(())).ok();
+        }
+    })
+    .detach();
+    Ok(())
+}

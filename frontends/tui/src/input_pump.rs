@@ -76,7 +76,7 @@ pub fn setup_interaction_pump(
     render_notify: Arc<tokio::sync::Notify>,
 ) {
     let (tx, mut rx) = futures::channel::mpsc::channel::<InteractionCommand>(16);
-    debug.interaction_tx.set(tx.clone()).ok();
+    debug.interaction_tx.set(tx.clone());
 
     let driver: Arc<dyn holon_frontend::user_driver::UserDriver> = Arc::new(TuiUserDriver::new(
         engine.clone(),
@@ -89,7 +89,7 @@ pub fn setup_interaction_pump(
         render_notify,
         tx,
     ));
-    debug.user_driver.set(driver).ok();
+    debug.user_driver.set(driver);
 
     let pump_geometry = geometry;
     let pump_engine = engine;
