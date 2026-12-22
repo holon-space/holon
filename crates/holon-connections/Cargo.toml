@@ -23,8 +23,6 @@ tracing.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+holon-connections-testing.workspace = true
 proptest.workspace = true
 serde_yaml.workspace = true
-# The sync round is async over the `RemoteListPeer` trait; the tests drive it
-# with a fixture peer, so no HTTP stack is needed here.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

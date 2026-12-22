@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use holon_connections::CacheBuster;
 use holon_connections::RemoteListReconciler;
 use holon_connections::RowKey;
 use holon_connections::sync_once;
@@ -163,7 +164,7 @@ async fn one_round(
 #[tokio::test]
 async fn the_cache_axis_changes_the_outcome() {
     for fake in fakes() {
-        let declares_buster = fake.compiled.spec().cache_buster.is_declared();
+        let declares_buster = fake.compiled.spec().cache_buster != CacheBuster::None;
         let fresh = one_round(&fake, CacheMode::Fresh).await;
         let caching = one_round(&fake, CacheMode::CachedNeedsBust).await;
         assert_eq!(
@@ -203,6 +204,64 @@ async fn the_cache_axis_changes_the_outcome() {
 async fn the_same_scenario_runs_against_both_fakes() {
     for fake in fakes() {
         run_scenario(&fake).await.expect(fake.label);
+    }
+}
+
+/// A deletion the peer has not been told about reaches it as one removal, and
+/// the peer no longer lists the row.
+#[tokio::test]
+async fn a_live_tombstone_reaches_the_peer_as_one_removal() {
+    for fake in fakes() {
+        let peer = fake.peer(&[1, DROPPED], 4);
+        let reconciler = RemoteListReconciler::new(fake.compiled.clone());
+        let mirror = FixtureRows(vec![
+            (fake.local_row)(1, 1, false, false, true),
+            (fake.local_row)(DROPPED, 1, false, true, true),
+        ]);
+
+        let outcome = sync_once(&peer, &mirror, &reconciler, "device", 1_000)
+            .await
+            .expect(fake.label);
+
+        assert_eq!(
+            (outcome.committed, peer.commands_applied()),
+            (1, 1),
+            "{}: the deletion must be one command",
+            fake.label
+        );
+        assert_eq!(
+            peer_ids(&peer),
+            BTreeSet::from([(fake.remote_row)(1, 1, false).id]),
+            "{}: the peer must list everything but the deleted row",
+            fake.label
+        );
+    }
+}
+
+/// A round that starts before the previous one's local writes landed reads the
+/// same mirror again. The peer already lists the addition, so it is not sent
+/// twice.
+#[tokio::test]
+async fn a_second_round_over_an_unwritten_mirror_commits_nothing() {
+    for fake in fakes() {
+        let peer = fake.peer(&[1, 2], 4);
+        let reconciler = RemoteListReconciler::new(fake.compiled.clone());
+        let mirror = FixtureRows(vec![(fake.local_row)(LOCAL_ONLY, 1, false, false, false)]);
+
+        let first = sync_once(&peer, &mirror, &reconciler, "device", 1_000)
+            .await
+            .expect(fake.label);
+        assert_eq!(first.committed, 1, "{}: the addition", fake.label);
+
+        let second = sync_once(&peer, &mirror, &reconciler, "device", 2_000)
+            .await
+            .expect(fake.label);
+        assert_eq!(
+            (second.committed, peer.commands_applied()),
+            (0, 1),
+            "{}: the addition was sent again",
+            fake.label
+        );
     }
 }
 

@@ -111,13 +111,6 @@ pub enum CacheBuster {
     EpochMillis,
 }
 
-impl CacheBuster {
-    /// Whether a pull for this connection carries the argument.
-    pub fn is_declared(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
 /// A [`ListSyncSpec`] with its key filter compiled and the declared type's
 /// deletion policy resolved.
 ///

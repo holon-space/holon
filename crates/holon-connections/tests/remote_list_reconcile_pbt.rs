@@ -21,6 +21,7 @@ use holon_connections::LocalRow;
 use holon_connections::PushIntent;
 use holon_connections::ReconcileOutcome;
 use holon_connections::RemoteListReconciler;
+use holon_connections_testing::apply_local_intents;
 use holon_core::file_format::TypedRowSet;
 use proptest::prelude::*;
 
@@ -387,46 +388,6 @@ fn deleted_ids(outcome: &ReconcileOutcome) -> BTreeSet<String> {
     )
 }
 
-/// Apply the outcome's local intents to the mirror, so the next round can be
-/// reconciled against the same snapshot. This is the mirror write the
-/// dispatcher performs in production, spelled once here.
-fn apply(conn: &Conn, local: &[LocalRow], outcome: &ReconcileOutcome) -> Vec<LocalRow> {
-    let mut by_id: BTreeMap<String, LocalRow> = local
-        .iter()
-        .map(|row| (row.id.clone(), row.clone()))
-        .collect();
-    for intent in &outcome.local {
-        match intent {
-            LocalIntent::Insert { id, columns } => {
-                let mut columns = columns.clone();
-                columns.insert("id".into(), Value::String(id.clone()));
-                by_id.insert(
-                    id.clone(),
-                    LocalRow {
-                        id: id.clone(),
-                        columns,
-                    },
-                );
-            }
-            LocalIntent::SetColumn { id, column, value } => {
-                let row = by_id.get_mut(id).expect("a set targets a row that exists");
-                row.columns.insert(column.clone(), value.clone());
-            }
-            LocalIntent::TouchWatermark { id, at } => {
-                let row = by_id
-                    .get_mut(id)
-                    .expect("a touch targets a row that exists");
-                row.columns
-                    .insert(conn.watermark_column.into(), Value::String(at.clone()));
-            }
-            LocalIntent::Delete { id } | LocalIntent::ReapTombstone { id } => {
-                by_id.remove(id);
-            }
-        }
-    }
-    by_id.into_values().collect()
-}
-
 // ---------------------------------------------------------------------------
 // Properties. Each runs over EVERY connection.
 // ---------------------------------------------------------------------------
@@ -443,7 +404,8 @@ proptest! {
             let (local, snapshot) = sides(&conn, &scenario);
             let reconciler = RemoteListReconciler::new(conn.compiled.clone());
             let first = reconciler.reconcile(&local, &snapshot).expect("first round");
-            let settled = apply(&conn, &local, &first);
+            let settled = apply_local_intents(&conn.compiled, &local, &first.local)
+                .expect("the first round's writes land");
             let second = reconciler.reconcile(&settled, &snapshot).expect("second round");
 
             let unsettled: Vec<_> = second
@@ -1230,181 +1192,6 @@ proptest! {
     }
 }
 
-// ---------------------------------------------------------------------------
-// One whole round against an OFFLINE fixture peer, for both connections. No
-// transport: the peer is a trait, so a list that lives in a `Mutex` is as valid
-// a peer as an HTTP endpoint — which is the property that keeps the round, the
-// reconciler and the intents in every wasm graph.
-// ---------------------------------------------------------------------------
-
-/// A list that applies the commands it is sent and versions itself, so "the
-/// peer moved between polls" is a scenario a test can stage.
-struct FixturePeer {
-    compiled: Arc<CompiledListSync>,
-    state: std::sync::Mutex<FixtureList>,
-}
-
-struct FixtureList {
-    /// Identity `n` → (merge value, latch).
-    items: BTreeMap<u8, (i64, bool)>,
-    version: i64,
-    commits: usize,
-}
-
-impl FixturePeer {
-    fn new(conn: &Conn, items: &[u8]) -> Self {
-        Self {
-            compiled: conn.compiled.clone(),
-            state: std::sync::Mutex::new(FixtureList {
-                items: items.iter().map(|n| (*n, (1, false))).collect(),
-                version: 4,
-                commits: 0,
-            }),
-        }
-    }
-}
-
-/// The identity a command names, recovered from the key the connection derived.
-/// The fixture peer reads its own vocabulary back out of the command row, the
-/// way a real `request` mapping does.
-fn identity_of(command: &holon_connections::CommitCommand) -> u8 {
-    let text = match command.columns.get("id") {
-        Some(Value::String(s)) => s.clone(),
-        other => panic!("a command row carries no id (got {other:?})"),
-    };
-    text.rsplit(':')
-        .next()
-        .and_then(|tail| tail.trim_start_matches("item").parse().ok())
-        .unwrap_or_else(|| panic!("the command row's id '{text}' names no fixture identity"))
-}
-
-#[async_trait::async_trait]
-impl holon_connections::RemoteListPeer for FixturePeer {
-    async fn pull(&self) -> anyhow::Result<ListSnapshot> {
-        let state = self.state.lock().expect("the fixture list");
-        let conn = if self.compiled.spec().entity == "shopping_item" {
-            shopping()
-        } else {
-            tasks()
-        };
-        let rows: Vec<_> = state
-            .items
-            .iter()
-            .map(|(n, (count, checked))| remote_row(&conn, *n, *count, *checked))
-            .collect();
-        Ok(snapshot_of(&conn, rows, state.version))
-    }
-
-    async fn commit(
-        &self,
-        batch: &holon_connections::CommitBatch,
-    ) -> anyhow::Result<holon_connections::CommitAck> {
-        let mut state = self.state.lock().expect("the fixture list");
-        for command in &batch.commands {
-            let n = identity_of(command);
-            match command.verb {
-                holon_connections::CommandVerb::Add => {
-                    state.items.insert(n, (1, false));
-                }
-                holon_connections::CommandVerb::Remove => {
-                    state.items.remove(&n);
-                }
-                holon_connections::CommandVerb::Update => {
-                    unreachable!("this PBT never edits a merge column locally")
-                }
-            }
-        }
-        state.version += 1;
-        state.commits += 1;
-        Ok(holon_connections::CommitAck {
-            version: state.version,
-        })
-    }
-}
-
-struct FixtureRows(Vec<LocalRow>);
-
-#[async_trait::async_trait]
-impl holon_connections::LocalRowReader for FixtureRows {
-    async fn load(&self) -> anyhow::Result<Vec<LocalRow>> {
-        Ok(self.0.clone())
-    }
-}
-
-#[tokio::test]
-async fn a_round_pushes_a_never_seen_row_and_then_converges() {
-    for conn in connections() {
-        let peer = FixturePeer::new(&conn, &[1, 2]);
-        let reconciler = RemoteListReconciler::new(conn.compiled.clone());
-        // Identity 9 exists only locally and the peer has never carried it.
-        let rows = FixtureRows(vec![local_row(&conn, 9, 1, false, Tombstone::None, false)]);
-
-        let first = holon_connections::sync_once(&peer, &rows, &reconciler, "device", 1_000)
-            .await
-            .expect("one round");
-        assert_eq!(
-            first.committed, 1,
-            "{}: the addition was not committed",
-            conn.label
-        );
-        assert!(
-            !first.retried,
-            "{}: an uncontended round retried",
-            conn.label
-        );
-        assert!(
-            peer.state
-                .lock()
-                .expect("the fixture list")
-                .items
-                .contains_key(&9),
-            "{}: the peer never received the addition",
-            conn.label
-        );
-
-        let again = holon_connections::sync_once(&peer, &rows, &reconciler, "device", 2_000)
-            .await
-            .expect("second round");
-        assert_eq!(
-            again.committed, 0,
-            "{}: the round did not converge",
-            conn.label
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_round_pushes_a_live_tombstone_as_a_removal() {
-    for conn in connections() {
-        let peer = FixturePeer::new(&conn, &[3]);
-        let reconciler = RemoteListReconciler::new(conn.compiled.clone());
-        // The reconciler measures the tombstone against the snapshot's fetch
-        // time, which the fixture stamps from the constant above — so a fixed
-        // date here stays inside the window whatever day the suite runs.
-        let rows = FixtureRows(vec![local_row(&conn, 3, 1, false, Tombstone::Fresh, true)]);
-
-        let outcome = holon_connections::sync_once(&peer, &rows, &reconciler, "device", 1_000)
-            .await
-            .expect("one round");
-
-        assert_eq!(
-            outcome.committed, 1,
-            "{}: the deletion was not committed",
-            conn.label
-        );
-        assert!(
-            !peer
-                .state
-                .lock()
-                .expect("the fixture list")
-                .items
-                .contains_key(&3),
-            "{}: the peer still lists a locally deleted row",
-            conn.label
-        );
-    }
-}
-
 /// A freshness shape nobody implements is a load failure naming the offender,
 /// not a connection that silently sends nothing. The declaration is the whole
 /// contract, so a typo in it must not become a peer serving stale bodies.
@@ -1541,7 +1328,6 @@ fn a_column_type_the_probe_cannot_spell_is_refused_by_name() {
 fn a_connection_declares_no_cache_buster_by_default() {
     let spec: ListSyncSpec = serde_yaml::from_str(SHOPPING_LIST_SYNC).expect("the block parses");
     assert_eq!(spec.cache_buster, holon_connections::CacheBuster::None);
-    assert!(!spec.cache_buster.is_declared());
 }
 
 // ---------------------------------------------------------------------------

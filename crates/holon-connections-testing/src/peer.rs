@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 use holon_api::StorageEntity;
 use holon_api::Value;
+use holon_connections::CacheBuster;
 use holon_connections::CommandVerb;
 use holon_connections::CommitAck;
 use holon_connections::CommitBatch;
@@ -318,7 +319,7 @@ impl RemoteListPeer for FixtureListPeer {
         // it is answered from the cache however old that is. This is what
         // `sync::pull_at_least` guards — a body older than a write the round
         // knows landed would read that write as missing.
-        if !self.compiled.spec().cache_buster.is_declared() {
+        if self.compiled.spec().cache_buster == CacheBuster::None {
             if let Some(cached) = &state.cache {
                 return Ok(cached.clone());
             }
