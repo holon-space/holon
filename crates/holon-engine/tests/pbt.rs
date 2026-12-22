@@ -102,7 +102,7 @@ fn arb_transition(
                         consume_strats,
                         postcond_strats,
                         precond_style_strats,
-                        1.0f64..100.0,
+                        arb_whole_minutes(),
                         n_creates,
                     )
                 },
@@ -178,7 +178,7 @@ fn arb_transition(
                     inputs,
                     outputs,
                     creates,
-                    duration,
+                    duration: duration.try_into().unwrap(),
                 }
             },
         )
@@ -329,7 +329,7 @@ proptest! {
         }
 
         let mut replayed = marking.clone();
-        history.replay(&mut replayed);
+        history.replay(&mut replayed).expect("a fired history replays");
 
         prop_assert_eq!(live.clock(), replayed.clock(), "clock mismatch");
         let live_count = live.tokens().count();
@@ -563,7 +563,7 @@ fn check_replay_clock(stored: &[StoredEvent]) {
         })
         .collect();
     let mut marking = document_at(DateTime::UNIX_EPOCH);
-    let outcome = replay(&History { events }, &mut marking);
+    let outcome = History { events }.replay(&mut marking);
     match stored
         .iter()
         .position(|event| clock_after(*event).is_none())
@@ -599,11 +599,6 @@ fn check_fire_clock((gap, minutes): StoredEvent) {
             assert_eq!(state_of(&after), state_of(&before), "refused fire wrote");
         }
     }
-}
-
-fn replay(history: &History, marking: &mut YamlMarking) -> Result<(), String> {
-    history.replay(marking);
-    Ok(())
 }
 
 /// A Rhai expression, and the refusal it must get as an attribute value.

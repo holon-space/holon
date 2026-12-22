@@ -902,7 +902,7 @@ fn check_transition_durations(
             .map(|m| m as f64)
             .unwrap_or(default_duration);
         assert!(
-            (transition.duration_minutes() - expected).abs() < f64::EPSILON,
+            f64::from(transition.duration_minutes()) == expected,
             "Task {} duration: got {}, expected {}",
             block.id,
             transition.duration_minutes(),
@@ -1182,7 +1182,7 @@ fn check_fire_invariants(
 
     // e) Clock advanced by exactly duration_minutes
     let expected_clock =
-        pre_marking.clock() + chrono::Duration::minutes(transition.duration_minutes() as i64);
+        pre_marking.clock() + chrono::Duration::minutes(transition.duration_minutes().into());
     assert_eq!(
         post_marking.clock(),
         expected_clock,

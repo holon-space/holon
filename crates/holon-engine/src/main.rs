@@ -37,7 +37,7 @@ fn load_all(dir: &Path) -> Result<(YamlNet, YamlMarking, History), Box<dyn std::
     let net = YamlNet::load(&dir.join("net.yaml"))?;
     let mut marking = YamlMarking::load(&dir.join("state.yaml"))?;
     let history = History::load(&dir.join("history.yaml"))?;
-    history.replay(&mut marking);
+    history.replay(&mut marking)?;
     Ok((net, marking, history))
 }
 

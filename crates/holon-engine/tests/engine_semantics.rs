@@ -271,7 +271,7 @@ transitions:
 
     assert_eq!(event.step, 5);
     assert_eq!(event.time, t0());
-    assert_eq!(event.duration, 7.0);
+    assert_eq!(i64::from(event.duration), 7);
     assert_eq!(event.changes.len(), 1);
     assert_eq!(event.changes[0].token, "doc1");
     assert_eq!(event.changes[0].attr, "state");
@@ -466,7 +466,7 @@ transitions:
 "#,
     );
     let t = net.transition("t").unwrap();
-    assert_eq!(t.duration_minutes(), 1.0);
+    assert_eq!(i64::from(t.duration_minutes()), 1);
 }
 
 #[test]
@@ -498,7 +498,7 @@ fn history_save_load_replay_roundtrip() {
         step: 1,
         time: t0(),
         transition: "review".to_string(),
-        duration: 7.0,
+        duration: 7_i64.try_into().unwrap(),
         changes: vec![AttrChange {
             token: "doc1".to_string(),
             attr: "state".to_string(),
@@ -533,7 +533,7 @@ fn history_save_load_replay_roundtrip() {
             vec![("payload", Value::String("done".into()))],
         ),
     ]);
-    loaded.replay(&mut m);
+    loaded.replay(&mut m).unwrap();
     assert_eq!(
         m.token("doc1").unwrap().attributes["state"],
         Value::String("done".into())
@@ -591,53 +591,6 @@ fn evaluator_expr_and_bool() {
     assert_eq!(ev.eval_expr("2.0 + 3.0", &mut scope), Ok(5.0));
     assert_eq!(ev.eval_bool("1 < 2", &mut scope), Ok(true));
     assert_eq!(ev.eval_bool("2 < 1", &mut scope), Ok(false));
-}
-
-/// A duration past chrono::Duration's minute range is an `Err` from `fire()`,
-/// never a panic: `rank()` simulates `fire` with vault-stored durations.
-#[test]
-fn fire_returns_err_on_duration_overflowing_chrono_duration() {
-    let net = net_from_yaml(
-        r#"
-transitions:
-  megatask:
-    duration: 200000000000000
-    inputs:
-      - { bind: doc, token_type: document, consume: false }
-    outputs: []
-"#,
-    );
-    let mut m = marking(vec![("doc1", "document", vec![])]);
-    let engine = Engine::new();
-    let enabled = engine.enabled(&net, &m).unwrap();
-    assert_eq!(enabled.len(), 1);
-    let err = engine
-        .fire(&net, &mut m, &enabled[0], 0)
-        .expect_err("2e14 minutes must be an Err, not a chrono panic");
-    assert!(err.contains("overflow"), "got: {err}");
-}
-
-/// Companion: a duration that fits in `chrono::Duration` but overflows the
-/// representable `DateTime` range hits the second checked step.
-#[test]
-fn fire_returns_err_on_duration_overflowing_datetime_range() {
-    let net = net_from_yaml(
-        r#"
-transitions:
-  megatask:
-    duration: 200000000000
-    inputs:
-      - { bind: doc, token_type: document, consume: false }
-    outputs: []
-"#,
-    );
-    let mut m = marking(vec![("doc1", "document", vec![])]);
-    let engine = Engine::new();
-    let enabled = engine.enabled(&net, &m).unwrap();
-    let err = engine
-        .fire(&net, &mut m, &enabled[0], 0)
-        .expect_err("2e11 minutes must be an Err, not a chrono panic");
-    assert!(err.contains("overflow"), "got: {err}");
 }
 
 /// Example-based: the exit code of the process is one wire, not an input space.

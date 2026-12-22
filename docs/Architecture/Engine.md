@@ -12,7 +12,7 @@ The `holon-engine` crate is a standalone CLI binary for Petri-net simulation and
 
 ```rust
 pub trait TokenState    { fn id(&self) -> &str; fn token_type(&self) -> &str; fn get(&self, attr: &str) -> Option<&Value>; fn attrs(&self) -> &BTreeMap<String, Value>; }
-pub trait TransitionDef { fn id(&self) -> &str; fn inputs(&self) -> &[InputArc]; fn outputs(&self) -> &[OutputArc]; fn creates(&self) -> &[CreateArc]; fn duration_minutes(&self) -> f64; }
+pub trait TransitionDef { fn id(&self) -> &str; fn inputs(&self) -> &[InputArc]; fn outputs(&self) -> &[OutputArc]; fn creates(&self) -> &[CreateArc]; fn duration_minutes(&self) -> DurationMinutes; }
 pub trait NetDef        { type Transition: TransitionDef; fn transitions(&self) -> Box<dyn Iterator<Item = &Self::Transition> + '_>; fn transition(&self, id: &str) -> Option<&Self::Transition>; fn objective_expr(&self) -> &CompiledExpr; fn constraints(&self) -> &[CompiledExpr]; fn discount_rate(&self) -> f64; }
 pub trait Marking: Clone { type Token: TokenState; fn clock(&self) -> DateTime<Utc>; fn set_clock(&mut self, t: DateTime<Utc>); fn tokens(&self) -> Box<dyn Iterator<Item = &Self::Token> + '_>; fn tokens_of_type(&self, token_type: &str) -> Vec<&Self::Token>; fn token(&self, id: &str) -> Option<&Self::Token>; fn set_attr(&mut self, token_id: &str, attr: &str, value: Value); fn create_token(&mut self, id: String, token_type: String, attrs: BTreeMap<String, Value>); fn remove_token(&mut self, id: &str); }
 ```
@@ -25,10 +25,11 @@ pub trait Marking: Clone { type Token: TokenState; fn clock(&self) -> DateTime<U
 | ----------- | ------ | --------- |
 | `Engine` | `engine.rs` | Core simulation: `enabled()` finds fireable bindings, `fire()` executes a transition, `rank()` produces WSJF-ordered `RankedTransition` list |
 | `RhaiEvaluator` | `guard.rs` | Rhai-based guard/precondition evaluation, postcondition attribute updates, compiled expression caching |
+| `DurationMinutes` | `value.rs` | Transition duration: whole minutes from 1 up to `MAX_DURATION_MINUTES`. YAML nets, histories and prototype properties with another value are refused at load |
 | `ObjectiveResult` | `objective.rs` | Evaluates objective function over current marking state |
 | `YamlNet` | `yaml/net.rs` | YAML-defined net with transitions, arcs, and objective function |
 | `YamlMarking` | `yaml/state.rs` | YAML-serialized token state (load/save) |
-| `History` | `yaml/history.rs` | Append-only event log with replay support |
+| `History` | `yaml/history.rs` | Append-only event log; `replay()` refuses an event whose clock step has no representable time |
 
 ### Relationship to `crates/holon-petri`
 

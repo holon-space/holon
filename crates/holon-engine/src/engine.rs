@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
+use chrono::DateTime;
+use chrono::Utc;
+
 use crate::Marking;
 use crate::NetDef;
 use crate::TokenState;
 use crate::TransitionDef;
 use crate::arc::AttrInit;
 use crate::guard::RhaiEvaluator;
+use crate::value::DurationMinutes;
 use crate::value::Value;
 use crate::yaml::history::AttrChange;
 use crate::yaml::history::CreatedToken;
@@ -26,6 +30,20 @@ pub struct RankedTransition {
     pub binding: Binding,
     pub delta_obj: f64,
     pub delta_per_minute: f64,
+}
+
+/// The time after a step of `duration`; an error when no `DateTime` holds it.
+pub fn advance_clock(
+    time: DateTime<Utc>,
+    duration: DurationMinutes,
+) -> Result<DateTime<Utc>, String> {
+    time.checked_add_signed(chrono::Duration::minutes(duration.into()))
+        .ok_or_else(|| {
+            format!(
+                "advancing clock {time} by {duration} minutes overflows the representable \
+                 datetime range"
+            )
+        })
 }
 
 pub struct Engine {
@@ -167,10 +185,6 @@ impl Engine {
             }
         }
 
-        for change in &changes {
-            marking.set_attr(&change.token, &change.attr, change.to.clone());
-        }
-
         // `step` lets an id_expr produce a unique id per firing.
         let mut create_maps = rhai_maps.clone();
         let mut step_map = rhai::Map::new();
@@ -194,7 +208,6 @@ impl Engine {
                 };
                 attrs.insert(attr.clone(), val);
             }
-            marking.create_token(new_id.clone(), create_arc.token_type.clone(), attrs.clone());
             created.push(CreatedToken {
                 id: new_id,
                 token_type: create_arc.token_type.clone(),
@@ -209,27 +222,28 @@ impl Engine {
                     .token_bindings
                     .get(&input.bind)
                     .expect("consumed input must be bound");
-                marking.remove_token(token_id);
                 removed.push(token_id.clone());
             }
         }
 
-        // `duration` comes from stored data, and both chrono steps panic when
-        // unchecked: the minute count and the date addition can overflow.
         let duration = transition.duration_minutes();
-        let delta = chrono::Duration::try_minutes(duration as i64).ok_or_else(|| {
-            format!(
-                "transition '{}': duration {duration} minutes overflows chrono::Duration",
-                binding.transition_id
-            )
-        })?;
-        let new_clock = time.checked_add_signed(delta).ok_or_else(|| {
-            format!(
-                "transition '{}': advancing clock {time} by {duration} minutes overflows the \
-                 representable datetime range",
-                binding.transition_id
-            )
-        })?;
+        let new_clock = advance_clock(time, duration)
+            .map_err(|e| format!("transition '{}': {e}", binding.transition_id))?;
+
+        // Last, so that a refused firing leaves the marking unchanged.
+        for change in &changes {
+            marking.set_attr(&change.token, &change.attr, change.to.clone());
+        }
+        for token in &created {
+            marking.create_token(
+                token.id.clone(),
+                token.token_type.clone(),
+                token.attrs.clone(),
+            );
+        }
+        for token_id in &removed {
+            marking.remove_token(token_id);
+        }
         marking.set_clock(new_clock);
 
         Ok(Event {
@@ -271,7 +285,7 @@ impl Engine {
                 })?
                 .value;
             let delta = obj_after - obj_before;
-            let duration = transition.duration_minutes().max(0.001);
+            let duration = f64::from(transition.duration_minutes());
             ranked.push(RankedTransition {
                 binding: binding.clone(),
                 delta_obj: delta,

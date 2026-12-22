@@ -10,6 +10,7 @@ use crate::arc::CreateArc;
 use crate::arc::InputArc;
 use crate::arc::OutputArc;
 use crate::guard::CompiledExpr;
+use crate::value::DurationMinutes;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct YamlTransition {
@@ -20,11 +21,11 @@ pub struct YamlTransition {
     #[serde(default)]
     pub creates: Vec<CreateArc>,
     #[serde(default = "default_duration")]
-    pub duration: f64,
+    pub duration: DurationMinutes,
 }
 
-fn default_duration() -> f64 {
-    1.0
+fn default_duration() -> DurationMinutes {
+    DurationMinutes::try_from(1_i64).expect("one minute is in range")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,7 +137,7 @@ impl TransitionDef for YamlTransition {
     fn creates(&self) -> &[CreateArc] {
         &self.creates
     }
-    fn duration_minutes(&self) -> f64 {
+    fn duration_minutes(&self) -> DurationMinutes {
         self.duration
     }
 }

@@ -92,7 +92,6 @@ transitions:
           parent_id: 'journals.id'
           content: 'clock.today'
           is_page: '1'
-    duration: 0
 
   # The compound: `instantiate_template` over a THREE-node template.
   # GAP-5: the real operation's effect arity is DATA-dependent (one create per
@@ -152,7 +151,6 @@ transitions:
         attrs:
           parent_id: '"inst" + tpl_root.id'
           content: '"Evening"'
-    duration: 0
 
 objective:
   expr: "0.0"

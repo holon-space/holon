@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::Marking;
+use crate::engine::advance_clock;
+use crate::value::DurationMinutes;
 use crate::value::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,7 +31,7 @@ pub struct Event {
     pub step: usize,
     pub time: DateTime<Utc>,
     pub transition: String,
-    pub duration: f64,
+    pub duration: DurationMinutes,
     pub changes: Vec<AttrChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<CreatedToken>,
@@ -70,7 +72,7 @@ impl History {
         self.events.last().map_or(1, |e| e.step + 1)
     }
 
-    pub fn replay<M: Marking>(&self, initial: &mut M) {
+    pub fn replay<M: Marking>(&self, initial: &mut M) -> Result<(), String> {
         for event in &self.events {
             for created in &event.created {
                 initial.create_token(
@@ -85,7 +87,10 @@ impl History {
             for removed_id in &event.removed {
                 initial.remove_token(removed_id);
             }
-            initial.set_clock(event.time + chrono::Duration::minutes(event.duration as i64));
+            let clock = advance_clock(event.time, event.duration)
+                .map_err(|e| format!("history step {}: {e}", event.step))?;
+            initial.set_clock(clock);
         }
+        Ok(())
     }
 }

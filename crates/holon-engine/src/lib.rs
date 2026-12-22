@@ -26,6 +26,7 @@ pub use arc::PrecondSpec;
 use chrono::DateTime;
 use chrono::Utc;
 pub use guard::CompiledExpr;
+use value::DurationMinutes;
 use value::Value;
 
 pub trait TokenState {
@@ -40,7 +41,7 @@ pub trait TransitionDef {
     fn inputs(&self) -> &[InputArc];
     fn outputs(&self) -> &[OutputArc];
     fn creates(&self) -> &[CreateArc];
-    fn duration_minutes(&self) -> f64;
+    fn duration_minutes(&self) -> DurationMinutes;
 }
 
 pub trait NetDef {

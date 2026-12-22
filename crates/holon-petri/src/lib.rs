@@ -52,6 +52,8 @@ use holon_engine::arc::InputArc;
 use holon_engine::arc::OutputArc;
 pub use holon_engine::engine::Engine;
 pub use holon_engine::engine::RankedTransition;
+use holon_engine::value::DurationMinutes;
+use holon_engine::value::MAX_DURATION_MINUTES;
 use holon_engine::value::Value;
 use rhai::Engine as RhaiEngine;
 
@@ -130,7 +132,7 @@ pub enum PetriError {
     ObjectiveCompile { detail: String },
     #[error(
         "stored duration {value} minutes on block {block_id} is out of range (expected 1..={max} \
-         — ~10 years); chrono clock arithmetic overflows far past this"
+         — ~10 years)"
     )]
     DurationOutOfRange {
         block_id: String,
@@ -138,11 +140,6 @@ pub enum PetriError {
         max: i64,
     },
 }
-
-/// Upper bound for task/prototype durations, ~10 years in minutes. Values
-/// beyond this are certainly data-entry errors and (much further out)
-/// overflow chrono's clock arithmetic in `Engine::fire`.
-pub const MAX_DURATION_MINUTES: i64 = 10 * 365 * 24 * 60;
 
 // ---------------------------------------------------------------------------
 // Token
@@ -185,7 +182,7 @@ pub struct TaskTransition {
     pub inputs: Vec<InputArc>,
     pub outputs: Vec<OutputArc>,
     pub creates: Vec<CreateArc>,
-    pub duration: f64,
+    pub duration: DurationMinutes,
 }
 
 impl TransitionDef for TaskTransition {
@@ -201,7 +198,7 @@ impl TransitionDef for TaskTransition {
     fn creates(&self) -> &[CreateArc] {
         &self.creates
     }
-    fn duration_minutes(&self) -> f64 {
+    fn duration_minutes(&self) -> DurationMinutes {
         self.duration
     }
 }
@@ -386,6 +383,7 @@ impl PrototypeValue {
 /// Default task prototype. Literal values are inherited defaults.
 pub const DEFAULT_TASK_PROTOTYPE: &[(&str, f64)] = &[
     ("default_duration_minutes", 60.0),
+    ("delegate_duration_minutes", 5.0),
     ("deadline_buffer_days", 3.0),
     ("deadline_penalty", 200.0),
 ];
@@ -850,7 +848,7 @@ struct TaskInfo {
     priority: Option<Priority>,
     deadline: Option<Timestamp>,
     depends_on: DependsOn,
-    duration_minutes: Option<i64>,
+    duration_minutes: Option<DurationMinutes>,
     is_completed: bool,
     position: usize,
     has_sequential_dep: bool,
@@ -954,14 +952,13 @@ impl TaskInfo {
         let duration_minutes = match props.get("duration") {
             Some(v) => {
                 let d = integer_prop(&block.id, "duration", v)?;
-                if d <= 0 || d > MAX_DURATION_MINUTES {
-                    return Err(PetriError::DurationOutOfRange {
+                let duration =
+                    DurationMinutes::try_from(d).map_err(|_| PetriError::DurationOutOfRange {
                         block_id: block.id.to_string(),
                         value: d,
                         max: MAX_DURATION_MINUTES,
-                    });
-                }
-                Some(d)
+                    })?;
+                Some(duration)
             }
             None => None,
         };
@@ -1066,23 +1063,8 @@ pub fn materialize_at(
     let active: Vec<&TaskInfo> = tasks.iter().filter(|t| !t.is_completed).collect();
     let completed: Vec<&TaskInfo> = tasks.iter().filter(|t| t.is_completed).collect();
 
-    let default_duration = prototype_props
-        .get("default_duration_minutes")
-        .and_then(|v| v.as_literal())
-        .unwrap_or(60.0);
-    if !default_duration.is_finite()
-        || default_duration <= 0.0
-        || default_duration > MAX_DURATION_MINUTES as f64
-    {
-        return Err(PetriError::InvalidPrototypeProperty {
-            block_id: "<prototype>".to_string(),
-            name: "default_duration_minutes".to_string(),
-            detail: format!(
-                "{default_duration} is out of range (expected finite, 1..={MAX_DURATION_MINUTES} \
-                 minutes)"
-            ),
-        });
-    }
+    let default_duration = prototype_duration(prototype_props, "default_duration_minutes", 60.0)?;
+    let delegate_duration = prototype_duration(prototype_props, "delegate_duration_minutes", 5.0)?;
 
     let mut tokens = vec![build_self_token(self_desc)];
     tokens.extend(build_completion_tokens(&completed));
@@ -1102,7 +1084,7 @@ pub fn materialize_at(
 
     let transitions: Vec<TaskTransition> = active
         .iter()
-        .flat_map(|t| build_task_transitions(t, default_duration, &task_weights))
+        .flat_map(|t| build_task_transitions(t, default_duration, delegate_duration, &task_weights))
         .collect();
 
     let objective_expr_src = build_objective_expr(&active, &task_weights);
@@ -1118,6 +1100,22 @@ pub fn materialize_at(
     Ok((net, marking))
 }
 
+fn prototype_duration(
+    prototype_props: &BTreeMap<String, PrototypeValue>,
+    name: &str,
+    default: f64,
+) -> Result<DurationMinutes, PetriError> {
+    let minutes = prototype_props
+        .get(name)
+        .and_then(|v| v.as_literal())
+        .unwrap_or(default);
+    DurationMinutes::try_from(minutes).map_err(|detail| PetriError::InvalidPrototypeProperty {
+        block_id: "<prototype>".to_string(),
+        name: name.to_string(),
+        detail,
+    })
+}
+
 fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, PrototypeValue> {
     let mut props = BTreeMap::new();
     if let Some(p) = task.priority {
@@ -1127,7 +1125,7 @@ fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, Prototy
         );
     }
     if let Some(dur) = task.duration_minutes {
-        props.insert("duration".to_string(), PrototypeValue::Literal(dur as f64));
+        props.insert("duration".to_string(), PrototypeValue::Literal(dur.into()));
     }
     props
 }
@@ -1273,7 +1271,8 @@ fn build_delegate_tokens(active: &[&TaskInfo]) -> Vec<TaskToken> {
 /// tasks, 2 for delegated tasks (delegate sub-transition + main transition).
 fn build_task_transitions(
     task: &TaskInfo,
-    default_duration: f64,
+    default_duration: DurationMinutes,
+    delegate_duration: DurationMinutes,
     task_weights: &BTreeMap<String, f64>,
 ) -> Vec<TaskTransition> {
     let mut transitions = Vec::new();
@@ -1331,7 +1330,7 @@ fn build_task_transitions(
                         a
                     },
                 }],
-                duration: 0.0,
+                duration: delegate_duration,
             });
 
             let person_bind = format!("delegate_{}", person.replace(' ', "_"));
@@ -1443,10 +1442,7 @@ fn build_task_transitions(
         });
     }
 
-    let duration = task
-        .duration_minutes
-        .map(|m| m as f64)
-        .unwrap_or(default_duration);
+    let duration = task.duration_minutes.unwrap_or(default_duration);
 
     transitions.push(TaskTransition {
         id: task.block_id.clone(),
@@ -1527,7 +1523,7 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, String> {
                 label: transition.label.clone(),
                 delta_obj: rt.delta_obj,
                 delta_per_minute: rt.delta_per_minute,
-                duration_minutes: transition.duration,
+                duration_minutes: transition.duration.into(),
             }
         })
         .collect();
