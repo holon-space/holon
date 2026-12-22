@@ -220,6 +220,9 @@ pub trait CertifiableFormat {
 
     /// Ingest an entity carrying `authored_id` and report the id it ended up
     /// with — the difference between `authored` and `minted_on_write`.
+    ///
+    /// Asked TWICE for one id, because only the second answer tells a derived
+    /// id from a minted one. No answer the second time is a broken harness.
     fn id_after_ingest(&self, _: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
@@ -579,6 +582,15 @@ pub(crate) enum Judgement {
     UnderClaimed,
 }
 
+/// The outcome that shows a readback which broke its declaration.
+fn outcome_of(readback: Readback) -> Outcome {
+    match readback {
+        Readback::Present(got) => Outcome::Changed { got },
+        Readback::Absent => Outcome::Dropped,
+        Readback::Refused { reason } => Outcome::Refused { reason },
+    }
+}
+
 /// Judge a round trip against a declaration that the value IS carried intact.
 ///
 /// `carried == false` means the profile declares this value does NOT survive
@@ -588,11 +600,7 @@ pub(crate) fn judge(carried: bool, sent: &Value, readback: &Readback) -> Judgeme
     let intact = matches!(readback, Readback::Present(got) if got == sent);
     match (carried, readback) {
         (true, _) if intact => Judgement::Confirmed,
-        (true, Readback::Present(got)) => Judgement::Broken(Outcome::Changed { got: got.clone() }),
-        (true, Readback::Absent) => Judgement::Broken(Outcome::Dropped),
-        (true, Readback::Refused { reason }) => Judgement::Broken(Outcome::Refused {
-            reason: reason.clone(),
-        }),
+        (true, _) => Judgement::Broken(outcome_of(readback.clone())),
         // Declared not-carried and duly not carried — including a REFUSAL,
         // which is the law's other legal branch and strictly better than a
         // silent drop.
@@ -637,6 +645,14 @@ pub fn certify(format: &dyn CertifiableFormat) -> anyhow::Result<CertificationRe
     let mut report = CertificationReport::default();
 
     for &carrier in format.carriers() {
+        if let Some(reason) = boundary_is_closed(format, carrier)? {
+            report.undriven_routes.push(format!(
+                "{leg}/{CREATE_ROUTE}: refuses an ordinary property write ({reason}), so \
+                 property_keys and property_values are NOT driven over it",
+                leg = carrier.leg
+            ));
+            continue;
+        }
         certify_property_keys(format, profile, carrier, &mut report)?;
         certify_property_values(format, profile, carrier, &mut report)?;
     }
@@ -780,9 +796,6 @@ fn certify_property_keys(
     // control: it must survive under EVERY profile, including a lying one, so
     // a red that also kills the control is a broken harness, not a finding.
     // `ID` is here to be SKIPPED visibly — see the `is_owned` arm.
-    if boundary_is_closed(format, carrier)?.is_some() {
-        return Ok(());
-    }
     let probes = ["Plain", "_underscored", "ID"];
     let carried = Value::String("carried".to_string());
     report.probed.insert(ClauseId::PropertyKeysReservedPrefixes);
@@ -904,9 +917,6 @@ fn certify_property_values(
     let axis = profile.property_values();
     // A key the KEY axis does not reserve, so an axis-4 case can never fail
     // for an axis-3 reason.
-    if boundary_is_closed(format, carrier)?.is_some() {
-        return Ok(());
-    }
     let key = "Probe";
     report.probed.insert(ClauseId::PropertyValuesTypes);
     report.probed.insert(ClauseId::PropertyValuesEmptyString);
@@ -1254,7 +1264,7 @@ fn certify_key_shape(
         (SchemaRequirement::Open, _) => report.violations.push(broken(
             Clause::SchemaRequired,
             "NeverDeclaredBefore",
-            Outcome::Dropped,
+            outcome_of(novel),
         )),
         (SchemaRequirement::Declared, Readback::Refused { .. }) => report.confirmed += 1,
         (SchemaRequirement::Declared, _) => report.violations.push(broken(
@@ -1296,7 +1306,7 @@ fn certify_value_shape(
         Representability::Representable => {
             report
                 .violations
-                .push(broken(Clause::Null, Value::Null, Outcome::Dropped))
+                .push(broken(Clause::Null, Value::Null, outcome_of(back)))
         }
         Representability::Dropped if !survived => report.confirmed += 1,
         Representability::Dropped => report.prompts.push(TighteningPrompt {
@@ -1336,7 +1346,6 @@ fn certify_value_shape(
             let Some(readback) = format.round_trip_multi_value(&authored, sep)? else {
                 continue;
             };
-            report.probed.insert(ClauseId::PropertyValuesMultiValue);
             report
                 .probed_members
                 .entry(ClauseId::PropertyValuesMultiValue)
@@ -1431,27 +1440,22 @@ fn certify_value_shape(
         let Some(separator) = separators.iter().next().map(|s| s.as_str().to_string()) else {
             return Ok(());
         };
-        report.probed.insert(ClauseId::PropertyValuesMultiValue);
-        let joined = Value::String(format!("alpha{separator}beta"));
-        let back = format.round_trip_property(carrier, key, &joined)?;
-        let intact = matches!(&back, Readback::Present(got) if *got == joined);
         match scope {
-            MultiValueScope::EdgeFieldsOnly if intact => report.confirmed += 1,
-            MultiValueScope::EdgeFieldsOnly => report.violations.push(broken(
-                Clause::MultiValue,
-                joined,
-                Outcome::Changed {
-                    got: match back {
-                        Readback::Present(v) => v,
-                        _ => Value::Null,
-                    },
-                },
-            )),
-            // `all_properties` splits by design; the round trip cannot show
-            // that through a single string, so it is not driven here.
-            MultiValueScope::AllProperties => {
-                report.probed.remove(&ClauseId::PropertyValuesMultiValue);
+            MultiValueScope::EdgeFieldsOnly => {
+                report.probed.insert(ClauseId::PropertyValuesMultiValue);
+                let joined = Value::String(format!("alpha{separator}beta"));
+                let back = format.round_trip_property(carrier, key, &joined)?;
+                if back == Readback::Present(joined.clone()) {
+                    report.confirmed += 1;
+                } else {
+                    report
+                        .violations
+                        .push(broken(Clause::MultiValue, joined, outcome_of(back)));
+                }
             }
+            // `all_properties` splits by design; the round trip cannot show
+            // that through a single string, so the clause is not driven.
+            MultiValueScope::AllProperties => {}
         }
     }
 
@@ -1533,33 +1537,26 @@ fn certify_misc(
     let first = Value::String("first".to_string());
     let second = Value::String("second".to_string());
     if let Some(back) = format.collide_key(&first, &second)? {
-        report.probed.insert(ClauseId::PropertyKeysCollision);
-        let got = match &back {
-            Readback::Present(v) => Some(v.clone()),
-            _ => None,
-        };
         let ok = match profile.property_keys().collision {
-            Collision::LastWins => got.as_ref() == Some(&second),
-            Collision::FirstWins => got.as_ref() == Some(&first),
-            Collision::Error => matches!(back, Readback::Refused { .. }),
+            Collision::LastWins => Some(back == Readback::Present(second)),
+            Collision::FirstWins => Some(back == Readback::Present(first)),
+            Collision::Error => Some(matches!(back, Readback::Refused { .. })),
             // `multi_valued` keeps both; a single readback cannot show that, so
             // it is not driven here.
-            Collision::MultiValued => {
-                report.probed.remove(&ClauseId::PropertyKeysCollision);
-                true
-            }
+            Collision::MultiValued => None,
         };
-        if !ok {
-            report.violations.push(broken(
-                Axis::PropertyKeys,
-                Clause::Collision,
-                "colliding key",
-                Outcome::Changed {
-                    got: got.unwrap_or(Value::Null),
-                },
-            ));
-        } else {
-            report.confirmed += 1;
+        if let Some(ok) = ok {
+            report.probed.insert(ClauseId::PropertyKeysCollision);
+            if ok {
+                report.confirmed += 1;
+            } else {
+                report.violations.push(broken(
+                    Axis::PropertyKeys,
+                    Clause::Collision,
+                    "colliding key",
+                    outcome_of(back),
+                ));
+            }
         }
     }
 
@@ -1571,9 +1568,12 @@ fn certify_misc(
     let authored = "authored-identity";
     if let Some(first) = format.id_after_ingest(authored)? {
         report.probed.insert(ClauseId::IdentityIdOrigin);
-        let second = format
-            .id_after_ingest(authored)?
-            .unwrap_or_else(|| first.clone());
+        let Some(second) = format.id_after_ingest(authored)? else {
+            anyhow::bail!(
+                "id_after_ingest gave {first:?} for the authored id {authored:?}, and no answer \
+                 when it was asked again"
+            );
+        };
         let observed = if first.contains(authored) {
             IdOrigin::Authored
         } else if first == second {
@@ -1656,68 +1656,91 @@ fn certify_misc(
     // position; a key-based mechanism requires a key to exist.
     let siblings = ["First", "Second", "Third"];
     if let Some(back) = format.round_trip_sibling_order(&siblings)? {
-        report.probed.insert(ClauseId::OrderingSiblingOrder);
         let same = back == siblings.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let has_key = format.writes_explicit_order_key()?.unwrap_or(false);
+        let has_key = format.writes_explicit_order_key()?;
         let declared = profile.ordering().sibling_order;
-        // Only `file_position` is compatible with "ordered, but no key".
-        if same && !has_key && declared != SiblingOrder::FilePosition {
-            report.violations.push(broken(
-                Axis::Ordering,
-                Clause::SiblingOrder,
-                "First,Second,Third",
-                Outcome::Changed {
-                    got: Value::String(format!(
-                        "order survives with NO explicit key on disk, which is \
-                         file_position, not {declared:?}"
-                    )),
-                },
-            ));
-        } else {
-            match (declared, same) {
-                // `unordered` claims order is NOT modelled. If the authored
-                // order comes back exactly, the format models MORE than
-                // declared — an under-claim, and a prompt rather than silent
-                // confirmation, which would make this arm unfalsifiable.
-                (SiblingOrder::Unordered, true) => report.prompts.push(TighteningPrompt {
-                    profile: profile.id().clone(),
-                    axis: Axis::Ordering,
-                    leg: Leg("structure"),
-                    key: "First,Second,Third".to_string(),
-                    sent: Value::String("First,Second,Third".to_string()),
-                    note: "declared unordered, but the AUTHORED sibling order came back exactly \
-                       — the format models order the profile denies"
-                        .to_string(),
-                }),
-                (SiblingOrder::Unordered, false) => report.confirmed += 1,
-                (_, true) => report.confirmed += 1,
-                (_, false) => report.violations.push(broken(
+        let names_a_key = match declared {
+            SiblingOrder::FractionalIndex
+            | SiblingOrder::ExplicitInteger
+            | SiblingOrder::LinkedList => true,
+            SiblingOrder::FilePosition | SiblingOrder::Unordered => false,
+        };
+        // A kept order confirms a key mechanism only together with the key, so
+        // without an answer about the key the clause is not driven.
+        if !(same && names_a_key && has_key.is_none()) {
+            report.probed.insert(ClauseId::OrderingSiblingOrder);
+            // Only `file_position` is compatible with "ordered, but no key".
+            if same && has_key == Some(false) && declared != SiblingOrder::FilePosition {
+                report.violations.push(broken(
                     Axis::Ordering,
                     Clause::SiblingOrder,
                     "First,Second,Third",
                     Outcome::Changed {
-                        got: Value::String(back.join(",")),
+                        got: Value::String(format!(
+                            "order survives with NO explicit key on disk, which is \
+                         file_position, not {declared:?}"
+                        )),
                     },
-                )),
+                ));
+            } else {
+                match (declared, same) {
+                    // `unordered` claims order is NOT modelled. If the authored
+                    // order comes back exactly, the format models MORE than
+                    // declared — an under-claim, and a prompt rather than
+                    // silent confirmation, which would make this arm
+                    // unfalsifiable.
+                    (SiblingOrder::Unordered, true) => report.prompts.push(TighteningPrompt {
+                        profile: profile.id().clone(),
+                        axis: Axis::Ordering,
+                        leg: Leg("structure"),
+                        key: "First,Second,Third".to_string(),
+                        sent: Value::String("First,Second,Third".to_string()),
+                        note:
+                            "declared unordered, but the AUTHORED sibling order came back exactly \
+                       — the format models order the profile denies"
+                                .to_string(),
+                    }),
+                    (SiblingOrder::Unordered, false) => report.confirmed += 1,
+                    (_, true) => report.confirmed += 1,
+                    (_, false) => report.violations.push(broken(
+                        Axis::Ordering,
+                        Clause::SiblingOrder,
+                        "First,Second,Third",
+                        Outcome::Changed {
+                            got: Value::String(back.join(",")),
+                        },
+                    )),
+                }
             }
         }
     }
 
-    // axis 1 — hosted_kinds. Answered from what ingest YIELDS: a format that
-    // only ever produces hierarchical entities cannot host a free-standing one.
+    // axis 1 — hosted_kinds. Answered from what ingest YIELDS, for each kind.
     if let Some(observed) = format.observed_kinds()? {
-        let all_hier = !observed.contains(&HostedKind::FreeStanding);
         report.probed.insert(ClauseId::HostedKinds);
-        let declares_free = profile.hosted_kinds().contains(&HostedKind::FreeStanding);
-        if all_hier && declares_free {
-            report.violations.push(broken(
-                Axis::Content,
-                Clause::HostedKinds,
-                "free_standing",
-                Outcome::Dropped,
-            ));
-        } else {
-            report.confirmed += 1;
+        for (kind, name) in [
+            (HostedKind::Hierarchical, "hierarchical"),
+            (HostedKind::FreeStanding, "free_standing"),
+        ] {
+            let declared = profile.hosted_kinds().contains(&kind);
+            match (declared, observed.contains(&kind)) {
+                (true, true) | (false, false) => report.confirmed += 1,
+                (true, false) => report.violations.push(broken(
+                    Axis::Content,
+                    Clause::HostedKinds,
+                    name,
+                    Outcome::Dropped,
+                )),
+                (false, true) => report.prompts.push(TighteningPrompt {
+                    profile: profile.id().clone(),
+                    axis: Axis::Content,
+                    leg: Leg("structure"),
+                    key: name.to_string(),
+                    sent: Value::String(name.to_string()),
+                    note: "ingest produced this kind, but it is NOT declared in hosted_kinds"
+                        .to_string(),
+                }),
+            }
         }
     }
     Ok(())
@@ -1855,28 +1878,27 @@ fn certify_remainder(
     // round-trips; a `uuid` space claims the opposite.
     let opaque = "not-a-uuid-just-text";
     if let Some(got) = format.id_after_ingest(opaque)? {
-        report.probed.insert(ClauseId::IdentityIdSpace);
         let kept = got.contains(opaque);
         let ok = match profile.identity().id_space {
-            IdSpace::OpaqueString => kept,
-            IdSpace::Uuid => !kept,
-            // The remaining spaces make no claim this probe can settle.
-            _ => {
-                report.probed.remove(&ClauseId::IdentityIdSpace);
-                true
-            }
+            IdSpace::OpaqueString => Some(kept),
+            IdSpace::Uuid => Some(!kept),
+            // These spaces make no claim this probe can settle.
+            IdSpace::PathDerived | IdSpace::NameDerived | IdSpace::None => None,
         };
-        if ok {
-            report.confirmed += 1;
-        } else {
-            report.violations.push(broken(
-                Axis::Identity,
-                Clause::IdSpace,
-                opaque,
-                Outcome::Changed {
-                    got: Value::String(got),
-                },
-            ));
+        if let Some(ok) = ok {
+            report.probed.insert(ClauseId::IdentityIdSpace);
+            if ok {
+                report.confirmed += 1;
+            } else {
+                report.violations.push(broken(
+                    Axis::Identity,
+                    Clause::IdSpace,
+                    opaque,
+                    Outcome::Changed {
+                        got: Value::String(got),
+                    },
+                ));
+            }
         }
     }
 

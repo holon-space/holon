@@ -181,8 +181,8 @@ reserved_keys: [ID,|reserved_keys: [Plain, ID,|move
 engine_owned_keys: []|engine_owned_keys: [Plain]|move
 types: [string]|types: [string, integer]|move
 types: [string]|types: [integer]|move
-empty_string: dropped|empty_string: representable|move
-empty_string: dropped|empty_string: error|move
+empty_string: representable|empty_string: dropped|move
+empty_string: representable|empty_string: error|move
 null: dropped|null: representable|move
 null: dropped|null: error|move
 kind: delimited|kind: none|move
