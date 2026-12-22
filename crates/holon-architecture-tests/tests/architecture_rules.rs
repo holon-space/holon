@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(
@@ -54,26 +56,59 @@ fn archlint_all_passes() {
     }
 }
 
+const NO_HOLON_CRATE: &[&str] = &["holon", "workspace-hack"];
+const NO_LORO_CRATE: &[&str] = &["holon-loro"];
+
+/// The direct dependencies of `package` whose name starts with one of
+/// `prefixes`.
+fn forbidden_dependencies(manifest: &Path, package: &str, prefixes: &[&str]) -> Vec<String> {
+    let manifest = manifest
+        .with_file_name("crates")
+        .join(package)
+        .join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
+    let name_at = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '-')
+            .collect()
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(|line| {
+            prefixes.iter().filter_map(move |prefix| {
+                [
+                    String::new(),
+                    "dep:".to_string(),
+                    r#"package = ""#.to_string(),
+                ]
+                .iter()
+                .find_map(|before| {
+                    let marker = format!("{before}{prefix}");
+                    let at = if before.is_empty() {
+                        line.starts_with(&marker).then_some(0)
+                    } else {
+                        line.find(&marker)
+                    };
+                    at.map(|at| name_at(&line[at + before.len()..]))
+                })
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// petri-workflow is the L1 layer of docs/Architecture/PetriNetLayers.md: it
 /// builds without Holon.
 #[test]
 fn petri_workflow_depends_on_no_holon_crate() {
-    let manifest = repo_root().join("crates/petri-workflow/Cargo.toml");
-    let text = std::fs::read_to_string(&manifest)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
-
-    let offenders: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            ["holon", "workspace-hack"].iter().any(|name| {
-                line.starts_with(name)
-                    || line.contains(&format!("dep:{name}"))
-                    || line.contains(&format!(r#"package = "{name}"#))
-            })
-        })
-        .collect();
+    let offenders = forbidden_dependencies(
+        &repo_root().join("Cargo.toml"),
+        "petri-workflow",
+        NO_HOLON_CRATE,
+    );
 
     assert!(
         offenders.is_empty(),
@@ -95,23 +130,11 @@ fn petri_workflow_depends_on_no_holon_crate() {
 /// its symptoms.
 #[test]
 fn holon_frontend_does_not_depend_on_holon_loro() {
-    let manifest = repo_root().join("crates/holon-frontend/Cargo.toml");
-    let text = std::fs::read_to_string(&manifest)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
-
-    // `package = "holon-loro"` catches the rename escape
-    // (`x = { package = "holon-loro" }`), which a name-prefix match alone
-    // reads as an unrelated crate.
-    let offenders: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            line.starts_with("holon-loro")
-                || line.contains("dep:holon-loro")
-                || line.contains(r#"package = "holon-loro""#)
-        })
-        .collect();
+    let offenders = forbidden_dependencies(
+        &repo_root().join("Cargo.toml"),
+        "holon-frontend",
+        NO_LORO_CRATE,
+    );
 
     assert!(
         offenders.is_empty(),
@@ -127,28 +150,286 @@ fn holon_frontend_does_not_depend_on_holon_loro() {
 /// for the same reason as the rule above.
 #[test]
 fn petri_net_depends_on_no_holon_crate() {
-    let manifest = repo_root().join("crates/petri-net/Cargo.toml");
-    let text = std::fs::read_to_string(&manifest)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
-
-    let offenders: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .filter(|line| {
-            ["holon", "workspace-hack"].iter().any(|name| {
-                line.starts_with(name)
-                    || line.contains(&format!("dep:{name}"))
-                    || line.contains(&format!(r#"package = "{name}"#))
-            })
-        })
-        .collect();
+    let offenders =
+        forbidden_dependencies(&repo_root().join("Cargo.toml"), "petri-net", NO_HOLON_CRATE);
 
     assert!(
         offenders.is_empty(),
         "crates/petri-net/Cargo.toml declares a Holon or workspace-hack dependency: {offenders:?}.\n\
          petri-net is the L0 kernel of docs/Architecture/PetriNetLayers.md and must build alone."
     );
+}
+
+/// A path in the temp dir that no other call gets, also not from another thread
+/// of this process.
+fn own_temp_path(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{name}-{}-{call}", std::process::id()))
+}
+
+/// A workspace in the temp dir with one stub crate per name of `STUB_CRATES`
+/// and `package`, whose manifest goes on with `text` after its `[package]`
+/// keys. Returns the root manifest, whose shared dependencies are `shared`.
+fn manifest_rig(package: &str, shared: &str, text: &str) -> PathBuf {
+    let root = own_temp_path("archtest-manifests");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("remove the rig of an ended process");
+    }
+    for name in STUB_CRATES.iter().chain([&package]) {
+        let dir = root.join("crates").join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("create a rig crate");
+        std::fs::write(dir.join("src/lib.rs"), "").expect("write a rig crate's lib");
+        let rest = if *name == package { text } else { "" };
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}\n"
+            ),
+        )
+        .expect("write a rig crate's manifest");
+    }
+    let manifest = root.join("Cargo.toml");
+    std::fs::write(
+        &manifest,
+        format!(
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n\n\
+             [workspace.dependencies]\n{shared}\n"
+        ),
+    )
+    .expect("write the rig's root manifest");
+    manifest
+}
+
+const STUB_CRATES: &[&str] = &[
+    "plain",
+    "holon-api",
+    "holon-loro",
+    "holon-loro-wiring",
+    "holon-org-format",
+    "workspace-hack",
+];
+
+fn remove_manifest_rig(manifest: &Path) {
+    std::fs::remove_dir_all(manifest.parent().expect("the rig root")).expect("remove the rig");
+}
+
+/// Each way to write a dependency on `name` in the table `table`: a label, the
+/// line for the root's shared dependencies, the text for the crate.
+fn dependency_forms(table: &str, name: &str) -> Vec<(&'static str, String, String)> {
+    let mut forms = vec![
+        (
+            "inline path",
+            String::new(),
+            format!("[{table}]\n{name} = {{ path = \"../{name}\" }}"),
+        ),
+        (
+            "workspace key",
+            format!("{name} = {{ path = \"crates/{name}\" }}"),
+            format!("[{table}]\n{name}.workspace = true"),
+        ),
+        (
+            "table header",
+            String::new(),
+            format!("[{table}.{name}]\npath = \"../{name}\""),
+        ),
+        (
+            "quoted key",
+            String::new(),
+            format!("[{table}]\n\"{name}\" = {{ path = \"../{name}\" }}"),
+        ),
+        (
+            "rename",
+            String::new(),
+            format!("[{table}]\nrenamed = {{ package = \"{name}\", path = \"../{name}\" }}"),
+        ),
+        (
+            "rename without spaces",
+            String::new(),
+            format!("[{table}]\nrenamed={{package=\"{name}\",path=\"../{name}\"}}"),
+        ),
+        (
+            "rename in the root manifest",
+            format!("renamed = {{ package = \"{name}\", path = \"crates/{name}\" }}"),
+            format!("[{table}]\nrenamed.workspace = true"),
+        ),
+    ];
+    // Cargo refuses an optional dev-dependency.
+    if table != "dev-dependencies" {
+        forms.push((
+            "optional",
+            String::new(),
+            format!(
+                "[{table}]\n{name} = {{ path = \"../{name}\", optional = true }}\n\n\
+                 [features]\nextra = [\"dep:{name}\"]"
+            ),
+        ));
+    }
+    forms
+}
+
+/// The full product of form, table and name, each beside an allowed
+/// dependency, so there is nothing left to draw at random.
+#[test]
+fn a_forbidden_dependency_is_found_in_every_manifest_form() {
+    let tables = [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "target.'cfg(unix)'.dependencies",
+        "target.'cfg(windows)'.dependencies",
+    ];
+    let guards = [
+        ("petri-net", NO_HOLON_CRATE, ["holon-api", "workspace-hack"]),
+        (
+            "holon-frontend",
+            NO_LORO_CRATE,
+            ["holon-loro", "holon-loro-wiring"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (package, prefixes, names) in guards {
+        for name in names {
+            for table in tables {
+                for (form, shared, text) in dependency_forms(table, name) {
+                    let case = format!("{package}: `{name}` in [{table}] as {form}");
+                    println!("case {case}");
+                    let text = format!("[dependencies.plain]\npath = \"../plain\"\n\n{text}");
+                    let manifest = manifest_rig(package, &shared, &text);
+                    let found = forbidden_dependencies(&manifest, package, prefixes);
+                    remove_manifest_rig(&manifest);
+                    if found != [name] {
+                        println!("RED  {case}: found {found:?}");
+                        wrong.push(case);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} manifest forms got a wrong verdict:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Two rigs that exist at the same time, each with its own forbidden crate:
+/// every ordered pair, so there is nothing left to draw at random.
+fn rig_pairs() -> Vec<[&'static str; 2]> {
+    let names = ["holon-api", "holon-loro", "workspace-hack"];
+    names
+        .iter()
+        .flat_map(|&a| names.map(|b| [a, b]))
+        .filter(|[a, b]| a != b)
+        .collect()
+}
+
+/// `cargo test` runs the tests of this file as threads of one process.
+#[test]
+fn two_rigs_of_one_process_do_not_share_a_folder() {
+    let mut wrong = Vec::new();
+    for pair in rig_pairs() {
+        println!("case {pair:?}");
+        let manifests = pair.map(|name| {
+            let text = format!("[dependencies]\n{name} = {{ path = \"../{name}\" }}");
+            manifest_rig("petri-net", "", &text)
+        });
+        let found =
+            [0, 1].map(|i| forbidden_dependencies(&manifests[i], "petri-net", NO_HOLON_CRATE));
+        for manifest in manifests.iter().filter(|m| m.exists()) {
+            remove_manifest_rig(manifest);
+        }
+        if found != pair.map(|name| vec![name.to_owned()]) {
+            println!("RED  {pair:?}: found {found:?}");
+            wrong.push(pair);
+        }
+    }
+    assert!(wrong.is_empty(), "rigs that changed each other: {wrong:?}");
+}
+
+fn panic_text<T>(run: impl FnOnce() -> T) -> Option<String> {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).err()?;
+    Some(
+        panic
+            .downcast::<String>()
+            .map_or_else(|_| "a panic without a formatted text".into(), |text| *text),
+    )
+}
+
+/// The near misses of the forms above, and the inputs that have no verdict.
+#[test]
+fn a_dependency_guard_judges_the_crate_and_not_the_text() {
+    let mut wrong = Vec::new();
+    let mut judge = |case: &str, package: &str, prefixes: &[&str], text: &str, want: &[&str]| {
+        println!("case {case}");
+        let manifest = manifest_rig(package, "", text);
+        let mut found = forbidden_dependencies(&manifest, package, prefixes);
+        remove_manifest_rig(&manifest);
+        found.sort();
+        if found != want {
+            println!("RED  {case}: found {found:?}");
+            wrong.push(format!("{case}: found {found:?}, want {want:?}"));
+        }
+    };
+    judge(
+        "an allowed Holon crate",
+        "holon-frontend",
+        NO_LORO_CRATE,
+        "[dependencies]\nholon-org-format = { path = \"../holon-org-format\" }",
+        &[],
+    );
+    judge(
+        "a Holon key that renames a foreign crate",
+        "petri-net",
+        NO_HOLON_CRATE,
+        "[dependencies]\nholon-x = { package = \"serde\", version = \"1\" }",
+        &[],
+    );
+    judge(
+        "the name in a comment and in the description",
+        "petri-net",
+        NO_HOLON_CRATE,
+        "description = \"\"\"\nholon-api = 1\n\"\"\"\n# holon-api = { path = \"../holon-api\" }",
+        &[],
+    );
+    judge("no dependencies", "petri-net", NO_HOLON_CRATE, "", &[]);
+    judge(
+        "two forbidden crates",
+        "petri-net",
+        NO_HOLON_CRATE,
+        "[dependencies]\nholon-api = { path = \"../holon-api\" }\n\
+         [dev-dependencies]\nworkspace-hack = { path = \"../workspace-hack\" }",
+        &["holon-api", "workspace-hack"],
+    );
+
+    let failures = [
+        (
+            "a package that does not exist",
+            "",
+            "petri-nut",
+            "petri-nut",
+        ),
+        (
+            "a manifest that does not parse",
+            "[dependencies",
+            "petri-net",
+            "crates/petri-net/Cargo.toml",
+        ),
+    ];
+    for (case, text, asked, named) in failures {
+        println!("case {case}");
+        let manifest = manifest_rig("petri-net", "", text);
+        let panic = panic_text(|| forbidden_dependencies(&manifest, asked, NO_HOLON_CRATE));
+        remove_manifest_rig(&manifest);
+        if !panic.as_ref().is_some_and(|text| text.contains(named)) {
+            println!("RED  {case}: panic {panic:?}");
+            wrong.push(format!(
+                "{case}: panic {panic:?}, want one that names {named}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong verdicts:\n{}", wrong.join("\n"));
 }
 
 const LATENCY_TARGET_MARKER: &str = r#"target: "holon_latency""#;
@@ -1135,7 +1416,7 @@ fn every_spelling_of_the_compile_time_manifest_dir_is_flagged() {
 #[test]
 fn a_reused_binary_scans_the_tree_it_runs_in() {
     let root = repo_root();
-    let tree = std::env::temp_dir().join(format!("archtest-other-tree-{}", std::process::id()));
+    let tree = own_temp_path("archtest-other-tree");
     let crates = tree.join("crates");
     std::fs::create_dir_all(&crates).expect("create the other tree");
     for entry in std::fs::read_dir(root.join("crates")).expect("readable crates dir") {
