@@ -635,6 +635,49 @@ impl Model {
             .chain(self.occs.iter().filter(|(_, o)| o.held.is_some()))
     }
 
+    /// Everything a step can change, for a comparison with a copy.
+    pub fn snapshot(&self) -> String {
+        let slots: Vec<_> = self
+            .slot_keys()
+            .map(|(p, s)| {
+                let slot = self.slot(&p, &s);
+                ((p, s), slot)
+            })
+            .collect();
+        format!(
+            "{:?}",
+            (
+                slots,
+                self.running(),
+                self.retry_pending(),
+                self.unknown_places(),
+                self.unknown(),
+                self.marks(),
+                self.occurrences(),
+                self.in_flight(),
+                &self.conditions,
+                self.held(),
+            )
+        )
+    }
+
+    /// The model's own timers: the kind and due time of each.
+    pub fn timer_dues(&self) -> Vec<(&'static str, Duration)> {
+        let abandon = self.in_flight.values().filter_map(|l| {
+            let d = self.transition(&self.occs[&l.occ].transition).abandon?;
+            Some(("abandon", l.started + d))
+        });
+        let runs = self.runs.iter().flat_map(|(k, run)| {
+            let run_timer = self
+                .transition(&k.0)
+                .run_timer
+                .map(|d| ("run timer", run.started + d));
+            let retry = run.retry_due.map(|due| ("retry pause", due));
+            run_timer.into_iter().chain(retry)
+        });
+        abandon.chain(runs).collect()
+    }
+
     /// `<T>.RetryPending`: the due time of each pending retry backoff.
     pub fn retry_pending(&self) -> BTreeMap<Key, Duration> {
         self.runs

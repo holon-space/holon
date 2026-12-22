@@ -1805,6 +1805,14 @@ proptest! {
         prop_assert!(names_error(&r, "TimerOutOfRange"), "timer kind {kind} of {timer:?}: {r:?}");
     }
 
+    /// A zero timer does not load: it would be due again at once after each
+    /// step (#1462).
+    #[test]
+    fn a_zero_timer_does_not_load(kind in 0usize..3) {
+        let r = no_panic("load", || Executor::new(timed_net(kind, Duration::ZERO)).map(|_| ()))?;
+        prop_assert!(names_error(&r, "ZeroTimer"), "timer kind {kind}: {r:?}");
+    }
+
     /// Exclusion: a timer of up to i64::MAX ns loads.
     #[test]
     fn a_timer_within_the_i64_nanosecond_range_loads(kind in 0usize..3, back in prop_oneof![Just(0u64), 0..I64_NS]) {

@@ -101,6 +101,16 @@ impl Probes {
         Self { probes }
     }
 
+    /// The earliest `next` of a probe that does not run now; `None` when
+    /// every probe runs or there is none. The end of a run is an input.
+    pub fn next_due(&self) -> Option<Duration> {
+        self.probes
+            .values()
+            .filter(|s| !s.running)
+            .map(|s| s.next)
+            .min()
+    }
+
     /// The probes to start at `now`, with their commands. Each is running
     /// until its [`Probes::settle`].
     pub fn due(&mut self, now: Duration) -> Vec<(String, CommandSpec)> {

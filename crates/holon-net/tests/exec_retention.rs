@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use exec_support::AtDue;
 use exec_support::Driver;
 use exec_support::Spec;
 use exec_support::Transition;
@@ -189,6 +190,8 @@ enum Op {
     FailJob(u32),
     /// Completes the nth attempt in flight while no call quiesces.
     Spin(usize),
+    /// Steps around the executor's `next_due` (#1462).
+    StepAtDue(AtDue),
     Old(Old),
 }
 
@@ -215,17 +218,24 @@ fn op() -> impl Strategy<Value = Op> {
         n().prop_map(Old::Complete),
     ];
     prop_oneof![
-        20 => (0..INPUTS.len()).prop_map(Op::Write),
-        12 => (1..=ABANDON + 1).prop_map(Op::Tick),
-        12 => (n(), res.clone()).prop_map(|(n, res)| Op::Complete(n, res)),
-        12 => (n(), res).prop_map(|(n, res)| Op::Result(n, res)),
-        12 => (n(), how).prop_map(|(n, how)| Op::Resolve(n, how)),
-        6 => Just(Op::Send),
-        6 => any::<bool>().prop_map(|stale| Op::Answer { stale }),
-        3 => n().prop_map(Op::Undo),
-        1 => (50..=JOB_TRIES).prop_map(Op::FailJob),
-        1 => n().prop_map(Op::Spin),
-        16 => old.prop_map(Op::Old),
+        80 => (0..INPUTS.len()).prop_map(Op::Write),
+        48 => (1..=ABANDON + 1).prop_map(Op::Tick),
+        48 => (n(), res.clone()).prop_map(|(n, res)| Op::Complete(n, res)),
+        48 => (n(), res).prop_map(|(n, res)| Op::Result(n, res)),
+        48 => (n(), how).prop_map(|(n, how)| Op::Resolve(n, how)),
+        24 => Just(Op::Send),
+        24 => any::<bool>().prop_map(|stale| Op::Answer { stale }),
+        12 => n().prop_map(Op::Undo),
+        4 => (50..=JOB_TRIES).prop_map(Op::FailJob),
+        // Each spin runs MAX_ROUNDS firings three times: drawn rarely.
+        2 => n().prop_map(Op::Spin),
+        24 => prop_oneof![
+            Just(AtDue::Exact),
+            Just(AtDue::Before),
+            (1u64..3_000_000_000).prop_map(|n| AtDue::After(Duration::from_nanos(n))),
+        ]
+        .prop_map(Op::StepAtDue),
+        64 => old.prop_map(Op::Old),
     ]
 }
 
@@ -253,6 +263,9 @@ const UNDO_DROPPED: &str = "undo of a dropped minted id";
 const COMPLETE_CLOSED: &str = "complete of a closed occurrence";
 const HANDED_AFTER_NO_QUIESCENCE: &str =
     "an outcome settled by a call without quiescence, handed out by the next";
+const WAIT_CORRECTED: &str =
+    "a wait on a parked take, ended by a call without quiescence, gone after the next";
+const DRAWN_OUT_OF_ROUNDS: &str = "a drawn case with a call that ran out of rounds";
 
 const REQUIRED: &[&str] = &[
     LATE_AFTER_SETTLE,
@@ -278,6 +291,8 @@ const REQUIRED: &[&str] = &[
     UNDO_DROPPED,
     COMPLETE_CLOSED,
     HANDED_AFTER_NO_QUIESCENCE,
+    WAIT_CORRECTED,
+    DRAWN_OUT_OF_ROUNDS,
 ];
 
 fn terminal(s: &Option<Settled>) -> bool {
@@ -297,6 +312,7 @@ struct Run<'a> {
     answers: Vec<OccurrenceId>,
     /// The outcomes the tally has seen.
     seen: BTreeSet<OccurrenceId>,
+    ran_out: bool,
 }
 
 impl<'a> Run<'a> {
@@ -308,6 +324,7 @@ impl<'a> Run<'a> {
             resolved: BTreeMap::new(),
             answers: Vec::new(),
             seen: BTreeSet::new(),
+            ran_out: false,
         }
     }
 
@@ -465,7 +482,8 @@ impl<'a> Run<'a> {
     }
 
     /// A call settles a minted occurrence and does not quiesce: the outcome
-    /// waits, and the next call that quiesces hands it out.
+    /// waits, and the next call, which must quiesce, hands it out. That call
+    /// also corrects the conditions; [`Driver`] checks them after it.
     fn spin(&mut self, n: usize) {
         let running: Vec<_> = self
             .d
@@ -487,8 +505,13 @@ impl<'a> Run<'a> {
             spins,
             "Loop spins"
         );
+        self.ran_out = true;
         let waiting = self.d.exec().outcome(&occurrence).is_err();
+        let wait_ended = !self.d.wait_condition_faults().is_empty();
         self.gate(false).expect("the net quiesces");
+        if wait_ended {
+            self.tally.bump(WAIT_CORRECTED);
+        }
         if waiting {
             assert!(
                 self.d
@@ -627,6 +650,9 @@ impl<'a> Run<'a> {
             }
             Op::FailJob(tries) => self.fail_job(tries),
             Op::Spin(n) => self.spin(n),
+            Op::StepAtDue(at) => {
+                let _ = self.d.step_at_due(at);
+            }
             Op::Old(old) => self.old(old),
         }
         self.count_state();
@@ -678,12 +704,15 @@ fn minted_number(o: &OccurrenceId) -> Option<u64> {
     }
 }
 
-fn run(ops: &[Op], tally: &Tally) {
+/// Returns whether a call ran out of rounds.
+fn run(ops: &[Op], tally: &Tally) -> bool {
     let mut run = Run::new(tally);
     for op in ops {
         run.apply(*op);
     }
+    let ran_out = run.ran_out;
     run.finish();
+    ran_out
 }
 
 /// `Push` is abandoned and parked; its attempt is request 0.
@@ -708,6 +737,17 @@ fn examples() -> Vec<Vec<Op>> {
         parked(&[Op::Resolve(0, How::Drop)]),
         // `Take` settles while `Loop` spins.
         vec![Op::Write(K), Op::Spin(0)],
+        // `Read` waits on the parked `Take`, a write moves its `KIn`, and it
+        // settles while `Loop` spins.
+        vec![
+            Op::Write(K),
+            Op::Complete(0, Res::Unknown),
+            Op::Complete(0, Res::Unknown),
+            Op::Complete(0, Res::Unknown),
+            Op::Write(R),
+            Op::Write(K),
+            Op::Spin(0),
+        ],
         // The same with a caller id: the entry stays, its attempts go.
         vec![
             Op::Write(M),
@@ -732,7 +772,9 @@ fn retention() {
         ..ProptestConfig::default()
     })
     .run(&prop::collection::vec(op(), 1..60), |ops| {
-        run(&ops, &tally);
+        if run(&ops, &tally) {
+            tally.bump(DRAWN_OUT_OF_ROUNDS);
+        }
         Ok(())
     })
     .unwrap_or_else(|e| panic!("{e}"));

@@ -292,6 +292,8 @@ fn load_error() -> BoxedStrategy<LoadError> {
         vec(place(), 1..4).prop_map(LoadError::DerivedCycle),
         (n(), duration())
             .prop_map(|(transition, timer)| LoadError::TimerOutOfRange { transition, timer }),
+        (n(), select(vec!["backoff", "run timer", "abandon timer"]))
+            .prop_map(|(transition, timer)| LoadError::ZeroTimer { transition, timer }),
     ]
     .boxed()
 }
@@ -328,6 +330,7 @@ fn load_values(e: &LoadError) -> Vec<String> {
             transition,
             timer: _,
         } => vec![transition.clone()],
+        LoadError::ZeroTimer { transition, timer } => vec![transition.clone(), timer.to_string()],
     }
 }
 
