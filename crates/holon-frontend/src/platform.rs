@@ -298,13 +298,20 @@ impl BootReport {
     /// The background steps that have not ended yet. Read live: a step leaves
     /// this list when it ends, after the report was built.
     pub fn in_background(&self) -> Vec<BootStep> {
-        lock(&self.state).in_background.clone()
+        lock(&self.state).in_background()
     }
 
     /// The steps that ran and failed, with why. Read live, like
     /// [`Self::in_background`].
     pub fn failed(&self) -> Vec<(BootStep, String)> {
-        lock(&self.state).failed.clone()
+        lock(&self.state)
+            .steps
+            .iter()
+            .filter_map(|(step, result)| match result {
+                StepResult::Failed(why) => Some((*step, why.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Ticks each time a background step ends, so a view of
@@ -320,24 +327,54 @@ impl BootReport {
 /// registration-phase steps and then hand the same ledger to the
 /// `FrontendSession` factory closure, which records the remaining steps and
 /// calls [`Self::finish`].
+///
+/// A step has one result. Recording it as performed, or as absent, again
+/// changes nothing; every other second call for a step panics.
 #[derive(Clone)]
 pub struct BootDisclosure {
     capabilities: PlatformCapabilities,
     state: Arc<Mutex<State>>,
 }
 
+#[derive(Clone, Debug)]
+enum StepResult {
+    Performed,
+    AbsentByConfig(&'static str),
+    InBackground,
+    Failed(String),
+}
+
+impl std::fmt::Display for StepResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Performed => f.write_str("performed"),
+            Self::AbsentByConfig(why) => write!(f, "absent by config ({why})"),
+            Self::InBackground => f.write_str("in background"),
+            Self::Failed(why) => write!(f, "failed ({why})"),
+        }
+    }
+}
+
 struct State {
-    performed: Vec<BootStep>,
-    config_absent: Vec<(BootStep, &'static str)>,
-    in_background: Vec<BootStep>,
-    failed: Vec<(BootStep, String)>,
+    /// At most one entry per step, in the order the results came in.
+    steps: Vec<(BootStep, StepResult)>,
     ended: Mutable<u64>,
 }
 
 impl State {
-    fn end_background(&mut self, step: BootStep) {
-        self.in_background.retain(|s| *s != step);
-        self.ended.replace_with(|n| *n + 1);
+    fn result(&self, step: BootStep) -> Option<&StepResult> {
+        self.steps
+            .iter()
+            .find(|(s, _)| *s == step)
+            .map(|(_, result)| result)
+    }
+
+    fn in_background(&self) -> Vec<BootStep> {
+        self.steps
+            .iter()
+            .filter(|(_, result)| matches!(result, StepResult::InBackground))
+            .map(|(step, _)| *step)
+            .collect()
     }
 }
 
@@ -352,10 +389,7 @@ impl BootDisclosure {
         Self {
             capabilities,
             state: Arc::new(Mutex::new(State {
-                performed: Vec::new(),
-                config_absent: Vec::new(),
-                in_background: Vec::new(),
-                failed: Vec::new(),
+                steps: Vec::new(),
                 ended: Mutable::new(0),
             })),
         }
@@ -365,29 +399,41 @@ impl BootDisclosure {
         self.capabilities
     }
 
+    fn record(&self, step: BootStep, new: StepResult) {
+        let mut state = self.lock();
+        let Some(recorded) = state.result(step).cloned() else {
+            state.steps.push((step, new));
+            return;
+        };
+        // A panic under the lock poisons it, and the drop of a live
+        // `BackgroundStep` would then abort the process.
+        drop(state);
+        match (&recorded, &new) {
+            (StepResult::Performed, StepResult::Performed)
+            | (StepResult::AbsentByConfig(_), StepResult::AbsentByConfig(_)) => {}
+            _ => panic!("boot step `{step}` is recorded as {recorded}, not also as {new}"),
+        }
+    }
+
     /// Record that `step` ran. Call it at the step's site, so deleting the step
     /// deletes its mark and the disclosure goes loud on the next boot.
     pub fn performed(&self, step: BootStep) {
-        let mut state = self.lock();
-        if !state.performed.contains(&step) {
-            state.performed.push(step);
-        }
+        self.record(step, StepResult::Performed);
     }
 
     /// Record that `step` was skipped because this session is not configured
     /// for it — no vault root, no integrations directory. Keeps an expected
     /// absence out of the drift set without making it invisible.
     pub fn absent_by_config(&self, step: BootStep, reason: &'static str) {
-        let mut state = self.lock();
-        if !state.config_absent.iter().any(|(s, _)| *s == step) {
-            state.config_absent.push((step, reason));
-        }
+        self.record(step, StepResult::AbsentByConfig(reason));
     }
 
     /// Record that `step` ran and failed: the boot goes on without what the
     /// step provides, and the report names the step with `why`.
     pub fn failed(&self, step: BootStep, why: impl std::fmt::Display) {
-        record_failure(&mut self.lock(), step, why.to_string());
+        let why = why.to_string();
+        self.record(step, StepResult::Failed(why.clone()));
+        log_failure(step, &why);
     }
 
     /// Record that `step` runs in a task that may outlive the boot. The step
@@ -395,12 +441,7 @@ impl BootDisclosure {
     /// returned handle; a failure, or a task that ends without reporting,
     /// records it as failed.
     pub fn in_background(&self, step: BootStep) -> BackgroundStep {
-        let mut state = self.lock();
-        assert!(
-            !state.performed.contains(&step) && !state.in_background.contains(&step),
-            "boot step `{step}` recorded twice"
-        );
-        state.in_background.push(step);
+        self.record(step, StepResult::InBackground);
         BackgroundStep {
             state: self.state.clone(),
             step,
@@ -416,14 +457,10 @@ impl BootDisclosure {
         let state = self.lock();
         let skipped: Vec<SkippedStep> = BootStep::ALL
             .into_iter()
-            .filter(|step| {
-                !state.performed.contains(step)
-                    && !state.in_background.contains(step)
-                    && !state.failed.iter().any(|(s, _)| s == step)
-            })
-            .map(|step| {
-                let reason = match state.config_absent.iter().find(|(s, _)| *s == step) {
-                    Some((_, why)) => SkipReason::ConfigAbsent(why),
+            .filter_map(|step| {
+                let reason = match state.result(step) {
+                    Some(StepResult::AbsentByConfig(why)) => SkipReason::ConfigAbsent(why),
+                    Some(_) => return None,
                     None => match step.requires() {
                         Some(capability) if !self.capabilities.has(capability) => {
                             SkipReason::MissingCapability(capability)
@@ -431,7 +468,7 @@ impl BootDisclosure {
                         _ => SkipReason::NoPlatformReason,
                     },
                 };
-                SkippedStep { step, reason }
+                Some(SkippedStep { step, reason })
             })
             .collect();
         for skip in &skipped {
@@ -455,7 +492,7 @@ impl BootDisclosure {
                 ),
             }
         }
-        for step in &state.in_background {
+        for step in state.in_background() {
             tracing::info!(
                 "boot [component=platform-capabilities]: step `{step}` still runs in the \
                  background; its outcome is recorded when it ends"
@@ -483,9 +520,7 @@ pub struct BackgroundStep {
 
 impl BackgroundStep {
     pub fn performed(self) {
-        let mut state = lock(&self.state);
-        state.performed.push(self.step);
-        state.end_background(self.step);
+        self.end(StepResult::Performed);
     }
 
     pub fn failed(self, why: impl Into<String>) {
@@ -493,22 +528,26 @@ impl BackgroundStep {
     }
 
     fn fail(&self, why: String) {
-        let mut state = lock(&self.state);
-        if !state.in_background.contains(&self.step) {
-            return;
+        if self.end(StepResult::Failed(why.clone())) {
+            log_failure(self.step, &why);
         }
-        record_failure(&mut state, self.step, why);
-        state.end_background(self.step);
+    }
+
+    /// Whether this call ended the step: the drop after an outcome does not.
+    fn end(&self, result: StepResult) -> bool {
+        let mut state = lock(&self.state);
+        if !matches!(state.result(self.step), Some(StepResult::InBackground)) {
+            return false;
+        }
+        state.steps.retain(|(step, _)| *step != self.step);
+        state.steps.push((self.step, result));
+        state.ended.replace_with(|n| *n + 1);
+        true
     }
 }
 
-fn record_failure(state: &mut State, step: BootStep, why: String) {
-    assert!(
-        !state.performed.contains(&step) && !state.failed.iter().any(|(s, _)| *s == step),
-        "boot step `{step}` recorded twice"
-    );
+fn log_failure(step: BootStep, why: &str) {
     tracing::error!("boot [component=platform-capabilities]: step `{step}` FAILED: {why}");
-    state.failed.push((step, why));
 }
 
 impl Drop for BackgroundStep {
