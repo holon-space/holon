@@ -171,7 +171,7 @@ jobs:
         run: |
           echo "::notice title=Integration tests skipped::CI runs only --lib --bins in this job, with cargo nextest (one process per test). Integration tests (tests/*.rs) and doctests are NOT run here; clippy --all-targets only type-checks the tests. Other CI jobs run a few named suites (see gated-suites and devex-gates.yml). The steward landing gate runs the integration suites of the crates a landing touches plus their reverse deps. A nightly full-workspace run of all integration suites will post its result on #56 (starts soon, not yet running)."
           echo "NOTICE: this job runs only --lib --bins with cargo nextest (one process per test); integration tests and doctests are NOT run here; see the landing gate and the nightly run (#56)."
-          cargo nextest run --workspace --exclude rust_lib_holon --lib --bins
+          cargo nextest run --workspace --exclude rust_lib_holon --lib --bins --no-tests=fail
 
       - name: Install just
         uses: taiki-e/install-action@v2
