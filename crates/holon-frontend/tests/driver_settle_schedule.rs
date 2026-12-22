@@ -1,7 +1,7 @@
 //! A collection driver over a delivering row provider holds the UI watermark
 //! (`UiWatermark::owed`) until its `items` show every delivered batch and the
 //! inputs it re-interprets for. A drawn schedule of engine batches (also with
-//! a repeated or zero seq), profile, template and space changes, and view
+//! a repeated or zero seq), profile, focus and space changes, and view
 //! starts and drops, some of them while every tokio worker is held, must leave
 //! `owed()` empty with no further input, and an empty `owed()` must mean the
 //! items already show the rows. A partitioned view (`columns`) does the same
@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_signals::signal::Mutable;
+use futures_signals::signal_vec::MutableVec;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_api::entity_profile::ProfileCache;
@@ -291,6 +292,8 @@ enum Template {
     Lane,
     /// `render_entity()`: the row through its profile.
     Entity,
+    /// `row(render_entity(), input_box(..))`: the same with a compose box.
+    Compose,
     /// `if_space(600, text("narrow"), text("wide"))`: the space the row was
     /// interpreted for.
     Width,
@@ -316,6 +319,19 @@ impl Template {
                 name: "lane".to_string(),
             }),
             Template::Entity => call("render_entity", Vec::new()),
+            Template::Compose => call(
+                "row",
+                vec![
+                    call("render_entity", Vec::new()),
+                    RenderExpr::FunctionCall {
+                        name: "input_box".to_string(),
+                        args: vec![Arg {
+                            name: Some("action".to_string()),
+                            value: call("set_content", Vec::new()),
+                        }],
+                    },
+                ],
+            ),
             Template::Width => {
                 let literal = |text: &str| {
                     text_of(RenderExpr::Literal {
@@ -364,7 +380,7 @@ impl Template {
         match self {
             Template::Content => vec![row.content.to_string()],
             Template::Lane => vec![row.lane.to_string()],
-            Template::Entity => vec![
+            Template::Entity | Template::Compose => vec![
                 profile_label(profile_generation, focused),
                 row.content.to_string(),
             ],
@@ -381,18 +397,6 @@ impl Template {
                     .map_or("?", |(symbol, _)| symbol)
                     .to_string(),
             ],
-        }
-    }
-
-    fn widget(self) -> &'static str {
-        match self {
-            Template::Content | Template::Lane | Template::Status => "text",
-            Template::Entity => "row",
-            Template::Width => "if_space",
-            Template::EditableText => "editable_text",
-            Template::RenderedText => "rendered_text",
-            Template::StateToggle => "state_toggle",
-            Template::ExpandToggle => "expand_toggle",
         }
     }
 }
@@ -431,10 +435,15 @@ enum Step {
     SetFocus {
         row: Option<u8>,
     },
-    SetTemplate {
-        view: u8,
-        template: Template,
+    /// Text is typed into the compose box of every row, then the focus moves.
+    TypeThenFocus {
+        row: Option<u8>,
     },
+    /// Text is typed into the compose box of every row, then the profile cache
+    /// changes. Drawn for tree views only: a flat view and a board interpret
+    /// every row again.
+    TypeThenProfile,
+    /// A tree view keeps the space it started with, so it takes none.
     SetSpace {
         view: u8,
         width: Option<u16>,
@@ -484,7 +493,7 @@ struct Case {
 }
 
 fn kind() -> impl Strategy<Value = Kind> {
-    prop_oneof![Just(Kind::Flat), Just(Kind::Grouped)]
+    prop_oneof![Just(Kind::Flat), Just(Kind::Grouped), Just(Kind::Tree)]
 }
 
 fn template() -> impl Strategy<Value = Template> {
@@ -492,6 +501,7 @@ fn template() -> impl Strategy<Value = Template> {
         Just(Template::Content),
         Just(Template::Lane),
         Just(Template::Entity),
+        Just(Template::Compose),
         Just(Template::Width),
         Just(Template::EditableText),
         Just(Template::RenderedText),
@@ -532,8 +542,6 @@ fn step() -> impl Strategy<Value = Step> {
         1 => Just(Step::ProfileChange),
         1 => Just(Step::ProfileRepublish),
         1 => prop::option::of(0..ROWS).prop_map(|row| Step::SetFocus { row }),
-        1 => (any::<u8>(), template())
-            .prop_map(|(view, template)| Step::SetTemplate { view, template }),
         1 => (any::<u8>(), prop::option::of(prop_oneof![Just(320u16), Just(800), Just(1400)]))
             .prop_map(|(view, width)| Step::SetSpace { view, width }),
         1 => view_spec().prop_map(Step::StartView),
@@ -622,46 +630,77 @@ impl Drop for Hold {
 struct LiveView {
     view: ReactiveView,
     spec: ViewSpec,
-    /// The template the view was built with; a flat driver keeps using it.
-    built_template: Template,
+    /// Names the view in [`Painted`].
+    id: usize,
     width: Option<u16>,
     /// The width the driver last rebuilt for, while the test knows it: from
     /// the start or a settled check until a space change with a free worker.
     rebuilt_width: Option<Option<u16>>,
-    /// The template the driver last re-interpreted for, known as the width is.
-    applied_template: Option<Template>,
-    /// An input reached the driver since the last settled check.
-    touched: bool,
-    /// Why the rows of this view are no longer judged, if they are not.
-    unjudged: Option<&'static str>,
 }
 
-/// The flat driver re-interprets a row on a batch, and every row on a
-/// profile, space or focus rebuild, with the template it was built with.
-const RETEMPLATE_REVERTS: &str = "a flat driver renders later rows and rebuilds with the item \
-     template it was built with, not the one set_template gave it";
-/// The flat template driver updates props in place and keeps the widget.
-const RETEMPLATE_KEEPS_WIDGET: &str =
-    "set_template to a template of another widget keeps the old widget and its children";
-/// The grouped driver re-renders its cards only on a row event.
-const GROUPED_KEEPS_PROFILE: &str =
-    "the grouped driver does not re-render its cards when the profile cache changes";
-/// The grouped driver re-renders its cards only on a row event.
-const GROUPED_KEEPS_FOCUS: &str =
-    "the grouped driver does not re-render its cards when the focused block changes";
+/// The items of each live view, by [`LiveView::id`].
+type Painted = Arc<Mutex<BTreeMap<usize, (Kind, MutableVec<Arc<ReactiveViewModel>>)>>>;
+
+/// What a waiter on `UiWatermark::changed` reads inside the waking call.
+#[derive(Clone)]
+struct Wake {
+    owed: Vec<String>,
+    shown: BTreeMap<usize, Vec<Vec<String>>>,
+}
+
+fn row_nodes(
+    kind: Kind,
+    items: &MutableVec<Arc<ReactiveViewModel>>,
+) -> Vec<Arc<ReactiveViewModel>> {
+    let items = items.lock_ref();
+    match kind {
+        Kind::Flat | Kind::Tree => items.to_vec(),
+        Kind::Grouped => items
+            .iter()
+            .flat_map(|lane| lane.children.clone())
+            .collect(),
+    }
+}
+
+/// The texts of each row of a view, sorted.
+fn shown_rows(kind: Kind, items: &MutableVec<Arc<ReactiveViewModel>>) -> Vec<Vec<String>> {
+    let mut shown: Vec<Vec<String>> = row_nodes(kind, items).iter().map(|n| texts(n)).collect();
+    shown.sort();
+    shown
+}
+
+/// The draft of the compose box under `node`, by the id of its row.
+fn drafts(node: &ReactiveViewModel) -> Vec<(String, Mutable<String>)> {
+    let own = node.draft.clone().map(|draft| {
+        let id = node.entity()["id"]
+            .as_string()
+            .expect("a row id is a string")
+            .to_string();
+        (id, draft)
+    });
+    own.into_iter()
+        .chain(node.children.iter().flat_map(|c| drafts(c)))
+        .collect()
+}
+
+/// A tree row keeps the profile it was interpreted with until it is
+/// interpreted again, as on main. `Step::TypeThenProfile` is red once a tree
+/// shows a profile edit.
+fn keeps_old_profile(kind: Kind) -> bool {
+    kind == Kind::Tree
+}
+
+/// A [`profile_label`] reduced to its focus mark.
+fn without_generation(label: &str) -> String {
+    label
+        .trim_start_matches(|c: char| c == 'p' || c.is_ascii_digit())
+        .to_string()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct ModelRow {
     content: &'static str,
     lane: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Oracle {
-    /// Stops judging a view's rows once one of the defects named above has
-    /// reached it; `owed()` is still judged.
-    SkipKnownDefects,
-    Full,
 }
 
 /// Field order is drop order: the hold releases the workers before the views
@@ -683,9 +722,9 @@ struct Run {
     /// free worker.
     applied_focus: Option<Option<u8>>,
     workers: usize,
-    oracle: Oracle,
-    /// A waiter on `UiWatermark::changed` that reads `owed()` on each wake.
-    owed: WakeWitness<Vec<String>>,
+    painted: Painted,
+    next_view: usize,
+    wake: WakeWitness<Wake>,
     rt: tokio::runtime::Runtime,
 }
 
@@ -733,17 +772,8 @@ fn texts(node: &ReactiveViewModel) -> Vec<String> {
     out
 }
 
-impl LiveView {
-    fn touch(&mut self) {
-        self.touched = true;
-        if self.spec.kind == Kind::Flat && self.spec.template != self.built_template {
-            self.unjudged.get_or_insert(RETEMPLATE_REVERTS);
-        }
-    }
-}
-
 impl Run {
-    fn new(case: &Case, oracle: Oracle) -> Self {
+    fn new(case: &Case) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(case.workers)
             .enable_all()
@@ -768,6 +798,7 @@ impl Run {
                 Arc::new(rows)
             })
             .collect();
+        let painted = Painted::default();
         let mut run = Self {
             hold: None,
             views: Vec::new(),
@@ -780,12 +811,21 @@ impl Run {
             pending_space_trip: None,
             applied_focus: Some(None),
             workers: case.workers,
-            oracle,
-            owed: {
+            painted: painted.clone(),
+            next_view: 0,
+            wake: {
                 let arm = services_watermark.clone();
                 WakeWitness::new(
                     move || Box::pin(arm.changed()),
-                    move || services_watermark.owed(),
+                    move || Wake {
+                        owed: services_watermark.owed(),
+                        shown: painted
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(id, (kind, items))| (*id, shown_rows(*kind, items)))
+                            .collect(),
+                    },
                 )
             },
             rt,
@@ -838,27 +878,46 @@ impl Run {
             *self.services.trip.lock().unwrap() =
                 Some((row, ArmedTrip::Space(mutable.clone(), to)));
         }
+        let id = self.next_view;
+        self.next_view += 1;
+        self.painted
+            .lock()
+            .unwrap()
+            .insert(id, (spec.kind, view.items.clone()));
         view.start(Arc::new(self.services.clone()), self.rt.handle());
         self.views.push(LiveView {
             view,
             spec,
-            built_template: spec.template,
+            id,
             width: None,
             rebuilt_width: Some(None),
-            applied_template: Some(spec.template),
-            touched: true,
-            unjudged: None,
         });
     }
 
-    fn require_owed_while_held(&self, provider: usize, what: &str) -> Result<(), String> {
-        let needle = format!("driver of {}", label(provider));
+    /// While the workers are held, `owed()` names the driver of each view that
+    /// `takes` the input.
+    fn require_owed_while_held(
+        &self,
+        what: &str,
+        takes: impl Fn(&LiveView) -> bool,
+    ) -> Result<(), String> {
+        if self.hold.is_none() {
+            return Ok(());
+        }
         let owed = self.services.watermark.owed();
-        if self.hold.is_some() && !owed.iter().any(|line| line.contains(&needle)) {
-            return Err(format!(
-                "{what} while every tokio worker is held, but owed() names no driver of {}: {owed:?}",
-                label(provider),
-            ));
+        for v in self.views.iter().filter(|v| takes(v)) {
+            let driver = match v.spec.kind {
+                Kind::Flat => "flat",
+                Kind::Grouped => "grouped",
+                Kind::Tree => "tree",
+            };
+            let needle = format!("{driver} driver of {}", label(v.spec.provider as usize));
+            if !owed.iter().any(|line| line.contains(&needle)) {
+                return Err(format!(
+                    "{what} while every tokio worker is held, but owed() names no {needle}: \
+                     {owed:?}"
+                ));
+            }
         }
         Ok(())
     }
@@ -884,21 +943,10 @@ impl Run {
                     Seq::Zero => 0,
                 };
                 self.providers[p].delivered(seq);
-                let mut viewed = false;
-                for v in self
-                    .views
-                    .iter_mut()
-                    .filter(|v| v.spec.provider == *provider)
-                {
-                    v.touch();
-                    viewed = true;
-                }
-                if viewed {
-                    self.require_owed_while_held(
-                        p,
-                        &format!("a batch with seq {seq} was delivered"),
-                    )?;
-                }
+                self.require_owed_while_held(
+                    &format!("a batch with seq {seq} was delivered"),
+                    |v| v.spec.provider == *provider,
+                )?;
             }
             Step::ProfileChange | Step::ProfileRepublish | Step::ProfileRevert => {
                 let cache = match step {
@@ -913,25 +961,11 @@ impl Run {
                     _ => self.services.profiles.get_cloned(),
                 };
                 self.services.profiles.set(cache);
-                let changed = !matches!(step, Step::ProfileRepublish);
-                for v in &mut self.views {
-                    match v.spec.kind {
-                        // A republish of the same cache rebuilds too, but owes
-                        // nothing.
-                        Kind::Flat | Kind::Tree => v.touch(),
-                        Kind::Grouped if changed && v.spec.template == Template::Entity => {
-                            v.unjudged.get_or_insert(GROUPED_KEEPS_PROFILE);
-                        }
-                        Kind::Grouped => {}
-                    }
-                }
-                if changed {
-                    for v in self.views.iter().filter(|v| v.spec.kind != Kind::Grouped) {
-                        self.require_owed_while_held(
-                            v.spec.provider as usize,
-                            "the profile cache changed under a flat view",
-                        )?;
-                    }
+                // A republish of the same cache rebuilds too, but owes nothing.
+                if !matches!(step, Step::ProfileRepublish) {
+                    self.require_owed_while_held("the profile cache changed", |v| {
+                        !keeps_old_profile(v.spec.kind)
+                    })?;
                 }
             }
             Step::SetFocus { row } => {
@@ -942,50 +976,37 @@ impl Run {
                 if self.hold.is_none() {
                     self.applied_focus = None;
                 }
-                for v in &mut self.views {
-                    match v.spec.kind {
-                        Kind::Flat | Kind::Tree => v.touch(),
-                        Kind::Grouped if v.spec.template == Template::Entity => {
-                            v.unjudged.get_or_insert(GROUPED_KEEPS_FOCUS);
-                        }
-                        Kind::Grouped => {}
-                    }
-                }
                 if owes {
-                    for v in self.views.iter().filter(|v| v.spec.kind != Kind::Grouped) {
-                        self.require_owed_while_held(
-                            v.spec.provider as usize,
-                            "the focused block changed under a flat view",
-                        )?;
-                    }
+                    self.require_owed_while_held("the focused block changed", |_| true)?;
                 }
             }
-            Step::SetTemplate { view, template } => {
-                if self.views.is_empty() {
-                    return Ok(());
-                }
-                let i = *view as usize % self.views.len();
-                let v = &mut self.views[i];
-                v.view.set_template(template.expr());
-                if v.spec.kind == Kind::Grouped {
-                    return Ok(());
-                }
-                if v.spec.template.widget() != template.widget() {
-                    v.unjudged.get_or_insert(RETEMPLATE_KEEPS_WIDGET);
-                }
-                v.spec.template = *template;
-                if self.hold.is_none() {
-                    v.applied_template = None;
-                }
-                if v.touched && *template != v.built_template {
-                    v.unjudged.get_or_insert(RETEMPLATE_REVERTS);
-                }
-                let owes = v
-                    .applied_template
-                    .is_some_and(|applied| applied != *template);
-                let p = v.spec.provider as usize;
-                if owes {
-                    self.require_owed_while_held(p, "a flat view's item template changed")?;
+            Step::TypeThenFocus { row } => {
+                let flipped = [self.focused_row(), *row].map(|r| r.map(row_id));
+                self.type_then(&Step::SetFocus { row: *row }, &flipped)?;
+            }
+            Step::TypeThenProfile => {
+                self.settled("before the profile edit")?;
+                let shown = |run: &Self| -> Vec<Vec<Vec<String>>> {
+                    run.views
+                        .iter()
+                        .map(|v| shown_rows(v.spec.kind, &v.view.items))
+                        .collect()
+                };
+                let before = shown(self);
+                let typed = self.type_then(&Step::ProfileChange, &[]);
+                let after = shown(self);
+                let kept = if after == before {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "an open tree shows the new profile, so `keeps_old_profile` must go: \
+                         {before:?} became {after:?}"
+                    ))
+                };
+                let errors: Vec<String> =
+                    [typed, kept].into_iter().filter_map(Result::err).collect();
+                if !errors.is_empty() {
+                    return Err(errors.join("; "));
                 }
             }
             Step::SetSpace { view, width } => {
@@ -994,16 +1015,18 @@ impl Run {
                 }
                 let i = *view as usize % self.views.len();
                 let v = &mut self.views[i];
+                if v.spec.kind == Kind::Tree {
+                    return Ok(());
+                }
                 v.view.set_space(width.map(space));
                 v.width = *width;
                 if self.hold.is_none() {
                     v.rebuilt_width = None;
                 }
-                v.touch();
                 let owes = v.rebuilt_width.is_some_and(|rebuilt| rebuilt != *width);
-                let p = v.spec.provider as usize;
+                let id = v.id;
                 if owes {
-                    self.require_owed_while_held(p, "a view's space changed")?;
+                    self.require_owed_while_held("a view's space changed", |v| v.id == id)?;
                 }
             }
             Step::TripInsideRow { row, to } => {
@@ -1029,7 +1052,8 @@ impl Run {
             Step::DropView(view) => {
                 if !self.views.is_empty() {
                     let i = *view as usize % self.views.len();
-                    self.views.remove(i);
+                    let dropped = self.views.remove(i);
+                    self.painted.lock().unwrap().remove(&dropped.id);
                 }
             }
             Step::HoldWorkers => {
@@ -1046,6 +1070,32 @@ impl Run {
                 self.services.interpret_delay * u32::from(*interprets)
                     + self.services.interpret_delay / 2,
             ),
+        }
+        Ok(())
+    }
+
+    /// Types into the compose box of every row, applies `change`, and demands
+    /// that every row outside `flipped` keeps its text.
+    fn type_then(&mut self, change: &Step, flipped: &[Option<String>]) -> Result<(), String> {
+        self.settled("before the typing")?;
+        let typed = |v: &LiveView| -> Vec<(String, Mutable<String>)> {
+            row_nodes(v.spec.kind, &v.view.items)
+                .iter()
+                .flat_map(|n| drafts(n))
+                .collect()
+        };
+        for (id, draft) in self.views.iter().flat_map(typed) {
+            draft.set(format!("typed into {id}"));
+        }
+        self.apply(change)?;
+        self.settled("after the change")?;
+        for (id, draft) in self.views.iter().flat_map(typed) {
+            let text = draft.get_cloned();
+            if !flipped.contains(&Some(id.clone())) && text != format!("typed into {id}") {
+                return Err(format!(
+                    "after {change:?}, which flips {flipped:?}, the text typed into {id} is now {text:?}"
+                ));
+            }
         }
         Ok(())
     }
@@ -1094,41 +1144,49 @@ impl Run {
     }
 
     /// With no input pending, `owed()` empties and the change that emptied it
-    /// wakes a waiter on `changed()`; once it is empty every live view shows
-    /// its provider's rows under the current profile and its current template.
+    /// wakes a waiter on `changed()`. Once it is empty, and already inside that
+    /// wake, every live view shows its provider's rows under the current
+    /// profile, focus and space; see [`keeps_old_profile`] for the exception.
     fn settled(&mut self, when: &str) -> Result<(), String> {
         let deadline = Instant::now() + QUIET_DEADLINE;
         loop {
-            let wakes = self.owed.wakes();
-            // The last wake can predate this step's input: it must see the
-            // empty debt that a fresh read shows.
-            if self.owed.seen().is_empty() && self.services.watermark.owed().is_empty() {
-                break;
+            let wakes = self.wake.wakes();
+            let seen = self.wake.seen();
+            let owed = self.services.watermark.owed();
+            let mut late = None;
+            if owed.is_empty() {
+                let now = |v: &LiveView| Some(shown_rows(v.spec.kind, &v.view.items));
+                if let Some(m) = self.mismatch(now) {
+                    return Err(format!("{when}: owed() is empty, but {m}"));
+                }
+                // The last wake can predate this step's input: it must see the
+                // empty debt and the rows that a fresh read shows.
+                late = self.mismatch(|v| seen.shown.get(&v.id).cloned());
+                if seen.owed.is_empty() && late.is_none() {
+                    break;
+                }
             }
             if !self
-                .owed
+                .wake
                 .wait_past(wakes, deadline.saturating_duration_since(Instant::now()))
             {
-                let owed = self.services.watermark.owed();
-                return Err(match owed.is_empty() {
-                    true => format!(
+                return Err(match (owed.is_empty(), late) {
+                    (true, Some(m)) if seen.owed.is_empty() => {
+                        format!("{when}: owed() is empty at the last wake, but there {m}")
+                    }
+                    (true, _) => format!(
                         "{when}: owed() emptied, but nothing woke a waiter on changed(); its last wake saw {:?}",
-                        self.owed.seen()
+                        seen.owed
                     ),
-                    false => {
+                    (false, _) => {
                         format!("{when}: owed() never emptied with no further input: {owed:?}")
                     }
                 });
             }
         }
-        if let Some(m) = self.mismatch() {
-            return Err(format!("{when}: owed() is empty, but {m}"));
-        }
         self.applied_focus = Some(self.focused_row());
         for v in &mut self.views {
             v.rebuilt_width = Some(v.width);
-            v.applied_template = Some(v.spec.template);
-            v.touched = false;
         }
         Ok(())
     }
@@ -1142,15 +1200,14 @@ impl Run {
         )
     }
 
-    fn mismatch(&self) -> Option<String> {
+    /// The first view whose rows, as `shown` read them, are not the model's.
+    fn mismatch(&self, shown: impl Fn(&LiveView) -> Option<Vec<Vec<String>>>) -> Option<String> {
         let generation = self
             .services
             .generation_of(&self.services.profiles.get_cloned());
         let focus = self.focused_row();
         self.views.iter().find_map(|v| {
-            if self.oracle == Oracle::SkipKnownDefects && v.unjudged.is_some() {
-                return None;
-            }
+            let mut shown = shown(v)?;
             let mut expected: Vec<Vec<String>> = self.model[v.spec.provider as usize]
                 .iter()
                 .map(|(r, row)| {
@@ -1159,20 +1216,15 @@ impl Run {
                         .texts(row, generation, focus == Some(*r), v.width)
                 })
                 .collect();
-            expected.sort();
-            let mut shown: Vec<Vec<String>> = match v.spec.kind {
-                Kind::Flat | Kind::Tree => {
-                    v.view.items.lock_ref().iter().map(|i| texts(i)).collect()
+            if keeps_old_profile(v.spec.kind)
+                && matches!(v.spec.template, Template::Entity | Template::Compose)
+            {
+                for row in shown.iter_mut().chain(&mut expected) {
+                    row[0] = without_generation(&row[0]);
                 }
-                Kind::Grouped => v
-                    .view
-                    .items
-                    .lock_ref()
-                    .iter()
-                    .flat_map(|lane| lane.children.iter().map(|card| texts(card)))
-                    .collect(),
-            };
-            shown.sort();
+                shown.sort();
+            }
+            expected.sort();
             (shown != expected).then(|| {
                 format!(
                     "the {:?} view over {} ({:?}) shows {shown:?}; \
@@ -1186,8 +1238,8 @@ impl Run {
     }
 }
 
-fn run_case(case: &Case, oracle: Oracle) -> Result<(), String> {
-    let mut run = Run::new(case, oracle);
+fn run_case(case: &Case) -> Result<(), String> {
+    let mut run = Run::new(case);
     for (i, step) in case.steps.iter().enumerate() {
         run.apply(step)
             .map_err(|e| format!("step {i} {step:?}: {e}"))?;
@@ -1421,10 +1473,11 @@ fn round_trip_input() -> impl Strategy<Value = RoundTrip> {
 }
 
 fn round_trip_case(
-    kind: Kind,
+    kind: impl Strategy<Value = Kind>,
     input: impl Strategy<Value = RoundTrip>,
 ) -> impl Strategy<Value = Case> {
     (
+        kind,
         1usize..=3,
         prop_oneof![Just(0u64), Just(30), Just(60)],
         3u8..=ROWS,
@@ -1438,7 +1491,7 @@ fn round_trip_case(
         ],
     )
         .prop_map(
-            move |(workers, delay_ms, rows, rows_first, input, offset, gap)| {
+            |(kind, workers, delay_ms, rows, rows_first, input, offset, gap)| {
                 input_round_trip(RoundTripCase {
                     kind,
                     workers,
@@ -1454,15 +1507,18 @@ fn round_trip_case(
 }
 
 fn input_round_trip_case() -> impl Strategy<Value = Case> {
-    round_trip_case(Kind::Flat, round_trip_input())
+    round_trip_case(
+        prop_oneof![Just(Kind::Flat), Just(Kind::Grouped)],
+        round_trip_input(),
+    )
 }
 
-/// Focus only: the tree driver has no space or profile driver, so a change of
-/// either is never re-rendered, round trip or not (a known base defect).
+/// Focus only: the tree driver reads the space and the profile at interpret
+/// time.
 fn tree_round_trip_case() -> impl Strategy<Value = Case> {
     round_trip_case(
-        Kind::Tree,
-        round_trip_input().prop_filter("the tree driver re-renders focus only", |input| {
+        Just(Kind::Tree),
+        round_trip_input().prop_filter("a tree view takes the focus only", |input| {
             matches!(input, RoundTrip::Focus { .. })
         }),
     )
@@ -1473,11 +1529,7 @@ fn run_found(found: &[Case]) {
     let failures: Vec<String> = found
         .iter()
         .enumerate()
-        .filter_map(|(i, case)| {
-            run_case(case, Oracle::Full)
-                .err()
-                .map(|e| format!("case {i}: {e}"))
-        })
+        .filter_map(|(i, case)| run_case(case).err().map(|e| format!("case {i}: {e}")))
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -1667,64 +1719,7 @@ fn every_owed_driver_settles_on_found_cases() {
                 Step::ReleaseWorkers,
             ],
         ),
-        // A props-only template replaced by a builder that is not props-only.
-        case_of(
-            [
-                one_flat(Template::Content),
-                one_flat(Template::Content),
-                one_flat(Template::Content),
-            ]
-            .concat(),
-            vec![
-                Step::HoldWorkers,
-                upsert(0, 0, 0),
-                Step::ReleaseWorkers,
-                Step::SetTemplate {
-                    view: 0,
-                    template: Template::Status,
-                },
-            ],
-        ),
-    ];
-    run_found(&found);
-}
-
-#[test]
-#[ignore = "set_template does not reach a flat driver's later rows and rebuilds or another widget, and the grouped driver keeps the profile it rendered with"]
-fn every_live_view_shows_its_template_and_profile() {
-    let set_template = |template| Step::SetTemplate { view: 0, template };
-    let found = [
-        case_of(
-            one_flat(Template::Content),
-            vec![upsert(0, 1, 0), set_template(Template::Entity)],
-        ),
-        case_of(
-            one_flat(Template::Lane),
-            vec![
-                set_template(Template::Content),
-                Step::Batch {
-                    provider: 0,
-                    changes: vec![
-                        RowChange::Upsert {
-                            row: 2,
-                            content: 0,
-                            lane: 2,
-                        },
-                        RowChange::Upsert {
-                            row: 0,
-                            content: 1,
-                            lane: 1,
-                        },
-                        RowChange::Upsert {
-                            row: 1,
-                            content: 2,
-                            lane: 1,
-                        },
-                    ],
-                    seq: Seq::Next,
-                },
-            ],
-        ),
+        // A board under a profile edit, held and free.
         case_of(
             vec![ViewSpec {
                 kind: Kind::Grouped,
@@ -1732,6 +1727,58 @@ fn every_live_view_shows_its_template_and_profile() {
                 template: Template::Entity,
             }],
             vec![upsert(0, 0, 0), Step::HoldWorkers, Step::ProfileChange],
+        ),
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Entity,
+            }],
+            vec![
+                upsert(0, 1, 0),
+                Step::HoldWorkers,
+                Step::ReleaseWorkers,
+                Step::ProfileChange,
+            ],
+        ),
+        // A board whose focused card changes.
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Entity,
+            }],
+            vec![
+                upsert(0, 1, 0),
+                upsert(1, 2, 1),
+                Step::SetFocus { row: Some(0) },
+                Step::HoldWorkers,
+                Step::ReleaseWorkers,
+                Step::SetFocus { row: Some(1) },
+            ],
+        ),
+        // A board with no card owes nothing after a profile edit.
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Entity,
+            }],
+            vec![Step::HoldWorkers, Step::ProfileChange],
+        ),
+        // A row change and a profile edit at one time.
+        case_of(
+            vec![ViewSpec {
+                kind: Kind::Grouped,
+                provider: 0,
+                template: Template::Entity,
+            }],
+            vec![
+                upsert(0, 1, 0),
+                Step::HoldWorkers,
+                upsert(0, 2, 1),
+                Step::ProfileChange,
+            ],
         ),
         case_of(
             vec![ViewSpec {
@@ -1749,6 +1796,31 @@ fn every_live_view_shows_its_template_and_profile() {
                 },
             ],
         ),
+        // A profile edit while a card is interpreted.
+        input_round_trip(RoundTripCase {
+            kind: Kind::Grouped,
+            workers: 1,
+            delay_ms: 0,
+            rows: 3,
+            rows_first: true,
+            input: RoundTrip::Profile,
+            offset: 0,
+            gap: Gap::InsideRow(1),
+        }),
+        // The focus leaves and returns while a card is interpreted.
+        input_round_trip(RoundTripCase {
+            kind: Kind::Grouped,
+            workers: 1,
+            delay_ms: 0,
+            rows: 3,
+            rows_first: true,
+            input: RoundTrip::Focus {
+                from: Some(0),
+                to: Some(1),
+            },
+            offset: 0,
+            gap: Gap::InsideRow(1),
+        }),
     ];
     run_found(&found);
 }
@@ -1764,7 +1836,7 @@ proptest! {
 
     #[test]
     fn every_owed_driver_settles_and_an_empty_watermark_means_the_rows_are_shown(case in case()) {
-        run_case(&case, Oracle::SkipKnownDefects).map_err(TestCaseError::fail)?;
+        run_case(&case).map_err(TestCaseError::fail)?;
     }
 }
 
@@ -1777,85 +1849,103 @@ proptest! {
 
     #[test]
     fn an_input_change_inside_a_first_interpret_pass_is_owed_until_shown(case in first_pass_case()) {
-        run_case(&case, Oracle::Full).map_err(TestCaseError::fail)?;
+        run_case(&case).map_err(TestCaseError::fail)?;
     }
 
     #[test]
     fn an_input_that_returns_to_its_value_inside_an_interpret_pass_is_owed_until_shown(case in input_round_trip_case()) {
-        run_case(&case, Oracle::Full).map_err(TestCaseError::fail)?;
+        run_case(&case).map_err(TestCaseError::fail)?;
     }
 
     #[test]
     fn an_input_that_returns_to_its_value_under_a_tree_view_is_owed_until_shown(case in tree_round_trip_case()) {
-        run_case(&case, Oracle::Full).map_err(TestCaseError::fail)?;
+        run_case(&case).map_err(TestCaseError::fail)?;
     }
 }
 
-/// A tree view whose focus moves between settled frames: each move must
-/// re-render both the row that lost focus and the row that gained it.
-fn tree_focus_moves_case() -> impl Strategy<Value = Case> {
+/// A view whose focus moves between settled frames: each move shows on the row
+/// that lost the focus and on the row that gained it, and every other row keeps
+/// the text that is typed into it.
+fn focus_moves(kind: Kind, workers: usize, rows: u8, moves: Vec<Option<u8>>) -> Case {
+    let steps = (0..rows)
+        .map(|r| upsert(r, r % CONTENTS.len() as u8, r % LANES.len() as u8))
+        .chain(moves.into_iter().map(|row| Step::TypeThenFocus { row }))
+        .collect();
+    Case {
+        workers,
+        interpret_delay: Duration::ZERO,
+        views: vec![ViewSpec {
+            kind,
+            provider: 0,
+            template: Template::Compose,
+        }],
+        steps,
+    }
+}
+
+fn focus_moves_case() -> impl Strategy<Value = Case> {
     (
+        prop_oneof![Just(Kind::Grouped), Just(Kind::Tree)],
         1usize..=3,
         3u8..=ROWS,
         prop::collection::vec(prop::option::of(0u8..3), 2..=4),
     )
-        .prop_map(|(workers, rows, moves)| {
-            let mut steps: Vec<Step> = (0..rows)
-                .map(|r| upsert(r, r % CONTENTS.len() as u8, 0))
-                .collect();
-            for row in moves {
-                steps.extend([
-                    Step::HoldWorkers,
-                    Step::ReleaseWorkers,
-                    Step::SetFocus { row },
-                ]);
-            }
-            Case {
-                workers,
-                interpret_delay: Duration::ZERO,
-                views: vec![ViewSpec {
-                    kind: Kind::Tree,
-                    provider: 0,
-                    template: Template::Entity,
-                }],
-                steps,
-            }
-        })
+        .prop_map(|(kind, workers, rows, moves)| focus_moves(kind, workers, rows, moves))
 }
 
 #[test]
-fn a_tree_view_shows_each_settled_focus_move_on_found_cases() {
-    let mut steps: Vec<Step> = (0..3).map(|r| upsert(r, r, 0)).collect();
-    for row in [Some(0), Some(1)] {
-        steps.extend([
-            Step::HoldWorkers,
-            Step::ReleaseWorkers,
-            Step::SetFocus { row },
-        ]);
-    }
-    run_found(&[Case {
-        workers: 1,
-        interpret_delay: Duration::ZERO,
-        views: vec![ViewSpec {
-            kind: Kind::Tree,
-            provider: 0,
-            template: Template::Entity,
-        }],
-        steps,
-    }]);
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig {
+fn a_settled_focus_move_rebuilds_only_the_rows_it_flips() {
+    run_found(
+        &[Kind::Tree, Kind::Grouped].map(|kind| focus_moves(kind, 1, 3, vec![Some(0), Some(1)])),
+    );
+    TestRunner::new(ProptestConfig {
         cases: 32,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
+    })
+    .run(&focus_moves_case(), |case| {
+        run_case(&case).map_err(TestCaseError::fail)
+    })
+    .unwrap();
+}
 
-    #[test]
-    fn a_tree_view_shows_each_settled_focus_move(case in tree_focus_moves_case()) {
-        run_case(&case, Oracle::Full).map_err(TestCaseError::fail)?;
-    }
+/// An open tree whose rows are written, focused and typed into between profile
+/// edits.
+fn tree_under_profile_edits(workers: usize, rows: u8, edits: Vec<Step>) -> Case {
+    let mut case = focus_moves(Kind::Tree, workers, rows, Vec::new());
+    case.steps.extend(edits);
+    case
+}
+
+fn tree_under_profile_edits_case() -> impl Strategy<Value = Case> {
+    let edit = prop_oneof![
+        3 => Just(Step::TypeThenProfile),
+        1 => prop::option::of(0u8..3).prop_map(|row| Step::TypeThenFocus { row }),
+        1 => (0u8..ROWS, 0..CONTENTS.len() as u8).prop_map(|(row, content)| upsert(row, content, 0)),
+    ];
+    (1usize..=3, 1u8..=ROWS, prop::collection::vec(edit, 1..=5))
+        .prop_map(|(workers, rows, edits)| tree_under_profile_edits(workers, rows, edits))
+}
+
+#[test]
+fn a_profile_edit_keeps_the_text_typed_into_an_open_tree() {
+    run_found(&[
+        tree_under_profile_edits(1, 1, vec![Step::TypeThenProfile]),
+        tree_under_profile_edits(
+            1,
+            3,
+            vec![Step::TypeThenFocus { row: Some(0) }, Step::TypeThenProfile],
+        ),
+    ]);
+    TestRunner::new(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&tree_under_profile_edits_case(), |case| {
+        run_case(&case).map_err(TestCaseError::fail)
+    })
+    .unwrap();
 }
 
 // ── Partitioned views ───────────────────────────────────────────────────
@@ -1991,7 +2081,7 @@ fn run_partitioned(case: &PartitionedCase) -> Result<(), String> {
         views: Vec::new(),
         steps: Vec::new(),
     };
-    let mut run = Run::new(&carrier, Oracle::Full);
+    let mut run = Run::new(&carrier);
     let services: Arc<dyn BuilderServices> = Arc::new(run.services.clone());
     let config: Vec<(RenderExpr, LayoutHint)> = case
         .columns

@@ -674,6 +674,34 @@ fn sibling_compose_boxes_do_not_share_a_buffer(cx: &mut TestAppContext) {
     );
 }
 
+/// A board draws only the text lines of a card, so a rebuild of its cards
+/// cannot take text away that was typed there. The column is the control: the
+/// same card paints its box there.
+#[gpui::test]
+fn a_board_card_paints_no_compose_box(cx: &mut TestAppContext) {
+    fn boxes_in(node: &ReactiveViewModel) -> usize {
+        usize::from(node.draft.is_some()) + node.children.iter().map(|c| boxes_in(c)).sum::<usize>()
+    }
+    for card in [SRC.to_string(), format!("row(text(\"hello\"), {SRC})")] {
+        for (parent, src, painted) in [
+            ("column", format!("column({card})"), 1),
+            (
+                "board",
+                format!("board(board_lane(#{{title: \"L\"}}, {card}))"),
+                0,
+            ),
+        ] {
+            let (rig, _) = mount_src(cx, src.leak());
+            assert_eq!(boxes_in(&rig.vm), 1, "the {parent} holds the box of {card}");
+            assert_eq!(
+                box_centers(&rig).len(),
+                painted,
+                "compose boxes a {parent} paints for {card}"
+            );
+        }
+    }
+}
+
 /// Enter on an empty box sends nothing. A regression guard rather than a
 /// red-first property — with the widget absent it holds vacuously.
 #[gpui::test]
