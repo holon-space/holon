@@ -105,6 +105,16 @@ const ITEM: Want = Want {
     ..LEAF
 };
 
+/// What stands in the text column of an [`ITEM`].
+const IN_ITEM: Want = Want {
+    at: COLUMN_0 + 2,
+    ..LEAF
+};
+const NESTED_ITEM: Want = Want {
+    holds: Some(COLUMN_0 + 4),
+    ..IN_ITEM
+};
+
 /// A mark as the pieces spell it: its kind, or `link:` and the link target.
 pub fn mark_name(mark: &InlineMark) -> String {
     match mark {
@@ -339,6 +349,14 @@ const LOGSEQ_PIECES: &[Piece] = &[
             ..NESTED
         }],
     ),
+    piece(
+        "- **[[L]]** [[Page#Heading]]",
+        &[Want {
+            content: "L Page#Heading",
+            marks: &[(0, 1, "bold"), (0, 1, "link:L"), (2, 14, "link:Page")],
+            ..BULLET
+        }],
+    ),
 ];
 
 const OBSIDIAN_PIECES: &[Piece] = &[
@@ -393,6 +411,143 @@ const OBSIDIAN_PIECES: &[Piece] = &[
         "see ((a b)) and ((x\"y))",
         &[Want {
             content: "see ((a b)) and ((x\"y))",
+            ..TEXT
+        }],
+    ),
+    piece(
+        "NOW is the time.",
+        &[Want {
+            content: "NOW is the time.",
+            ..TEXT
+        }],
+    ),
+    piece(
+        "# TODO list",
+        &[Want {
+            content: "TODO list",
+            ..H1
+        }],
+    ),
+    piece(
+        "- DONE x\n- [ ] NOW y\n- [x] z",
+        &[
+            Want {
+                content: "DONE x",
+                ..ITEM
+            },
+            Want {
+                content: "NOW y",
+                task: Some("TODO"),
+                ..ITEM
+            },
+            Want {
+                content: "z",
+                task: Some("DONE"),
+                ..ITEM
+            },
+        ],
+    ),
+    piece(
+        "~~~\n# x\n\n~~~",
+        &[Want {
+            content: "~~~\n# x\n\n~~~",
+            opaque: Some("code"),
+            ..TEXT
+        }],
+    ),
+    piece(
+        "````\n```\n- a\n```\n````",
+        &[Want {
+            content: "````\n```\n- a\n```\n````",
+            opaque: Some("code"),
+            ..TEXT
+        }],
+    ),
+    piece(
+        "``` a ``` b",
+        &[Want {
+            content: " a  b",
+            marks: &[(0, 3, "code")],
+            ..TEXT
+        }],
+    ),
+    piece(
+        "- a\n  more\n  - b\n- c",
+        &[
+            Want {
+                content: "a\nmore",
+                ..ITEM
+            },
+            Want {
+                content: "b",
+                ..NESTED_ITEM
+            },
+            Want {
+                content: "c",
+                ..ITEM
+            },
+        ],
+    ),
+    piece(
+        "- a\n\n  p1\n  p2\n  ![i](i.png)\n  ```\n  # c\n  ```",
+        &[
+            Want {
+                content: "a",
+                ..ITEM
+            },
+            Want {
+                content: "p1\np2",
+                ..IN_ITEM
+            },
+            Want {
+                content: "![i](i.png)",
+                opaque: Some("embed"),
+                ..IN_ITEM
+            },
+            Want {
+                content: "  ```\n  # c\n  ```",
+                opaque: Some("code"),
+                ..IN_ITEM
+            },
+        ],
+    ),
+    piece(
+        "- one\n    two ^z",
+        &[Want {
+            id: Some("z"),
+            content: "one\n  two",
+            ..ITEM
+        }],
+    ),
+    piece(
+        "- ```\n  - q\n\n  ```\n  r",
+        &[Want {
+            content: "```\n- q\n\n```\nr",
+            ..ITEM
+        }],
+    ),
+    piece(
+        "\t- g",
+        &[Want {
+            at: COLUMN_0 + 4,
+            holds: Some(COLUMN_0 + 6),
+            content: "g",
+            ..LEAF
+        }],
+    ),
+    piece(
+        "![alt](i.png)",
+        &[Want {
+            content: "![alt](i.png)",
+            opaque: Some("embed"),
+            ..TEXT
+        }],
+    ),
+    piece(
+        "**[[L]]** [[Page#Heading]]",
+        &[Want {
+            content: "L Page#Heading",
+            marks: &[(0, 1, "bold"), (0, 1, "link:L"), (2, 14, "link:Page")],
             ..TEXT
         }],
     ),
@@ -510,7 +665,107 @@ const LOGSEQ_HEADERS: &[Header] = &[
     },
 ];
 
-const OBSIDIAN_HEADERS: &[Header] = &[NO_HEADER];
+const OBSIDIAN_HEADERS: &[Header] = &[
+    NO_HEADER,
+    Header {
+        text: "\n\n",
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\n---\n",
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\nA paragraph\n---\n\n",
+        wants: &[Want {
+            content: "---\nA paragraph\n---",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\na: 1\n\n",
+        wants: &[Want {
+            content: "---\na: 1",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\na: 1\nA: 2\n---\n\n",
+        wants: &[Want {
+            content: "---\na: 1\nA: 2\n---",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\nblocked-by: a\nBLOCKED-BY: b\n---\n\n",
+        wants: &[Want {
+            content: "---\nblocked-by: a\nBLOCKED-BY: b\n---",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\n  a: 1\n---\n\n",
+        wants: &[Want {
+            content: "---\n  a: 1\n---",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\na: 1\nhttp://x\n---\n\n",
+        wants: &[Want {
+            content: "---\na: 1\nhttp://x\n---",
+            ..TEXT
+        }],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\na: 1\n- x\n---\n\n",
+        wants: &[
+            Want {
+                content: "---\na: 1",
+                ..TEXT
+            },
+            Want {
+                content: "x",
+                ..ITEM
+            },
+            Want {
+                content: "---",
+                ..TEXT
+            },
+        ],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\ntitle: T\n\n# comment\ntime: 10:30\nempty:\nquoted: \"it's\"\nhalf: \"a\" and \"b\"\ntags: [\"a, b\", c]\naliases:\n  - \"My Note\"\n---\n",
+        title: "T",
+        props: &[
+            ("time", "10:30"),
+            ("empty", ""),
+            ("quoted", "it's"),
+            ("half", "\"a\" and \"b\""),
+        ],
+        tags: &["a, b", "c", "My Note"],
+        ..NO_HEADER
+    },
+    Header {
+        text: "---\nmap:\n  a: 1\n  b:\n    c: 2\npoem: |\n  one\n\n  two\nlink: [[Page]]\nflow: [x, 'y, z']\nlist:\n- x\n- y\nmixed:\n  - m: 1\n    n: 2\n---\n",
+        props: &[
+            ("map", "a: 1\nb:\n  c: 2"),
+            ("poem", "|\none\n\ntwo"),
+            ("link", "[[Page]]"),
+            ("flow", "x, y, z"),
+            ("list", "x, y"),
+            ("mixed", "- m: 1\n  n: 2"),
+        ],
+        ..NO_HEADER
+    },
+];
 
 /// A generated document with everything its header and pieces demand.
 pub struct Doc {

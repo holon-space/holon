@@ -47,6 +47,13 @@ fn a_line_of_unclosed_openers_finishes() {
 }
 
 #[test]
+fn a_line_of_emphasis_delimiters_finishes() {
+    for text in ["*_", "*a_ ", "a**b*", "**a *a ", "a_*a", "`a``b", "[a](%C3"] {
+        finishes_within(text.repeat(LONG / text.len()), HANG_BOUND);
+    }
+}
+
+#[test]
 fn a_line_of_openers_with_one_closer_at_the_end_finishes() {
     for (opener, closer) in [("[", "]"), ("[[", "]]"), ("((", "))"), ("*", "*")] {
         finishes_within(

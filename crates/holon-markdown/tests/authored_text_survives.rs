@@ -167,6 +167,31 @@ fn sequences<'a>(alphabet: &'a [&'a str], max: usize) -> impl Iterator<Item = Ve
     })
 }
 
+const OBSIDIAN_LINES: &[&str] = &[
+    "",
+    "---",
+    "key: @",
+    "list:",
+    "- @",
+    "  - @",
+    "  [@, '@'] \"@\"",
+    "@",
+    "  @",
+    "\t@",
+    "2. @",
+    "- [x] @",
+    "# @",
+    "> [!note] @",
+    "> @",
+    "%% @ %%",
+    "%% @",
+    "![[@]]",
+    "![@](i.png)",
+    "```@",
+    "```",
+    "~~~~",
+];
+
 const LOGSEQ_LINES: &[&str] = &[
     "",
     "blocked-by:: @",
@@ -214,7 +239,14 @@ fn no_word_disappears(flavor: Flavor, alphabet: &[&str], max: usize) {
             }
         };
         let everything = format!("{:?} {:?}", parsed.document, parsed.blocks);
-        for (n, _) in lines.iter().enumerate().filter(|(_, l)| l.contains('@')) {
+        // The one text a note does not store: a comment in the frontmatter.
+        let has_frontmatter = flavor == Flavor::Obsidian && lines.first() == Some(&"---");
+        let end = lines.iter().skip(1).position(|l| *l == "---");
+        let frontmatter = end.filter(|_| has_frontmatter).map_or(0, |end| end + 1);
+        for (n, line) in lines.iter().enumerate().filter(|(_, l)| l.contains('@')) {
+            if n < frontmatter && line.starts_with('#') {
+                continue;
+            }
             if !everything.contains(&format!("w{n}w")) {
                 if lost.len() < 20 {
                     println!("RED {source:?} lost line {}", n + 1);
@@ -229,6 +261,84 @@ fn no_word_disappears(flavor: Flavor, alphabet: &[&str], max: usize) {
 #[test]
 fn no_word_of_a_logseq_line_sequence_disappears() {
     no_word_disappears(Flavor::Logseq, LOGSEQ_LINES, 4);
+}
+
+#[test]
+fn no_word_of_an_obsidian_line_sequence_disappears() {
+    no_word_disappears(Flavor::Obsidian, OBSIDIAN_LINES, 4);
+}
+
+/// One node of a drawn list tree: its marker, and whether it can have children.
+const NODES: &[(&str, bool)] = &[("- ", true), ("12. ", true), ("- [ ] ", true), ("", false)];
+const MAX_DEPTH: usize = 3;
+
+/// Draws every list tree of up to five nodes below a heading, writes it with
+/// both usual indentations, and wants the drawn parents back.
+#[test]
+fn a_list_is_the_tree_its_indentation_draws() {
+    let draws: Vec<(usize, usize)> = (0..MAX_DEPTH)
+        .flat_map(|depth| (0..NODES.len()).map(move |node| (depth, node)))
+        .collect();
+    let (mut checked, mut red) = (0, 0);
+    for tabs in [false, true] {
+        for len in 0..=5u32 {
+            for mut n in 0..draws.len().pow(len) {
+                let mut source = String::from("# H\n");
+                // Text column and name of the open items.
+                let mut open: Vec<(usize, String)> = Vec::new();
+                let mut wanted = Vec::new();
+                let mut is_tree = true;
+                for name in (0..len).map(|n| format!("n{n}")) {
+                    let (depth, node) = draws[n % draws.len()];
+                    n /= draws.len();
+                    let (marker, is_item) = NODES[node];
+                    if depth > open.len() {
+                        is_tree = false;
+                        break;
+                    }
+                    open.truncate(depth);
+                    let (column, parent) = open.last().cloned().unwrap_or((0, "H".into()));
+                    let indent = if tabs {
+                        "\t".repeat(depth)
+                    } else {
+                        " ".repeat(column)
+                    };
+                    if is_item {
+                        source += &format!("{indent}{marker}{name}\n");
+                        // A checkbox is text of its item, not of its marker.
+                        let width = marker.find(' ').expect("a marker ends in a space") + 1;
+                        open.push((column + width, name.clone()));
+                    } else {
+                        source += &format!("\n{indent}{name}\n\n");
+                    }
+                    wanted.push((name, parent));
+                }
+                if !is_tree {
+                    continue;
+                }
+                checked += 1;
+                let parsed = Flavor::Obsidian
+                    .parse(&source)
+                    .unwrap_or_else(|e| panic!("{source:?} refused: {e:#}"));
+                let name_of = |id: &EntityUri| {
+                    let block = parsed.blocks.iter().find(|b| b.id == *id);
+                    block.map_or("the page", |b| b.content.trim()).to_string()
+                };
+                let tree: Vec<_> = parsed.blocks[1..]
+                    .iter()
+                    .map(|b| (b.content.trim().to_string(), name_of(&b.parent_id)))
+                    .collect();
+                if tree != wanted {
+                    if red < 20 {
+                        println!("RED {source:?}\n  {tree:?}\n  wanted {wanted:?}");
+                    }
+                    red += 1;
+                }
+            }
+        }
+    }
+    println!("{checked} trees");
+    assert_eq!(red, 0, "lists with a wrong parent");
 }
 
 const PAGE_ID_LINES: &[&str] = &[
