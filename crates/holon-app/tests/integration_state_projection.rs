@@ -1176,12 +1176,15 @@ struct Statements {
     /// Projections whose last statement, the prune, was answered.
     finished: usize,
     side_by_side: bool,
-    hold_next: bool,
+    /// The row whose next upsert stops its run.
+    hold_at: Option<usize>,
     held: bool,
+    /// Failed projections that the projector logged.
+    failures: usize,
 }
 
-/// Counts the statements of the projector, and can stop one projection between
-/// its read of the store and its first write.
+/// Counts the statements of the projector, and can stop one projection after it
+/// read one row's state and before it writes that row.
 #[derive(Default)]
 struct StatementWatch {
     statements: Mutex<Statements>,
@@ -1198,8 +1201,10 @@ impl StatementWatch {
         // Projections in turn finish one prune per full set of rows; two at
         // once send the first row of the next set before that prune.
         s.side_by_side |= s.upserts / BUNDLED_SIDECARS.len() != s.finished;
+        let row = s.upserts % BUNDLED_SIDECARS.len();
         s.upserts += 1;
-        if std::mem::take(&mut s.hold_next) {
+        if s.hold_at == Some(row) {
+            s.hold_at = None;
             s.held = true;
             while s.held {
                 s = self.released.wait(s).expect("the statement watch");
@@ -1207,8 +1212,8 @@ impl StatementWatch {
         }
     }
 
-    fn hold_next_run(self: &Arc<Self>) -> Hold {
-        self.lock().hold_next = true;
+    fn hold_next_run_at(self: &Arc<Self>, row: usize) -> Hold {
+        self.lock().hold_at = Some(row);
         Hold(self.clone())
     }
 
@@ -1228,7 +1233,7 @@ struct Hold(Arc<StatementWatch>);
 impl Drop for Hold {
     fn drop(&mut self) {
         let mut s = self.0.lock();
-        s.hold_next = false;
+        s.hold_at = None;
         s.held = false;
         self.0.released.notify_all();
     }
@@ -1277,6 +1282,15 @@ where
         }
     }
 
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() == tracing::Level::WARN
+            && meta.target() == "holon_app::integration_projection"
+        {
+            self.0.lock().failures += 1;
+        }
+    }
+
     fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
         let span = ctx.span(&id).expect("a closing span is registered");
         if span.extensions().get::<Prune>().is_some() {
@@ -1316,35 +1330,51 @@ enum UserFile {
     SameText,
     Override,
     OldFormat,
+    NewerFormat,
     Broken,
 }
 
 impl UserFile {
     /// The file's text. An override sends the code exchange to `token_url`.
     fn text(self, bundled: &BundledSidecar, token_url: &str) -> Option<String> {
+        let replaced = |from: &str, to: &str| {
+            assert!(
+                bundled.yaml.contains(from),
+                "the text of '{}' has no {from:?} to replace",
+                bundled.provider
+            );
+            bundled.yaml.replace(from, to)
+        };
+        let declares = |version: u32| {
+            replaced(
+                "\nschema_version: 2\n",
+                &format!("\nschema_version: {version}\n"),
+            )
+        };
         match self {
             Self::Absent => None,
             Self::SameText => Some(bundled.yaml.to_string()),
-            Self::Override => Some(
-                bundled
-                    .yaml
-                    .lines()
-                    .map(|line| {
-                        if line.starts_with("display_name:") {
-                            format!("display_name: \"My {}\"\n", bundled.provider)
-                        } else {
-                            format!("{}\n", line.replace(PROVIDER_TOKEN_URL, token_url))
-                        }
-                    })
-                    .collect(),
-            ),
-            Self::OldFormat => Some(
-                bundled
-                    .yaml
-                    .replace("\nschema_version: 2\n", "\nschema_version: 1\n"),
-            ),
+            Self::Override => {
+                let renamed = replaced("\ndisplay_name: \"", "\ndisplay_name: \"My ");
+                if !CONSENT_PROVIDERS.contains(&bundled.provider) {
+                    return Some(renamed);
+                }
+                assert!(
+                    renamed.contains(PROVIDER_TOKEN_URL),
+                    "'{}' names another token endpoint",
+                    bundled.provider
+                );
+                Some(renamed.replace(PROVIDER_TOKEN_URL, token_url))
+            }
+            Self::OldFormat => Some(declares(1)),
+            Self::NewerFormat => Some(declares(3)),
             Self::Broken => Some("schema_version: 2\nholon: [".to_string()),
         }
+    }
+
+    /// Whether Holon passes the file over and says so.
+    fn is_passed_over(self) -> bool {
+        matches!(self, Self::OldFormat | Self::NewerFormat | Self::Broken)
     }
 }
 
@@ -1363,20 +1393,30 @@ enum Change {
     },
 }
 
+impl Change {
+    fn provider(&self) -> &'static str {
+        match self {
+            Self::Switch { provider, .. } | Self::Consent { provider, .. } => provider,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Step {
     changes: Vec<Change>,
-    /// Made while the projection that `changes` causes has read the store and
-    /// written nothing.
+    /// Made while the projection that `changes` causes has read this change's
+    /// row and not written it.
     while_held: Option<Change>,
+    /// The database refuses the projection of this step's one change.
+    refused: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Case {
     on: Vec<bool>,
     files: Vec<UserFile>,
-    /// Made while the first projection of `start` has read the store and
-    /// written nothing.
+    /// Made while the first projection of `start` has read this change's row
+    /// and not written it.
     during_start: Option<Change>,
     steps: Vec<Step>,
 }
@@ -1401,6 +1441,7 @@ fn case() -> impl Strategy<Value = Case> {
         1 => Just(UserFile::SameText),
         2 => Just(UserFile::Override),
         1 => Just(UserFile::OldFormat),
+        1 => Just(UserFile::NewerFormat),
         1 => Just(UserFile::Broken),
     ];
     let step = (
@@ -1410,6 +1451,7 @@ fn case() -> impl Strategy<Value = Case> {
         .prop_map(|(changes, while_held)| Step {
             changes,
             while_held,
+            refused: false,
         });
     (
         prop::collection::vec(any::<bool>(), n),
@@ -1441,6 +1483,7 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
     let alone = |change| Step {
         changes: vec![change],
         while_held: None,
+        refused: false,
     };
     vec![
         (
@@ -1449,6 +1492,7 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
                 steps: vec![Step {
                     changes: vec![switch_on("todoist")],
                     while_held: Some(switch_on("gcal")),
+                    refused: false,
                 }],
                 ..untouched.clone()
             },
@@ -1483,6 +1527,19 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
             },
         ),
         (
+            "a later projection fails, and the next change repairs the table",
+            Case {
+                steps: vec![
+                    Step {
+                        refused: true,
+                        ..alone(switch_on("todoist"))
+                    },
+                    alone(switch_on("gcal")),
+                ],
+                ..untouched.clone()
+            },
+        ),
+        (
             "every kind of user file, and nothing changes",
             Case {
                 files: [
@@ -1490,6 +1547,7 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
                     UserFile::SameText,
                     UserFile::Override,
                     UserFile::OldFormat,
+                    UserFile::NewerFormat,
                     UserFile::Broken,
                 ]
                 .into_iter()
@@ -1596,6 +1654,7 @@ fn write_private(path: &std::path::Path, text: &str) {
 }
 
 /// What the user did, kept beside the product's own state.
+#[derive(Clone, PartialEq)]
 struct Expected {
     enabled: bool,
     configured: bool,
@@ -1700,6 +1759,16 @@ impl World {
         }
     }
 
+    /// Where a projection writes the row of `change`.
+    fn row_of(&self, change: &Change) -> usize {
+        self.store
+            .roster()
+            .entries()
+            .iter()
+            .position(|entry| entry.name.as_str() == change.provider())
+            .expect("a change names a provider of the roster")
+    }
+
     /// Each provider's content is the parse of the text that governs it.
     fn content_faults(&self) -> Vec<String> {
         let installed =
@@ -1723,9 +1792,7 @@ impl World {
                     "content: '{provider}' does not carry the text that governs it"
                 ));
             }
-            let passed_over =
-                matches!(self.files[provider], UserFile::OldFormat | UserFile::Broken);
-            if content.superseded.is_some() != passed_over {
+            if content.superseded.is_some() != self.files[provider].is_passed_over() {
                 faults.push(format!(
                     "content: '{provider}' with {:?} discloses {:?}",
                     self.files[provider], content.superseded
@@ -1797,9 +1864,87 @@ struct Rig {
     scratch: holon::storage::DbHandle,
     watch: Arc<StatementWatch>,
     token_url: String,
+    /// How often the test got into each of [`SITUATIONS`].
+    reached: Mutex<BTreeMap<&'static str, usize>>,
 }
 
+/// What the cases must get into, or the properties hold for want of a trial.
+const SITUATIONS: [&str; 14] = [
+    "file Absent",
+    "file SameText",
+    "file Override",
+    "file OldFormat",
+    "file NewerFormat",
+    "file Broken",
+    "consent asked",
+    "consent granted",
+    "consent refused",
+    "switch while a run is held",
+    "consent change while a run is held",
+    "change during start",
+    "two changes in one step",
+    "failed projection",
+];
+
 impl Rig {
+    fn reach(&self, situation: &'static str) {
+        assert!(SITUATIONS.contains(&situation), "unlisted: {situation}");
+        *self
+            .reached
+            .lock()
+            .expect("the situation counts")
+            .entry(situation)
+            .or_default() += 1;
+    }
+
+    async fn apply(&self, world: &mut World, change: &Change) {
+        world.apply(change).await;
+        if let Change::Consent { provider, .. } = change {
+            self.reach(match world.expected[provider].progress {
+                ConfigureProgress::AwaitingConsent => "consent asked",
+                ConfigureProgress::Succeeded => "consent granted",
+                ConfigureProgress::Failed(_) => "consent refused",
+                ConfigureProgress::Idle => unreachable!("a consent change moves the flow"),
+            });
+        }
+    }
+
+    /// Applies `change` while a run waits between the read and the write of the
+    /// row that it touches.
+    async fn apply_while_held(&self, world: &mut World, change: &Change) {
+        self.watch.until("a projection is held", |s| s.held).await;
+        self.apply(world, change).await;
+        self.reach(match change {
+            Change::Switch { .. } => "switch while a run is held",
+            Change::Consent { .. } => "consent change while a run is held",
+        });
+    }
+
+    /// Applies `change` while the table is away, and brings the table back once
+    /// the failure is logged.
+    async fn apply_refused(&self, world: &mut World, change: &Change) {
+        self.db
+            .execute_ddl("ALTER TABLE integration_state RENAME TO integration_state_away")
+            .await
+            .expect("take the table away");
+        self.apply(world, change).await;
+        self.watch
+            .until("the failed projection is logged", |s| s.failures > 0)
+            .await;
+        self.db
+            .execute_ddl("ALTER TABLE integration_state_away RENAME TO integration_state")
+            .await
+            .expect("bring the table back");
+        // A failed projection sends no prune, so the counts start again.
+        let mut s = self.watch.lock();
+        *s = Statements {
+            side_by_side: s.side_by_side,
+            ..Statements::default()
+        };
+        drop(s);
+        self.reach("failed projection");
+    }
+
     /// What one projection writes over the current state.
     async fn fresh_projection(&self, world: &World) -> Mirror {
         IntegrationStateProjector::new(self.scratch.clone(), world.vm.clone())
@@ -1846,6 +1991,16 @@ impl Rig {
         *self.watch.lock() = Statements::default();
 
         let mut world = World::new(case, &self.token_url);
+        for file in &case.files {
+            self.reach(match file {
+                UserFile::Absent => "file Absent",
+                UserFile::SameText => "file SameText",
+                UserFile::Override => "file Override",
+                UserFile::OldFormat => "file OldFormat",
+                UserFile::NewerFormat => "file NewerFormat",
+                UserFile::Broken => "file Broken",
+            });
+        }
         let mut faults = world.content_faults();
         let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
         let start = {
@@ -1858,12 +2013,10 @@ impl Rig {
         };
 
         if let Some(change) = &case.during_start {
-            let hold = self.watch.hold_next_run();
+            let hold = self.watch.hold_next_run_at(world.row_of(change));
             let started = tokio::spawn(start);
-            self.watch
-                .until("start's first projection is held", |s| s.held)
-                .await;
-            world.apply(change).await;
+            self.apply_while_held(&mut world, change).await;
+            self.reach("change during start");
             drop(hold);
             started.await.expect("start panicked").expect("start");
             faults.extend(self.settles(&world, "after start").await);
@@ -1882,23 +2035,36 @@ impl Rig {
         }
 
         for (nr, step) in case.steps.iter().enumerate() {
+            if step.refused {
+                let [change] = step.changes.as_slice() else {
+                    panic!("a refused step has one change: {step:?}");
+                };
+                self.apply_refused(&mut world, change).await;
+                continue;
+            }
             let hold = step
                 .while_held
-                .is_some()
-                .then(|| self.watch.hold_next_run());
+                .as_ref()
+                .map(|change| self.watch.hold_next_run_at(world.row_of(change)));
+            let before = world.expected.clone();
             for change in &step.changes {
-                world.apply(change).await;
+                self.apply(&mut world, change).await;
             }
-            if let Some(change) = &step.while_held {
-                self.watch
-                    .until("the projection of a change is held", |s| s.held)
-                    .await;
-                let finished = self.watch.lock().finished;
-                world.apply(change).await;
-                let deadline = Instant::now() + OVERTAKE_BOUND;
-                while self.watch.lock().finished == finished && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+            if step.changes.len() == 2 {
+                self.reach("two changes in one step");
+            }
+            match &step.while_held {
+                // Without a new state, no projection has to follow.
+                Some(change) if world.expected == before => self.apply(&mut world, change).await,
+                Some(change) => {
+                    let finished = self.watch.lock().finished;
+                    self.apply_while_held(&mut world, change).await;
+                    let deadline = Instant::now() + OVERTAKE_BOUND;
+                    while self.watch.lock().finished == finished && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
                 }
+                None => {}
             }
             drop(hold);
             let stale = self.settles(&world, &format!("after step {nr}")).await;
@@ -1927,7 +2093,8 @@ impl Rig {
 /// run in turn; and each provider's content is the text that governs it.
 ///
 /// Not drawn: connections that a file introduces, and files that change while
-/// the app runs — no signal announces either.
+/// the app runs — no signal announces either. A refused projection is a fixed
+/// case only.
 #[test]
 fn the_mirror_follows_the_store() {
     let (rt, watch, _guard) = watched_runtime();
@@ -1941,6 +2108,7 @@ fn the_mirror_follows_the_store() {
             scratch: scratch.db_handle().clone(),
             watch,
             token_url: token_endpoint().await,
+            reached: Mutex::default(),
         };
         (rig, [engine, scratch])
     });
@@ -1966,6 +2134,14 @@ fn the_mirror_follows_the_store() {
         Ok(())
     })
     .unwrap_or_else(|e| panic!("{e}"));
+
+    let reached = rig.reached.lock().expect("the situation counts");
+    println!("reached: {reached:?}");
+    let missed: Vec<_> = SITUATIONS
+        .iter()
+        .filter(|situation| !reached.contains_key(*situation))
+        .collect();
+    assert!(missed.is_empty(), "no case got into {missed:?}");
 }
 
 /// A mirror that was never built leaves the section silently empty, so the boot
@@ -2005,7 +2181,7 @@ fn no_projection_starts_after_a_quit() {
             holon_mcp_client::CredentialRoot::new(dir.path()),
         ));
         let shutdown = Arc::new(holon_api::lifecycle::SessionShutdown::new());
-        let hold = watch.hold_next_run();
+        let hold = watch.hold_next_run_at(0);
         let started = tokio::spawn({
             let projector = Arc::new(IntegrationStateProjector::new(
                 engine.db_handle().clone(),
