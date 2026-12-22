@@ -3,6 +3,7 @@
 //! breaks boot.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -318,17 +319,27 @@ fn component_amount() -> impl Strategy<Value = Option<String>> {
     ])
 }
 
+/// The ingredient modifiers the generator draws; `?`, `+` and `@@` are not
+/// drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Modifier {
+    Plain,
+    Reference,
+    Hidden,
+}
+
 #[derive(Debug, Clone)]
 enum Piece {
     Text(&'static str),
     Cookware(&'static str, Option<String>),
-    Ingredient(&'static str, Option<String>),
+    Ingredient(Modifier, &'static str, Option<String>),
     Timer(Option<&'static str>, TimerAmount),
 }
 
 fn ingredients() -> impl Strategy<Value = &'static str> {
     proptest::sample::select(vec![
         "salt",
+        "SALT",
         "Sea Salt",
         "sea-salt",
         "Äpfel",
@@ -337,26 +348,44 @@ fn ingredients() -> impl Strategy<Value = &'static str> {
     ])
 }
 
+fn modifier() -> impl Strategy<Value = Modifier> {
+    proptest::sample::select(vec![Modifier::Plain, Modifier::Reference, Modifier::Hidden])
+}
+
 fn piece() -> impl Strategy<Value = Piece> {
     let names = || proptest::sample::select(vec!["pan", "big pot", "Öfen", "pan-2", "x"]);
     prop_oneof![
         proptest::sample::select(vec!["stir ", "then ", "für "]).prop_map(Piece::Text),
         (names(), component_amount()).prop_map(|(n, a)| Piece::Cookware(n, a)),
-        (ingredients(), component_amount()).prop_map(|(n, a)| Piece::Ingredient(n, a)),
+        (modifier(), ingredients(), component_amount())
+            .prop_map(|(m, n, a)| Piece::Ingredient(m, n, a)),
         (proptest::option::of(names()), timer_amount()).prop_map(|(n, a)| Piece::Timer(n, a)),
     ]
+}
+
+/// Whether cooklang reads the whole name without braces: any punctuation or
+/// space ends it there.
+fn needs_no_braces(name: &str) -> bool {
+    name.chars().all(char::is_alphanumeric)
 }
 
 fn render_piece(piece: &Piece) -> String {
     match piece {
         Piece::Text(text) => text.to_string(),
-        Piece::Cookware(name, None) if !name.contains(' ') => format!("#{name} "),
+        Piece::Cookware(name, None) if needs_no_braces(name) => format!("#{name} "),
         Piece::Cookware(name, amount) => {
             format!("#{name}{{{}}} ", amount.as_deref().unwrap_or(""))
         }
-        Piece::Ingredient(name, None) if !name.contains(' ') => format!("@{name} "),
-        Piece::Ingredient(name, amount) => {
-            format!("@{name}{{{}}} ", amount.as_deref().unwrap_or(""))
+        Piece::Ingredient(modifier, name, amount) => {
+            let sigil = match modifier {
+                Modifier::Plain => "@",
+                Modifier::Reference => "@&",
+                Modifier::Hidden => "@-",
+            };
+            match amount {
+                None if needs_no_braces(name) => format!("{sigil}{name} "),
+                _ => format!("{sigil}{name}{{{}}} ", amount.as_deref().unwrap_or("")),
+            }
         }
         Piece::Timer(name, (amount, _)) => format!("~{}{{{amount}}} ", name.unwrap_or("")),
     }
@@ -366,6 +395,25 @@ fn render_piece(piece: &Piece) -> String {
 struct Section {
     name: Option<&'static str>,
     steps: Vec<Vec<Piece>>,
+}
+
+/// Turns each reference without an earlier definition into a definition:
+/// cooklang refuses the whole recipe otherwise. Names match without regard to
+/// case.
+fn define_before_reference(mut sections: Vec<Section>) -> Vec<Section> {
+    let mut defined = HashSet::new();
+    for piece in sections
+        .iter_mut()
+        .flat_map(|s| s.steps.iter_mut().flatten())
+    {
+        if let Piece::Ingredient(modifier, name, _) = piece {
+            let is_new = defined.insert(name.to_lowercase());
+            if is_new && *modifier == Modifier::Reference {
+                *modifier = Modifier::Plain;
+            }
+        }
+    }
+    sections
 }
 
 fn recipe() -> impl Strategy<Value = (Option<String>, Vec<Section>)> {
@@ -385,7 +433,7 @@ fn recipe() -> impl Strategy<Value = (Option<String>, Vec<Section>)> {
             Just("-1".to_string()),
             Just("99999999999".to_string()),
         ]),
-        proptest::collection::vec(section, 0..4),
+        proptest::collection::vec(section, 0..4).prop_map(define_before_reference),
     )
 }
 
@@ -554,9 +602,12 @@ fn fixed_recipes() -> Vec<(&'static str, Vec<Section>)> {
     let section = |name, steps| Section { name, steps };
     let pan = || Piece::Cookware("pan", None);
     let timer = |amount: &str, seconds| Piece::Timer(None, (amount.to_string(), seconds));
+    let salt = |modifier, amount: Option<&str>| {
+        Piece::Ingredient(modifier, "salt", amount.map(str::to_string))
+    };
     let one_of_each = || {
         vec![
-            Piece::Ingredient("salt", None),
+            salt(Modifier::Plain, None),
             pan(),
             timer("1%minutes", Some(60.0)),
         ]
@@ -604,6 +655,33 @@ fn fixed_recipes() -> Vec<(&'static str, Vec<Section>)> {
                 section(None, vec![one_of_each()]),
             ],
         ),
+        (
+            "a reference in a later section",
+            vec![
+                section(Some("Dough"), vec![vec![salt(Modifier::Plain, None)]]),
+                section(Some("Topping"), vec![vec![salt(Modifier::Reference, None)]]),
+            ],
+        ),
+        (
+            "a hidden ingredient and a reference to it",
+            vec![section(
+                None,
+                vec![vec![
+                    salt(Modifier::Hidden, Some("")),
+                    salt(Modifier::Reference, None),
+                ]],
+            )],
+        ),
+        (
+            "a reference with text after a definition with a unit",
+            vec![section(
+                None,
+                vec![vec![
+                    salt(Modifier::Plain, Some("1%l")),
+                    salt(Modifier::Reference, Some("a few")),
+                ]],
+            )],
+        ),
     ]
 }
 
@@ -613,10 +691,26 @@ fn every_component_becomes_one_row() {
         println!("fixed recipe: {case}");
         assert!(check_recipe(&None, &sections), "{case} was refused");
     }
+    let refusal = parse_text("Go @&salt.\n")
+        .err()
+        .expect("a reference needs a definition");
+    assert!(refusal.contains("Reference not found"), "{refusal}");
+    let unbraced = parse_text("Go @sea-salt.\n").unwrap();
+    let names: Vec<Value> = rows(&unbraced, "ingredient_use")
+        .iter()
+        .map(|u| cell(u, "raw_name"))
+        .collect();
+    assert_eq!(
+        names,
+        [s("sea")],
+        "a name without braces ends at the hyphen"
+    );
 
     let accepted = Cell::new(0);
     let later_section_cookware = Cell::new(0);
     let timed = Cell::new(0);
+    let referencing = Cell::new(0);
+    let hiding = Cell::new(0);
     let tally = |count: &Cell<u32>, hit: bool| count.update(|n| n + u32::from(hit));
     TestRunner::new(ProptestConfig {
         cases: 256,
@@ -635,6 +729,14 @@ fn every_component_becomes_one_row() {
                     .any(|(section, _)| *section > Some(0)),
             );
             tally(&timed, placed.timer_seconds.iter().any(Option::is_some));
+            let has = |wanted| {
+                sections
+                    .iter()
+                    .flat_map(|s| s.steps.iter().flatten())
+                    .any(|p| matches!(p, Piece::Ingredient(m, ..) if *m == wanted))
+            };
+            tally(&referencing, has(Modifier::Reference));
+            tally(&hiding, has(Modifier::Hidden));
         }
         Ok(())
     })
@@ -647,6 +749,8 @@ fn every_component_becomes_one_row() {
             later_section_cookware,
         ),
         ("accepted with a timer that has seconds", timed),
+        ("accepted with a reference", referencing),
+        ("accepted with a hidden ingredient", hiding),
     ] {
         println!("drawn recipes {what}: {}", count.get());
         assert!(count.get() > 0, "no drawn recipe was {what}");
