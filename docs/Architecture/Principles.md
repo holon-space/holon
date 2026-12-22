@@ -682,9 +682,12 @@ engine transaction: `doc.transact(|view| plan(text, view))`.
 - A pure transition that only needs the date reads a coarse `Today` place, not
   `Clock`.
 
-Built today: the `petri-workflow` executor takes `now: Duration` on each call that
-can move time, and it has no next-due output and no `Tick` transition. The
-bullets above are the target. The places and transitions that this section and
+Built today: the next-due output. `Executor::next_due` reads the same list of
+timers that a step fires from. `Shell::due` of `holon-net-shell` waits for it, for
+a due time of the owner, or for a queued effect, and netd waits on it with the due
+time of its probes. Not built: the `Tick` transition. The `petri-workflow` executor
+takes `now: Duration` on each call that can move time. The other bullets above are
+the target. The places and transitions that this section and
 the companion rules name (`Tick`, `Clock`, `Today`, `Dirty`, `LastWritten`,
 `Poisoned`) are design names, not built items.
 

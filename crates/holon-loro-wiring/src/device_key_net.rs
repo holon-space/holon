@@ -419,7 +419,7 @@ async fn drive(shell: Shell, effects: Arc<Effects>) {
                     .unwrap_or_else(|e| panic!("the device-key net stopped: {e}"));
             }
         }
-        shell.fired().await;
+        shell.due(None).await;
     }
 }
 

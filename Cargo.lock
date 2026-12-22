@@ -6238,10 +6238,13 @@ dependencies = [
 name = "holon-net-shell"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "holon-api",
  "holon-net",
  "holon-pattern",
+ "holon-transition-contract",
  "libc",
+ "petri-workflow",
  "proptest 1.11.0",
  "serde_json",
  "tempfile",

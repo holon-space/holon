@@ -230,9 +230,7 @@ physical_time	crates/holon-net-shell/src/effect.rs	std::thread::sleep(Duration::
 physical_time	crates/holon-net-shell/src/effect.rs	std::thread::sleep(Duration::from_millis(1));
 physical_time	crates/holon-net-shell/src/effect.rs	std::thread::sleep(Duration::from_millis(1));
 physical_time	crates/holon-net-shell/src/effect.rs	tokio::time::sleep(POLL).await;
-physical_time	crates/holon-net-shell/src/lib.rs	epoch: Instant::now(),
 physical_time	crates/holon-net-shell/src/probe.rs	() = tokio::time::sleep(command.timeout.duration()) => None,
-physical_time	crates/holon-netd/src/host.rs	() = tokio::time::sleep(TICK) => {}
 physical_time	crates/holon-org-format/src/models.rs	self.updated_at = holon_api::clock::now_millis();
 physical_time	crates/holon-org-format/src/parser.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-org-format/src/parser.rs	let now = holon_api::clock::now_millis();

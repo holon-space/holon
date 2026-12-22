@@ -36,3 +36,4 @@ libc = "0.2"
 proptest.workspace = true
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", tag = "rmcp-v0.12.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

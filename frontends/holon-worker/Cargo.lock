@@ -2994,6 +2994,7 @@ dependencies = [
 name = "holon-net-shell"
 version = "0.1.0"
 dependencies = [
+ "holon-api",
  "holon-net",
  "libc",
  "serde_json",

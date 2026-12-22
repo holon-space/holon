@@ -176,8 +176,9 @@ Constraints:
 - **Time is a Clock place.** Timed transitions read it through read arcs.
   To L0 it is an ordinary place. The driver advances it by firing the
   external `Tick` transition with `now` in its binding, at the due times of
-  its next-due index (a rebuildable cache). The time rule, and what is built
-  today, are in
+  its next-due index (a rebuildable cache). Built today is the next-due output
+  (`Executor::next_due`), computed from the timers at each read; `Tick` is not
+  built. The time rule is in
   [Principles.md](Principles.md#functional-core-imperative-shell).
 - **Compiler.** Compiles each high-level transition into L0 places and L0
   transitions. Features it compiles:
