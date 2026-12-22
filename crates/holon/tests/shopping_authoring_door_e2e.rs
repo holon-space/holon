@@ -480,3 +480,66 @@ async fn deleting_a_shopping_item_is_pushed_to_the_peer_and_does_not_come_back()
     );
     Ok(())
 }
+
+/// An example, not a property: it pins the one refusal of the real `create`
+/// that the mirror of `remote_list_reconcile_pbt.rs` models. The input space is
+/// drawn there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_deletion_the_peer_still_lists_comes_back_and_the_next_round_is_quiet()
+-> Result<()> {
+    let ctx = E2ETestContext::new().await?;
+    let peer = FakePeer::seeded(&[("Milch", "R"), ("Spaghetti", "Trocken")])
+        .with_counts(&[("Spaghetti", "500g")]);
+    let reconciler = RemoteListReconciler::new(connection());
+    sync_round(&ctx, &peer, &reconciler).await?;
+
+    let milch = stored_id(&ctx, "Milch").await?;
+    let eight_days_ago = chrono::Utc::now() - chrono::Duration::days(8);
+    ctx.execute_op(
+        "shopping_item",
+        "set_field",
+        params(&[
+            ("id", Value::String(milch.clone())),
+            ("field", Value::String("deleted_at".to_string())),
+            ("value", Value::String(eight_days_ago.to_rfc3339())),
+        ]),
+    )
+    .await?;
+    let peer = peer.with_counts(&[("Spaghetti", "1kg")]);
+
+    sync_round(&ctx, &peer, &reconciler).await?;
+    assert_eq!(
+        stored_rows(&ctx).await?,
+        vec![("Milch".to_string(), None), ("Spaghetti".to_string(), None)],
+        "both items must be live"
+    );
+    assert_eq!(
+        stored_id(&ctx, "Milch").await?,
+        milch,
+        "the item comes back under its own id"
+    );
+    let counts = stored_counts(&ctx).await?;
+    match &counts[1] {
+        (name, Value::Quantity(cell)) => {
+            assert_eq!((name.as_str(), cell.original()), ("Spaghetti", "1kg"));
+        }
+        other => panic!("the round must take the later item's new amount, got {other:?}"),
+    }
+
+    let quiet = sync_round(&ctx, &peer, &reconciler).await?;
+    assert!(
+        quiet.local.len() == 2
+            && quiet
+                .local
+                .iter()
+                .all(|intent| matches!(intent, LocalIntent::TouchWatermark { .. })),
+        "a settled list must only move its watermarks, got {:?}",
+        quiet.local
+    );
+    assert!(
+        peer.commands().is_empty(),
+        "nothing is sent to the peer, got {:?}",
+        peer.commands()
+    );
+    Ok(())
+}

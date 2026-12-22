@@ -389,6 +389,9 @@ impl LocalRowReader for FixtureRows {
 /// be reconciled against the same snapshot. This is the mirror write the
 /// dispatcher performs in production, spelled once here for tests that have no
 /// dispatcher.
+///
+/// An `Insert` on an id the mirror holds is an error, as the store's `create`
+/// refuses one for a type without a title column.
 pub fn apply_local_intents(
     compiled: &CompiledListSync,
     local: &[LocalRow],
@@ -401,6 +404,10 @@ pub fn apply_local_intents(
     for intent in intents {
         match intent {
             LocalIntent::Insert { id, columns } => {
+                anyhow::ensure!(
+                    !by_id.contains_key(id),
+                    "an insert names '{id}', which the mirror already holds"
+                );
                 let mut columns = columns.clone();
                 columns.insert("id".into(), Value::String(id.clone()));
                 by_id.insert(

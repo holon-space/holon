@@ -122,6 +122,8 @@ struct Conn {
     /// Merge value `v` as the peer's JSON carries it.
     remote_merge: fn(i64) -> Value,
     tombstone_column: &'static str,
+    /// The fetch time less the type's `retention_days`.
+    oldest_live_tombstone: &'static str,
     watermark_column: &'static str,
 }
 
@@ -154,6 +156,7 @@ fn shopping() -> Conn {
         local_merge: amount,
         remote_merge: amount,
         tombstone_column: "deleted_at",
+        oldest_live_tombstone: "2026-09-07T12:00:00+00:00",
         watermark_column: "last_seen_remote",
     }
 }
@@ -171,6 +174,7 @@ fn tasks() -> Conn {
         local_merge: |v| Value::Float(v as f64),
         remote_merge: Value::Integer,
         tombstone_column: "removed_at",
+        oldest_live_tombstone: "2026-09-11T12:00:00+00:00",
         watermark_column: "synced_at",
     }
 }
@@ -187,6 +191,8 @@ fn connections() -> Vec<Conn> {
 enum Tombstone {
     None,
     Fresh,
+    /// Exactly as old as the type's retention window.
+    OldestLive,
     Expired,
 }
 
@@ -213,6 +219,7 @@ fn placement() -> impl Strategy<Value = Placement> {
     let tomb = prop_oneof![
         6 => Just(Tombstone::None),
         2 => Just(Tombstone::Fresh),
+        1 => Just(Tombstone::OldestLive),
         1 => Just(Tombstone::Expired),
     ];
     prop_oneof![
@@ -235,10 +242,11 @@ fn scenario() -> impl Strategy<Value = Scenario> {
     prop::collection::vec(placement(), 0..8).prop_map(Scenario)
 }
 
-fn tombstone_value(tomb: Tombstone) -> Value {
+fn tombstone_value(conn: &Conn, tomb: Tombstone) -> Value {
     match tomb {
         Tombstone::None => Value::Null,
         Tombstone::Fresh => Value::String(FRESH_TOMBSTONE.into()),
+        Tombstone::OldestLive => Value::String(conn.oldest_live_tombstone.into()),
         Tombstone::Expired => Value::String(EXPIRED_TOMBSTONE.into()),
     }
 }
@@ -259,7 +267,7 @@ fn local_row(
     }
     columns.insert(conn.merge_column.into(), (conn.local_merge)(count));
     columns.insert("checked".into(), Value::Integer(i64::from(checked)));
-    columns.insert(conn.tombstone_column.into(), tombstone_value(tomb));
+    columns.insert(conn.tombstone_column.into(), tombstone_value(conn, tomb));
     columns.insert(
         conn.watermark_column.into(),
         if seen {
@@ -392,6 +400,255 @@ fn deleted_ids(outcome: &ReconcileOutcome) -> BTreeSet<String> {
 // Properties. Each runs over EVERY connection.
 // ---------------------------------------------------------------------------
 
+/// Prints the case before it runs and its failure before proptest shrinks it,
+/// so a red is told apart from a run that hangs.
+fn reported(
+    case: &str,
+    check: impl FnOnce() -> Result<(), TestCaseError>,
+) -> Result<(), TestCaseError> {
+    eprintln!("case: {case}");
+    let outcome = check();
+    if let Err(e) = &outcome {
+        eprintln!("RED: {e}");
+    }
+    outcome
+}
+
+fn check_a_round_converges(scenario: &Scenario) -> Result<(), TestCaseError> {
+    for conn in connections() {
+        let (local, snapshot) = sides(&conn, scenario);
+        let reconciler = RemoteListReconciler::new(conn.compiled.clone());
+        let first = reconciler
+            .reconcile(&local, &snapshot)
+            .expect("first round");
+        let settled = apply_local_intents(&conn.compiled, &local, &first.local)
+            .expect("the first round's writes land");
+        let second = reconciler
+            .reconcile(&settled, &snapshot)
+            .expect("second round");
+
+        let unsettled: Vec<_> = second
+            .local
+            .iter()
+            .filter(|intent| !matches!(intent, LocalIntent::TouchWatermark { .. }))
+            .collect();
+        prop_assert!(
+            unsettled.is_empty(),
+            "{}: a settled mirror still decides {unsettled:?}",
+            conn.label
+        );
+        // Pushes DO survive: a tombstone the peer has not accepted yet is
+        // still outstanding after a local write, and the round commits it.
+        // What must not survive is a push the first round already resolved
+        // by writing locally.
+        prop_assert!(
+            second.push.len() <= first.push.len(),
+            "{}: the second round pushes MORE than the first",
+            conn.label
+        );
+    }
+    Ok(())
+}
+
+fn written(
+    conn: &Conn,
+    local: &[LocalRow],
+    intents: &[LocalIntent],
+) -> Result<Vec<LocalRow>, TestCaseError> {
+    apply_local_intents(&conn.compiled, local, intents)
+        .map_err(|e| TestCaseError::fail(format!("{}: the round's writes: {e:#}", conn.label)))
+}
+
+/// The one mirror row that carries the identity `n`, whatever its id is.
+fn only_row_of<'a>(
+    conn: &Conn,
+    rows: &'a [LocalRow],
+    n: u8,
+) -> Result<&'a LocalRow, TestCaseError> {
+    let held: Vec<&LocalRow> = rows
+        .iter()
+        .filter(|row| {
+            (conn.identity)(n)
+                .iter()
+                .all(|(column, value)| row.columns.get(*column) == Some(value))
+        })
+        .collect();
+    match held.as_slice() {
+        [row] => Ok(row),
+        other => Err(TestCaseError::fail(format!(
+            "{}: identity {n} must have one row, got {other:?}",
+            conn.label
+        ))),
+    }
+}
+
+/// What a round does to every tombstone of the scenario. `own_ids` gives the
+/// mirror rows ids the peer does not use, where the key does not read the id.
+fn check_what_becomes_of_a_deletion(
+    scenario: &Scenario,
+    own_ids: bool,
+) -> Result<(), TestCaseError> {
+    for conn in connections() {
+        let (mut local, snapshot) = sides(&conn, scenario);
+        if own_ids && conn.compiled.spec().key != ".id" {
+            for row in &mut local {
+                row.id = format!("{}-own", row.id);
+                row.columns
+                    .insert("id".into(), Value::String(row.id.clone()));
+            }
+        }
+        let reconciler = RemoteListReconciler::new(conn.compiled.clone());
+        let round = reconciler.reconcile(&local, &snapshot).expect("the round");
+
+        for (at, intent) in round.local.iter().enumerate() {
+            let LocalIntent::Insert { id, .. } = intent else {
+                continue;
+            };
+            if local.iter().any(|row| row.id == *id) {
+                prop_assert!(
+                    at > 0 && round.local[at - 1] == LocalIntent::ReapTombstone { id: id.clone() },
+                    "{}: {id} is held, so its insert must follow its removal directly: {:?}",
+                    conn.label,
+                    round.local
+                );
+            }
+        }
+
+        let settled = written(&conn, &local, &round.local)?;
+        for (index, placement) in scenario.0.iter().enumerate() {
+            let n = index as u8;
+            match *placement {
+                Placement::Both {
+                    tomb: Tombstone::Expired,
+                    remote_count,
+                    remote_checked,
+                    ..
+                } => {
+                    let row = only_row_of(&conn, &settled, n)?;
+                    let was = only_row_of(&conn, &local, n)?;
+                    let shown = ["id", conn.tombstone_column, conn.merge_column, "checked"]
+                        .map(|column| row.columns.get(column).cloned());
+                    prop_assert_eq!(
+                        (row.id.as_str(), shown),
+                        (
+                            was.id.as_str(),
+                            [
+                                Some(Value::String(was.id.clone())),
+                                Some(Value::Null),
+                                Some((conn.remote_merge)(remote_count)),
+                                Some(Value::Integer(i64::from(remote_checked))),
+                            ]
+                        ),
+                        "{}: identity {} must be live again under its own id with the peer's \
+                         values",
+                        conn.label,
+                        n
+                    );
+                }
+                Placement::Both {
+                    tomb: Tombstone::Fresh | Tombstone::OldestLive,
+                    ..
+                } => {
+                    let was = only_row_of(&conn, &local, n)?;
+                    prop_assert_eq!(only_row_of(&conn, &settled, n)?, was);
+                    prop_assert!(
+                        round.push.iter().any(
+                            |push| matches!(push, PushIntent::Remove { row, .. } if row == was)
+                        ),
+                        "{}: the peer is not told that {} is deleted",
+                        conn.label,
+                        was.id
+                    );
+                }
+                Placement::LocalOnly {
+                    tomb: Tombstone::Expired | Tombstone::Fresh | Tombstone::OldestLive,
+                    ..
+                } => prop_assert!(
+                    only_row_of(&conn, &settled, n).is_err(),
+                    "{}: a deletion the peer has too must leave no row",
+                    conn.label
+                ),
+                Placement::RemoteOnly
+                | Placement::LocalOnly {
+                    tomb: Tombstone::None,
+                    ..
+                }
+                | Placement::Both {
+                    tomb: Tombstone::None,
+                    ..
+                } => {}
+            }
+        }
+
+        for stopped_after in 0..=round.local.len() {
+            let partial = written(&conn, &local, &round.local[..stopped_after])?;
+            let next = reconciler
+                .reconcile(&partial, &snapshot)
+                .expect("the round after a stop");
+            let resumed = written(&conn, &partial, &next.local)?;
+            for (index, placement) in scenario.0.iter().enumerate() {
+                if let Placement::RemoteOnly
+                | Placement::Both {
+                    tomb: Tombstone::None | Tombstone::Expired,
+                    ..
+                } = placement
+                {
+                    let row = only_row_of(&conn, &resumed, index as u8)?;
+                    prop_assert_eq!(
+                        row.columns.get(conn.tombstone_column),
+                        Some(&Value::Null),
+                        "{}: {} is still deleted after a round that stopped after {} writes and \
+                         the round after it",
+                        conn.label,
+                        row.id,
+                        stopped_after
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn deletion_examples() -> Vec<Scenario> {
+    let both = |tomb, local_count, remote_count| Placement::Both {
+        tomb,
+        local_count,
+        remote_count,
+        local_checked: false,
+        remote_checked: true,
+    };
+    let gone = |tomb| Placement::LocalOnly {
+        ever_seen: true,
+        tomb,
+    };
+    vec![
+        Scenario(vec![both(Tombstone::Expired, 1, 2)]),
+        Scenario(vec![gone(Tombstone::Expired)]),
+        Scenario(vec![both(Tombstone::Fresh, 1, 2)]),
+        Scenario(vec![both(Tombstone::OldestLive, 1, 2)]),
+        Scenario(vec![
+            both(Tombstone::Expired, 1, 2),
+            both(Tombstone::Expired, 0, 0),
+            both(Tombstone::None, 1, 2),
+        ]),
+        Scenario(vec![]),
+    ]
+}
+
+#[test]
+fn the_fixed_deletions_settle() {
+    for scenario in deletion_examples() {
+        for own_ids in [false, true] {
+            reported(&format!("own ids {own_ids}, {scenario:?}"), || {
+                check_a_round_converges(&scenario)?;
+                check_what_becomes_of_a_deletion(&scenario, own_ids)
+            })
+            .expect("the fixed case");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
@@ -400,34 +657,21 @@ proptest! {
     /// that never quiesces cannot tell a real remote change from its own echo.
     #[test]
     fn a_round_converges_against_an_unchanged_snapshot(scenario in scenario()) {
-        for conn in connections() {
-            let (local, snapshot) = sides(&conn, &scenario);
-            let reconciler = RemoteListReconciler::new(conn.compiled.clone());
-            let first = reconciler.reconcile(&local, &snapshot).expect("first round");
-            let settled = apply_local_intents(&conn.compiled, &local, &first.local)
-                .expect("the first round's writes land");
-            let second = reconciler.reconcile(&settled, &snapshot).expect("second round");
+        reported(&format!("{scenario:?}"), || check_a_round_converges(&scenario))?;
+    }
 
-            let unsettled: Vec<_> = second
-                .local
-                .iter()
-                .filter(|intent| !matches!(intent, LocalIntent::TouchWatermark { .. }))
-                .collect();
-            prop_assert!(
-                unsettled.is_empty(),
-                "{}: a settled mirror still decides {unsettled:?}",
-                conn.label
-            );
-            // Pushes DO survive: a tombstone the peer has not accepted yet is
-            // still outstanding after a local write, and the round commits it.
-            // What must not survive is a push the first round already resolved
-            // by writing locally.
-            prop_assert!(
-                second.push.len() <= first.push.len(),
-                "{}: the second round pushes MORE than the first",
-                conn.label
-            );
-        }
+    /// A deletion the peer was not told about inside the window is undone: the
+    /// row is live again under its own id with the peer's values. One still in
+    /// the window is pushed and left alone, one the peer shares leaves no row,
+    /// and a round that stops between two writes is finished by the next one.
+    #[test]
+    fn an_expired_deletion_the_peer_still_lists_comes_back(
+        scenario in scenario(),
+        own_ids in any::<bool>(),
+    ) {
+        reported(&format!("own ids {own_ids}, {scenario:?}"), || {
+            check_what_becomes_of_a_deletion(&scenario, own_ids)
+        })?;
     }
 
     /// A row the peer has never carried is never deleted by its absence. This
@@ -608,7 +852,8 @@ proptest! {
             let written = ids_of(outcome.local.iter());
 
             for (index, placement) in scenario.0.iter().enumerate() {
-                let Placement::Both { tomb: Tombstone::Fresh, .. } = *placement else {
+                let Placement::Both { tomb: Tombstone::Fresh | Tombstone::OldestLive, .. } = *placement
+                else {
                     continue;
                 };
                 let id = (conn.row_id)(index as u8);
