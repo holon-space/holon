@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -48,6 +49,8 @@ const SLOW_PERIOD: Duration = Duration::from_secs(300);
 const WINDOW_START: Duration = Duration::from_secs(331);
 const WINDOW: Duration = Duration::from_secs(600);
 const HANG_GUARD: Duration = Duration::from_secs(120);
+const PROBE_BOUND: Duration = Duration::from_secs(30);
+static PROBES: AtomicUsize = AtomicUsize::new(0);
 const COPIES: usize = 4;
 
 /// The calls a window may add for each added file: one slow scan per slow
@@ -633,6 +636,34 @@ fn is_row_of(file: &EntityUri, path: &Path) -> bool {
 }
 
 impl Session {
+    /// A living loop answers a new file whose headline has no id: an `:ID:`
+    /// line, or a disclosure that names it when a planted fault refuses it.
+    /// The file is read and not the store, whose lock a dead loop can have
+    /// poisoned.
+    async fn lives(&self, root: &Path, mem: &InMemoryFileSystem) -> Result<(), String> {
+        let n = PROBES.fetch_add(1, Ordering::SeqCst);
+        let probe = root.join(format!("probe-{n}.org"));
+        mem.write(&probe, format!("#+ID: probe-{n}\n{NO_ID}").as_bytes())
+            .await
+            .unwrap();
+        let named = probe.display().to_string();
+        let deadline = tokio::time::Instant::now() + PROBE_BOUND;
+        while tokio::time::Instant::now() < deadline {
+            let text = mem.read_to_string(&probe).await.unwrap();
+            if text.lines().any(|l| l.trim_start().starts_with(":ID:"))
+                || self.disclosures.calls().iter().any(|c| c.contains(&named))
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(format!(
+            "file sync has stopped: {} has no :ID: line and no disclosure {PROBE_BOUND:?} after it was written; disclosures: {:?}",
+            probe.display(),
+            self.disclosures.calls()
+        ))
+    }
+
     async fn stop(self) {
         self.shutdown
             .shutdown(Duration::from_secs(30))
@@ -813,6 +844,17 @@ impl Store {
             .insert(uri.clone(), page.clone());
         store.insert(uri, page);
     }
+
+    /// The store lost the row of `id`: its parent lists it no more.
+    fn lose_row(&self, id: &EntityUri) {
+        let row = self.ordering.store.lock().unwrap().remove(id);
+        let row = row.unwrap_or_else(|| panic!("the store holds no row {id}"));
+        let mut children = self.ordering.children.lock().unwrap();
+        let siblings = children
+            .get_mut(&row.parent_id)
+            .unwrap_or_else(|| panic!("the parent of {id} lists no children"));
+        siblings.retain(|c| c != id);
+    }
 }
 
 struct Planted {
@@ -894,6 +936,7 @@ async fn rest_of(case: &Case, copies: usize) -> Result<Rest, String> {
     }
     if case.restart {
         tokio::time::sleep(Duration::from_secs(30)).await;
+        session.lives(&root, &mem).await?;
         session.stop().await;
         session = boot(&root, &fs, &mem, &store).await;
     }
@@ -903,6 +946,8 @@ async fn rest_of(case: &Case, copies: usize) -> Result<Rest, String> {
     let mut unrest = session.out_of_class(&vault, &store);
     unrest.extend(session.unrest());
     if !unrest.is_empty() {
+        // A dead loop is named as such, not as unrest.
+        session.lives(&root, &mem).await?;
         return Err(format!(
             "the vault of {copies} cop(ies) is not at rest {WINDOW_START:?} after the start: {}",
             unrest.join("; ")
@@ -916,20 +961,7 @@ async fn rest_of(case: &Case, copies: usize) -> Result<Rest, String> {
         calls: fs.counts().since(&calls_before),
         net_occurrences: session.net_occurrences() - net_before,
     };
-    let live = root.join("c0").join("live.org");
-    mem.write(&live, page("c0-live", "c0-live-h").as_bytes())
-        .await
-        .unwrap();
-    let doc = EntityUri::block("c0-live");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !store.docs.by_id.lock().unwrap().contains_key(&doc) {
-        if tokio::time::Instant::now() > deadline {
-            return Err(format!(
-                "after the window of the vault of {copies} cop(ies), a new file did not reach the store within 60 s: the loop is dead"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    session.lives(&root, &mem).await?;
     session.stop().await;
     Ok(rest)
 }
@@ -939,9 +971,7 @@ async fn rest_of(case: &Case, copies: usize) -> Result<Rest, String> {
 async fn contest(vault: &[Copy], store: &Store, mem: &InMemoryFileSystem) {
     for copy in vault {
         for (doc, refused, text) in &copy.contested {
-            let doc = EntityUri::block(doc);
-            let row = store.ordering.store.lock().unwrap().remove(&doc);
-            assert!(row.is_some(), "the store holds no row {doc}");
+            store.lose_row(&EntityUri::block(doc));
             mem.write(refused, text.as_bytes()).await.unwrap();
         }
     }
@@ -1197,6 +1227,7 @@ fn a_paused_clock_moves_a_retry_of_the_net() {
             written.contains(":ID:") && written != unwritten,
             "the refused write was not tried again within 6 s of the paused clock: {written:?}"
         );
+        session.lives(&root, &mem).await.unwrap();
         session.stop().await;
     });
 }
@@ -1407,7 +1438,10 @@ struct Run {
 impl Run {
     /// Stops the loop, then boots a new one over the same files and store:
     /// two loops never run at once.
-    async fn restart(&mut self) {
+    async fn restart(&mut self) -> Result<(), String> {
+        self.session
+            .lives(&self.planted.root, &self.planted.mem)
+            .await?;
         self.session
             .shutdown
             .shutdown(Duration::from_secs(30))
@@ -1421,6 +1455,7 @@ impl Run {
         )
         .await;
         drop(std::mem::replace(&mut self.session, next));
+        Ok(())
     }
 
     fn has_block(&self, id: &str) -> bool {
@@ -1538,16 +1573,9 @@ async fn start(job: Job, f: &JobFiles, run: &Run) {
     let mem = &run.planted.mem;
     match job {
         Job::RefusedFile(Claim::BlockSlug) => {
-            let doc = EntityUri::block(&format!("{}-a", f.id));
-            let row = run
-                .planted
+            run.planted
                 .store
-                .ordering
-                .store
-                .lock()
-                .unwrap()
-                .remove(&doc);
-            assert!(row.is_some(), "the store holds no row {doc}");
+                .lose_row(&EntityUri::block(&format!("{}-a", f.id)));
             let b = page(&format!("{}-b", f.id), &format!("{}-slug", f.id));
             mem.write(&f.b, b.as_bytes()).await.unwrap();
         }
@@ -1912,7 +1940,7 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
     }
     if case.restart {
         tokio::time::sleep_until(started + RESTART_AT).await;
-        run.restart().await;
+        run.restart().await?;
     }
     tokio::time::sleep_until(started + WINDOW_START - SHORT_FAULT).await;
     for (job, f) in &mut files {
@@ -1928,7 +1956,13 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
     }
     tokio::time::sleep_until(started + WINDOW_START).await;
     for (job, f) in &mut files {
-        in_place(*job, f, &run, &case.vault).await?;
+        if let Err(e) = in_place(*job, f, &run, &case.vault).await {
+            // A dead loop is named as such, not as a cause out of place.
+            run.session
+                .lives(&run.planted.root, &run.planted.mem)
+                .await?;
+            return Err(e);
+        }
     }
     let ended = tokio::time::Instant::now();
     let tries = |job: Job, f: &JobFiles| match job {
@@ -1991,7 +2025,10 @@ async fn jobs_of(case: JobCase) -> Result<Outcome, String> {
             })
         })
         .collect();
-    lost.extend(hashes_kept_by_the_next_boot(&files, &open_at, &mut run).await);
+    lost.extend(hashes_kept_by_the_next_boot(&files, &open_at, &mut run).await?);
+    run.session
+        .lives(&run.planted.root, &run.planted.mem)
+        .await?;
     run.session.stop().await;
     Ok(Outcome { lost, over_tried })
 }
@@ -2004,7 +2041,7 @@ async fn hashes_kept_by_the_next_boot(
     files: &[(Job, JobFiles)],
     open_at: &[Option<String>],
     run: &mut Run,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let hash = |run: &Run, job: Job, f: &JobFiles| {
         let row = match job {
             Job::HashOfHolonWrite => run.row_of_page(&f.id),
@@ -2022,11 +2059,11 @@ async fn hashes_kept_by_the_next_boot(
         .map(|((job, f), _)| (*job, f))
         .collect();
     if hashed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let before: Vec<String> = hashed.iter().map(|(job, f)| hash(run, *job, f)).collect();
-    run.restart().await;
-    hashed
+    run.restart().await?;
+    Ok(hashed
         .iter()
         .zip(before)
         .filter_map(|((job, f), before)| {
@@ -2038,7 +2075,7 @@ async fn hashes_kept_by_the_next_boot(
                 )
             })
         })
-        .collect()
+        .collect())
 }
 
 fn jobs_paused(case: &JobCase) -> Result<Outcome, String> {
