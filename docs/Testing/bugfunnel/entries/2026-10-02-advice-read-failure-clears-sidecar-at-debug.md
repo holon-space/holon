@@ -3,7 +3,8 @@ id: 2026-10-02-advice-read-failure-clears-sidecar-at-debug
 date: 2026-10-02
 gap: COVERAGE
 secondary: ORACLE
-status: OPEN
+model: none
+status: PARTIAL
 summary: >-
   When an advice read fails, for any reason, the advice weaver clears the advice sidecar
   and logs only at DEBUG, so all advice disappears from the UI with no visible disclosure.
@@ -39,9 +40,11 @@ must become visible. The keystone sees an empty sidecar as a valid "no advice" s
 
 ## Remedy
 
-OPEN. Rung that closes the gap: a frontend test (the advice-weaver unit tier, with a
-`QueryEngine` double) whose canonical read returns a non-"table not found" error. It asserts
-that the failure is raised as a condition or a returned error, not cleared at DEBUG. It goes red
-today. Fix direction: tolerate only the named boot-race error (matview not created yet), and
-surface every other error. Change the `debug_assert!` on the active-rule count to an `assert!`
-or a disclosed refusal.
+- Repaired: a failed rule read and a failed canonical read log at WARN and still clear the advice. A
+  rule watch that does not start logs at ERROR; a data watch that does not start, and each watch that
+  ends, log at WARN.
+- `discover_active_rule` gives "no rule" and "the read failed" as two answers.
+- Test: `advice_weaver::tests::session` draws one failed read, failed watch or ended watch per case and
+  demands one line at WARN or higher for each. It was red before the repair.
+- OPEN: the user does not see the failure in the UI, only the log has it.
+- OPEN: a release build still keeps one of two active rules without a message.
