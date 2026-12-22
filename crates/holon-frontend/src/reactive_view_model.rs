@@ -321,8 +321,12 @@ pub fn parse_view_modes(json: &str) -> Result<Vec<ViewMode>, String> {
 impl ViewModeSwitch {
     /// Switch to mode `mode`, built from the `tmpl_mode_*` prop the builder
     /// stored for it. A mode with no usable template draws an error node in
-    /// the slot.
+    /// the slot. The mode the slot already draws stays as it is.
     pub fn switch_mode(&self, mode: &str, services: &Arc<dyn crate::reactive::BuilderServices>) {
+        let active = self.props.lock_ref().get("active_mode").cloned();
+        if active == Some(Value::String(mode.to_string())) {
+            return;
+        }
         match self.mode_template(mode) {
             Ok(template) => self.switch(mode, &template, services),
             Err(message) => {
@@ -352,8 +356,7 @@ impl ViewModeSwitch {
 
     /// Switch to mode `mode`. Its `template` is built exactly as the first
     /// paint builds it, so the click and the first paint give one answer for
-    /// one source; the slot's collection only takes the new item template
-    /// when the built layout equals the one it already draws.
+    /// one source.
     fn switch(
         &self,
         mode: &str,
@@ -362,26 +365,8 @@ impl ViewModeSwitch {
     ) {
         let built = services.interpret(template, &self.ctx);
         mark_active_mode(&mut self.props.lock_mut(), mode, &built);
-        let retemplate = {
-            let current = self.slot.lock_ref();
-            match (current.collection.as_ref(), built.collection.as_ref()) {
-                (Some(current), Some(new)) if current.layout() == new.layout() => new
-                    .item_template()
-                    .map(|template| (current.clone(), template.clone())),
-                _ => None,
-            }
-        };
-        match retemplate {
-            Some((view, template)) => view.set_template(template),
-            None => {
-                crate::reactive_view::start_reactive_views(
-                    &built,
-                    services,
-                    &services.runtime_handle(),
-                );
-                self.slot.set(Arc::new(built));
-            }
-        }
+        crate::reactive_view::start_reactive_views(&built, services, &services.runtime_handle());
+        self.slot.set(Arc::new(built));
     }
 }
 

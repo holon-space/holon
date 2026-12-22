@@ -650,7 +650,7 @@ type InterpretRowFn = dyn Fn(
     + Sync;
 
 /// Shared, lock-guarded snapshot of the rows currently backing a flat
-/// driver, keyed for stable-identity lookups on the next diff.
+/// or grouped driver, keyed for stable-identity lookups on the next diff.
 type RowEntries = Arc<Mutex<Vec<(holon_api::RowKey, Arc<holon_api::widget_spec::DataRow>)>>>;
 
 enum ReactiveViewInner {
@@ -672,9 +672,6 @@ enum ReactiveViewInner {
         layout: CollectionVariant,
         data_source: Arc<dyn ReactiveRowProvider>,
         item_template: RenderExpr,
-        /// Shared template Mutable — cloned into the flat driver so a single
-        /// `set_template()` call re-interprets all items' props in place.
-        template_mutable: Mutable<RenderExpr>,
         /// When set, the driver sorts incoming rows by this column name
         /// before pushing them into `items`. Only plain `col(name)` sort keys
         /// are supported — expression-derived keys are a compile error.
@@ -784,14 +781,12 @@ impl ReactiveView {
         initial_space: Option<AvailableSpace>,
         child_space_fn: Option<Arc<ChildSpaceFn>>,
     ) -> Self {
-        let template_mutable = Mutable::new(config.item_template.clone());
         let sort_key = config.sort_key;
         Self {
             inner: ReactiveViewInner::Collection {
                 layout: config.layout,
                 data_source,
                 item_template: config.item_template,
-                template_mutable,
                 sort_key,
                 space: Mutable::new(initial_space),
                 child_space_fn,
@@ -967,24 +962,6 @@ impl ReactiveView {
         }
     }
 
-    /// Set the collection's item template at runtime.
-    ///
-    /// The template driver (spawned by `start()`) watches this Mutable and
-    /// re-interprets all items' props in place when it changes. GPUI's props
-    /// watchers detect the change and re-render — no full rebuild needed.
-    pub fn set_template(&self, new_template: RenderExpr) {
-        match &self.inner {
-            ReactiveViewInner::Collection {
-                template_mutable, ..
-            } => {
-                template_mutable.set(new_template);
-            }
-            _ => {
-                tracing::warn!("[ReactiveView::set_template] called on non-collection variant");
-            }
-        }
-    }
-
     /// Per-row template expression for streaming variants. Used together
     /// with `data_source()` to spot collections whose rows are produced
     /// by a given value function.
@@ -1119,21 +1096,10 @@ impl ReactiveView {
                 item_template,
                 space,
                 ..
-            } => {
-                let block_template = Mutable::new(item_template.clone());
-                self.create_flat_driver(
-                    data_source,
-                    item_template,
-                    &block_template,
-                    space,
-                    None,
-                    services,
-                )
-            }
+            } => self.create_flat_driver(data_source, item_template, space, None, services),
             ReactiveViewInner::Collection {
                 data_source,
                 item_template,
-                template_mutable,
                 space,
                 child_space_fn,
                 layout,
@@ -1162,7 +1128,6 @@ impl ReactiveView {
                     self.create_flat_driver(
                         &effective_source,
                         item_template,
-                        template_mutable,
                         space,
                         child_space_fn.clone(),
                         services,
@@ -1816,15 +1781,8 @@ impl ReactiveView {
             }
         };
 
-        // Focus driver: re-interpret affected rows when the focused block
-        // changes. `pick_active_variant` reads `is_focused` from
-        // `services.ui_state(id)` at interpret time; without this driver,
-        // a focus change updates `UiState.focused_block` but rows keep
-        // their stale variant — e.g. clicking a `rendered_text` block
-        // never swaps it for the `editable_text` variant. Companion to
-        // the existing `space_driver` / `profile_driver` pattern in
-        // `create_flat_driver` (which re-interpret on viewport / profile
-        // changes for the same reason).
+        // `pick_active_variant` reads `is_focused` at interpret time, so a row
+        // that gains or loses the focus is re-interpreted.
         let focus_driver: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
             match focus_mutable {
                 Some(m) => {
@@ -1836,25 +1794,13 @@ impl ReactiveView {
                     let get_sort_key = get_sort_key.clone();
                     Box::pin(m.signal_ref(|_| ()).for_each(move |()| {
                         let mut pass = focus_report.pass();
-                        // Mixed rows re-interpret all; stale rows only the
-                        // blocks whose `is_focused` flipped. Focus flips only
-                        // the CANONICAL occurrence of a block.
-                        let affected: Vec<holon_api::RowKey> = match &pass.shown {
-                            Shown::Current => Vec::new(),
-                            Shown::Mixed => row_map.lock().unwrap().keys().cloned().collect(),
-                            Shown::Stale(shown_focus) => {
-                                let mut affected = Vec::new();
-                                for uri in [shown_focus.as_ref(), pass.value.as_ref()]
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    let key = (uri.clone(), holon_api::Occurrence::Canonical);
-                                    if !affected.contains(&key) {
-                                        affected.push(key);
-                                    }
-                                }
-                                affected
-                            }
+                        // Focus flips only the CANONICAL occurrence of a block.
+                        let affected: Vec<holon_api::RowKey> = match pass.flipped() {
+                            Some(blocks) => blocks
+                                .into_iter()
+                                .map(|uri| (uri, holon_api::Occurrence::Canonical))
+                                .collect(),
+                            None => row_map.lock().unwrap().keys().cloned().collect(),
                         };
                         {
                             // The row_map lock is released before the tree lock
@@ -1903,8 +1849,7 @@ impl ReactiveView {
     /// (UpdateAt → set_cloned, InsertAt → insert_cloned, etc.) instead of
     /// rebuilding the entire MutableVec on every CDC change.
     ///
-    /// A separate space driver triggers a full re-interpret when the
-    /// container-query allocation changes (viewport resize, keyboard).
+    /// A write of one of its [`RowInputs`] re-interprets every row.
     ///
     /// With `sort_key`, incremental insert/remove/update falls back to a
     /// full rebuild since the sort position may change.
@@ -1912,7 +1857,6 @@ impl ReactiveView {
         &self,
         data_source: &Arc<dyn ReactiveRowProvider>,
         item_template: &RenderExpr,
-        template_mutable: &Mutable<RenderExpr>,
         space: &Mutable<Option<AvailableSpace>>,
         child_space_fn: Option<Arc<ChildSpaceFn>>,
         services: Arc<dyn crate::reactive::BuilderServices>,
@@ -1927,27 +1871,7 @@ impl ReactiveView {
         };
         let has_sort = sort_key.is_some();
         let report = DriverReport::register(data_source, &services, "flat");
-        let profiles = services.profile_signal();
-        let inputs = Arc::new(FlatInputs {
-            space: InputReport::register(
-                space,
-                &services,
-                format!("space of {}", report.label("flat")),
-            ),
-            profiles: InputReport::register(
-                &profiles,
-                &services,
-                format!("profiles of {}", report.label("flat")),
-            ),
-            focus: services.focused_block_mutable().map(|m| {
-                InputReport::register(&m, &services, format!("focus of {}", report.label("flat")))
-            }),
-        });
-        let template_report = InputReport::register(
-            template_mutable,
-            &services,
-            format!("template of {}", report.label("flat")),
-        );
+        let inputs = Arc::new(RowInputs::register(space, &services, &report.label("flat")));
 
         let target = self.items.clone();
         let space_handle = space.clone();
@@ -1969,8 +1893,6 @@ impl ReactiveView {
             let svc = services.clone();
             let space = space_handle.clone();
             let ds = data_source.clone();
-            // The widget comes from `expr`, not the built template: the
-            // template driver passes the template `set_template` gave it.
             Arc::new(move |expr, data| {
                 let parent_space = space.get_cloned();
                 let fast_widget = match expr {
@@ -2006,7 +1928,7 @@ impl ReactiveView {
         let advice_tmpl = advice_readonly_template();
         let interpret_and_attach = {
             let svc = services.clone();
-            let nif = node_interpret_fn.clone();
+            let nif = node_interpret_fn;
             let ds = data_source.clone();
             let rules = config_rules;
             let advice_tmpl = advice_tmpl.clone();
@@ -2125,7 +2047,7 @@ impl ReactiveView {
             let interpret_row = {
                 let tmpl = item_template.clone();
                 let inputs = inputs.clone();
-                let interpret = interpret_and_attach.clone();
+                let interpret = interpret_and_attach;
                 move |row, occ| {
                     inputs.interpreting(|parent_space| interpret(&tmpl, row, parent_space, occ))
                 }
@@ -2205,110 +2127,13 @@ impl ReactiveView {
             })
         };
 
-        // Space driver: full re-interpret when viewport/container-query
-        // changes.
-        let space_driver = {
-            let rebuild = full_rebuild.clone();
-            let entries = entries.clone();
-            let inputs = inputs.clone();
-            space_handle.signal_ref(|_| ()).for_each(move |()| {
-                inputs
-                    .space
-                    .emitted(|| !entries.lock().unwrap().is_empty(), &*rebuild);
-                async {}
-            })
-        };
-
-        // Profile driver: full re-interpret when the profile cache changes.
-        // `render_entity` resolves the per-row profile inside `interpret`,
-        // but data-driven `interpret_row` only fires on row changes — so an
-        // edit to an entity_profile_yaml block otherwise leaves rows of
-        // OTHER entities frozen at the pre-mutation profile.
-        let profile_driver = {
-            let rebuild = full_rebuild.clone();
-            let entries = entries.clone();
-            let inputs = inputs.clone();
-            profiles.signal_ref(|_| ()).for_each(move |()| {
-                inputs
-                    .profiles
-                    .emitted(|| !entries.lock().unwrap().is_empty(), &*rebuild);
-                async {}
-            })
-        };
-
-        // Focus driver: re-interpret items when the focused block changes.
-        // `pick_active_variant` reads `is_focused` from `services.ui_state(id)`
-        // at interpret time; without this driver, a focus change leaves all
-        // rows on their stale variant — e.g. clicking a `rendered_text` block
-        // never swaps it for the `editable_text` variant. Companion to the
-        // `space_driver` / `profile_driver` pattern above.
-        let focus_driver: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            match services.focused_block_mutable() {
-                Some(m) => {
-                    use futures_signals::signal::SignalExt;
-                    let rebuild = full_rebuild.clone();
-                    let entries = entries.clone();
-                    let inputs = inputs.clone();
-                    Box::pin(m.signal_ref(|_| ()).for_each(move |()| {
-                        let focus = inputs
-                            .focus
-                            .as_ref()
-                            .expect("registered with the focus mutable");
-                        focus.emitted(|| !entries.lock().unwrap().is_empty(), &*rebuild);
-                        async {}
-                    }))
-                }
-                None => Box::pin(std::future::pending()),
-            };
-
-        // Template driver: re-interpret all items' props when the shared
-        // template Mutable changes. Items are updated in place — no new
-        // Arc<ReactiveViewModel>, no MutableVec signals. GPUI's props
-        // watchers detect the changes and call cx.notify(). An item that
-        // becomes or stops being an error node is replaced, as a CDC update
-        // replaces it.
-        let template_driver = {
-            let target = target.clone();
-            let interpret_fn = node_interpret_fn;
-            let interpret = interpret_and_attach;
-            template_mutable.signal_ref(|_| ()).for_each(move |()| {
-                if template_report.owed() {
-                    let mut pass = template_report.pass();
-                    let mut items = target.lock_mut();
-                    for index in 0..items.len() {
-                        let item = items[index].clone();
-                        let row = item.data.get_cloned();
-                        pass.row(|new_tmpl| {
-                            inputs.interpreting(|parent_space| {
-                                match props_under_template(&interpret_fn, &new_tmpl, &row, &item) {
-                                    Some(props) => item.props.set(props),
-                                    None => items.set_cloned(
-                                        index,
-                                        interpret(
-                                            &new_tmpl,
-                                            row,
-                                            parent_space,
-                                            item.occurrence().clone(),
-                                        ),
-                                    ),
-                                }
-                            })
-                        });
-                    }
-                    drop(items);
-                    pass.finish();
-                }
-                async {}
-            })
-        };
-
+        // A row's content also depends on inputs that no row change carries:
+        // the profile of its entity, the focused block and the space.
         Box::pin(async move {
+            let rows_shown = || !entries.lock().unwrap().is_empty();
             futures::future::join(
-                futures::future::join(
-                    futures::future::join(data_driver, space_driver),
-                    futures::future::join(template_driver, profile_driver),
-                ),
-                focus_driver,
+                data_driver,
+                inputs.drive(rows_shown, &*full_rebuild, &*full_rebuild),
             )
             .await;
         })
@@ -2343,7 +2168,6 @@ impl ReactiveView {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         // Snapshot config that the closure needs.
         let target = self.items.clone();
-        let space_handle = space.clone();
         let lane_field = lane_field.to_string();
         let lane_label_default = lane_label_default.to_string();
         let lane_order: Vec<String> = lane_order.to_vec();
@@ -2351,6 +2175,11 @@ impl ReactiveView {
         let tmpl = item_template.clone();
         let ds = data_source.clone();
         let report = DriverReport::register(&ds, &services, "grouped");
+        let inputs = Arc::new(RowInputs::register(
+            space,
+            &services,
+            &report.label("grouped"),
+        ));
         let svc = services;
         let rules: Vec<holon_api::render_types::RuleSpec> = rules.to_vec();
 
@@ -2362,21 +2191,62 @@ impl ReactiveView {
         let label_default_for_partition = lane_label_default.clone();
         let lane_order_for_partition = lane_order.clone();
 
+        let card = {
+            let ds = ds.clone();
+            Arc::new(
+                move |title: &str,
+                      row: &Arc<holon_api::widget_spec::DataRow>,
+                      parent_space: Option<AvailableSpace>| {
+                    // No id guard here, unlike the tree and flat drivers:
+                    // nothing between this point and
+                    // `apply_rules_and_interpret_with_ctx` CONVERTS the `id`
+                    // column (the lane sort reads it as a text tie-break), and
+                    // that call refuses the row.
+                    let handle =
+                        holon_api::data_row_entity_uri(row).and_then(|uri| ds.row_mutable(&uri));
+                    // FU-6: per-card rules: apply. Lane-position (which lane
+                    // this card is in) is available via `lane` positional,
+                    // alongside the card's own columns. Predicate authors can
+                    // write `eq("lane", "Done")` to match cards in specific
+                    // lanes.
+                    let positional = HashMap::from([(
+                        "lane".to_string(),
+                        holon_api::Value::String(title.to_string()),
+                    )]);
+                    let (node, _) = crate::row_pipeline::apply_rules_and_interpret_with_ctx(
+                        row_render_context(row.clone(), handle, svc.as_ref(), parent_space),
+                        &tmpl,
+                        &rules,
+                        row,
+                        positional,
+                        |expr, c| svc.interpret(expr, c),
+                    );
+                    Arc::new(node)
+                },
+            )
+        };
+        let lane = |title: String, cards: Vec<Arc<ReactiveViewModel>>| {
+            Arc::new(ReactiveViewModel {
+                children: cards,
+                ..ReactiveViewModel::from_widget(
+                    "board_lane",
+                    HashMap::from([("title".to_string(), holon_api::Value::String(title))]),
+                )
+            })
+        };
+
         let rebuild = {
             let entries = entries.clone();
             let target = target.clone();
-            let svc = svc.clone();
-            let ds = ds.clone();
-            let tmpl = tmpl.clone();
-            let space_handle = space_handle.clone();
+            let inputs = inputs.clone();
+            let card = card.clone();
             let sort_key = sort_key.clone();
             let lane_field = lane_field_for_partition;
             let lane_label_default = label_default_for_partition;
             let lane_order = lane_order_for_partition;
-            let rules = rules.clone();
             Arc::new(move || {
                 let lock = entries.lock().unwrap();
-                let parent_space = space_handle.get_cloned();
+                let mut pass = inputs.pass();
 
                 // Bucket entries by lane_value (raw → label-substitute).
                 let mut buckets: HashMap<String, Vec<Arc<holon_api::widget_spec::DataRow>>> =
@@ -2445,68 +2315,70 @@ impl ReactiveView {
                     let rows = buckets.remove(&title).unwrap_or_default();
                     let cards: Vec<Arc<ReactiveViewModel>> = rows
                         .into_iter()
-                        .map(|row| {
-                            // No id guard here, unlike the tree and flat
-                            // drivers: nothing between this point and
-                            // `apply_rules_and_interpret_with_ctx` CONVERTS the
-                            // `id` column (the lane sort reads it as a text
-                            // tie-break), and that call refuses the row.
-                            let handle = holon_api::data_row_entity_uri(&row)
-                                .and_then(|uri| ds.row_mutable(&uri));
-                            let ctx =
-                                row_render_context(row.clone(), handle, svc.as_ref(), parent_space);
-                            // FU-6: per-card rules: apply. Lane-position
-                            // (which lane this card is in) is available via
-                            // `lane` positional, alongside the card's own
-                            // columns. Predicate authors can write
-                            // `eq("lane", "Done")` to match cards in
-                            // specific lanes.
-                            let positional = std::collections::HashMap::from([(
-                                "lane".to_string(),
-                                holon_api::Value::String(title.clone()),
-                            )]);
-                            let svc_for_interpret = svc.clone();
-                            let (node, _) = crate::row_pipeline::apply_rules_and_interpret_with_ctx(
-                                ctx,
-                                &tmpl,
-                                &rules,
-                                &row,
-                                positional,
-                                move |expr, c| svc_for_interpret.interpret(expr, c),
-                            );
-                            Arc::new(node)
-                        })
+                        .map(|row| pass.row(|parent_space| card(&title, &row, parent_space)))
                         .collect();
 
-                    let mut lane_props = HashMap::new();
-                    lane_props.insert("title".to_string(), holon_api::Value::String(title.clone()));
-                    let lane_vm = ReactiveViewModel {
-                        children: cards,
-                        ..ReactiveViewModel::from_widget("board_lane", lane_props)
-                    };
-                    lane_vms.push(Arc::new(lane_vm));
+                    lane_vms.push(lane(title, cards));
                 }
 
                 drop(lock);
                 target.lock_mut().replace_cloned(lane_vms);
+                pass.finish();
             })
         };
 
         let initial_rebuild = rebuild.clone();
-        let space_rebuild = rebuild.clone();
-        let space_report = InputReport::register(
-            &space_handle,
-            &svc,
-            format!("space of {}", report.label("grouped")),
-        );
-        let space_driver = space_handle.signal_ref(|_| ()).for_each(move |()| {
-            if space_report.owed() {
-                let mut pass = space_report.pass();
-                pass.row(|_| space_rebuild());
+        let input_rebuild = rebuild.clone();
+        let input_entries = entries.clone();
+
+        // A card holds state of its own, such as an unsent draft, so a focus
+        // change keeps the node of every card whose focus did not flip.
+        let refocus = {
+            let entries = entries.clone();
+            let inputs = inputs.clone();
+            let rebuild = rebuild.clone();
+            move || {
+                let focus = inputs.focus.as_ref().expect("the focus was written");
+                let mut pass = focus.pass();
+                let Some(flipped) = pass.flipped() else {
+                    return rebuild();
+                };
+                let rows = entries.lock().unwrap();
+                let row_of = |card: &ReactiveViewModel| {
+                    let id = card.bound_id.as_ref().filter(|id| flipped.contains(id))?;
+                    rows.iter()
+                        .find(|((uri, _), _)| uri == id)
+                        .map(|(_, row)| row)
+                };
+                let shown = target.lock_ref().to_vec();
+                let mut changed = Vec::new();
+                for (index, old) in shown.iter().enumerate() {
+                    if !old.children.iter().any(|c| row_of(c).is_some()) {
+                        continue;
+                    }
+                    let title = old.prop_str("title").expect("a lane has a title");
+                    let cards = old
+                        .children
+                        .iter()
+                        .map(|kept| match row_of(kept) {
+                            None => kept.clone(),
+                            Some(row) => pass.row(|_| {
+                                inputs.space.interpreting(|space| {
+                                    inputs.profiles.interpreting(|_| card(&title, row, space))
+                                })
+                            }),
+                        })
+                        .collect();
+                    changed.push((index, lane(title, cards)));
+                }
+                let mut lanes = target.lock_mut();
+                for (index, new) in changed {
+                    lanes.set_cloned(index, new);
+                }
+                drop(lanes);
                 pass.finish();
             }
-            async {}
-        });
+        };
 
         let data_driver = report.drive(ds.keyed_rows_signal_vec(), move |diff| {
             match diff {
@@ -2553,7 +2425,12 @@ impl ReactiveView {
         // sees lanes (driver futures don't poll until the runtime ticks).
         initial_rebuild();
         Box::pin(async move {
-            futures::future::join(data_driver, space_driver).await;
+            let rows_shown = || !input_entries.lock().unwrap().is_empty();
+            futures::future::join(
+                data_driver,
+                inputs.drive(rows_shown, &*input_rebuild, &refocus),
+            )
+            .await;
         })
     }
 
@@ -2923,6 +2800,21 @@ impl<T: Clone + Send + Sync + 'static> InputReport<T> {
         }
     }
 
+    /// [`Self::emitted`] for every write of the input.
+    async fn drive(
+        &self,
+        rows_shown: &(dyn Fn() -> bool + Send + Sync),
+        rebuild: &(dyn Fn() + Send + Sync),
+    ) {
+        self.input
+            .signal_ref(|_| ())
+            .for_each(|()| {
+                self.emitted(rows_shown, &|| rebuild());
+                async {}
+            })
+            .await;
+    }
+
     /// Runs `interpret` for the input's current value and records its
     /// generation for the rows it interpreted. Interpreters that read the
     /// input themselves ignore the argument; a write while `interpret` runs
@@ -2989,15 +2881,46 @@ impl<T: Clone + Send + Sync + 'static> InputPass<'_, T> {
     }
 }
 
-/// The inputs a flat driver interprets its rows for, besides the template
-/// (whose later rows use the creation template).
-struct FlatInputs {
+impl InputPass<'_, Option<EntityUri>> {
+    /// The blocks whose `is_focused` differs from the shown rows'; `None` when
+    /// the rows were interpreted at different generations, so any can.
+    fn flipped(&self) -> Option<Vec<EntityUri>> {
+        match &self.shown {
+            Shown::Current => Some(Vec::new()),
+            Shown::Mixed => None,
+            Shown::Stale(shown) if *shown == self.value => Some(shown.iter().cloned().collect()),
+            Shown::Stale(shown) => Some(shown.iter().chain(&self.value).cloned().collect()),
+        }
+    }
+}
+
+/// The inputs a flat or grouped driver interprets its rows for.
+struct RowInputs {
     space: InputReport<Option<AvailableSpace>>,
     profiles: InputReport<Arc<holon_api::entity_profile::ProfileCache>>,
     focus: Option<InputReport<Option<EntityUri>>>,
 }
 
-impl FlatInputs {
+impl RowInputs {
+    /// `driver` is the driver's label.
+    fn register(
+        space: &Mutable<Option<AvailableSpace>>,
+        services: &Arc<dyn crate::reactive::BuilderServices>,
+        driver: &str,
+    ) -> Self {
+        Self {
+            space: InputReport::register(space, services, format!("space of {driver}")),
+            profiles: InputReport::register(
+                &services.profile_signal(),
+                services,
+                format!("profiles of {driver}"),
+            ),
+            focus: services
+                .focused_block_mutable()
+                .map(|m| InputReport::register(&m, services, format!("focus of {driver}"))),
+        }
+    }
+
     /// [`InputReport::interpreting`] for every input; `interpret` gets the
     /// space.
     fn interpreting<R>(&self, interpret: impl FnOnce(Option<AvailableSpace>) -> R) -> R {
@@ -3009,23 +2932,45 @@ impl FlatInputs {
         })
     }
 
-    fn pass(&self) -> FlatPass<'_> {
-        FlatPass {
+    fn pass(&self) -> RowPass<'_> {
+        RowPass {
             space: self.space.pass(),
             profiles: self.profiles.pass(),
             focus: self.focus.as_ref().map(InputReport::pass),
         }
     }
+
+    /// Runs `rebuild` for each write of an input that the shown rows do not
+    /// show yet, and `refocus` for a write of the focus.
+    async fn drive(
+        &self,
+        rows_shown: impl Fn() -> bool + Send + Sync,
+        rebuild: &(dyn Fn() + Send + Sync),
+        refocus: &(dyn Fn() + Send + Sync),
+    ) {
+        let focus = async {
+            match &self.focus {
+                Some(focus) => focus.drive(&rows_shown, refocus).await,
+                None => std::future::pending().await,
+            }
+        };
+        futures::future::join3(
+            self.space.drive(&rows_shown, rebuild),
+            self.profiles.drive(&rows_shown, rebuild),
+            focus,
+        )
+        .await;
+    }
 }
 
-/// [`InputPass`] for every input of [`FlatInputs`].
-struct FlatPass<'a> {
+/// [`InputPass`] for every input of [`RowInputs`].
+struct RowPass<'a> {
     space: InputPass<'a, Option<AvailableSpace>>,
     profiles: InputPass<'a, Arc<holon_api::entity_profile::ProfileCache>>,
     focus: Option<InputPass<'a, Option<EntityUri>>>,
 }
 
-impl FlatPass<'_> {
+impl RowPass<'_> {
     fn row<R>(&mut self, interpret: impl FnOnce(Option<AvailableSpace>) -> R) -> R {
         let Self {
             space,
@@ -3085,29 +3030,6 @@ fn walk_children(node: &ReactiveViewModel, f: &dyn Fn(&ReactiveViewModel)) {
     if let Some(ref slot) = node.slot {
         let guard = slot.content.lock_ref();
         f(&guard);
-    }
-}
-
-/// `item`'s props under `template`, or `None` when `item` must be
-/// re-interpreted whole.
-fn props_under_template(
-    interpret_fn: &InterpretFn,
-    template: &RenderExpr,
-    row: &Arc<holon_api::widget_spec::DataRow>,
-    item: &ReactiveViewModel,
-) -> Option<HashMap<String, holon_api::Value>> {
-    match interpret_fn(template, row) {
-        Ok(props) if !item.is_error() => Some(props),
-        Ok(_) => None,
-        Err(not_props) => {
-            tracing::warn!(
-                // ALLOW(raw_row_id_column): label — names the row in the log line
-                row = ?row.get("id"),
-                reason = %not_props.reason,
-                "template change re-interprets the row whole"
-            );
-            None
-        }
     }
 }
 
@@ -3659,36 +3581,6 @@ mod tests {
         let expected = fully_interpreted(&x_times_ten(), row_with_x(1e308));
         assert_eq!(expected.widget_name().as_deref(), Some("error"));
         assert_renders_as(&view, &expected, "CDC update");
-        view.stop();
-    }
-
-    #[tokio::test]
-    async fn a_template_switch_into_an_overflow_renders_the_full_path_error_node_and_recovers() {
-        let row_set = Arc::new(ReactiveRowSet::new());
-        row_set.set_generation(1);
-        row_set.apply_change(
-            holon_api::Change::Created {
-                data: enriched(row_with_x(1e308)),
-                origin: remote_origin(),
-            },
-            1,
-        );
-        let healthy = text_of(x_column());
-        let view = started_list(row_set, healthy.clone()).await;
-
-        view.set_template(x_times_ten());
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        let expected = fully_interpreted(&x_times_ten(), row_with_x(1e308));
-        assert_eq!(expected.widget_name().as_deref(), Some("error"));
-        assert_renders_as(&view, &expected, "template switch into the overflow");
-
-        view.set_template(healthy.clone());
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        assert_renders_as(
-            &view,
-            &fully_interpreted(&healthy, row_with_x(1e308)),
-            "template switch back to a finite expression",
-        );
         view.stop();
     }
 
@@ -5129,58 +5021,6 @@ mod tests {
         );
 
         view.stop();
-    }
-
-    #[test]
-    fn a_template_change_that_is_no_props_update_discloses_why() {
-        use tracing_subscriber::layer::Context;
-        use tracing_subscriber::layer::Layer;
-        use tracing_subscriber::prelude::*;
-
-        #[derive(Clone, Default)]
-        struct Warnings(Arc<Mutex<Vec<String>>>);
-
-        impl<S: tracing::Subscriber> Layer<S> for Warnings {
-            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-                struct Fields(String);
-                impl tracing::field::Visit for Fields {
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        self.0.push_str(&format!(" {}={value:?}", field.name()));
-                    }
-                }
-                if *event.metadata().level() <= tracing::Level::WARN {
-                    let mut fields = Fields(String::new());
-                    event.record(&mut fields);
-                    self.0.lock().unwrap().push(fields.0);
-                }
-            }
-        }
-
-        let interpret_fn: InterpretFn = Arc::new(|_, _| {
-            Err(crate::reactive_view_model::NotAPropsUpdate::because(
-                "text: `row` stands where a value is needed",
-            ))
-        });
-        let template = holon_api::render_dsl::parse_render_dsl(r#"text(row(text("a")))"#).unwrap();
-        let row = Arc::new(make_row("block:b1", "x"));
-        let item = ReactiveViewModel::from_widget("text", HashMap::new());
-        let warnings = Warnings::default();
-        let props = tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(warnings.clone()),
-            || props_under_template(&interpret_fn, &template, &row, &item),
-        );
-        assert!(props.is_none(), "an error is no props update");
-        let warnings = warnings.0.lock().unwrap();
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("`row` stands where a value is needed")),
-            "the reason the item is re-interpreted whole must be logged, got {warnings:?}"
-        );
     }
 
     /// The creation slot draws the block's own bullet, faded, and no

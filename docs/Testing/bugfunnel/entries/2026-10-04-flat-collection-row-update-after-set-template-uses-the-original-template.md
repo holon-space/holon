@@ -3,7 +3,7 @@ id: 2026-10-04-flat-collection-row-update-after-set-template-uses-the-original-t
 date: 2026-10-04
 gap: COVERAGE
 secondary: ORACLE
-status: OPEN
+status: FIXED
 summary: >-
   After a view-mode switch (`set_template`), a row that CDC updates, inserts or rebuilds in a
   flat collection renders with the original item template, so
@@ -41,9 +41,15 @@ update on the same collection. The keystone does not switch view modes, and the
 unit tests of the template driver switch the template without a later CDC event.
 
 ## Remedy
-Open. The fix is to read the current value of `template_mutable` in
-`full_rebuild` and in the `data_driver` instead of the captured
-`item_template`. First write a red test: build a flat collection, call
-`set_template`, send a CDC update for one row, and assert that the row's node
-equals the node that the new template gives. Then check the tree and grouped
-drivers for the same capture.
+Fixed. A view mode switch now always builds the view of the new mode and puts it
+into the slot, as the first paint does. `ReactiveView::set_template`, its shared
+template and the template driver are gone, so a view has one item template for
+its whole life.
+
+`a_switched_view_mode_paints_what_its_first_paint_paints`
+(crates/holon-frontend/tests/view_mode_switcher_templates.rs) clicks modes and
+changes rows, and compares the slot with a new first paint of the active mode.
+On the old code it is red on "two tables, other widget, row change", "two trees,
+other widget", "two lists, other sort order" and "two lists, other rules". On the
+new code it is green. The tree ignored the new template too. The grouped view
+did not take it either.

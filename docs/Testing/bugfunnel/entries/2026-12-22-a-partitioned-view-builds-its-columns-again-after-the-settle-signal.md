@@ -34,8 +34,8 @@ UNMODELLED: no `Models:` line names the driver. A spec does not pay off: the
 hand-over is one flag in one function, and the forced property below covers it.
 
 ## Remedy
-Fixed. The driver rebuilds only for a space that the columns do not show, with
-the same guard as the other drivers.
+Fixed. The driver rebuilds only for a write of the space that the columns do
+not show yet, with the same guard as the other drivers.
 
 `a_partitioned_view_builds_its_columns_once_per_owed_space` (tests in
 reactive_view.rs) polls the driver itself and holds it between the emission and
