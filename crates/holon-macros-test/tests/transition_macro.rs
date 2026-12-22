@@ -14,6 +14,7 @@ use holon_macros::input_type;
 use holon_macros::place;
 use holon_macros::transition;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Cause;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
@@ -24,6 +25,7 @@ use holon_net::exec::Output;
 use holon_net::exec::PureBody;
 use holon_net::exec::Read;
 use holon_net::exec::Settled;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -564,7 +566,7 @@ proptest! {
         }
         let mut expected = marking.clone();
         if d.manual() {
-            let fired = exec.fire(case.name, "s1", OccurrenceId::caller("o1"), Content::new(), now);
+            let fired = exec.fire(case.name, "s1", CallerId::new("o1"), Content::new(), now);
             match model_fire(case, &marking, "s1") {
                 None => prop_assert!(
                     matches!(fired, Err(FireError::NotEnabled { .. })),
@@ -581,7 +583,11 @@ proptest! {
                 }
             }
         } else {
-            prop_assert_eq!(exec.step(now).expect("the auto net quiesces"), vec![]);
+            prop_assert_eq!(
+                exec.step(now).expect("the auto net quiesces"),
+                Stepped { requests: vec![], settled: vec![] },
+                "the writes left nothing for the step"
+            );
             for s in SUBJECTS {
                 if let Some((after, _)) = model_fire(case, &expected, s) {
                     expected = after;
