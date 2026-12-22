@@ -1683,25 +1683,48 @@ fn flag(on: bool, as_boolean: bool) -> Value {
     }
 }
 
-/// `item{n}` as one of its spellings the app normalizes back to `item{n}`:
-/// each letter kept, upper-cased or accented, and at most one `.`, `,`, `-`
-/// or space put in. The digit is never touched, so `n` stays readable.
+/// The names [`spelling`] draws, each letter in the forms the app reads alike:
+/// the small letter, its capital, and accents the app's table removes. The
+/// app's table has no letter of the last five names except `i`, `n`, `g`, `a`
+/// and `m`.
+const NAMES: [[&[char]; 4]; 8] = [
+    ITEM,
+    ITEM,
+    ITEM,
+    [&['þ', 'Þ'], &['i', 'I'], &['n', 'N'], &['g', 'G']],
+    [&['ð', 'Ð'], &['i', 'I'], &['n', 'N'], &['g', 'G']],
+    [&['ŋ', 'Ŋ'], &['a', 'A'], &['m', 'M'], &['i', 'I']],
+    [&['д', 'Д'], &['о', 'О'], &['м', 'М'], &['а', 'А']],
+    [&['ο', 'Ο'], &['δ', 'Δ'], &['ο', 'Ο'], &['ς', 'Σ']],
+];
+// `İ` lower-cased before the table removes its dot leaves a combining dot.
+const ITEM: [&[char]; 4] = [
+    &['i', 'I', 'í', 'İ'],
+    &['t', 'T', 'ť', 'Ť'],
+    &['e', 'E', 'é', 'Ë'],
+    &['m', 'M', 'ḿ', 'Ṁ'],
+];
+
+/// One of [`NAMES`] and its index `n` as a digit, in one of the spellings the
+/// app normalizes alike: each letter in one of its forms, and at most one `.`,
+/// `,`, `-` or space put in. The digit is never touched, so `n` stays readable.
 fn spelling() -> impl Strategy<Value = String> {
-    const LETTERS: [[char; 4]; 4] = [
-        ['i', 'I', 'í', 'Ï'],
-        ['t', 'T', 'ť', 'Ť'],
-        ['e', 'E', 'é', 'Ë'],
-        ['m', 'M', 'ḿ', 'Ṁ'],
-    ];
     (
-        0u8..3,
+        0..NAMES.len(),
         prop::array::uniform4(0usize..4),
         prop::option::of((0usize..5, prop::sample::select(vec!['.', ',', '-', ' ']))),
     )
         .prop_map(|(n, styles, separator)| {
-            let mut name: Vec<char> = (0..4).map(|i| LETTERS[i][styles[i]]).collect();
-            name.push(char::from(b'0' + n));
+            let mut name: Vec<char> = NAMES[n]
+                .iter()
+                .zip(styles)
+                .map(|(forms, style)| forms[style % forms.len()])
+                .collect();
+            name.push(char::from_digit(n as u32, 10).expect("one digit"));
             if let Some((at, sep)) = separator {
+                // A capital sigma behind a separator starts a word, so the app
+                // lowers it to `σ`: another name.
+                let at = if name[at] == 'Σ' { at + 1 } else { at };
                 name.insert(at, sep);
             }
             name.into_iter().collect()
@@ -1787,16 +1810,38 @@ proptest! {
         );
     }
 
-    /// The peer matches an addition by its name, raw or normalized, so of
-    /// Holon's additions under one normalized name at most one is sent, and none
-    /// under a name the peer holds; every other one is withheld and named.
+    /// The names the app reads alike, drawn over every spelling of [`NAMES`].
     #[test]
     fn an_addition_the_peer_would_match_to_another_item_is_withheld(
         held in prop::collection::btree_set((spelling(), 0u8..3), 0..4),
         added in prop::collection::btree_set((spelling(), 0u8..3), 0..6),
     ) {
+        check_one_addition_per_name_is_sent(&held, &added, base_of)?;
+    }
+}
+
+type Named = BTreeSet<(String, u8)>;
+
+/// The peer matches an addition by its name, raw or normalized, so of Holon's
+/// additions under one name at most one is sent, and none under a name the peer
+/// holds; every other one is withheld, and the text names it and its holder.
+/// `name_of` tells which spellings are one name to the peer.
+fn check_one_addition_per_name_is_sent(
+    held: &Named,
+    added: &Named,
+    name_of: impl Fn(&str) -> char,
+) -> Result<(), TestCaseError> {
+    let added: Named = added.difference(held).cloned().collect();
+    reported(&format!("held {held:?}, added {added:?}"), || {
+        for (a, _) in &added {
+            for (h, _) in held {
+                if name_of(a) == name_of(h) && !a.is_ascii() && a.to_lowercase() == h.to_lowercase()
+                {
+                    eprintln!("pair: held {h:?}, added {a:?}");
+                }
+            }
+        }
         let conn = picked_list();
-        let added: BTreeSet<(String, u8)> = added.difference(&held).cloned().collect();
         let remote = held
             .iter()
             .map(|(name, cat)| {
@@ -1809,7 +1854,10 @@ proptest! {
                 row
             })
             .collect();
-        let local: Vec<LocalRow> = added.iter().map(|(name, cat)| item(name, *cat, false)).collect();
+        let local: Vec<LocalRow> = added
+            .iter()
+            .map(|(name, cat)| item(name, *cat, false))
+            .collect();
         let snapshot = snapshot_of(&conn, remote, 1);
         let outcome = RemoteListReconciler::new(conn.compiled.clone())
             .reconcile(&local, &snapshot)
@@ -1824,12 +1872,14 @@ proptest! {
             let Some(Value::String(name)) = row.columns.get("name") else {
                 panic!("an addition without a name: {row:?}");
             };
-            *sent.entry(base_of(name)).or_default() += 1;
+            *sent.entry(name_of(name)).or_default() += 1;
         }
-        let held_names: BTreeSet<char> = held.iter().map(|(n, _)| base_of(n)).collect();
-        let added_names: BTreeSet<char> = added.iter().map(|(n, _)| base_of(n)).collect();
-        let want: BTreeMap<char, usize> =
-            added_names.difference(&held_names).map(|&n| (n, 1)).collect();
+        let held_names: BTreeSet<char> = held.iter().map(|(n, _)| name_of(n)).collect();
+        let added_names: BTreeSet<char> = added.iter().map(|(n, _)| name_of(n)).collect();
+        let want: BTreeMap<char, usize> = added_names
+            .difference(&held_names)
+            .map(|&n| (n, 1))
+            .collect();
         prop_assert_eq!(&sent, &want, "held {:?}, added {:?}", held, added);
         prop_assert_eq!(
             outcome.withheld.len() + outcome.push.len(),
@@ -1838,11 +1888,64 @@ proptest! {
             outcome.withheld
         );
         for disclosure in &outcome.withheld {
+            let withheld = added
+                .iter()
+                .find(|(n, c)| disclosure.starts_with(&format!("{n} in cat{c} is not sent")));
+            let Some((withheld, _)) = withheld else {
+                return Err(TestCaseError::fail(format!(
+                    "the disclosure {disclosure:?} does not open with the withheld item's name"
+                )));
+            };
             prop_assert!(
-                added.iter().any(|(n, c)| disclosure.starts_with(&format!("{n} in cat{c} is not sent")))
-                    && !disclosure.contains('['),
-                "the disclosure {disclosure:?} does not open with the withheld item's name"
+                held.iter()
+                    .chain(&added)
+                    .any(|(n, c)| name_of(n) == name_of(withheld)
+                        && disclosure.ends_with(&format!("already holds {n} in cat{c} under it"))),
+                "the disclosure {disclosure:?} does not name an item of the same name"
             );
+            prop_assert!(!disclosure.contains('['), "{disclosure:?} shows a raw key");
         }
-    }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_fixed_additions_are_sent_once_per_name() {
+    // The words without a digit end in the sigma itself.
+    let name_of = |name: &str| match name {
+        "þing0" | "Þing0" | "þing" | "Þing" => 'þ',
+        "ðing" => 'ð',
+        "οδος0" | "ΟΔΟΣ0" | "οδος" | "ΟΔΟΣ" => 'ο',
+        "Milk" | "milk" => 'm',
+        "д" | "Д" => 'д',
+        other => panic!("no identity for {other:?}"),
+    };
+    let named = |names: &[&str]| -> Named {
+        names
+            .iter()
+            .zip(0..)
+            .map(|(n, cat)| (n.to_string(), cat))
+            .collect()
+    };
+    let cases: [(&[&str], &[&str]); 10] = [
+        (&["þing0"], &["Þing0"]),
+        (&["þing"], &["Þing"]),
+        (&["οδος0"], &["ΟΔΟΣ0"]),
+        (&["οδος"], &["ΟΔΟΣ"]),
+        (&["ΟΔΟΣ"], &["οδος"]),
+        (&["Milk"], &["milk"]),
+        (&["þing"], &["ðing"]),
+        (&["þing"], &["Milk", "д"]),
+        (&[], &["Д", "д"]),
+        (&[], &["þing"]),
+    ];
+    let red: Vec<String> = cases
+        .iter()
+        .filter_map(|(held, added)| {
+            check_one_addition_per_name_is_sent(&named(held), &named(added), name_of)
+                .err()
+                .map(|e| format!("held {held:?}, added {added:?}: {e}"))
+        })
+        .collect();
+    assert!(red.is_empty(), "{}", red.join("\n"));
 }
