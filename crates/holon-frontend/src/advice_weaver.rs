@@ -43,6 +43,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use anyhow::Context;
 use holon_api::EntityUri;
 use holon_api::Occurrence;
 use holon_api::OccurrenceId;
@@ -207,9 +208,17 @@ struct ActiveRule {
 /// inactive / unparseable). Read failure → clear + disclose (the reconciler may
 /// not have created `advice_rule_{slug}` yet — a real boot race).
 pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
-    let Some(rule) = discover_active_rule(query_engine).await else {
-        sidecar.lock().unwrap().clear();
-        return;
+    let rule = match discover_active_rule(query_engine).await {
+        Ok(Some(rule)) => rule,
+        Ok(None) => {
+            sidecar.lock().unwrap().clear();
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("advice sidecar: {e:#}; clearing");
+            sidecar.lock().unwrap().clear();
+            return;
+        }
     };
 
     let sql = advice_read_all_sql(&rule.view);
@@ -219,7 +228,7 @@ pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sideca
     {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::debug!(
+            tracing::warn!(
                 "advice sidecar: canonical read failed ({e:#}); clearing (rule matview not ready?)"
             );
             sidecar.lock().unwrap().clear();
@@ -296,7 +305,9 @@ pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sideca
 /// blocks via the plain `GET_ADVICE_RULES_SQL` (a one-shot; safe SELECT over
 /// the block matview), parses each with the typed boundary parser, and keeps
 /// the only `Ok` + `active` rule.
-async fn discover_active_rule(query_engine: &dyn holon_api::QueryEngine) -> Option<ActiveRule> {
+async fn discover_active_rule(
+    query_engine: &dyn holon_api::QueryEngine,
+) -> anyhow::Result<Option<ActiveRule>> {
     let rows = query_engine
         .execute_query(
             holon_advice::GET_ADVICE_RULES_SQL,
@@ -305,11 +316,7 @@ async fn discover_active_rule(query_engine: &dyn holon_api::QueryEngine) -> Opti
             None,
         )
         .await
-        .map_err(|e| {
-            tracing::debug!("advice weaver: rule discovery read failed ({e:#})");
-            e
-        })
-        .ok()?;
+        .context("rule discovery read failed")?;
 
     let mut active: Vec<ActiveRule> = rows
         .iter()
@@ -340,11 +347,11 @@ async fn discover_active_rule(query_engine: &dyn holon_api::QueryEngine) -> Opti
         "advice v1 expects at most one active rule, found {}",
         active.len()
     );
-    active.pop()
+    Ok(active.pop())
 }
 
-/// Spawn the session-level reactive weaver: an initial [`recompute_sidecar`],
-/// then a recompute on every advice-relevant change. Runs for as long as the
+/// Spawn the session-level reactive weaver: a [`recompute_sidecar`] at the
+/// start, then one on every advice-relevant change. Runs for as long as the
 /// session lives; holds only the query engine + the shared sidecar (no engine
 /// back-reference), so it is spawned lazily from `advice_children` without a
 /// self-referential Arc.
@@ -356,8 +363,7 @@ async fn discover_active_rule(query_engine: &dyn holon_api::QueryEngine) -> Opti
 ///   suppression + scoring/lesson changes, so each batch just recomputes.
 ///
 /// Both streams are entity-shaped (rows carry `id`), so enrichment never sees
-/// an id-less junction row. The first batch of each is the initial snapshot
-/// (already reflected by the preceding recompute) and is skipped.
+/// an id-less junction row.
 pub fn spawn_session_weaver(
     runtime: &tokio::runtime::Handle,
     query_engine: Arc<dyn holon_api::QueryEngine>,
@@ -366,12 +372,12 @@ pub fn spawn_session_weaver(
     runtime.spawn(async move { run_session_weaver(query_engine.as_ref(), &sidecar).await });
 }
 
+/// Each generation skips the first batch of both watches: it is the snapshot
+/// at the open of the watch, and the compute reads after it. An ended stream
+/// answers `None` again, so the wait below reports it.
 async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
     use futures::StreamExt;
-    // Re-established once per active-rule generation.
     loop {
-        recompute_sidecar(query_engine, sidecar).await;
-
         let mut rules_stream = match query_engine
             .watch_query(
                 holon_advice::GET_ADVICE_RULES_SQL,
@@ -384,18 +390,18 @@ async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: 
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::debug!(
-                    "advice weaver: rule-set watch not established ({e:#}); advice will not \
-                     react"
+                tracing::error!(
+                    "advice weaver: rule-set watch not established ({e:#}); advice does not \
+                     update until the next start"
                 );
+                recompute_sidecar(query_engine, sidecar).await;
                 return;
             }
         };
-        // Skip the initial snapshot batch (baseline, not a change).
-        let _ = rules_stream.next().await;
+        rules_stream.next().await;
 
         let mut data_stream = match discover_active_rule(query_engine).await {
-            Some(rule) => match query_engine
+            Ok(Some(rule)) => match query_engine
                 .watch_query(
                     &advice_watch_sql(&rule.view),
                     QueryLanguage::HolonSql,
@@ -406,36 +412,57 @@ async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: 
                 .await
             {
                 Ok(mut s) => {
-                    let _ = s.next().await; // skip initial snapshot
+                    s.next().await;
                     Some(s)
                 }
                 Err(e) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         "advice weaver: data watch not established ({e:#}); advice will not \
                          react to suppression/scoring until the rule set changes"
                     );
                     None
                 }
             },
-            None => None,
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(
+                    "advice weaver: {e:#}; advice will not react to suppression/scoring until \
+                     the rule set changes"
+                );
+                None
+            }
         };
 
-        // Recompute on each data change; re-establish when the rule set
-        // changes.
+        recompute_sidecar(query_engine, sidecar).await;
+
         loop {
             let data_next = async {
                 match data_stream.as_mut() {
-                    Some(s) => {
-                        s.next().await;
-                    }
-                    None => std::future::pending::<()>().await,
+                    Some(s) => s.next().await,
+                    None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                _ = rules_stream.next() => break, // rule set changed → re-establish
-                _ = data_next => {
-                    recompute_sidecar(query_engine, sidecar).await;
-                }
+                batch = rules_stream.next() => match batch {
+                    Some(_) => break, // rule set changed → re-establish
+                    None => {
+                        tracing::warn!(
+                            "advice weaver: rule-set watch ended; advice does not update until \
+                             the next start"
+                        );
+                        return;
+                    }
+                },
+                batch = data_next => match batch {
+                    Some(_) => recompute_sidecar(query_engine, sidecar).await,
+                    None => {
+                        tracing::warn!(
+                            "advice weaver: data watch ended; advice will not react to \
+                             suppression/scoring until the rule set changes"
+                        );
+                        data_stream = None;
+                    }
+                },
             }
         }
     }
