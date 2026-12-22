@@ -10,6 +10,9 @@ A sample stands for the interval since the previous sample of its thread: its wa
 idle samples into the last one, and that sample's `timeDeltas` entry spans the run. The stack is
 the one at the end of the interval.
 
+A parked thread does not show what it waits for. Its wait goes to the last own code that used CPU on that thread,
+and the row says so in its kind: "last own line before the wait".
+
 Run: python3 scripts/wait-profile.py --members members.txt --log run.log --test-threads 16 run.json.gz
 """
 
@@ -59,6 +62,7 @@ STATUS_LINE = re.compile(
 )
 SPLIT_TOLERANCE = 0.02
 NO_LINE = " (no line info)"
+LAST_OWN_LINE = "last own line before the wait"
 TEXT_VMADDR = re.compile(r"segname __TEXT\n\s+vmaddr (0x[0-9a-f]+)")
 REPO_PATH = re.compile(r"^/.*?/(crates/)")
 SPLIT_TOLERANCE_S = 0.05
@@ -105,6 +109,8 @@ class Result:
     tail_units: set
     group_seconds: float
     unnamed_frames: int
+    cpu_s: float
+    cpu_no_function_s: float
 
 
 def parse_log(text):
@@ -226,6 +232,19 @@ def find_test_threads(threads, tests):
     return groups, unprofiled, missed
 
 
+def cpu_seconds(thread, info):
+    """The CPU time of a thread, and the part of it in no own function: no own frame, or parked below every own frame."""
+    smp = thread["samples"]
+    total = no_function = 0.0
+    for s, cpu in zip(smp["stack"][1:], smp["threadCPUDelta"][1:]):
+        if not cpu:
+            continue
+        total += cpu / 1e6
+        if s is None or info.park[s] or info.own[s] is None:
+            no_function += cpu / 1e6
+    return total, no_function
+
+
 def split_thread(thread, thread_id, info, split, sites, site_tests, leaves):
     smp = thread["samples"]
     stack, cpu_us, deltas = smp["stack"], smp["threadCPUDelta"], smp["timeDeltas"]
@@ -252,7 +271,7 @@ def split_thread(thread, thread_id, info, split, sites, site_tests, leaves):
             split.seconds["unclassified_leaf"] += off / 1000.0
             continue
         if info.park[s]:
-            category, own, kind = "blocked_async", last_poll, "async-inferred"
+            category, own, kind = "blocked_async", last_poll, LAST_OWN_LINE
         else:
             category, own, kind = "blocked_sync", info.own[s], leaf
         if own is None:
@@ -288,6 +307,7 @@ def analyze(profile, syms, log_text, members, test_threads):
     sites, leaves = collections.Counter(), collections.Counter()
     site_tests = collections.defaultdict(collections.Counter)
     splits, spans, unit_of = [], {}, {}
+    cpu = []
     for prefix in sorted(groups):
         names, thread_ids = groups[prefix]
         label = names[0] if len(names) == 1 else f"{prefix}* ({len(names)} tests)"
@@ -299,13 +319,16 @@ def analyze(profile, syms, log_text, members, test_threads):
             spans[i] = (times[0], times[-1])
             unit_of[i] = label
             thread_s += (times[-1] - times[0]) / 1000.0
-            split_thread(t, i, StackInfo(t, profile["libs"], symbols, own_crates), split, sites, site_tests, leaves)
+            info = StackInfo(t, profile["libs"], symbols, own_crates)
+            split_thread(t, i, info, split, sites, site_tests, leaves)
+            cpu.append(cpu_seconds(t, info))
         split.seconds["outside_thread"] = split.nextest_s - thread_s
         if split.seconds["outside_thread"] < -max(SPLIT_TOLERANCE * split.nextest_s, SPLIT_TOLERANCE_S * split.tests):
             raise WaitProfileError(
                 f"test {label}: its threads span {thread_s:.3f} s, nextest says {split.nextest_s:.3f} s "
                 f"(over {SPLIT_TOLERANCE:.0%} and over {SPLIT_TOLERANCE_S} s per test)")
         splits.append(split)
+    unnamed_frames = len(symbols.unnamed)
     background = collections.defaultdict(lambda: [0, 0.0, 0.0])
     for i, t in enumerate(threads):
         if i in spans or t["samples"]["length"] == 0:
@@ -314,7 +337,8 @@ def analyze(profile, syms, log_text, members, test_threads):
         b = background[t["name"]]
         b[0] += 1
         b[1] += (times[-1] - times[0]) / 1000.0
-        b[2] += sum(c for c in t["samples"]["threadCPUDelta"][1:] if c) / 1e6
+        cpu.append(cpu_seconds(t, StackInfo(t, profile["libs"], symbols, own_crates)))
+        b[2] += cpu[-1][0]
     group_s = sum(tests.values())
     if group_s == 0:
         raise WaitProfileError(f"summed test time 0.000 s over {len(tests)} tests: nothing to profile")
@@ -330,7 +354,8 @@ def analyze(profile, syms, log_text, members, test_threads):
     known = {k: v for k, v in leaves.items() if k not in unclassified}
     return Result(splits, unprofiled, missed, unclassified, dict(sites),
                   {s: (len(per), site_tail[s]) for s, per in site_tests.items()},
-                  known, dict(background), {unit_of[i] for i in tail}, group_s, len(symbols.unnamed))
+                  known, dict(background), {unit_of[i] for i in tail}, group_s, unnamed_frames,
+                  sum(c for c, _ in cpu), sum(n for _, n in cpu))
 
 
 def resolve_lines(sites, dsyms):
@@ -375,6 +400,9 @@ def render(result, lines):
                f"{len(result.unprofiled)}, {sum(result.unprofiled.values()):.3f} s")
     over = sum(s.cpu_over_wall_s for s in result.tests)
     out.append(f"CPU above the sample's wall time (clamped, not in on_cpu): {over:.3f} s")
+    share = 100 * result.cpu_no_function_s / result.cpu_s if result.cpu_s else 0.0
+    out.append(f"computing time of all threads: {result.cpu_s:.3f} s, in no own function (no own frame on the stack, "
+               f"or parked below it): {result.cpu_no_function_s:.3f} s ({share:.1f}%)")
     missed = sum(result.missed.values())
     out.append(f"missed by samply (named thread with 0 samples, fails over {MISSED_MAX_SHARE:.0%}): "
                f"{len(result.missed)}, {missed:.3f} s ({100 * missed / g:.2f}%)"

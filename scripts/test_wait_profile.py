@@ -146,6 +146,7 @@ ADDRESS.update(((KERNEL, s), 0x20000 + k * 0x100 + 0x8) for k, s in enumerate(KE
 LONG_PREFIX = "boot_suite::several_files_with_one_pages_name::an_id_line_written_by_"
 BACKGROUND_NAMES = ("tokio-runtime-worker", "nextest-io", "loro-sync")
 THRESHOLD = 1e-9
+LAST_OWN_LINE = "last own line before the wait"
 
 
 @dataclass(frozen=True)
@@ -313,7 +314,7 @@ def expected(sc):
                         unclassified[leaf] += off
                         continue
                     leaves[leaf] += off
-                    target, kind, part = (last, "async-inferred", "blocked_async") if park else (
+                    target, kind, part = (last, LAST_OWN_LINE, "blocked_async") if park else (
                         own, leaf, "blocked_sync")
                     if target is None:
                         parts["unattributed"] += off
@@ -333,6 +334,20 @@ def expected(sc):
     group = sum(v[1] for v in tests.values()) + sum(unprofiled.values()) + sum(missed.values())
     return (tests, unprofiled, missed, dict(unclassified), dict(sites), site_tests, dict(leaves), dict(background),
             tail_units, group)
+
+
+def expected_cpu(sc):
+    """The CPU seconds of all threads, and those of samples without an own frame or parked below every own frame."""
+    threads = [(t, BODIES[j]) for j, (_, t, _) in enumerate(sc.tests) if t is not None]
+    total = no_function = 0.0
+    for thread, body in threads + [(t, BODIES[0]) for t in sc.background]:
+        for seg in thread.segs:
+            path = stack_of(seg, body)
+            cpu = sum(c for _, c, _ in seg.samples) / 1000
+            total += cpu
+            if parked(path) or deepest(path, own_frame) is None:
+                no_function += cpu
+    return total, no_function
 
 
 def close(a, b):
@@ -722,7 +737,7 @@ def test_a_wait_goes_to_the_deepest_own_frame_and_parks_only_below_every_own_fra
     poll = None
     if not parked(stacks["cpu"]) and deepest(stacks["cpu"], own_frame) is not None:
         poll = deepest(stacks["cpu"], lambda f: f[1] in FUTURES) or deepest(stacks["cpu"], own_frame)
-    target, kind, part = (poll, "async-inferred", "blocked_async") if parked(stacks["sync"]) else (
+    target, kind, part = (poll, LAST_OWN_LINE, "blocked_async") if parked(stacks["sync"]) else (
         deepest(stacks["sync"], own_frame), leaf, "blocked_sync")
     want = {wp.Site(BIN, target[1], ADDRESS[target], kind)} if target is not None else set()
     assert set(result.sites) == want, (paths, dict(result.sites), want)
@@ -1055,6 +1070,11 @@ def test_each_rendered_share_is_its_seconds_over_its_whole(sc, kind):
     line_of = lambda start: next(l for l in text.splitlines() if l.startswith(start))
     shown(pct(line_of("missed by samply")), 100 * sum(missed.values()) / g, 2)
     shown(pct(line_of("unclassified kernel leaves")), 100 * sum(unclassified.values()) / g, 2)
+    cpu, no_function = expected_cpu(sc)
+    printed = re.search(r"([0-9.]+) s, in no own function .*: ([0-9.]+) s \(([0-9.]+)%\)$", line_of("computing time of all threads"))
+    shown(printed.group(1), cpu, 3)
+    shown(printed.group(2), no_function, 3)
+    shown(printed.group(3), 100 * no_function / cpu if cpu else 0.0, 1)
     parts = dict(re.findall(r"(\w+) [0-9.]+ \(([0-9.]+)%\)", line_of("parts")))
     assert parts.keys() == set(wp.CATEGORIES), parts
     for c in wp.CATEGORIES:

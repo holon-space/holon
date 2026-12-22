@@ -4878,7 +4878,8 @@ mod tests {
                 let before = dispatcher.catalog();
                 let accepted = model.0.len();
                 match step {
-                    // The debug check panics on such a composition.
+                    // No debug build starts with such a composition:
+                    // `assert_content_write_capability` panics.
                     Step::Check(_) | Step::Register(_) if model.has_refused_doubles() => continue,
                     Step::Check(list) => {
                         let new = provider(list);
