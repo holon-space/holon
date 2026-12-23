@@ -93,7 +93,7 @@ async fn wait_for(what: &str, vault: &Vault, there: impl Fn() -> bool) {
 
 /// Runs each case on a rig of its own, all at once, because a case mostly waits
 /// for polls. Fails with every red case.
-fn each_is_green<C: Debug + Sync>(cases: &[C], faults: fn(&C) -> Vec<String>) {
+pub(super) fn each_is_green<C: Debug + Sync>(cases: &[C], faults: fn(&C) -> Vec<String>) {
     let red: Vec<String> = std::thread::scope(|scope| {
         let runs: Vec<_> = cases
             .iter()

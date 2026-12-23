@@ -841,8 +841,10 @@ pub trait WritebackDisclosure: Send + Sync {
     );
 
     /// Signal that `file` deleted `block_id` while a change Holon had made to
-    /// it, or to a block below it, was not in the file yet: the block stays and
-    /// goes back into the file. Sticky for the rest of the process.
+    /// it, or to a block below it, was not in the file yet, or that Holon moved
+    /// a copied block to the page of `file` after `file` deleted `block_id`
+    /// from the copy: the block stays and goes back into the file. Sticky for
+    /// the rest of the process.
     fn deleted_block_changed_in_holon(&self, block_id: &EntityUri, file: &Path);
 
     /// Signal that `block_id` in `file` was edited after Holon `change`d the

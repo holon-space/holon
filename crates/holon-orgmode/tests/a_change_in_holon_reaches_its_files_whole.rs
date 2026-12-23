@@ -78,6 +78,7 @@ use crate::writeback_compare_and_rename::World;
 
 mod lines_outside_a_copy;
 mod pages_between_lines;
+mod returned_lines;
 
 /// One sibling group: its parent and its lines from first to last. A page
 /// below another page is a file of its own, so it is no line.

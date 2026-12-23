@@ -623,8 +623,9 @@ pub enum ConditionKind {
     /// All-clear: none in this process.
     DeletionEndedByEdit { file: String },
     /// `subject`, a block id, was deleted from `file` while a change made to
-    /// it in Holon, or to a block below it, was not in the file yet. Holon put
-    /// it back, so that change is not lost.
+    /// it in Holon, or to a block below it, was not in the file yet. Or it was
+    /// deleted from a copy in `file`, and Holon then moved the copied block to
+    /// the page of `file`. Holon put it back, so nothing of it is lost.
     ///
     /// All-clear: none in this process.
     DeletedBlockChangedInHolon { file: String },

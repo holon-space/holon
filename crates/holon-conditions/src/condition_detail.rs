@@ -615,9 +615,9 @@ impl ConditionKind {
 
             Self::DeletedBlockChangedInHolon { file } => ConditionDetail::with_body(
                 format!(
-                    "{subject} was deleted from the file below. Before that, it or a block \
-                     below it was changed in Holon, and that change was not in the file yet, so \
-                     Holon put it back. Delete it again to remove it."
+                    "{subject} was deleted from the file below. Holon had changed or moved it, a \
+                     block above it or a block below it, and that change was not in the file yet, \
+                     so Holon put it back. Delete it again to remove it."
                 ),
                 vec![file.clone()],
             ),

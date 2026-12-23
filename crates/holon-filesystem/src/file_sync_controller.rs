@@ -1343,6 +1343,9 @@ struct BlockCopies {
     /// `None` when the owner's page resolves to no file.
     owner_file: Option<PathBuf>,
     copy_files: Vec<CanonicalPath>,
+    /// Every block that the copy in each of `copy_files` had at a read in this
+    /// session, so that the merge can name one the user took out.
+    ever_held: HashMap<CanonicalPath, HashSet<EntityUri>>,
     /// The subtree as the owner's file held it when the copy was pasted, in
     /// document order, in this session: the common ancestor of every copy and
     /// the store. `None` when the paste predates what Holon read of both files.
@@ -5148,14 +5151,15 @@ impl FileSyncController {
         Ok((!subtree.is_empty()).then_some(subtree))
     }
 
-    /// `file` holds a copy of `id`, whose owner is `owner_doc`. The block's
-    /// first record takes `base`.
+    /// `file` holds the copy `subtree` of `id`, whose owner is `owner_doc`. The
+    /// block's first record takes `base`.
     fn record_copy(
         &mut self,
         id: &EntityUri,
         owner_doc: EntityUri,
         owner_file: Option<PathBuf>,
         file: &CanonicalPath,
+        subtree: &[&Block],
         base: Option<Vec<Block>>,
     ) {
         let copies = self
@@ -5165,6 +5169,7 @@ impl FileSyncController {
                 owner_doc: owner_doc.clone(),
                 owner_file: owner_file.clone(),
                 copy_files: Vec::new(),
+                ever_held: HashMap::new(),
                 base,
                 conflict: false,
                 owner_deleted: false,
@@ -5179,6 +5184,11 @@ impl FileSyncController {
         if !copies.copy_files.contains(file) {
             copies.copy_files.push(file.clone());
         }
+        copies
+            .ever_held
+            .entry(file.clone())
+            .or_default()
+            .extend(subtree.iter().map(|block| block.id.clone()));
         if changed {
             self.disclose_copies(id);
         }
@@ -5212,6 +5222,7 @@ impl FileSyncController {
             return;
         };
         copies.copy_files.retain(|f| f != file);
+        copies.ever_held.remove(file);
         let members: Vec<EntityUri> = self
             .undone_deletions
             .iter()
@@ -8302,6 +8313,23 @@ impl FileSyncController {
                             )
                             .await?;
                         }
+                        let held = &self.copies[&block.id].ever_held;
+                        let held = held.get(&canonical);
+                        let in_file: HashSet<&EntityUri> = file_ids.iter().collect();
+                        for back in plan.tree.iter().filter(|b| {
+                            held.is_some_and(|held| held.contains(&b.id))
+                                && !in_file.contains(&b.id)
+                        }) {
+                            tracing::warn!(
+                                block_id = %back.id,
+                                file = %path.display(),
+                                "[FileSyncController] the user took a block out of a copy that \
+                                 the file now adopts with it; it goes back into the file"
+                            );
+                            if let Some(disclosure) = &self.writeback_disclosure {
+                                disclosure.deleted_block_changed_in_holon(&back.id, path);
+                            }
+                        }
                         moved_in.extend(plan.merged);
                         dropped_by_copies.extend(plan.dropped);
                         deleted_in_holon.extend(
@@ -8354,7 +8382,7 @@ impl FileSyncController {
             } else {
                 self.copy_base(&block.id, owner_file.as_deref(), path)?
             };
-            self.record_copy(&block.id, owner_doc, owner_file, &canonical, base);
+            self.record_copy(&block.id, owner_doc, owner_file, &canonical, &subtree, base);
             if refused {
                 self.disclose_copies(&block.id);
             }

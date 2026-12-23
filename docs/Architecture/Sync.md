@@ -129,7 +129,7 @@ One rule holds with and without Loro. The ingest of an org file compares the fil
 - Text without formatting that both sides changed is merged base-3-way through a transient `LoroText` (the merge *function* only; nothing of it is stored). With Loro, the current text is read, merged and written under one hold of the document's write lock, and only the difference from the current text becomes ops.
 - Tags and other fields without an order take the adds and removes of both sides.
 - Where both sides changed one field apart (a task state, a property, formatted text, the place), Holon's value stays, the `FileEditOverruled` condition names the field and the file's value, and a conflict copy keeps the whole file. A move that the other side's move makes impossible is such a conflict.
-- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names it.
+- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names it. A block the file deleted from a copy also comes back when Holon then moves the copied block to the file's page, and the same condition names it. Holon keeps in memory only which blocks a copy had, so after a restart between the deletion and the move the block comes back without the condition.
 
 Without Loro, a block that the store lacks after a restart comes back from the file: SqlOnly keeps no record of a delete.
 
