@@ -20,6 +20,7 @@ use holon_api::EntityUri;
 use holon_api::QueryLanguage;
 use holon_api::Value;
 use holon_api::render_types::RenderExpr;
+use holon_frontend::AvailableSpace;
 use holon_frontend::LiveBlock;
 use holon_frontend::QueryContext;
 use holon_frontend::ReactiveViewModel;
@@ -31,6 +32,7 @@ use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::reactive_view::ReactiveView;
 use holon_frontend::view_model::ViewKind;
 use holon_frontend::view_model::ViewModel;
 use proptest::prelude::*;
@@ -919,6 +921,504 @@ fn a_view_without_its_sort_column_draws_its_lines_below_a_notice() {
 #[test]
 fn a_view_with_its_sort_column_draws_the_lines_in_order() {
     check_views(true, "a view over a query with `sort_key` draws its order");
+}
+
+/// The view once nothing that the engine emitted is still on its way to it.
+async fn settled(booted: &Booted, live: &mut LiveBlock, page: &str) -> Shown {
+    let watermark = booted.engine.ui_watermark();
+    let start = tokio::time::Instant::now();
+    loop {
+        catch_up(booted, live);
+        let emitted = watermark.emitted().expect("emitted seq");
+        let quiet = watermark.operations_in_flight() == 0
+            && watermark.sample().expect("shown seq") >= emitted
+            && watermark.owed().is_empty();
+        if quiet {
+            return Shown::of(&live.tree, page);
+        }
+        assert!(
+            start.elapsed() < GUARD,
+            "the view does not settle: {:?}",
+            watermark.owed()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn collections(node: &ReactiveViewModel, visit: &mut impl FnMut(&ReactiveView)) {
+    for child in &node.children {
+        collections(child, visit);
+    }
+    if let Some(view) = &node.collection {
+        visit(view);
+    }
+    if let Some(slot) = &node.slot {
+        collections(&slot.content.get_cloned(), visit);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PanelStep {
+    AddLine(u128),
+    DeleteLine(usize),
+    /// The query of the panel is edited: it gives `sort_key`, or leaves it out.
+    Query(bool),
+    Space(u16),
+    Focus(usize),
+}
+
+/// A panel of the user: a block with a query and one of [`SORTING_VIEWS`].
+#[derive(Clone, Debug)]
+struct Panel {
+    view: usize,
+    gives_sort_key: bool,
+    steps: Vec<PanelStep>,
+}
+
+fn panel_strategy() -> impl Strategy<Value = Panel> {
+    let step = prop_oneof![
+        3 => any::<u128>().prop_map(PanelStep::AddLine),
+        1 => any::<usize>().prop_map(PanelStep::DeleteLine),
+        1 => any::<bool>().prop_map(PanelStep::Query),
+        1 => (200u16..2000).prop_map(PanelStep::Space),
+        1 => any::<usize>().prop_map(PanelStep::Focus),
+    ];
+    (
+        1..SORTING_VIEWS.len(),
+        any::<bool>(),
+        prop::collection::vec(step, 1..8),
+    )
+        .prop_map(|(view, gives_sort_key, steps)| Panel {
+            view,
+            gives_sort_key,
+            steps,
+        })
+}
+
+/// Each view through each step while it owes the notice, and through the ways
+/// the notice goes: the column comes, the last line goes.
+fn fixed_panels() -> Vec<Panel> {
+    use PanelStep::*;
+    let line = |lead: u128| AddLine(lead << 112);
+    (1..SORTING_VIEWS.len())
+        .map(|view| Panel {
+            view,
+            gives_sort_key: false,
+            steps: vec![
+                line(0x8888),
+                line(0xffff),
+                line(0x1111),
+                Space(400),
+                Focus(1),
+                Query(true),
+                Query(false),
+                DeleteLine(0),
+                DeleteLine(0),
+                DeleteLine(0),
+            ],
+        })
+        .collect()
+}
+
+async fn run_panel(booted: &Booted, case: &Panel) -> Result<(), TestCaseError> {
+    let (view, dsl) = SORTING_VIEWS[case.view];
+    let salt = uuid::Uuid::new_v4().as_u128() >> 64;
+    let own = |lead: u128| fresh((lead >> 64 << 64) | salt);
+    let [page, panel, query, render] = [(); 4].map(|()| fresh(uuid::Uuid::new_v4().as_u128()));
+    let text = |s: &str| Value::String(s.to_string());
+    let sql = |gives: bool| {
+        let sort_key = if gives { ", sort_key" } else { "" };
+        format!("SELECT id, parent_id, content{sort_key} FROM block WHERE parent_id = '{page}'")
+    };
+    booted.create(&page, "block:root-layout").await;
+    booted.create(&panel, "block:root-layout").await;
+    for (id, language, content) in [
+        (&query, "holon_sql", sql(case.gives_sort_key).as_str()),
+        (&render, "render", dsl),
+    ] {
+        booted
+            .execute(
+                "block",
+                "create",
+                &[
+                    ("id", text(id)),
+                    ("parent_id", text(&panel)),
+                    ("content", text(content)),
+                    ("content_type", text("source")),
+                    ("source_language", text(language)),
+                ],
+            )
+            .await;
+    }
+    let uri = EntityUri::parse(&panel).expect("panel id");
+    let mut live = booted.engine.watch_live(&uri, booted.engine.clone());
+    let mut gives = case.gives_sort_key;
+    // In the order of the store: a new line goes to the end.
+    let mut lines: Vec<String> = Vec::new();
+    for step in std::iter::once(None).chain(case.steps.iter().map(Some)) {
+        match step {
+            None => {}
+            Some(PanelStep::AddLine(lead)) => {
+                let line = own(*lead);
+                if !lines.contains(&line) {
+                    booted.create(&line, &page).await;
+                    lines.push(line);
+                }
+            }
+            Some(PanelStep::DeleteLine(at)) if !lines.is_empty() => {
+                let line = lines.remove(at % lines.len());
+                booted
+                    .execute("block", "delete", &[("id", text(&line))])
+                    .await;
+            }
+            Some(PanelStep::Query(give)) => {
+                gives = *give;
+                booted
+                    .execute(
+                        "block",
+                        "set_field",
+                        &[
+                            ("id", text(&query)),
+                            ("field", text("content")),
+                            ("value", text(&sql(gives))),
+                        ],
+                    )
+                    .await;
+            }
+            Some(PanelStep::Space(width)) => collections(&live.tree, &mut |view| {
+                view.set_space(Some(AvailableSpace {
+                    width_px: f32::from(*width),
+                    height_px: 600.0,
+                    width_physical_px: f32::from(*width),
+                    height_physical_px: 600.0,
+                    scale_factor: 1.0,
+                }))
+            }),
+            Some(PanelStep::Focus(at)) if !lines.is_empty() => {
+                let line = EntityUri::parse(&lines[at % lines.len()]).expect("line id");
+                BuilderServices::set_focus(&*booted.engine, Some(line));
+            }
+            Some(PanelStep::DeleteLine(_) | PanelStep::Focus(_)) => continue,
+        }
+        let shown = settled(booted, &mut live, &page).await;
+        let mut order = lines.clone();
+        if !gives {
+            order.sort();
+        } else if view.ends_with("descending") {
+            order.reverse();
+        }
+        let owes = !gives && !lines.is_empty();
+        let told = match shown.notices.as_slice() {
+            [] => !owes,
+            [notice] => owes && notice.contains("sort_key") && notice.contains(&panel),
+            _ => false,
+        };
+        prop_assert!(
+            told && shown.lines == order,
+            "{view} after {step:?}, the query gives sort_key: {gives}, panel {panel}\n asked: \
+             {order:#?}\n drawn: {:#?}\n notices: {:?}",
+            shown.lines,
+            shown.notices
+        );
+    }
+    Ok(())
+}
+
+/// The notice of a panel names the panel, comes with the first line and goes
+/// with the last or with an edit of the query; space and focus leave it.
+#[test]
+fn the_notice_of_a_panel_follows_its_query_and_its_lines() {
+    check_cases(fixed_panels(), panel_strategy(), 12, |booted, case| {
+        Box::pin(run_panel(booted, case))
+    });
+}
+
+/// `fixed`, then `cases` drawn ones, through one booted session.
+fn check_cases<C: std::fmt::Debug>(
+    fixed: Vec<C>,
+    drawn: impl Strategy<Value = C>,
+    cases: u32,
+    run: impl for<'a> Fn(
+        &'a Booted,
+        &'a C,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), TestCaseError>> + 'a>,
+    >,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let booted = runtime.block_on(boot(false));
+    for case in &fixed {
+        runtime
+            .block_on(run(&booted, case))
+            .unwrap_or_else(|e| panic!("fixed case {case:?}: {e}"));
+    }
+    TestRunner::new(Config {
+        cases,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&drawn, |case| runtime.block_on(run(&booted, &case)))
+    .unwrap();
+}
+
+/// The text of each warning of this process.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// One subscriber for the binary: the drivers warn on other threads.
+    fn capture() -> &'static Self {
+        use tracing_subscriber::layer::SubscriberExt;
+        static CAPTURE: std::sync::OnceLock<Warnings> = std::sync::OnceLock::new();
+        CAPTURE.get_or_init(|| {
+            let warnings = Warnings::default();
+            let subscriber = tracing_subscriber::registry().with(warnings.clone());
+            tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
+            warnings
+        })
+    }
+
+    fn about(&self, needle: &str) -> Vec<String> {
+        let all = self.0.lock().unwrap();
+        all.iter().filter(|w| w.contains(needle)).cloned().collect()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?} ");
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GapStep {
+    Set(usize, Option<i64>),
+    /// A line without a value arrives.
+    NewLine(u128),
+}
+
+/// A view that sorts by a column which some of its lines do not have.
+#[derive(Clone, Debug)]
+struct Gaps {
+    tree: bool,
+    descending: bool,
+    /// `source_name`, which the type declares, or the property `weight`.
+    declared: bool,
+    gives_sort_key: bool,
+    lines: Vec<(u128, Option<i64>)>,
+    steps: Vec<GapStep>,
+}
+
+fn gaps_strategy() -> impl Strategy<Value = Gaps> {
+    let value = || prop::option::of(0i64..4);
+    let step = prop_oneof![
+        3 => (any::<usize>(), value()).prop_map(|(at, value)| GapStep::Set(at, value)),
+        1 => any::<u128>().prop_map(GapStep::NewLine),
+    ];
+    (
+        any::<[bool; 4]>(),
+        prop::collection::vec((any::<u128>(), value()), 1..5),
+        prop::collection::vec(step, 0..5),
+    )
+        .prop_map(
+            |([tree, descending, declared, gives_sort_key], lines, steps)| Gaps {
+                tree,
+                descending,
+                declared,
+                gives_sort_key,
+                lines,
+                steps,
+            },
+        )
+}
+
+/// No line has the value, then one, then all, until the last one loses it; in
+/// both directions, with the column declared and not.
+fn fixed_gaps() -> Vec<Gaps> {
+    use GapStep::*;
+    let mut out = Vec::new();
+    for descending in [false, true] {
+        for declared in [false, true] {
+            for gives_sort_key in [false, true] {
+                out.push(Gaps {
+                    tree: gives_sort_key,
+                    descending,
+                    declared,
+                    gives_sort_key,
+                    lines: [0x8888u128, 0xffff, 0x1111]
+                        .map(|lead| (lead << 112, None))
+                        .to_vec(),
+                    steps: vec![
+                        NewLine(0x4444 << 112),
+                        Set(0, Some(2)),
+                        Set(1, Some(1)),
+                        Set(2, Some(2)),
+                        Set(3, Some(0)),
+                        Set(0, None),
+                        Set(1, None),
+                        Set(2, None),
+                        Set(3, None),
+                    ],
+                });
+            }
+        }
+    }
+    let lost = |declared| Gaps {
+        tree: false,
+        descending: false,
+        declared,
+        gives_sort_key: false,
+        lines: vec![(0, Some(1))],
+        steps: vec![Set(0, None)],
+    };
+    out.extend([lost(false), lost(true)]);
+    out
+}
+
+async fn run_gaps(booted: &Booted, case: &Gaps) -> Result<(), TestCaseError> {
+    let warnings = Warnings::capture();
+    let salt = uuid::Uuid::new_v4().as_u128() >> 64;
+    let page = fresh(uuid::Uuid::new_v4().as_u128());
+    booted.create(&page, "block:root-layout").await;
+    let (column, given) = match case.declared {
+        true => ("source_name", "source_name"),
+        false => ("weight", "properties"),
+    };
+    let set = |id: String, value: Option<i64>| async move {
+        let value = match value {
+            None => Value::Null,
+            Some(n) if case.declared => Value::String(n.to_string()),
+            Some(n) => Value::Integer(n),
+        };
+        let id = Value::String(id);
+        let field = Value::String(column.to_string());
+        booted
+            .execute(
+                "block",
+                "set_field",
+                &[("id", id), ("field", field), ("value", value)],
+            )
+            .await;
+    };
+    let own = |lead: u128, n: usize| {
+        fresh((lead >> 64 << 64) | (salt.wrapping_add(n as u128) & u64::MAX as u128))
+    };
+    let mut lines: Vec<(String, Option<i64>)> = Vec::new();
+    for (n, (lead, value)) in case.lines.iter().enumerate() {
+        let id = own(*lead, n);
+        booted.create(&id, &page).await;
+        if value.is_some() {
+            set(id.clone(), *value).await;
+        }
+        lines.push((id, *value));
+    }
+    let sort_key = if case.gives_sort_key {
+        ", sort_key"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT id, parent_id, content, {given}{sort_key} FROM block WHERE parent_id = '{page}'"
+    );
+    let sign = if case.descending { "-" } else { "" };
+    let (widget, parent) = match case.tree {
+        true => ("tree", r#"parent_id: col("parent_id"), "#),
+        false => ("list", ""),
+    };
+    let dsl = format!(
+        r#"{widget}(#{{{parent}sortkey: "{sign}{column}", item_template: text(col("content"))}})"#
+    );
+    let (_key, mut live) = booted.engine.watch_query_live(
+        query,
+        QueryLanguage::HolonSql,
+        holon_api::render_dsl::parse_render_dsl(&dsl).expect("the view parses"),
+        None,
+        booted.engine.clone(),
+    );
+    let mut in_no_line = false;
+    for step in std::iter::once(None).chain(case.steps.iter().map(Some)) {
+        match step {
+            None => {}
+            Some(GapStep::Set(at, value)) => {
+                let line = at % lines.len();
+                lines[line].1 = *value;
+                set(lines[line].0.clone(), *value).await;
+            }
+            Some(GapStep::NewLine(lead)) => {
+                let id = own(*lead, lines.len());
+                booted.create(&id, &page).await;
+                lines.push((id, None));
+            }
+        }
+        // A property that lost its value stays in the store as a null.
+        let having = booted
+            .select(format!(
+                "SELECT id FROM block WHERE parent_id = '{page}' \
+                 AND properties LIKE '%\"{column}\"%'"
+            ))
+            .await;
+        in_no_line |= having.is_empty();
+        let shown = settled(booted, &mut live, &page).await;
+        let mut with: Vec<_> = lines.iter().filter(|line| line.1.is_some()).collect();
+        with.sort_by(|a, b| {
+            let by_value = a.1.cmp(&b.1);
+            let by_value = match case.descending {
+                true => by_value.reverse(),
+                false => by_value,
+            };
+            by_value.then(a.0.cmp(&b.0))
+        });
+        let mut without: Vec<_> = lines.iter().filter(|line| line.1.is_none()).collect();
+        if !case.gives_sort_key {
+            without.sort();
+        }
+        let order: Vec<&String> = with
+            .into_iter()
+            .chain(without)
+            .map(|line| &line.0)
+            .collect();
+        let logged = warnings.about(&page);
+        let logged: Vec<_> = logged
+            .iter()
+            .filter(|w| w.contains("sorts by a column"))
+            .collect();
+        let asked = usize::from(in_no_line && !case.declared);
+        prop_assert!(
+            shown.lines.iter().eq(order.iter().copied())
+                && shown.notices.is_empty()
+                && logged.len() == asked
+                && logged.iter().all(|w| w.contains(column)),
+            "after {step:?}: {lines:#?}\n asked: {order:#?}\n drawn: {:#?}\n notices: {:?}\n \
+             asked for {asked} warnings, logged: {logged:?}",
+            shown.lines,
+            shown.notices
+        );
+    }
+    Ok(())
+}
+
+/// A property that is not set, and a null in a column the query gives, are no
+/// mistake of the query: such lines stand last in both directions, with no
+/// notice. A column that no line has and no type declares is logged once.
+#[test]
+fn a_line_without_a_value_stands_last_without_a_notice() {
+    Warnings::capture();
+    check_cases(fixed_gaps(), gaps_strategy(), 24, |booted, case| {
+        Box::pin(run_gaps(booted, case))
+    });
 }
 
 /// Pages in the order of their pins, and how many are pinned before the

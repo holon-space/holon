@@ -979,6 +979,43 @@ mod tests {
         );
     }
 
+    /// A view takes a declared column without a key in the row for one that the
+    /// query left out, so a bare block has a key for each, null included. Fixed
+    /// case: the columns of the type are the whole input.
+    #[tokio::test]
+    async fn a_bare_block_has_a_key_for_every_declared_column() {
+        let source = Arc::new(holon_core::storage::from_sync(|| {
+            Ok(holon_core::storage::BlockSnapshot::from_ordered(
+                Vec::new(),
+                Vec::new(),
+            ))
+        })) as Arc<dyn BlockQuerySource>;
+        let resolver = build_turso_free_profile_resolver(
+            source,
+            holon_profiles::create_default_registry().expect("default TypeRegistry"),
+            &holon_api::lifecycle::SessionShutdown::new(),
+            Arc::new(holon_conditions::ConditionBus::new()),
+        );
+        let profiles = resolver.profile_signal().get_cloned();
+        let row: holon_api::widget_spec::DataRow =
+            block_to_row(&snap_block("bare", &EntityUri::no_parent()), 0)
+                .into_iter()
+                .map(|(column, value)| (column.to_string(), value))
+                .collect();
+        let declared = &profiles
+            .get("block")
+            .expect("the block type has a profile")
+            .declared_columns;
+        assert!(!declared.is_empty());
+        let left_out: Vec<&str> = declared
+            .iter()
+            .map(String::as_str)
+            .chain(["sort_key"])
+            .filter(|column| holon_api::render_eval::omits_declared_column(column, &row, &profiles))
+            .collect();
+        assert_eq!(left_out, [""; 0]);
+    }
+
     /// A vault profile block in the Loro tree loads without Turso: its declared
     /// invariants reach the shared registry, and leave it with the block.
     #[tokio::test]
