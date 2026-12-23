@@ -2,8 +2,8 @@
 """Property check of scripts/lane-check-map.py, which decides which path-scoped checks a lane diff runs, and of the
 recipes that use it.
 
-Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, default 25). Needs Python >= 3.11
-(archlint reads TOML). Properties:
+Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, default 200). Needs Python >= 3.11
+(archlint reads TOML). The drawn cases call the map in this process; the recipes run for closed lists of cases. Properties:
 - P1 every file `archlint --all` reads in this tree (archlint.py collect_all_files) and every file under archlint/
   selects archlint: a lane that skips archlint never skips a file archlint would judge;
 - P2 a path drawn inside a check's scope selects the check, and a path drawn outside it does not;
@@ -12,11 +12,13 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
 - P4 the CLI refuses an unknown check with a non-zero exit;
 - P5 a diff that renames a path out of a check's scope runs the check: the path list that `just lane-checks`
   computes from a jj repo still reaches the rename's source;
+- P6 the two Python path selectors list both the source and the destination of a rename;
 - P7 every file that a recorded run of a step opened (scripts/fixtures/lane-check-opened.txt) or that a spec anchors selects the
   step, and for drawn sets of changed paths a step is skipped only when no opened file of it is in the set;
-- P8 `just lane-checks`, run for a drawn diff in a scratch repo whose scripts are stubs, runs a mapped cargo-free step iff
+- P8 `just lane-checks`, run for a diff in a scratch repo whose scripts are stubs, runs a mapped cargo-free step iff
   a changed path is in its scope, names each step it does not run as skipped and never as passed, runs every other
   step, and is red exactly when a step that ran is red; `just deny` and `just analyze-arch` run by their scopes too;
+  a diff that touches the justfile, the map, its test or its recording runs every step and asks the map nothing;
 - P9 `just cargo-free-checks` without a list, and as `prepush`, `landing-gate` and the integrate gate call it, runs
   every step whatever the diff; with a name that is no skippable step it is red and runs nothing;
 - P10 `just lane-checks` with a map that gives no verdict on a step (no output, another text, a crash) is red or runs the step.
@@ -187,8 +189,27 @@ def draw_rename(rng, check):
     return draw_inside(rng, check), dst
 
 
-def recipe_paths(src, dst):
-    """The changed paths that the lane-checks recipe computes for a commit that renames src to dst."""
+def draw_renames(rng, count):
+    """(check, src, dst) of `count` renames out of a check's scope whose paths can lie side by side in one repo."""
+    files, folders, renames = set(), set(), []
+    for src, dst in STATIC_RENAMES:
+        files |= {src, dst}
+        folders |= {parent.as_posix() for p in (src, dst) for parent in Path(p).parents}
+    while len(renames) < count:
+        check = rng.choice(sorted(lcm.SCOPES))
+        pair = draw_rename(rng, check)
+        above = {parent.as_posix() for p in pair for parent in Path(p).parents}
+        if files & {*pair, *above} or folders & set(pair) or above & set(pair):
+            continue
+        files |= set(pair)
+        folders |= above
+        renames.append((check, *pair))
+    return renames
+
+
+def renamed_paths(renames):
+    """The changed paths of a scratch jj repo whose one change is `renames`: (what the lane-checks recipe computes,
+    jj_changed, chain_paths)."""
     shown = subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--show", "lane-checks"],
                            capture_output=True, text=True, check=True).stdout
     command = re.sub(r"\{\{ *base *\}\}", "@-", re.search(r"changed=\$\((.*)\)", shown).group(1))
@@ -196,39 +217,33 @@ def recipe_paths(src, dst):
     with tempfile.TemporaryDirectory() as repo:
         run = lambda *argv: subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=True).stdout
         run("jj", "git", "init", ".")
-        (Path(repo) / src).parent.mkdir(parents=True, exist_ok=True)
-        (Path(repo) / src).write_text("fn moved() {}\n" * 8)
-        run("jj", "commit", "-m", "base")
-        (Path(repo) / dst).parent.mkdir(parents=True, exist_ok=True)
-        (Path(repo) / src).rename(Path(repo) / dst)
-        return run("bash", "-c", command).split()
-
-
-def cli(check, paths):
-    return subprocess.run([sys.executable, str(SCRIPT), check], input="\n".join(paths), capture_output=True, text=True)
-
-
-def selector_paths(src, dst):
-    """(jj_changed, chain_paths) of a scratch jj repo whose one change renames src to dst.
-
-    P6: the two Python path selectors list both the source and the destination of a rename."""
-    with tempfile.TemporaryDirectory() as repo:
-        run = lambda *argv: subprocess.run(argv, cwd=repo, capture_output=True, text=True, check=True).stdout
-        run("jj", "git", "init", ".")
         root = Path(repo)
-        (root / src).parent.mkdir(parents=True, exist_ok=True)
-        (root / src).write_text("fn moved() {}\n" * 8)
+        for i, (src, _) in enumerate(renames):
+            (root / src).parent.mkdir(parents=True, exist_ok=True)
+            (root / src).write_text(f"fn moved_{i}() {{}}\n" * 8)
         run("jj", "commit", "-m", "base")
-        (root / dst).parent.mkdir(parents=True, exist_ok=True)
-        (root / src).rename(root / dst)
+        for src, dst in renames:
+            (root / dst).parent.mkdir(parents=True, exist_ok=True)
+            (root / src).rename(root / dst)
+        recipe = run("bash", "-c", command).splitlines()
         run("jj", "commit", "-m", "rename")
         cwd = os.getcwd()
         os.chdir(repo)
         try:
             [(_, chain)] = cover_diff.chain_paths("@--", "@-")
-            return select_tests.jj_changed("@--"), chain
+            return recipe, select_tests.jj_changed("@--"), chain
         finally:
             os.chdir(cwd)
+
+
+# One check of each kind and the two that are no step, each with a path inside its scope and one outside.
+CLI_CASES = [(check, [path]) for check, inside in (("archlint", "Cargo.toml"), ("deny", "Cargo.lock"),
+                                                   ("model-checking-trigger", "Cargo.lock"), ("windowed-gate-proof", "scripts/a.sh"))
+             for path in (inside, "docs/a.md")]
+
+
+def cli(check, paths):
+    return subprocess.run([sys.executable, str(SCRIPT), check], input="\n".join(paths), capture_output=True, text=True)
 
 
 STUB_BODY = {
@@ -267,7 +282,7 @@ class ScratchRepo:
         self.tool("just", f'case $1 in cargo-free-checks|lane-checks|--show) exec "{self.just}" "$@" ;; *) echo "just $*" >>"$RAN" ;; esac')
         self.jj("git", "init", ".")
         self.jj("describe", "-m", "base")
-        self.base = self.jj("log", "--no-graph", "-r", "@", "-T", "commit_id").strip()
+        self.root = self.base = self.commit("@")
         self.jj("bookmark", "create", "main", "-r", "@")
 
     def write(self, rel, text, mode=0o644):
@@ -283,9 +298,16 @@ class ScratchRepo:
     def jj(self, *argv):
         return subprocess.run(["jj", *argv], cwd=self.repo, capture_output=True, text=True, check=True).stdout
 
-    def change(self, diff):
-        """Starts from the base commit and applies `diff`: ("touch", path), ("delete", path) or ("rename", src, dst)."""
-        self.jj("new", self.base)
+    def commit(self, rev):
+        return self.jj("log", "--no-graph", "-r", rev, "-T", "commit_id").strip()
+
+    def change(self, diff, map_text=None):
+        """Applies `diff`: ("touch", path), ("delete", path) or ("rename", src, dst), to a base that holds `map_text` as its map."""
+        self.jj("new", self.root)
+        if map_text is not None:
+            self.write(MAP, map_text, 0o755)
+            self.jj("commit", "-m", "another map")
+        self.base = self.commit("@-")
         for kind, path, *dst in diff:
             if kind == "delete":
                 (self.repo / path).unlink()
@@ -309,29 +331,6 @@ def diff_paths(diff):
     return [path for _, *paths in diff for path in paths]
 
 
-def applies(diff):
-    """Whether the paths of `diff` can lie side by side in the scratch repo."""
-    paths = diff_paths(diff)
-    present = set(paths) | set(DATA_FILES)
-    folders = {parent.as_posix() for p in present for parent in Path(p).parents}
-    return len(set(paths)) == len(paths) and not present & folders and not any(
-        (REPO / p).is_dir() or any((REPO / parent).is_file() for parent in Path(p).parents) for p in paths)
-
-
-def draw_diff(rng):
-    """0 to 3 changes: a path from anywhere, a path inside a step's scope, a deleted data file, a rename of one."""
-    while True:
-        diff = []
-        for _ in range(rng.randint(0, 3)):
-            kind = rng.choice(["any", "inside", "delete", "rename"])
-            data = rng.choice([p for p in DATA_FILES if p != "Cargo.toml"])
-            diff.append({"any": ("touch", draw_any(rng)),
-                         "inside": ("touch", draw_inside(rng, rng.choice(sorted(set(STEP_SCRIPTS) & set(lcm.SCOPES))))),
-                         "delete": ("delete", data), "rename": ("rename", data, draw_any(rng))}[kind])
-        if applies(diff):
-            return diff
-
-
 # What a change of any script, or of the justfile, runs.
 ALL = list(STEP_SCRIPTS)
 # (diff, the steps that must run)
@@ -343,10 +342,22 @@ STATIC_DIFFS = [
     ([("touch", BOOT_FAULT)], [FIXTURE, PROPERTIES]),
     ([("rename", HOME_BY, "docs/home_by.rs")], [TRIGGER]),
     ([("rename", REGISTRY, "docs/Testing/Renamed.md")], [FIXTURE, PROPERTIES]),
-    ([("touch", "justfile")], ALL),
-    ([("touch", "scripts/lane-check-map.py")], ALL),
+    ([("delete", CORPUS)], [FIXTURE, PROPERTIES]),
+    ([("touch", "Cargo.lock")], [TRIGGER]),
+    ([("touch", "archlint/rules/new.yml")], ["python311", "archlint-baseline", "archlint-test-modules", "lane-check-map"]),
+    ([("touch", "crates/a/tests/new_suite.rs"), ("touch", "docs/a.md")], ["compile-shape"]),
+    ([("touch", "scripts/new-words.txt")], ALL),
     ([], []),
 ]
+MAP = "scripts/lane-check-map.py"
+# A diff that touches one of these can break the map or its test, so the map must not decide about it.
+MAP_FILES = ["justfile", MAP, "scripts/test-lane-check-map.py", "scripts/fixtures/lane-check-opened.txt"]
+ASKED = "the map was asked"
+SKIPS_ALL = f"""#!/usr/bin/env python3
+import os, sys
+open(os.environ["RAN"], "a").write("{ASKED}\\n")
+print(sys.argv[1], "skipped: diff touches none of a")
+"""
 
 
 def opened_files():
@@ -391,9 +402,9 @@ def unkinded_problems(repo, rng):
     return problems
 
 
-def lane_checks_problems(repo, diff, steps, red):
+def lane_checks_problems(repo, diff, steps, red, map_text=None):
     """P8 for one diff whose steps to run are `steps`, with the scripts `red` red."""
-    repo.change(diff)
+    repo.change(diff, map_text)
     rc, out, ran = repo.run("just", "lane-checks", repo.base, red=red)
     label = f"P8 {diff} red={sorted(red)}"
     problems = []
@@ -408,12 +419,14 @@ def lane_checks_problems(repo, diff, steps, red):
         elif not started or skip or verdicts != [f"FAIL {step} (exit {RED_EXIT})" if step in red_steps else f"PASS {step}"]:
             problems.append(f"{label}: {step} must run, started {started}, verdicts {verdicts}, skip lines {skip}")
     for check, start in {"deny": "just deny", "archlint": "just analyze-arch"}.items():
-        want = any(in_scope(check, p) for p in diff_paths(diff))
+        want = any(in_scope(check, p) or p in MAP_FILES for p in diff_paths(diff))
         if (start in ran) != want or (f"PASS {check}" in out) != want:
             problems.append(f"{label}: {check} must {'run' if want else 'be skipped'}, started {start in ran}")
     passed = {line.split()[1] for line in out if line.startswith("PASS ")}
     if missing := other_steps() - passed:
         problems.append(f"{label}: steps without a scope that did not pass: {sorted(missing)}")
+    if ASKED in ran:
+        problems.append(f"{label}: the map was asked")
     if (rc != 0) != bool(red_steps):
         problems.append(f"{label}: exit {rc}, red steps {sorted(red_steps)}\n" + "\n".join(out[-15:]))
     return problems
@@ -431,16 +444,14 @@ def integrate_command():
                           capture_output=True, text=True, check=True).stdout.splitlines()
 
 
-def draw_broken_verdict(rng, step):
-    """(output, exit code) of a map that gives no verdict on `step`: neither `run` nor the step's skip line."""
-    text = rng.choice(["", "run", "RUN", "Run.", "skipped", "archlint skipped: diff touches none of deny.toml", f"{step} skipped", "Traceback"])
-    return text, rng.choice([1, 2, 3]) if text == "run" else rng.choice([0, 0, 0, 1])
+# (output, exit code) of a map that gives no verdict on a step: neither `run` nor the step's skip line.
+NO_VERDICT = [("", 0), ("", 1), ("run", 1), ("RUN", 0), ("Run.", 0), ("skipped", 0), ("Traceback", 0),
+              ("archlint skipped: diff touches none of deny.toml", 0)]
 
 
 def broken_map_problems(repo, output, code):
     """P10: a map that gives no verdict on a step makes `just lane-checks` red, or the step runs."""
-    repo.change([])
-    repo.write("scripts/lane-check-map.py", f"#!/usr/bin/env python3\nimport sys\nprint({output!r})\nsys.exit({code})\n", 0o755)
+    repo.change([], f"#!/usr/bin/env python3\nimport sys\nprint({output!r})\nsys.exit({code})\n")
     rc, out, ran = repo.run("just", "lane-checks", repo.base)
     unstarted = [s for scripts in STEP_SCRIPTS.values() for s in scripts if s not in ran]
     return [f"P10 a map that prints {output!r} and exits {code}: exit {rc}, not started {unstarted}"] if rc == 0 and unstarted else []
@@ -456,8 +467,7 @@ def broken_check_problems(repo, check, output, code):
     live = SCRIPT.read_text()
     assert live.count(main_line) == 1
     broken = live.replace(main_line, f"if sys.argv[1:] == [{check!r}]:\n    print({output!r})\n    sys.exit({code})\n" + main_line)
-    repo.change([])
-    repo.write("scripts/lane-check-map.py", broken, 0o755)
+    repo.change([], broken)
     label = f"P11 {check}: a map that prints {output!r} and exits {code}"
     problems = []
     rc, out, ran = repo.run("just", "lane-checks", repo.base)
@@ -472,19 +482,12 @@ def broken_check_problems(repo, check, output, code):
     return problems
 
 
-def broken_check_cases(rng, count):
-    """(check, output, exit code): no output and another check's skip line for each check, each other shape once, then drawn ones."""
+def broken_check_cases():
+    """(check, output, exit code): no output and another check's skip line for checks of each kind, each other shape once."""
     skip_line = lambda check: lcm.verdict(check, [])
     cases = [(check, output, 0) for check in ("archlint", "deny", TRIGGER, CACHE, FIXTURE, PROPERTIES)
              for output in ("", skip_line("archlint" if check != "archlint" else TRIGGER))]
-    cases += [(FIXTURE, skip_line(FIXTURE), 1), (FIXTURE, f"{skip_line(FIXTURE)}\nrun", 0), (FIXTURE, "run", 1), (FIXTURE, f"{FIXTURE} skipped", 0)]
-    while count:
-        check = rng.choice(sorted(MAPPED))
-        output, code = draw_broken_verdict(rng, check)
-        if not output.startswith(f"{check} skipped: "):
-            cases.append((check, output, code))
-            count -= 1
-    return cases
+    return cases + [(FIXTURE, skip_line(FIXTURE), 1), (FIXTURE, f"{skip_line(FIXTURE)}\nrun", 0), (FIXTURE, "run", 1), (FIXTURE, f"{FIXTURE} skipped", 0)]
 
 
 def gate_problems(repo):
@@ -518,7 +521,7 @@ def report(failures, note):
 
 def main():
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
-    cases = int(os.environ.get("CASES", 25))
+    cases = int(os.environ.get("CASES", 200))
     rng = random.Random(seed)
     failures = kind_problems()
     with tempfile.TemporaryDirectory() as scratch:
@@ -527,7 +530,10 @@ def main():
         repo.write("justfile", (REPO / "justfile").read_text())
         for diff, steps in STATIC_DIFFS:
             failures += lane_checks_problems(repo, diff, steps, set())
-        failures += lane_checks_problems(repo, [("touch", "justfile")], ALL, {scripts[-1] for scripts in STEP_SCRIPTS.values() if scripts})
+        for path, red in zip(MAP_FILES, ({scripts[-1] for scripts in STEP_SCRIPTS.values() if scripts}, STEP_SCRIPTS["lane-check-map"], (), ())):
+            failures += lane_checks_problems(repo, [("touch", path)], ALL, set(red), SKIPS_ALL)
+        for output, code in NO_VERDICT:
+            failures += broken_map_problems(repo, output, code)
     if set(OPENED) - set(lcm.SCOPES):
         report(failures, f"stopped before P1, a recorded check has no scope: SEED={seed}")
 
@@ -548,31 +554,29 @@ def main():
             if lcm.selects(check, path) != in_scope(check, path):
                 failures.append(f"P2 {check} {path}: map={lcm.selects(check, path)} oracle={in_scope(check, path)}")
 
-    for _ in range(max(1, cases // 20)):
-        check = rng.choice(sorted(lcm.SCOPES))
-        diff = [draw_any(rng) for _ in range(rng.randint(1, 6))]
-        r = cli(check, diff)
+    for i in range(cases + len(CLI_CASES)):
+        check, diff = CLI_CASES[i] if i < len(CLI_CASES) else (
+            rng.choice(sorted(lcm.SCOPES)), [draw_any(rng) for _ in range(rng.randint(0, 6))])
         want = "run" if any(in_scope(check, p) for p in diff) else (
             f"{check} skipped: diff touches none of {' '.join(lcm.SCOPES[check])}")
-        if r.returncode != 0 or r.stdout.strip() != want:
-            failures.append(f"P3 {check} {diff}: got rc={r.returncode} {r.stdout.strip()!r}, want {want!r}")
-
-    for _ in range(max(1, cases // 40)):
-        check = rng.choice(sorted(lcm.SCOPES))
-        src, dst = draw_rename(rng, check)
-        got = lcm.verdict(check, recipe_paths(src, dst))
-        if got != "run":
-            failures.append(f"P5 {check} rename {src} -> {dst}: got {got!r}, want 'run'")
+        got = [(0, lcm.verdict(check, diff))]
+        if i < len(CLI_CASES):
+            r = cli(check, diff)
+            got.append((r.returncode, r.stdout.strip()))
+        failures += [f"P3 {check} {diff}: got {g}, want {want!r}" for g in got if g != (0, want)]
 
     r = cli("no-such-check", ["Cargo.lock"])
     if r.returncode == 0:
         failures.append("P4 an unknown check exits 0")
 
-    drawn = [draw_rename(rng, rng.choice(sorted(lcm.SCOPES))) for _ in range(max(1, cases // 40))]
-    for src, dst in STATIC_RENAMES + drawn:
-        for name, got in zip(("jj_changed", "chain_paths"), selector_paths(src, dst)):
-            if src not in got or dst not in got:
-                failures.append(f"P6 {name} rename {src} -> {dst}: got {got}, want both paths")
+    drawn = draw_renames(rng, cases)
+    recipe, *selectors = renamed_paths(STATIC_RENAMES + [(src, dst) for _, src, dst in drawn])
+    for check, src, dst in drawn:
+        if (got := lcm.verdict(check, {src, dst} & set(recipe))) != "run":
+            failures.append(f"P5 {check} rename {src} -> {dst}: got {got!r}, want 'run'")
+    for src, dst in STATIC_RENAMES + [(src, dst) for _, src, dst in drawn]:
+        failures += [f"P6 {name} rename {src} -> {dst}: lists {sorted({src, dst} & set(got))}, want both paths"
+                     for name, got in zip(("jj_changed", "chain_paths"), selectors) if not {src, dst} <= set(got)]
 
     opened = {step: set(paths) for step, paths in opened_files().items()}
     for step, paths in opened.items():
@@ -586,15 +590,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as scratch:
         repo = ScratchRepo(Path(scratch))
-        for _ in range(max(1, cases // 25)):
-            diff = draw_diff(rng)
-            steps = [step for step in STEP_SCRIPTS if any(in_scope(step, p) for p in diff_paths(diff))]
-            red = {rng.choice(scripts) for scripts in STEP_SCRIPTS.values() if scripts and rng.random() < 0.3}
-            failures += lane_checks_problems(repo, diff, steps, red)
         failures += gate_problems(repo)
-        for output, code in [("", 0), ("RUN", 0), ("", 1)] + [draw_broken_verdict(rng, rng.choice(sorted(STEP_SCRIPTS))) for _ in range(max(1, cases // 25))]:
-            failures += broken_map_problems(repo, output, code)
-        for check, output, code in broken_check_cases(rng, max(1, cases // 25)):
+        for check, output, code in broken_check_cases():
             failures += broken_check_problems(repo, check, output, code)
 
     report(failures, f"SEED={seed}, CASES={cases}, {len(read)} archlint files")
