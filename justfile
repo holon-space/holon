@@ -1555,7 +1555,8 @@ cargo-free-checks *skip:
         shift 2
         case " {{skip}} " in *" $name "*)
             # An empty diff gives the skip line. The log gets it too, so no earlier PASS stays there.
-            ./scripts/lane-check-map.py "$name" </dev/null | tee "$log"
+            ./scripts/lane-check-map.py "$name" </dev/null | tee "$log" | grep "^$name skipped: " \
+                || { echo "cargo-free-checks: lane-check-map.py printed no skip line for $name"; exit 1; }
             return
             ;;
         esac
@@ -1667,27 +1668,38 @@ lane-checks base:
             failed+=" $name"
         fi
     }
+    # ask <check>: sets `verdict` to `run` or to the check's one skip line. Any other answer ends the recipe,
+    # so a broken map cannot skip a check.
+    ask() {
+        local rc=0
+        verdict=$(./scripts/lane-check-map.py "$1" <<<"$changed") || rc=$?
+        if [ "$rc" -eq 0 ] && [[ $verdict != *$'\n'* ]] && [[ $verdict = run || $verdict = "$1 skipped: "* ]]; then
+            return
+        fi
+        echo "lane-checks: lane-check-map.py gave no verdict on $1 (exit $rc): '$verdict'"
+        exit 1
+    }
     skip=""
     for step in model-checking-trigger model-checking-cache known-reds-fixture known-reds-property-checks; do
-        verdict=$(./scripts/lane-check-map.py "$step" <<<"$changed")
+        ask "$step"
         [ "$verdict" = run ] || skip+=" $step"
     done
     # shellcheck disable=SC2086 # one word per step
     run cargo-free-checks env MODEL_CHECK_BASE={{base}} just cargo-free-checks $skip
     run machete just machete
     run arch-validate just arch-validate
-    advisories=$(./scripts/lane-check-map.py deny-advisories <<<"$changed")
-    if [ "$advisories" = run ]; then
+    ask deny-advisories
+    if [ "$verdict" = run ]; then
         run deny just deny
     else
-        echo "$advisories"
+        echo "$verdict"
         run deny just deny bans licenses sources
     fi
-    archlint=$(./scripts/lane-check-map.py archlint <<<"$changed")
-    if [ "$archlint" = run ]; then
+    ask archlint
+    if [ "$verdict" = run ]; then
         run archlint just analyze-arch
     else
-        echo "$archlint"
+        echo "$verdict"
     fi
     if [ -n "$failed" ]; then
         echo "lane-checks: red checks:$failed"
