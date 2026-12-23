@@ -96,6 +96,9 @@ const OPS: [Op; 10] = [
 struct Case {
     source: Source,
     loro: bool,
+    /// Each line gets a key that starts with the key of every later line. With
+    /// Loro on, the store takes no key from outside.
+    nested_keys: bool,
     /// Id and parent of each line; the parent is taken modulo the page plus
     /// the lines before this one.
     lines: Vec<(u128, usize)>,
@@ -103,23 +106,27 @@ struct Case {
     steps: Vec<(Op, usize)>,
 }
 
+/// Loro on, and nested keys.
+const STORES: [(bool, bool); 3] = [(false, false), (true, false), (false, true)];
+
 fn case_strategy(source: Source) -> impl Strategy<Value = Case> {
     (
-        any::<bool>(),
+        prop::sample::select(STORES.to_vec()),
         prop::collection::vec((any::<u128>(), 0usize..64), 1..9),
         prop::collection::vec((prop::sample::select(OPS.to_vec()), 0usize..64), 0..6),
     )
-        .prop_map(move |(loro, lines, steps)| Case {
+        .prop_map(move |((loro, nested_keys), lines, steps)| Case {
             source,
             loro,
+            nested_keys,
             lines,
             steps,
         })
 }
 
 /// Two lines and two children of the second, each pair with ids against its
-/// store order: unedited and under each operation at both levels, with Loro off
-/// and on.
+/// store order: unedited and under each operation at both levels, on each of
+/// `STORES`.
 fn fixed_cases(source: Source) -> Vec<Case> {
     let lines = vec![
         (0xffff << 112, 0),
@@ -133,14 +140,15 @@ fn fixed_cases(source: Source) -> Vec<Case> {
                 .flat_map(|op| [vec![(op, 0)], vec![(op, 1)]]),
         )
         .collect();
-    [false, true]
+    STORES
         .into_iter()
-        .flat_map(|loro| {
+        .flat_map(|(loro, nested_keys)| {
             steps.iter().map({
                 let lines = lines.clone();
                 move |steps| Case {
                     source,
                     loro,
+                    nested_keys,
                     lines: lines.clone(),
                     steps: steps.clone(),
                 }
@@ -246,17 +254,18 @@ impl Booted {
     }
 
     async fn create(&self, id: &str, parent: &str) {
+        self.create_with(id, parent, None).await;
+    }
+
+    async fn create_with(&self, id: &str, parent: &str, sort_key: Option<&str>) {
         let text = |s: &str| Value::String(s.to_string());
-        self.execute(
-            "block",
-            "create",
-            &[
-                ("id", text(id)),
-                ("parent_id", text(parent)),
-                ("content", text("line")),
-            ],
-        )
-        .await;
+        let mut params = vec![
+            ("id", text(id)),
+            ("parent_id", text(parent)),
+            ("content", text("line")),
+        ];
+        params.extend(sort_key.map(|key| ("sort_key", text(key))));
+        self.execute("block", "create", &params).await;
     }
 
     async fn select(&self, sql: String) -> Vec<HashMap<String, Value>> {
@@ -466,7 +475,15 @@ async fn run(booted: &Booted, case: &Case, tally: &Tally) -> Result<(), TestCase
     for (n, (id, parent)) in case.lines.iter().enumerate() {
         let parent = nodes[parent % nodes.len()].clone();
         let id = fresh((id >> 64 << 64) | (salt.wrapping_add(n as u128) & u64::MAX as u128));
-        booted.create(&id, &parent).await;
+        let key = case.nested_keys.then(|| "80".repeat(case.lines.len() - n));
+        booted.create_with(&id, &parent, key.as_deref()).await;
+        if let Some(key) = key {
+            let stored = booted.stored().await;
+            assert!(
+                children(&stored, &parent).contains(&(id.clone(), key)),
+                "the store must keep the key of {id}: {stored:#?}"
+            );
+        }
         nodes.push(id);
     }
 
@@ -728,12 +745,16 @@ async fn shown_live(booted: &Booted, live: &mut LiveBlock, page: &str, want: &[S
 /// Every sorting view over a page whose query leaves `sort_key` out, or gives
 /// it: live from zero and from two lines with one more arriving, and as a
 /// snapshot of the same rows. All members run, so nothing is drawn at random.
-async fn views_over(booted: &Booted, with_sort_key: bool) -> Vec<String> {
+///
+/// Gives the count of members and, for each wrong one, its name with what it
+/// draws, and the details.
+async fn views_over(booted: &Booted, with_sort_key: bool) -> (usize, Vec<(String, String)>) {
     let columns = if with_sort_key {
         "id, parent_id, content, sort_key"
     } else {
         "id, parent_id, content"
     };
+    let mut members = 0;
     let mut wrong = Vec::new();
     for (view, dsl) in SORTING_VIEWS {
         let expr = holon_api::render_dsl::parse_render_dsl(dsl).expect("the view parses");
@@ -782,6 +803,7 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> Vec<String> {
             }
 
             for (path, count, shown) in seen {
+                members += 1;
                 let mut order = ids[..count].to_vec();
                 if view.ends_with("descending") {
                     order.reverse();
@@ -795,15 +817,23 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> Vec<String> {
                     })
                 };
                 if !right {
-                    wrong.push(format!(
-                        "{view} ({path}, {count} lines)\n   asked: {order:?}\n   drawn: {:?}\n   errors: {:?}",
+                    let draws = match (shown.errors.is_empty(), shown.lines.len() == count) {
+                        (false, _) => "another error",
+                        (true, false) => "other lines",
+                        (true, true) if with_sort_key => "another order",
+                        (true, true) => "no error",
+                    };
+                    let member = format!("{view} ({path}, {count} lines): {draws}");
+                    let details = format!(
+                        "{member}\n   asked: {order:?}\n   drawn: {:?}\n   errors: {:?}",
                         shown.lines, shown.errors
-                    ));
+                    );
+                    wrong.push((member, details));
                 }
             }
         }
     }
-    wrong
+    (members, wrong)
 }
 
 fn check_views(with_sort_key: bool, claim: &str) {
@@ -812,12 +842,14 @@ fn check_views(with_sort_key: bool, claim: &str) {
         .build()
         .unwrap();
     let booted = runtime.block_on(boot(false));
-    let wrong = runtime.block_on(views_over(&booted, with_sort_key));
+    let (members, wrong) = runtime.block_on(views_over(&booted, with_sort_key));
+    let (names, details): (Vec<_>, Vec<_>) = wrong.into_iter().unzip();
     assert!(
-        wrong.is_empty(),
-        "{claim}; {} do not:\n{}",
-        wrong.len(),
-        wrong.join("\n")
+        names.is_empty(),
+        "{claim}; {} of {members} do not: {}\n{}",
+        names.len(),
+        names.join("; "),
+        details.join("\n")
     );
 }
 
@@ -896,10 +928,19 @@ async fn run_pins(booted: &Booted, pins: &Pins) -> Result<(), TestCaseError> {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        let oldest_first: Vec<String> = pages[..count]
+            .iter()
+            .flat_map(|(page, lines)| std::iter::once(page).chain(lines).cloned())
+            .collect();
+        let draws = if shown.errors.is_empty() && shown.lines == oldest_first {
+            "the oldest pin first"
+        } else {
+            "something else"
+        };
         prop_assert!(
             shown.errors.is_empty() && shown.lines == want,
-            "{count} pins, {} of them before the sidebar opened\n asked: {want:#?}\n drawn: \
-             {:#?}\n errors: {:?}",
+            "{count} pins, {} of them before the sidebar opened: {draws}\n asked: \
+             {want:#?}\n drawn: {:#?}\n errors: {:?}",
             pins.before,
             shown.lines,
             shown.errors
@@ -929,10 +970,12 @@ fn the_right_sidebar_draws_the_newest_pin_first() {
                 .map(|e| e.to_string())
         })
         .collect();
+    let names: Vec<&str> = red.iter().filter_map(|e| e.lines().next()).collect();
     assert!(
         red.is_empty(),
-        "{} of 3 fixed cases are red:\n{}",
+        "the right sidebar must draw the newest pin first; {} of 3 fixed cases do not: {}\n{}",
         red.len(),
+        names.join("; "),
         red.join("\n")
     );
 
