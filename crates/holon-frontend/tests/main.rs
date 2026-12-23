@@ -36,6 +36,7 @@ mod shipped_sources;
 mod shipped_widget_calls_resolve_on_every_path;
 mod sidebar_creation_slot;
 mod slot_reconcile;
+mod sort_key_order;
 mod state_toggle_bool_binding;
 mod stored_secret_row;
 mod sync_wait_frees_its_worker;
