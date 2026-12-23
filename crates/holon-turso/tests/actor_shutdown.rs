@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -12,6 +14,10 @@ use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use tokio::sync::broadcast;
+use turso_core::LimboError;
+use turso_core::foreign::ForeignCursor;
+use turso_core::foreign::ForeignDataWrapper;
+use turso_core::foreign::KeyColumn;
 
 use crate::actor_end::ActorEnd;
 
@@ -111,4 +117,91 @@ fn shut_down_before(behind: &[Behind]) {
         drop(backend);
         assert_eq!(open.strong_count(), 0, "the database is still open");
     });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Close {
+    TakesLong,
+    Panics,
+}
+
+/// A foreign table goes away with the last owner of the database, so its drop
+/// is a part of the close.
+#[derive(Debug)]
+struct GoesWithTheDatabase {
+    close: Close,
+    closed: Arc<AtomicBool>,
+}
+
+impl ForeignDataWrapper for GoesWithTheDatabase {
+    fn key_columns(&self) -> &[KeyColumn] {
+        &[]
+    }
+
+    fn schema_sql(&self) -> String {
+        "CREATE TABLE guard(id TEXT)".to_string()
+    }
+
+    fn open_cursor(
+        &self,
+        _: Arc<turso_core::Connection>,
+    ) -> Result<Box<dyn ForeignCursor>, LimboError> {
+        unreachable!("no test reads the guard table")
+    }
+}
+
+impl Drop for GoesWithTheDatabase {
+    fn drop(&mut self) {
+        match self.close {
+            Close::TakesLong => std::thread::sleep(Duration::from_millis(500)),
+            Close::Panics => panic!("planted: the drop of the database panics"),
+        }
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The actor is the last owner here, so the close is the drop of its
+/// connections: the answer comes after it, and a panic in it is an error.
+#[test]
+fn shutdown_answers_what_the_drop_of_the_connections_did() {
+    for close in [Close::TakesLong, Close::Panics] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let closed = Arc::new(AtomicBool::new(false));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let db = TursoBackend::open_database(dir.path().join("drop.db")).expect("open");
+            let (backend, handle) =
+                TursoBackend::new(db, broadcast::channel(64).0).expect("backend");
+            let guard = GoesWithTheDatabase {
+                close,
+                closed: closed.clone(),
+            };
+            handle
+                .register_foreign_table("guard", Arc::new(guard))
+                .await
+                .expect("register the guard table");
+            drop(backend);
+
+            let answer = tokio::time::timeout(Duration::from_secs(60), handle.shutdown())
+                .await
+                .expect("shutdown answers");
+            match close {
+                Close::TakesLong => {
+                    answer.expect("shutdown");
+                    assert!(
+                        closed.load(Ordering::SeqCst),
+                        "shutdown answered before the connections were dropped"
+                    );
+                }
+                Close::Panics => assert!(
+                    matches!(&answer, Err(StorageError::OutcomeUnknown { request }) if request == "Shutdown"),
+                    "a panic in the drop is a clean stop: {answer:?}"
+                ),
+            }
+        });
+    }
 }
