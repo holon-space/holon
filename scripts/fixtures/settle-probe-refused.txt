@@ -1,3 +1,4 @@
+# Lines of the gate and of nextest from `HOLON_PBT_TIMING=measure just latency-slo-gate a_slowed_pipeline_fails_the_drain_test` with the cut set to 0ms, on Linux, tree e9306c5eb22e
 [latency-slo gate] host contention: mean boot matview_ddl 0.5ms, cut 0ms
 [latency-slo gate] drain calibration: delay=200ms/row C/L=- verdict=WindowHeld { write: 117, pending: 60 } limit=20.4s longest_wait=8.849969969s
 [latency-slo gate] drain host: host load unmeasured on this platform

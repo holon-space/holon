@@ -69,8 +69,8 @@ rc=0; combine_in_repo "${heads##* }" >/dev/null || rc=$?
 expect "is refused with exit 1 (got $rc)" [ "$rc" = 1 ]
 
 # `just` and `cargo` stubs append each call (a `just --evaluate` then runs the real just), its HOLON_PBT_TIMING, the record file of gate-step.sh's runner,
-# the build-script env the gate pins and the quiet marker's content to $GATE_PROBE; `just latency-slo-gate` prints $SETTLE_OUT (default: a contention line
-# and an admission), `just timing-gate-build` prints $BUILD_OUT
+# the build-script env the gate pins and the quiet marker's content to $GATE_PROBE; `just latency-slo-gate` prints $SETTLE_OUT (default: a recorded log
+# of the real probe, refused for the first $STUB_BUSY_ROUNDS calls, then admitted), `just timing-gate-build` prints $BUILD_OUT
 # `just $STUB_RED` exits 1 and `just $STUB_SLEEP` sleeps 2 s; with STUB_RED_NEXTEST set, every nextest run
 # fails one org_suite test no known-red row lists; with STUB_BAD_FILTERSET set, it fails as nextest does on a filterset
 # it cannot parse. STUB_EXIT="<tool>:<first arg>=<code> ..." makes those calls exit with that code; the call
@@ -111,13 +111,11 @@ case " $* " in *" --evaluate "*) exec "$REAL_JUST" "$@" ;; esac
 [ "$*" != timing-gate-build ] || printf '%s\n' "${BUILD_OUT:-}"
 for kv in ${STUB_EXIT:-}; do [ "${kv%=*}" != "$(basename "$0"):${1:-}" ] || exit "${kv#*=}"; done
 [ "$*" != gate-compile ] || [ -z "${GATE_HOLD_FIRST:-}" ] || "$HOME/.claude/skills/orchestrator/scripts/with-build-slot.sh" --quiet-hold "$GATE_PID"
-[ "${1:-}" != latency-slo-gate ] || [ -z "${STUB_BUSY_ROUNDS:-}" ] || {
+if [ "${1:-}" = latency-slo-gate ]; then
   round=$(grep -c '^just latency-slo-gate ' "$GATE_PROBE") which=refused
-  [ "$round" -le "$STUB_BUSY_ROUNDS" ] || which=admitted
-  cat "$SETTLE_LOGS/settle-probe-$which.txt"
-  exit 0
-}
-[ "${1:-}" != latency-slo-gate ] || printf '%b' "${SETTLE_OUT-mean boot matview_ddl 1.0ms\nhost admitted\n}"
+  [ "$round" -le "${STUB_BUSY_ROUNDS:-0}" ] || which=admitted
+  if [ -n "${SETTLE_OUT+x}" ]; then printf '%b' "$SETTLE_OUT"; else cat "$SETTLE_LOGS/settle-probe-$which.txt"; fi
+fi
 [ "$*" != "${STUB_RED:-}" ] || exit 1
 [ "$*" != "${STUB_SLEEP:-}" ] || sleep 2
 [ -z "${STUB_RED_NEXTEST:-}" ] || [ "${1:-} ${2:-}" != "nextest run" ] || { echo "        FAIL [   1.000s] holon-integration-tests::integration org_suite::stub_red"; exit 100; }

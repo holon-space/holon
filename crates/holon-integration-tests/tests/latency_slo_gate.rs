@@ -251,6 +251,8 @@ fn boot(targets: DriveTargets, host: Host) -> (ComposedSut<WideE2E>, ReferenceSt
 /// The cut is a `small` budget: under `enforce` a refused run panics with
 /// INVALID, so a reader can tell a run that judged nothing from one that judged
 /// the tree slow; under `measure` it writes its ledger line and the rungs run.
+///
+/// `just timing-gate` waits for the admission line.
 fn require_a_judgeable_host() {
     let Some(ddl) = contention_ms() else {
         panic!(
@@ -277,6 +279,10 @@ fn require_a_judgeable_host() {
              docs/Testing/latency-ceilings.txt)."
         )
     });
+    // Under `measure` the check above is `Ok` over the cut too.
+    if ddl <= MAX_CONTENTION_MS {
+        eprintln!("[latency-slo gate] host admitted");
+    }
 }
 
 /// One drain drive: the wall-time verdict, and what the process spent on it.
