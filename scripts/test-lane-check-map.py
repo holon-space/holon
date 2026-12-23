@@ -17,7 +17,10 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
   a changed path is in its scope, names each step it does not run as skipped and never as passed, runs every other
   step, and is red exactly when a step that ran is red;
 - P9 `just cargo-free-checks` without a list, and as `prepush`, `landing-gate` and the integrate gate call it, runs
-  every step whatever the diff; with a name that is no skippable step it is red and runs nothing.
+  every step whatever the diff; with a name that is no skippable step it is red and runs nothing;
+- P10 `just lane-checks` with a map that gives no verdict on a step (no output, another text, a crash) is red or runs the step.
+- P11 a map that gives no verdict on one check only (each of the four steps, deny-advisories, archlint) makes `just lane-checks`
+  red with a line that names the check and the answer; `just cargo-free-checks <step>` is red when the map has no skip line for it.
 PBT fit (property-based-testing/reference/when-to-use-pbt.md): the input is a set of paths with a crisp oracle (the
 scope's membership, and archlint's own file list for P1), so it fits. Fixed near misses run first through P2.
 """
@@ -233,7 +236,7 @@ class ScratchRepo:
         self.bin.mkdir()
         for name in ("cargo", "uv"):
             self.tool(name, "exit 0")
-        self.tool("just", f'case $1 in cargo-free-checks|lane-checks) exec "{self.just}" "$@" ;; esac')
+        self.tool("just", f'case $1 in cargo-free-checks|lane-checks) exec "{self.just}" "$@" ;; *) echo "just $*" >>"$RAN" ;; esac')
         self.jj("git", "init", ".")
         self.jj("describe", "-m", "base")
         self.base = self.jj("log", "--no-graph", "-r", "@", "-T", "commit_id").strip()
@@ -372,6 +375,61 @@ def integrate_command():
                           capture_output=True, text=True, check=True).stdout.splitlines()
 
 
+def draw_broken_verdict(rng, step):
+    """(output, exit code) of a map that gives no verdict on `step`: neither `run` nor the step's skip line."""
+    text = rng.choice(["", "run", "RUN", "Run.", "skipped", "archlint skipped: diff touches none of deny.toml", f"{step} skipped", "Traceback"])
+    return text, rng.choice([1, 2, 3]) if text == "run" else rng.choice([0, 0, 0, 1])
+
+
+def broken_map_problems(repo, output, code):
+    """P10: a map that gives no verdict on a step makes `just lane-checks` red, or the step runs."""
+    repo.change([])
+    repo.write("scripts/lane-check-map.py", f"#!/usr/bin/env python3\nimport sys\nprint({output!r})\nsys.exit({code})\n", 0o755)
+    rc, out, ran = repo.run("just", "lane-checks", repo.base)
+    unstarted = [s for scripts in STEP_SCRIPTS.values() for s in scripts if s not in ran]
+    return [f"P10 a map that prints {output!r} and exits {code}: exit {rc}, not started {unstarted}"] if rc == 0 and unstarted else []
+
+
+# check -> what starts when lane-checks runs it in full
+MAPPED = {"archlint": ["just analyze-arch"], "deny-advisories": ["just deny"], **STEP_SCRIPTS}
+
+
+def broken_check_problems(repo, check, output, code):
+    """P11 for one check: the map is live for every other one, so a reader with a test of its own shows here."""
+    main_line = 'if __name__ == "__main__":\n'
+    live = SCRIPT.read_text()
+    assert live.count(main_line) == 1
+    broken = live.replace(main_line, f"if sys.argv[1:] == [{check!r}]:\n    print({output!r})\n    sys.exit({code})\n" + main_line)
+    repo.change([])
+    repo.write("scripts/lane-check-map.py", broken, 0o755)
+    label = f"P11 {check}: a map that prints {output!r} and exits {code}"
+    problems = []
+    rc, out, ran = repo.run("just", "lane-checks", repo.base)
+    named = [line for line in out if line.startswith("lane-checks: ") and check in line and output.split("\n")[0] in line]
+    if rc == 0 or not named:
+        started = [s for s in MAPPED[check] if s in ran]
+        problems.append(f"{label}: lane-checks exit {rc}, started {started}, lines that name check and answer {named}, last {out[-1:]}")
+    if check in STEP_SCRIPTS and (code or not output.startswith(f"{check} skipped: ")):
+        rc, out, ran = repo.run("just", "cargo-free-checks", check)
+        if rc == 0 or not any(line.startswith("cargo-free-checks: ") and check in line for line in out):
+            problems.append(f"{label}: cargo-free-checks {check} exit {rc}, last {out[-1:]}")
+    return problems
+
+
+def broken_check_cases(rng, count):
+    """(check, output, exit code): no output and another check's skip line for each check, each other shape once, then drawn ones."""
+    skip_line = lambda check: lcm.verdict(check, [])
+    cases = [(check, output, 0) for check in MAPPED for output in ("", skip_line("archlint" if check != "archlint" else TRIGGER))]
+    cases += [(FIXTURE, skip_line(FIXTURE), 1), (FIXTURE, f"{skip_line(FIXTURE)}\nrun", 0), (FIXTURE, "run", 1), (FIXTURE, f"{FIXTURE} skipped", 0)]
+    while count:
+        check = rng.choice(sorted(MAPPED))
+        output, code = draw_broken_verdict(rng, check)
+        if not output.startswith(f"{check} skipped: "):
+            cases.append((check, output, code))
+            count -= 1
+    return cases
+
+
 def gate_problems(repo):
     """P9: an empty diff and a diff outside every scope, each on every path of a gate; then the refused lists."""
     problems = []
@@ -453,6 +511,10 @@ def main():
             red = {rng.choice(scripts) for scripts in STEP_SCRIPTS.values() if rng.random() < 0.3}
             failures += lane_checks_problems(repo, diff, steps, red)
         failures += gate_problems(repo)
+        for output, code in [("", 0), ("RUN", 0), ("", 1)] + [draw_broken_verdict(rng, rng.choice(sorted(STEP_SCRIPTS))) for _ in range(max(1, cases // 25))]:
+            failures += broken_map_problems(repo, output, code)
+        for check, output, code in broken_check_cases(rng, max(1, cases // 25)):
+            failures += broken_check_problems(repo, check, output, code)
 
     for f in failures[:20]:
         print(f)
