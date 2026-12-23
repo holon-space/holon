@@ -10,10 +10,14 @@
 //! Additionally, optional self blocks and prototype blocks verify that the
 //! materialization layer correctly reads attributes from persistent blocks.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
+use chrono::DateTime;
 use chrono::Utc;
 use holon::petri::Engine;
 use holon::petri::Executor;
@@ -36,9 +40,9 @@ use holon_engine::NetDef;
 use holon_engine::TokenState;
 use holon_engine::TransitionDef;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
-use proptest_state_machine::prop_state_machine;
 
 const DONE_KEYWORDS: &[&str] = &["DONE", "CANCELLED", "CLOSED"];
 
@@ -56,7 +60,7 @@ struct RefBlock {
     has_sequential_dep: bool,
     executor: Executor,
     is_question: bool,
-    wiki_links: Vec<String>,
+    wiki_links: Vec<Link>,
     task_state: String,
     priority: Option<Priority>,
     deadline: Option<String>,
@@ -68,6 +72,56 @@ struct RefBlock {
 impl RefBlock {
     fn is_completed(&self) -> bool {
         DONE_KEYWORDS.contains(&self.task_state.as_str())
+    }
+
+    /// The targets of the links, each once, in the order of the text.
+    fn link_targets(&self) -> Vec<&str> {
+        let mut targets: Vec<&str> = Vec::new();
+        for link in &self.wiki_links {
+            if !link.target.is_empty() && !targets.contains(&link.target.as_str()) {
+                targets.push(&link.target);
+            }
+        }
+        targets
+    }
+
+    /// The same task with each link replaced by its target as plain text.
+    fn without_links(&self) -> Self {
+        let mut base_text = self.base_text.clone();
+        for link in &self.wiki_links {
+            base_text = base_text.replacen(&link.text(), &link.target, 1);
+        }
+        assert!(!base_text.contains("[["), "a link is left in {base_text:?}");
+        RefBlock {
+            content: serialize_content(
+                self.has_sequential_dep,
+                &self.executor,
+                self.is_question,
+                &base_text,
+            ),
+            base_text,
+            wiki_links: vec![],
+            ..self.clone()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Link {
+    /// The member of `LINK_KINDS` that it was drawn from.
+    kind: &'static str,
+    target: String,
+    with_display_text: bool,
+}
+
+impl Link {
+    fn text(&self) -> String {
+        let target = &self.target;
+        if self.with_display_text {
+            format!("[[{target}][read {target}]]")
+        } else {
+            format!("[[{target}]]")
+        }
     }
 }
 
@@ -156,6 +210,35 @@ impl PetriRefState {
             .values()
             .filter(|b| b.is_completed())
             .map(|b| b.id.clone())
+            .collect()
+    }
+
+    /// The tasks that `block` waits for, as the SUT names them.
+    fn dependencies(&self, block: &RefBlock) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = block.depends_on.iter().cloned().collect();
+        if block.has_sequential_dep {
+            ids.extend(find_previous_sibling(self, block).map(|id| sut_id(&id)));
+        }
+        ids
+    }
+
+    /// The open tasks that wait for no open task.
+    fn ready_blocks(&self) -> Vec<&RefBlock> {
+        let done: BTreeSet<String> = self
+            .completed_block_ids()
+            .iter()
+            .map(|id| sut_id(id))
+            .collect();
+        self.blocks
+            .values()
+            .filter(|b| !b.is_completed() && self.dependencies(b).is_subset(&done))
+            .collect()
+    }
+
+    fn delegated_blocks(&self) -> Vec<&RefBlock> {
+        self.blocks
+            .values()
+            .filter(|b| !b.is_completed() && is_delegated(b))
             .collect()
     }
 
@@ -249,16 +332,11 @@ impl PetriRefState {
             prop::sample::select(parents).boxed()
         };
 
-        let dep_strat = match gen_id_from(&all_ids) {
-            Some(s) => prop::option::of(s)
-                .prop_map(|opt| opt.map(|id| DependsOn::from(vec![id])).unwrap_or_default())
-                .boxed(),
-            None => Just(DependsOn::default()).boxed(),
-        };
+        let dep_strat = depends_on_strategy(&all_ids);
 
         (
             parent_strat,
-            structured_content_strategy(counter),
+            structured_content_strategy(counter, all_ids),
             gen_task_state(),
             gen_priority(),
             gen_deadline(),
@@ -395,7 +473,7 @@ enum PetriTransition {
         has_sequential_dep: bool,
         executor: Executor,
         is_question: bool,
-        wiki_links: Vec<String>,
+        wiki_links: Vec<Link>,
         task_state: String,
         priority: Option<Priority>,
         deadline: Option<String>,
@@ -588,35 +666,115 @@ fn executor_strategy(counter: usize) -> BoxedStrategy<Executor> {
     .boxed()
 }
 
-fn wiki_links_strategy(counter: usize) -> BoxedStrategy<Vec<String>> {
-    let doc_idx = counter % 8;
-    prop::sample::select(vec![
-        vec![],
-        vec![format!("Doc_{doc_idx}")],
-        vec![format!("People/Person_{}", counter % 10)],
-        vec![format!("Doc_{doc_idx}"), format!("Report_{counter}")],
-    ])
+/// Every name that the net gives to a token or a bind itself, and page names
+/// that differ only in `/`, space and `_`.
+const LINK_KINDS: [&str; 18] = [
+    "document",
+    "report",
+    "person page",
+    "self",
+    "person_<name>",
+    "completed_<id>",
+    "waiting_for_<id>",
+    "knowledge_<id>",
+    "wait_<id>",
+    "dep_0",
+    "delegate_<name>",
+    "link_0",
+    "link:x",
+    "link:<target>",
+    "empty",
+    "Doc A",
+    "Doc/A",
+    "Doc_A",
+];
+const SPELLINGS: [&str; 3] = ["Doc A", "Doc/A", "Doc_A"];
+
+/// `n` is the number of the block that holds the link, `block_id` the block
+/// whose generated names it takes.
+fn link_target(kind: &'static str, n: usize, block_id: &str) -> String {
+    let id = sut_id(block_id);
+    let fragment = rhai_ident_fragment(&id);
+    let person = ["M".to_string(), format!("Person_{}", n % 10)][n % 2].clone();
+    match kind {
+        "document" => format!("Doc_{}", n % 8),
+        "report" => format!("Report_{n}"),
+        "person page" => format!("People/Person_{}", n % 10),
+        "person_<name>" => format!("person_{person}"),
+        "completed_<id>" => format!("completed_{fragment}"),
+        "waiting_for_<id>" => format!("waiting_for_{fragment}"),
+        "knowledge_<id>" => format!("knowledge_{fragment}"),
+        "wait_<id>" => format!("wait_{id}"),
+        "delegate_<name>" => format!("delegate_{person}"),
+        "link:<target>" => format!("link:Doc_{}", n % 8),
+        "empty" => String::new(),
+        name => name.to_string(),
+    }
+}
+
+fn link_strategy(
+    kinds: &'static [&'static str],
+    counter: usize,
+    block_ids: &[String],
+) -> BoxedStrategy<Link> {
+    let mut ids = block_ids.to_vec();
+    ids.push(format!("blk-{counter}"));
+    (
+        prop::sample::select(kinds),
+        prop::sample::select(ids),
+        prop::bool::ANY,
+    )
+        .prop_map(move |(kind, id, with_display_text)| Link {
+            kind,
+            target: link_target(kind, counter, &id),
+            with_display_text,
+        })
+        .boxed()
+}
+
+/// At most two links: the search for a binding tries each order of the
+/// documents of the vault before it finds a task blocked.
+fn wiki_links_strategy(counter: usize, block_ids: &[String]) -> BoxedStrategy<Vec<Link>> {
+    let link = link_strategy(&LINK_KINDS, counter, block_ids);
+    let spelling = link_strategy(&SPELLINGS, counter, block_ids);
+    prop_oneof![
+        2 => prop::collection::vec(link.clone(), 0..=2),
+        1 => (link, prop::bool::ANY).prop_map(|(first, with_display_text)| {
+            let second = Link { with_display_text, ..first.clone() };
+            vec![first, second]
+        }),
+        1 => prop::collection::vec(spelling, 2),
+    ]
+    .boxed()
+}
+
+/// No dependency, one, two, or one id two times.
+fn depends_on_strategy(block_ids: &[String]) -> BoxedStrategy<DependsOn> {
+    let ids: Vec<String> = block_ids.iter().map(|id| sut_id(id)).collect();
+    prop_oneof![
+        3 => prop::collection::vec(prop::sample::select(ids.clone()), 0..=2),
+        1 => prop::sample::select(ids).prop_map(|id| vec![id.clone(), id]),
+    ]
+    .prop_map(DependsOn::from)
     .boxed()
 }
 
 /// Build base_text with wiki links embedded inline, matching real org content.
-fn format_base_with_links(counter: usize, links: &[String]) -> String {
-    match links.len() {
-        0 => format!("Do task number {counter}"),
-        1 => {
-            let l = &links[0];
-            let templates: &[fn(&str, usize) -> String] = &[
-                |l, _| format!("Read [[{l}]] carefully"),
-                |l, _| format!("Ask [[{l}]] about status"),
-                |l, c| format!("Update [[{l}]] before release {c}"),
-                |l, _| format!("Check [[{l}]] and report back"),
-            ];
-            templates[counter % templates.len()](l, counter)
+fn format_base_with_links(counter: usize, links: &[Link]) -> String {
+    match links {
+        [] => format!("Do task number {counter}"),
+        [link] => {
+            let l = link.text();
+            match counter % 4 {
+                0 => format!("Read {l} carefully"),
+                1 => format!("Ask {l} about status"),
+                2 => format!("Update {l} before release {counter}"),
+                _ => format!("Check {l} and report back"),
+            }
         }
-        _ => {
-            let a = &links[0];
-            let b = &links[1];
-            format!("Compare [[{a}]] with [[{b}]] for review")
+        links => {
+            let texts: Vec<String> = links.iter().map(Link::text).collect();
+            format!("Compare {} for review", texts.join(" with "))
         }
     }
 }
@@ -641,12 +799,13 @@ fn serialize_content(has_seq: bool, exec: &Executor, is_question: bool, base_tex
 /// wiki_links).
 fn structured_content_strategy(
     counter: usize,
-) -> BoxedStrategy<(String, String, bool, Executor, bool, Vec<String>)> {
+    block_ids: Vec<String>,
+) -> BoxedStrategy<(String, String, bool, Executor, bool, Vec<Link>)> {
     (
         prop::bool::ANY,
         executor_strategy(counter),
         prop::bool::ANY,
-        wiki_links_strategy(counter),
+        wiki_links_strategy(counter, &block_ids),
     )
         .prop_map(move |(has_seq, exec, is_question, links)| {
             let base_text = format_base_with_links(counter, &links);
@@ -675,14 +834,15 @@ fn check_all_invariants(
     check_transition_labels_clean(ref_state, net);
     check_transition_durations(ref_state, net, prototype_props);
     check_dependency_arcs(ref_state, net);
-    check_wiki_link_tokens(ref_state, marking);
+    check_wiki_links(ref_state, net, marking);
+    check_binds_are_unique(net);
     check_delegation(ref_state, net, marking);
     check_question_knowledge(ref_state, net);
     check_output_arcs(net);
     check_net_constraints(net);
 }
 
-fn check_engine_invariants(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMarking) {
+fn check_engine_invariants(net: &TaskNet, marking: &TaskMarking) {
     let engine = Engine::new();
     let enabled = engine
         .enabled(net, marking)
@@ -713,40 +873,130 @@ fn check_engine_invariants(ref_state: &PetriRefState, net: &TaskNet, marking: &T
             pair[1].delta_per_minute,
         );
     }
+}
 
-    // Tasks with unmet dependencies must NOT be enabled
-    let completed_ids: BTreeSet<String> = ref_state.completed_block_ids().into_iter().collect();
-    for block in ref_state.blocks.values() {
-        if block.is_completed() {
-            continue;
-        }
-        // Check explicit depends_on (all deps must be completed)
-        for dep_id in block.depends_on.iter() {
-            if !completed_ids.contains(dep_id) {
-                assert!(
-                    !enabled_ids.contains(&sut_id(&block.id)),
-                    "Task {} is enabled but depends on incomplete {}",
-                    block.id,
-                    dep_id
-                );
-            }
-        }
+fn is_delegated(block: &RefBlock) -> bool {
+    matches!(block.executor, Executor::Delegated { .. })
+}
 
-        // Check sequential deps: find previous sibling
-        if block.has_sequential_dep {
-            let prev_sibling = find_previous_sibling(ref_state, block);
-            if let Some(prev_id) = prev_sibling
-                && !completed_ids.contains(&prev_id)
-            {
-                assert!(
-                    !enabled_ids.contains(&sut_id(&block.id)),
-                    "Task {} is enabled but sequential dep {} is incomplete",
-                    block.id,
-                    prev_id
-                );
-            }
-        }
+/// `rank_tasks` gives the delegation step of each open delegated task and each
+/// own task that waits for no open task, once each and nothing else. After the
+/// delegation steps the delegated tasks that wait for no open task can fire
+/// too.
+fn check_ready_tasks_are_ranked(
+    ref_state: &PetriRefState,
+    blocks: &[Block],
+    net: &TaskNet,
+    marking: &TaskMarking,
+) {
+    let mut ranked: Vec<String> = rank_tasks(blocks)
+        .expect("the text of a task cannot make the ranking fail")
+        .ranked
+        .into_iter()
+        .map(|task| task.block_id)
+        .collect();
+    ranked.sort();
+    let delegated = ref_state.delegated_blocks();
+    let ready = ref_state.ready_blocks();
+    let mut demanded: Vec<String> = ready
+        .iter()
+        .filter(|b| !is_delegated(b))
+        .chain(&delegated)
+        .map(|b| sut_id(&b.id))
+        .collect();
+    demanded.sort();
+    assert_eq!(ranked, demanded, "ranked tasks (left), ready tasks (right)");
+
+    let engine = Engine::new();
+    let mut answered = marking.clone();
+    let steps = engine.enabled(net, marking).expect("exact preconds");
+    for block in &delegated {
+        let step = format!("{}_delegate", sut_id(&block.id));
+        let binding = steps.iter().find(|b| b.transition_id == step).unwrap();
+        engine
+            .fire(net, &mut answered, binding, 0)
+            .expect("a delegation step fires");
     }
+    let enabled = engine.enabled(net, &answered).expect("exact preconds");
+    let mut tasks: Vec<String> = enabled
+        .iter()
+        .map(|b| b.transition_id.clone())
+        .filter(|id| !id.ends_with("_delegate"))
+        .collect();
+    tasks.sort();
+    let mut demanded: Vec<String> = ready.iter().map(|b| sut_id(&b.id)).collect();
+    demanded.sort();
+    assert_eq!(
+        tasks, demanded,
+        "tasks that can fire after the delegation steps (left), ready tasks (right)"
+    );
+    for binding in enabled
+        .iter()
+        .filter(|b| !b.transition_id.ends_with("_delegate"))
+    {
+        engine
+            .fire(net, &mut answered.clone(), binding, 1)
+            .unwrap_or_else(|e| panic!("firing {}: {e}", binding.transition_id));
+    }
+}
+
+/// A link is only text for the ranking: the vault without links has the same
+/// order and the same scores.
+fn check_links_do_not_change_the_ranking(ref_state: &PetriRefState, now: DateTime<Utc>) {
+    let scores = |state: &PetriRefState| -> Vec<(String, u64, u64)> {
+        let (net, marking) = materialize_state(state, now);
+        let engine = Engine::new();
+        let enabled = engine.enabled(&net, &marking).unwrap();
+        engine
+            .rank(&net, &marking, &enabled)
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.binding.transition_id,
+                    r.delta_obj.to_bits(),
+                    r.delta_per_minute.to_bits(),
+                )
+            })
+            .collect()
+    };
+    let mut plain = ref_state.clone();
+    for block in plain.blocks.values_mut() {
+        *block = block.without_links();
+    }
+    assert_eq!(
+        scores(ref_state),
+        scores(&plain),
+        "ranking with links (left) and without (right)"
+    );
+}
+
+fn materialize_state(ref_state: &PetriRefState, now: DateTime<Utc>) -> (TaskNet, TaskMarking) {
+    materialize_at(
+        &PetriSUT::rebuild_blocks(ref_state),
+        &ref_state.effective_self(),
+        &ref_state.effective_prototype_props(),
+        now,
+    )
+    .expect("materialize_at")
+}
+
+/// What holds for every vault. The behaviour comes before the structure of the
+/// net, so that a failure names what the user sees.
+fn check_vault(ref_state: &PetriRefState) -> (TaskNet, TaskMarking) {
+    let now = Utc::now();
+    let (net, marking) = materialize_state(ref_state, now);
+    let blocks = PetriSUT::rebuild_blocks(ref_state);
+    check_ready_tasks_are_ranked(ref_state, &blocks, &net, &marking);
+    check_links_do_not_change_the_ranking(ref_state, now);
+    check_all_invariants(
+        ref_state,
+        &net,
+        &marking,
+        &ref_state.effective_self(),
+        &ref_state.effective_prototype_props(),
+    );
+    (net, marking)
 }
 
 /// The SUT mints EntityUris from raw ids, so a reference-model id `x` surfaces
@@ -918,74 +1168,81 @@ fn check_dependency_arcs(ref_state: &PetriRefState, net: &TaskNet) {
         }
         let transition = net.transition(&sut_id(&block.id)).unwrap();
 
-        // Check explicit depends_on (every dep ID must have a corresponding
-        // arc)
-        for dep_id in block.depends_on.iter() {
-            let has_dep_arc = transition.inputs().iter().any(|i| {
-                i.token_type == "completion"
-                    && matches!(i.precond.get("source_task"),
-                        Some(holon_engine::PrecondSpec::Exact(s)) if s == dep_id)
-            });
-            assert!(
-                has_dep_arc,
-                "Task {} should have dependency arc for {}",
-                block.id, dep_id
-            );
-        }
-
-        // Check sequential dep
-        if block.has_sequential_dep
-            && let Some(prev_id) = find_previous_sibling(ref_state, block)
-        {
-            // Sequential deps are resolved SUT-side from materialized block
-            // ids, so the arc precond carries the schemed id.
-            let prev_sut_id = sut_id(&prev_id);
-            let has_seq_arc = transition.inputs().iter().any(|i| {
-                i.token_type == "completion"
-                    && matches!(i.precond.get("source_task"),
-                        Some(holon_engine::PrecondSpec::Exact(s)) if s == &prev_sut_id)
-            });
-            assert!(
-                has_seq_arc,
-                "Task {} should have sequential dep arc for previous sibling {}",
-                block.id, prev_id
-            );
-        }
+        let mut arcs: Vec<&str> = transition
+            .inputs()
+            .iter()
+            .filter(|i| i.token_type == "completion")
+            .map(|i| match i.precond.get("source_task") {
+                Some(holon_engine::PrecondSpec::Exact(id)) => id.as_str(),
+                other => panic!("dependency arc of {} has precond {other:?}", block.id),
+            })
+            .collect();
+        arcs.sort();
+        let demanded = ref_state.dependencies(block);
+        assert_eq!(
+            arcs,
+            demanded.iter().map(String::as_str).collect::<Vec<_>>(),
+            "dependency arcs of task {} (left), its dependencies (right)",
+            block.id
+        );
     }
 }
 
-fn check_wiki_link_tokens(ref_state: &PetriRefState, marking: &TaskMarking) {
-    let mut expected_links = HashSet::new();
-    for block in ref_state.blocks.values() {
-        if block.is_completed() {
-            continue;
-        }
-        for link in &block.wiki_links {
-            expected_links.insert(link.clone());
-        }
+fn link_token_type(target: &str) -> &'static str {
+    if target.starts_with("People/") {
+        "person"
+    } else {
+        "document"
     }
+}
 
-    for link in &expected_links {
-        assert!(
-            marking.token(link).is_some(),
-            "Wiki link [[{}]] should have a token in marking",
-            link
-        );
+/// One token for each target in the vault, and in each task one borrowed arc
+/// for each of its targets, in the order of the text.
+fn check_wiki_links(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMarking) {
+    let mut targets = BTreeSet::new();
+    for block in ref_state.blocks.values().filter(|b| !b.is_completed()) {
+        let of_task = block.link_targets();
+        let arcs: Vec<(String, String, bool)> = net
+            .transition(&sut_id(&block.id))
+            .unwrap()
+            .inputs()
+            .iter()
+            .filter(|i| i.bind.starts_with("link_"))
+            .map(|i| (i.bind.clone(), i.token_type.clone(), i.consume))
+            .collect();
+        let demanded: Vec<(String, String, bool)> = of_task
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let token_type = link_token_type(target).to_string();
+                (format!("link_{i}"), token_type, false)
+            })
+            .collect();
+        assert_eq!(arcs, demanded, "link arcs of task {}", block.id);
+        targets.extend(of_task);
+    }
+    let tokens: BTreeMap<&str, &str> = marking
+        .tokens()
+        .filter_map(|t| Some((t.id().strip_prefix("link:")?, t.token_type())))
+        .collect();
+    let demanded: BTreeMap<&str, &str> = targets
+        .into_iter()
+        .map(|target| (target, link_token_type(target)))
+        .collect();
+    assert_eq!(tokens, demanded, "link tokens");
+}
 
-        let token = marking.token(link).unwrap();
-        let expected_type = if link.starts_with("People/") {
-            "person"
-        } else {
-            "document"
-        };
-        assert_eq!(
-            token.token_type(),
-            expected_type,
-            "Wiki link [[{}]] should have type {}, got {}",
-            link,
-            expected_type,
-            token.token_type()
-        );
+fn check_binds_are_unique(net: &TaskNet) {
+    for transition in net.transitions() {
+        let mut seen = BTreeSet::new();
+        for input in transition.inputs() {
+            assert!(
+                seen.insert(&input.bind),
+                "transition {} has two arcs with the bind {}",
+                transition.id(),
+                input.bind
+            );
+        }
     }
 }
 
@@ -1453,19 +1710,11 @@ impl StateMachineTest for PetriSUT {
     ) -> Self {
         state.blocks = Self::rebuild_blocks(ref_state);
 
-        let prototype_props = ref_state.effective_prototype_props();
-        let self_desc = ref_state.effective_self();
-        let test_clock = Utc::now();
-        let (net, marking) =
-            materialize_at(&state.blocks, &self_desc, &prototype_props, test_clock)
-                .expect("materialize_at");
-
-        // Check structural invariants after every operation
-        check_all_invariants(ref_state, &net, &marking, &self_desc, &prototype_props);
+        let (net, marking) = check_vault(ref_state);
 
         // On FireTransition, exercise the engine end-to-end
         if let PetriTransition::FireTransition { ref transition_id } = transition {
-            check_engine_invariants(ref_state, &net, &marking);
+            check_engine_invariants(&net, &marking);
             check_fire_invariants(ref_state, &net, &marking, transition_id);
             check_ranking_reflects_priority(ref_state, &net, &marking);
             check_objective_references_all_tasks(ref_state, &net);
@@ -1477,17 +1726,270 @@ impl StateMachineTest for PetriSUT {
     }
 }
 
-prop_state_machine! {
-    #![proptest_config(ProptestConfig {
+fn link(target: &str) -> Link {
+    Link {
+        kind: "fixed",
+        target: target.to_string(),
+        with_display_text: false,
+    }
+}
+
+/// A task `id` with the state TODO and nothing else.
+fn open_task(id: &str, executor: Executor, is_question: bool, links: &[Link]) -> RefBlock {
+    let base_text = format_base_with_links(0, links);
+    RefBlock {
+        id: id.to_string(),
+        parent_id: "parent_0".to_string(),
+        content: serialize_content(false, &executor, is_question, &base_text),
+        base_text,
+        has_sequential_dep: false,
+        executor,
+        is_question,
+        wiki_links: links.to_vec(),
+        task_state: "TODO".to_string(),
+        priority: None,
+        deadline: None,
+        duration_minutes: None,
+        depends_on: DependsOn::default(),
+        position: 0,
+    }
+}
+
+fn own_task(id: &str, links: &[Link]) -> RefBlock {
+    open_task(id, Executor::SelfExec, false, links)
+}
+
+fn delegated_task(id: &str, person: &str, links: &[Link]) -> RefBlock {
+    let person = person.to_string();
+    open_task(id, Executor::Delegated { person }, false, links)
+}
+
+fn after(ids: &[&str], task: RefBlock) -> RefBlock {
+    let ids: Vec<String> = ids.iter().map(|id| sut_id(id)).collect();
+    RefBlock {
+        depends_on: DependsOn::from(ids),
+        ..task
+    }
+}
+
+fn done(task: RefBlock) -> RefBlock {
+    RefBlock {
+        task_state: "DONE".to_string(),
+        ..task
+    }
+}
+
+/// `(name, tasks, ids of the tasks that must be ranked)`.
+fn fixed_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
+    let fixed = |name: &str, tasks, ranked| (name.to_string(), tasks, ranked);
+    let displayed = Link {
+        with_display_text: true,
+        ..link("X")
+    };
+    let mut vaults = vec![
+        fixed(
+            "own task links its completion token",
+            vec![own_task("a", &[link("completed_block_a")])],
+            vec!["a"],
+        ),
+        fixed(
+            "delegated task links its waiting token",
+            vec![delegated_task("b", "Kat", &[link("waiting_for_block_b")])],
+            vec!["b"],
+        ),
+        fixed(
+            "question links its knowledge token",
+            vec![open_task(
+                "c",
+                Executor::SelfExec,
+                true,
+                &[link("knowledge_block_c")],
+            )],
+            vec!["c"],
+        ),
+        fixed("link self", vec![own_task("a", &[link("self")])], vec!["a"]),
+        fixed(
+            "link person_Kat beside a task delegated to Kat",
+            vec![
+                own_task("a", &[link("person_Kat")]),
+                delegated_task("b", "Kat", &[]),
+            ],
+            vec!["a", "b"],
+        ),
+        fixed(
+            "link dep_0 with an open dependency",
+            vec![
+                own_task("a", &[]),
+                after(&["a"], own_task("b", &[link("dep_0")])),
+            ],
+            vec!["a"],
+        ),
+        fixed(
+            "link dep_0 with a done dependency",
+            vec![
+                done(own_task("a", &[])),
+                after(&["a"], own_task("b", &[link("dep_0")])),
+            ],
+            vec!["b"],
+        ),
+        fixed(
+            "the same link twice",
+            vec![own_task("a", &[link("X"), link("X")])],
+            vec!["a"],
+        ),
+        fixed(
+            "the same link twice, once with a display text",
+            vec![own_task("a", &[link("X"), displayed])],
+            vec!["a"],
+        ),
+        fixed(
+            "two spellings with one bind",
+            vec![own_task("a", &[link("Doc A"), link("Doc/A")])],
+            vec!["a"],
+        ),
+        fixed(
+            "one link in two tasks",
+            vec![own_task("a", &[link("X")]), own_task("b", &[link("X")])],
+            vec!["a", "b"],
+        ),
+        fixed("no link", vec![own_task("a", &[])], vec!["a"]),
+        fixed("empty link", vec![own_task("a", &[link("")])], vec!["a"]),
+        fixed(
+            "one done dependency named twice",
+            vec![
+                done(own_task("a", &[])),
+                after(&["a", "a"], own_task("b", &[])),
+            ],
+            vec!["b"],
+        ),
+        fixed(
+            "one open dependency named twice",
+            vec![own_task("a", &[]), after(&["a", "a"], own_task("b", &[]))],
+            vec!["a"],
+        ),
+    ];
+    for kind in LINK_KINDS {
+        let link = link(&link_target(kind, 0, "a"));
+        let person = "M".to_string();
+        let question = open_task("a", Executor::Delegated { person }, true, &[link.clone()]);
+        vaults.push((
+            format!("own task, link kind {kind}"),
+            vec![own_task("a", &[link])],
+            vec!["a"],
+        ));
+        vaults.push((
+            format!("delegated question, link kind {kind}"),
+            vec![question],
+            vec!["a"],
+        ));
+    }
+    vaults
+}
+
+fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
+    let mut state = PetriRefState::with_canaries();
+    for task in tasks {
+        let position = state.counter;
+        state.blocks.insert(
+            task.id.clone(),
+            RefBlock {
+                position,
+                ..task.clone()
+            },
+        );
+        state.counter += 1;
+    }
+    let (net, marking) = check_vault(&state);
+    let enabled = Engine::new().enabled(&net, &marking).unwrap();
+    let blocks: BTreeSet<&str> = enabled
+        .iter()
+        .map(|b| net.transition(&b.transition_id).unwrap())
+        .map(|t| t.source_block_id.as_str())
+        .collect();
+    let demanded: Vec<String> = ranked
+        .iter()
+        .chain(&["canary_aaa", "canary_zzz"])
+        .map(|id| sut_id(id))
+        .collect();
+    assert_eq!(blocks, demanded.iter().map(String::as_str).collect());
+}
+
+/// The kinds of input that a drawn block brings into a case.
+fn drawn_kinds(operation: &PetriTransition) -> Vec<&'static str> {
+    let PetriTransition::CreateBlock {
+        wiki_links,
+        depends_on,
+        ..
+    } = operation
+    else {
+        return vec![];
+    };
+    let mut kinds: Vec<&str> = wiki_links.iter().map(|l| l.kind).collect();
+    if let [first, second] = wiki_links.as_slice() {
+        if first.target == second.target && !first.target.is_empty() {
+            kinds.push(SAME_LINK);
+        } else if first.target.replace(['/', ' '], "_") == second.target.replace(['/', ' '], "_") {
+            kinds.push(TWO_SPELLINGS);
+        }
+    }
+    if let [first, second] = depends_on.as_slice() {
+        kinds.push(if first == second {
+            SAME_DEPENDENCY
+        } else {
+            TWO_DEPENDENCIES
+        });
+    }
+    kinds
+}
+
+const SAME_LINK: &str = "one link twice";
+const TWO_SPELLINGS: &str = "two spellings of a link";
+const SAME_DEPENDENCY: &str = "one dependency twice";
+const TWO_DEPENDENCIES: &str = "two dependencies";
+
+#[test]
+fn petri_e2e_pbt() {
+    let failed: Vec<String> = fixed_vaults()
+        .into_iter()
+        .filter(|(name, tasks, ranked)| {
+            println!("case: {name}");
+            catch_unwind(AssertUnwindSafe(|| check_fixed_vault(tasks, ranked))).is_err()
+        })
+        .map(|(name, ..)| name)
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "fixed cases that fail:\n{}",
+        failed.join("\n")
+    );
+
+    let config = ProptestConfig {
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-    #[test]
-    fn petri_e2e_pbt(
-        sequential
-        5..20
-        =>
-        PetriSUT
+    };
+    let drawn: RefCell<BTreeMap<&str, usize>> = RefCell::default();
+    TestRunner::new(config.clone())
+        .run(
+            &PetriRefState::sequential_strategy(5..20),
+            |(state, operations, seen)| {
+                for kind in operations.iter().flat_map(drawn_kinds) {
+                    *drawn.borrow_mut().entry(kind).or_default() += 1;
+                }
+                PetriSUT::test_sequential(config.clone(), state, operations, seen);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let drawn = drawn.into_inner();
+    println!("drawn blocks of each kind: {drawn:?}");
+    let demanded: BTreeSet<&str> = LINK_KINDS
+        .into_iter()
+        .chain([SAME_LINK, TWO_SPELLINGS, SAME_DEPENDENCY, TWO_DEPENDENCIES])
+        .collect();
+    assert_eq!(
+        drawn.keys().copied().collect::<BTreeSet<_>>(),
+        demanded,
+        "the generator never drew a kind"
     );
 }
 

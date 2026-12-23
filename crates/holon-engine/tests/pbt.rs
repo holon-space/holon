@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -72,6 +74,64 @@ fn arb_value() -> impl Strategy<Value = Value> {
     ]
 }
 
+/// How the create arcs of a transition name their tokens. `Existing` and
+/// `Consumed` are about the first arc; the position is taken modulo the number
+/// of tokens.
+#[derive(Clone, Copy, Debug)]
+enum CreatedIds {
+    NewPerStep,
+    Constant,
+    Existing(usize),
+    Consumed,
+    Equal,
+}
+
+fn arb_created_ids() -> impl Strategy<Value = CreatedIds> {
+    prop_oneof![
+        6 => Just(CreatedIds::NewPerStep),
+        2 => Just(CreatedIds::Constant),
+        1 => (0..5usize).prop_map(CreatedIds::Existing),
+        2 => Just(CreatedIds::Consumed),
+        2 => Just(CreatedIds::Equal),
+    ]
+}
+
+const PER_STEP: &str = " + step.n";
+
+/// The ids that firing `binding` at `step` would create a second time, each
+/// with the reason, read from the text of the `id_expr`s.
+fn double_created_ids(
+    net: &YamlNet,
+    marking: &YamlMarking,
+    binding: &Binding,
+    step: usize,
+) -> Vec<(&'static str, String)> {
+    let transition = net.transition(&binding.transition_id).unwrap();
+    let consumed: BTreeSet<&str> = transition
+        .inputs
+        .iter()
+        .filter(|i| i.consume)
+        .map(|i| binding.token_bindings[&i.bind].as_str())
+        .collect();
+    let mut created = BTreeSet::new();
+    let mut doubles = Vec::new();
+    for arc in &transition.creates {
+        let source = arc.id_expr.to_string();
+        let id = match source.strip_suffix(PER_STEP) {
+            Some(prefix) => format!("{}{step}", prefix.trim_matches('"')),
+            None => source.trim_matches('"').to_string(),
+        };
+        if consumed.contains(id.as_str()) {
+            doubles.push(("created id is a consumed token", id));
+        } else if marking.token(&id).is_some() {
+            doubles.push(("created id is in the marking", id));
+        } else if !created.insert(id.clone()) {
+            doubles.push(("two created ids are equal", id));
+        }
+    }
+    doubles
+}
+
 fn arb_transition(
     name: String,
     token_ids: Vec<String>,
@@ -113,6 +173,7 @@ fn arb_transition(
                         precond_style_strats,
                         arb_whole_minutes(),
                         n_creates,
+                        arb_created_ids(),
                     )
                 },
             )
@@ -128,6 +189,7 @@ fn arb_transition(
                 placeholder_styles,
                 duration,
                 n_creates,
+                created_ids,
             )| {
                 let mut inputs = Vec::new();
                 let mut outputs = Vec::new();
@@ -169,10 +231,20 @@ fn arb_transition(
                 let creates: Vec<CreateArc> = (0..n_creates)
                     .map(|i| {
                         let tt = all_types[i % all_types.len()].to_string();
+                        let consumed = inputs.iter().find(|input| input.consume);
+                        let id_expr = match (created_ids, consumed) {
+                            (CreatedIds::Constant, _) => format!("\"created-{name}-{i}\""),
+                            (CreatedIds::Equal, _) => format!("\"created-{name}\""),
+                            (CreatedIds::Existing(t), _) if i == 0 => {
+                                format!("\"{}\"", token_ids[t % token_ids.len()])
+                            }
+                            (CreatedIds::Consumed, Some(input)) if i == 0 => {
+                                format!("\"{}\"", input.bind)
+                            }
+                            _ => format!("\"created-{name}-{i}-\"{PER_STEP}"),
+                        };
                         CreateArc {
-                            id_expr: format!("\"created-{}-{}-\" + step.n", name, i)
-                                .parse()
-                                .unwrap(),
+                            id_expr: id_expr.parse().unwrap(),
                             token_type: tt,
                             attrs: BTreeMap::from([(
                                 "status".to_string(),
@@ -282,7 +354,7 @@ struct Refusal {
     texts: Vec<String>,
 }
 
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 13] = [
     "ranked",
     "constraint false",
     "objective NaN",
@@ -293,6 +365,9 @@ const KINDS: [&str; 10] = [
     "constraint names an unknown token",
     "constraint reads a consumed token",
     "no transition enabled",
+    "created id is a consumed token",
+    "created id is in the marking",
+    "two created ids are equal",
 ];
 
 impl RankCase {
@@ -380,6 +455,16 @@ impl RankCase {
                 .chain(more.iter().map(|t| t.to_string()))
                 .collect(),
         };
+
+        if let Some(binding) = fired {
+            let doubles = double_created_ids(&self.net, &self.marking, binding, 1);
+            if !doubles.is_empty() {
+                return doubles
+                    .into_iter()
+                    .map(|(kind, id)| refusal(kind, &[&format!("'{id}'")]))
+                    .collect();
+            }
+        }
 
         let mut refusals = Vec::new();
         let expr = self.net.objective_expr().source.as_str();
@@ -588,6 +673,42 @@ objective: { expr: "0.0" }
     )
 }
 
+/// `a_report` changes `kept`, consumes `spare` and creates `ids`.
+fn created_ids_case(ids: &[&str]) -> RankCase {
+    let mut net = net_from_yaml(
+        r#"
+transitions:
+  a_report:
+    inputs:
+      - { bind: k, token_type: kept }
+      - { bind: s, token_type: spare, consume: true }
+    outputs: [{ from: k, postcond: { state: '"seen"' } }]
+objective: { expr: "0.0" }
+"#,
+    );
+    net.transitions[0].creates = ids
+        .iter()
+        .map(|id| CreateArc {
+            id_expr: format!("\"{id}\"").parse().unwrap(),
+            token_type: "report".to_string(),
+            attrs: BTreeMap::new(),
+        })
+        .collect();
+    let tokens = marking(vec![
+        ("kept", "kept", vec![("state", Value::String("new".into()))]),
+        ("spare", "spare", vec![]),
+    ])
+    .tokens;
+    RankCase::new(
+        net.transitions,
+        tokens,
+        "0.0",
+        BTreeSet::new(),
+        Objective::Finite,
+        vec![],
+    )
+}
+
 /// `(name, case, demanded order)`; an empty order for a refused case.
 fn fixed_rank_cases() -> Vec<(&'static str, RankCase, Vec<&'static str>)> {
     use Constraint as C;
@@ -685,21 +806,51 @@ fn fixed_rank_cases() -> Vec<(&'static str, RankCase, Vec<&'static str>)> {
             scored_case("1e308", "-1e308", "0.0"),
             vec!["b", "a"],
         ),
+        (
+            "two new created ids",
+            created_ids_case(&["report", "summary"]),
+            vec!["a_report"],
+        ),
+        (
+            "created id is in the marking",
+            created_ids_case(&["kept"]),
+            vec![],
+        ),
+        (
+            "created id is a consumed token",
+            created_ids_case(&["spare"]),
+            vec![],
+        ),
+        (
+            "two create arcs with one id",
+            created_ids_case(&["report", "report"]),
+            vec![],
+        ),
     ]
 }
 
-#[test]
-fn rank_refuses_or_sorts_by_score() {
+/// Runs `check` on every fixed case and lists all that fail; a panic counts as
+/// a failure.
+fn check_fixed_rank_cases(check: impl Fn(&RankCase, &[&'static str]) -> Result<(), TestCaseError>) {
     let mut wrong = Vec::new();
     for (name, case, demanded) in fixed_rank_cases() {
-        match check_rank(&case) {
-            Ok((_, order)) if order == demanded => {}
-            Ok((_, order)) => wrong.push(format!("{name}: order {order:?}, not {demanded:?}")),
-            Err(e) => wrong.push(format!("{name}: {e}")),
+        match catch_unwind(AssertUnwindSafe(|| check(&case, &demanded))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => wrong.push(format!("{name}: {e}")),
+            Err(panic) => wrong.push(format!(
+                "{name}: panic {:?}",
+                panic.downcast_ref::<String>()
+            )),
         }
     }
     assert!(wrong.is_empty(), "fixed cases:\n{}", wrong.join("\n"));
+}
 
+/// Runs `check` on drawn cases and demands that they reach exactly `kinds`.
+fn check_drawn_rank_cases(
+    kinds: &[&'static str],
+    check: impl Fn(&RankCase) -> Result<Vec<&'static str>, TestCaseError>,
+) {
     let reached: RefCell<BTreeMap<&str, usize>> = RefCell::default();
     TestRunner::new(ProptestConfig {
         cases: 400,
@@ -707,7 +858,7 @@ fn rank_refuses_or_sorts_by_score() {
         ..ProptestConfig::default()
     })
     .run(&arb_rank_case(), |case| {
-        for kind in check_rank(&case)?.0 {
+        for kind in check(&case)? {
             *reached.borrow_mut().entry(kind).or_default() += 1;
         }
         Ok(())
@@ -717,8 +868,131 @@ fn rank_refuses_or_sorts_by_score() {
     println!("cases of each kind: {reached:?}");
     assert_eq!(
         reached.keys().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from(KINDS),
+        kinds.iter().copied().collect(),
         "the generator never reached a kind"
+    );
+}
+
+#[test]
+fn rank_refuses_or_sorts_by_score() {
+    check_fixed_rank_cases(|case, demanded| {
+        let (_, order) = check_rank(case)?;
+        prop_assert_eq!(order, demanded);
+        Ok(())
+    });
+    check_drawn_rank_cases(&KINDS, |case| Ok(check_rank(case)?.0));
+}
+
+/// `fire` refuses a firing exactly when it would create an id a second time. A
+/// refusal names the transition and the id, and writes nothing.
+fn check_created_ids(case: &RankCase) -> Result<Vec<&'static str>, TestCaseError> {
+    let RankCase { net, marking, .. } = case;
+    let engine = Engine::new();
+    let mut kinds = Vec::new();
+    for binding in engine.enabled(net, marking).unwrap() {
+        let doubles = double_created_ids(net, marking, &binding, 1);
+        let mut after = marking.clone();
+        let outcome = engine.fire(net, &mut after, &binding, 1);
+        if doubles.is_empty() {
+            let event = outcome.map_err(TestCaseError::fail)?;
+            for created in &event.created {
+                prop_assert!(after.token(&created.id).is_some());
+            }
+            kinds.push("every created id is new");
+            continue;
+        }
+        let Err(error) = outcome else {
+            return Err(TestCaseError::fail(format!("fire accepted {doubles:?}")));
+        };
+        prop_assert!(
+            error.contains(&format!("'{}'", binding.transition_id))
+                && doubles
+                    .iter()
+                    .any(|(_, id)| error.contains(&format!("'{id}'"))),
+            "the error {error:?} does not name the transition and one of {doubles:?}"
+        );
+        prop_assert_eq!(state_of(&after), state_of(marking), "a refused fire wrote");
+        kinds.extend(doubles.into_iter().map(|(kind, _)| kind));
+    }
+    Ok(kinds)
+}
+
+#[test]
+fn fire_refuses_exactly_a_double_created_id() {
+    check_fixed_rank_cases(|case, _| check_created_ids(case).map(|_| ()));
+    check_drawn_rank_cases(
+        &[
+            "every created id is new",
+            "created id is a consumed token",
+            "created id is in the marking",
+            "two created ids are equal",
+        ],
+        check_created_ids,
+    );
+}
+
+/// The firings of a history replay to the state that they left. The same
+/// history with one of its created tokens a second time is refused at that
+/// step, which writes nothing. Returns whether there was such a token.
+fn check_event_sourcing(net: &YamlNet, marking: &YamlMarking) -> Result<bool, TestCaseError> {
+    let engine = Engine::new();
+    let mut live = marking.clone();
+    let mut history = History { events: vec![] };
+    while history.events.len() < 3 {
+        let step = history.next_step();
+        let enabled = engine.enabled(net, &live).unwrap();
+        let Some(binding) = enabled
+            .iter()
+            .find(|b| double_created_ids(net, &live, b, step).is_empty())
+        else {
+            break;
+        };
+        let event = engine
+            .fire(net, &mut live, binding, step)
+            .map_err(TestCaseError::fail)?;
+        history.append(event);
+    }
+
+    let mut replayed = marking.clone();
+    history.replay(&mut replayed).map_err(TestCaseError::fail)?;
+    prop_assert_eq!(state_of(&replayed), state_of(&live));
+
+    let created = history.events.iter().flat_map(|e| &e.created);
+    let Some(again) = created.cloned().find(|t| live.token(&t.id).is_some()) else {
+        return Ok(false);
+    };
+    let step = history.next_step();
+    history.append(Event {
+        step,
+        time: live.clock(),
+        transition: "again".to_string(),
+        duration: 1.0.try_into().unwrap(),
+        changes: vec![],
+        created: vec![again.clone()],
+        removed: vec![],
+    });
+    let mut refused = marking.clone();
+    let Err(error) = history.replay(&mut refused) else {
+        return Err(TestCaseError::fail("a token was created twice"));
+    };
+    prop_assert!(
+        error.contains(&format!("step {step}")) && error.contains(&format!("'{}'", again.id)),
+        "the error {error:?} does not name step {step} and '{}'",
+        again.id
+    );
+    prop_assert_eq!(state_of(&refused), state_of(&live));
+    Ok(true)
+}
+
+#[test]
+fn event_sourcing_roundtrip() {
+    let case = created_ids_case(&["report"]);
+    assert!(check_event_sourcing(&case.net, &case.marking).unwrap());
+    proptest!(
+        ProptestConfig { cases: 50, ..config() },
+        |((net, marking) in arb_net_and_marking())| {
+            check_event_sourcing(&net, &marking)?;
+        }
     );
 }
 
@@ -852,46 +1126,6 @@ proptest! {
                 (Err(_), Err(_)) => {}
                 _ => prop_assert!(false, "firing gave different error/ok results"),
             }
-        }
-    }
-
-    #[test]
-    fn event_sourcing_roundtrip(
-        (net, marking) in arb_net_and_marking()
-    ) {
-        let engine = Engine::new();
-        let mut live = marking.clone();
-        let mut history = History { events: vec![] };
-        let enabled = engine.enabled(&net, &live)
-            .expect("generated preconds cannot fail to evaluate");
-
-        let mut fired = 0;
-        let mut current_enabled = enabled;
-        while fired < 3 && !current_enabled.is_empty() {
-            let binding = &current_enabled[0];
-            let step = history.next_step();
-            let event = engine.fire(&net, &mut live, binding, step)
-                .expect("fire should succeed for enabled transition");
-            history.append(event);
-            fired += 1;
-            current_enabled = engine.enabled(&net, &live)
-                .expect("generated preconds cannot fail to evaluate");
-        }
-
-        let mut replayed = marking.clone();
-        history.replay(&mut replayed).expect("a fired history replays");
-
-        prop_assert_eq!(live.clock(), replayed.clock(), "clock mismatch");
-        let live_count = live.tokens().count();
-        let replay_count = replayed.tokens().count();
-        prop_assert_eq!(live_count, replay_count, "token count mismatch");
-
-        for t_live in live.tokens() {
-            let t_replay = replayed.token(t_live.id()).unwrap();
-            prop_assert_eq!(t_live.token_type(), t_replay.token_type(),
-                "token_type mismatch for token {}", t_live.id());
-            prop_assert_eq!(t_live.attrs(), t_replay.attrs(),
-                "attrs mismatch for token {}", t_live.id());
         }
     }
 
