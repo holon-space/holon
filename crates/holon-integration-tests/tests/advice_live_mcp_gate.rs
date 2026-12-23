@@ -421,3 +421,123 @@ fn advice_live_mcp_gate() {
         "the surviving lesson {lesson_d} must still be in the matview; got {matview_str}"
     );
 }
+
+#[derive(Clone, Debug)]
+enum Edit {
+    /// A new definition under the same rule name.
+    Rule { anchor_tag: &'static str, k: u8 },
+    LessonText(u16),
+}
+
+/// Edits of the active rule and of a lesson that it shows, in any order.
+fn rule_and_lesson_edits() -> impl proptest::strategy::Strategy<Value = Vec<Edit>> {
+    use proptest::prelude::*;
+    let edit = prop_oneof![
+        (prop_oneof![Just("task"), Just("p3")], 1..=2u8)
+            .prop_map(|(anchor_tag, k)| Edit::Rule { anchor_tag, k }),
+        any::<u16>().prop_map(Edit::LessonText),
+    ];
+    proptest::collection::vec(edit, 4..12)
+}
+
+/// Assures that the running weaver alone, without a refresh from the test,
+/// follows edits of the rule on the real engine.
+#[test]
+fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
+    use holon_frontend::advice_weaver::AdviceSidecar;
+    use holon_frontend::advice_weaver::recompute_sidecar;
+    use holon_frontend::advice_weaver::spawn_session_weaver;
+    use proptest::strategy::Strategy;
+    use proptest::strategy::ValueTree;
+
+    holon_integration_tests::pbt::set_loro_peer_id_if_unset("1");
+    let mut seeded = (wide_e2e_ref(), Sut::init_test(&wide_e2e_ref()));
+    for t in [
+        E2ETransition::WriteOrgFile(advice_rule_file()),
+        E2ETransition::WriteOrgFile(anchor_file()),
+        E2ETransition::WriteOrgFile(lessons_file()),
+        E2ETransition::SetEdgeField(set_tags("anchor-a", "task,p1,p2,p3")),
+        E2ETransition::SetEdgeField(set_tags("lesson-b", "lesson,p1,p2,p3")),
+        E2ETransition::SetEdgeField(set_tags("lesson-c", "lesson,p1,p2")),
+    ] {
+        seeded = step(seeded.0, seeded.1, t);
+    }
+    let sut = seeded.1;
+    let engine = sut.handle().engine().expect("a Turso engine").clone();
+    let watched = AdviceSidecar::default();
+    spawn_session_weaver(sut.runtime().handle(), engine.clone(), watched.clone());
+    let rows = |sidecar: &AdviceSidecar| {
+        let sidecar = sidecar.lock().unwrap();
+        let anchor = sidecar.get(&EntityUri::block("anchor-a"));
+        anchor.map(|rows| rows.iter().map(|r| r["content"].clone()).collect::<Vec<_>>())
+    };
+    let stored = || {
+        let fresh = AdviceSidecar::default();
+        sut.runtime()
+            .block_on(recompute_sidecar(engine.as_ref(), &fresh));
+        rows(&fresh)
+    };
+    let apply = |edit: &Edit| {
+        let (id, content) = match edit {
+            Edit::Rule { anchor_tag, k } => (
+                "block:advice-rule-h::src::0",
+                format!(
+                    "name: pbt_lessons\nactive: true\nanchor:\n  has_tag: {anchor_tag}\n\
+                     candidates:\n  tag_overlap_recency:\n    source:\n      has_tag: \
+                     lesson\nk: {k}\n"
+                ),
+            ),
+            Edit::LessonText(n) => ("block:lesson-b", format!("text {n}")),
+        };
+        let params = [("id", id.to_string()), ("field", "content".into()), ("value", content)]
+            .into_iter()
+            .map(|(name, value)| (name.into(), Value::String(value)))
+            .collect();
+        sut.runtime()
+            .block_on(engine.execute_operation(
+                &holon_api::EntityName::new("block"),
+                "set_field",
+                params,
+                holon_api::OpOrigin::User,
+            ))
+            .expect("the edit is stored");
+    };
+
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let mut cases = vec![vec![
+        Edit::Rule {
+            anchor_tag: "p3",
+            k: 2,
+        },
+        Edit::LessonText(1),
+        Edit::Rule {
+            anchor_tag: "task",
+            k: 2,
+        },
+        Edit::LessonText(2),
+    ]];
+    cases.extend((0..5).map(|_| {
+        rule_and_lesson_edits()
+            .new_tree(&mut runner)
+            .expect("a case")
+            .current()
+    }));
+    let mut stale = Vec::new();
+    for case in &cases {
+        eprintln!("CASE {case:?}");
+        for (n, edit) in case.iter().enumerate() {
+            apply(edit);
+            sut.settle_projections();
+            let start = std::time::Instant::now();
+            while rows(&watched) != stored() && start.elapsed().as_secs() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let (shown, stored) = (rows(&watched), stored());
+            if shown != stored {
+                eprintln!("RED after edit {n} {edit:?}: shown {shown:?}, stored {stored:?}");
+                stale.push((n, edit.clone()));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "the shown advice stayed old after {stale:?}");
+}
