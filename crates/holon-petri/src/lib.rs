@@ -292,16 +292,21 @@ impl Marking for TaskMarking {
         token.attributes.insert(attr.to_string(), value);
     }
 
-    fn create_token(&mut self, id: String, token_type: String, attrs: BTreeMap<String, Value>) {
-        assert!(
-            self.tokens.iter().all(|t| t.id != id),
-            "token '{id}' already exists"
-        );
+    fn create_token(
+        &mut self,
+        id: String,
+        token_type: String,
+        attrs: BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        if self.token(&id).is_some() {
+            return Err(format!("token '{id}' already exists"));
+        }
         self.tokens.push(TaskToken {
             id,
             token_type,
             attributes: attrs,
         });
+        Ok(())
     }
 
     fn remove_token(&mut self, id: &str) {
@@ -819,6 +824,15 @@ pub fn parse_content_prefixes(raw: &str) -> (String, bool, Executor, bool) {
     (content, has_sequential_dep, executor, is_question)
 }
 
+/// The different values of `items`, in the order of their first occurrence.
+fn distinct(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
 /// Extract `[[wiki links]]` from text content. Handles `[[target][display]]`
 /// syntax.
 pub fn extract_wiki_links(content: &str) -> Vec<String> {
@@ -987,8 +1001,9 @@ impl TaskInfo {
         }))
     }
 
+    /// The different link targets, in the order of the text.
     fn wiki_links(&self) -> Vec<String> {
-        extract_wiki_links(&self.content)
+        distinct(extract_wiki_links(&self.content))
     }
 }
 
@@ -1250,7 +1265,7 @@ fn build_entity_tokens(active: &[&TaskInfo]) -> Vec<TaskToken> {
                     "document"
                 };
                 tokens.push(TaskToken {
-                    id: link,
+                    id: format!("link:{link}"),
                     token_type: entity_type.to_string(),
                     attributes: {
                         let mut a = BTreeMap::new();
@@ -1381,13 +1396,13 @@ fn build_task_transitions(
         }
     }
 
-    for link in task.wiki_links() {
+    for (i, link) in task.wiki_links().iter().enumerate() {
         let entity_type = if link.starts_with("People/") {
             "person"
         } else {
             "document"
         };
-        let bind_name = link.replace(['/', ' '], "_");
+        let bind_name = format!("link_{i}");
         inputs.push(InputArc {
             bind: bind_name.clone(),
             token_type: entity_type.to_string(),
@@ -1400,7 +1415,10 @@ fn build_task_transitions(
         });
     }
 
-    for (i, dep_id) in task.depends_on.iter().enumerate() {
+    // Two arcs of a transition never bind one token, so a dependency that is
+    // named twice needs one arc.
+    let dependencies = distinct(task.depends_on.iter().cloned());
+    for (i, dep_id) in dependencies.iter().enumerate() {
         let bind_name = format!("dep_{i}");
         let mut precond = BTreeMap::new();
         precond.insert(

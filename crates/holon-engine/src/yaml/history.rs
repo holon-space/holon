@@ -75,11 +75,13 @@ impl History {
     pub fn replay<M: Marking>(&self, initial: &mut M) -> Result<(), String> {
         for event in &self.events {
             for created in &event.created {
-                initial.create_token(
-                    created.id.clone(),
-                    created.token_type.clone(),
-                    created.attrs.clone(),
-                );
+                initial
+                    .create_token(
+                        created.id.clone(),
+                        created.token_type.clone(),
+                        created.attrs.clone(),
+                    )
+                    .map_err(|e| format!("history step {}: {e}", event.step))?;
             }
             for change in &event.changes {
                 initial.set_attr(&change.token, &change.attr, change.to.clone());

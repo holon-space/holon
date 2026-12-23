@@ -130,16 +130,21 @@ impl Marking for YamlMarking {
             .insert(attr.to_string(), value);
     }
 
-    fn create_token(&mut self, id: String, token_type: String, attrs: BTreeMap<String, Value>) {
-        assert!(
-            self.tokens.iter().all(|t| t.name != id),
-            "token '{id}' already exists"
-        );
+    fn create_token(
+        &mut self,
+        id: String,
+        token_type: String,
+        attrs: BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        if self.token(&id).is_some() {
+            return Err(format!("token '{id}' already exists"));
+        }
         self.tokens.push(YamlToken {
             name: id,
             token_type,
             attributes: attrs,
         });
+        Ok(())
     }
 
     fn remove_token(&mut self, id: &str) {

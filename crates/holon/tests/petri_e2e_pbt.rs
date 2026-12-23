@@ -828,6 +828,7 @@ fn check_all_invariants(
 ) {
     check_self_token(ref_state, marking, self_desc);
     check_no_duplicate_token_ids(marking);
+    check_a_double_token_id_is_refused(marking);
     check_no_duplicate_transition_ids(net);
     check_active_task_transition_bijection(ref_state, net);
     check_completed_tasks(ref_state, net, marking);
@@ -1056,6 +1057,21 @@ fn check_no_duplicate_token_ids(marking: &TaskMarking) {
         let id = token.id();
         assert!(seen.insert(id.to_string()), "Duplicate token ID: {}", id);
     }
+}
+
+fn check_a_double_token_id_is_refused(marking: &TaskMarking) {
+    let mut changed = marking.clone();
+    for token in marking.tokens() {
+        let refusal = changed
+            .create_token(token.id().to_string(), "other".to_string(), BTreeMap::new())
+            .expect_err("a token id that the marking holds must be refused");
+        assert!(
+            refusal.contains(&format!("'{}'", token.id())),
+            "refusal of token id {:?}: {refusal}",
+            token.id()
+        );
+    }
+    assert_eq!(&changed, marking, "a refused token changed the marking");
 }
 
 fn check_no_duplicate_transition_ids(net: &TaskNet) {

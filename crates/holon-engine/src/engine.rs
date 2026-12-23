@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -230,16 +231,28 @@ impl Engine {
         let new_clock = advance_clock(time, duration)
             .map_err(|e| format!("transition '{}': {e}", binding.transition_id))?;
 
+        let mut created_ids = BTreeSet::new();
+        for token in &created {
+            if marking.token(&token.id).is_some() || !created_ids.insert(&token.id) {
+                return Err(format!(
+                    "transition '{}': created token id '{}' already exists",
+                    binding.transition_id, token.id
+                ));
+            }
+        }
+
         // Last, so that a refused firing leaves the marking unchanged.
         for change in &changes {
             marking.set_attr(&change.token, &change.attr, change.to.clone());
         }
         for token in &created {
-            marking.create_token(
-                token.id.clone(),
-                token.token_type.clone(),
-                token.attrs.clone(),
-            );
+            marking
+                .create_token(
+                    token.id.clone(),
+                    token.token_type.clone(),
+                    token.attrs.clone(),
+                )
+                .expect("the created ids were checked above");
         }
         for token_id in &removed {
             marking.remove_token(token_id);

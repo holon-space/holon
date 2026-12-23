@@ -61,6 +61,12 @@ pub trait Marking: Clone {
     fn tokens(&self) -> Box<dyn Iterator<Item = &Self::Token> + '_>;
     fn token(&self, id: &str) -> Option<&Self::Token>;
     fn set_attr(&mut self, token_id: &str, attr: &str, value: Value);
-    fn create_token(&mut self, id: String, token_type: String, attrs: BTreeMap<String, Value>);
+    /// An id that the marking already holds is an error and changes nothing.
+    fn create_token(
+        &mut self,
+        id: String,
+        token_type: String,
+        attrs: BTreeMap<String, Value>,
+    ) -> Result<(), String>;
     fn remove_token(&mut self, id: &str);
 }
