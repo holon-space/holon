@@ -154,6 +154,7 @@ pub mod row_origin;
 pub mod row_pipeline;
 pub mod shadow_builders;
 pub mod size_expectation;
+pub(crate) mod sort_notice;
 pub mod sticky_accordion;
 pub mod template_placement;
 pub mod theme;

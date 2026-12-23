@@ -338,14 +338,17 @@ fn generate_extraction(widget_name: &str, params: &[WidgetParam]) -> proc_macro2
                                         __node
                                     })
                                     .collect();
-                                crate::reactive_view_model::CollectionData::Static { items }
+                                crate::reactive_view_model::CollectionData::Static {
+                                    items,
+                                    sort_key: __sort_key,
+                                }
                             }
                             // Positional children (col/row/section with literal children).
                             (None, _) if !ba.args.positional_exprs.is_empty() => {
                                 let items = ba.args.positional_exprs.iter()
                                     .map(|__expr| (ba.interpret)(__expr, ba.ctx))
                                     .collect();
-                                crate::reactive_view_model::CollectionData::Static { items }
+                                crate::reactive_view_model::CollectionData::Static { items, sort_key: None }
                             }
                             // No template, no positional — render each row
                             // as a bare `row` element. Rare, mostly legacy. // ALLOW(fallback): rare-legacy default branch
@@ -354,7 +357,7 @@ fn generate_extraction(widget_name: &str, params: &[WidgetParam]) -> proc_macro2
                                 let items = ba.ctx.data_rows.iter()
                                     .map(|__row| ViewModel::element("row", __row.clone(), vec![]))
                                     .collect();
-                                crate::reactive_view_model::CollectionData::Static { items }
+                                crate::reactive_view_model::CollectionData::Static { items, sort_key: None }
                             }
                         }
                     };

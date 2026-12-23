@@ -295,7 +295,7 @@ holon_macros::widget_builder! {
                 CollectionData::Streaming { item_template, data_source, sort_key, rules } => {
                     ViewModel::streaming_collection("table", item_template, data_source, gap, flow, sort_key, __parent_space, None, virtual_child, rules, None, Default::default())
                 }
-                CollectionData::Static { mut items } => {
+                CollectionData::Static { mut items, sort_key } => {
                     if let Some(tmpl) = ba.args.get_template("item_template").or(ba.args.get_template("item")) {
                         let vc = match interpret_virtual_child(&ba, tmpl) {
                             Ok(vc) => vc,
@@ -307,6 +307,7 @@ holon_macros::widget_builder! {
                     }
                     let items = weave_advice_into_items(&ba, items);
                     ViewModel::static_collection("table", items, gap, flow, Default::default())
+                        .below_sort_notice(&ba, &sort_key)
                 }
             };
         };
@@ -373,6 +374,7 @@ holon_macros::widget_builder! {
                     })
                     .collect();
                 ViewModel::static_collection("table_columnar", items, gap, flow, props)
+                    .below_sort_notice(&ba, &sort_key)
             }
         }
     }

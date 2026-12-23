@@ -85,13 +85,15 @@ pub enum CollectionData {
     },
     Static {
         items: Vec<ReactiveViewModel>,
+        /// The order of `items`, when they are rows.
+        sort_key: Option<holon_api::render_eval::SortKey>,
     },
 }
 
 impl CollectionData {
     pub fn into_static_items(self) -> Vec<ReactiveViewModel> {
         match self {
-            Self::Static { items } => items,
+            Self::Static { items, .. } => items,
             Self::Streaming { .. } => panic!(
                 "CollectionData::into_static_items called on a Streaming variant — this builder \
                  does not support streaming collections."

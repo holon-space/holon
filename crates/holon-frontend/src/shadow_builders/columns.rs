@@ -224,6 +224,7 @@ holon_macros::widget_builder! {
                     })
                     .collect();
                 ViewModel::static_collection("columns", items, gap, layout.flow, Default::default())
+                    .below_sort_notice(&ba, &sort_key)
             }
             (None, _) => ViewModel::error(
                 "columns",

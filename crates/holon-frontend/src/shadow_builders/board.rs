@@ -173,7 +173,8 @@ holon_macros::widget_builder! {
                 &lane_value_of,
                 &order_lanes,
                 board_props,
-            );
+            )
+            .below_sort_notice(&ba, [&sort_key]);
         }
 
         // No item_template: treat positional args as pre-built lanes.

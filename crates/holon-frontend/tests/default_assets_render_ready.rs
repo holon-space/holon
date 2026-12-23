@@ -268,6 +268,8 @@ fn source_row(label: &str, expr: &RenderExpr) -> DataRow {
         "id".to_string(),
         Value::String("block:shipped-source-row".into()),
     );
+    // A column of every block, which a board sorts by without naming it.
+    row.insert("sort_key".to_string(), Value::String("80".into()));
     match label {
         // The block profile computes `todo_states: '()'`.
         l if l.starts_with("default/types/block_profile.yaml#") => {

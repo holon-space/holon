@@ -10,6 +10,33 @@ pub(crate) use crate::render_interpreter::WithEntity;
 
 pub(crate) type BA<'a> = BuilderArgs<'a, crate::reactive_view_model::ReactiveViewModel>;
 
+impl ViewModel {
+    /// This snapshot of `ba`'s rows in the order of `sort_keys`, with a notice
+    /// when the rows lack one of these columns.
+    pub(crate) fn below_sort_notice<'a>(
+        mut self,
+        ba: &BA<'_>,
+        sort_keys: impl IntoIterator<Item = &'a holon_api::render_eval::SortKey>,
+    ) -> Self {
+        let columns = sort_keys
+            .into_iter()
+            .map(|key| key.column.clone())
+            .collect();
+        let notice = crate::sort_notice::sort_notice(
+            &self.widget_name().expect("a sorted view is a widget"),
+            &columns,
+            None,
+            &ba.ctx.data_rows,
+            &ba.services.profile_signal().lock_ref(),
+        );
+        match &self.collection {
+            Some(view) => view.notice.set(notice),
+            None => self.children.splice(0..0, notice).for_each(drop),
+        }
+        self
+    }
+}
+
 /// Compute the `VirtualChildSlot` from a `virtual_parent` arg string or
 /// context default — `None` for a collection that did not ask for a slot.
 ///

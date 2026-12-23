@@ -66,6 +66,7 @@ holon_macros::widget_builder! {
                 }
                 let items = weave_advice_into_items(&ba, flat_tree_items(flat));
                 ViewModel::static_collection("tree", items, __layout.gap, __layout.flow, Default::default())
+                    .below_sort_notice(&ba, [&__sort_key].into_iter().chain(&__root_sort_key))
             }
             (None, _) => {
                 ViewModel::leaf("text", Value::String("[tree: no item_template]".into()))

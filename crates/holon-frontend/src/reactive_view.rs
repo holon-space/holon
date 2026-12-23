@@ -108,6 +108,10 @@ pub(crate) fn row_render_context(
 pub struct ReactiveView {
     inner: ReactiveViewInner,
     pub items: MutableVec<Arc<ReactiveViewModel>>,
+    /// Drawn above `items`: the query left out a column this view sorts by.
+    /// Not one of the items, so it moves neither their indices nor the scroll
+    /// position.
+    pub notice: Mutable<Option<Arc<ReactiveViewModel>>>,
     driver_handle: Mutex<Option<AbortHandle>>,
     #[cfg(any(test, feature = "pbt"))]
     pub(crate) probe: Arc<DriverProbe>,
@@ -776,6 +780,7 @@ impl ReactiveView {
                 space: Mutable::new(initial_space),
             },
             items: MutableVec::new(),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -803,6 +808,7 @@ impl ReactiveView {
                 context_root_id: config.context_root_id,
             },
             items: MutableVec::new(),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -879,6 +885,7 @@ impl ReactiveView {
                 gap,
             },
             items: MutableVec::new_with_values(arced),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -913,6 +920,7 @@ impl ReactiveView {
                 space: Mutable::new(initial_space),
             },
             items: MutableVec::new(),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -925,6 +933,7 @@ impl ReactiveView {
         Self {
             inner: ReactiveViewInner::Static,
             items: MutableVec::new_with_values(arced),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -940,6 +949,7 @@ impl ReactiveView {
         Self {
             inner: ReactiveViewInner::StaticCollection { layout },
             items: MutableVec::new_with_values(arced),
+            notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
@@ -1074,7 +1084,8 @@ impl ReactiveView {
         // Stop any existing driver first
         self.stop();
 
-        let driver = self.create_driver(services);
+        let notice = self.create_notice_driver(services.clone());
+        let driver = futures::future::join(self.create_driver(services), notice);
         let (abort_handle, abort_reg) = AbortHandle::new_pair();
         let abortable = futures::future::Abortable::new(driver, abort_reg);
 
@@ -1173,6 +1184,85 @@ impl ReactiveView {
                 Box::pin(std::future::pending())
             }
         }
+    }
+
+    /// Keeps `notice` at what the source rows and the profiles say about the
+    /// columns this view sorts by. It reads the source itself, so the creation
+    /// slot is not judged.
+    fn create_notice_driver(
+        &self,
+        services: Arc<dyn crate::reactive::BuilderServices>,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        let (layout, source, sort_key, rules) = match &self.inner {
+            ReactiveViewInner::Collection {
+                layout,
+                data_source,
+                sort_key,
+                rules,
+                ..
+            } => (layout, data_source.clone(), sort_key, rules.as_slice()),
+            ReactiveViewInner::Grouped {
+                layout,
+                data_source,
+                sort_key,
+                ..
+            } => (layout, data_source.clone(), sort_key, &[][..]),
+            _ => return Box::pin(std::future::ready(())),
+        };
+        let mut columns: std::collections::BTreeSet<String> =
+            sort_key.iter().map(|key| key.column.clone()).collect();
+        if layout.is_hierarchical() {
+            if sort_key.is_none() {
+                columns.insert(SortKey::store_order().column);
+            }
+            let root = crate::row_pipeline::extract_root_sort_key(rules)
+                .expect("the tree builder refuses a root sort key that names no column");
+            columns.extend(root.map(|key| key.column));
+        }
+        if columns.is_empty() {
+            return Box::pin(std::future::ready(()));
+        }
+        let report = DriverReport::register(&source, &services, "notice");
+        let profiles = InputReport::register(
+            &services.profile_signal(),
+            &services,
+            format!("profiles of {}", report.label("notice")),
+        );
+        let widget = layout.name().to_string();
+        let query = source
+            .query_text()
+            .or_else(|| source.delivery().map(|d| d.label().to_string()));
+        let notice = self.notice.clone();
+        let rows = source.rows_signal_vec();
+        let judge = move |profiles: Arc<holon_api::ProfileCache>| {
+            let judged = crate::sort_notice::sort_notice(
+                &widget,
+                &columns,
+                query.as_deref(),
+                &source.rows_snapshot(),
+                &profiles,
+            );
+            let message = |node: &Option<Arc<ReactiveViewModel>>| {
+                node.as_ref().and_then(|node| node.prop_str("message"))
+            };
+            if message(&judged) != message(&notice.lock_ref()) {
+                notice.set(judged);
+            }
+        };
+        Box::pin(async move {
+            let judge = &judge;
+            let profiles = &profiles;
+            let rejudge = || {
+                let mut pass = profiles.pass();
+                pass.row(judge);
+                pass.finish();
+            };
+            futures::future::join(
+                report.drive_batches(rows, |_| {}, || profiles.interpreting(judge)),
+                profiles.drive(&|| true, &rejudge),
+            )
+            .await;
+        })
     }
 
     /// Tree/Outline driver: uses MutableTree for parent-child structural
@@ -2483,12 +2573,13 @@ impl ReactiveView {
         Box::pin(driver)
     }
 
-    /// Snapshot into a static LazyChildren list.
+    /// Snapshot into a static LazyChildren list, the notice first.
     pub fn snapshot(&self) -> crate::view_model::LazyChildren {
         let items: Vec<ViewModel> = self
-            .items
-            .lock_ref()
-            .iter()
+            .notice
+            .get_cloned()
+            .into_iter()
+            .chain(self.children_snapshot())
             .map(|rvm| rvm.snapshot())
             .collect();
         crate::view_model::LazyChildren::fully_materialized(items)
@@ -2500,9 +2591,10 @@ impl ReactiveView {
         resolve_block: &dyn Fn(&EntityUri) -> ViewModel,
     ) -> crate::view_model::LazyChildren {
         let items: Vec<ViewModel> = self
-            .items
-            .lock_ref()
-            .iter()
+            .notice
+            .get_cloned()
+            .into_iter()
+            .chain(self.children_snapshot())
             .map(|rvm| rvm.snapshot_resolved(resolve_block))
             .collect();
         crate::view_model::LazyChildren::fully_materialized(items)
@@ -2625,7 +2717,18 @@ impl DriverReport {
     async fn drive<T: Clone + Send + 'static>(
         self,
         diffs: std::pin::Pin<Box<dyn futures_signals::signal_vec::SignalVec<Item = T> + Send>>,
+        apply: impl FnMut(VecDiff<T>) + Send,
+    ) {
+        self.drive_batches(diffs, apply, || {}).await;
+    }
+
+    /// [`Self::drive`], with `settle` run once per drained batch before the
+    /// batch is reported.
+    async fn drive_batches<T: Clone + Send + 'static>(
+        self,
+        diffs: std::pin::Pin<Box<dyn futures_signals::signal_vec::SignalVec<Item = T> + Send>>,
         mut apply: impl FnMut(VecDiff<T>) + Send,
+        mut settle: impl FnMut() + Send,
     ) {
         use futures::FutureExt as _;
         use futures::StreamExt as _;
@@ -2637,6 +2740,7 @@ impl DriverReport {
                     event.into_iter().for_each(&mut apply);
                 }
             });
+            settle();
             self.applied(delivered);
         }
     }

@@ -124,6 +124,10 @@ impl ReactiveRowProvider for LaneFilteredProvider {
         self.upstream.ordering_spec()
     }
 
+    fn query_text(&self) -> Option<String> {
+        self.upstream.query_text()
+    }
+
     fn delivery(&self) -> Option<Arc<holon_api::live_data::RowDelivery>> {
         self.upstream.delivery()
     }

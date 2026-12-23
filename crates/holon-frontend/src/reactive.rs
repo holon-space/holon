@@ -1300,6 +1300,8 @@ pub struct ReactiveRenderedRows {
     /// watcher spawns; a block watcher (`watch_ui`) leaves it `None` so
     /// outline children keep their fractional-index order.
     ordering_spec: std::sync::RwLock<Option<String>>,
+    /// The watched query; `None` for a block watcher, as for the order.
+    query_text: std::sync::RwLock<Option<String>>,
     /// Set when this query's shape is NOT IVM-maintainable and is therefore
     /// served by eager re-execution rather than an incrementally-maintained
     /// matview. Unlike [`Self::error`] it COEXISTS with rows (the data is
@@ -1333,6 +1335,7 @@ impl ReactiveRenderedRows {
             first_data_seen: std::sync::atomic::AtomicBool::new(false),
             data_ready: tokio::sync::Notify::new(),
             ordering_spec: std::sync::RwLock::new(None),
+            query_text: std::sync::RwLock::new(None),
             degraded: Mutable::new(None),
         }
     }
@@ -1365,6 +1368,10 @@ impl ReactiveRenderedRows {
     /// `sortkey:`.
     pub fn set_ordering_spec(&self, spec: Option<String>) {
         *self.ordering_spec.write().unwrap() = spec;
+    }
+
+    fn set_query_text(&self, query: String) {
+        *self.query_text.write().unwrap() = Some(query);
     }
 
     /// Set the render expression directly.
@@ -1767,6 +1774,9 @@ impl ReactiveRowProvider for ReactiveRenderedRows {
     }
     fn ordering_spec(&self) -> Option<String> {
         self.ordering_spec.read().unwrap().clone()
+    }
+    fn query_text(&self) -> Option<String> {
+        self.query_text.read().unwrap().clone()
     }
     fn delivery(&self) -> Option<Arc<holon_api::live_data::RowDelivery>> {
         Some(self.delivery.clone())
@@ -3869,6 +3879,7 @@ impl ReactiveEngine {
         // after, and the flat driver latches `sort_key.is_some()` at
         // construction.
         results.set_ordering_spec(self.query_ordering_spec(&query, lang));
+        results.set_query_text(query.clone());
         // A query whose shape the IVM engine cannot maintain is served by eager
         // re-execution (decided in the backend, either up-front by shape or as
         // a backstop when a matview CREATE refuses). The backend stamps the

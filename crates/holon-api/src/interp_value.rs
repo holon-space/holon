@@ -180,6 +180,13 @@ pub trait ReactiveRowProvider: Send + Sync {
     fn ordering_spec(&self) -> Option<String> {
         None
     }
+
+    /// The query these rows come from, for a message to the user. `None` when
+    /// the provider holds no query text; its [`Self::delivery`] label then
+    /// names the block whose query it is.
+    fn query_text(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Convenience helper for the common `cache_identity` body —
