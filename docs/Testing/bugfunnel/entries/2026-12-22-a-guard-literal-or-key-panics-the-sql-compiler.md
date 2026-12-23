@@ -26,6 +26,6 @@ All in `crates/holon-pattern/src/pattern.rs`.
 
 ## Remedy
 - `GuardLiteral` cannot hold the kinds without a SQL literal; its deserialization refuses them
-- Every key that a JSON path can spell compiles; the others give `GuardEvalError::UnsupportedPropertyKey`, an empty path gives `GuardEvalError::EmptyPath`
-- The lint rule `archlint/rules/no-panic-in-guard-sql.yml` refuses a panic in the SQL functions of the crate
+- A property key with a double quote, a backslash or a control character gives `GuardEvalError::UnsupportedPropertyKey`; every other key compiles. An empty path gives `GuardEvalError::EmptyPath`
+- The lint rule `archlint/rules/no-panic-in-guard-sql.yml` refuses the macros `panic!`, `assert!` and `unreachable!` in the functions of the crate that have `sql` in their name. It does not see another form of panic (`unwrap()`, `std::panic!`) or a function with another name
 - Keystone repro: none. The keystone runs the shipped guards only, and none of them holds such a literal, key or path

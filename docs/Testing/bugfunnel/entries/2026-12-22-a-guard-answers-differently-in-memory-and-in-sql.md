@@ -29,5 +29,5 @@ All in `crates/holon-pattern/src/pattern.rs`.
 ## Remedy
 - One comparison rule for both evaluators; the SQL form tests `typeof` first and the property key is quoted in the path
 - `GuardLiteral` permits only a text or an integer as a literal, and `Guard::from_body` refuses an ordered text comparison
-- The generators of the agreement test and of `crates/holon-net/tests/refinement_agreement.rs` draw every cell kind, operator and key kind; each found case is a fixed example of the same property
+- The agreement test draws absent, null, text, date, integer, float and boolean cells, every operator and property keys with punctuation; `crates/holon-net/tests/refinement_agreement.rs` draws text, integer, float and boolean cells and every operator. Each found case is a fixed example of the agreement property
 - Keystone repro: none. The keystone runs the shipped guards only, and none of them compares these kinds

@@ -333,8 +333,8 @@ pub enum GuardEvalError {
     )]
     MissingColumn { relation: String, column: String },
     #[error(
-        "property key {key:?} holds a quote, a backslash or a control character, which a JSON path \
-         cannot spell"
+        "property key {key:?} holds a double quote, a backslash or a control character, which a \
+         guard in SQL does not accept"
     )]
     UnsupportedPropertyKey { key: String },
     #[error("a path predicate names no block: its path has no segment")]
@@ -1062,8 +1062,8 @@ pub fn sql_string(s: &str) -> String {
 
 /// The SQL string of the JSON path that reads exactly the key `key`. The key is
 /// quoted in the path, so a `.` or `[` in it does not walk into a nested value.
-/// Turso compares a quoted path key byte for byte, so a key that needs a JSON
-/// escape is refused.
+/// The guard contract refuses a key with a double quote, a backslash or a
+/// control character.
 pub fn sql_property_path(key: &str) -> Result<String, GuardEvalError> {
     if key.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
         return Err(GuardEvalError::UnsupportedPropertyKey {

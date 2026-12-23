@@ -345,8 +345,7 @@ const FLOATS: &[f64] = &[
     9_223_372_036_854_775_808.0,
 ];
 const DATE_TIME: &str = "2026-07-10T00:00:00Z";
-/// `kind` plus every key that a JSON path would read as something else than
-/// one plain key.
+/// `kind`, keys with punctuation or a space, and the empty key.
 const KEYS: &[&str] = &["kind", "it's", "$x", "a.b", "a[0]", "a b", ""];
 const TODAYS: &[&str] = &["2026-07-10", "2026-07-11"];
 
@@ -707,6 +706,19 @@ fn examples() -> Vec<Example> {
         ("zebra > 1", Some(words("zebra")), CmpOp::Gt, 1, false),
         ("true == 1", Some(Value::Boolean(true)), CmpOp::Eq, 1, true),
         ("true > 0", Some(Value::Boolean(true)), CmpOp::Gt, 0, true),
+        (
+            "false == 0",
+            Some(Value::Boolean(false)),
+            CmpOp::Eq,
+            0,
+            true,
+        ),
+        ("1 == 1", Some(Value::Integer(1)), CmpOp::Eq, 1, true),
+        ("1 != 1", Some(Value::Integer(1)), CmpOp::Ne, 1, false),
+        ("1 > 1", Some(Value::Integer(1)), CmpOp::Gt, 1, false),
+        ("1 < 1", Some(Value::Integer(1)), CmpOp::Lt, 1, false),
+        ("1 >= 1", Some(Value::Integer(1)), CmpOp::Gte, 1, true),
+        ("1 <= 1", Some(Value::Integer(1)), CmpOp::Lte, 1, true),
         ("1.0 == 1", Some(Value::Float(1.0)), CmpOp::Eq, 1, true),
         ("1.5 == 1", Some(Value::Float(1.5)), CmpOp::Eq, 1, false),
         ("1.5 > 1", Some(Value::Float(1.5)), CmpOp::Gt, 1, true),
@@ -732,6 +744,30 @@ fn examples() -> Vec<Example> {
             &cells,
             &[],
             cmp(property("kind"), op, int(literal)),
+            expected,
+        ));
+    }
+    for (name, cell, op, expected) in [
+        ("text == itself", words(DATE_TIME), CmpOp::Eq, true),
+        ("text != itself", words(DATE_TIME), CmpOp::Ne, false),
+        (
+            "DateTime == its own text",
+            Value::DateTime(DATE_TIME.to_string()),
+            CmpOp::Eq,
+            true,
+        ),
+        (
+            "DateTime != its own text",
+            Value::DateTime(DATE_TIME.to_string()),
+            CmpOp::Ne,
+            false,
+        ),
+    ] {
+        out.push(example(
+            name,
+            &[("kind", cell)],
+            &[],
+            cmp(property("kind"), op, text(DATE_TIME)),
             expected,
         ));
     }
@@ -977,27 +1013,58 @@ proptest! {
         );
         prop_assert!(Guard::from_body(body(int(1))).is_ok());
     }
+}
 
-    #[test]
-    fn a_property_key_no_json_path_can_spell_is_refused_by_name(
-        before in "[a-z.']{0,3}",
-        bad in prop_oneof![Just('"'), Just('\\'), prop::char::range('\0', '\u{1f}')],
-        after in "[a-z.']{0,3}",
-        steps in prop::collection::vec(0usize..6, 0..3),
-    ) {
-        let key = format!("{before}{bad}{after}");
-        println!("case: {key:?} under {steps:?}");
-        let guard = Guard {
-            subject: Subject::Block,
-            body: steps
-                .iter()
-                .fold(cmp(property(&key), CmpOp::Eq, int(1)), |inner, step| wrap(inner, *step)),
-        };
-        prop_assert_eq!(
-            guard.to_sql(&CurrentSchema),
-            Err(GuardEvalError::UnsupportedPropertyKey { key })
-        );
+/// The SQL compiler refuses `key` by name, under any `steps` around it.
+fn key_is_refused_by_name(key: &str, steps: &[usize]) -> Result<(), String> {
+    println!("case: {key:?} under {steps:?}");
+    let guard = Guard {
+        subject: Subject::Block,
+        body: steps
+            .iter()
+            .fold(cmp(property(key), CmpOp::Eq, int(1)), |inner, step| {
+                wrap(inner, *step)
+            }),
+    };
+    let refusal = Err(GuardEvalError::UnsupportedPropertyKey {
+        key: key.to_string(),
+    });
+    let got = guard.to_sql(&CurrentSchema);
+    if got == refusal {
+        return Ok(());
     }
+    Err(format!("key {key:?} is not refused by name: {got:?}"))
+}
+
+#[test]
+fn an_unsupported_property_key_is_refused_by_name() {
+    let red: Vec<String> = ["a\"b", "a\\b", "a\u{1f}b", "a\u{7f}b", "a\u{9f}b"]
+        .iter()
+        .filter_map(|key| key_is_refused_by_name(key, &[]).err())
+        .collect();
+    assert!(red.is_empty(), "red examples: {red:?}");
+
+    let bad = prop_oneof![
+        Just('"'),
+        Just('\\'),
+        prop::char::range('\0', '\u{1f}'),
+        prop::char::range('\u{7f}', '\u{9f}'),
+    ];
+    let steps = prop::collection::vec(0usize..6, 0..3);
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 400,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    runner
+        .run(
+            &("[a-z.']{0,3}", bad, "[a-z.']{0,3}", steps),
+            |(before, bad, after, steps)| {
+                key_is_refused_by_name(&format!("{before}{bad}{after}"), &steps)
+                    .map_err(TestCaseError::fail)
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 // ─── The relation arm: one guard, two evaluators, over integration_state ───
