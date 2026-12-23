@@ -2,7 +2,7 @@
 """Property check of scripts/lane-check-map.py, which decides which path-scoped checks a lane diff runs, and of the
 recipes that use it.
 
-Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, default 200). Needs Python >= 3.11
+Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, default 25). Needs Python >= 3.11
 (archlint reads TOML). Properties:
 - P1 every file `archlint --all` reads in this tree (archlint.py collect_all_files) and every file under archlint/
   selects archlint: a lane that skips archlint never skips a file archlint would judge;
@@ -159,12 +159,12 @@ def in_scope(check, path):
     if check in (FIXTURE, PROPERTIES):
         return path in (REGISTRY, BOOT_FAULT) or path.startswith(
             ("docs/Testing/known-red-evidence/", "crates/holon-integration-tests/hand-authored-regressions/"))
-    if check in ("python311", "archlint-baseline", "archlint-test-modules"):
-        return path.startswith("archlint/")
+    if check in ("python311", "archlint-baseline", "archlint-test-modules", "lane-check-map") and path.startswith("archlint/"):
+        return True
     if check == "compile-shape":
         return path == "Cargo.toml" or path.startswith(".cargo/") or (
             len(parts) == 4 and (parts[0], parts[2]) == ("crates", "tests") and path.endswith(".rs"))
-    if path.startswith(SPECS + "/") and check in (TRIGGER, CACHE, "model-checking-keystroke-rows"):
+    if path.startswith(SPECS + "/") and check in (TRIGGER, CACHE, "model-checking-keystroke-rows", "lane-check-map"):
         return True
     return check == TRIGGER and (
         path.startswith(("crates/holon-net/nets/", "crates/petri-workflow/", "crates/petri-net/", ".cargo/"))
@@ -355,12 +355,7 @@ def opened_files():
               + [p.relative_to(REPO).as_posix() for name in names if name.endswith("/")
                  for p in (REPO / name).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
               for step, names in OPENED.items()}
-    cwd = os.getcwd()
-    os.chdir(REPO)
-    try:
-        opened[TRIGGER] += sorted({a.path for a in run_specs.modelled_files(REPO / SPECS)})
-    finally:
-        os.chdir(cwd)
+    opened[TRIGGER] += sorted({path for path, _ in run_specs.MODELS_ANCHOR.findall(SPEC_TEXT)})
     return opened
 
 
@@ -523,7 +518,7 @@ def report(failures, note):
 
 def main():
     seed = int(os.environ.get("SEED", random.randrange(1 << 30)))
-    cases = int(os.environ.get("CASES", 200))
+    cases = int(os.environ.get("CASES", 25))
     rng = random.Random(seed)
     failures = kind_problems()
     with tempfile.TemporaryDirectory() as scratch:

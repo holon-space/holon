@@ -24,20 +24,32 @@ def spec_sources():
     return tuple(sorted({path for text in texts for path in re.findall(r"(?:crates|frontends)/[\w./-]+\.rs", text)}))
 
 
+SCRIPTS = ("scripts/**", "justfile")
 KNOWN_REDS = ("docs/Testing/KeystoneKnownReds.md", "docs/Testing/known-red-evidence/**",
               "crates/holon-integration-tests/hand-authored-regressions/**",
-              "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs", "scripts/**", "justfile")
+              "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs", *SCRIPTS)
 SCOPES = {
     # What `archlint --all` reads (archlint.py collect_all_files), its rules and baseline, and its interpreter.
     "archlint": ("crates/**/*.rs", "frontends/**/*.rs", "crates/**/Cargo.toml", "frontends/**/Cargo.toml",
                  "Cargo.toml", "*.md", "archlint/**", "scripts/python311"),
-    # The advisories match the locked dependency set and deny.toml's ignore list.
-    "deny-advisories": ("**/Cargo.toml", "**/Cargo.lock", "deny.toml"),
-    "model-checking-trigger": (f"{SPECS}/**", "scripts/**", "justfile", "crates/holon-net/nets/**", "crates/petri-workflow/**",
+    # cargo-deny judges the locked dependency set; the toolchain and `.cargo` files steer the `cargo metadata` it reads.
+    "deny": ("**/Cargo.toml", "**/Cargo.lock", "deny.toml", ".cargo/**", "rust-toolchain*", "justfile"),
+    # The steps of `just cargo-free-checks` of the kinds scoped and script. A script step gets all of scripts/, so no
+    # list of its imports can go stale.
+    "model-checking-trigger": (f"{SPECS}/**", *SCRIPTS, "crates/holon-net/nets/**", "crates/petri-workflow/**",
                                "crates/petri-net/**", "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**", *spec_sources()),
-    "model-checking-cache": (f"{SPECS}/**", "scripts/**", "justfile"),
+    "model-checking-cache": (f"{SPECS}/**", *SCRIPTS),
+    "model-checking-keystroke-rows": (f"{SPECS}/**", *SCRIPTS),
     "known-reds-fixture": KNOWN_REDS,
     "known-reds-property-checks": KNOWN_REDS,
+    # It lists the names of the test files and opens none.
+    "compile-shape": ("Cargo.toml", ".cargo/**", "crates/*/tests/*.rs", *SCRIPTS),
+    **dict.fromkeys(("python311", "archlint-baseline", "archlint-test-modules"), ("archlint/**", *SCRIPTS)),
+    "lane-check-map": (f"{SPECS}/**", "archlint/**", *SCRIPTS),
+    **dict.fromkeys(("admission-sites-count", "check-target-leftovers", "timing-gate-verdict", "windowed-gate-proof",
+                     "nextest-no-tests-cases", "count-hash-folders", "integrate-track-walls", "known-red-evidence-row-key",
+                     "known-red-gate-load", "twin-own-red-names", "planted-fault-verdict", "bugfunnel-pbt",
+                     "wait-profile-pbt", "just-calls-once", "select-tests-fork-point"), SCRIPTS),
 }
 
 

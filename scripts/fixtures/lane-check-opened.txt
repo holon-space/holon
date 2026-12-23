@@ -105,6 +105,17 @@ wait-profile-pbt	scripts/wait-profile.py
 just-calls-once	scripts/check-just-calls-once.py
 just-calls-once	scripts/shims/just
 just-calls-once	scripts/test-just-calls-once.py
+lane-check-map	docs/Testing/ModelChecking/
+lane-check-map	archlint/archlint.py
+lane-check-map	justfile
+lane-check-map	scripts/fixtures/lane-check-opened.txt
+lane-check-map	scripts/flow-checks/tests-cover-diff.py
+lane-check-map	scripts/gate-integrate.sh
+lane-check-map	scripts/jj_read.py
+lane-check-map	scripts/lane-check-map.py
+lane-check-map	scripts/python311
+lane-check-map	scripts/select-tests.py
+lane-check-map	scripts/test-lane-check-map.py
 select-tests-fork-point	scripts/select-tests.py
 select-tests-fork-point	scripts/test-select-tests-fork-point.py
 nextest-no-tests-cases	scripts/check-nextest-no-tests.py
