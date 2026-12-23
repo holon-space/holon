@@ -437,6 +437,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `phone-width-wrap-timeout-under-load`
 - `pinblock-lazy-day-page-shell`
 - `proptest-sm-shrink-seen-transitions`
+- `quarantine-named-table-row-missing-after-remedy`
 - `quick-open-vault-scale-timeout`
 - `read-model-never-seeded-sql-rows`
 - `read-only-home-refuses-writes-moved-recipe`
@@ -444,6 +445,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `ref-diverge-content-ref-empty`
 - `ref-diverge-content-text-drift`
 - `ref-diverge-parent-reparent`
+- `refused-file-corrected-line-lost-load`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
 - `shadow-clock-ahead-of-fed-height`
