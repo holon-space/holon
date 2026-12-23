@@ -77,7 +77,6 @@ fn heading(id: &str, headline: &str) -> Block {
 /// tag, ranked by shared-tag count, `k = 2` (truncation live). Same shape the
 /// step-6 proof and the bundled `lessons_for_tasks.yaml` mint.
 fn advice_rule_file() -> WriteOrgFile {
-    let rule_heading = heading("advice-rule-h", "Advice rules");
     let yaml = concat!(
         "name: pbt_lessons\n",
         "active: true\n",
@@ -92,7 +91,11 @@ fn advice_rule_file() -> WriteOrgFile {
     let parsed = holon_advice::parse_advice_rule(yaml).expect("hand-built advice rule must parse");
     assert!(parsed.active);
     assert_eq!(parsed.k.get(), 2);
+    rule_file(yaml)
+}
 
+fn rule_file(yaml: &str) -> WriteOrgFile {
+    let rule_heading = heading("advice-rule-h", "Advice rules");
     let mut rule_block = Block::new_source(
         EntityUri::block("advice-rule-h::src::0"),
         EntityUri::block("advice-rule-h"),
@@ -425,7 +428,10 @@ fn advice_live_mcp_gate() {
 #[derive(Clone, Debug)]
 enum Edit {
     /// A new definition under the same rule name.
-    Rule { anchor_tag: &'static str, k: u8 },
+    Rule {
+        anchor_tag: &'static str,
+        k: u8,
+    },
     LessonText(u16),
 }
 
@@ -469,7 +475,11 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
     let rows = |sidecar: &AdviceSidecar| {
         let sidecar = sidecar.lock().unwrap();
         let anchor = sidecar.get(&EntityUri::block("anchor-a"));
-        anchor.map(|rows| rows.iter().map(|r| r["content"].clone()).collect::<Vec<_>>())
+        anchor.map(|rows| {
+            rows.iter()
+                .map(|r| r["content"].clone())
+                .collect::<Vec<_>>()
+        })
     };
     let stored = || {
         let fresh = AdviceSidecar::default();
@@ -489,10 +499,14 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
             ),
             Edit::LessonText(n) => ("block:lesson-b", format!("text {n}")),
         };
-        let params = [("id", id.to_string()), ("field", "content".into()), ("value", content)]
-            .into_iter()
-            .map(|(name, value)| (name.into(), Value::String(value)))
-            .collect();
+        let params = [
+            ("id", id.to_string()),
+            ("field", "content".into()),
+            ("value", content),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.into(), Value::String(value)))
+        .collect();
         sut.runtime()
             .block_on(engine.execute_operation(
                 &holon_api::EntityName::new("block"),
@@ -539,7 +553,10 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
             }
         }
     }
-    assert!(stale.is_empty(), "the shown advice stayed old after {stale:?}");
+    assert!(
+        stale.is_empty(),
+        "the shown advice stayed old after {stale:?}"
+    );
 }
 
 /// The advice rule as the test last wrote it.
@@ -552,6 +569,9 @@ struct RuleText {
 }
 
 const RULE_BLOCK: &str = "block:advice-rule-h::src::0";
+/// A rule name must be a slug.
+const UNPARSEABLE: &str = "Not A Slug";
+const LESSONS: [&str; 3] = ["block:lesson-b", "block:lesson-c", "block:lesson-d"];
 const RULE: RuleText = RuleText {
     name: "pbt_lessons",
     active: true,
@@ -560,9 +580,17 @@ const RULE: RuleText = RuleText {
 };
 
 impl RuleText {
+    fn parses(&self) -> bool {
+        self.name != UNPARSEABLE
+    }
+
     /// The boundary to SQL refuses a quote in a tag, so no view can be built.
-    fn builds(&self) -> bool {
-        !self.anchor_tag.contains('\'')
+    fn offers_a_view(&self) -> bool {
+        self.parses() && self.active && !self.anchor_tag.contains('\'')
+    }
+
+    fn has_an_error(&self) -> bool {
+        !self.offers_a_view() && (self.active || !self.parses())
     }
 
     fn yaml(&self) -> String {
@@ -576,12 +604,31 @@ impl RuleText {
 
 #[derive(Clone, Debug)]
 enum LiveStep {
-    /// The org file with the rule arrives.
-    AddRule,
-    EditRule(RuleText),
+    /// Edits the rule. Without one it comes back as a new block, or with its
+    /// org file when it never was there.
+    PutRule(RuleText),
     RemoveRule,
-    LessonText(u16),
-    DismissTopLesson,
+    LessonText {
+        lesson: usize,
+        text: u16,
+    },
+    LessonTags {
+        lesson: usize,
+        tags: Vec<&'static str>,
+    },
+    Dismiss {
+        lesson: usize,
+    },
+    /// Takes every dismissal back.
+    Restore,
+}
+
+/// The steps, and after which of them the user looks. A step without a look
+/// has the next one right behind it.
+#[derive(Clone, Debug)]
+struct LiveCase {
+    with_rule: bool,
+    steps: Vec<(LiveStep, bool)>,
 }
 
 /// What the user sees of the advice: the rows under each anchor, best first,
@@ -600,6 +647,7 @@ struct LiveAdvice {
     watched: holon_frontend::advice_weaver::AdviceSidecar,
     rule_block: std::sync::Arc<std::sync::Mutex<String>>,
     rule: Option<RuleText>,
+    org_file_written: bool,
 }
 
 impl LiveAdvice {
@@ -643,15 +691,20 @@ impl LiveAdvice {
             watched,
             rule_block,
             rule: with_rule.then_some(RULE),
+            org_file_written: with_rule,
         }
     }
 
     fn operation(&self, name: &str, params: &[(&str, &str)]) {
-        let engine = self.sut.handle().engine().expect("a Turso engine");
         let params = params
             .iter()
-            .map(|(name, value)| ((*name).into(), Value::String(value.to_string())))
-            .collect();
+            .map(|(name, value)| (*name, Value::String(value.to_string())));
+        self.operation_with(name, params.collect());
+    }
+
+    fn operation_with(&self, name: &str, params: Vec<(&str, Value)>) {
+        let engine = self.sut.handle().engine().expect("a Turso engine");
+        let params = params.into_iter().map(|(k, v)| (k.into(), v)).collect();
         self.sut
             .runtime()
             .block_on(engine.execute_operation(
@@ -670,29 +723,58 @@ impl LiveAdvice {
         );
     }
 
+    fn set_list(&self, id: &str, field: &str, values: &[&str]) {
+        let values = values.iter().map(|v| Value::String(v.to_string()));
+        self.operation_with(
+            "set_field",
+            vec![
+                ("id", Value::String(id.into())),
+                ("field", Value::String(field.into())),
+                ("value", Value::Array(values.collect())),
+            ],
+        );
+    }
+
     fn apply(mut self, change: &LiveStep) -> Self {
         match change {
-            LiveStep::AddRule => {
-                let file = E2ETransition::WriteOrgFile(advice_rule_file());
-                (self.ref_state, self.sut) = step(self.ref_state, self.sut, file);
-                self.rule = Some(RULE);
-            }
-            LiveStep::EditRule(rule) => {
-                self.set_content(RULE_BLOCK, &rule.yaml());
+            LiveStep::PutRule(rule) => {
+                if self.rule.is_some() {
+                    self.set_content(RULE_BLOCK, &rule.yaml());
+                } else if self.org_file_written {
+                    self.operation(
+                        "create",
+                        &[
+                            ("id", RULE_BLOCK),
+                            ("parent_id", "block:advice-rule-h"),
+                            ("content_type", "source"),
+                            ("source_language", "holon_advice_rule_yaml"),
+                            ("content", &rule.yaml()),
+                        ],
+                    );
+                } else {
+                    let file = E2ETransition::WriteOrgFile(rule_file(&rule.yaml()));
+                    (self.ref_state, self.sut) = step(self.ref_state, self.sut, file);
+                    self.org_file_written = true;
+                }
                 self.rule = Some(rule.clone());
             }
             LiveStep::RemoveRule => {
-                self.operation("delete", &[("id", RULE_BLOCK)]);
-                self.rule = None;
+                if self.rule.take().is_some() {
+                    self.operation("delete", &[("id", RULE_BLOCK)]);
+                }
             }
-            LiveStep::LessonText(n) => self.set_content("block:lesson-b", &format!("text {n}")),
-            LiveStep::DismissTopLesson => self.operation(
+            LiveStep::LessonText { lesson, text } => {
+                self.set_content(LESSONS[*lesson], &format!("text {text}"));
+            }
+            LiveStep::LessonTags { lesson, tags } => self.set_list(LESSONS[*lesson], "tags", tags),
+            LiveStep::Dismiss { lesson } => self.operation(
                 "dismiss_advice",
                 &[
                     ("anchor_id", "block:anchor-a"),
-                    ("lesson_id", "block:lesson-b"),
+                    ("lesson_id", LESSONS[*lesson]),
                 ],
             ),
+            LiveStep::Restore => self.set_list("block:anchor-a", "advice_suppressed", &[]),
         }
         self
     }
@@ -736,7 +818,7 @@ impl LiveAdvice {
 
     /// The advice from a plain query over the tags, without the rule's view.
     fn demanded(&self) -> Seen {
-        let live = self.rule.as_ref().filter(|r| r.active && r.builds());
+        let live = self.rule.as_ref().filter(|r| r.offers_a_view());
         let mut advice = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
         if let Some(rule) = live {
             let rows = self.rows(&format!(
@@ -760,7 +842,7 @@ impl LiveAdvice {
         }
         Seen {
             advice,
-            rule_block_error: self.rule.as_ref().is_some_and(|r| r.active && !r.builds()),
+            rule_block_error: self.rule.as_ref().is_some_and(RuleText::has_an_error),
             rule_views: live
                 .map(|r| format!("advice_rule_{}", r.name))
                 .into_iter()
@@ -790,45 +872,89 @@ impl LiveAdvice {
     }
 }
 
-/// Assures that the user sees the advice of the current rule through every
-/// state of the rule, and an error on the rule block exactly while its view
-/// cannot be built.
-#[test]
-fn the_running_weaver_follows_every_state_of_the_rule() {
-    let edit = |change: fn(&mut RuleText)| {
+fn run_live(case: &LiveCase) -> Result<(), String> {
+    let mut live = LiveAdvice::start(case.with_rule);
+    live.judge().map_err(|wrong| format!("start: {wrong}"))?;
+    for (n, (step, looks)) in case.steps.iter().enumerate() {
+        live = live.apply(step);
+        if *looks || n + 1 == case.steps.len() {
+            live.judge()
+                .map_err(|wrong| format!("step {n} {step:?}: {wrong}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn fixed_live_cases() -> Vec<(&'static str, LiveCase)> {
+    let put = |change: fn(&mut RuleText)| {
         let mut rule = RULE;
         change(&mut rule);
-        LiveStep::EditRule(rule)
+        LiveStep::PutRule(rule)
     };
-    let cases = [
-        ("added", false, LiveStep::AddRule),
-        ("edited", true, edit(|r| r.anchor_tag = "p3")),
-        ("shorter list", true, edit(|r| r.k = 1)),
-        ("switched off", true, edit(|r| r.active = false)),
-        ("renamed", true, edit(|r| r.name = "renamed")),
+    let mut cases: Vec<_> = [
+        ("added", false, put(|_| ())),
+        ("edited", true, put(|r| r.anchor_tag = "p3")),
+        ("shorter list", true, put(|r| r.k = 1)),
+        ("switched off", true, put(|r| r.active = false)),
+        ("renamed", true, put(|r| r.name = "renamed")),
         ("removed", true, LiveStep::RemoveRule),
-        ("build fails", true, edit(|r| r.anchor_tag = "a'b")),
-    ];
+        ("build fails", true, put(|r| r.anchor_tag = "a'b")),
+        ("does not parse", true, put(|r| r.name = UNPARSEABLE)),
+    ]
+    .into_iter()
+    .map(|(name, with_rule, change)| {
+        let steps = [
+            change,
+            LiveStep::LessonText { lesson: 0, text: 1 },
+            LiveStep::Dismiss { lesson: 0 },
+            LiveStep::Restore,
+            put(|_| ()),
+            LiveStep::LessonText { lesson: 0, text: 2 },
+        ];
+        let steps = steps.map(|step| (step, true)).to_vec();
+        (name, LiveCase { with_rule, steps })
+    })
+    .collect();
+    cases.push((
+        "two edits without a pause",
+        LiveCase {
+            with_rule: true,
+            steps: vec![
+                (put(|r| r.anchor_tag = "p3"), false),
+                (put(|r| r.k = 1), true),
+                (put(|r| r.active = false), false),
+                (put(|_| ()), true),
+                (LiveStep::LessonText { lesson: 0, text: 1 }, true),
+            ],
+        },
+    ));
+    let with_tags = |tags| LiveStep::LessonTags { lesson: 0, tags };
+    cases.push((
+        "the tags of a lesson",
+        LiveCase {
+            with_rule: true,
+            steps: vec![
+                (with_tags(vec!["lesson", "p1"]), true),
+                (with_tags(vec!["p1", "p2"]), true),
+                (with_tags(vec!["lesson", "p1", "p2", "p3"]), true),
+            ],
+        },
+    ));
+    cases
+}
+
+/// Assures that the user sees the advice of the current rule through every
+/// state of the rule, and an error on the rule block exactly while its view
+/// cannot be built. The cases are fixed, because the start of a session costs
+/// seconds: `advice_reconciler::tests::drawn` draws the histories of the rules
+/// and `advice_weaver::tests::session` those of the lessons.
+#[test]
+fn the_running_weaver_follows_every_state_of_the_rule() {
     let mut red = Vec::new();
-    for (name, with_rule, change) in cases {
-        let mut live = LiveAdvice::start(with_rule);
-        if let Err(wrong) = live.judge() {
-            eprintln!("RED {name}, start:\n    {wrong}");
-            red.push(format!("{name}, start"));
-        }
-        let mut steps = vec![change, LiveStep::LessonText(1), LiveStep::DismissTopLesson];
-        if !matches!(steps[0], LiveStep::AddRule | LiveStep::RemoveRule) {
-            steps.extend([edit(|_| ()), LiveStep::LessonText(2)]);
-        }
-        for (n, step) in steps.iter().enumerate() {
-            live = live.apply(step);
-            match live.judge() {
-                Ok(()) => eprintln!("GREEN {name}, step {n} {step:?}"),
-                Err(wrong) => {
-                    eprintln!("RED {name}, step {n} {step:?}:\n    {wrong}");
-                    red.push(format!("{name}, step {n}"));
-                }
-            }
+    for (name, case) in fixed_live_cases() {
+        if let Err(wrong) = run_live(&case) {
+            eprintln!("RED {name}, {wrong}");
+            red.push(name);
         }
     }
     assert!(red.is_empty(), "red: {red:#?}");
