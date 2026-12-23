@@ -909,6 +909,48 @@ mod tests {
             .expect("the watch is served");
     }
 
+    /// The ways beside a watch that create a watch view.
+    #[derive(Clone, Copy, Debug)]
+    enum CreatesWatchViews {
+        Preload,
+        Rebuild,
+    }
+
+    fn every_way_beside_a_watch() -> [CreatesWatchViews; 2] {
+        [CreatesWatchViews::Preload, CreatesWatchViews::Rebuild]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_way_to_create_a_watch_view_runs_between_the_list_and_the_drop() {
+        let mut ran = Vec::new();
+        for way in every_way_beside_a_watch() {
+            let edit = rule_named(RULE, "lessons", "project");
+            let held = held_before_the_drop(edit).await;
+            let views = held.session.views.clone();
+            let mut late = tokio::spawn(async move {
+                match way {
+                    CreatesWatchViews::Preload => {
+                        let sql = format!("SELECT anchor_id AS id FROM {VIEW}");
+                        views.preload(&sql).await.map(drop)
+                    }
+                    CreatesWatchViews::Rebuild => views.rebuild_watch_views().await.map(drop),
+                }
+            });
+            let in_the_gap = tokio::time::timeout(Duration::from_secs(1), &mut late).await;
+            held.go_on.send(()).expect("the reconciler is held");
+            if in_the_gap.is_ok() {
+                ran.push(way);
+            } else {
+                tokio::time::timeout(LIMIT, late)
+                    .await
+                    .expect("it ends in time")
+                    .expect("join it")
+                    .expect("it succeeds");
+            }
+        }
+        assert!(ran.is_empty(), "ran between the list and the drop: {ran:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_watch_before_the_rule_view_is_served() {
         watch_before_the_rule_view(true).await;

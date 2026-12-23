@@ -45,7 +45,10 @@ pub enum AdviceRuleState {
     /// The view is about to be dropped or built.
     Building,
     /// `k` is the number of lessons shown for one anchor.
-    Ready { view: String, k: u8 },
+    Ready {
+        view: String,
+        k: u8,
+    },
     /// No view stands; the text says why.
     Failed(String),
     NoRule,
