@@ -4,7 +4,8 @@
 //! `parent_id` and `sort_key` of the `block` relation directly.
 //!
 //! A view over a query without its sort column cannot know the order: it draws
-//! an error that names the column and the query.
+//! the lines by their ids, and above them a notice that names the column and
+//! the query.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -30,11 +31,16 @@ use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::view_model::ViewKind;
+use holon_frontend::view_model::ViewModel;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
 
 const GUARD: Duration = Duration::from_secs(120);
+
+/// How long a view that shows its lines may still owe its notice.
+const NOTICE_GUARD: Duration = Duration::from_secs(10);
 
 /// The feed's day tree (`embedded_page_expanded` in block_profile.yaml) with
 /// its item reduced to a text leaf.
@@ -696,20 +702,42 @@ fn errors(node: &ReactiveViewModel, out: &mut Vec<String>) {
     }
 }
 
-/// What a view shows once it has drawn an error or every line of `want`.
+/// The messages drawn anywhere in the snapshot `node`.
+fn messages(node: &ViewModel, out: &mut Vec<String>) {
+    if let ViewKind::Error { message } = &node.kind {
+        out.push(message.clone());
+    }
+    for child in node.children() {
+        messages(child, out);
+    }
+}
+
+/// What a view shows.
 #[derive(Debug)]
 struct Shown {
     lines: Vec<String>,
     errors: Vec<String>,
+    /// The messages of the snapshot, which a frontend draws top to bottom.
+    notices: Vec<String>,
+    /// The first thing in the view is a message.
+    notice_first: bool,
 }
 
 impl Shown {
     fn of(tree: &ReactiveViewModel, page: &str) -> Self {
         let mut found = Vec::new();
         errors(tree, &mut found);
+        let snapshot = tree.snapshot();
+        let mut notices = Vec::new();
+        messages(&snapshot, &mut notices);
         Self {
             lines: drawn(tree, page),
             errors: found,
+            notices,
+            notice_first: matches!(
+                snapshot.children().first().map(|first| &first.kind),
+                Some(ViewKind::Error { .. })
+            ),
         }
     }
 }
@@ -729,13 +757,27 @@ fn catch_up(booted: &Booted, live: &mut LiveBlock) {
     }
 }
 
-async fn shown_live(booted: &Booted, live: &mut LiveBlock, page: &str, want: &[String]) -> Shown {
+/// The view once it shows every line of `want` and, when it owes one, its
+/// notice.
+async fn shown_live(
+    booted: &Booted,
+    live: &mut LiveBlock,
+    page: &str,
+    want: &[String],
+    owes_notice: bool,
+) -> Shown {
     let start = tokio::time::Instant::now();
+    let mut all_since = None;
     loop {
         catch_up(booted, live);
         let shown = Shown::of(&live.tree, page);
         let all = shown.lines.iter().collect::<BTreeSet<_>>() == want.iter().collect();
-        if all || !shown.errors.is_empty() || start.elapsed() > GUARD {
+        if all {
+            let since = *all_since.get_or_insert_with(tokio::time::Instant::now);
+            if !owes_notice || !shown.notices.is_empty() || since.elapsed() > NOTICE_GUARD {
+                return shown;
+            }
+        } else if start.elapsed() > GUARD {
             return shown;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -757,6 +799,11 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> (usize, Vec<(String
     let mut members = 0;
     let mut wrong = Vec::new();
     for (view, dsl) in SORTING_VIEWS {
+        let by_query = view == ORDERED_BY_QUERY;
+        // This view names no sort column, so it misses none.
+        if by_query && !with_sort_key {
+            continue;
+        }
         let expr = holon_api::render_dsl::parse_render_dsl(dsl).expect("the view parses");
         for before in [0usize, 2] {
             let salt = uuid::Uuid::new_v4().as_u128() >> 64;
@@ -771,7 +818,6 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> (usize, Vec<(String
             for id in &ids[..before] {
                 booted.create(id, &page).await;
             }
-            let by_query = view == ORDERED_BY_QUERY;
             let order_by = if by_query { " ORDER BY sort_key" } else { "" };
             let query = format!("SELECT {columns} FROM block WHERE parent_id = '{page}'{order_by}");
             let (_key, mut live) = booted.engine.watch_query_live(
@@ -783,11 +829,12 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> (usize, Vec<(String
             );
             let mut seen = Vec::new();
             if before > 0 {
-                let shown = shown_live(booted, &mut live, &page, &ids[..before]).await;
+                let shown =
+                    shown_live(booted, &mut live, &page, &ids[..before], !with_sort_key).await;
                 seen.push(("live, first paint", before, shown));
             }
             booted.create(&ids[before], &page).await;
-            let shown = shown_live(booted, &mut live, &page, &ids).await;
+            let shown = shown_live(booted, &mut live, &page, &ids, !with_sort_key).await;
             seen.push(("live, a line arrives", before + 1, shown));
 
             // A snapshot has no query, so none it could take its order from.
@@ -805,28 +852,35 @@ async fn views_over(booted: &Booted, with_sort_key: bool) -> (usize, Vec<(String
             for (path, count, shown) in seen {
                 members += 1;
                 let mut order = ids[..count].to_vec();
-                if view.ends_with("descending") {
+                if !with_sort_key {
+                    order.sort();
+                } else if view.ends_with("descending") {
                     order.reverse();
                 }
-                // A snapshot holds rows only, so its error cannot name a query.
-                let right = if with_sort_key {
-                    shown.errors.is_empty() && shown.lines == order
-                } else {
-                    shown.errors.iter().any(|e| {
-                        e.contains("sort_key") && (path == "snapshot" || e.contains(&query))
-                    })
+                // A snapshot holds rows only, so its notice cannot name a
+                // query.
+                let told = match shown.notices.as_slice() {
+                    [] => with_sort_key,
+                    [notice] => {
+                        !with_sort_key
+                            && shown.notice_first
+                            && notice.contains("sort_key")
+                            && (path == "snapshot" || notice.contains(&query))
+                    }
+                    _ => false,
                 };
+                let right = told && shown.lines == order;
                 if !right {
-                    let draws = match (shown.errors.is_empty(), shown.lines.len() == count) {
-                        (false, _) => "another error",
+                    let draws = match (told, shown.lines.len() == count) {
+                        (false, _) if shown.notices.is_empty() => "no notice",
+                        (false, _) => "another notice",
                         (true, false) => "other lines",
-                        (true, true) if with_sort_key => "another order",
-                        (true, true) => "no error",
+                        (true, true) => "another order",
                     };
                     let member = format!("{view} ({path}, {count} lines): {draws}");
                     let details = format!(
-                        "{member}\n   asked: {order:?}\n   drawn: {:?}\n   errors: {:?}",
-                        shown.lines, shown.errors
+                        "{member}\n   asked: {order:?}\n   drawn: {:?}\n   notices: {:?}",
+                        shown.lines, shown.notices
                     );
                     wrong.push((member, details));
                 }
@@ -854,10 +908,11 @@ fn check_views(with_sort_key: bool, claim: &str) {
 }
 
 #[test]
-fn a_view_without_its_sort_column_draws_an_error_naming_it() {
+fn a_view_without_its_sort_column_draws_its_lines_below_a_notice() {
     check_views(
         false,
-        "a view over a query without `sort_key` draws an error with the column and the query",
+        "a view over a query without `sort_key` draws its lines by id, below one notice with the \
+         column and the query",
     );
 }
 
