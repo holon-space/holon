@@ -10,10 +10,11 @@
 //! is judged separately. Rows are grouped by their store parent, so a query
 //! result that holds only some siblings is still judged on the ones it holds.
 //!
-//! Three views declare another order than the store's, and are held to that
-//! one: the left sidebar (by name), the day list of the Journals feed (newest
-//! date first), and the pinned roots of the right sidebar (last opened first,
-//! which the reference does not model, so they are counted as `own_order`).
+//! Three views declare another order than the store's. Two are held to that
+//! order: the left sidebar (by name), the day list of the Journals feed (newest
+//! date first), and the pinned roots of the right sidebar (last opened first).
+//! The reference does not model the time of a pin, so those roots are not
+//! judged.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -175,20 +176,30 @@ where
         let mut drawn = Vec::new();
         collect(&root, View::Elsewhere, None, ref_, &mut drawn);
 
-        let mut judged: BTreeMap<View, usize> = BTreeMap::new();
-        let mut own_order: BTreeMap<View, usize> = BTreeMap::new();
+        // Per view and kind of collection, for the log: the rows drawn and the
+        // sibling groups judged.
+        let mut reach: BTreeMap<(View, &str), (usize, usize)> = BTreeMap::new();
         let mut wrong = Vec::new();
         for collection in &drawn {
+            let reached = reach
+                .entry((collection.view, &collection.kind))
+                .or_default();
+            reached.0 += collection.rows.len();
             let mut by_parent: BTreeMap<EntityUri, Vec<EntityUri>> = BTreeMap::new();
             for id in &collection.rows {
-                if let Some(parent) = ref_.parent_of(id) {
+                // A top page has no parent in the reference; the sidebar lists
+                // it.
+                let parent = ref_.parent_of(id).or_else(|| {
+                    (collection.view == View::LeftSidebar && ref_.block_content(id).is_some())
+                        .then(|| EntityUri::block("top-pages"))
+                });
+                if let Some(parent) = parent {
                     by_parent.entry(parent).or_default().push(id.clone());
                 }
             }
             for (parent, rows) in by_parent.into_iter().filter(|(_, rows)| rows.len() > 1) {
                 let view = collection.view;
                 if view == View::RightSidebar && rows.iter().all(|r| collection.top.contains(r)) {
-                    *own_order.entry(view).or_default() += 1;
                     continue;
                 }
                 let members: BTreeSet<&EntityUri> = rows.iter().collect();
@@ -200,11 +211,12 @@ where
                     .collect();
                 let name = |id: &EntityUri| ref_.block_content(id).unwrap_or_default().to_string();
                 if view == View::LeftSidebar {
+                    expected = rows.clone();
                     expected.sort_by_key(|id| (name(id), id.clone()));
                 } else if view == View::JournalsFeedDays && parent.as_str() == JOURNALS {
                     expected.sort_by_key(|id| (std::cmp::Reverse(name(id)), id.clone()));
                 }
-                *judged.entry(view).or_default() += 1;
+                reached.1 += 1;
                 if rows != expected {
                     let show = |ids: &[EntityUri]| -> Vec<String> {
                         ids.iter()
@@ -226,12 +238,14 @@ where
                 }
             }
         }
-        eprintln!("[drawn-sibling-order] judged={judged:?} own_order={own_order:?}");
+        for ((view, kind), (rows, groups)) in &reach {
+            eprintln!("[drawn-sibling-order] {view:?} {kind} rows={rows} judged={groups}");
+        }
 
         if !wrong.is_empty() {
             return InvariantResult::Fail(format!("[{}] {}", Self::ID.0, wrong.join("\n")));
         }
-        if judged.is_empty() {
+        if reach.values().all(|(_, groups)| *groups == 0) {
             return InvariantResult::Skipped("no drawn collection holds two siblings".into());
         }
         InvariantResult::Ok
