@@ -604,6 +604,11 @@ pub(crate) fn caret_is_on_row(
     }
 }
 
+/// The place of a row among its siblings in a live tree: a root by the order
+/// that a level-0 rule declares, then every row by the order of the tree.
+type TreeRank = (Option<SortRank>, SortRank);
+type GetTreeRank = dyn Fn(&holon_api::widget_spec::DataRow, usize) -> TreeRank + Send + Sync;
+
 /// Configuration for creating a collection ReactiveView.
 pub struct CollectionConfig {
     pub layout: CollectionVariant,
@@ -1221,6 +1226,8 @@ impl ReactiveView {
             ReactiveViewInner::Collection { rules, .. } => rules.clone(),
             _ => Vec::new(),
         };
+        let root_sort_key = crate::row_pipeline::extract_root_sort_key(&config_rules)
+            .expect("the tree builder refuses a root sort key that names no column");
         let config_context_root: Option<String> = match &self.inner {
             ReactiveViewInner::Collection {
                 context_root_id, ..
@@ -1414,8 +1421,13 @@ impl ReactiveView {
         }
 
         let sort_key = config_sort_key.unwrap_or_else(SortKey::store_order);
-        let get_sort_key: Arc<dyn Fn(&holon_api::widget_spec::DataRow) -> SortRank + Send + Sync> =
-            Arc::new(move |row| sort_key.rank(row));
+        let get_sort_key: Arc<GetTreeRank> = Arc::new(move |row, depth| {
+            let root_rank = root_sort_key
+                .as_ref()
+                .filter(|_| depth == 0)
+                .map(|root_sort_key| root_sort_key.rank(row));
+            (root_rank, sort_key.rank(row))
+        });
 
         let data_driver = {
             let tree = tree.clone();
@@ -1462,28 +1474,26 @@ impl ReactiveView {
                     let parent_key = |row: &holon_api::widget_spec::DataRow| {
                         extract_parent_id(row).map(|p| (p, holon_api::Occurrence::Canonical))
                     };
-                    let reinterpret_adopted = |tree: &mut MutableTree<SortRank>,
-                                               row_map: &HashMap<
-                        holon_api::RowKey,
-                        Arc<holon_api::widget_spec::DataRow>,
-                    >,
-                                               adopted: Vec<holon_api::RowKey>,
-                                               interpret_row: &InterpretRowFn,
-                                               get_sort_key: &dyn Fn(
-                        &holon_api::widget_spec::DataRow,
-                    )
-                        -> SortRank| {
-                        for id in adopted {
-                            let Some(row) = row_map.get(&id).cloned() else {
-                                continue;
-                            };
-                            let parent = parent_key(&row);
-                            let sk = get_sort_key(&row);
-                            let depth = rowset_depth(row_map, &row);
-                            let (w, ov) = interpret_row(row, depth, id.1.clone());
-                            tree.update(&id, parent, sk, w, ov);
-                        }
-                    };
+                    let reinterpret_adopted =
+                        |tree: &mut MutableTree<TreeRank>,
+                         row_map: &HashMap<
+                            holon_api::RowKey,
+                            Arc<holon_api::widget_spec::DataRow>,
+                        >,
+                         adopted: Vec<holon_api::RowKey>,
+                         interpret_row: &InterpretRowFn,
+                         get_sort_key: &GetTreeRank| {
+                            for id in adopted {
+                                let Some(row) = row_map.get(&id).cloned() else {
+                                    continue;
+                                };
+                                let parent = parent_key(&row);
+                                let depth = rowset_depth(row_map, &row);
+                                let sk = get_sort_key(&row, depth);
+                                let (w, ov) = interpret_row(row, depth, id.1.clone());
+                                tree.update(&id, parent, sk, w, ov);
+                            }
+                        };
                     // `tree.remove` evicts the node's whole subtree, but
                     // upstream only dropped the one key — the survivors are
                     // still live in `row_map`/`key_index`. Re-insert them (DFS
@@ -1492,19 +1502,17 @@ impl ReactiveView {
                     // `adopt_orphans` re-attaches it. Skipping this desyncs
                     // `key_index` from upstream indices and strands the
                     // survivors for `tree.update` to trip over.
-                    let reinstate_evicted = |tree: &mut MutableTree<SortRank>,
-                                             row_map: &HashMap<
-                        holon_api::RowKey,
-                        Arc<holon_api::widget_spec::DataRow>,
-                    >,
-                                             evicted: Vec<holon_api::RowKey>,
-                                             interpret_row: &InterpretRowFn,
-                                             get_sort_key: &dyn Fn(
-                        &holon_api::widget_spec::DataRow,
-                    )
-                        -> SortRank| {
-                        for id in evicted {
-                            let row = row_map
+                    let reinstate_evicted =
+                        |tree: &mut MutableTree<TreeRank>,
+                         row_map: &HashMap<
+                            holon_api::RowKey,
+                            Arc<holon_api::widget_spec::DataRow>,
+                        >,
+                         evicted: Vec<holon_api::RowKey>,
+                         interpret_row: &InterpretRowFn,
+                         get_sort_key: &GetTreeRank| {
+                            for id in evicted {
+                                let row = row_map
                             .get(&id)
                             .unwrap_or_else(|| {
                                 panic!(
@@ -1514,13 +1522,13 @@ impl ReactiveView {
                                 )
                             })
                             .clone();
-                            let parent = parent_key(&row);
-                            let sk = get_sort_key(&row);
-                            let depth = rowset_depth(row_map, &row);
-                            let (w, ov) = interpret_row(row, depth, id.1.clone());
-                            let adopted = tree.insert(id, parent, sk, w, ov);
-                            for aid in adopted {
-                                let arow = row_map
+                                let parent = parent_key(&row);
+                                let depth = rowset_depth(row_map, &row);
+                                let sk = get_sort_key(&row, depth);
+                                let (w, ov) = interpret_row(row, depth, id.1.clone());
+                                let adopted = tree.insert(id, parent, sk, w, ov);
+                                for aid in adopted {
+                                    let arow = row_map
                                     .get(&aid)
                                     .unwrap_or_else(|| {
                                         panic!(
@@ -1529,14 +1537,14 @@ impl ReactiveView {
                                         )
                                     })
                                     .clone();
-                                let aparent = parent_key(&arow);
-                                let ask = get_sort_key(&arow);
-                                let adepth = rowset_depth(row_map, &arow);
-                                let (aw, aov) = interpret_row(arow, adepth, aid.1.clone());
-                                tree.update(&aid, aparent, ask, aw, aov);
+                                    let aparent = parent_key(&arow);
+                                    let adepth = rowset_depth(row_map, &arow);
+                                    let ask = get_sort_key(&arow, adepth);
+                                    let (aw, aov) = interpret_row(arow, adepth, aid.1.clone());
+                                    tree.update(&aid, aparent, ask, aw, aov);
+                                }
                             }
-                        }
-                    };
+                        };
                     let diff_label = match &diff {
                         VecDiff::Replace { values } => format!("Replace({} rows)", values.len()),
                         VecDiff::InsertAt { index, value } => {
@@ -1570,8 +1578,8 @@ impl ReactiveView {
                                 .into_iter()
                                 .map(|(k, row)| {
                                     let parent = parent_key(&row);
-                                    let sk = get_sort_key(&row);
                                     let depth = rowset_depth(&row_map, &row);
+                                    let sk = get_sort_key(&row, depth);
                                     let (w, ov) = interpret_row(row, depth, k.1.clone());
                                     (k, parent, sk, w, ov)
                                 })
@@ -1585,8 +1593,8 @@ impl ReactiveView {
                             row_map.insert(key.clone(), row.clone());
                             key_index.insert(index, key.clone());
                             let parent = parent_key(&row);
-                            let sk = get_sort_key(&row);
                             let depth = rowset_depth(&row_map, &row);
+                            let sk = get_sort_key(&row, depth);
                             let (w, ov) = interpret_row(row, depth, key.1.clone());
                             let adopted = tree.insert(key, parent, sk, w, ov);
                             reinterpret_adopted(
@@ -1603,8 +1611,8 @@ impl ReactiveView {
                         } => {
                             row_map.insert(key.clone(), row.clone());
                             let parent = parent_key(&row);
-                            let sk = get_sort_key(&row);
                             let depth = rowset_depth(&row_map, &row);
+                            let sk = get_sort_key(&row, depth);
                             let (w, ov) = interpret_row(row, depth, key.1.clone());
                             tree.update(&key, parent, sk, w, ov);
                         }
@@ -1624,8 +1632,8 @@ impl ReactiveView {
                             row_map.insert(key.clone(), row.clone());
                             key_index.push(key.clone());
                             let parent = parent_key(&row);
-                            let sk = get_sort_key(&row);
                             let depth = rowset_depth(&row_map, &row);
+                            let sk = get_sort_key(&row, depth);
                             let (w, ov) = interpret_row(row, depth, key.1.clone());
                             let adopted = tree.insert(key, parent, sk, w, ov);
                             reinterpret_adopted(
@@ -1790,7 +1798,7 @@ impl ReactiveView {
                             // The row_map lock is released before the tree lock
                             // is taken (the data driver takes tree, then
                             // row_map).
-                            let updates: Vec<crate::mutable_tree::TreeEntry<SortRank>> = {
+                            let updates: Vec<crate::mutable_tree::TreeEntry<TreeRank>> = {
                                 let rm = row_map.lock().unwrap();
                                 affected
                                     .iter()
@@ -1798,8 +1806,8 @@ impl ReactiveView {
                                         rm.get(key).cloned().map(|row| {
                                             let parent = extract_parent_id(&row)
                                                 .map(|p| (p, holon_api::Occurrence::Canonical));
-                                            let sk = get_sort_key(&row);
                                             let depth = rowset_depth(&rm, &row);
+                                            let sk = get_sort_key(&row, depth);
                                             let (w, ov) = pass.row(|_| {
                                                 interpret_unrecorded(row, depth, key.1.clone())
                                             });
