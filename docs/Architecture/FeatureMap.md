@@ -456,6 +456,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `shell-restart-pid-file-held-by-live-runner`
 - `shell-restart-readonly-pid-dir-ends-run`
 - `shopping-mapping-cost-slo`
+- `shutdown-orphans-late-file-event`
 - `slot-reconcile-props-before-rebuild-under-load`
 - `slot-withdrawn-last-claim-no-retraction`
 - `snapshot-boot-restored-boot-timeout-under-load`
