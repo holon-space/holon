@@ -13,11 +13,8 @@ ignored = ["workspace-hack"]
 [features]
 # `engine` = the engine-side matview synthesis (src/synthesis.rs), which pulls
 # holon-turso (→ turso, native-only). Default-on so native/wasi builds are
-# unchanged. The wasm32-unknown-unknown page renderer (holon-frontend) turns it
-# OFF (default-features = false): it only needs the pure rule surface
-# (GET_ADVICE_RULES_SQL, parse_discovered_rule, rule types) and never runs
-# engine-side advice — its ReactiveEngine lives in the worker. Gating keeps the
-# turso storage engine out of the page's wasm graph.
+# unchanged. A crate in the wasm32-unknown-unknown page graph turns it OFF
+# (default-features = false): the turso storage engine must stay out of it.
 default = ["engine"]
 engine = ["dep:holon-turso"]
 

@@ -27,10 +27,8 @@ pub mod status;
 pub mod synthesis;
 
 pub use discovery::ADVICE_RULE_SOURCE_LANGUAGE;
-pub use discovery::DiscoveredRule;
 pub use discovery::GET_ADVICE_RULES_SQL;
 pub use discovery::is_advice_rule_block;
-pub use discovery::parse_discovered_rule;
 pub use lowering::LoweringError;
 pub use reconcile_plan::AdviceReconcilerState;
 pub use reconcile_plan::ReconcilePlan;
@@ -307,12 +305,5 @@ mod tests {
         assert!(is_advice_rule_block(Some("holon_advice_rule_yaml")));
         assert!(!is_advice_rule_block(Some("holon_entity_profile_yaml")));
         assert!(!is_advice_rule_block(None));
-    }
-
-    #[test]
-    fn discovered_rule_carries_error() {
-        let bad = parse_discovered_rule("block:1", "name: 9\nnot valid rule");
-        assert!(bad.result.is_err());
-        assert_eq!(bad.block_id, "block:1");
     }
 }
