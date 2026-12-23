@@ -2594,19 +2594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "holon-advice"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "holon-api",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
 name = "holon-api"
 version = "0.1.0"
 dependencies = [
@@ -2745,7 +2732,6 @@ dependencies = [
  "futures-signals",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
- "holon-advice",
  "holon-api",
  "holon-conditions",
  "holon-core",
