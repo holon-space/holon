@@ -660,16 +660,21 @@ pub fn read_back(left: &[Group], g: &Group) -> bool {
     left.iter().any(|l| {
         (l.pgid, &l.attempt, &l.transition, &l.subject)
             == (g.pgid, &g.attempt, &g.transition, &g.subject)
-            && (l.started == g.started || (l.started.is_none() && !leader_runs(g.pgid)))
+            && (l.started == g.started
+                || (l.started.is_none() && !leader_runs(Path::new("/bin/ps"), g.pgid)))
     })
 }
 
 /// Whether the leader of the group runs: its pid is listed and is no zombie.
-fn leader_runs(pgid: Pgid) -> bool {
-    let out = std::process::Command::new("/bin/ps")
+pub fn leader_runs(ps: &Path, pgid: Pgid) -> bool {
+    let out = std::process::Command::new(ps)
         .args(["-o", "stat=", "-p", &pgid.to_string()])
         .output()
         .expect("ps runs");
+    // ps also fails for a pid that is gone.
+    // SAFETY: signal 0 checks the process and changes nothing.
+    let gone = || unsafe { libc::kill(pgid, 0) } != 0;
+    assert!(out.status.success() || gone(), "ps failed: {out:?}");
     let stat = String::from_utf8_lossy(&out.stdout);
     let stat = stat.trim();
     !stat.is_empty() && !stat.starts_with('Z')

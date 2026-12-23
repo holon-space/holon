@@ -48,6 +48,7 @@ use restart_support::kill_groups;
 use restart_support::kill_token_groups;
 use restart_support::leader_is_zombie;
 use restart_support::leader_runs;
+use restart_support::leader_runs_by;
 use restart_support::line_names_start;
 use restart_support::line_pgid;
 use restart_support::living_members;
@@ -187,25 +188,35 @@ proptest! {
     }
 }
 
-/// Lateness of each look, how long a look may take and how long the kills may.
-type Looks = (Vec<u64>, u64, u64);
+/// Lateness of each look, `None` for one that fails, how long a look may take
+/// and how long the kills may.
+type Looks = (Vec<Option<u64>>, u64, u64);
 
 fn looks() -> impl Strategy<Value = Looks> {
-    let late = prop_oneof![0u64..200, 700u64..1000];
+    let late = prop_oneof![
+        (0u64..200).prop_map(Some),
+        (700u64..1000).prop_map(Some),
+        Just(None),
+    ];
     prop::collection::vec(late, 1..=2).prop_map(|late| (late, 500, 1000))
 }
 
-/// The kill reaches every group, however late a look is, and names a look
-/// that took longer than it may.
+/// The kill reaches every group, however late a look is or when it fails, and
+/// names a look that failed or took longer than it may.
 fn check_looks(token: &str, (late, look, limit): &Looks) -> Result<(), String> {
     let mut group = Foreign::start(token);
-    let mut delays = late.iter().copied().map(Duration::from_millis);
+    let mut delays = late.iter().copied();
     let mut slowest = Duration::ZERO;
     let told = kill_groups(
         || {
             let start = std::time::Instant::now();
-            std::thread::sleep(delays.next().unwrap_or_default());
-            let left = restart_support::token_processes(token);
+            let left = match delays.next().unwrap_or(Some(0)) {
+                Some(ms) => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    restart_support::token_processes(token)
+                }
+                None => restart_support::token_processes_by(Path::new("/usr/bin/false"), token),
+            };
             slowest = slowest.max(start.elapsed());
             left
         },
@@ -217,7 +228,8 @@ fn check_looks(token: &str, (late, look, limit): &Looks) -> Result<(), String> {
     }
     match told {
         Err(e) if slowest.as_millis() >= u128::from(*look) && e.contains("took") => Ok(()),
-        Ok(()) if late.iter().all(|ms| ms <= look) => Ok(()),
+        Err(e) if late.contains(&None) && e.contains("exit status: 1") => Ok(()),
+        Ok(()) if late.iter().all(|ms| ms.is_some_and(|ms| ms <= *look)) => Ok(()),
         told => Err(format!(
             "the slowest look took {slowest:?}, the kill says {told:?}"
         )),
@@ -233,14 +245,21 @@ proptest! {
     })]
 
     #[test]
-    fn a_late_look_does_not_stop_the_kill_and_is_named(drawn in looks()) {
+    fn a_late_or_failed_look_does_not_stop_the_kill_and_is_named(drawn in looks()) {
         static FIXED: std::sync::Once = std::sync::Once::new();
         let mut fixed = Ok(());
         FIXED.call_once(|| {
-            let late = (vec![5200], 25_000, 5000);
-            println!("looks {late:?}");
-            fixed = check_looks(&format!("{}91001", std::process::id()), &late)
-                .map_err(|e| format!("{late:?}: {e}"));
+            for looks in [
+                (vec![Some(5200)], 25_000, 5000),
+                (vec![None], 25_000, 5000),
+                (vec![Some(0), None], 25_000, 5000),
+            ] {
+                println!("looks {looks:?}");
+                fixed = fixed.clone().and(
+                    check_looks(&format!("{}91001", std::process::id()), &looks)
+                        .map_err(|e| format!("{looks:?}: {e}")),
+                );
+            }
         });
         fixed.map_err(TestCaseError::fail)?;
         println!("looks {drawn:?}");
@@ -266,6 +285,23 @@ fn a_failed_cleanup_fails_its_case() {
     let dropped = failing(90_003);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dropped)))
         .expect_err("a dropped case tells that its cleanup failed");
+    let blind = || Err("no answer".to_owned());
+    let told = kill_groups(blind, Duration::from_millis(200), Duration::from_secs(5))
+        .expect_err("no look says that the groups are gone");
+    assert!(told.contains("no answer"), "{told}");
+}
+
+/// One fixed input: a line that names the case and no process.
+#[test]
+fn a_process_line_that_cannot_be_read_is_an_error() {
+    let dir = tempfile::tempdir().expect("a directory for the program");
+    let ps = dir.path().join("ps");
+    let line = restart_support::sleep_arg("1");
+    std::fs::write(&ps, format!("#!/bin/sh\necho {line}\n")).expect("the program is written");
+    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the program is executable");
+    let told = restart_support::token_processes_by(&ps, "1").expect_err("no process is named");
+    assert!(told.contains(&line), "{told}");
 }
 
 /// Fixed inputs: the reasons are a closed list.
@@ -290,6 +326,64 @@ fn a_leader_that_ended_is_named_for_every_form() {
             told.contains(&format!("the {form:?} leader {} ended", ended.pgid)),
             "{told}"
         );
+    }
+}
+
+/// A look at the leader's user that gives no answer in time.
+#[derive(Debug, Clone)]
+enum BadLook {
+    Fails(u8),
+    Late(u64),
+}
+
+fn bad_look() -> impl Strategy<Value = BadLook> {
+    prop_oneof![
+        8 => (1u8..=127).prop_map(BadLook::Fails),
+        1 => (25_100u64..26_000).prop_map(BadLook::Late),
+    ]
+}
+
+/// A leader that runs is never called ended, and the time of the look is named.
+fn check_bad_look(look: &BadLook) -> Result<(), String> {
+    println!("bad look {look:?}");
+    let dir = tempfile::tempdir().expect("a directory for the program");
+    let ps = dir.path().join("ps");
+    let body = match look {
+        BadLook::Fails(code) => format!("exit {code}"),
+        BadLook::Late(ms) => format!("sleep {}.{:03}\nexec /bin/ps \"$@\"", ms / 1000, ms % 1000),
+    };
+    std::fs::write(&ps, format!("#!/bin/sh\n{body}\n")).expect("the program is written");
+    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the program is executable");
+    let mut group = Foreign::start(LONG_LIVED_LEADER);
+    let told = leader_runs_by(&ps, group.pgid, Leader::Setuid);
+    assert!(group.alive(), "the leader still runs");
+    match &told {
+        Err(e) if e.contains("took") && !e.contains("ended by itself") => Ok(()),
+        _ => Err(format!("{look:?}: the look says {told:?}")),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 2,
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_look_at_the_leader_that_fails_or_is_late_is_an_error_with_its_time(drawn in bad_look()) {
+        static FIXED: std::sync::Once = std::sync::Once::new();
+        let mut red = Vec::new();
+        FIXED.call_once(|| {
+            red = [BadLook::Fails(1), BadLook::Late(25_100)]
+                .iter()
+                .filter_map(|look| check_bad_look(look).err())
+                .collect();
+        });
+        prop_assert!(red.is_empty(), "{}", red.join("\n"));
+        check_bad_look(&drawn).map_err(TestCaseError::fail)?;
     }
 }
 
@@ -1929,7 +2023,7 @@ fn play(c: &mut Case, scenario: &Scenario) -> Result<(), String> {
 
 /// The case's cleanup reached every process it started.
 fn no_orphans(token: &str, dir: &Path) -> Result<(), String> {
-    let left = restart_support::token_processes(token);
+    let left = restart_support::token_processes(token)?;
     if left.is_empty() {
         Ok(())
     } else {
@@ -2269,11 +2363,13 @@ fn every_fixed_scenario_holds_every_property() {
                 .ops
                 .iter()
                 .any(|op| matches!(op, Op::Run(_, plan) if plan.leader == Leader::Setuid));
-            if let Some(reason) = setuid_not_run().filter(|_| setuid) {
-                println!("not run: {name}: {reason}");
-                return None;
+            if setuid {
+                if let Some(reason) = setuid_not_run() {
+                    println!("not run: {name}: {reason}");
+                    return None;
+                }
+                println!("runs: {name}");
             }
-            println!("runs: {name}");
             run_case(1_000 + i as u64, scenario)
                 .err()
                 .map(|e| format!("{name}: {e}"))

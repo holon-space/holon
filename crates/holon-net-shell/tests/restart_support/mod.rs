@@ -132,42 +132,62 @@ pub fn leader_is_zombie(pgid: Pgid) -> bool {
     group_table(pgid).contains(&(pgid, true))
 }
 
-/// The effective user of `pid` and whether it has a terminal; `None` once it
-/// is gone.
-fn user_and_terminal(pid: i32) -> Option<(u32, bool)> {
-    let out = std::process::Command::new("/bin/ps")
+/// The effective user of `pid` and whether it has a terminal; `Err` when `ps`
+/// fails, which it also does for a pid that is gone.
+fn user_and_terminal(ps: &Path, pid: i32) -> Result<(u32, bool), String> {
+    let out = std::process::Command::new(ps)
         .args(["-o", "uid=,tty=", "-p", &pid.to_string()])
         .output()
         .expect("ps runs");
+    if !out.status.success() {
+        return Err(format!("ps failed: {out:?}"));
+    }
     let line = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut fields = line.split_whitespace();
-    let uid = fields.next()?.parse().expect("ps prints a user id");
+    let uid = fields.next().expect("ps prints a user id");
+    let uid = uid.parse().expect("a user id is a number");
     let tty = fields.next().expect("ps prints a terminal");
-    Some((uid, !tty.starts_with('?')))
+    Ok((uid, !tty.starts_with('?')))
 }
 
 /// `Err` unless the leader of `pgid` runs as `leader` describes it. A `Reads`
 /// leader is only looked at, not waited for, so that the next operation can
 /// still meet a shell that forks.
 pub fn leader_runs(pgid: Pgid, leader: Leader) -> Result<(), String> {
+    leader_runs_by(Path::new("/bin/ps"), pgid, leader)
+}
+
+/// [`leader_runs`] with the program that names the user given.
+pub fn leader_runs_by(ps: &Path, pgid: Pgid, leader: Leader) -> Result<(), String> {
     const STAYS: Duration = Duration::from_millis(100);
+    const LIMIT: Duration = Duration::from_secs(25);
     let ended = || format!("the {leader:?} leader {pgid} ended by itself");
     let runs = || living_members(pgid).contains(&pgid);
     if leader == Leader::Setuid {
         // SAFETY: reads this process's own user.
         let own = unsafe { libc::geteuid() };
         let mut seen = None;
-        wait_until(Duration::from_secs(25), || {
-            seen = runs().then(|| user_and_terminal(pgid)).flatten();
-            seen.is_none_or(|(uid, _)| uid != own)
+        let asked = Instant::now();
+        wait_until(LIMIT, || {
+            seen = runs().then(|| user_and_terminal(ps, pgid));
+            !matches!(&seen, Some(Ok((uid, _))) if *uid == own)
         });
+        let took = asked.elapsed();
         match seen {
-            None => return Err(ended()),
-            Some((uid, _)) if uid == own => {
-                return Err(format!("the Setuid leader {pgid} still runs as user {own}"));
+            Some(Err(e)) if runs() => {
+                return Err(format!(
+                    "a look at the user of the Setuid leader {pgid} took {took:?} and failed: {e}"
+                ));
             }
-            Some((_, true)) => return Err(format!("the Setuid leader {pgid} has a terminal")),
-            Some((_, false)) => std::thread::sleep(STAYS),
+            None | Some(Err(_)) => return Err(ended()),
+            Some(Ok((uid, _))) if took >= LIMIT => {
+                return Err(format!(
+                    "the Setuid leader {pgid} runs as user {uid}, and to see that took {took:?}, \
+                     not less than {LIMIT:?}"
+                ));
+            }
+            Some(Ok((_, true))) => return Err(format!("the Setuid leader {pgid} has a terminal")),
+            Some(Ok((_, false))) => std::thread::sleep(STAYS),
         }
     }
     if runs() { Ok(()) } else { Err(ended()) }
@@ -178,55 +198,81 @@ pub fn group_lives(pgid: Pgid) -> bool {
 }
 
 /// `(pid, pgid)` of every living process whose arguments carry `token`.
-pub fn token_processes(token: &str) -> Vec<(i32, i32)> {
+pub fn token_processes(token: &str) -> Result<Vec<(i32, i32)>, String> {
+    token_processes_by(Path::new("/bin/ps"), token)
+}
+
+/// [`token_processes`] with the program that lists the processes given.
+pub fn token_processes_by(ps: &Path, token: &str) -> Result<Vec<(i32, i32)>, String> {
     let mark = sleep_arg(token);
-    let out = std::process::Command::new("/bin/ps")
+    let out = std::process::Command::new(ps)
         .args(["-A", "-o", "pid=,pgid=,stat=,args="])
         .output()
         .expect("ps runs");
+    if !out.status.success() {
+        return Err(format!("ps failed: {out:?}"));
+    }
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| line.contains(&mark))
         .filter_map(|line| {
             let mut it = line.split_whitespace();
-            let pid = it.next()?.parse().ok()?;
-            let pgid = it.next()?.parse().ok()?;
-            let stat = it.next()?;
-            (!stat.starts_with('Z')).then_some((pid, pgid))
+            let mut number = || it.next()?.parse().ok();
+            let (pid, pgid) = (number(), number());
+            match (pid, pgid, it.next()) {
+                (Some(_), Some(_), Some(stat)) if stat.starts_with('Z') => None,
+                (Some(pid), Some(pgid), Some(_)) => Some(Ok((pid, pgid))),
+                _ => Some(Err(format!("ps names no process and group: {line:?}"))),
+            }
         })
         .collect()
 }
 
 /// SIGKILLs every group that carries `token` until none is left for a quiet
 /// window after its last kill; `Err` when one survives its first kill by
-/// `limit`, or when a look at the processes took longer than `look`. A fork in
-/// flight escapes the killpg and shows only after it.
+/// `limit`, when looks at the processes fail for `limit`, or, after the kills,
+/// when a look failed or took longer than `look`. A fork in flight escapes the
+/// killpg and shows only after it.
 pub fn kill_token_groups(token: &str, limit: Duration, look: Duration) -> Result<(), String> {
     kill_groups(|| token_processes(token), limit, look)
 }
 
 /// [`kill_token_groups`] with the look at the processes given.
 pub fn kill_groups(
-    mut processes: impl FnMut() -> Vec<(i32, i32)>,
+    mut processes: impl FnMut() -> Result<Vec<(i32, i32)>, String>,
     limit: Duration,
     look: Duration,
 ) -> Result<(), String> {
     const QUIET: Duration = Duration::from_millis(500);
     let mut deadline = None;
-    let mut slow = None;
+    let mut failing_since = None;
+    let mut bad_look = None;
     let mut quiet_since = Instant::now() - QUIET;
     loop {
         let asked = Instant::now();
-        let left = processes();
+        let seen = processes();
         let took = asked.elapsed();
+        let left = match seen {
+            Ok(left) => left,
+            Err(e) => {
+                let e = format!("a look at the processes of this case took {took:?}: {e}");
+                if failing_since.get_or_insert(asked).elapsed() >= limit {
+                    return Err(e);
+                }
+                bad_look.get_or_insert(e);
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        failing_since = None;
         if took > look {
-            slow.get_or_insert(format!(
+            bad_look.get_or_insert(format!(
                 "a look at the processes of this case took {took:?}, longer than {look:?}"
             ));
         }
         if left.is_empty() {
             if asked.duration_since(quiet_since) >= QUIET {
-                return slow.map_or(Ok(()), Err);
+                return bad_look.map_or(Ok(()), Err);
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -234,7 +280,7 @@ pub fn kill_groups(
         quiet_since = Instant::now();
         if asked >= *deadline.get_or_insert(quiet_since + limit) {
             return Err(format!(
-                "processes of this case outlive their kill: {left:?}; {slow:?}"
+                "processes of this case outlive their kill: {left:?}; {bad_look:?}"
             ));
         }
         for (_, pgid) in left {

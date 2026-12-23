@@ -49,6 +49,10 @@ filter = "binary_id(holon-integration-tests::integration) & test(/^two_instance_
 slow-timeout = { period = "60s", terminate-after = 20 }  # 20 min hard cap
 success-output = "final"  # the `[pbt-budget]` line: the case count the run drew
 
+[[profile.default.overrides]]
+filter = "binary_id(holon-net-shell::shell_restart_no_orphan)"
+success-output = "final"  # the `runs:` and `not run:` lines of the cases with a setuid leader
+
 # The typing-share floor steps its draws on the reference under two cap sets.
 # It must precede the module override below, which would match it first. The cap is twice its standalone time (scripts/check-timeout-margins.py).
 [[profile.default.overrides]]

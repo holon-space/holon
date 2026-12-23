@@ -31,6 +31,7 @@ use pid_file_support::eventually;
 use pid_file_support::flavor;
 use pid_file_support::group_runs;
 use pid_file_support::held_plan;
+use pid_file_support::leader_runs;
 use pid_file_support::read_back;
 use pid_file_support::record;
 use pid_file_support::records;
@@ -535,6 +536,10 @@ fn play(s: &Scenario) -> Vec<String> {
                 if !m.listed() || model.shared(m.attempt) {
                     continue;
                 }
+                let pgid = lab.pgid(m.attempt).expect("a settled listing named it");
+                if !group_runs(pgid) {
+                    failures.push(format!("{when}: the listed group {pgid} does not run"));
+                }
                 let held = lab.hold_runtime();
                 model.runs[i].told = true;
                 runs[i].tell();
@@ -605,6 +610,14 @@ fn play(s: &Scenario) -> Vec<String> {
         run.tell();
     }
     failures
+}
+
+/// One fixed input: a leader that runs and a look that fails.
+#[test]
+#[should_panic(expected = "ps failed")]
+fn a_failed_look_at_a_leader_is_no_dead_leader() {
+    let own = i32::try_from(std::process::id()).expect("a pid fits");
+    leader_runs(std::path::Path::new("/usr/bin/false"), own);
 }
 
 /// The scenarios the property holds for before it draws any.
