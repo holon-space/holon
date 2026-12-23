@@ -476,6 +476,7 @@ mod tests {
              tag_overlap_recency:\n    source:\n      has_tag: lesson\n"
         );
         db.execute(
+            // ALLOW(sole_block_writer): test-only substrate seeding.
             "INSERT OR REPLACE INTO block (id, content, content_type, source_language) VALUES (?, \
              ?, 'source', 'holon_advice_rule_yaml')",
             vec![turso::Value::Text(RULE.into()), turso::Value::Text(yaml)],
@@ -684,6 +685,7 @@ mod tests {
         assert!(!rule.has_changed().expect("the reconciler lives"));
 
         for sql in [
+            // ALLOW(sole_block_writer): test-only substrate seeding.
             "INSERT INTO block_raw (id) VALUES ('block:t'), ('block:l')",
             "INSERT INTO block_tags VALUES ('block:t', 'task'), ('block:t', 'x'), ('block:l', \
              'lesson'), ('block:l', 'x')",
@@ -1188,6 +1190,7 @@ mod tests {
             ids.insert("lesson".into());
             for id in ids {
                 for sql in [
+                    // ALLOW(sole_block_writer): test-only substrate seeding.
                     format!("INSERT INTO block_raw (id) VALUES ('{id}')"),
                     format!("INSERT INTO block_tags VALUES ('{id}', '{id}'), ('{id}', '%')"),
                 ] {

@@ -37,7 +37,7 @@ fallback	frontends/gpui/src/user_driver.rs	/// (with a short poll fallback for i
 fallback	frontends/gpui/src/user_driver.rs	/// Fallback (virtualized lists): if the wheel produced no visible movement
 fallback	frontends/gpui/src/user_driver.rs	/// unchanged (caller decides whether that is a fallback case or fails
 frontend-raw-sql	crates/holon-frontend/src/advice_weaver.rs	"SELECT v.anchor_id, v.lesson_id, c.content FROM {view} v LEFT JOIN advice_suppressed s \
-frontend-raw-sql	crates/holon-frontend/src/advice_weaver.rs	"SELECT v.lesson_id AS id, v.anchor_id, c.content FROM {view} v LEFT JOIN \
+frontend-raw-sql	crates/holon-frontend/src/advice_weaver.rs	"SELECT v.lesson_id AS id, v.anchor_id, c.content, v.shared_tag_count, c.updated_at FROM \
 loro_doc_escape	crates/holon-loro/src/deleted_container_purge.rs	let a_vv = a.doc().oplog_vv();
 loro_doc_escape	crates/holon-loro/src/deleted_container_purge.rs	let b_vv = b.doc().oplog_vv();
 loro_doc_escape	crates/holon-loro/src/import_atomicity_probe.rs	let raw = doc.doc();
@@ -76,7 +76,6 @@ no-underscore-params	crates/holon-markdown/src/obsidian.rs	_sanctioned_removals:
 no-underscore-params	crates/holon-markdown/src/obsidian.rs	_sibling_renders: &[(&Path, &str)],
 no-underscore-params	crates/holon-markdown/src/obsidian.rs	_source: &str,
 no-underscore-params	frontends/gpui/src/render/builders/divider.rs	pub fn render(_node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
-ok	crates/holon-frontend/src/advice_weaver.rs	let rows = query_engine
 ok	crates/holon-loro/src/multi_peer.rs	let meta = tree.get_meta(node).ok()?;
 ok	frontends/gpui/src/render/builders/render_entity.rs	any.clone()
 physical_time	crates/holon-api/src/block.rs	executed_at: crate::clock::now_millis(),
