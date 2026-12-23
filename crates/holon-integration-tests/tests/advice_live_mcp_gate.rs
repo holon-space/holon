@@ -541,3 +541,295 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
     }
     assert!(stale.is_empty(), "the shown advice stayed old after {stale:?}");
 }
+
+/// The advice rule as the test last wrote it.
+#[derive(Clone, Debug)]
+struct RuleText {
+    name: &'static str,
+    active: bool,
+    anchor_tag: &'static str,
+    k: usize,
+}
+
+const RULE_BLOCK: &str = "block:advice-rule-h::src::0";
+const RULE: RuleText = RuleText {
+    name: "pbt_lessons",
+    active: true,
+    anchor_tag: "task",
+    k: 2,
+};
+
+impl RuleText {
+    /// The boundary to SQL refuses a quote in a tag, so no view can be built.
+    fn builds(&self) -> bool {
+        !self.anchor_tag.contains('\'')
+    }
+
+    fn yaml(&self) -> String {
+        format!(
+            "name: {}\nactive: {}\nanchor:\n  has_tag: \"{}\"\ncandidates:\n  \
+             tag_overlap_recency:\n    source:\n      has_tag: lesson\nk: {}\n",
+            self.name, self.active, self.anchor_tag, self.k
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LiveStep {
+    /// The org file with the rule arrives.
+    AddRule,
+    EditRule(RuleText),
+    RemoveRule,
+    LessonText(u16),
+    DismissTopLesson,
+}
+
+/// What the user sees of the advice: the rows under each anchor, best first,
+/// the error text on the rule block, and the rule views in the store.
+#[derive(Debug, Default, PartialEq)]
+struct Seen {
+    advice: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    rule_block_error: bool,
+    rule_views: Vec<String>,
+}
+
+/// A session on the real engine with its own running weaver.
+struct LiveAdvice {
+    ref_state: ReferenceState,
+    sut: Sut,
+    watched: holon_frontend::advice_weaver::AdviceSidecar,
+    rule_block: std::sync::Arc<std::sync::Mutex<String>>,
+    rule: Option<RuleText>,
+}
+
+impl LiveAdvice {
+    fn start(with_rule: bool) -> Self {
+        holon_integration_tests::pbt::set_loro_peer_id_if_unset("1");
+        let mut seeded = (wide_e2e_ref(), Sut::init_test(&wide_e2e_ref()));
+        let rule = with_rule.then(|| E2ETransition::WriteOrgFile(advice_rule_file()));
+        for t in rule.into_iter().chain([
+            E2ETransition::WriteOrgFile(anchor_file()),
+            E2ETransition::WriteOrgFile(lessons_file()),
+            E2ETransition::SetEdgeField(set_tags("anchor-a", "task,p1,p2,p3")),
+            E2ETransition::SetEdgeField(set_tags("lesson-b", "lesson,p1,p2,p3")),
+            E2ETransition::SetEdgeField(set_tags("lesson-c", "lesson,p1,p2")),
+            E2ETransition::SetEdgeField(set_tags("lesson-d", "lesson,p1")),
+        ]) {
+            seeded = step(seeded.0, seeded.1, t);
+        }
+        let (ref_state, sut) = seeded;
+        let engine = sut.handle().engine().expect("a Turso engine").clone();
+        let watched = holon_frontend::advice_weaver::AdviceSidecar::default();
+        holon_frontend::advice_weaver::spawn_session_weaver(
+            sut.runtime().handle(),
+            engine.clone(),
+            watched.clone(),
+        );
+        let rule_block = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let painted = rule_block.clone();
+        sut.runtime().spawn(async move {
+            let mut watch = holon::api::watch_ui(engine, EntityUri::block("advice-rule-h::src::0"))
+                .await
+                .expect("the rule block is watched");
+            while let Some(event) = watch.recv().await {
+                if let holon_api::UiEvent::Structure { render_expr, .. } = event {
+                    *painted.lock().unwrap() = format!("{render_expr:?}");
+                }
+            }
+        });
+        Self {
+            ref_state,
+            sut,
+            watched,
+            rule_block,
+            rule: with_rule.then_some(RULE),
+        }
+    }
+
+    fn operation(&self, name: &str, params: &[(&str, &str)]) {
+        let engine = self.sut.handle().engine().expect("a Turso engine");
+        let params = params
+            .iter()
+            .map(|(name, value)| ((*name).into(), Value::String(value.to_string())))
+            .collect();
+        self.sut
+            .runtime()
+            .block_on(engine.execute_operation(
+                &holon_api::EntityName::new("block"),
+                name,
+                params,
+                holon_api::OpOrigin::User,
+            ))
+            .unwrap_or_else(|e| panic!("{name} is stored: {e:#}"));
+    }
+
+    fn set_content(&self, id: &str, content: &str) {
+        self.operation(
+            "set_field",
+            &[("id", id), ("field", "content"), ("value", content)],
+        );
+    }
+
+    fn apply(mut self, change: &LiveStep) -> Self {
+        match change {
+            LiveStep::AddRule => {
+                let file = E2ETransition::WriteOrgFile(advice_rule_file());
+                (self.ref_state, self.sut) = step(self.ref_state, self.sut, file);
+                self.rule = Some(RULE);
+            }
+            LiveStep::EditRule(rule) => {
+                self.set_content(RULE_BLOCK, &rule.yaml());
+                self.rule = Some(rule.clone());
+            }
+            LiveStep::RemoveRule => {
+                self.operation("delete", &[("id", RULE_BLOCK)]);
+                self.rule = None;
+            }
+            LiveStep::LessonText(n) => self.set_content("block:lesson-b", &format!("text {n}")),
+            LiveStep::DismissTopLesson => self.operation(
+                "dismiss_advice",
+                &[
+                    ("anchor_id", "block:anchor-a"),
+                    ("lesson_id", "block:lesson-b"),
+                ],
+            ),
+        }
+        self
+    }
+
+    fn rows(&self, sql: &str) -> Vec<holon_api::widget_spec::DataRow> {
+        let engine: &dyn holon_api::QueryEngine =
+            self.sut.handle().engine().expect("a Turso engine").as_ref();
+        self.sut
+            .runtime()
+            .block_on(engine.execute_query(
+                sql,
+                holon_api::QueryLanguage::HolonSql,
+                Default::default(),
+                None,
+            ))
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    }
+
+    fn seen(&self) -> Seen {
+        let text = |row: &holon_api::widget_spec::DataRow, column: &str| {
+            row[column].as_string().expect("a text column").to_string()
+        };
+        let advice = self.watched.lock().unwrap().clone();
+        let advice = advice.iter().map(|(anchor, rows)| {
+            let rows = rows.iter().map(|r| (text(r, "id"), text(r, "content")));
+            (anchor.to_string(), rows.collect())
+        });
+        Seen {
+            advice: advice.collect(),
+            rule_block_error: self.rule_block.lock().unwrap().contains("advice rule: "),
+            rule_views: self
+                .rows(
+                    "SELECT name FROM sqlite_master WHERE type = 'view' AND name LIKE \
+                     'advice_rule_%' ORDER BY name",
+                )
+                .iter()
+                .map(|r| text(r, "name"))
+                .collect(),
+        }
+    }
+
+    /// The advice from a plain query over the tags, without the rule's view.
+    fn demanded(&self) -> Seen {
+        let live = self.rule.as_ref().filter(|r| r.active && r.builds());
+        let mut advice = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
+        if let Some(rule) = live {
+            let rows = self.rows(&format!(
+                "SELECT a.block_id AS anchor_id, l.block_id AS lesson_id, b.content, COUNT(*) AS \
+                 shared, b.updated_at FROM block_tags a JOIN block_tags l ON l.tag = a.tag AND \
+                 l.block_id <> a.block_id JOIN block_tags at ON at.block_id = a.block_id AND \
+                 at.tag = '{}' JOIN block_tags lt ON lt.block_id = l.block_id AND lt.tag = \
+                 'lesson' JOIN block_raw b ON b.id = l.block_id LEFT JOIN advice_suppressed s ON \
+                 s.anchor_id = a.block_id AND s.lesson_id = l.block_id WHERE s.lesson_id IS NULL \
+                 GROUP BY a.block_id, l.block_id, b.content, b.updated_at ORDER BY shared DESC, \
+                 b.updated_at DESC, l.block_id",
+                rule.anchor_tag
+            ));
+            for row in rows {
+                let text = |column: &str| row[column].as_string().expect("text").to_string();
+                let best = advice.entry(text("anchor_id")).or_default();
+                if best.len() < rule.k {
+                    best.push((text("lesson_id"), text("content")));
+                }
+            }
+        }
+        Seen {
+            advice,
+            rule_block_error: self.rule.as_ref().is_some_and(|r| r.active && !r.builds()),
+            rule_views: live
+                .map(|r| format!("advice_rule_{}", r.name))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Waits until the user sees what the store demands.
+    fn judge(&self) -> Result<(), String> {
+        self.sut.settle_projections();
+        // ALLOW(physical_time): the weaver runs on the real runtime
+        let start = std::time::Instant::now();
+        loop {
+            let (seen, demanded) = (self.seen(), self.demanded());
+            if seen == demanded {
+                return Ok(());
+            }
+            if start.elapsed().as_secs() >= 3 {
+                return Err(format!(
+                    "seen {seen:?}\n    demanded {demanded:?}\n    rule block {}",
+                    self.rule_block.lock().unwrap()
+                ));
+            }
+            // ALLOW(physical_time): the weaver runs on the real runtime
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// Assures that the user sees the advice of the current rule through every
+/// state of the rule, and an error on the rule block exactly while its view
+/// cannot be built.
+#[test]
+fn the_running_weaver_follows_every_state_of_the_rule() {
+    let edit = |change: fn(&mut RuleText)| {
+        let mut rule = RULE;
+        change(&mut rule);
+        LiveStep::EditRule(rule)
+    };
+    let cases = [
+        ("added", false, LiveStep::AddRule),
+        ("edited", true, edit(|r| r.anchor_tag = "p3")),
+        ("shorter list", true, edit(|r| r.k = 1)),
+        ("switched off", true, edit(|r| r.active = false)),
+        ("renamed", true, edit(|r| r.name = "renamed")),
+        ("removed", true, LiveStep::RemoveRule),
+        ("build fails", true, edit(|r| r.anchor_tag = "a'b")),
+    ];
+    let mut red = Vec::new();
+    for (name, with_rule, change) in cases {
+        let mut live = LiveAdvice::start(with_rule);
+        if let Err(wrong) = live.judge() {
+            eprintln!("RED {name}, start:\n    {wrong}");
+            red.push(format!("{name}, start"));
+        }
+        let mut steps = vec![change, LiveStep::LessonText(1), LiveStep::DismissTopLesson];
+        if !matches!(steps[0], LiveStep::AddRule | LiveStep::RemoveRule) {
+            steps.extend([edit(|_| ()), LiveStep::LessonText(2)]);
+        }
+        for (n, step) in steps.iter().enumerate() {
+            live = live.apply(step);
+            match live.judge() {
+                Ok(()) => eprintln!("GREEN {name}, step {n} {step:?}"),
+                Err(wrong) => {
+                    eprintln!("RED {name}, step {n} {step:?}:\n    {wrong}");
+                    red.push(format!("{name}, step {n}"));
+                }
+            }
+        }
+    }
+    assert!(red.is_empty(), "red: {red:#?}");
+}
