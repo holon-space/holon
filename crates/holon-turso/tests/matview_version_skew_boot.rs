@@ -15,17 +15,28 @@
 
 use std::sync::Arc;
 
+use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
 use tokio::sync::broadcast;
+
+use crate::actor_end::ActorEnd;
+use crate::actor_end::Hold;
 
 /// Writes a database in the OLD schema shape: `block_raw` still has `depth`,
 /// and the stored `block` matview selects it. Then drops the column, which is
 /// what the newer binary's schema module does — leaving the persisted view
 /// definition behind, exactly as the production database carries it.
 async fn write_old_shape_db(path: &std::path::Path) {
-    let db = TursoBackend::open_database(path).expect("open for seeding");
+    let (backend, handle) = seed_old_shape_db(path).await;
     // Not leaked: the file is edited on disk afterwards, so every connection to
     // it must be gone or the surviving one writes its own schema back out.
+    handle.shutdown().await.expect("shutdown seeding actor");
+    drop(handle);
+    drop(backend);
+}
+
+async fn seed_old_shape_db(path: &std::path::Path) -> (TursoBackend, DbHandle) {
+    let db = TursoBackend::open_database(path).expect("open for seeding");
     let (backend, handle) = TursoBackend::new(db, broadcast::channel(64).0).expect("backend");
 
     handle
@@ -56,10 +67,7 @@ async fn write_old_shape_db(path: &std::path::Path) {
         .execute_ddl("CREATE MATERIALIZED VIEW watch_view_896c82d172bdae55 AS SELECT * FROM block")
         .await
         .expect("create watch_view");
-
-    handle.shutdown().await.expect("shutdown seeding actor");
-    drop(handle);
-    drop(backend);
+    (backend, handle)
 }
 
 /// Applies the version skew at rest, which is the only way to reach the state
@@ -129,13 +137,37 @@ async fn a_database_with_a_view_this_binary_cannot_load_keeps_its_rows_and_drops
 
     write_old_shape_db(&path).await;
     rename_base_column_at_rest(&path);
-    let on_disk = std::fs::read(&path).expect("read skewed file");
+    the_skewed_file_opens_without_its_views(&path).await;
+}
+
+/// The same with the slowest close there is: the actor stands at the end of its
+/// loop. The file is free when `shutdown` answers, or the second open gets the
+/// database that is still open, with its views.
+#[test]
+fn shutdown_answers_only_when_the_file_is_free_for_a_second_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("skew.db");
+    let hold = Hold::default();
+    ActorEnd::Holds(hold.clone()).runtime().block_on(async {
+        let (backend, handle) = seed_old_shape_db(&path).await;
+        let (answer, _held) = hold.around(handle.shutdown()).await;
+        answer.expect("shutdown seeding actor");
+        drop(handle);
+        drop(backend);
+
+        rename_base_column_at_rest(&path);
+        the_skewed_file_opens_without_its_views(&path).await;
+    });
+}
+
+async fn the_skewed_file_opens_without_its_views(path: &std::path::Path) {
+    let on_disk = std::fs::read(path).expect("read skewed file");
     assert!(
         on_disk.windows(b"b.depth".len()).any(|w| w == b"b.depth"),
         "the stale `block` definition must be in the file before the open"
     );
 
-    let db = TursoBackend::open_database(&path)
+    let db = TursoBackend::open_database(path)
         .unwrap_or_else(|e| panic!("opening a database with an unusable view must not fail: {e}"));
     let (backend, handle) = TursoBackend::new(db, broadcast::channel(64).0).expect("backend");
     let rows = handle

@@ -1291,7 +1291,8 @@ impl DbHandle {
         })
     }
 
-    /// Graceful shutdown
+    /// Stops the actor. When this answers, the actor holds the database no
+    /// longer: with the [`TursoBackend`] dropped too, the file is free.
     pub async fn shutdown(&self) -> Result<()> {
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
@@ -3005,6 +3006,7 @@ impl TursoBackend {
         // the engine already reports. Every later DDL keeps it current.
         Self::resync_whole_catalog(&conn, &state.schema_catalog).await;
 
+        let mut shutdown = None;
         while let Some(envelope) = rx.recv().await {
             let stats_meta = actor_stats.as_ref().map(|_| {
                 let (variant, sql) = crate::turso_actor_stats::cmd_fingerprint(&envelope.cmd);
@@ -3019,7 +3021,7 @@ impl TursoBackend {
             // (e.g., from tracing-subscriber span lifecycle bugs or a poisoned
             // watch) from killing the actor.
             let watch = &watch;
-            let should_break: std::result::Result<bool, Box<dyn std::any::Any + Send>> =
+            let processed: std::result::Result<_, Box<dyn std::any::Any + Send>> =
                 AssertUnwindSafe(async {
                     let _watching = watch.watching(&envelope);
                     Self::process_actor_command(
@@ -3038,9 +3040,12 @@ impl TursoBackend {
                 stats.record_command(variant, sql_key, t0.elapsed());
             }
 
-            match should_break {
-                Ok(true) => break,
-                Ok(false) => {}
+            match processed {
+                Ok(Some(response)) => {
+                    shutdown = Some(response);
+                    break;
+                }
+                Ok(None) => {}
                 Err(panic_info) => {
                     tracing::error!(
                         "[TursoBackend::Actor] Caught panic during command processing: {}. Actor \
@@ -3067,17 +3072,23 @@ impl TursoBackend {
         }
 
         tracing::info!("[TursoBackend::Actor] Actor loop ended");
+        // The engine hands an open of the same file the database that a
+        // connection still holds.
+        drop((conn, core_conn));
+        if let Some(response) = shutdown {
+            let _ = response.send(());
+        }
     }
 
-    /// Process a single actor command. Returns true if the actor should shut
-    /// down.
+    /// Process a single actor command. A shutdown returns its answer channel:
+    /// the actor ends, and answers when its connections are closed.
     async fn process_actor_command(
         cmd: DbCommand,
         conn: &turso::Connection,
         core_conn: &Arc<turso_core::Connection>,
         state: &mut ActorState,
         cdc_broadcast: &broadcast::Sender<BatchWithMetadata<RowChange>>,
-    ) -> bool {
+    ) -> Option<oneshot::Sender<()>> {
         match cmd {
             DbCommand::Query {
                 sql,
@@ -3385,11 +3396,10 @@ impl TursoBackend {
             DbCommand::Shutdown { response } => {
                 state.phase = DatabasePhase::ShuttingDown;
                 tracing::info!("[TursoBackend::Actor] Shutting down");
-                let _ = response.send(());
-                return true;
+                return Some(response);
             }
         }
-        false
+        None
     }
 
     /// Handle a query command

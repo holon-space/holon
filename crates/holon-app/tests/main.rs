@@ -62,6 +62,7 @@ mod runtime_type_survives_restart;
 mod search_deep_script_query_does_not_overflow;
 mod search_union_all_latency;
 mod seed_copy_on_write;
+mod session_close_frees_the_store;
 mod session_shutdown_orphan_teeth;
 mod session_shutdown_stops_watchers;
 mod settings_ics_calendar_url_credential;
@@ -84,6 +85,9 @@ mod undo_precondition_id_scheme;
 mod vault_file_delete_after_ingest;
 mod vault_home_type_profile;
 mod vault_lock;
+
+#[path = "../../holon-turso/tests/actor_end.rs"]
+mod actor_end;
 
 mod session_shutdown {
     pub mod harness;

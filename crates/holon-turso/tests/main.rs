@@ -1,3 +1,5 @@
+mod actor_end;
+mod actor_shutdown;
 mod agg_subquery_matview_spike;
 mod antijoin_pbt;
 mod automations_journal_cdc;
