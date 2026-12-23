@@ -109,6 +109,11 @@ pub async fn reconcile_named_view(
                     "[reconcile_named_view] View '{}' unchanged, skipping",
                     view_name
                 );
+                // No CREATE tells the database of this name, and a watch on
+                // the view would wait for it.
+                db_handle
+                    .mark_available(vec![Resource::schema(view_name)])
+                    .await?;
                 return Ok(false);
             }
             tracing::info!(
@@ -124,10 +129,7 @@ pub async fn reconcile_named_view(
         // dependents first; their owning schema modules run AFTER this one
         // (that is the dependency direction) and recreate them fresh, and
         // dynamic watch views are recreated on watch registration.
-        drop_dependent_views(db_handle, view_name).await?;
-        db_handle
-            .execute_ddl(&format!("DROP VIEW IF EXISTS {}", view_name))
-            .await?;
+        drop_named_view(db_handle, view_name).await?;
     }
 
     // Idempotent-or-recovering create. The `sqlite_master` probe above only
@@ -165,10 +167,7 @@ pub async fn reconcile_named_view(
                  left by a prior crash ({e}); dropping the derived matview + orphaned DBSP state \
                  and recreating (base tables are untouched — no data loss)"
             );
-            drop_dependent_views(db_handle, view_name).await?;
-            db_handle
-                .execute_ddl(&format!("DROP VIEW IF EXISTS {}", view_name))
-                .await?;
+            drop_named_view(db_handle, view_name).await?;
             db_handle
                 .execute_ddl(&format!("DROP TABLE IF EXISTS {}", view_name))
                 .await?;
@@ -422,6 +421,17 @@ pub(crate) async fn drop_dependent_views(db_handle: &DbHandle, view_name: &str) 
             .await?;
         cleanup_orphaned_dbsp_state(db_handle, name).await?;
     }
+    Ok(())
+}
+
+/// Drop `view_name` and every view that stands on it. The database refuses to
+/// drop a view with dependents, so hold [`MatviewManager::ddl_mutex`] when a
+/// watch may be opened on it at the same time.
+pub async fn drop_named_view(db_handle: &DbHandle, view_name: &str) -> Result<()> {
+    drop_dependent_views(db_handle, view_name).await?;
+    db_handle
+        .execute_ddl(&format!("DROP VIEW IF EXISTS {view_name}"))
+        .await?;
     Ok(())
 }
 
@@ -820,6 +830,12 @@ impl MatviewManager {
         }
     }
 
+    /// Excludes every CREATE of a watch view on this database, except one that
+    /// waits for a name that does not exist yet.
+    pub fn ddl_mutex(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.ddl_mutex.clone()
+    }
+
     /// This database's CDC delivery: the emitted seq, what every router has
     /// routed, and what each reporting subscription was sent and applied.
     pub fn delivery_ledger(&self) -> DeliveryLedger {
@@ -1126,6 +1142,7 @@ impl MatviewManager {
     /// Every view is attempted; the Err names each one that failed and why,
     /// and each one that was rebuilt.
     pub async fn rebuild_watch_views(&self) -> Result<RebuiltViews> {
+        let _ddl_guard = self.ddl_mutex.lock().await;
         let names: Vec<String> = self
             .db_handle
             .query(
@@ -1237,7 +1254,7 @@ impl MatviewManager {
             view_name
         );
 
-        let _ddl_guard = self.ddl_mutex.lock().await;
+        let ddl_guard = self.ddl_mutex.lock().await;
         tracing::debug!(
             "[MatviewManager] Acquired DDL mutex for view: {}",
             view_name
@@ -1310,19 +1327,35 @@ impl MatviewManager {
         );
 
         let created_at = self.db_handle.drop_log_len();
-        self.db_handle
-            .execute_ddl_with_deps(&create_view_sql, provides, requires, priority::DDL_MATVIEW)
-            .await
-            // Chained, not spelled into the message: the render path downcasts
-            // to `StorageError::MissingDependencies` to name the integration
-            // that owns the missing tables. Every consumer of this Err formats
-            // it with `{:#}`, so the cause is still recorded.
-            .map_err(|e| {
-                anyhow::Error::new(e).context(format!(
-                    "Failed to create materialized view {view_name}: {}",
-                    crate::turso::redact_sql_for_logs(&create_view_sql)
-                ))
-            })?;
+        let mut create = std::pin::pin!(self.db_handle.execute_ddl_with_deps(
+            &create_view_sql,
+            provides,
+            requires,
+            priority::DDL_MATVIEW,
+        ));
+        // The database answers in order: when it answers the second request
+        // first, the CREATE waits there for a missing name, and whoever builds
+        // that name may need the mutex.
+        let answer = tokio::select! {
+            biased;
+            answer = &mut create => Some(answer),
+            _ = self.db_handle.get_phase() => None,
+        };
+        drop(ddl_guard);
+        match answer {
+            Some(answer) => answer,
+            None => create.await,
+        }
+        // Chained, not spelled into the message: the render path downcasts
+        // to `StorageError::MissingDependencies` to name the integration
+        // that owns the missing tables. Every consumer of this Err formats
+        // it with `{:#}`, so the cause is still recorded.
+        .map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "Failed to create materialized view {view_name}: {}",
+                crate::turso::redact_sql_for_logs(&create_view_sql)
+            ))
+        })?;
 
         self.ddl_creates.fetch_add(1, Ordering::Relaxed);
         if !self.mark_view_known(&view_name, sql, created_at).await {
@@ -1397,6 +1430,7 @@ impl MatviewManager {
             view_name, sql_for_view
         );
 
+        let _ddl_guard = self.ddl_mutex.lock().await;
         // A preload failure is disclosed, not fatal: `watch_query` creates the
         // view lazily later, so the app degrades to a cold first render rather
         // than failing to boot.

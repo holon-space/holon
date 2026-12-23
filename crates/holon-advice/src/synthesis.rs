@@ -8,6 +8,7 @@
 //! advice_suppressed … IS NULL`) is implied by every rule and never
 //! configurable (ADR 0021).
 
+use holon_turso::matview_manager::drop_named_view;
 use holon_turso::matview_manager::reconcile_named_view;
 use holon_turso::turso::DbHandle;
 use thiserror::Error;
@@ -130,12 +131,16 @@ pub async fn reconcile_advice_rule(
 ) -> anyhow::Result<ReconcileOutcome> {
     let view_name = rule.name.matview_name();
     if !rule.active {
-        db_handle
-            .execute_ddl(&format!("DROP VIEW IF EXISTS {view_name}"))
-            .await?;
+        drop_named_view(db_handle, &view_name).await?;
         return Ok(ReconcileOutcome::TornDown);
     }
-    let synth = synthesize_matview(rule)?;
+    let synth = match synthesize_matview(rule) {
+        Ok(synth) => synth,
+        Err(e) => {
+            drop_named_view(db_handle, &view_name).await?;
+            return Err(e.into());
+        }
+    };
     let created = reconcile_named_view(db_handle, &synth.view_name, &synth.select_sql).await?;
     Ok(if created {
         ReconcileOutcome::Created
