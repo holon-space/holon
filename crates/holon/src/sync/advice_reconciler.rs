@@ -24,8 +24,10 @@
 //! channel.
 
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use holon_advice::AdviceReconcilerState;
 use holon_advice::AdviceRule;
 use holon_advice::AdviceRuleParseError;
@@ -88,9 +90,7 @@ fn change_to_event(change: Change<StorageEntity>) -> Option<RuleEvent> {
 }
 
 /// The one writer of all that others see of the rules: the state of the
-/// active rule and the status on each rule block. Dropped before
-/// [`Self::stop`], it leaves an error on every rule block, and the closed
-/// channel tells the weaver.
+/// active rule and the status on each rule block.
 struct RuleBoard {
     state: watch::Sender<AdviceRuleState>,
     status: AdviceRuleStatusHandle,
@@ -135,23 +135,6 @@ impl RuleBoard {
 
     fn stop(&self) {
         self.state.send_replace(AdviceRuleState::Stopped);
-    }
-}
-
-impl Drop for RuleBoard {
-    fn drop(&mut self) {
-        if *self.state.borrow() == AdviceRuleState::Stopped {
-            return;
-        }
-        for block_id in self.offers.keys() {
-            self.status.set(
-                block_id,
-                AdviceRuleStatus::DdlError(
-                    "the advice reconciler ended; advice does not update until the next start"
-                        .into(),
-                ),
-            );
-        }
     }
 }
 
@@ -220,7 +203,9 @@ async fn apply_reconcile_plan(db_handle: &DbHandle, board: &mut RuleBoard, plan:
     }
 }
 
-/// Applies the initial rules, then each event, one at a time.
+/// Applies the rules. When that ends before the session does, every rule block
+/// gets an error, also one that comes later, and the closed channel tells the
+/// weaver.
 async fn reconcile_rules(
     initial: Vec<RuleEvent>,
     events: mpsc::Receiver<RuleEvent>,
@@ -230,12 +215,59 @@ async fn reconcile_rules(
     cancelled: impl Future<Output = ()>,
     parse: impl Fn(&str) -> Result<AdviceRule, AdviceRuleParseError>,
 ) {
+    let mut events = ReceiverStream::new(events);
+    let applied = apply_rules(
+        initial,
+        &mut events,
+        &mut board,
+        &db_handle,
+        &ddl_mutex,
+        cancelled,
+        parse,
+    );
+    let ended = AssertUnwindSafe(applied).catch_unwind().await;
+    let RuleBoard {
+        state,
+        status,
+        offers,
+    } = board;
+    if *state.borrow() == AdviceRuleState::Stopped {
+        return;
+    }
+    drop(state);
+    let error = AdviceRuleStatus::DdlError(
+        "the advice reconciler ended; advice does not update until the next start".into(),
+    );
+    for block_id in offers.into_keys() {
+        status.set(block_id, error.clone());
+    }
+    while let Some(event) = events.next().await {
+        match event {
+            RuleEvent::Upserted { block_id, .. } => status.set(block_id, error.clone()),
+            RuleEvent::Deleted { block_id } => status.clear(&block_id),
+        }
+    }
+    if let Err(panic) = ended {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Applies the initial rules, then each event, one at a time.
+async fn apply_rules(
+    initial: Vec<RuleEvent>,
+    events: &mut ReceiverStream<RuleEvent>,
+    board: &mut RuleBoard,
+    db_handle: &DbHandle,
+    ddl_mutex: &Mutex<()>,
+    cancelled: impl Future<Output = ()>,
+    parse: impl Fn(&str) -> Result<AdviceRule, AdviceRuleParseError>,
+) {
     let mut state = AdviceReconcilerState::new();
     for event in &initial {
         board.offers.insert(event.block_id().to_string(), None);
     }
     let mut initial_left = initial.len();
-    let mut events = tokio_stream::iter(initial).chain(ReceiverStream::new(events));
+    let mut events = tokio_stream::iter(initial).chain(events);
     tokio::pin!(cancelled);
     loop {
         if initial_left == 0 {
@@ -259,7 +291,7 @@ async fn reconcile_rules(
         let plan = state.plan(event, &parse);
         board.begin(&plan);
         let _no_new_watch = ddl_mutex.lock().await;
-        apply_reconcile_plan(&db_handle, &mut board, plan).await;
+        apply_reconcile_plan(db_handle, board, plan).await;
     }
 }
 
@@ -531,6 +563,7 @@ mod tests {
                     content: "panic".into(),
                 };
                 events.send(event).await.expect("the reconciler lives");
+                drop(events);
             }
             End::Shutdown => session.shutdown.shutdown(LIMIT).await.expect("stop"),
         }
@@ -554,6 +587,50 @@ mod tests {
         the_end_of_the_reconciler_is_visible(End::Panic).await;
     }
 
+    /// One rule waits in the channel when the reconciler dies, the other two
+    /// events come after its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rule_that_the_dead_reconciler_never_saw_gets_an_error() {
+        let folder = tempfile::tempdir().expect("temp folder");
+        let session = Session::boot(&folder.path().join("advice.db")).await;
+        let (events, mut rule, task) = reconciler_by_hand(&session, Vec::new());
+        let mutex = session.views.ddl_mutex();
+        let held = mutex.lock().await;
+        let dies = RuleEvent::Upserted {
+            block_id: "block:dies".into(),
+            content: "panic".into(),
+        };
+        for event in [
+            rule_named(RULE, "lessons", "task"),
+            dies,
+            rule_named("block:waits", "waits", "task"),
+        ] {
+            events.send(event).await.expect("the reconciler lives");
+        }
+        drop(held);
+        tokio::time::timeout(LIMIT, async { while rule.changed().await.is_ok() {} })
+            .await
+            .expect("the channel closes in time");
+
+        let late = rule_named("block:late", "late", "task");
+        let removed = RuleEvent::Deleted {
+            block_id: RULE.into(),
+        };
+        for event in [late, removed] {
+            events.send(event).await.expect("a late rule is still read");
+        }
+        drop(events);
+        let joined = tokio::time::timeout(LIMIT, task).await.expect("it ends");
+        assert!(joined.is_err(), "the panic goes on");
+        for block_id in ["block:dies", "block:waits", "block:late"] {
+            assert!(session.status.error(block_id).is_some(), "{block_id}");
+        }
+        assert!(
+            session.status.get(RULE).is_none(),
+            "a removed block has a status"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reconciler_that_is_stopped_leaves_no_error() {
         the_end_of_the_reconciler_is_visible(End::Shutdown).await;
@@ -568,7 +645,8 @@ mod tests {
             content: "panic".into(),
         };
         let second = rule_named("block:second", "second", "task");
-        let (_events, _rule, task) = reconciler_by_hand(&session, vec![first, second]);
+        let (events, _rule, task) = reconciler_by_hand(&session, vec![first, second]);
+        drop(events);
         let joined = tokio::time::timeout(LIMIT, task).await.expect("it ends");
         assert!(joined.is_err());
         for block_id in [RULE, "block:second"] {
