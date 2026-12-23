@@ -18,13 +18,17 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
 use chrono::DateTime;
+use chrono::NaiveDate;
+use chrono::TimeZone;
 use chrono::Utc;
 use holon::petri::Engine;
 use holon::petri::Executor;
 use holon::petri::PrototypeValue;
+use holon::petri::RankResult;
 use holon::petri::SelfDescriptor;
 use holon::petri::TaskMarking;
 use holon::petri::TaskNet;
+use holon::petri::block_to_prototype_props;
 use holon::petri::default_prototype_props;
 use holon::petri::materialize_at;
 use holon::petri::rank_tasks;
@@ -44,7 +48,23 @@ use proptest::test_runner::TestRunner;
 use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 
-const DONE_KEYWORDS: &[&str] = &["DONE", "CANCELLED", "CLOSED"];
+/// A keyword and the category that is stored beside it when the document
+/// declares the keyword itself.
+type StoredState = (&'static str, Option<&'static str>);
+
+const TODO: StoredState = ("TODO", None);
+const DONE: StoredState = ("DONE", None);
+const TASK_STATES: [StoredState; 9] = [
+    TODO,
+    DONE,
+    ("CANCELLED", None),
+    ("DOING", None),
+    ("NOW", None),
+    ("STARTED", None),
+    ("NEXT", None),
+    ("NOW", Some("done")),
+    ("STARTED", Some("active")),
+];
 
 // ---------------------------------------------------------------------------
 // Reference state (minimal — just tracks blocks, no PN duplication)
@@ -61,7 +81,7 @@ struct RefBlock {
     executor: Executor,
     is_question: bool,
     wiki_links: Vec<Link>,
-    task_state: String,
+    task_state: StoredState,
     priority: Option<Priority>,
     deadline: Option<String>,
     duration_minutes: Option<i64>,
@@ -71,7 +91,18 @@ struct RefBlock {
 
 impl RefBlock {
     fn is_completed(&self) -> bool {
-        DONE_KEYWORDS.contains(&self.task_state.as_str())
+        match self.task_state {
+            (_, Some(category)) => category == "done",
+            (keyword, None) => ["DONE", "CANCELLED"].contains(&keyword),
+        }
+    }
+
+    fn is_in_progress(&self) -> bool {
+        ["DOING", "NOW"].contains(&self.task_state.0) && !self.is_completed()
+    }
+
+    fn priority_rank(&self) -> f64 {
+        self.priority.map_or(0.0, |p| p.rank().into())
     }
 
     /// The targets of the links, each once, in the order of the text.
@@ -130,9 +161,79 @@ struct RefSelfBlock {
     mental_slots_capacity: i64,
 }
 
+/// A number of minutes in a prototype block.
+#[derive(Clone, Copy, Debug)]
+enum Minutes {
+    Literal(f64),
+    Computed { base: f64, by_priority: f64 },
+}
+
+impl Minutes {
+    fn stored(self) -> HValue {
+        match self {
+            Minutes::Literal(minutes) => HValue::Float(minutes),
+            Minutes::Computed { base, by_priority } => {
+                HValue::String(format!("={base:?} + {by_priority:?} * priority"))
+            }
+        }
+    }
+
+    fn of(self, block: &RefBlock) -> f64 {
+        match self {
+            Minutes::Literal(minutes) => minutes,
+            Minutes::Computed { base, by_priority } => base + by_priority * block.priority_rank(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RefPrototypeBlock {
-    properties: BTreeMap<String, PrototypeValue>,
+    default_duration: Minutes,
+    delegate_duration: Option<Minutes>,
+    deadline_buffer_days: f64,
+    deadline_penalty: f64,
+}
+
+/// What holds without a prototype block: written out so that a changed default
+/// in the product disagrees with it.
+const BUILT_IN_PROTOTYPE: RefPrototypeBlock = RefPrototypeBlock {
+    default_duration: Minutes::Literal(60.0),
+    delegate_duration: None,
+    deadline_buffer_days: 3.0,
+    deadline_penalty: 200.0,
+};
+const DELEGATE_MINUTES: f64 = 5.0;
+
+impl RefPrototypeBlock {
+    fn block(&self) -> Block {
+        let mut block = Block::new_text(
+            EntityUri::block("__prototype__"),
+            EntityUri::block("__meta__"),
+            "Task Prototype",
+        );
+        block.set_property("prototype_for", HValue::String("task".to_string()));
+        block.set_property("default_duration_minutes", self.default_duration.stored());
+        if let Some(minutes) = self.delegate_duration {
+            block.set_property("delegate_duration_minutes", minutes.stored());
+        }
+        block.set_property(
+            "deadline_buffer_days",
+            HValue::Float(self.deadline_buffer_days),
+        );
+        block.set_property("deadline_penalty", HValue::Float(self.deadline_penalty));
+        block
+    }
+
+    fn own_minutes(&self, block: &RefBlock) -> f64 {
+        block
+            .duration_minutes
+            .map_or_else(|| self.default_duration.of(block), |m| m as f64)
+    }
+
+    fn delegate_minutes(&self, block: &RefBlock) -> f64 {
+        self.delegate_duration
+            .map_or(DELEGATE_MINUTES, |minutes| minutes.of(block))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +242,23 @@ struct PetriRefState {
     self_block: Option<RefSelfBlock>,
     prototype_block: Option<RefPrototypeBlock>,
     counter: usize,
+    /// How many done tasks `check_ignored_input_keeps_the_ranking` adds.
+    done_in_front: usize,
+}
+
+/// The clock of each net, so that the drawn deadlines are past, today, near
+/// and far on every day the test runs.
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 3, 12, 12, 0, 0).unwrap()
+}
+
+thread_local! {
+    /// Parsed once for a thread: each drawn operation needs it several times.
+    static BUILT_IN_PROPS: (rhai::Engine, BTreeMap<String, PrototypeValue>) = {
+        let engine = rhai::Engine::new();
+        let props = default_prototype_props(&engine);
+        (engine, props)
+    };
 }
 
 impl PetriRefState {
@@ -162,7 +280,7 @@ impl PetriRefState {
                 executor: Executor::SelfExec,
                 is_question: false,
                 wiki_links: vec![],
-                task_state: "TODO".to_string(),
+                task_state: TODO,
                 priority: None,
                 deadline: None,
                 duration_minutes: Some(60),
@@ -181,7 +299,7 @@ impl PetriRefState {
                 executor: Executor::SelfExec,
                 is_question: false,
                 wiki_links: vec![],
-                task_state: "TODO".to_string(),
+                task_state: TODO,
                 priority: Some(Priority::A),
                 deadline: None,
                 duration_minutes: Some(60),
@@ -194,6 +312,7 @@ impl PetriRefState {
             self_block: None,
             prototype_block: None,
             counter: 2,
+            done_in_front: 3,
         }
     }
 
@@ -242,15 +361,55 @@ impl PetriRefState {
             .collect()
     }
 
+    fn prototype(&self) -> &RefPrototypeBlock {
+        self.prototype_block.as_ref().unwrap_or(&BUILT_IN_PROTOTYPE)
+    }
+
     fn effective_prototype_props(&self) -> BTreeMap<String, PrototypeValue> {
-        let engine = rhai::Engine::new();
-        let mut props = default_prototype_props(&engine);
-        if let Some(ref pb) = self.prototype_block {
-            for (k, v) in &pb.properties {
-                props.insert(k.clone(), v.clone());
+        BUILT_IN_PROPS.with(|(engine, built_in)| {
+            let mut props = built_in.clone();
+            if let Some(prototype) = &self.prototype_block {
+                props.extend(
+                    block_to_prototype_props(engine, &prototype.block())
+                        .expect("each drawn prototype is valid"),
+                );
             }
-        }
-        props
+            props
+        })
+    }
+
+    /// What it is worth to complete `block` on the day of `now()`, in plain
+    /// arithmetic.
+    fn worth(&self, block: &RefBlock) -> f64 {
+        let priority = match block.priority.map(|p| p.rank()) {
+            Some(1) => 100.0,
+            Some(2) => 40.0,
+            Some(3) => 15.0,
+            _ => 1.0,
+        };
+        let RefPrototypeBlock {
+            deadline_buffer_days: buffer,
+            deadline_penalty: penalty,
+            ..
+        } = *self.prototype();
+        let urgency = block.deadline.as_ref().map_or(0.0, |deadline| {
+            let date = NaiveDate::parse_from_str(&deadline[1..11], "%Y-%m-%d").unwrap();
+            let days = (date - now().date_naive()).num_days() as f64;
+            penalty * (1.0 - days / buffer).clamp(0.0, 1.0)
+        });
+        let open: Vec<&RefBlock> = self.blocks.values().filter(|b| !b.is_completed()).collect();
+        let index_in_list = open
+            .iter()
+            .filter(|b| b.parent_id == block.parent_id && b.position < block.position)
+            .count();
+        priority * (1.0 + urgency) + 0.001 * (open.len() - index_in_list) as f64
+    }
+
+    fn block_of(&self, sut_block_id: &str) -> &RefBlock {
+        self.blocks
+            .values()
+            .find(|b| sut_id(&b.id) == sut_block_id)
+            .unwrap()
     }
 
     fn effective_self(&self) -> SelfDescriptor {
@@ -267,25 +426,19 @@ impl PetriRefState {
 // Generators — shared building blocks
 // ---------------------------------------------------------------------------
 
-const TASK_STATES: &[&str] = &["TODO", "DOING", "DONE", "CANCELLED"];
 const PRIORITIES: &[Priority] = &[Priority::C, Priority::B, Priority::A];
 const DEADLINES: &[&str] = &[
     "<2026-02-01 Sun>",
     "<2026-02-20 Fri>",
+    "<2026-03-12 Thu>",
     "<2026-03-15 Sun>",
     "<2026-04-01 Wed>",
     "<2026-06-15 Mon>",
     "<2026-12-31 Thu>",
 ];
 
-fn gen_task_state() -> BoxedStrategy<String> {
-    prop::sample::select(
-        TASK_STATES
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>(),
-    )
-    .boxed()
+fn gen_task_state() -> BoxedStrategy<StoredState> {
+    prop::sample::select(TASK_STATES.to_vec()).boxed()
 }
 
 fn gen_priority() -> BoxedStrategy<Option<Priority>> {
@@ -413,18 +566,31 @@ impl PetriRefState {
     }
 
     fn gen_set_prototype() -> BoxedStrategy<PetriTransition> {
+        let minutes = |literal: Vec<f64>| {
+            prop_oneof![
+                prop::sample::select(literal).prop_map(Minutes::Literal),
+                (1u32..200, 0u32..20).prop_map(|(base, by_priority)| Minutes::Computed {
+                    base: base.into(),
+                    by_priority: by_priority.into(),
+                }),
+            ]
+        };
         (
-            prop::sample::select(vec![30.0, 60.0, 90.0, 120.0]),
-            prop::option::of(prop::sample::select(vec![1.0, 2.0, 15.0])),
+            minutes(vec![30.0, 60.0, 90.0, 120.0]),
+            prop::option::of(minutes(vec![1.0, 2.0, 15.0])),
             prop::sample::select(vec![1.0, 3.0, 5.0, 7.0]),
             prop::sample::select(vec![50.0, 100.0, 200.0, 500.0]),
         )
-            .prop_map(|(dur, delegate, buf, pen)| PetriTransition::SetPrototype {
-                default_duration_minutes: dur,
-                delegate_duration_minutes: delegate,
-                deadline_buffer_days: buf,
-                deadline_penalty: pen,
-            })
+            .prop_map(
+                |(default_duration, delegate_duration, deadline_buffer_days, deadline_penalty)| {
+                    PetriTransition::SetPrototype(RefPrototypeBlock {
+                        default_duration,
+                        delegate_duration,
+                        deadline_buffer_days,
+                        deadline_penalty,
+                    })
+                },
+            )
             .boxed()
     }
 
@@ -432,24 +598,16 @@ impl PetriRefState {
         if self.blocks.is_empty() {
             return None;
         }
-        let blocks = PetriSUT::rebuild_blocks(self);
-        let prototype_props = self.effective_prototype_props();
-        let self_desc = self.effective_self();
-        let (net, marking) = materialize_at(&blocks, &self_desc, &prototype_props, Utc::now())
-            .expect("materialize_at");
-        let engine = Engine::new();
-        let enabled = engine
+        let (net, marking) = materialize_state(self);
+        let enabled = Engine::new()
             .enabled(&net, &marking)
             .expect("petri nets use only exact-match preconds; enablement cannot fail");
-        let ranked = engine
-            .rank(&net, &marking, &enabled)
-            .expect("petri net ranking should not fail for materialized nets");
-        let ranked_ids: Vec<String> = ranked
-            .iter()
-            .map(|r| r.binding.transition_id.clone())
+        let enabled_ids: Vec<String> = enabled
+            .into_iter()
+            .map(|binding| binding.transition_id)
             .filter(|id| !id.ends_with("_delegate"))
             .collect();
-        let id_strat = gen_id_from(&ranked_ids)?;
+        let id_strat = gen_id_from(&enabled_ids)?;
         Some(
             id_strat
                 .prop_map(|id| PetriTransition::FireTransition { transition_id: id })
@@ -474,7 +632,7 @@ enum PetriTransition {
         executor: Executor,
         is_question: bool,
         wiki_links: Vec<Link>,
-        task_state: String,
+        task_state: StoredState,
         priority: Option<Priority>,
         deadline: Option<String>,
         duration: Option<i64>,
@@ -484,7 +642,7 @@ enum PetriTransition {
         id: String,
         new_priority: Option<Priority>,
         new_deadline: Option<String>,
-        new_state: Option<String>,
+        new_state: Option<StoredState>,
     },
     DeleteBlock {
         id: String,
@@ -492,14 +650,9 @@ enum PetriTransition {
     SetSelfBlock {
         mental_slots_capacity: i64,
     },
-    SetPrototype {
-        default_duration_minutes: f64,
-        delegate_duration_minutes: Option<f64>,
-        deadline_buffer_days: f64,
-        deadline_penalty: f64,
-    },
+    SetPrototype(RefPrototypeBlock),
     /// Fire a specific PN transition by ID and verify invariants.
-    /// The ID is chosen by the generator from the ranked enabled set.
+    /// The ID is chosen by the generator from the enabled set.
     FireTransition {
         transition_id: String,
     },
@@ -514,7 +667,12 @@ impl ReferenceStateMachine for PetriRefState {
     type Transition = PetriTransition;
 
     fn init_state() -> BoxedStrategy<Self::State> {
-        Just(PetriRefState::with_canaries()).boxed()
+        (0usize..40)
+            .prop_map(|done_in_front| PetriRefState {
+                done_in_front,
+                ..PetriRefState::with_canaries()
+            })
+            .boxed()
     }
 
     fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
@@ -560,7 +718,7 @@ impl ReferenceStateMachine for PetriRefState {
                         executor: executor.clone(),
                         is_question: *is_question,
                         wiki_links: wiki_links.clone(),
-                        task_state: task_state.clone(),
+                        task_state: *task_state,
                         priority: *priority,
                         deadline: deadline.clone(),
                         duration_minutes: *duration,
@@ -584,7 +742,7 @@ impl ReferenceStateMachine for PetriRefState {
                         block.deadline = Some(d.clone());
                     }
                     if let Some(s) = new_state {
-                        block.task_state = s.clone();
+                        block.task_state = *s;
                     }
                 }
             }
@@ -598,32 +756,8 @@ impl ReferenceStateMachine for PetriRefState {
                     mental_slots_capacity: *mental_slots_capacity,
                 });
             }
-            PetriTransition::SetPrototype {
-                default_duration_minutes,
-                delegate_duration_minutes,
-                deadline_buffer_days,
-                deadline_penalty,
-            } => {
-                let mut props = BTreeMap::new();
-                props.insert(
-                    "default_duration_minutes".to_string(),
-                    PrototypeValue::Literal(*default_duration_minutes),
-                );
-                if let Some(minutes) = delegate_duration_minutes {
-                    props.insert(
-                        "delegate_duration_minutes".to_string(),
-                        PrototypeValue::Literal(*minutes),
-                    );
-                }
-                props.insert(
-                    "deadline_buffer_days".to_string(),
-                    PrototypeValue::Literal(*deadline_buffer_days),
-                );
-                props.insert(
-                    "deadline_penalty".to_string(),
-                    PrototypeValue::Literal(*deadline_penalty),
-                );
-                state.prototype_block = Some(RefPrototypeBlock { properties: props });
+            PetriTransition::SetPrototype(prototype) => {
+                state.prototype_block = Some(prototype.clone());
             }
             PetriTransition::FireTransition { .. } => {}
         }
@@ -640,7 +774,7 @@ impl ReferenceStateMachine for PetriRefState {
                 state.blocks.contains_key(id) && !id.starts_with("canary_")
             }
             PetriTransition::SetSelfBlock { .. } => true,
-            PetriTransition::SetPrototype { .. } => true,
+            PetriTransition::SetPrototype(_) => true,
             PetriTransition::FireTransition { .. } => !state.blocks.is_empty(),
         }
     }
@@ -824,7 +958,6 @@ fn check_all_invariants(
     net: &TaskNet,
     marking: &TaskMarking,
     self_desc: &SelfDescriptor,
-    prototype_props: &BTreeMap<String, PrototypeValue>,
 ) {
     check_self_token(ref_state, marking, self_desc);
     check_no_duplicate_token_ids(marking);
@@ -833,7 +966,7 @@ fn check_all_invariants(
     check_active_task_transition_bijection(ref_state, net);
     check_completed_tasks(ref_state, net, marking);
     check_transition_labels_clean(ref_state, net);
-    check_transition_durations(ref_state, net, prototype_props);
+    check_transition_durations(ref_state, net);
     check_dependency_arcs(ref_state, net);
     check_wiki_links(ref_state, net, marking);
     check_binds_are_unique(net);
@@ -883,19 +1016,14 @@ fn is_delegated(block: &RefBlock) -> bool {
 /// `rank_tasks` gives the delegation step of each open delegated task and each
 /// own task that waits for no open task, once each and nothing else. After the
 /// delegation steps the delegated tasks that wait for no open task can fire
-/// too.
+/// too, and each task is worth what `worth` computes.
 fn check_ready_tasks_are_ranked(
     ref_state: &PetriRefState,
-    blocks: &[Block],
+    result: &RankResult,
     net: &TaskNet,
     marking: &TaskMarking,
 ) {
-    let mut ranked: Vec<String> = rank_tasks(blocks)
-        .expect("the text of a task cannot make the ranking fail")
-        .ranked
-        .into_iter()
-        .map(|task| task.block_id)
-        .collect();
+    let mut ranked: Vec<String> = result.ranked.iter().map(|t| t.block_id.clone()).collect();
     ranked.sort();
     let delegated = ref_state.delegated_blocks();
     let ready = ref_state.ready_blocks();
@@ -918,12 +1046,9 @@ fn check_ready_tasks_are_ranked(
             .fire(net, &mut answered, binding, 0)
             .expect("a delegation step fires");
     }
-    let enabled = engine.enabled(net, &answered).expect("exact preconds");
-    let mut tasks: Vec<String> = enabled
-        .iter()
-        .map(|b| b.transition_id.clone())
-        .filter(|id| !id.ends_with("_delegate"))
-        .collect();
+    let mut enabled = engine.enabled(net, &answered).expect("exact preconds");
+    enabled.retain(|b| !b.transition_id.ends_with("_delegate"));
+    let mut tasks: Vec<String> = enabled.iter().map(|b| b.transition_id.clone()).collect();
     tasks.sort();
     let mut demanded: Vec<String> = ready.iter().map(|b| sut_id(&b.id)).collect();
     demanded.sort();
@@ -931,19 +1056,32 @@ fn check_ready_tasks_are_ranked(
         tasks, demanded,
         "tasks that can fire after the delegation steps (left), ready tasks (right)"
     );
-    for binding in enabled
-        .iter()
-        .filter(|b| !b.transition_id.ends_with("_delegate"))
+    for step in engine
+        .rank(net, &answered, &enabled)
+        .expect("each ready task fires")
     {
-        engine
-            .fire(net, &mut answered.clone(), binding, 1)
-            .unwrap_or_else(|e| panic!("firing {}: {e}", binding.transition_id));
+        check_worth(
+            ref_state,
+            ref_state.block_of(&step.binding.transition_id),
+            step.delta_obj,
+        );
     }
 }
 
-/// A link is only text for the ranking: the vault without links has the same
-/// order and the same scores.
-fn check_links_do_not_change_the_ranking(
+/// The objective writes a weight with 6 decimals.
+fn check_worth(ref_state: &PetriRefState, block: &RefBlock, delta_obj: f64) {
+    let worth = ref_state.worth(block);
+    assert!(
+        (delta_obj - worth).abs() < 1e-6,
+        "completing {} is worth {worth}, the ranking says {delta_obj}",
+        block.id
+    );
+    assert!(delta_obj > 0.0, "completing {} costs {delta_obj}", block.id);
+}
+
+/// The vault without links, with its self and prototype blocks first and done
+/// tasks in front of each list, has the same order and the same scores.
+fn check_ignored_input_keeps_the_ranking(
     ref_state: &PetriRefState,
     net: &TaskNet,
     marking: &TaskMarking,
@@ -968,20 +1106,38 @@ fn check_links_do_not_change_the_ranking(
     for block in plain.blocks.values_mut() {
         *block = block.without_links();
     }
-    let (plain_net, plain_marking) = materialize_state(&plain, marking.clock());
+    let mut blocks = PetriSUT::rebuild_blocks(&plain);
+    blocks.sort_by_key(|b| b.properties.contains_key("task_state"));
+    let lists: BTreeSet<&str> = plain.blocks.values().map(|b| &*b.parent_id).collect();
+    let done = lists.iter().cycle().take(plain.done_in_front).enumerate();
+    let done: Vec<Block> = done
+        .map(|(i, list)| {
+            let id = EntityUri::from_raw(&format!("front-{i}"));
+            let mut block = Block::new_text(id, EntityUri::from_raw(list), "Old chore");
+            block.set_property("task_state", HValue::String("DONE".to_string()));
+            block
+        })
+        .collect();
+    blocks.splice(0..0, done);
+    let (plain_net, plain_marking) = materialize_blocks(ref_state, &blocks);
     assert_eq!(
         scores(net, marking),
         scores(&plain_net, &plain_marking),
-        "ranking with links (left) and without (right)"
+        "ranking (left), ranking without links and behind {} done tasks (right)",
+        plain.done_in_front
     );
 }
 
-fn materialize_state(ref_state: &PetriRefState, now: DateTime<Utc>) -> (TaskNet, TaskMarking) {
+fn materialize_state(ref_state: &PetriRefState) -> (TaskNet, TaskMarking) {
+    materialize_blocks(ref_state, &PetriSUT::rebuild_blocks(ref_state))
+}
+
+fn materialize_blocks(ref_state: &PetriRefState, blocks: &[Block]) -> (TaskNet, TaskMarking) {
     materialize_at(
-        &PetriSUT::rebuild_blocks(ref_state),
+        blocks,
         &ref_state.effective_self(),
         &ref_state.effective_prototype_props(),
-        now,
+        now(),
     )
     .expect("materialize_at")
 }
@@ -989,17 +1145,13 @@ fn materialize_state(ref_state: &PetriRefState, now: DateTime<Utc>) -> (TaskNet,
 /// What holds for every vault. The behaviour comes before the structure of the
 /// net, so that a failure names what the user sees.
 fn check_vault(ref_state: &PetriRefState) -> (TaskNet, TaskMarking) {
-    let (net, marking) = materialize_state(ref_state, Utc::now());
-    let blocks = PetriSUT::rebuild_blocks(ref_state);
-    check_ready_tasks_are_ranked(ref_state, &blocks, &net, &marking);
-    check_links_do_not_change_the_ranking(ref_state, &net, &marking);
-    check_all_invariants(
-        ref_state,
-        &net,
-        &marking,
-        &ref_state.effective_self(),
-        &ref_state.effective_prototype_props(),
-    );
+    let result = rank_tasks(&PetriSUT::rebuild_blocks(ref_state))
+        .expect("the text of a task cannot make the ranking fail");
+    check_rank_tasks_e2e(ref_state, &result);
+    let (net, marking) = materialize_state(ref_state);
+    check_ready_tasks_are_ranked(ref_state, &result, &net, &marking);
+    check_ignored_input_keeps_the_ranking(ref_state, &net, &marking);
+    check_all_invariants(ref_state, &net, &marking, &ref_state.effective_self());
     (net, marking)
 }
 
@@ -1151,25 +1303,13 @@ fn check_transition_labels_clean(ref_state: &PetriRefState, net: &TaskNet) {
     }
 }
 
-fn check_transition_durations(
-    ref_state: &PetriRefState,
-    net: &TaskNet,
-    prototype_props: &BTreeMap<String, PrototypeValue>,
-) {
-    let default_duration = prototype_props
-        .get("default_duration_minutes")
-        .and_then(|v| v.as_literal())
-        .unwrap_or(60.0);
-
+fn check_transition_durations(ref_state: &PetriRefState, net: &TaskNet) {
     for block in ref_state.blocks.values() {
         if block.is_completed() {
             continue;
         }
         let transition = net.transition(&sut_id(&block.id)).unwrap();
-        let expected = block
-            .duration_minutes
-            .map(|m| m as f64)
-            .unwrap_or(default_duration);
+        let expected = ref_state.prototype().own_minutes(block);
         assert!(
             f64::from(transition.duration_minutes()) == expected,
             "Task {} duration: got {}, expected {}",
@@ -1265,17 +1405,7 @@ fn check_binds_are_unique(net: &TaskNet) {
     }
 }
 
-/// The duration of a delegation step when the prototype names none: written out
-/// so that a changed default in the product disagrees with it.
-const DELEGATE_MINUTES: f64 = 5.0;
-
 fn check_delegation(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMarking) {
-    let delegate_minutes = ref_state
-        .prototype_block
-        .as_ref()
-        .and_then(|block| block.properties.get("delegate_duration_minutes"))
-        .map_or(DELEGATE_MINUTES, |v| v.as_literal().unwrap());
-
     for block in ref_state.blocks.values() {
         if block.is_completed() {
             continue;
@@ -1300,7 +1430,7 @@ fn check_delegation(ref_state: &PetriRefState, net: &TaskNet, marking: &TaskMark
             });
             assert_eq!(
                 f64::from(delegate.duration_minutes()),
-                delegate_minutes,
+                ref_state.prototype().delegate_minutes(block),
                 "duration of the delegate transition {delegate_id}"
             );
 
@@ -1376,8 +1506,7 @@ fn check_net_constraints(net: &TaskNet) {
 // ---------------------------------------------------------------------------
 
 /// Fire the specified transition and verify the resulting marking.
-/// The transition_id is chosen by the PBT generator from the ranked enabled
-/// set.
+/// The transition_id is chosen by the PBT generator from the enabled set.
 fn check_fire_invariants(
     ref_state: &PetriRefState,
     net: &TaskNet,
@@ -1535,20 +1664,12 @@ fn check_objective_references_all_tasks(ref_state: &PetriRefState, net: &TaskNet
     }
 }
 
-/// Exercise rank_tasks() end-to-end: builds blocks, calls rank_tasks, checks
-/// result.
-fn check_rank_tasks_e2e(ref_state: &PetriRefState, blocks: &[Block]) {
-    let result = rank_tasks(blocks).expect("rank_tasks should succeed for generated blocks");
-
-    // mental_slots.occupied == count of DOING blocks
-    let doing_count = ref_state
-        .blocks
-        .values()
-        .filter(|b| b.task_state == "DOING")
-        .count();
+fn check_rank_tasks_e2e(ref_state: &PetriRefState, result: &RankResult) {
+    let in_progress = ref_state.blocks.values().filter(|b| b.is_in_progress());
     assert_eq!(
-        result.mental_slots.occupied, doing_count,
-        "mental_slots.occupied must match DOING task count"
+        result.mental_slots.occupied,
+        in_progress.count(),
+        "occupied mental slots (left), tasks in progress (right)"
     );
 
     // mental_slots.capacity matches self descriptor
@@ -1578,6 +1699,17 @@ fn check_rank_tasks_e2e(ref_state: &PetriRefState, blocks: &[Block]) {
             rt.label,
             rt.duration_minutes
         );
+        let block = ref_state.block_of(&rt.block_id);
+        let minutes = if is_delegated(block) {
+            ref_state.prototype().delegate_minutes(block)
+        } else {
+            ref_state.prototype().own_minutes(block)
+        };
+        assert_eq!(rt.duration_minutes, minutes, "minutes of '{}'", rt.label);
+        // `rank_tasks` takes the day of the machine, `worth` that of `now()`.
+        if block.deadline.is_none() && !is_delegated(block) {
+            check_worth(ref_state, block, rt.delta_obj);
+        }
     }
 
     // Ranked tasks sorted by delta_per_minute descending
@@ -1645,7 +1777,11 @@ impl PetriSUT {
                     EntityUri::from_raw(&rb.parent_id),
                     &rb.content,
                 );
-                block.set_property("task_state", HValue::String(rb.task_state.clone()));
+                let (keyword, category) = rb.task_state;
+                block.set_property("task_state", HValue::String(keyword.to_string()));
+                if let Some(category) = category {
+                    block.set_property("task_state_category", HValue::String(category.to_string()));
+                }
                 if let Some(p) = rb.priority {
                     block.set_property("priority", HValue::Integer(p.rank() as i64));
                 }
@@ -1677,36 +1813,7 @@ impl PetriSUT {
             result.push(self_block);
         }
 
-        // Add prototype block if present
-        if let Some(ref pb) = ref_state.prototype_block {
-            let mut proto_block = Block::new_text(
-                EntityUri::block("__prototype__"),
-                EntityUri::block("__meta__"),
-                "Task Prototype",
-            );
-            proto_block.set_property("prototype_for", HValue::String("task".to_string()));
-            for (k, v) in &pb.properties {
-                match v {
-                    PrototypeValue::Literal(f) => {
-                        proto_block.set_property(k, HValue::Float(*f));
-                    }
-                    PrototypeValue::Computed(comp) => {
-                        // The generator only inserts Literals into the
-                        // prototype block today; a Script round-trips via its
-                        // Rhai source. A typed computed has no source string —
-                        // unreachable here.
-                        let src = match comp {
-                            Computation::Script(e) => e.source.clone(),
-                            other => panic!(
-                                "prototype block has no typed computeds to serialize: {other:?}"
-                            ),
-                        };
-                        proto_block.set_property(k, HValue::String(format!("={src}")));
-                    }
-                }
-            }
-            result.push(proto_block);
-        }
+        result.extend(ref_state.prototype_block.as_ref().map(|p| p.block()));
 
         result
     }
@@ -1737,7 +1844,6 @@ impl StateMachineTest for PetriSUT {
             check_fire_invariants(ref_state, &net, &marking, transition_id);
             check_ranking_reflects_priority(ref_state, &net, &marking);
             check_objective_references_all_tasks(ref_state, &net);
-            check_rank_tasks_e2e(ref_state, &state.blocks);
             check_canary_ordering(&net, &marking);
         }
 
@@ -1765,7 +1871,7 @@ fn open_task(id: &str, executor: Executor, is_question: bool, links: &[Link]) ->
         executor,
         is_question,
         wiki_links: links.to_vec(),
-        task_state: "TODO".to_string(),
+        task_state: TODO,
         priority: None,
         deadline: None,
         duration_minutes: None,
@@ -1793,7 +1899,14 @@ fn after(ids: &[&str], task: RefBlock) -> RefBlock {
 
 fn done(task: RefBlock) -> RefBlock {
     RefBlock {
-        task_state: "DONE".to_string(),
+        task_state: DONE,
+        ..task
+    }
+}
+
+fn under(parent: &str, task: RefBlock) -> RefBlock {
+    RefBlock {
+        parent_id: parent.to_string(),
         ..task
     }
 }
@@ -1886,7 +1999,51 @@ fn fixed_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
             vec![own_task("a", &[]), after(&["a", "a"], own_task("b", &[]))],
             vec!["a"],
         ),
+        fixed(
+            "1500 done tasks before an open task",
+            (0..1500)
+                .map(|i| done(own_task(&format!("old_{i}"), &[])))
+                .chain([own_task("a", &[])])
+                .collect(),
+            vec!["a"],
+        ),
+        fixed(
+            "a done task between two open tasks",
+            vec![
+                own_task("a", &[]),
+                done(own_task("b", &[])),
+                own_task("c", &[]),
+            ],
+            vec!["a", "c"],
+        ),
+        fixed(
+            "two parents",
+            vec![
+                under("parent_0", own_task("a", &[])),
+                under("parent_1", own_task("b", &[])),
+            ],
+            vec!["a", "b"],
+        ),
     ];
+    for task_state in TASK_STATES {
+        let task = RefBlock {
+            task_state,
+            ..own_task("a", &[])
+        };
+        let ranked = if task.is_completed() {
+            vec![]
+        } else {
+            vec!["a"]
+        };
+        vaults.push((format!("state {task_state:?}"), vec![task], ranked));
+    }
+    for deadline in DEADLINES {
+        let task = RefBlock {
+            deadline: Some(deadline.to_string()),
+            ..own_task("a", &[])
+        };
+        vaults.push((format!("deadline {deadline}"), vec![task], vec!["a"]));
+    }
     for kind in LINK_KINDS {
         let link = link(&link_target(kind, 0, "a"));
         let person = "M".to_string();
@@ -1905,7 +2062,7 @@ fn fixed_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
     vaults
 }
 
-fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
+fn vault_of(tasks: &[RefBlock]) -> PetriRefState {
     let mut state = PetriRefState::with_canaries();
     for task in tasks {
         let position = state.counter;
@@ -1918,7 +2075,11 @@ fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
         );
         state.counter += 1;
     }
-    let (net, marking) = check_vault(&state);
+    state
+}
+
+fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
+    let (net, marking) = check_vault(&vault_of(tasks));
     let enabled = Engine::new().enabled(&net, &marking).unwrap();
     let blocks: BTreeSet<&str> = enabled
         .iter()
@@ -1933,17 +2094,34 @@ fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
     assert_eq!(blocks, demanded.iter().map(String::as_str).collect());
 }
 
-/// The kinds of input that a drawn block brings into a case.
+/// The kinds of input that an operation brings into a case.
 fn drawn_kinds(operation: &PetriTransition) -> Vec<&'static str> {
+    if let PetriTransition::SetPrototype(prototype) = operation {
+        let mut kinds = vec![];
+        if let Minutes::Computed { by_priority, .. } = prototype.default_duration {
+            kinds.push(COMPUTED_DEFAULT);
+            if by_priority > 0.0 {
+                kinds.push(DEFAULT_BY_PRIORITY);
+            }
+        }
+        if let Some(Minutes::Computed { .. }) = prototype.delegate_duration {
+            kinds.push(COMPUTED_DELEGATE);
+        }
+        return kinds;
+    }
     let PetriTransition::CreateBlock {
         wiki_links,
         depends_on,
+        task_state,
         ..
     } = operation
     else {
         return vec![];
     };
     let mut kinds: Vec<&str> = wiki_links.iter().map(|l| l.kind).collect();
+    if *task_state == ("NOW", None) {
+        kinds.push(NOW_TASK);
+    }
     if let [first, second] = wiki_links.as_slice() {
         if first.target == second.target && !first.target.is_empty() {
             kinds.push(SAME_LINK);
@@ -1965,6 +2143,10 @@ const SAME_LINK: &str = "one link twice";
 const TWO_SPELLINGS: &str = "two spellings of a link";
 const SAME_DEPENDENCY: &str = "one dependency twice";
 const TWO_DEPENDENCIES: &str = "two dependencies";
+const COMPUTED_DEFAULT: &str = "computed default duration";
+const DEFAULT_BY_PRIORITY: &str = "default duration by priority";
+const COMPUTED_DELEGATE: &str = "computed delegate duration";
+const NOW_TASK: &str = "NOW task";
 
 #[test]
 fn each_fixed_vault_ranks_its_ready_tasks() {
@@ -1981,6 +2163,111 @@ fn each_fixed_vault_ranks_its_ready_tasks() {
         "fixed cases that fail:\n{}",
         failed.join("\n")
     );
+}
+
+#[test]
+fn an_empty_vault_has_an_empty_ranking() {
+    let result = rank_tasks(&[]).unwrap();
+    assert!(result.ranked.is_empty());
+    assert_eq!(result.mental_slots.occupied, 0);
+}
+
+/// Each form of the two durations with each form of task: a list, because the
+/// drawn vaults seldom join a given pair.
+#[test]
+fn each_fixed_prototype_gives_its_durations() {
+    let computed = |base, by_priority| Minutes::Computed { base, by_priority };
+    let forms = [
+        Minutes::Literal(30.0),
+        computed(90.0, 0.0),
+        computed(20.0, 10.0),
+    ];
+    let priority = |priority, task| RefBlock {
+        priority: Some(priority),
+        ..task
+    };
+    let mut state = vault_of(&[
+        own_task("no_duration", &[]),
+        RefBlock {
+            duration_minutes: Some(15),
+            ..own_task("own_duration", &[])
+        },
+        priority(Priority::B, own_task("with_priority", &[])),
+        priority(Priority::C, delegated_task("delegated", "Kat", &[])),
+    ]);
+    let mut failed = vec![];
+    for default_duration in forms {
+        for delegate_duration in forms.map(Some).into_iter().chain([None]) {
+            let case = format!("default {default_duration:?}, delegate {delegate_duration:?}");
+            println!("case: {case}");
+            state.prototype_block = Some(RefPrototypeBlock {
+                default_duration,
+                delegate_duration,
+                ..BUILT_IN_PROTOTYPE
+            });
+            if catch_unwind(AssertUnwindSafe(|| check_vault(&state))).is_err() {
+                failed.push(case);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed cases:\n{}", failed.join("\n"));
+}
+
+/// The whole matrix instead of drawn cases: the formula in the typed subset or
+/// in Rhai, with or without the check, and which tasks have a deadline.
+#[test]
+fn a_formula_without_a_check_needs_a_deadline_on_each_task() {
+    let formulas = [
+        ("=1.0 / days_to_deadline", false, false),
+        (
+            "=if has_deadline == 1.0 { 1.0 / days_to_deadline } else { 0.0 }",
+            false,
+            true,
+        ),
+        ("=let days = days_to_deadline; 1.0 / days", true, false),
+        (
+            "=if has_deadline == 1.0 { let days = days_to_deadline; 1.0 / days } else { 0.0 }",
+            true,
+            true,
+        ),
+    ];
+    let mut failed = vec![];
+    for (formula, in_rhai, checked) in formulas {
+        let parsed = PrototypeValue::parse(&rhai::Engine::new(), formula).unwrap();
+        let is_script = matches!(parsed, PrototypeValue::Computed(Computation::Script(_)));
+        assert_eq!(is_script, in_rhai, "{formula}");
+        for with_deadline in [
+            vec![],
+            vec!["canary_aaa"],
+            vec!["canary_zzz"],
+            vec!["canary_aaa", "canary_zzz"],
+        ] {
+            println!("case: {formula}, deadline on {with_deadline:?}");
+            let mut state = PetriRefState::with_canaries();
+            for id in &with_deadline {
+                state.blocks.get_mut(*id).unwrap().deadline = Some("<2020-01-01 Wed>".to_string());
+            }
+            let mut prototype = BUILT_IN_PROTOTYPE.block();
+            prototype.set_property("urgency_weight", HValue::String(formula.to_string()));
+            let mut blocks = PetriSUT::rebuild_blocks(&state);
+            blocks.push(prototype);
+            let refusal = rank_tasks(&blocks).err().map(|e| e.to_string());
+            println!("refusal: {refusal:?}");
+            let as_demanded = match &refusal {
+                None => checked || with_deadline.len() == 2,
+                Some(text) => {
+                    let cause = text.split("expr:").next().unwrap();
+                    !checked && with_deadline.len() < 2 && cause.contains("days_to_deadline")
+                }
+            };
+            if !as_demanded {
+                failed.push(format!(
+                    "{formula}, deadline on {with_deadline:?}: {refusal:?}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed cases:\n{}", failed.join("\n"));
 }
 
 #[test]
@@ -2019,6 +2306,8 @@ fn check_half_of_the_drawn_vaults() {
     let demanded: BTreeSet<&str> = LINK_KINDS
         .into_iter()
         .chain([SAME_LINK, TWO_SPELLINGS, SAME_DEPENDENCY, TWO_DEPENDENCIES])
+        .chain([COMPUTED_DEFAULT, DEFAULT_BY_PRIORITY])
+        .chain([COMPUTED_DELEGATE, NOW_TASK])
         .collect();
     assert_eq!(
         drawn.keys().copied().collect::<BTreeSet<_>>(),
@@ -2030,8 +2319,9 @@ fn check_half_of_the_drawn_vaults() {
 /// `rank_tasks` over one delegated and one own task takes a stored duration
 /// exactly when it is a whole number of minutes, from one minute up to ten
 /// years. `duration` is a property of the own task, the other names are
-/// properties of the prototype. A refusal names the block and the property.
-fn check_stored_duration(name: &str, stored: &HValue) {
+/// properties of the prototype. A refusal names the property and the block: the
+/// holder of a number, the task that a formula was computed for.
+fn check_stored_duration(name: &str, stored: &HValue, minutes: f64) {
     println!("case: {name} = {stored:?}");
     let mut state = PetriRefState::with_canaries();
     for block in state.blocks.values_mut() {
@@ -2042,9 +2332,7 @@ fn check_stored_duration(name: &str, stored: &HValue) {
         person: "Ada".to_string(),
     };
     task.content = "@[[Ada]]: write the report".to_string();
-    state.prototype_block = Some(RefPrototypeBlock {
-        properties: BTreeMap::new(),
-    });
+    state.prototype_block = Some(BUILT_IN_PROTOTYPE);
 
     let mut blocks = PetriSUT::rebuild_blocks(&state);
     let holder = blocks
@@ -2055,14 +2343,14 @@ fn check_stored_duration(name: &str, stored: &HValue) {
         })
         .unwrap();
     holder.set_property(name, stored.clone());
-    let holder_id = holder.id.to_string();
-    let outcome = rank_tasks(&blocks);
-    let expected = match (name, stored) {
-        (_, HValue::Float(m)) => ((1.0..=5_256_000.0).contains(m) && m.trunc() == *m).then_some(*m),
-        ("default_duration_minutes", HValue::String(_)) => Some(60.0),
-        _ => None,
+    let computed = matches!(stored, HValue::String(_));
+    let named_id = if computed {
+        sut_id("canary_aaa")
+    } else {
+        holder.id.to_string()
     };
-    if let Some(minutes) = expected {
+    let outcome = rank_tasks(&blocks);
+    if (1.0..=5_256_000.0).contains(&minutes) && minutes.trunc() == minutes {
         let ranked = outcome.expect("whole minutes are accepted").ranked;
         let of_delegation = name == "delegate_duration_minutes";
         let step = |delegation: bool| {
@@ -2079,10 +2367,21 @@ fn check_stored_duration(name: &str, stored: &HValue) {
         let Err(err) = outcome else {
             panic!("{name} = {stored:?} was accepted")
         };
+        let err = err.to_string();
         println!("refused: {err}");
         assert!(err.contains(name), "names no property: {err}");
-        assert!(err.contains(&holder_id), "does not name {holder_id}: {err}");
+        assert!(err.contains(&named_id), "does not name {named_id}: {err}");
+        if computed {
+            let value = format!(" {minutes} ");
+            assert!(err.contains(&value), "does not name{value}: {err}");
+        }
     }
+}
+
+/// A formula with the value `minutes`.
+fn formula_of(minutes: f64) -> HValue {
+    let (plus, minus) = (minutes.max(0.0), (-minutes).max(0.0));
+    HValue::String(format!("={plus:?} - {minus:?}"))
 }
 
 #[test]
@@ -2092,33 +2391,40 @@ fn stored_durations_are_whole_minutes_in_range() {
         "default_duration_minutes",
         "delegate_duration_minutes",
     ];
-    let mut fixed: Vec<(&str, HValue)> = names
+    let mut fixed: Vec<(&str, HValue, f64)> = names
         .iter()
         .flat_map(|name| {
             [0.5, 22.5, -10.0, 0.0, 1.0, 5_256_000.0, 5_256_001.0]
-                .map(|m| (*name, HValue::Float(m)))
+                .map(|m| (*name, HValue::Float(m), m))
         })
         .collect();
     for name in &names[1..] {
-        fixed.push((name, HValue::String("=2.0 + 3.0".to_string())));
+        fixed.push((name, HValue::String("=30 * 3".to_string()), 90.0));
+        for m in [2.5, -5.0, 0.0, 1.0, 5_256_000.0, 5_256_001.0, 1e15] {
+            fixed.push((name, formula_of(m), m));
+        }
     }
-    fixed.retain(|(name, stored)| {
-        std::panic::catch_unwind(|| check_stored_duration(name, stored)).is_err()
+    fixed.retain(|(name, stored, minutes)| {
+        std::panic::catch_unwind(|| check_stored_duration(name, stored, *minutes)).is_err()
     });
     assert!(fixed.is_empty(), "fixed cases that fail: {fixed:?}");
     let number = prop_oneof![
         (1u32..=5_256_000).prop_map(f64::from),
         (-20i32..=20).prop_map(|quarters| f64::from(quarters) / 4.0),
         proptest::num::f64::NORMAL,
-    ]
-    .prop_map(HValue::Float);
-    let computed = (1u32..=500).prop_map(|m| HValue::String(format!("={m}.0 * 1.0")));
+    ];
+    let computed = prop_oneof![
+        (1u32..=5_256_000).prop_map(f64::from),
+        (-20i32..=20).prop_map(|quarters| f64::from(quarters) / 4.0),
+    ];
     let case = prop_oneof![
-        3 => (prop::sample::select(names.to_vec()), number),
-        1 => (prop::sample::select(names[1..].to_vec()), computed),
+        3 => (prop::sample::select(names.to_vec()), number)
+            .prop_map(|(name, m)| (name, HValue::Float(m), m)),
+        1 => (prop::sample::select(names[1..].to_vec()), computed)
+            .prop_map(|(name, m)| (name, formula_of(m), m)),
     ];
     proptest!(
         ProptestConfig { failure_persistence: None, ..ProptestConfig::default() },
-        |((name, stored) in case)| check_stored_duration(name, &stored)
+        |((name, stored, minutes) in case)| check_stored_duration(name, &stored, minutes)
     );
 }

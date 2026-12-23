@@ -1879,7 +1879,7 @@ mod tests {
         b.set_property("duration", holon_api::Value::Integer(200_000_000_000_000));
         let err = rank_tasks(&[b]).expect_err("overflowing duration must be an Err, not a panic");
         assert!(
-            err.contains("out of range"),
+            err.to_string().contains("out of range"),
             "error must name the range violation, got: {err}"
         );
     }
@@ -1905,7 +1905,7 @@ mod tests {
         let err =
             rank_tasks(&[b, proto]).expect_err("unbounded Rhai loop must abort with Err, not hang");
         assert!(
-            err.to_lowercase().contains("operations"),
+            err.to_string().to_lowercase().contains("operations"),
             "error must name the operations limit, got: {err}"
         );
     }
