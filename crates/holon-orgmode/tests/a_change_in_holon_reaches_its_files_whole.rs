@@ -76,6 +76,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::writeback_compare_and_rename::World;
 
+mod pages_between_lines;
+
 /// One sibling group: its parent and its lines from first to last. A page
 /// below another page is a file of its own, so it is no line.
 type Group = (EntityUri, Vec<EntityUri>);
@@ -230,6 +232,8 @@ struct FedStore {
     reads: Arc<Mutex<Vec<(Instant, EntityUri)>>>,
     /// Each sibling read of the controller: its time and parent.
     sibling_reads: Arc<Mutex<Vec<(Instant, EntityUri)>>>,
+    /// Each `place` and `update` of the controller, in order, with its block.
+    order_calls: Arc<Mutex<Vec<(&'static str, EntityUri)>>>,
     /// Each Holon change since the last settle.
     changed_at: Arc<Mutex<Vec<HolonChanged>>>,
     /// Each block an ingest deleted, and the time of its last delete.
@@ -384,6 +388,7 @@ impl FedStore {
             moved_after_read: Arc::default(),
             reads: Arc::default(),
             sibling_reads: Arc::default(),
+            order_calls: Arc::default(),
             changed_at: Arc::default(),
             deleted_at: Arc::default(),
             gone_at: Arc::default(),
@@ -946,6 +951,8 @@ impl BlockOrdering for FedStore {
         parent: &EntityUri,
         after: Option<&EntityUri>,
     ) -> OrderingResult<()> {
+        let call = ("place", id.clone());
+        self.order_calls.lock().unwrap().push(call);
         let lost = self.lost_at_place.lock().unwrap().take();
         if let Some(lost) = lost {
             self.change(&lost, |blocks| blocks.retain(|b| b.id != lost));
@@ -1031,6 +1038,8 @@ impl BlockOrdering for FedStore {
         };
         let parent = uri("parent_id");
         let after = uri(holon_api::POSITION_AFTER_BLOCK_ID_PARAM);
+        let call = ("update", id.clone());
+        self.order_calls.lock().unwrap().push(call);
         let page_at_root = |p: &EntityUri| {
             *p == EntityUri::no_parent() && self.world.block(&id).is_some_and(|b| b.is_page())
         };
@@ -1551,6 +1560,7 @@ struct WatchedWrites {
     save_before_write: std::sync::atomic::AtomicBool,
     /// When the armed save landed before a write that then wrote nothing.
     save_kept_at: Mutex<Option<Instant>>,
+    stopped_writes: Mutex<Option<StoppedWrites>>,
     /// The user renames the file of the armed save right after
     /// Holon reads it back; the watcher reports the rename, not the save.
     rename_after_read_back: Mutex<Option<(PathBuf, PathBuf, Arc<NamedSaves>)>>,
@@ -1577,6 +1587,14 @@ struct WatchedWrites {
     read_back: Mutex<HashMap<PathBuf, u64>>,
     /// Every text of each org file, in the order the calls ended.
     texts: Mutex<HashMap<PathBuf, Vec<FileText>>>,
+}
+
+/// Holon's writes of `file` over the text that is on disk do not land.
+struct StoppedWrites {
+    file: PathBuf,
+    /// Such a write fails, else it waits.
+    fails: bool,
+    tried: bool,
 }
 
 /// The reads of `file` that fail from the read-back of the armed save on.
@@ -1789,6 +1807,28 @@ impl WatchedWrites {
             held.saved = Some(self.tick_of_the_loop());
         }
         read
+    }
+
+    /// Waits or fails while [`StoppedWrites`] names `path`. A write over a text
+    /// other than `expected` goes on, because it does not land.
+    async fn pass_stopped_writes(&self, path: &Path, expected: &FileStamp) -> std::io::Result<()> {
+        let file = canonical(path);
+        let stopped = |tries: bool| {
+            let mut stopped = self.stopped_writes.lock().unwrap();
+            let stopped = stopped.as_mut().filter(|s| s.file == file)?;
+            stopped.tried |= tries;
+            Some(stopped.fails)
+        };
+        if stopped(false).is_none() || self.inner.read_stamped(path).await?.stamp != *expected {
+            return Ok(());
+        }
+        while let Some(fails) = stopped(true) {
+            if fails {
+                return Err(std::io::Error::other("RIG: the disk takes no write"));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
     }
 
     fn holon_edits_after_the_save(&self) {
@@ -2228,6 +2268,7 @@ impl FileSystem for WatchedWrites {
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
         let _call = self.check(path, contents);
+        self.pass_stopped_writes(path, expected).await?;
         let started = Instant::now();
         let saved = self.user_saves_before_the_write(path);
         let written = self
@@ -2718,6 +2759,7 @@ impl Vault {
             after_save_at: Mutex::default(),
             save_before_write: std::sync::atomic::AtomicBool::new(false),
             save_kept_at: Mutex::default(),
+            stopped_writes: Mutex::default(),
             rename_after_read_back: Mutex::default(),
             stop_after_read_back: Mutex::default(),
             passes: OnceLock::new(),

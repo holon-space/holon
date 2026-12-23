@@ -2222,79 +2222,53 @@ mod ordering_replay_tests {
         (store, controller, ordering, file_path)
     }
 
-    /// Test 7a: SqlOnly ingest hands the order owner the file's TOTAL sibling
-    /// order via `place_all` on EVERY `on_file_changed` — including an
-    /// update-only pass whose disk order already matches the live order.
+    /// Test 7a: without an upstream consolidator the ingest hands the order
+    /// owner the file's TOTAL sibling order through one `place_all` on the
+    /// first pass and after each change of the order. A file with the order of
+    /// the store hands over nothing: an order that nobody asked for would look
+    /// like a move in Holon.
     ///
-    /// This replaced the old per-block skip-if-aligned replay: incremental
-    /// `place` can't converge a full reorder against a mutating store (the
-    /// `inv-live-children-match-ref` divergence), so the SQL order owner now
-    /// mints one fresh, gap-free key sequence per parent over its text
-    /// children in document order (total by construction, idempotent when
-    /// already aligned). See the `Consolidator::Store` branch of
-    /// `on_file_changed` and `BlockOrdering::place_all`.
+    /// Two passes over one stub, so not a PBT: the orders themselves are drawn
+    /// in `the_place_step_gives_the_store_the_wanted_order`.
     #[tokio::test]
-    async fn ordering_replay_hands_owner_total_order_even_when_aligned() {
+    async fn ordering_replay_hands_owner_total_order_only_when_it_changed() {
         let temp_dir = tempfile::tempdir().unwrap();
-
-        // Single-block org file with a stable :ID: property so the parser
-        // reuses the same block UUID across both on_file_changed calls.
-        let stable_block_uuid = uuid::Uuid::new_v4().to_string();
-        let single_block_org =
-            format!("* only block\n:PROPERTIES:\n:ID: {stable_block_uuid}\n:END:\n");
         let doc_id = EntityUri::block_random();
+        let names = [(); 3].map(|()| uuid::Uuid::new_v4().to_string());
+        let file = |order: [usize; 3]| {
+            let lines =
+                order.map(|i| format!("* line {i}\n:PROPERTIES:\n:ID: {}\n:END:\n", names[i]));
+            lines.concat()
+        };
+        let ids = |order: [usize; 3]| order.map(|i| EntityUri::block(&names[i])).to_vec();
+        let pass = async |stored: Vec<Block>, text: String| {
+            let (store, mut controller, ordering, path) =
+                build_recording_controller(temp_dir.path(), doc_id.clone());
+            store.seed_blocks(doc_id.as_str(), stored);
+            controller.initialize().await.expect("initialize");
+            tokio::fs::write(&path, text).await.unwrap();
+            // macOS: /var is a link to /private/var.
+            let path = path.canonicalize().expect("canonicalize the file path");
+            let _ = controller
+                .on_file_changed(&path)
+                .await
+                .expect("on_file_changed");
+            let calls = ordering.place_all_calls.lock().unwrap().clone();
+            (store.get_all_blocks(doc_id.as_str()), calls)
+        };
 
-        // First pass: CREATE path.
-        let (store, mut controller, ordering_first, file_path) =
-            build_recording_controller(temp_dir.path(), doc_id.clone());
+        let (stored, first) = pass(Vec::new(), file([0, 1, 2])).await;
+        assert_eq!(stored.len(), 3, "the first pass creates the lines");
+        assert_eq!(first, vec![(doc_id.clone(), ids([0, 1, 2]))], "first pass");
 
-        controller.initialize().await.expect("initialize");
-        tokio::fs::write(&file_path, &single_block_org)
-            .await
-            .unwrap();
-        // Canonicalize after writing (macOS: /var → /private/var symlink).
-        let canonical_path = file_path.canonicalize().expect("canonicalize file_path");
-        let _ = controller
-            .on_file_changed(&canonical_path)
-            .await
-            .expect("first on_file_changed");
+        let (_, unchanged) = pass(stored.clone(), file([0, 1, 2])).await;
+        assert_eq!(unchanged, vec![], "an unchanged file writes no order");
 
-        let stored_blocks = store.get_all_blocks(doc_id.as_str());
+        let (_, changed) = pass(stored, file([2, 0, 1])).await;
         assert_eq!(
-            stored_blocks.len(),
-            1,
-            "should have one block after first parse"
-        );
-        let block_uri = stored_blocks[0].id.clone();
-        let first_calls = ordering_first.place_all_calls.lock().unwrap().clone();
-        assert_eq!(
-            first_calls,
-            vec![(doc_id.clone(), vec![block_uri.clone()])],
-            "create pass: order owner must receive the file's total order"
-        );
-
-        // Second pass: UPDATE path (store pre-seeded, no creates), disk order
-        // trivially matches live order — place_all is STILL called with the
-        // total order (idempotent re-key), by design.
-        let (store2, mut controller2, ordering_second, file_path2) =
-            build_recording_controller(temp_dir.path(), doc_id.clone());
-        store2.seed_blocks(doc_id.as_str(), vec![stored_blocks[0].clone()]);
-
-        controller2.initialize().await.expect("initialize2");
-        tokio::fs::write(&file_path2, &single_block_org)
-            .await
-            .unwrap();
-        let canonical_path2 = file_path2.canonicalize().expect("canonicalize file_path2");
-        let _ = controller2
-            .on_file_changed(&canonical_path2)
-            .await
-            .expect("second on_file_changed");
-
-        let second_calls = ordering_second.place_all_calls.lock().unwrap().clone();
-        assert_eq!(
-            second_calls,
-            vec![(doc_id.clone(), vec![block_uri])],
-            "update pass: total-order re-key must run even when already aligned"
+            changed,
+            vec![(doc_id.clone(), ids([2, 0, 1]))],
+            "a changed order is handed over whole"
         );
     }
 

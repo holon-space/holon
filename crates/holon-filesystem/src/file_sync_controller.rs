@@ -8155,12 +8155,14 @@ impl FileSyncController {
         // authoritatively regardless of that attribution gap.
         let mut foreign_page_ids: std::collections::HashSet<EntityUri> =
             std::collections::HashSet::new();
+        let mut page_parents: HashMap<EntityUri, EntityUri> = HashMap::new();
         for block in &new_blocks_vec {
             if block.id == document_uri || block.id == new_parse.document.id {
                 continue;
             }
-            if self.doc_manager.get_by_id(&block.id).await?.is_some() {
+            if let Some(page) = self.doc_manager.get_by_id(&block.id).await? {
                 foreign_page_ids.insert(block.id.clone());
+                page_parents.insert(block.id.clone(), page.parent_id);
             }
         }
         if !foreign_page_ids.is_empty() {
@@ -8657,8 +8659,21 @@ impl FileSyncController {
             .filter(|b| !foreign_subtree_ids.contains(&b.id) && !overruled.contains_key(&b.id))
             .collect();
         let is_text = |b: &Block| matches!(b.content_type, holon_api::ContentType::Text);
+        // The heading of a page stands in the order of its parent, when that
+        // is the parent the page has in Holon.
+        let page_headings: HashSet<&EntityUri> = new_blocks_vec
+            .iter()
+            .filter(|b| page_parents.get(&b.id) == Some(&file_parent(b)))
+            .filter(|b| !foreign_subtree_ids.contains(&b.parent_id))
+            .map(|b| &b.id)
+            .collect();
+        let ordered_here: Vec<&Block> = new_blocks_vec
+            .iter()
+            .filter(|b| page_headings.contains(&b.id) || !foreign_subtree_ids.contains(&b.id))
+            .filter(|b| is_text(b) && !overruled.contains_key(&b.id))
+            .collect();
         let mut file_order: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
-        for block in placed_here.iter().filter(|b| is_text(b)) {
+        for block in &ordered_here {
             file_order
                 .entry(file_parent(block))
                 .or_default()
@@ -8764,6 +8779,11 @@ impl FileSyncController {
             field_conflicts.entry(id).or_default().push(place);
         }
 
+        // The renderer writes the source and image children ahead of the text.
+        let mut last_ahead_of_text: HashMap<EntityUri, EntityUri> = HashMap::new();
+        for block in placed_here.iter().filter(|b| !is_text(b)) {
+            last_ahead_of_text.insert(parents[&block.id].clone(), block.id.clone());
+        }
         let mut last_block_per_parent: HashMap<EntityUri, EntityUri> = HashMap::new();
         let mut predecessors: HashMap<EntityUri, Option<EntityUri>> = HashMap::new();
         for block in &placed_here {
@@ -8796,11 +8816,14 @@ impl FileSyncController {
             .collect();
         // The text children of each parent this file has some under, in merged
         // order. A block only the store has (created in Holon, changed there
-        // after the base, or held by a copy, R1.5, R2.3) keeps its place.
+        // after the base, or held by a copy, R1.5, R2.3) keeps its place, and
+        // so does a page that the file does not name.
         let mut orders: Vec<(EntityUri, Vec<EntityUri>)> = Vec::new();
         let mut order_slot: HashMap<EntityUri, usize> = HashMap::new();
-        for block in placed_here.iter().filter(|b| is_text(b)) {
-            let parent = &parents[&block.id];
+        for block in &ordered_here {
+            let parent = parents
+                .get(&block.id)
+                .unwrap_or_else(|| &page_parents[&block.id]);
             let slot = *order_slot.entry(parent.clone()).or_insert_with(|| {
                 orders.push((parent.clone(), Vec::new()));
                 orders.len() - 1
@@ -8838,8 +8861,24 @@ impl FileSyncController {
                     .cloned()
                     .collect()
             };
+            let mut other_pages: HashSet<&EntityUri> = HashSet::new();
+            for id in &in_store {
+                let is_page = if foreign_page_ids.contains(id) {
+                    !page_headings.contains(id)
+                } else if new_blocks.contains_key(id) {
+                    false
+                } else if old_blocks.contains_key(id) {
+                    self.doc_manager.get_by_id(id).await?.is_some()
+                } else {
+                    !store_by_id.contains_key(id)
+                };
+                if is_page {
+                    other_pages.insert(id);
+                }
+            }
             let same_order = shared(&in_file, &in_store) == shared(&in_store, &in_file);
             if store_only.is_empty() && *order == in_file && same_order {
+                insert_in_place(order, &in_store, &other_pages);
                 continue;
             }
             if base_order.is_none() && writes_back && !same_order {
@@ -8886,9 +8925,13 @@ impl FileSyncController {
                     .iter()
                     .filter(|id| new_blocks.contains_key(*id))
                     .ne(&in_file);
-            // The place loop positions them one after the other.
-            for id in order.iter() {
-                predecessors.remove(id);
+            insert_in_place(order, &in_store, &other_pages);
+        }
+        for (parent, order) in &orders {
+            let mut before = last_ahead_of_text.get(parent);
+            for id in order {
+                predecessors.insert(id.clone(), before.cloned());
+                before = Some(id);
             }
         }
 
@@ -9556,8 +9599,9 @@ impl FileSyncController {
         // `ordering.place` will use, so once a created id appears there the
         // subsequent `place` is guaranteed to find it.
         let t_place = std::time::Instant::now();
-        {
-            let mut live_children: HashMap<EntityUri, Vec<String>> = HashMap::new();
+        // In its own future: the stack frame of this function is at its limit.
+        Box::pin(async {
+            let mut live_children: HashMap<EntityUri, Vec<EntityUri>> = HashMap::new();
             let mut expected_per_parent: HashMap<EntityUri, HashSet<String>> = HashMap::new();
             // `BlockOrdering::children` filters `b.parent_id.as_str() ==
             // parent_id`, and `EntityUri::as_str()` returns the FULL URI
@@ -9580,15 +9624,12 @@ impl FileSyncController {
             for (parent_key, expected_ids) in &expected_per_parent {
                 loop {
                     ingest_progress::record_children_read();
-                    let kids: Vec<String> = self
+                    let kids = self
                         .ordering
                         .children(parent_key)
                         .await
-                        .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?
-                        .into_iter()
-                        .map(|u| u.as_str().to_string())
-                        .collect();
-                    let present: HashSet<&str> = kids.iter().map(String::as_str).collect();
+                        .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?;
+                    let present: HashSet<&str> = kids.iter().map(EntityUri::as_str).collect();
                     if expected_ids.iter().all(|id| present.contains(id.as_str())) {
                         live_children.insert(parent_key.clone(), kids);
                         break;
@@ -9611,37 +9652,37 @@ impl FileSyncController {
             // `OrgRenderer::render_entity_tree` regardless of sort_key, so
             // `orders` holds only text.
             progress.begin_phase();
+            let created: HashSet<&str> = created_ids.iter().map(String::as_str).collect();
             for (parent, order) in &orders {
-                let store_only = order.iter().any(|id| !new_blocks.contains_key(id));
                 let siblings = match live_children.remove(parent) {
                     Some(kids) => kids,
-                    None if upstream || store_only => {
+                    None => {
                         ingest_progress::record_children_read();
                         self.ordering
                             .children(parent)
                             .await
                             .map_err(|e| anyhow::anyhow!("ordering.children failed: {e}"))?
-                            .into_iter()
-                            .map(|u| u.as_str().to_string())
-                            .collect()
                     }
-                    None => Vec::new(),
                 };
-                let live: HashSet<&str> = siblings.iter().map(String::as_str).collect();
-                // A block only the store has can leave this parent while the
-                // ingest runs.
+                let live: HashSet<&EntityUri> = siblings.iter().collect();
+                // A block only the store has, or a page, can leave this parent
+                // while the ingest runs.
                 let order: Vec<EntityUri> = order
                     .iter()
-                    .filter(|id| new_blocks.contains_key(*id) || live.contains(id.as_str()))
+                    .filter(|id| parents.contains_key(*id) || live.contains(id))
                     .cloned()
                     .collect();
+                let first_after = last_ahead_of_text.get(parent);
+                let to_place = placements(&siblings, &order, &created, first_after);
+                if to_place.is_empty() {
+                    continue;
+                }
                 if !upstream {
                     // No Loro: the SQL store is the sole order owner.
                     // Incremental `place` can't converge a full reorder (it
                     // inserts one block at a time relative to a mutating
-                    // store). Instead mint one fresh, gap-free key sequence per
-                    // parent — total by construction, so `ORDER BY sort_key`
-                    // reproduces the merged order exactly (Replication.md
+                    // store). `place_all` restates the whole order and writes
+                    // only the keys that are out of it (Replication.md
                     // §5/§11: one owner, projected verbatim).
                     progress.advance("place_all (per parent)");
                     self.ordering
@@ -9650,35 +9691,29 @@ impl FileSyncController {
                         .map_err(|e| anyhow::anyhow!("ordering.place_all failed: {e}"))?;
                     continue;
                 }
-                // Loro owns order: place each block after its predecessor.
-                // `update_block_position` reads the LIVE tree and no-ops
-                // cheaply when already positioned, so placing in order is
-                // correct regardless of the initial layout.
-                for (at, id) in order.iter().enumerate() {
+                for (id, after) in to_place {
                     progress.advance("place");
                     // The wait loop guarantees newly-created blocks are among
                     // the live children.
-                    if !live.contains(id.as_str()) {
+                    if !live.contains(id) {
                         anyhow::bail!(
                             "[on_file_changed] {} of {} is not among the tree's children of its \
                              parent {} (created by this ingest: {}): {siblings:?}",
                             id.as_str(),
                             path.display(),
                             parent.as_str(),
-                            created_ids.contains(&id.to_string()),
+                            created.contains(id.as_str()),
                         );
                     }
-                    let want_after: Option<&EntityUri> = match predecessors.get(id) {
-                        Some(before) => before.as_ref(),
-                        None => at.checked_sub(1).map(|prev| &order[prev]),
-                    };
                     self.ordering
-                        .place(id, parent, want_after)
+                        .place(id, parent, after)
                         .await
                         .map_err(|e| anyhow::anyhow!("ordering.place failed: {e}"))?;
                 }
             }
-        }
+            anyhow::Ok(())
+        })
+        .await?;
         tracing::info!(
             target: "holon_latency",
             stage = "boot_place_wait",
@@ -14675,6 +14710,47 @@ fn moved_siblings(base: &[EntityUri], now: &[EntityUri]) -> HashSet<EntityUri> {
         .collect()
 }
 
+/// Put `others`, children in `live` that `order` lacks, into `order`: each
+/// after the closest entry before it in `live` that `order` holds, else first.
+fn insert_in_place(order: &mut Vec<EntityUri>, live: &[EntityUri], others: &HashSet<&EntityUri>) {
+    let held: HashSet<EntityUri> = order.iter().cloned().collect();
+    let mut before: Option<&EntityUri> = None;
+    for id in live {
+        if others.contains(id) && !held.contains(id) {
+            let slot = before.map_or(0, |b| order.iter().position(|o| o == b).unwrap() + 1);
+            order.insert(slot, id.clone());
+        } else if !held.contains(id) {
+            continue;
+        }
+        before = Some(id);
+    }
+}
+
+/// The entries of `wanted` to place, in this order, so that `live` takes the
+/// order `wanted`: each with the entry before it, `first_after` for the first.
+/// Those that did not move are not in it, so that Holon's next comparison of
+/// two orders finds only moves of a user.
+fn placements<'a>(
+    live: &[EntityUri],
+    wanted: &'a [EntityUri],
+    created: &HashSet<&str>,
+    first_after: Option<&'a EntityUri>,
+) -> Vec<(&'a EntityUri, Option<&'a EntityUri>)> {
+    let settled: Vec<EntityUri> = live
+        .iter()
+        .filter(|id| !created.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let moved = moved_siblings(&settled, wanted);
+    let settled: HashSet<&EntityUri> = settled.iter().collect();
+    let before = std::iter::once(first_after).chain(wanted.iter().map(Some));
+    wanted
+        .iter()
+        .zip(before)
+        .filter(|(id, _)| moved.contains(*id) || !settled.contains(id))
+        .collect()
+}
+
 /// The blocks a file deleted that stay, because Holon holds a change of them or
 /// of a block below them that was not in the file yet.
 #[derive(Default)]
@@ -16760,6 +16836,145 @@ mod three_way_merge_tests {
                 assert_eq!(moved_siblings(&base, &now), expected, "{now:?}");
             }
         }
+    }
+
+    /// The children of one parent before the place step. `live` is the store:
+    /// `created` are new in it, `pages` are not named by the file, and an entry
+    /// that is in no other list leaves the parent. `file` is the merged order
+    /// of the lines.
+    #[derive(Clone, Debug)]
+    struct PlaceStep {
+        live: Vec<EntityUri>,
+        file: Vec<EntityUri>,
+        pages: Vec<EntityUri>,
+        created: Vec<EntityUri>,
+    }
+
+    /// The store after the place step. `wanted` is what the fixed cases state;
+    /// the rest holds for every draw.
+    fn check_place_step(case: &PlaceStep, wanted: Option<&[EntityUri]>) {
+        let pages: HashSet<&EntityUri> = case.pages.iter().collect();
+        let created: HashSet<&str> = case.created.iter().map(EntityUri::as_str).collect();
+        let mut order = case.file.clone();
+        insert_in_place(&mut order, &case.live, &pages);
+        let entries = |list: &[EntityUri]| -> Vec<EntityUri> {
+            list.iter()
+                .filter(|id| order.contains(id))
+                .cloned()
+                .collect()
+        };
+        let before = entries(&case.live);
+
+        let lines: Vec<&EntityUri> = order.iter().filter(|id| !pages.contains(id)).collect();
+        assert_eq!(lines, case.file.iter().collect::<Vec<_>>(), "{case:?}");
+        let above = |list: &[EntityUri], id: &EntityUri| -> Option<EntityUri> {
+            list.iter().take_while(|other| *other != id).last().cloned()
+        };
+        for page in &case.pages {
+            assert!(order.contains(page), "{case:?} loses {page}: {order:?}");
+            assert_eq!(
+                above(&order, page),
+                above(&before, page),
+                "{case:?}: {order:?}"
+            );
+        }
+
+        for first_after in [None, Some(EntityUri::block("source"))] {
+            let mut live: Vec<EntityUri> = first_after.iter().chain(&case.live).cloned().collect();
+            let steps = placements(&live, &order, &created, first_after.as_ref());
+            if before == order && created.is_empty() {
+                assert!(steps.is_empty(), "{case:?} places {steps:?}");
+            }
+            for (id, after) in steps {
+                live.retain(|other| other != id);
+                let slot = after.map_or(0, |a| live.iter().position(|o| o == a).unwrap() + 1);
+                live.insert(slot, id.clone());
+            }
+            assert_eq!(entries(&live), order, "{case:?}");
+        }
+        if let Some(wanted) = wanted {
+            assert_eq!(order, wanted, "{case:?}");
+        }
+    }
+
+    fn place_step_strategy() -> impl proptest::strategy::Strategy<Value = PlaceStep> {
+        use proptest::prelude::*;
+        let ids = |kind: &'static str, most: usize| {
+            (0..=most).prop_map(move |n| -> Vec<EntityUri> {
+                (0..n)
+                    .map(|i| EntityUri::block(&format!("{kind}{i}")))
+                    .collect()
+            })
+        };
+        (
+            ids("line", 4),
+            ids("page", 3),
+            ids("new", 2),
+            ids("gone", 2),
+        )
+            .prop_flat_map(|(lines, pages, created, gone)| {
+                let file = [lines.clone(), created.clone()].concat();
+                let live = [lines, pages.clone(), created.clone(), gone].concat();
+                let in_live_order = any::<bool>();
+                (
+                    Just(live).prop_shuffle(),
+                    Just(file).prop_shuffle(),
+                    in_live_order,
+                )
+                    .prop_map(move |(live, mut file, in_live_order)| {
+                        if in_live_order {
+                            file.sort_by_key(|id| live.iter().position(|l| l == id));
+                        }
+                        PlaceStep {
+                            live,
+                            file,
+                            pages: pages.clone(),
+                            created: created.clone(),
+                        }
+                    })
+            })
+    }
+
+    /// The place step gives the store the lines in the merged order and each
+    /// page after the entry that was before it; it does nothing when the store
+    /// has that order. In the fixed cases a capital letter is a page.
+    #[test]
+    fn the_place_step_gives_the_store_the_wanted_order() {
+        let list = |names: &str| -> Vec<EntityUri> {
+            names.split_whitespace().map(EntityUri::block).collect()
+        };
+        for (live, file, created, wanted) in [
+            // An unchanged file: a page first, last, and two one after the
+            // other.
+            ("P a b", "a b", "", "P a b"),
+            ("a b P", "a b", "", "a b P"),
+            ("a P Q b", "a b", "", "a P Q b"),
+            // Two neighbours change places.
+            ("P a b", "b a", "", "P b a"),
+            ("a b P", "b a", "", "b P a"),
+            ("a P Q b", "b a", "", "b a P Q"),
+            ("a P b Q", "b a", "", "b Q a P"),
+            // The line before the page leaves; a new line comes.
+            ("a x P b", "a b", "", "a P b"),
+            ("x P a", "a", "", "P a"),
+            ("a P b n", "a n b", "n", "a P n b"),
+        ] {
+            let live = list(live);
+            let is_page = |id: &&EntityUri| id.id().starts_with(char::is_uppercase);
+            let case = PlaceStep {
+                pages: live.iter().filter(is_page).cloned().collect(),
+                live,
+                file: list(file),
+                created: list(created),
+            };
+            check_place_step(&case, Some(&list(wanted)));
+        }
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(4000))
+            .run(&place_step_strategy(), |case| {
+                check_place_step(&case, None);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// One sibling list in three versions. `holds` is each block the Base has,

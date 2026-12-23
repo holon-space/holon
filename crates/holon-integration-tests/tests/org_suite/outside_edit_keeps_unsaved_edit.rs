@@ -1981,6 +1981,310 @@ fn a_change_of_many_lines_writes_each_file_once_sqlonly() {
     a_change_of_many_lines_writes_each_file_once(false);
 }
 
+/// Pages stand between the lines of a file, and the file does not show their
+/// places: Holon wrote it without them.
+#[derive(Debug)]
+struct SavedAroundPages {
+    seed: &'static [&'static str],
+    pages: &'static [&'static str],
+    /// The lines the user saves; `changed` is the one with another text.
+    save: &'static [&'static str],
+    changed: Option<&'static str>,
+    want: &'static str,
+}
+
+const SAVED_AROUND_PAGES: [SavedAroundPages; 6] = [
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["c", "a", "d"],
+        changed: None,
+        want: "c a b d",
+    },
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "d", "c"],
+        changed: None,
+        want: "a b d c",
+    },
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["a"],
+        save: &["c", "b", "d"],
+        changed: None,
+        want: "a c b d",
+    },
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d", "g"],
+        pages: &["b", "d"],
+        save: &["c", "a", "g"],
+        changed: None,
+        want: "c d a b g",
+    },
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "c", "d"],
+        changed: Some("a"),
+        want: "a b c d",
+    },
+    SavedAroundPages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "c", "d"],
+        changed: Some("d"),
+        want: "a b c d",
+    },
+];
+
+/// Holon cannot write the file since the lines `pages` became pages. The user
+/// saves the lines `save`, Holon reads that, and the user deletes `line`.
+#[derive(Debug)]
+struct DeletedBesidePages {
+    seed: &'static [&'static str],
+    pages: &'static [&'static str],
+    save: &'static [&'static str],
+    changed: Option<&'static str>,
+    line: &'static str,
+}
+
+const DELETED_BESIDE_PAGES: [DeletedBesidePages; 6] = [
+    DeletedBesidePages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "b", "d"],
+        changed: None,
+        line: "d",
+    },
+    DeletedBesidePages {
+        seed: &["a", "b", "c", "d", "g"],
+        pages: &["b", "c"],
+        save: &["a", "b", "c", "d"],
+        changed: None,
+        line: "d",
+    },
+    DeletedBesidePages {
+        seed: &["a", "b", "c"],
+        pages: &["a"],
+        save: &["a", "b"],
+        changed: None,
+        line: "b",
+    },
+    DeletedBesidePages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "b", "x", "d"],
+        changed: None,
+        line: "x",
+    },
+    DeletedBesidePages {
+        seed: &["a", "b", "c"],
+        pages: &["b"],
+        save: &["a", "b", "x"],
+        changed: None,
+        line: "x",
+    },
+    DeletedBesidePages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["b"],
+        save: &["a", "b", "d"],
+        changed: Some("d"),
+        line: "d",
+    },
+];
+
+/// The file of `case` with the top lines `names`; `changed` has another text.
+fn file_of(case: usize, names: &[&str], changed: Option<&str>) -> String {
+    let page = page(case);
+    let line = |name: &&str| {
+        let text = line_text("*", &format!("{page}-{name}"));
+        match changed == Some(*name) {
+            true => text.replacen('\n', " by the user\n", 1),
+            false => text,
+        }
+    };
+    let lines: String = names.iter().map(line).collect();
+    format!("#+TITLE: {page}\n#+ID: {page}\n{lines}")
+}
+
+impl Vault {
+    /// The lines and pages below the page of `case`, in Holon's order.
+    async fn order(&self, case: usize) -> String {
+        let of = page(case);
+        let query = format!(
+            "SELECT id FROM block_raw WHERE parent_id = 'block:{of}' ORDER BY sort_key, id"
+        );
+        let rows = self.env.query_sql(&query).await.expect("query block_raw");
+        let name = |row: &HashMap<String, Value>| {
+            let id = row.get("id").and_then(|v| v.as_string()).expect("an id");
+            let name = id.strip_prefix(&format!("block:{of}-")).expect("a line");
+            name.to_string()
+        };
+        rows.iter().map(name).collect::<Vec<_>>().join(" ")
+    }
+
+    async fn become_pages(&self, case: usize, lines: &[&str]) {
+        for line in lines {
+            let tag = [
+                ("id", Value::String(id(case, line))),
+                ("tag", Value::String("Page".into())),
+            ];
+            self.op("add_tag", &tag).await;
+        }
+    }
+
+    async fn read_by_holon(&self) {
+        let seq = self.env.org_fs.last_change_seq();
+        self.env
+            .wait_for_org_change_processed(seq, Duration::from_secs(60))
+            .await;
+    }
+
+    async fn check_order(&self, at: usize, case: &SavedAroundPages) -> Vec<String> {
+        self.save(at, &file_of(at, case.seed, None)).await;
+        self.saved().await;
+        self.become_pages(at, case.pages).await;
+        self.env.settle().await;
+        assert_eq!(self.order(at).await, case.seed.join(" "));
+        let mut left = case.seed.to_vec();
+        left.retain(|line| !case.pages.contains(line));
+        let written = file_of(at, &left, None);
+        let disk = self.disk(&self.path(at)).await;
+        assert_eq!(disk, written, "{case:?} is not staged");
+        let text = file_of(at, case.save, case.changed);
+        let mut wrong = Vec::new();
+        for save in [text.clone(), text.replacen("#+ID", "\n#+ID", 1)] {
+            self.save(at, &save).await;
+            self.saved().await;
+            let order = self.order(at).await;
+            if order != case.want {
+                wrong.push(format!("{case:?}: Holon has {order}"));
+            }
+        }
+        wrong
+    }
+
+    async fn check_deletion(&self, at: usize, case: &DeletedBesidePages) -> Vec<String> {
+        self.save(at, &file_of(at, case.seed, None)).await;
+        self.saved().await;
+        self.env.org_fs.arm_write_failure(&self.path(at));
+        self.become_pages(at, case.pages).await;
+        let first = file_of(at, case.save, case.changed);
+        self.save(at, &first).await;
+        self.read_by_holon().await;
+        assert_eq!(self.order(at).await, case.save.join(" "), "{case:?}");
+        assert_eq!(self.disk(&self.path(at)).await, first, "{case:?}");
+        let mut left = case.save.to_vec();
+        left.retain(|line| *line != case.line);
+        self.save(at, &file_of(at, &left, None)).await;
+        self.read_by_holon().await;
+        self.env.org_fs.clear_write_faults(&self.path(at));
+        self.saved().await;
+        let stored = self.row(at, case.line).await.is_some();
+        let name = format!("{}-{}", page(at), case.line);
+        let disk = self.disk(&self.path(at)).await;
+        let on_disk = disk.contains(&format!(":ID: {name}\n"));
+        let mut told = self.conditions(at);
+        told.retain(|c| c.contains(&name));
+        if !stored && !on_disk && told.is_empty() {
+            return vec![];
+        }
+        vec![format!(
+            "{case:?}: in the store {stored}, on disk {on_disk}, conditions {told:?}"
+        )]
+    }
+}
+
+/// Fixed cases: each one needs its own order of Holon's change and the saves.
+fn pages_between_the_lines(loro: bool) {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_all();
+    attach_scope_to_runtime(&mut builder, begin_test_scope());
+    let rt = Arc::new(builder.build().expect("build runtime"));
+    let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
+    let wrong = rt.block_on(async {
+        let mut wrong = Vec::new();
+        for (at, case) in SAVED_AROUND_PAGES.iter().enumerate() {
+            wrong.extend(vault.check_order(at, case).await);
+        }
+        for (nth, case) in DELETED_BESIDE_PAGES.iter().enumerate() {
+            let at = SAVED_AROUND_PAGES.len() + nth;
+            wrong.extend(vault.check_deletion(at, case).await);
+        }
+        vault.env.stop_app().await.expect("stop_app");
+        wrong
+    });
+    assert!(wrong.is_empty(), "loro={loro}:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_save_keeps_the_places_of_the_pages_between_the_lines_loro() {
+    pages_between_the_lines(true);
+}
+
+#[test]
+fn a_save_keeps_the_places_of_the_pages_between_the_lines_sqlonly() {
+    pages_between_the_lines(false);
+}
+
+/// Lines with one sort key stand in the order of their ids. A save that changes
+/// no line leaves that order, in the store and in the file. Only without Loro:
+/// its tree gives each line a sort key of its own.
+#[test]
+fn lines_with_one_sort_key_keep_their_order_sqlonly() {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_all();
+    attach_scope_to_runtime(&mut builder, begin_test_scope());
+    let rt = Arc::new(builder.build().expect("build runtime"));
+    let mut vault = rt.block_on(Vault::boot(rt.clone(), false));
+    let cases: [(&[&str], &[&str], [&str; 4]); 4] = [
+        (&["a", "b", "c", "d"], &["b", "c"], ["a", "b", "c", "d"]),
+        (&["a", "m", "b", "d"], &["m", "b"], ["a", "b", "m", "d"]),
+        (
+            &["a", "b", "c", "d"],
+            &["a", "b", "c", "d"],
+            ["a", "b", "c", "d"],
+        ),
+        (
+            &["d", "c", "b", "a"],
+            &["d", "c", "b", "a"],
+            ["a", "b", "c", "d"],
+        ),
+    ];
+    rt.block_on(async {
+        let db = vault.env.engine().db_handle().clone();
+        for (at, (seed, tied, want)) in cases.into_iter().enumerate() {
+            vault.save(at, &file_of(at, seed, None)).await;
+            vault.saved().await;
+            for line in &tied[1..] {
+                let update = format!(
+                    "UPDATE block_raw SET sort_key = (SELECT sort_key FROM block_raw WHERE id = '{}') WHERE id = '{}'",
+                    id(at, tied[0]),
+                    id(at, line)
+                );
+                db.execute(&update, vec![]).await.expect("one sort key");
+            }
+            vault.env.settle().await;
+            assert_eq!(vault.order(at).await, want.join(" "), "not staged");
+            let file = vault.disk(&vault.path(at)).await;
+            for blank in ["\n", "\n\n", "\n\n\n"] {
+                let text = file.replacen("#+ID", &format!("{blank}#+ID"), 1);
+                vault.save(at, &text).await;
+                vault.saved().await;
+                assert_eq!(vault.order(at).await, want.join(" "), "{seed:?}");
+            }
+            let disk = vault.disk(&vault.path(at)).await;
+            let in_file: Vec<_> = disk
+                .lines()
+                .filter_map(|l| l.strip_prefix(&format!(":ID: {}-", page(at))))
+                .collect();
+            assert_eq!(in_file, want, "{seed:?}");
+        }
+        vault.env.stop_app().await.expect("stop_app");
+    });
+}
+
 #[test]
 fn an_outside_save_keeps_an_unsaved_edit_loro() {
     keeps_both(true, Boot::Runs, 0, 1);
