@@ -44,8 +44,10 @@ use restart_support::bare_line;
 use restart_support::child_plan;
 use restart_support::forking_plan;
 use restart_support::group_lives;
+use restart_support::kill_groups;
 use restart_support::kill_token_groups;
 use restart_support::leader_is_zombie;
+use restart_support::leader_runs;
 use restart_support::line_names_start;
 use restart_support::line_pgid;
 use restart_support::living_members;
@@ -181,6 +183,102 @@ proptest! {
             .call(json!({"op": "say", "text": text}), "never", ANSWER)
             .expect_err("a line that is not JSON is an error");
         prop_assert!(told.contains("a host event is not JSON") && told.contains(&text), "{}", told);
+    }
+}
+
+/// Lateness of each look, how long a look may take and how long the kills may.
+type Looks = (Vec<u64>, u64, u64);
+
+fn looks() -> impl Strategy<Value = Looks> {
+    let late = prop_oneof![0u64..400, 1500u64..2000];
+    prop::collection::vec(late, 1..=2).prop_map(|late| (late, 1000, 1000))
+}
+
+/// The kill reaches every group, however late a look is, and names a look
+/// that took longer than it may.
+fn check_looks(token: &str, (late, look, limit): &Looks) -> Result<(), String> {
+    let mut group = Foreign::start(token);
+    let mut delays = late.iter().copied().map(Duration::from_millis);
+    let mut slowest = Duration::ZERO;
+    let told = kill_groups(
+        || {
+            let start = std::time::Instant::now();
+            std::thread::sleep(delays.next().unwrap_or_default());
+            let left = restart_support::token_processes(token);
+            slowest = slowest.max(start.elapsed());
+            left
+        },
+        Duration::from_millis(*limit),
+        Duration::from_millis(*look),
+    );
+    if group.alive() {
+        return Err(format!("the group survives its kill, which says {told:?}"));
+    }
+    match told {
+        Err(e) if slowest.as_millis() >= u128::from(*look) && e.contains("took") => Ok(()),
+        Ok(()) if late.iter().all(|ms| ms <= look) => Ok(()),
+        told => Err(format!(
+            "the slowest look took {slowest:?}, the kill says {told:?}"
+        )),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 4,
+        max_shrink_iters: 4,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_late_look_does_not_stop_the_kill_and_is_named(drawn in looks()) {
+        static FIXED: std::sync::Once = std::sync::Once::new();
+        let mut fixed = Ok(());
+        FIXED.call_once(|| {
+            fixed = [(vec![5200], 25_000, 5000), (vec![5200], 5000, 5000)]
+                .iter()
+                .try_for_each(|looks| {
+                    println!("looks {looks:?}");
+                    check_looks(&format!("{}91001", std::process::id()), looks)
+                        .map_err(|e| format!("{looks:?}: {e}"))
+                });
+        });
+        fixed.map_err(TestCaseError::fail)?;
+        println!("looks {drawn:?}");
+        check_looks(&format!("{}91002", std::process::id()), &drawn).map_err(TestCaseError::fail)?;
+    }
+}
+
+/// One fixed input: the limit of a look is the only way to fail a cleanup
+/// without a process that survives SIGKILL.
+#[test]
+fn a_failed_cleanup_fails_its_case() {
+    let failing = |case| {
+        let mut c = Case::new(case);
+        c.look = Duration::ZERO;
+        c
+    };
+    let scenario = Scenario {
+        multi: false,
+        ops: Vec::new(),
+    };
+    let told = end_case(failing(90_002), &scenario).expect_err("the cleanup is too slow");
+    assert!(told.contains("the cleanup of the case failed"), "{told}");
+    let dropped = failing(90_003);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dropped)))
+        .expect_err("a dropped case tells that its cleanup failed");
+}
+
+#[test]
+fn a_leader_that_ended_is_named_for_every_form() {
+    let ended = Foreign::leaderless(LONG_LIVED_LEADER);
+    for form in [Leader::Reads, Leader::Setuid] {
+        let told = leader_runs(ended.pgid, form).expect_err("the leader ended");
+        assert!(
+            told.contains(&format!("the {form:?} leader {} ended", ended.pgid)),
+            "{told}"
+        );
     }
 }
 
@@ -629,15 +727,14 @@ struct Case {
     refused: bool,
     /// How long a restart waits for a released leader to leave.
     leader_wait: Duration,
+    /// How long one look at the case's processes may take.
+    look: Duration,
+    cleaned: bool,
 }
 
 impl Drop for Case {
     fn drop(&mut self) {
-        make_writable(&self.dir.path().join("pids"));
-        if let Some(mut host) = self.host.take() {
-            host.kill();
-        }
-        let _ = kill_token_groups(&self.token, Duration::from_secs(5));
+        let _ = self.clean();
     }
 }
 
@@ -658,7 +755,22 @@ impl Case {
             bare: Vec::new(),
             refused: false,
             leader_wait: ANSWER,
+            look: ANSWER,
+            cleaned: false,
         }
+    }
+
+    /// Ends every process of the case, once.
+    fn clean(&mut self) -> Result<(), String> {
+        if std::mem::replace(&mut self.cleaned, true) {
+            return Ok(());
+        }
+        make_writable(&self.dir.path().join("pids"));
+        if let Some(mut host) = self.host.take() {
+            host.kill();
+        }
+        kill_token_groups(&self.token, Duration::from_secs(5), self.look)
+            .map_err(|e| format!("the cleanup of the case failed: {e}"))
     }
 
     fn path(&self, sub: &str) -> PathBuf {
@@ -956,7 +1068,8 @@ impl Case {
                 // A timeout may kill the child before its shell writes the
                 // marker; the end then says so.
                 if plan.timeout_ms.is_none() {
-                    self.wait_spawned(i, ANSWER)?;
+                    let pgid = self.wait_spawned(i, ANSWER)?;
+                    leader_runs(pgid, plan.leader)?;
                 }
             }
             Op::Release(index) => {
@@ -1759,7 +1872,18 @@ fn released(plan: &ChildPlan) -> bool {
 }
 
 fn run_case(case: u64, scenario: &Scenario) -> Result<(), String> {
-    let mut c = Case::new(case);
+    end_case(Case::new(case), scenario)
+}
+
+fn end_case(mut c: Case, scenario: &Scenario) -> Result<(), String> {
+    play(&mut c, scenario)?;
+    let token = c.token.clone();
+    let dir: PathBuf = c.dir.path().to_owned();
+    drop(c);
+    no_orphans(&token, &dir)
+}
+
+fn play(c: &mut Case, scenario: &Scenario) -> Result<(), String> {
     let groups = c.start_host(scenario.multi, &[])?;
     if groups.as_ref().is_none_or(|g| !g.is_empty()) {
         return Err(format!("a fresh pid file reports {groups:?}"));
@@ -1779,11 +1903,7 @@ fn run_case(case: u64, scenario: &Scenario) -> Result<(), String> {
             break;
         }
     }
-    c.check_foreign()?;
-    let token = c.token.clone();
-    let dir: PathBuf = c.dir.path().to_owned();
-    drop(c);
-    no_orphans(&token, &dir)
+    c.check_foreign()
 }
 
 /// The case's cleanup reached every process it started.

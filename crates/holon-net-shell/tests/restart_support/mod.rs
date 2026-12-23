@@ -132,6 +132,47 @@ pub fn leader_is_zombie(pgid: Pgid) -> bool {
     group_table(pgid).contains(&(pgid, true))
 }
 
+/// The effective user of `pid` and whether it has a terminal; `None` once it
+/// is gone.
+fn user_and_terminal(pid: i32) -> Option<(u32, bool)> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "uid=,tty=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut fields = line.split_whitespace();
+    let uid = fields.next()?.parse().expect("ps prints a user id");
+    let tty = fields.next().expect("ps prints a terminal");
+    Some((uid, !tty.starts_with('?')))
+}
+
+/// `Err` unless the leader of `pgid` runs as `leader` describes it. A `Reads`
+/// leader is only looked at, not waited for, so that the next operation can
+/// still meet a shell that forks.
+pub fn leader_runs(pgid: Pgid, leader: Leader) -> Result<(), String> {
+    const STAYS: Duration = Duration::from_millis(100);
+    let ended = || format!("the {leader:?} leader {pgid} ended by itself");
+    let runs = || living_members(pgid).contains(&pgid);
+    if leader == Leader::Setuid {
+        // SAFETY: reads this process's own user.
+        let own = unsafe { libc::geteuid() };
+        let mut seen = None;
+        wait_until(Duration::from_secs(25), || {
+            seen = runs().then(|| user_and_terminal(pgid)).flatten();
+            seen.is_none_or(|(uid, _)| uid != own)
+        });
+        match seen {
+            None => return Err(ended()),
+            Some((uid, _)) if uid == own => {
+                return Err(format!("the Setuid leader {pgid} still runs as user {own}"));
+            }
+            Some((_, true)) => return Err(format!("the Setuid leader {pgid} has a terminal")),
+            Some((_, false)) => std::thread::sleep(STAYS),
+        }
+    }
+    if runs() { Ok(()) } else { Err(ended()) }
+}
+
 pub fn group_lives(pgid: Pgid) -> bool {
     !living_members(pgid).is_empty()
 }
@@ -159,12 +200,21 @@ pub fn token_processes(token: &str) -> Vec<(i32, i32)> {
 /// SIGKILLs every group that carries `token` until none is left for a quiet
 /// window after its last kill; `Err` when one survives `limit`. A fork in
 /// flight escapes the killpg and shows only after it.
-pub fn kill_token_groups(token: &str, limit: Duration) -> Result<(), String> {
+pub fn kill_token_groups(token: &str, limit: Duration, look: Duration) -> Result<(), String> {
+    kill_groups(|| token_processes(token), limit, look)
+}
+
+/// [`kill_token_groups`] with the look at the processes given.
+pub fn kill_groups(
+    mut processes: impl FnMut() -> Vec<(i32, i32)>,
+    limit: Duration,
+    _look: Duration,
+) -> Result<(), String> {
     const QUIET: Duration = Duration::from_millis(500);
     let deadline = Instant::now() + limit;
     let mut quiet_since = Instant::now() - QUIET;
     loop {
-        let left = token_processes(token);
+        let left = processes();
         if left.is_empty() {
             if quiet_since.elapsed() >= QUIET {
                 return Ok(());
@@ -761,22 +811,30 @@ pub struct Host {
 }
 
 impl Host {
-    /// Starts the test binary as a host on `dir` in its own process group;
+    /// Starts the test binary as a host on `dir` in its own session,
+    /// which has no terminal, so no child can prompt a person;
     /// `test_name` is the test function that calls [`host_main`].
     pub fn start(test_name: &str, dir: &Path, multi_thread: bool, generation: u32) -> Self {
         let stderr = dir.join(format!("host-{generation}.stderr"));
-        let mut child = std::process::Command::new(
+        let mut host = std::process::Command::new(
             std::env::current_exe().expect("the test binary has a path"),
-        )
-        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-        .env(HOST_DIR, dir)
-        .env(HOST_FLAVOR, if multi_thread { "multi" } else { "current" })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&stderr).expect("the host's stderr file"))
-        .process_group(0)
-        .spawn()
-        .expect("the host starts");
+        );
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            host.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut child = host
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .env(HOST_DIR, dir)
+            .env(HOST_FLAVOR, if multi_thread { "multi" } else { "current" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).expect("the host's stderr file"))
+            .spawn()
+            .expect("the host starts");
         let pid = child.id() as i32;
         let stdout = child.stdout.take().expect("the host's stdout is piped");
         let (tx, events) = mpsc::channel();
