@@ -12538,3 +12538,432 @@ fn an_event_path_that_is_not_resolved_fails_the_case_with_its_reason() {
         "RIG: the case failed for another reason: {message}"
     );
 }
+
+/// NEW18: a line that Holon changed while the user pasted its parent.
+const NEW18_SEED: Seed = [
+    ("Notes", &["* a", "* b", "* c", "* d"]),
+    ("Other", &["* e", "** e1", "* f"]),
+];
+
+/// The line `line` and the lines below it, as `text` holds them.
+fn tree_text(text: &str, line: &EntityUri) -> String {
+    let stars = |part: &str| part.bytes().take_while(|b| *b == b'*').count();
+    let (start, heading) = line_text(text, line);
+    let below = text[start + heading.len()..]
+        .split_inclusive('\n')
+        .take_while(|l| !l.starts_with('*') || stars(l) > stars(heading));
+    std::iter::once(heading).chain(below).collect()
+}
+
+/// The user appends `tree` to Notes.org. The watcher does not report it.
+fn pasted_unheard(vault: &Vault, tree: &str) {
+    let notes = vault.at("Notes.org");
+    let text = std::fs::read_to_string(&notes).unwrap();
+    std::fs::write(&notes, format!("{}\n{tree}", text.trim_end_matches('\n'))).unwrap();
+}
+
+/// The user takes `line` and the lines below it out of `file`.
+fn user_takes_out(vault: &Vault, file: &str, line: &EntityUri) {
+    let path = vault.at(file);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let left = text.replace(&tree_text(&text, line), "");
+    user_writes(vault, &path, &left, FileChangeKind::Modify);
+}
+
+/// A vault with [`NEW18_SEED`] at rest, and the text of e with e1.
+async fn new18_vault(errors: &Errors) -> (Vault, String) {
+    let vault = Vault::boot_seeded(errors, &NEW18_SEED, None).await;
+    vault.settle().await;
+    vault.rest_after_scans().await;
+    let other = std::fs::read_to_string(vault.at("Other.org")).unwrap();
+    let tree = tree_text(&other, &EntityUri::block("e"));
+    (vault, tree)
+}
+
+async fn deliver_and_rest(vault: &Vault) {
+    vault.store.deliver();
+    vault.settle().await;
+    vault.rest_after_scans().await;
+}
+
+async fn paste_and_rest(vault: &Vault, tree: &str) {
+    pasted_unheard(vault, tree);
+    vault
+        .saves
+        .send(vault.at("Notes.org"), FileChangeKind::Modify)
+        .unwrap();
+    vault.settle().await;
+    vault.rest_after_scans().await;
+}
+
+/// The user copies e with e1 into Notes.org, and Holon makes `change`. Holon
+/// writes `change` to Other.org before it reads the paste. The gate of the
+/// polls stays closed, and the watcher has not reported the paste.
+async fn pasted_before_the_change<T>(
+    vault: &Vault,
+    tree: &str,
+    change: impl FnOnce(&Vault) -> (T, String),
+) -> T {
+    vault.close_poll_gate().await;
+    pasted_unheard(vault, tree);
+    let (changed, text) = change(vault);
+    vault.store.deliver();
+    let other = vault.at("Other.org");
+    let written = async {
+        while !std::fs::read_to_string(&other).unwrap().contains(&text)
+            || vault.idle.writeback_feed().applied() < vault.store.sent.load(Ordering::SeqCst)
+        {
+            assert_eq!(
+                vault.fs.poll_parked.load(Ordering::SeqCst),
+                0,
+                "RIG: a poll pass began before Other.org held the change; no verdict"
+            );
+            vault.tick().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), written)
+        .await
+        .expect("RIG: Other.org does not get the change");
+    let texts = vault.fs.texts.lock().unwrap();
+    let read = texts
+        .get(&canonical(&vault.at("Notes.org")))
+        .is_some_and(|all| {
+            all.iter()
+                .any(|t| t.by == By::HolonRead && t.text.contains(":ID: e\n"))
+        });
+    assert!(!read, "RIG: Holon read the paste before the change");
+    changed
+}
+
+/// Holon reads the paste of [`pasted_before_the_change`] now.
+async fn the_paste_is_heard(vault: &Vault) {
+    vault
+        .saves
+        .send(vault.at("Notes.org"), FileChangeKind::Modify)
+        .unwrap();
+    vault.open_poll_gate_after_events().await;
+    vault.settle().await;
+    vault.rest_after_scans().await;
+}
+
+/// Holon adds a line below `parent`: the line, and its text in a file.
+fn added_below(vault: &Vault, parent: &EntityUri) -> (EntityUri, String) {
+    let blocks = vault.store.blocks();
+    let parent = blocks.iter().position(|b| b.id == *parent).unwrap();
+    assert_eq!(vault.store.edit(&Edit::Add { parent, at: 0 }), 1);
+    let line = vault.store.adds.lock().unwrap().last().unwrap().clone();
+    let text = format!(":ID: {}\n", line.id());
+    (line, text)
+}
+
+async fn holon_moves_e_below_b(vault: &Vault) {
+    holon_moves(vault, "e", &EntityUri::block("b"), 0);
+    deliver_and_rest(vault).await;
+}
+
+/// The text of each of `lines` in the store, and in the one file that holds it.
+fn texts_of(vault: &Vault, lines: &[&EntityUri]) -> Vec<(String, Option<String>, Vec<String>)> {
+    let files: Vec<String> = vault
+        .files()
+        .values()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    lines
+        .iter()
+        .map(|line| {
+            let drawer = format!(":ID: {}\n", line.id());
+            let in_files = files.iter().filter(|text| text.contains(&drawer));
+            let heading = |text: &String| {
+                let first = line_text(text, line).1.lines().next().unwrap();
+                first.trim_start_matches('*').trim().to_string()
+            };
+            (
+                line.id().to_string(),
+                vault.store.world.block(line).map(|b| b.content),
+                in_files.map(heading).collect(),
+            )
+        })
+        .collect()
+}
+
+/// At rest and after a restart, the store and one file hold each line of
+/// `there` with its text, and neither holds a line of `gone`.
+async fn assert_new18_end(
+    errors: &Errors,
+    vault: Vault,
+    there: &[(&EntityUri, &str)],
+    gone: &[&EntityUri],
+) {
+    let lines: Vec<&EntityUri> = there
+        .iter()
+        .map(|(line, _)| *line)
+        .chain(gone.iter().copied())
+        .collect();
+    let stands = |(line, text): &(&EntityUri, &str)| {
+        let text = text.to_string();
+        (line.id().to_string(), Some(text.clone()), vec![text])
+    };
+    let expected: Vec<_> = there
+        .iter()
+        .map(stands)
+        .chain(
+            gone.iter()
+                .map(|line| (line.id().to_string(), None, vec![])),
+        )
+        .collect();
+    report(&vault, "rest");
+    assert_eq!(texts_of(&vault, &lines), expected, "at rest");
+    stop(&vault).await;
+    let again = start_again(errors, &vault).await;
+    again.rest_after_scans().await;
+    report(&again, "restarted");
+    assert_eq!(texts_of(&again, &lines), expected, "after a restart");
+    stop(&again).await;
+}
+
+/// The notices that name `line` with their kinds.
+fn notices_naming(vault: &Vault, line: &EntityUri) -> Vec<&'static str> {
+    let heard = vault.conditions.heard.lock().unwrap();
+    heard
+        .iter()
+        .filter(|h| h.blocks.iter().any(|b| b == line.id()))
+        .map(|h| h.notice)
+        .collect()
+}
+
+/// The lines of [`NEW18_SEED`] in Other.org.
+fn e_e1_f() -> [EntityUri; 3] {
+    ["e", "e1", "f"].map(EntityUri::block)
+}
+
+/// One forced order per test, with no input to draw, so none of them is a PBT.
+#[test]
+fn lines_holon_added_on_the_deepest_level_of_a_copy_stay_after_its_move() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        let (x, y) = pasted_before_the_change(&vault, &tree, |vault| {
+            let (x, _) = added_below(vault, &e1);
+            let (y, text) = added_below(vault, &e1);
+            ((x, y), text)
+        })
+        .await;
+        the_paste_is_heard(&vault).await;
+        holon_moves_e_below_b(&vault).await;
+        let there = [
+            (&e, "e"),
+            (&e1, "e1"),
+            (&f, "f"),
+            (&x, x.id()),
+            (&y, y.id()),
+        ];
+        assert_new18_end(&errors, vault, &there, &[]).await;
+    });
+}
+
+/// The user cuts e, Holon puts it back because it added lines below e1, and
+/// the user pastes e after that.
+#[test]
+fn lines_holon_added_below_a_cut_line_stay_after_its_paste_and_holons_move() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        user_takes_out(&vault, "Other.org", &e);
+        let (x, _) = added_below(&vault, &e1);
+        let (y, text) = added_below(&vault, &e1);
+        deliver_and_rest(&vault).await;
+        let other = std::fs::read_to_string(vault.at("Other.org")).unwrap();
+        assert!(
+            other.contains(&text),
+            "RIG: Holon did not put e back: {other}"
+        );
+        paste_and_rest(&vault, &tree).await;
+        holon_moves_e_below_b(&vault).await;
+        let there = [
+            (&e, "e"),
+            (&e1, "e1"),
+            (&f, "f"),
+            (&x, x.id()),
+            (&y, y.id()),
+        ];
+        assert_new18_end(&errors, vault, &there, &[]).await;
+    });
+}
+
+/// The first half: a deletion in a reported copy only is no deletion of the
+/// line.
+#[test]
+fn a_line_the_user_deleted_in_a_reported_copy_only_stays_after_holons_move() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        paste_and_rest(&vault, &tree).await;
+        user_takes_out(&vault, "Notes.org", &e1);
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        holon_moves_e_below_b(&vault).await;
+        let there = [(&e, "e"), (&e1, "e1"), (&f, "f")];
+        assert_new18_end(&errors, vault, &there, &[]).await;
+    });
+}
+
+/// The second half: after Holon's move the file holds the line, and a deletion
+/// there holds.
+#[test]
+fn a_line_the_user_deletes_after_holons_move_of_its_copy_stays_deleted() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        let x = pasted_before_the_change(&vault, &tree, |vault| added_below(vault, &e)).await;
+        the_paste_is_heard(&vault).await;
+        holon_moves_e_below_b(&vault).await;
+        user_takes_out(&vault, "Notes.org", &x);
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        let there = [(&e, "e"), (&e1, "e1"), (&f, "f")];
+        assert_new18_end(&errors, vault, &there, &[&x]).await;
+    });
+}
+
+/// A restart between the paste and Holon's move, after Holon read the paste
+/// and, with `unread`, before.
+fn a_restart_before_holons_move(unread: bool) {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        let x = pasted_before_the_change(&vault, &tree, |vault| added_below(vault, &e)).await;
+        if unread {
+            vault.fs.poll_held.store(false, Ordering::SeqCst);
+        } else {
+            the_paste_is_heard(&vault).await;
+        }
+        stop(&vault).await;
+        let again = start_again(&errors, &vault).await;
+        again.rest_after_scans().await;
+        holon_moves_e_below_b(&again).await;
+        let there = [(&e, "e"), (&e1, "e1"), (&f, "f"), (&x, x.id())];
+        assert_new18_end(&errors, again, &there, &[]).await;
+    });
+}
+
+#[test]
+fn a_line_holon_added_below_a_copy_stays_after_a_restart_and_holons_move() {
+    a_restart_before_holons_move(false);
+}
+
+#[test]
+fn a_line_holon_added_below_an_unread_copy_stays_after_a_restart_and_holons_move() {
+    a_restart_before_holons_move(true);
+}
+
+/// Notes.org holds the copy of e from an earlier save, and the user saves it
+/// again after Holon added a line.
+#[test]
+fn a_line_holon_added_below_an_old_copy_stays_after_holons_move() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        paste_and_rest(&vault, &tree).await;
+        let (x, _) = added_below(&vault, &e);
+        deliver_and_rest(&vault).await;
+        let notes = vault.at("Notes.org");
+        let text = std::fs::read_to_string(&notes).unwrap();
+        user_writes(
+            &vault,
+            &notes,
+            &by_the_user(&text, "d"),
+            FileChangeKind::Modify,
+        );
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        holon_moves_e_below_b(&vault).await;
+        let there = [(&e, "e"), (&e1, "e1"), (&f, "f"), (&x, x.id())];
+        assert_new18_end(&errors, vault, &there, &[]).await;
+    });
+}
+
+/// #2145, pinned: the user copies e with e1 into Notes.org, Holon changes the
+/// text of `changed`, and Holon moves e below b. The user sees the old text
+/// again, and no notice tells that Holon's text is gone.
+fn the_old_text_comes_back_pinned_2145(changed: &'static str) {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        let line = EntityUri::block(changed);
+        pasted_before_the_change(&vault, &tree, |vault| {
+            let text = format!("{changed} changed in Holon");
+            holon_changes(vault, &line, &text);
+            ((), text)
+        })
+        .await;
+        the_paste_is_heard(&vault).await;
+        holon_moves_e_below_b(&vault).await;
+        let copies = files_in(&std::fs::canonicalize(vault.root.path()).unwrap()).1;
+        assert!(
+            copies.is_empty(),
+            "pin of #2145: no conflict copy, {copies:?}"
+        );
+        let notices = notices_naming(&vault, &line);
+        assert!(
+            notices
+                .iter()
+                .all(|n| ["block_in_two_files", "block_in_one_file_again"].contains(n)),
+            "pin of #2145: no notice of the lost text, {notices:?}"
+        );
+        let there = [(&e, "e"), (&e1, "e1"), (&f, "f")];
+        assert_new18_end(&errors, vault, &there, &[]).await;
+    });
+}
+
+#[test]
+fn known_red_2145_the_old_text_of_a_copied_line_comes_back() {
+    the_old_text_comes_back_pinned_2145("e");
+}
+
+#[test]
+fn known_red_2145_the_old_text_of_a_line_below_a_copied_line_comes_back() {
+    the_old_text_comes_back_pinned_2145("e1");
+}
+
+/// The user copies e into Notes.org, Holon adds a line below e, and the user
+/// takes e with its lines out of Other.org.
+fn a_later_cut(paste_read_first: bool) {
+    on_a_fresh_rig_running(move |errors| async move {
+        let (vault, tree) = new18_vault(&errors).await;
+        let [e, e1, f] = e_e1_f();
+        let x = if paste_read_first {
+            paste_and_rest(&vault, &tree).await;
+            let (x, _) = added_below(&vault, &e);
+            deliver_and_rest(&vault).await;
+            x
+        } else {
+            let x = pasted_before_the_change(&vault, &tree, |vault| added_below(vault, &e)).await;
+            the_paste_is_heard(&vault).await;
+            x
+        };
+        user_takes_out(&vault, "Other.org", &e);
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        let seeded = [(&e, "e"), (&e1, "e1"), (&f, "f")];
+        if paste_read_first {
+            let there = [seeded[0], seeded[1], seeded[2], (&x, x.id())];
+            assert_new18_end(&errors, vault, &there, &[]).await;
+        } else {
+            let notices = notices_naming(&vault, &x);
+            assert!(notices.is_empty(), "pin of #2145: no notice, {notices:?}");
+            assert_new18_end(&errors, vault, &seeded, &[&x]).await;
+        }
+    });
+}
+
+#[test]
+fn a_line_holon_added_after_the_paste_was_read_stays_when_the_user_cuts_the_first_place() {
+    a_later_cut(true);
+}
+
+/// #2145, pinned: the user sees e in Notes.org without the line that Holon
+/// added, and no notice names that line.
+#[test]
+fn known_red_2145_a_later_cut_of_the_first_place_loses_the_line_holon_added() {
+    a_later_cut(false);
+}

@@ -5457,7 +5457,8 @@ impl FileSyncController {
                         Some(base_block)
                             if !fields_differ(base_block, &store_terms, positional) =>
                         {
-                            false
+                            // The base can hold a line newer than the copy.
+                            on_conflict == OnConflict::TakeStore
                         }
                         Some(_) => plan.decide(
                             format!("{id}: edited in Holon, deleted from the copy"),
