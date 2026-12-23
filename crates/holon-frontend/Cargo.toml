@@ -118,6 +118,10 @@ name = "keystroke_conformance"
 path = "tests/keystroke_conformance.rs"
 
 [[test]]
+name = "drawn_order_matches_store"
+path = "tests/drawn_order_matches_store.rs"
+
+[[test]]
 name = "interpretation_cost"
 path = "tests/interpretation_cost.rs"
 
