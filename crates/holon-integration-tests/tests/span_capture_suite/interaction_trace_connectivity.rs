@@ -10,17 +10,15 @@
 //! READ-BACK — the mirror apply joins the trace of the pass that wrote the row.
 //! `SqlOperationProvider`'s batch writer stamps `_change_origin` from the
 //! writing span, Turso's CDC reassembles it into `BatchMetadata.trace_context`,
-//! and `LiveData::subscribe` re-parents `live_data.apply_batch` to it. Asserted
-//! by requiring that span to carry a parent — it runs on an actor that outlives
-//! every interaction, so a parent can only have come across the CDC hop.
-//!
-//! The two are one trace: the Loro→SQL pass parents to the span of the newest
-//! commit it projects and links the rest, so the row it writes, and the mirror
-//! apply of that row, carry the interaction's trace. `key_event_trace.rs`
-//! asserts that chain from the editor's key event to the e2e close.
+//! and `LiveData::subscribe` re-parents `live_data.apply_batch` to it. The org
+//! write-back pass takes its origins from the block feed in the same way.
+//! Asserted by requiring both spans to name the write, as parent or in a link:
+//! a batch or pass that serves several writers has one parent and links the
+//! rest. `key_event_trace.rs` asserts that chain from the editor's key event to
+//! the e2e close.
 //!
 //! Run: `cargo nextest run -p holon-integration-tests --features pbt \
-//!       --test interaction_trace_connectivity`
+//!       -E 'test(interaction_trace_connectivity)'`
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -29,6 +27,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use holon_api::Value;
+use holon_integration_tests::polling::Probe;
+use holon_integration_tests::polling::wait_until;
 use holon_integration_tests::test_environment::TestEnvironment;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
@@ -62,6 +62,12 @@ const BACKGROUND_ROOTS: &[&str] = &["live_data.subscribe_actor", "live_data.stre
 /// the context the block feed carried on the message.
 const ORG_WRITE_BACK_PASS: &str = "org.on_block_feed";
 
+/// One batch applied to a reactive mirror.
+const MIRROR_APPLY: &str = "live_data.apply_batch";
+
+/// Detects a hang only.
+const HANG: Duration = Duration::from_secs(60);
+
 fn trace_id(span: &SpanData) -> String {
     format!("{:032x}", span.span_context.trace_id())
 }
@@ -85,8 +91,90 @@ pub(super) async fn pick_target(session: &holon_frontend::FrontendSession) -> St
         .expect("seeded vault must contain an editable content block")
 }
 
+/// The document of the write queued first, and the one of the observed write.
+const AHEAD_DOC: &str = "trace-ahead";
+const OWN_DOC: &str = "trace-own";
+
+/// Park the write-back loop in a vault scan and queue a write to
+/// [`AHEAD_DOC`], so that the next write shares its write-back pass and is not
+/// the pass's first writer.
+async fn queue_another_write_first(env: &TestEnvironment) {
+    env.settle().await;
+    env.org_fs.hold_scans();
+    env.org_fs.scan_parked().await;
+    set_content(env, AHEAD_DOC).await;
+    wait_for_queued_documents(env, 1).await;
+}
+
+async fn set_content(env: &TestEnvironment, block: &str) {
+    let params = HashMap::from([
+        ("id".to_string(), Value::String(format!("block:{block}"))),
+        ("field".to_string(), Value::String("content".to_string())),
+        ("value".to_string(), Value::String("edited".to_string())),
+    ]);
+    env.execute_operation("block", "set_field", params)
+        .await
+        .unwrap_or_else(|e| panic!("edit {block}: {e:#}"));
+}
+
+/// Wait until `n` documents have a re-render queued.
+async fn wait_for_queued_documents(env: &TestEnvironment, n: usize) {
+    let idle = env
+        .injector()
+        .expect("a booted app has an injector")
+        .resolve::<holon_orgmode::OrgSyncIdleSignal>();
+    wait_until("documents queued for write-back", HANG, || async {
+        let documents = idle.queued_renders().documents();
+        match documents.len() == n {
+            true => Probe::Reached(()),
+            false => Probe::NotYet(format!("{documents:?}, not {n}")),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn is_block_apply(span: &SpanData) -> bool {
+    span.name == MIRROR_APPLY
+        && span
+            .attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == "source" && kv.value.as_str() == "block")
+}
+
+/// Ends with the first `block` mirror apply that names the interaction, by
+/// parent or link. The interaction's root must have ended.
+async fn own_mirror_apply(collector: &SpanCollector) {
+    for applies in 1.. {
+        collector.wait_for_spans(MIRROR_APPLY, applies).await;
+        let spans = collector.finished_spans();
+        let root = spans
+            .iter()
+            .find(|s| s.name == ROOT_SPAN)
+            .expect("the root has ended");
+        let own = reachable_with_links(&spans, root);
+        if spans
+            .iter()
+            .any(|s| is_block_apply(s) && own.contains(&s.span_context.span_id()))
+        {
+            return;
+        }
+    }
+}
+
 #[test]
 fn one_interaction_produces_one_connected_trace() {
+    one_connected_trace(false);
+}
+
+/// Not a property test: the one event order it needs is forced, so there is
+/// no input to draw.
+#[test]
+fn a_write_back_pass_shared_with_an_earlier_write_is_still_claimed() {
+    one_connected_trace(true);
+}
+
+fn one_connected_trace(behind_another_write: bool) {
     // Installs the OTel tracer provider and the global subscriber. Must run
     // before the SUT boots or the interaction's spans go uncollected.
     let collector = SpanCollector::global();
@@ -99,6 +187,14 @@ fn one_interaction_produces_one_connected_trace() {
     let runtime = Arc::new(builder.build().expect("tokio runtime"));
     runtime.clone().block_on(async move {
         let env = TestEnvironment::new(runtime.clone()).unwrap();
+        if behind_another_write {
+            for id in [AHEAD_DOC, OWN_DOC] {
+                let org = format!("* seeded\n:PROPERTIES:\n:ID: {id}\n:END:\n");
+                env.write_org_file(&format!("{id}.org"), &org)
+                    .await
+                    .expect("seed a document");
+            }
+        }
         env.start_app(true).await.expect("start_app");
 
         let session = env.session_arc();
@@ -108,7 +204,12 @@ fn one_interaction_produces_one_connected_trace() {
             .expect("start_app must resolve a ReactiveEngine")
             .clone();
 
-        let target_id = pick_target(&session).await;
+        let target_id = if behind_another_write {
+            queue_another_write_first(&env).await;
+            format!("block:{OWN_DOC}")
+        } else {
+            pick_target(&session).await
+        };
 
         // Drop every span the boot emitted; what remains is the interaction's.
         collector.reset();
@@ -136,34 +237,20 @@ fn one_interaction_produces_one_connected_trace() {
         .await
         .expect("set_field dispatch");
 
-        // The write-back trails the op return.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            // Wait for the PROPERTY, not for a proxy: the controller also runs
-            // unattributed passes (boot seeding, the ingest poll), and stopping
-            // at the first `org.on_block_feed` to appear routinely stopped
-            // before the attributed one had run.
-            let spans = collector.finished_spans();
-            let attributed: Vec<String> = spans
-                .iter()
-                .filter(|s| s.name == "live_data.apply_batch")
-                .filter(|s| s.parent_span_id != SpanId::INVALID)
-                .filter(|s| {
-                    s.attributes
-                        .iter()
-                        .any(|kv| kv.key.as_str() == "source" && kv.value.as_str() == "block")
-                })
-                .map(trace_id)
-                .collect();
-            if !attributed.is_empty()
-                && spans
-                    .iter()
-                    .any(|s| s.name == ORG_WRITE_BACK_PASS && attributed.contains(&trace_id(s)))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        if behind_another_write {
+            wait_for_queued_documents(&env, 2).await;
+            env.org_fs.release_scans();
         }
+
+        // The write-back trails the op return. Settled, every pass that serves
+        // this write has ended.
+        env.settle().await;
+        tokio::time::timeout(HANG, collector.wait_for_spans(ROOT_SPAN, 1))
+            .await
+            .unwrap_or_else(|_| panic!("the write settled, but its `{ROOT_SPAN}` never ended"));
+        let mirror_attributed = tokio::time::timeout(HANG, own_mirror_apply(collector))
+            .await
+            .is_ok();
 
         let spans = collector.finished_spans();
         let root = spans
@@ -217,12 +304,15 @@ fn one_interaction_produces_one_connected_trace() {
         }
         for span in &spans {
             println!(
-                "SPAN {:<32} trace={} span={:016x} parent={:016x} links={}",
+                "SPAN {:<32} trace={} span={:016x} parent={:016x} links={:?}",
                 span.name,
                 trace_id(span),
                 span.span_context.span_id(),
                 span.parent_span_id,
-                span.links.len()
+                span.links
+                    .iter()
+                    .map(|l| l.span_context.span_id().to_string())
+                    .collect::<Vec<_>>()
             );
         }
 
@@ -275,10 +365,7 @@ fn one_interaction_produces_one_connected_trace() {
         // The mirror apply runs on the LiveData actor, off the writing task. It
         // can only carry a parent if the write's trace context survived the
         // `_change_origin` round trip through Turso's CDC.
-        let applies: Vec<&SpanData> = spans
-            .iter()
-            .filter(|s| s.name == "live_data.apply_batch")
-            .collect();
+        let applies: Vec<&SpanData> = spans.iter().filter(|s| s.name == MIRROR_APPLY).collect();
         assert!(
             !applies.is_empty(),
             "no `live_data.apply_batch` span: the mirror never applied the write"
@@ -300,14 +387,7 @@ fn one_interaction_produces_one_connected_trace() {
         // `_change_origin` (`focus_roots`, and the two live-entity reads), so
         // their batches structurally cannot be attributed — measured, task #27.
         // The `block` source can be, and is, asserted below.
-        let block_applies: Vec<&&SpanData> = applies
-            .iter()
-            .filter(|a| {
-                a.attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "source" && kv.value.as_str() == "block")
-            })
-            .collect();
+        let block_applies: Vec<&&SpanData> = applies.iter().filter(|a| is_block_apply(a)).collect();
         assert!(
             !block_applies.is_empty(),
             "no `live_data.apply_batch` for the `block` source: the one mirror whose \
@@ -317,26 +397,25 @@ fn one_interaction_produces_one_connected_trace() {
         // `(None, None)` when no OTel context is in scope, so the boot ingest's
         // own rows carry an EMPTY origin and their batches are honestly
         // unattributable. They keep arriving during this window. The claim is
-        // that the write this interaction issued is attributed.
-        let parented_applies: Vec<&&&SpanData> = block_applies
-            .iter()
-            .filter(|a| a.parent_span_id != SpanId::INVALID)
-            .collect();
+        // that the write this interaction issued is attributed: by parenthood,
+        // or by a link when a batch or pass serves an earlier writer too.
         assert!(
-            !parented_applies.is_empty(),
-            "every `block` mirror apply is an unparented root: this mirror's rows DO carry \
-             `_change_origin`, so a total absence of parents is a break in the stamp → CDC \
-             → re-parent chain, not the boot-ingest case"
+            mirror_attributed,
+            "no `block` mirror apply is reached from the interaction, by parent or link: this \
+             mirror's rows DO carry `_change_origin`, so its total absence is a break in the \
+             stamp → CDC → re-parent chain, not the boot-ingest case"
         );
+
+        let own = reachable_with_links(&spans, root);
+        let own_applies = block_applies
+            .iter()
+            .filter(|a| own.contains(&a.span_context.span_id()));
 
         // (d) THE WRITE-BACK PASS IS BILLABLE. `org.on_block_feed` runs on the
         // file-sync controller task, spawned at container construction, and is
         // fed over a channel by a second such task — so before the provenance
         // the feed now carries, it could only be a child of the process boot.
-        // It joins the trace of the pass that WROTE the row (the same trace the
-        // mirror apply joins), not the interaction's: the Loro→SQL projection
-        // between them is a long-lived pass, and that gap is this file's
-        // standing caveat, not this assertion's business.
+        // It names the pass that WROTE the row, as its parent or in a link.
         let write_backs: Vec<&SpanData> = spans
             .iter()
             .filter(|s| s.name == ORG_WRITE_BACK_PASS)
@@ -346,7 +425,7 @@ fn one_interaction_produces_one_connected_trace() {
             "no `{ORG_WRITE_BACK_PASS}` span: this draw never reached the feed-driven org \
              write-back, so the attribution below would be vacuous"
         );
-        let apply_traces: Vec<String> = parented_applies.iter().map(|a| trace_id(a)).collect();
+        let apply_traces: Vec<String> = own_applies.map(|a| trace_id(a)).collect();
         // Existence, not universality: the controller also runs passes no
         // interaction asked for — boot seeding, the ingest poll — and those are
         // roots of their own, because the task they run on is spawned at
@@ -355,7 +434,7 @@ fn one_interaction_produces_one_connected_trace() {
         assert!(
             write_backs
                 .iter()
-                .any(|pass| apply_traces.contains(&trace_id(pass))),
+                .any(|pass| own.contains(&pass.span_context.span_id())),
             "no `{ORG_WRITE_BACK_PASS}` joined a trace the `block` mirror applied \
              ({apply_traces:?}): the passes sit in {:?}, so the feed's provenance never \
              reached the write-back and the org write this interaction caused is billable \
@@ -431,7 +510,7 @@ fn a_consolidated_batch_links_every_writer_past_the_first() {
             if let Some(s) = collector
                 .finished_spans()
                 .into_iter()
-                .find(|s| s.name == "live_data.apply_batch")
+                .find(|s| s.name == MIRROR_APPLY)
             {
                 break s;
             }
