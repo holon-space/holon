@@ -2,6 +2,9 @@
 //! the store holds: the real compiled query, the real streaming tree driver,
 //! and the real block operations of one booted session. The oracle reads
 //! `parent_id` and `sort_key` of the `block` relation directly.
+//!
+//! A view over a query without its sort column cannot know the order: it draws
+//! an error that names the column and the query.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -15,9 +18,11 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::QueryLanguage;
 use holon_api::Value;
+use holon_api::render_types::RenderExpr;
 use holon_frontend::LiveBlock;
 use holon_frontend::QueryContext;
 use holon_frontend::ReactiveViewModel;
+use holon_frontend::RenderContext;
 use holon_frontend::RowOrigin;
 use holon_frontend::config::CrdtPreferences;
 use holon_frontend::config::HolonConfig;
@@ -579,4 +584,486 @@ fn focused_children_draws_siblings_in_store_order() {
 #[test]
 fn a_query_that_gives_sort_key_draws_siblings_in_store_order() {
     check(Source::WithSortKey);
+}
+
+/// The one view that takes its order from the `ORDER BY` of its query.
+const ORDERED_BY_QUERY: &str = "list, order of the query";
+
+/// Each view that sorts, by `sort_key`: written as `col(..)`, as a descending
+/// string, as the key of the roots alone, or left to the view's own choice.
+const SORTING_VIEWS: [(&str, &str); 13] = [
+    (
+        ORDERED_BY_QUERY,
+        r#"list(#{item_template: text(col("content"))})"#,
+    ),
+    (
+        "list",
+        r#"list(#{sortkey: col("sort_key"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "list, descending",
+        r#"list(#{sortkey: "-sort_key", item_template: text(col("content"))})"#,
+    ),
+    (
+        "table",
+        r#"table(#{sortkey: col("sort_key"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "table with columns",
+        r#"table(#{sortkey: col("sort_key"), columns: [#{header: "A", cell: col("content")}]})"#,
+    ),
+    (
+        "columns",
+        r#"columns(#{sortkey: col("sort_key"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "tree",
+        r#"tree(#{parent_id: col("parent_id"), sortkey: col("sort_key"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "tree, descending",
+        r#"tree(#{parent_id: col("parent_id"), sortkey: "-sort_key", item_template: text(col("content"))})"#,
+    ),
+    (
+        "tree, own choice",
+        r#"tree(#{parent_id: col("parent_id"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "tree, roots descending",
+        r#"tree(#{parent_id: col("parent_id"), sortkey: col("content"), item_template: text(col("content")), rules: [#{when: eq("level", 0), override: #{sortkey: "-sort_key"}}]})"#,
+    ),
+    (
+        "outline",
+        r#"outline(#{parent_id: col("parent_id"), sortkey: col("sort_key"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "outline, own choice",
+        r#"outline(#{parent_id: col("parent_id"), item_template: text(col("content"))})"#,
+    ),
+    (
+        "board",
+        r#"board(#{lane_field: "task_state", item_template: text(col("content"))})"#,
+    ),
+];
+
+/// The messages of the error nodes drawn anywhere in `node`.
+fn errors(node: &ReactiveViewModel, out: &mut Vec<String>) {
+    if node.is_error() {
+        out.push(node.prop_str("message").expect("an error has a message"));
+    }
+    for child in &node.children {
+        errors(child, out);
+    }
+    if let Some(view) = &node.collection {
+        for item in view.children_snapshot() {
+            errors(&item, out);
+        }
+    }
+    if let Some(slot) = &node.slot {
+        errors(&slot.content.get_cloned(), out);
+    }
+}
+
+/// What a view shows once it has drawn an error or every line of `want`.
+#[derive(Debug)]
+struct Shown {
+    lines: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Shown {
+    fn of(tree: &ReactiveViewModel, page: &str) -> Self {
+        let mut found = Vec::new();
+        errors(tree, &mut found);
+        Self {
+            lines: drawn(tree, page),
+            errors: found,
+        }
+    }
+}
+
+async fn shown_live(booted: &Booted, live: &mut LiveBlock, page: &str, want: &[String]) -> Shown {
+    use futures::FutureExt;
+    use futures::StreamExt;
+    let services: Arc<dyn BuilderServices> = booted.engine.clone();
+    let start = tokio::time::Instant::now();
+    loop {
+        while let Some(Some(tree)) = live.structural_changes.next().now_or_never() {
+            holon_frontend::reactive_view::start_reactive_views(
+                &tree,
+                &services,
+                &services.runtime_handle(),
+            );
+            live.tree = tree;
+        }
+        let shown = Shown::of(&live.tree, page);
+        let all = shown.lines.iter().collect::<BTreeSet<_>>() == want.iter().collect();
+        if all || !shown.errors.is_empty() || start.elapsed() > GUARD {
+            return shown;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Every sorting view over a page whose query leaves `sort_key` out, or gives
+/// it: live from zero and from two lines with one more arriving, and as a
+/// snapshot of the same rows. All members run, so nothing is drawn at random.
+async fn views_over(booted: &Booted, with_sort_key: bool) -> Vec<String> {
+    let columns = if with_sort_key {
+        "id, parent_id, content, sort_key"
+    } else {
+        "id, parent_id, content"
+    };
+    let mut wrong = Vec::new();
+    for (view, dsl) in SORTING_VIEWS {
+        let expr = holon_api::render_dsl::parse_render_dsl(dsl).expect("the view parses");
+        for before in [0usize, 2] {
+            let salt = uuid::Uuid::new_v4().as_u128() >> 64;
+            let page = fresh(salt);
+            booted.create(&page, "block:root-layout").await;
+            // The order of these ids is neither the order asked for nor its
+            // reverse.
+            let ids: Vec<String> = [0x8888, 0xffff, 0x1111][2 - before..]
+                .iter()
+                .map(|lead| fresh((lead << 112) | salt))
+                .collect();
+            for id in &ids[..before] {
+                booted.create(id, &page).await;
+            }
+            let by_query = view == ORDERED_BY_QUERY;
+            let order_by = if by_query { " ORDER BY sort_key" } else { "" };
+            let query = format!("SELECT {columns} FROM block WHERE parent_id = '{page}'{order_by}");
+            let (_key, mut live) = booted.engine.watch_query_live(
+                query.clone(),
+                QueryLanguage::HolonSql,
+                expr.clone(),
+                None,
+                booted.engine.clone(),
+            );
+            let mut seen = Vec::new();
+            if before > 0 {
+                let shown = shown_live(booted, &mut live, &page, &ids[..before]).await;
+                seen.push(("live, first paint", before, shown));
+            }
+            booted.create(&ids[before], &page).await;
+            let shown = shown_live(booted, &mut live, &page, &ids).await;
+            seen.push(("live, a line arrives", before + 1, shown));
+
+            // A snapshot has no query, so none it could take its order from.
+            if !by_query {
+                let mut rows = booted.select(query.clone()).await;
+                rows.sort_by_key(|row| row["id"].as_string().map(str::to_string));
+                let ctx = RenderContext {
+                    data_rows: rows.into_iter().map(Arc::new).collect::<Vec<_>>().into(),
+                    ..Default::default()
+                };
+                let tree = booted.engine.interpret(&expr, &ctx);
+                seen.push(("snapshot", before + 1, Shown::of(&tree, &page)));
+            }
+
+            for (path, count, shown) in seen {
+                let mut order = ids[..count].to_vec();
+                if view.ends_with("descending") {
+                    order.reverse();
+                }
+                // A snapshot holds rows only, so its error cannot name a query.
+                let right = if with_sort_key {
+                    shown.errors.is_empty() && shown.lines == order
+                } else {
+                    shown.errors.iter().any(|e| {
+                        e.contains("sort_key") && (path == "snapshot" || e.contains(&query))
+                    })
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{view} ({path}, {count} lines)\n   asked: {order:?}\n   drawn: {:?}\n   errors: {:?}",
+                        shown.lines, shown.errors
+                    ));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+fn check_views(with_sort_key: bool, claim: &str) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let booted = runtime.block_on(boot(false));
+    let wrong = runtime.block_on(views_over(&booted, with_sort_key));
+    assert!(
+        wrong.is_empty(),
+        "{claim}; {} do not:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_view_without_its_sort_column_draws_an_error_naming_it() {
+    check_views(
+        false,
+        "a view over a query without `sort_key` draws an error with the column and the query",
+    );
+}
+
+#[test]
+fn a_view_with_its_sort_column_draws_the_lines_in_order() {
+    check_views(true, "a view over a query with `sort_key` draws its order");
+}
+
+/// A template of `assets/default` and the query whose rows it draws.
+struct Binding {
+    place: String,
+    query: String,
+    language: QueryLanguage,
+    template: RenderExpr,
+}
+
+/// The `live_query(..)` calls inside `expr`.
+fn live_queries(place: &str, expr: &RenderExpr, out: &mut Vec<Binding>) {
+    if let RenderExpr::FunctionCall { name, args } = expr {
+        if name == "live_query" {
+            let arg = |wanted: &str| {
+                args.iter()
+                    .find(|a| a.name.as_deref() == Some(wanted))
+                    .map(|a| &a.value)
+            };
+            for (key, language) in [
+                ("prql", QueryLanguage::HolonPrql),
+                ("sql", QueryLanguage::HolonSql),
+                ("gql", QueryLanguage::HolonGql),
+            ] {
+                if let Some(RenderExpr::Literal {
+                    value: Value::String(query),
+                }) = arg(key)
+                {
+                    out.push(Binding {
+                        place: format!("{place}, live_query"),
+                        query: query.clone(),
+                        language,
+                        template: arg("item_template").expect("an item template").clone(),
+                    });
+                }
+            }
+        }
+    }
+    for child in expr.children() {
+        live_queries(place, child, out);
+    }
+}
+
+/// The columns `expr` reads from its own rows, sort keys included.
+fn columns_read(expr: &RenderExpr, out: &mut BTreeSet<String>) {
+    let mut sort_key = |name: &str, value: &RenderExpr| {
+        if let (
+            "sortkey" | "sort_key",
+            RenderExpr::Literal {
+                value: Value::String(spec),
+            },
+        ) = (name, value)
+        {
+            out.insert(holon_api::render_eval::parse_sort_key(spec).0.to_string());
+        }
+    };
+    match expr {
+        RenderExpr::FunctionCall { name, .. } if name == "live_query" => return,
+        RenderExpr::FunctionCall { args, .. } => {
+            for arg in args {
+                sort_key(arg.name.as_deref().unwrap_or_default(), &arg.value);
+            }
+        }
+        RenderExpr::Object { fields } => {
+            for (name, value) in fields {
+                sort_key(name, value);
+            }
+        }
+        RenderExpr::ColumnRef { name } => {
+            out.insert(name.clone());
+        }
+        _ => {}
+    }
+    for child in expr.children() {
+        columns_read(child, out);
+    }
+}
+
+async fn shipped_bindings(booted: &Booted) -> Vec<Binding> {
+    let parse = |place: &str, dsl: &str| {
+        holon_api::render_dsl::parse_render_dsl(dsl).unwrap_or_else(|e| panic!("{place}: {e:#}"))
+    };
+    let mut out = Vec::new();
+
+    let sources = booted
+        .select(
+            "SELECT id, parent_id, content, source_language FROM block \
+             WHERE content_type = 'source'"
+                .to_string(),
+        )
+        .await;
+    let text = |row: &HashMap<String, Value>, column: &str| {
+        row[column].as_string().expect("a text column").to_string()
+    };
+    for render in sources
+        .iter()
+        .filter(|row| text(row, "source_language") == "render")
+    {
+        let place = text(render, "id");
+        let template = parse(&place, &text(render, "content"));
+        live_queries(&place, &template, &mut out);
+        for query in sources
+            .iter()
+            .filter(|row| row["parent_id"] == render["parent_id"])
+        {
+            let language = match text(query, "source_language").as_str() {
+                "holon_sql" => QueryLanguage::HolonSql,
+                "holon_prql" => QueryLanguage::HolonPrql,
+                "holon_gql" => QueryLanguage::HolonGql,
+                _ => continue,
+            };
+            out.push(Binding {
+                place: place.clone(),
+                query: text(query, "content"),
+                language,
+                template: template.clone(),
+            });
+        }
+    }
+
+    for (profile, yaml) in [
+        (
+            "block",
+            include_str!("../../../assets/default/types/block_profile.yaml"),
+        ),
+        (
+            "collection",
+            include_str!("../../../assets/default/types/collection_profile.yaml"),
+        ),
+    ] {
+        let yaml: serde_yaml::Value = serde_yaml::from_str(yaml).expect("the profile parses");
+        for variant in yaml["variants"].as_sequence().expect("variants") {
+            let place = format!("{profile}: {}", variant["name"].as_str().expect("a name"));
+            let template = parse(&place, variant["render"].as_str().expect("a render"));
+            live_queries(&place, &template, &mut out);
+            if profile == "collection" {
+                out.push(Binding {
+                    place,
+                    query: "from children".to_string(),
+                    language: QueryLanguage::HolonPrql,
+                    template,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The columns of the rows that `binding` hands to its template.
+async fn columns_given(
+    booted: &Booted,
+    binding: &Binding,
+    context: &QueryContext,
+) -> BTreeSet<String> {
+    use futures::StreamExt;
+    let mut stream = booted
+        .engine
+        .query_engine()
+        .expect("query engine")
+        .watch_query(
+            &binding.query,
+            binding.language,
+            HashMap::new(),
+            Some(context.clone()),
+            holon_api::render_requirements::RenderRequirements::none(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e:#}", binding.place));
+    let batch = tokio::time::timeout(GUARD, stream.next())
+        .await
+        .expect("first batch hang guard")
+        .expect("a watch starts with a batch");
+    let first = batch.inner.items.iter().find_map(|change| match change {
+        holon_api::Change::Created { data, .. } => Some(data.keys().cloned().collect()),
+        _ => None,
+    });
+    if let Some(columns) = first {
+        return columns;
+    }
+    // No row here: the outer join gives one row of the query's columns.
+    assert_eq!(
+        binding.language,
+        QueryLanguage::HolonSql,
+        "{}",
+        binding.place
+    );
+    let rows = booted
+        .select(format!(
+            "SELECT q.* FROM (SELECT 1 AS one) o LEFT JOIN ({}) q ON 1 = 1",
+            binding.query
+        ))
+        .await;
+    rows[0].keys().cloned().collect()
+}
+
+#[test]
+fn a_shipped_query_gives_every_column_its_template_reads() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let booted = runtime.block_on(boot(false));
+    let missing = runtime.block_on(async {
+        let page = fresh(uuid::Uuid::new_v4().as_u128());
+        booted.create(&page, "block:root-layout").await;
+        booted
+            .create(&fresh(uuid::Uuid::new_v4().as_u128()), &page)
+            .await;
+        for region in ["main", "right_sidebar"] {
+            booted
+                .execute(
+                    "navigation",
+                    "focus",
+                    &[
+                        ("region", Value::String(region.into())),
+                        ("block_id", Value::String(page.clone())),
+                    ],
+                )
+                .await;
+        }
+        let uri = EntityUri::parse(&page).expect("page id");
+        let path = booted
+            .engine
+            .query_engine()
+            .expect("query engine")
+            .lookup_block_path(&uri)
+            .await
+            .expect("the page has a path");
+        let context = QueryContext::for_block_with_path(&uri, Some(uri.clone()), path);
+
+        let mut missing = Vec::new();
+        for binding in shipped_bindings(&booted).await {
+            let mut read = BTreeSet::new();
+            columns_read(&binding.template, &mut read);
+            if read.is_empty() {
+                continue;
+            }
+            let given = columns_given(&booted, &binding, &context).await;
+            let gap: Vec<_> = read.difference(&given).collect();
+            println!("{}: reads {read:?}, lacks {gap:?}", binding.place);
+            if !gap.is_empty() {
+                missing.push(format!(
+                    "{}: `{}` lacks {gap:?}",
+                    binding.place, binding.query
+                ));
+            }
+        }
+        missing
+    });
+    assert!(
+        missing.is_empty(),
+        "a shipped template reads columns that its query does not give:\n{}",
+        missing.join("\n")
+    );
 }
