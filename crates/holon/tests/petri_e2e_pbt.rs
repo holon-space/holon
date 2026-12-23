@@ -943,13 +943,16 @@ fn check_ready_tasks_are_ranked(
 
 /// A link is only text for the ranking: the vault without links has the same
 /// order and the same scores.
-fn check_links_do_not_change_the_ranking(ref_state: &PetriRefState, now: DateTime<Utc>) {
-    let scores = |state: &PetriRefState| -> Vec<(String, u64, u64)> {
-        let (net, marking) = materialize_state(state, now);
+fn check_links_do_not_change_the_ranking(
+    ref_state: &PetriRefState,
+    net: &TaskNet,
+    marking: &TaskMarking,
+) {
+    let scores = |net: &TaskNet, marking: &TaskMarking| -> Vec<(String, u64, u64)> {
         let engine = Engine::new();
-        let enabled = engine.enabled(&net, &marking).unwrap();
+        let enabled = engine.enabled(net, marking).unwrap();
         engine
-            .rank(&net, &marking, &enabled)
+            .rank(net, marking, &enabled)
             .unwrap()
             .into_iter()
             .map(|r| {
@@ -965,9 +968,10 @@ fn check_links_do_not_change_the_ranking(ref_state: &PetriRefState, now: DateTim
     for block in plain.blocks.values_mut() {
         *block = block.without_links();
     }
+    let (plain_net, plain_marking) = materialize_state(&plain, marking.clock());
     assert_eq!(
-        scores(ref_state),
-        scores(&plain),
+        scores(net, marking),
+        scores(&plain_net, &plain_marking),
         "ranking with links (left) and without (right)"
     );
 }
@@ -985,11 +989,10 @@ fn materialize_state(ref_state: &PetriRefState, now: DateTime<Utc>) -> (TaskNet,
 /// What holds for every vault. The behaviour comes before the structure of the
 /// net, so that a failure names what the user sees.
 fn check_vault(ref_state: &PetriRefState) -> (TaskNet, TaskMarking) {
-    let now = Utc::now();
-    let (net, marking) = materialize_state(ref_state, now);
+    let (net, marking) = materialize_state(ref_state, Utc::now());
     let blocks = PetriSUT::rebuild_blocks(ref_state);
     check_ready_tasks_are_ranked(ref_state, &blocks, &net, &marking);
-    check_links_do_not_change_the_ranking(ref_state, now);
+    check_links_do_not_change_the_ranking(ref_state, &net, &marking);
     check_all_invariants(
         ref_state,
         &net,
@@ -1964,7 +1967,7 @@ const SAME_DEPENDENCY: &str = "one dependency twice";
 const TWO_DEPENDENCIES: &str = "two dependencies";
 
 #[test]
-fn petri_e2e_pbt() {
+fn each_fixed_vault_ranks_its_ready_tasks() {
     let failed: Vec<String> = fixed_vaults()
         .into_iter()
         .filter(|(name, tasks, ranked)| {
@@ -1978,9 +1981,24 @@ fn petri_e2e_pbt() {
         "fixed cases that fail:\n{}",
         failed.join("\n")
     );
+}
 
+#[test]
+fn petri_e2e_pbt_first_half() {
+    check_half_of_the_drawn_vaults();
+}
+
+#[test]
+fn petri_e2e_pbt_second_half() {
+    check_half_of_the_drawn_vaults();
+}
+
+/// Half of the cases with fresh random input, so that two tests run them side
+/// by side. Fewer than 128 cases can miss a kind that is demanded below.
+fn check_half_of_the_drawn_vaults() {
     let config = ProptestConfig {
         failure_persistence: None,
+        cases: ProptestConfig::default().cases.div_ceil(2).max(128),
         ..ProptestConfig::default()
     };
     let drawn: RefCell<BTreeMap<&str, usize>> = RefCell::default();
