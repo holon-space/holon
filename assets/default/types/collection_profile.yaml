@@ -39,7 +39,7 @@ variants:
   - name: table_view
     priority: 1
     condition: 'view_mode == "table"'
-    render: 'table(#{sortkey: col("sequence"), item_template: render_entity()})'
+    render: 'table(#{sortkey: col("sort_key"), item_template: render_entity()})'
   - name: board_view
     priority: 1
     condition: 'view_mode == "board"'

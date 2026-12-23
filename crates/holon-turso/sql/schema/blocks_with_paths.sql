@@ -3,6 +3,7 @@ WITH RECURSIVE paths AS (
     SELECT
         id,
         parent_id,
+        sort_key,
         content,
         content_type,
         source_language,
@@ -25,6 +26,7 @@ WITH RECURSIVE paths AS (
     SELECT
         b.id,
         b.parent_id,
+        b.sort_key,
         b.content,
         b.content_type,
         b.source_language,

@@ -132,7 +132,7 @@ parent's row in the CTE and appends `/id` to the accumulated `path`:
 
 | Column | Description |
 |---|---|
-| `id`, `parent_id`, `content`, `content_type`, `source_language`, `source_name`, `properties`, `created_at`, `updated_at` | Passed through from `block`. |
+| `id`, `parent_id`, `sort_key`, `content`, `content_type`, `source_language`, `source_name`, `properties`, `property_kinds`, `collapsed`, `widget_only`, `created_at`, `updated_at`, `write_seq` | Passed through from `block`. |
 | `path` | `/` + `/`-joined ancestor chain, e.g. `/root_id/.../id`. |
 | `root_id` | The root block's id, carried down through every recursive step. |
 

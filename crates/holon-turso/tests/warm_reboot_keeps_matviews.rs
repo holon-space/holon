@@ -312,4 +312,44 @@ async fn warm_reboot_on_own_workers() {
         rebuilt.is_empty(),
         "the boot after an upgrade must rebuild nothing again: {rebuilt:?}"
     );
+
+    // A database written by a release whose `block_with_path` had no
+    // `sort_key`, and the same database after an upgrade boot that stopped
+    // between the drop of that view and the new one.
+    let current = include_str!("../sql/schema/blocks_with_paths.sql");
+    let narrow: String = current
+        .lines()
+        .filter(|line| line.trim().trim_start_matches("b.") != "sort_key,")
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(
+        current.lines().count() - narrow.lines().count(),
+        2,
+        "both arms lose the column"
+    );
+    for stopped_after_drop in [false, true] {
+        let (backend, handle) = open(&path).await;
+        reconcile_named_view(&handle, "block_with_path", &narrow)
+            .await
+            .expect("plant the narrow block_with_path");
+        if stopped_after_drop {
+            handle
+                .execute_ddl("DROP VIEW block_with_path")
+                .await
+                .expect("stop after the drop");
+        }
+        handle.shutdown().await.expect("shutdown narrow boot");
+        drop(backend);
+
+        let (_, views, rows) = boot(&path, &ddl).await;
+        assert_eq!(
+            views, cold_views,
+            "stopped after the drop: {stopped_after_drop}"
+        );
+        assert_eq!(
+            rows,
+            expected_paths(),
+            "stopped after the drop: {stopped_after_drop}"
+        );
+    }
 }
