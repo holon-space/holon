@@ -139,6 +139,8 @@ pub enum PetriError {
         value: i64,
         max: i64,
     },
+    #[error("the ranking engine failed: {0}")]
+    Engine(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -385,12 +387,10 @@ impl PrototypeValue {
     }
 }
 
-const DEFAULT_DELEGATE_MINUTES: f64 = 5.0;
-
 /// Default task prototype. Literal values are inherited defaults.
 pub const DEFAULT_TASK_PROTOTYPE: &[(&str, f64)] = &[
     ("default_duration_minutes", 60.0),
-    ("delegate_duration_minutes", DEFAULT_DELEGATE_MINUTES),
+    ("delegate_duration_minutes", 5.0),
     ("deadline_buffer_days", 3.0),
     ("deadline_penalty", 200.0),
 ];
@@ -408,9 +408,10 @@ fn default_computed_props(engine: &RhaiEngine) -> Vec<(&'static str, PrototypeVa
         (
             "urgency_weight",
             prop(
-                "=if days_to_deadline > deadline_buffer_days { 0.0 } else if days_to_deadline \
-                 <= 0.0 { deadline_penalty } else { deadline_penalty * (1.0 - days_to_deadline \
-                 / deadline_buffer_days) }",
+                "=if has_deadline == 0.0 { 0.0 } else if days_to_deadline > \
+                 deadline_buffer_days { 0.0 } else if days_to_deadline <= 0.0 { \
+                 deadline_penalty } else { deadline_penalty * (1.0 - days_to_deadline / \
+                 deadline_buffer_days) }",
             ),
         ),
         (
@@ -570,13 +571,20 @@ pub fn block_to_prototype_props(
         };
         props.insert(k.clone(), pv);
     }
-    prototype_durations(&props, block.id.as_str())?;
+    // A computed duration is known only per task.
+    for name in ["default_duration_minutes", "delegate_duration_minutes"] {
+        if let Some(PrototypeValue::Literal(minutes)) = props.get(name) {
+            prototype_minutes(name, *minutes, block.id.as_str())?;
+        }
+    }
     Ok(props)
 }
 
-/// Build context properties for a task during materialization.
+/// Build context properties for a task during materialization. `position` is
+/// its index among the open tasks of its parent.
 fn build_context_props(
     task: &TaskInfo,
+    position: usize,
     now: DateTime<Utc>,
     max_position: usize,
 ) -> BTreeMap<String, f64> {
@@ -585,18 +593,15 @@ fn build_context_props(
     let priority = task.priority.map(|p| p.rank() as f64).unwrap_or(0.0);
     ctx.insert("priority".to_string(), priority);
 
-    ctx.insert("position".to_string(), task.position as f64);
+    ctx.insert("position".to_string(), position as f64);
     ctx.insert("max_position".to_string(), max_position as f64);
 
-    let days_to_deadline = task
-        .deadline
-        .as_ref()
-        .map(|ts| {
-            let today = now.date_naive();
-            (ts.date() - today).num_days() as f64
-        })
-        .unwrap_or(f64::MAX);
-    ctx.insert("days_to_deadline".to_string(), days_to_deadline);
+    let has_deadline = if task.deadline.is_some() { 1.0 } else { 0.0 };
+    ctx.insert("has_deadline".to_string(), has_deadline);
+    if let Some(deadline) = &task.deadline {
+        let days = (deadline.date() - now.date_naive()).num_days();
+        ctx.insert("days_to_deadline".to_string(), days as f64);
+    }
 
     ctx
 }
@@ -867,7 +872,6 @@ struct TaskInfo {
     depends_on: DependsOn,
     duration_minutes: Option<DurationMinutes>,
     is_completed: bool,
-    position: usize,
     has_sequential_dep: bool,
     executor: Executor,
     is_question: bool,
@@ -894,7 +898,7 @@ fn task_state_of(block: &Block, keyword: &str) -> Result<TaskState, PetriError> 
 }
 
 impl TaskInfo {
-    fn from_block(block: &Block, position: usize) -> Result<Option<Self>, PetriError> {
+    fn from_block(block: &Block) -> Result<Option<Self>, PetriError> {
         use holon_api::Value as HValue;
         let props = &block.properties;
 
@@ -994,7 +998,6 @@ impl TaskInfo {
             depends_on,
             duration_minutes,
             is_completed,
-            position,
             has_sequential_dep,
             executor,
             is_question,
@@ -1056,8 +1059,8 @@ pub fn materialize_at(
     let rhai_engine = holon_expr::bounded_engine();
 
     let mut tasks: Vec<TaskInfo> = Vec::new();
-    for (i, b) in blocks.iter().enumerate() {
-        if let Some(t) = TaskInfo::from_block(b, i)? {
+    for b in blocks {
+        if let Some(t) = TaskInfo::from_block(b)? {
             tasks.push(t);
         }
     }
@@ -1081,9 +1084,6 @@ pub fn materialize_at(
     let active: Vec<&TaskInfo> = tasks.iter().filter(|t| !t.is_completed).collect();
     let completed: Vec<&TaskInfo> = tasks.iter().filter(|t| t.is_completed).collect();
 
-    let (default_duration, delegate_duration) =
-        prototype_durations(prototype_props, "<prototype>")?;
-
     let mut tokens = vec![build_self_token(self_desc)];
     tokens.extend(build_completion_tokens(&completed));
     tokens.extend(build_entity_tokens(&active));
@@ -1091,19 +1091,19 @@ pub fn materialize_at(
 
     let max_position = active.len();
 
-    let mut task_weights: BTreeMap<String, f64> = BTreeMap::new();
+    let mut open_in_list: HashMap<&str, usize> = HashMap::new();
+    let mut task_weights: Vec<f64> = Vec::with_capacity(active.len());
+    let mut transitions: Vec<TaskTransition> = Vec::new();
     for task in &active {
+        let next_position = open_in_list.entry(&task.parent_id).or_default();
+        let position = *next_position;
+        *next_position += 1;
         let instance_props = task_to_instance_props_from_info(task);
-        let context = build_context_props(task, now, max_position);
+        let context = build_context_props(task, position, now, max_position);
         let resolved = resolve_prototype(prototype_props, &instance_props, &context)?;
-        let weight = resolved.get("task_weight").copied().unwrap_or(1.0);
-        task_weights.insert(task.block_id.clone(), weight);
+        task_weights.push(prototype_value(&resolved, "task_weight"));
+        transitions.extend(build_task_transitions(task, &resolved)?);
     }
-
-    let transitions: Vec<TaskTransition> = active
-        .iter()
-        .flat_map(|t| build_task_transitions(t, default_duration, delegate_duration, &task_weights))
-        .collect();
 
     let objective_expr_src = build_objective_expr(&active, &task_weights);
     let objective_expr = CompiledExpr::compile(&rhai_engine, &objective_expr_src)
@@ -1118,36 +1118,23 @@ pub fn materialize_at(
     Ok((net, marking))
 }
 
-/// The durations of an own task and of a delegation step, unless the task says
-/// otherwise.
-fn prototype_durations(
-    props: &BTreeMap<String, PrototypeValue>,
+/// A value that the built-in prototype defines, so each task has it.
+fn prototype_value(resolved: &BTreeMap<String, f64>, name: &str) -> f64 {
+    *resolved
+        .get(name)
+        .unwrap_or_else(|| panic!("the prototype has no `{name}`: it must extend the built-in one"))
+}
+
+fn prototype_minutes(
+    name: &str,
+    minutes: f64,
     block_id: &str,
-) -> Result<(DurationMinutes, DurationMinutes), PetriError> {
-    let parse = |name: &str, minutes: Result<f64, String>| {
-        minutes
-            .and_then(DurationMinutes::try_from)
-            .map_err(|detail| PetriError::InvalidPrototypeProperty {
-                block_id: block_id.to_string(),
-                name: name.to_string(),
-                detail,
-            })
-    };
-    let own = props
-        .get("default_duration_minutes")
-        .and_then(|v| v.as_literal())
-        .unwrap_or(60.0);
-    let delegate = match props.get("delegate_duration_minutes") {
-        Some(PrototypeValue::Literal(minutes)) => Ok(*minutes),
-        Some(PrototypeValue::Computed(_)) => {
-            Err("a computed value is not supported (expected a number of minutes)".to_string())
-        }
-        None => Ok(DEFAULT_DELEGATE_MINUTES),
-    };
-    Ok((
-        parse("default_duration_minutes", Ok(own))?,
-        parse("delegate_duration_minutes", delegate)?,
-    ))
+) -> Result<DurationMinutes, PetriError> {
+    DurationMinutes::try_from(minutes).map_err(|detail| PetriError::InvalidPrototypeProperty {
+        block_id: block_id.to_string(),
+        name: name.to_string(),
+        detail,
+    })
 }
 
 fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, PrototypeValue> {
@@ -1166,7 +1153,7 @@ fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, Prototy
 
 /// Resolve `>` sequential dependencies: within each sibling group (same
 /// parent_id), a task with `has_sequential_dep` gets a dependency on the
-/// previous sibling.
+/// previous sibling. `tasks` are in block order.
 fn resolve_sequential_deps(tasks: &mut [TaskInfo]) {
     let mut sibling_groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
@@ -1176,10 +1163,8 @@ fn resolve_sequential_deps(tasks: &mut [TaskInfo]) {
             .push(idx);
     }
     for group in sibling_groups.values() {
-        let mut sorted = group.clone();
-        sorted.sort_by_key(|&idx| tasks[idx].position);
         let mut prev_sibling_id: Option<String> = None;
-        for &idx in &sorted {
+        for &idx in group {
             if tasks[idx].has_sequential_dep
                 && let Some(ref prev_id) = prev_sibling_id
                 && !tasks[idx].depends_on.contains(prev_id)
@@ -1303,12 +1288,13 @@ fn build_delegate_tokens(active: &[&TaskInfo]) -> Vec<TaskToken> {
 
 /// Build transitions for a single task. Returns 1 transition for self-executed
 /// tasks, 2 for delegated tasks (delegate sub-transition + main transition).
+/// `resolved` holds the prototype's values for this task.
 fn build_task_transitions(
     task: &TaskInfo,
-    default_duration: DurationMinutes,
-    delegate_duration: DurationMinutes,
-    task_weights: &BTreeMap<String, f64>,
-) -> Vec<TaskTransition> {
+    resolved: &BTreeMap<String, f64>,
+) -> Result<Vec<TaskTransition>, PetriError> {
+    let default_minutes =
+        |name: &str| prototype_minutes(name, prototype_value(resolved, name), &task.block_id);
     let mut transitions = Vec::new();
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
@@ -1364,7 +1350,7 @@ fn build_task_transitions(
                         a
                     },
                 }],
-                duration: delegate_duration,
+                duration: default_minutes("delegate_duration_minutes")?,
             });
 
             let person_bind = format!("delegate_{}", person.replace(' ', "_"));
@@ -1437,8 +1423,6 @@ fn build_task_transitions(
         });
     }
 
-    let weight = task_weights.get(&task.block_id).copied().unwrap_or(1.0);
-
     creates.push(CreateArc {
         id_expr: format!("\"completed_{}\"", rhai_ident_fragment(&task.block_id))
             .parse()
@@ -1452,7 +1436,7 @@ fn build_task_transitions(
             );
             a.insert(
                 "task_weight".to_string(),
-                AttrInit::Literal(Value::Float(weight)),
+                AttrInit::Literal(Value::Float(prototype_value(resolved, "task_weight"))),
             );
             a
         },
@@ -1479,7 +1463,10 @@ fn build_task_transitions(
         });
     }
 
-    let duration = task.duration_minutes.unwrap_or(default_duration);
+    let duration = match task.duration_minutes {
+        Some(minutes) => minutes,
+        None => default_minutes("default_duration_minutes")?,
+    };
 
     transitions.push(TaskTransition {
         id: task.block_id.clone(),
@@ -1491,18 +1478,18 @@ fn build_task_transitions(
         duration,
     });
 
-    transitions
+    Ok(transitions)
 }
 
-fn build_objective_expr(tasks: &[&TaskInfo], task_weights: &BTreeMap<String, f64>) -> String {
+fn build_objective_expr(tasks: &[&TaskInfo], task_weights: &[f64]) -> String {
     if tasks.is_empty() {
         return "0.0".to_string();
     }
 
     let parts: Vec<String> = tasks
         .iter()
-        .map(|task| {
-            let weight = task_weights.get(&task.block_id).copied().unwrap_or(1.0);
+        .zip(task_weights)
+        .map(|(task, weight)| {
             format!(
                 "(if is_def_var(\"completed_{frag}\") && completed_{frag}.source_task == {bid} {{ \
                  {weight:.6} }} else {{ 0.0 }})",
@@ -1525,7 +1512,7 @@ fn build_objective_expr(tasks: &[&TaskInfo], task_weights: &BTreeMap<String, f64
 /// - A block with `prototype_for` → used as prototype properties
 /// - A block with `is_self: true` → used as the self token source
 /// - All other blocks with `task_state` → treated as tasks
-pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, String> {
+pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, PetriError> {
     let rhai_engine = holon_expr::bounded_engine();
 
     let prototype_block = blocks.iter().find(|b| is_prototype_block(b));
@@ -1533,23 +1520,24 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, String> {
 
     let mut prototype_props = default_prototype_props(&rhai_engine);
     if let Some(pb) = prototype_block {
-        let overrides = block_to_prototype_props(&rhai_engine, pb).map_err(|e| e.to_string())?;
+        let overrides = block_to_prototype_props(&rhai_engine, pb)?;
         for (k, v) in overrides {
             prototype_props.insert(k, v);
         }
     }
 
     let self_desc = match self_block {
-        Some(b) => SelfDescriptor::from_block(b).map_err(|e| e.to_string())?,
+        Some(b) => SelfDescriptor::from_block(b)?,
         None => SelfDescriptor::defaults(),
     };
 
-    let (net, marking) =
-        materialize(blocks, &self_desc, &prototype_props).map_err(|e| e.to_string())?;
+    let (net, marking) = materialize(blocks, &self_desc, &prototype_props)?;
 
     let engine = Engine::new();
-    let enabled = engine.enabled(&net, &marking)?;
-    let ranked = engine.rank(&net, &marking, &enabled)?;
+    let enabled = engine.enabled(&net, &marking).map_err(PetriError::Engine)?;
+    let ranked = engine
+        .rank(&net, &marking, &enabled)
+        .map_err(PetriError::Engine)?;
 
     let ranked_tasks = ranked
         .into_iter()
@@ -1565,13 +1553,15 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, String> {
         })
         .collect();
 
-    let occupied = blocks
-        .iter()
-        .filter(|b| {
-            matches!(b.properties.get("task_state"),
-                Some(holon_api::Value::String(s)) if s == "DOING")
-        })
-        .count();
+    let mut occupied = 0;
+    for block in blocks {
+        if let Some(holon_api::Value::String(keyword)) = block.properties.get("task_state") {
+            let state = task_state_of(block, keyword)?;
+            if state.is_doing() && state.is_active() {
+                occupied += 1;
+            }
+        }
+    }
 
     Ok(RankResult {
         ranked: ranked_tasks,

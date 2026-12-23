@@ -957,7 +957,8 @@ Block:
     deadline_buffer_days: 3.0               # literal
     deadline_penalty: 200.0                 # literal
     priority_weight: "=switch priority { 1 => 100.0, 2 => 40.0, 3 => 15.0, _ => 1.0 }"
-    urgency_weight: "=if days_to_deadline > deadline_buffer_days { 0.0 }
+    urgency_weight: "=if has_deadline == 0.0 { 0.0 }
+        else if days_to_deadline > deadline_buffer_days { 0.0 }
         else if days_to_deadline <= 0.0 { deadline_penalty }
         else { deadline_penalty * (1.0 - days_to_deadline / deadline_buffer_days) }"
     position_weight: "=0.001 * (max_position - position)"
@@ -971,16 +972,17 @@ Properties prefixed with `=` are Rhai expressions evaluated at materialization t
 - Prototype: `deadline_penalty: 200.0`, Instance: `deadline_penalty: 500.0` → uses 500.0
 
 **Context properties** are injected by the materialization engine at runtime:
-- `days_to_deadline` — deadline date minus now (f64::MAX if no deadline)
-- `position` — block's position in the list
-- `max_position` — total active task count
+- `has_deadline` — 1.0 if the task has a deadline, else 0.0
+- `days_to_deadline` — deadline date minus today; it exists only if the task has a deadline. A formula that reads it without a check of `has_deadline` stops the ranking with an error that names it
+- `position` — index of the task among the open tasks of the same parent, from 0
+- `max_position` — number of all open tasks
 - `priority` — copied from task block
 
 A built-in `DEFAULT_TASK_PROTOTYPE` Rust const provides the default scoring behavior (identical to the example above), used when no prototype block exists.
 
 ### Duration
 
-Read from `duration` property on the block. Defaults to `default_duration_minutes` from the prototype (60 min) when absent.
+Read from `duration` property on the block. Defaults to `default_duration_minutes` from the prototype (60 min) when absent. This default can be a formula, which is computed for each task; the result must be a whole number of minutes, at least 1.
 
 With the default, all tasks are treated as equal-duration, so WSJF degrades to pure CoD ordering — a safe default that works without any duration estimates.
 
@@ -1004,7 +1006,7 @@ sort {-wsjf, list_position}
 All scoring parameters are stored as prototype block properties:
 
 - Priority → weight mapping (Rhai `switch` expression)
-- Deadline urgency model (Rhai expression referencing `days_to_deadline`, `deadline_buffer_days`, `deadline_penalty`)
+- Deadline urgency model (Rhai expression referencing `has_deadline`, `days_to_deadline`, `deadline_buffer_days`, `deadline_penalty`)
 - Position tiebreaker weight
 - Final `task_weight` formula combining all components
 
