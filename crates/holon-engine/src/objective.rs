@@ -3,7 +3,9 @@ use crate::NetDef;
 use crate::guard::RhaiEvaluator;
 
 pub struct ObjectiveResult {
+    /// Always finite.
     pub value: f64,
+    /// Sources of the constraints that evaluated to false.
     pub constraint_violations: Vec<String>,
 }
 
@@ -22,13 +24,17 @@ pub fn evaluate<N: NetDef, M: Marking>(
     }
 
     let value = evaluator.eval_compiled_expr(net.objective_expr(), &mut scope)?;
+    if !value.is_finite() {
+        return Err(format!(
+            "objective '{}' is not a finite number: {value}",
+            net.objective_expr().source
+        ));
+    }
 
     let mut violations = Vec::new();
     for constraint in net.constraints() {
-        match evaluator.eval_compiled_bool(constraint, &mut scope) {
-            Ok(true) => {}
-            Ok(false) => violations.push(constraint.source.clone()),
-            Err(e) => violations.push(format!("{}: {e}", constraint.source)),
+        if !evaluator.eval_compiled_bool(constraint, &mut scope)? {
+            violations.push(constraint.source.clone());
         }
     }
 

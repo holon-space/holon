@@ -257,7 +257,7 @@ impl Engine {
         })
     }
 
-    /// Rank enabled transitions by Δobj/duration (WSJF).
+    /// Rank enabled transitions by Δobj/duration (WSJF), equal scores by id.
     pub fn rank<N: NetDef, M: Marking>(
         &self,
         net: &N,
@@ -296,7 +296,7 @@ impl Engine {
         ranked.sort_by(|a, b| {
             b.delta_per_minute
                 .partial_cmp(&a.delta_per_minute)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .expect("the difference of two finite objectives is not NaN")
                 .then_with(|| a.binding.transition_id.cmp(&b.binding.transition_id))
         });
 

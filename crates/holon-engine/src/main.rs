@@ -69,8 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or_else(|| format!("transition '{tid}' is not enabled"))?
             } else {
                 let ranked = engine.rank(&net, &marking, &enabled)?;
-                assert!(!ranked.is_empty(), "no transitions enabled");
-                ranked.into_iter().next().unwrap().binding
+                ranked
+                    .into_iter()
+                    .next()
+                    .ok_or("no transitions enabled")?
+                    .binding
             };
 
             let step = history.next_step();
