@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -8,7 +10,10 @@ use holon_engine::TokenState;
 use holon_engine::arc::CreateArc;
 use holon_engine::arc::InputArc;
 use holon_engine::arc::OutputArc;
+use holon_engine::engine::Binding;
 use holon_engine::engine::Engine;
+use holon_engine::guard::RhaiEvaluator;
+use holon_engine::objective;
 use holon_engine::value::Value;
 use holon_engine::yaml::history::Event;
 use holon_engine::yaml::history::History;
@@ -19,6 +24,10 @@ use holon_engine::yaml::net::YamlTransition;
 use holon_engine::yaml::state::YamlMarking;
 use holon_engine::yaml::state::YamlToken;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
+
+use crate::engine_semantics::marking;
+use crate::engine_semantics::net_from_yaml;
 
 const TOKEN_TYPES: &[&str] = &["person", "document", "asset", "monetary"];
 const STATUSES: &[&str] = &["active", "pending", "done", "available", "missing"];
@@ -184,7 +193,540 @@ fn arb_transition(
         )
 }
 
+/// Attribute that every token of a `RankCase` holds as 1.0. An output arc can
+/// set it to 0.0, which turns a division by it non-finite.
+const FUSE: &str = "fuse";
+
+#[derive(Clone, Copy, Debug)]
+enum NonFinite {
+    Nan,
+    Infinite,
+    NegativeInfinite,
+}
+
+impl NonFinite {
+    fn numerator(self) -> &'static str {
+        match self {
+            NonFinite::Nan => "0.0",
+            NonFinite::Infinite => "1.0",
+            NonFinite::NegativeInfinite => "-1.0",
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            NonFinite::Nan => "NaN",
+            NonFinite::Infinite => "inf",
+            NonFinite::NegativeInfinite => "-inf",
+        }
+    }
+}
+
+/// Token positions are taken modulo the number of tokens of the case.
+#[derive(Clone, Copy, Debug)]
+enum Objective {
+    Finite,
+    NonFinite(NonFinite),
+    NonFiniteOnceBlown(NonFinite, usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Constraint {
+    True,
+    False,
+    UnknownName,
+    ReadsToken(usize),
+}
+
+const NON_FINITE: [NonFinite; 3] = [
+    NonFinite::Nan,
+    NonFinite::Infinite,
+    NonFinite::NegativeInfinite,
+];
+
+fn arb_objective() -> impl Strategy<Value = Objective> {
+    let non_finite = || proptest::sample::select(&NON_FINITE[..]);
+    prop_oneof![
+        4 => Just(Objective::Finite),
+        1 => non_finite().prop_map(Objective::NonFinite),
+        3 => (non_finite(), 0..5usize)
+            .prop_map(|(value, token)| Objective::NonFiniteOnceBlown(value, token)),
+    ]
+}
+
+fn arb_constraints() -> impl Strategy<Value = Vec<Constraint>> {
+    let constraint = prop_oneof![
+        3 => Just(Constraint::True),
+        3 => Just(Constraint::False),
+        1 => Just(Constraint::UnknownName),
+        3 => (0..5usize).prop_map(Constraint::ReadsToken),
+    ];
+    proptest::collection::vec(constraint, 0..3)
+}
+
+/// A net and marking together with what its objective and constraints read,
+/// from which the demanded result of `rank` follows without evaluating them.
+#[derive(Clone, Debug)]
+struct RankCase {
+    net: YamlNet,
+    marking: YamlMarking,
+    objective: Objective,
+    objective_reads: BTreeSet<String>,
+    constraints: Vec<Constraint>,
+}
+
+/// One reason for which `rank` may refuse a case: the error holds all `texts`.
+#[derive(Debug)]
+struct Refusal {
+    kind: &'static str,
+    texts: Vec<String>,
+}
+
+const KINDS: [&str; 10] = [
+    "ranked",
+    "constraint false",
+    "objective NaN",
+    "objective infinite",
+    "objective NaN after firing",
+    "objective infinite after firing",
+    "objective reads a consumed token",
+    "constraint names an unknown token",
+    "constraint reads a consumed token",
+    "no transition enabled",
+];
+
+impl RankCase {
+    fn new(
+        transitions: Vec<YamlTransition>,
+        mut tokens: Vec<YamlToken>,
+        finite_objective: &str,
+        mut objective_reads: BTreeSet<String>,
+        objective: Objective,
+        constraints: Vec<Constraint>,
+    ) -> Self {
+        for token in &mut tokens {
+            token.attributes.insert(FUSE.to_string(), Value::Float(1.0));
+        }
+        let name = |i: usize| tokens[i % tokens.len()].name.clone();
+        let expr = match objective {
+            Objective::Finite => finite_objective.to_string(),
+            Objective::NonFinite(value) => {
+                format!("{finite_objective} + {} / 0.0", value.numerator())
+            }
+            Objective::NonFiniteOnceBlown(value, i) => {
+                objective_reads.insert(name(i));
+                format!(
+                    "{finite_objective} + {} / {}.{FUSE}",
+                    value.numerator(),
+                    name(i)
+                )
+            }
+        };
+        let sources = constraints
+            .iter()
+            .map(|c| match c {
+                Constraint::True => "1 < 2".to_string(),
+                Constraint::False => "2 < 1".to_string(),
+                Constraint::UnknownName => "ghost.x > 0.0".to_string(),
+                Constraint::ReadsToken(i) => format!("{}.{FUSE} >= 0.0", name(*i)),
+            })
+            .collect();
+        let net = YamlNet::new(
+            transitions,
+            ObjectiveDef {
+                expr,
+                constraints: sources,
+                discount_rate: 0.0,
+            },
+        )
+        .expect("generated net should compile");
+        RankCase {
+            net,
+            marking: YamlMarking {
+                clock: DateTime::from_timestamp(1_000_000, 0).unwrap(),
+                tokens,
+            },
+            objective,
+            objective_reads,
+            constraints,
+        }
+    }
+
+    fn token_name(&self, i: usize) -> &str {
+        &self.marking.tokens[i % self.marking.tokens.len()].name
+    }
+
+    /// The refusals in the marking of the case, or in the one that firing
+    /// `fired` leaves.
+    fn refusals(&self, fired: Option<&Binding>) -> Vec<Refusal> {
+        let mut consumed = BTreeSet::new();
+        let mut blown = BTreeSet::new();
+        let mut texts = Vec::new();
+        if let Some(binding) = fired {
+            let t = self.net.transition(&binding.transition_id).unwrap();
+            for input in t.inputs.iter().filter(|i| i.consume) {
+                consumed.insert(binding.token_bindings[&input.bind].as_str());
+            }
+            for out in t.outputs.iter().filter(|o| o.postcond.contains_key(FUSE)) {
+                blown.insert(binding.token_bindings[&out.from].as_str());
+            }
+            texts.push(format!("'{}'", binding.transition_id));
+        }
+        let refusal = |kind, more: &[&str]| Refusal {
+            kind,
+            texts: texts
+                .iter()
+                .cloned()
+                .chain(more.iter().map(|t| t.to_string()))
+                .collect(),
+        };
+
+        let mut refusals = Vec::new();
+        let expr = self.net.objective_expr().source.as_str();
+        if self
+            .objective_reads
+            .iter()
+            .any(|t| consumed.contains(t.as_str()))
+        {
+            refusals.push(refusal(
+                "objective reads a consumed token",
+                &["Variable not found"],
+            ));
+        } else {
+            match self.objective {
+                Objective::NonFinite(value) => refusals.push(refusal(
+                    match value {
+                        NonFinite::Nan => "objective NaN",
+                        _ => "objective infinite",
+                    },
+                    &[expr, value.text()],
+                )),
+                Objective::NonFiniteOnceBlown(value, i) if blown.contains(self.token_name(i)) => {
+                    refusals.push(refusal(
+                        match value {
+                            NonFinite::Nan => "objective NaN after firing",
+                            _ => "objective infinite after firing",
+                        },
+                        &[expr, value.text()],
+                    ))
+                }
+                Objective::Finite | Objective::NonFiniteOnceBlown(..) => {}
+            }
+        }
+        for (constraint, compiled) in self.constraints.iter().zip(self.net.constraints()) {
+            let texts = [compiled.source.as_str(), "Variable not found"];
+            match constraint {
+                Constraint::UnknownName => {
+                    refusals.push(refusal("constraint names an unknown token", &texts))
+                }
+                Constraint::ReadsToken(i) if consumed.contains(self.token_name(*i)) => {
+                    refusals.push(refusal("constraint reads a consumed token", &texts))
+                }
+                Constraint::True | Constraint::False | Constraint::ReadsToken(_) => {}
+            }
+        }
+        refusals
+    }
+
+    fn false_constraints(&self) -> Vec<String> {
+        self.constraints
+            .iter()
+            .zip(self.net.constraints())
+            .filter(|(c, _)| matches!(c, Constraint::False))
+            .map(|(_, compiled)| compiled.source.clone())
+            .collect()
+    }
+}
+
+fn check_refusal(error: &str, refusals: &[Refusal]) -> Result<(), TestCaseError> {
+    prop_assert!(
+        refusals
+            .iter()
+            .any(|r| r.texts.iter().all(|t| error.contains(t.as_str()))),
+        "the error {error:?} names none of {refusals:?}"
+    );
+    Ok(())
+}
+
+/// `evaluate` and `rank` refuse a case exactly when a refusal is due, and name
+/// it; otherwise `rank` returns the enabled transitions, best score first and
+/// equal scores by id. Returns the kinds that the case reached and the order.
+fn check_rank(case: &RankCase) -> Result<(Vec<&'static str>, Vec<String>), TestCaseError> {
+    let RankCase { net, marking, .. } = case;
+    let engine = Engine::new();
+    let enabled = engine
+        .enabled(net, marking)
+        .expect("generated preconds cannot fail to evaluate");
+    let mut kinds = Vec::new();
+
+    let before = case.refusals(None);
+    match objective::evaluate(&RhaiEvaluator::new(), net, marking) {
+        Err(e) => check_refusal(&e, &before)?,
+        Ok(result) => {
+            prop_assert!(
+                before.is_empty(),
+                "evaluate gave {} with violations {:?}, but {before:?} is due",
+                result.value,
+                result.constraint_violations
+            );
+            prop_assert!(result.value.is_finite());
+            prop_assert_eq!(&result.constraint_violations, &case.false_constraints());
+            if !result.constraint_violations.is_empty() {
+                kinds.push("constraint false");
+            }
+        }
+    }
+
+    let refusals = if before.is_empty() {
+        enabled
+            .iter()
+            .flat_map(|b| case.refusals(Some(b)))
+            .collect()
+    } else {
+        before
+    };
+    kinds.extend(refusals.iter().map(|r| r.kind));
+    let ranked = match engine.rank(net, marking, &enabled) {
+        Err(e) => {
+            check_refusal(&e, &refusals)?;
+            return Ok((kinds, vec![]));
+        }
+        Ok(ranked) => ranked,
+    };
+    let order: Vec<String> = ranked
+        .iter()
+        .map(|r| r.binding.transition_id.clone())
+        .collect();
+    prop_assert!(
+        refusals.is_empty(),
+        "rank gave the order {order:?}, but {refusals:?} is due"
+    );
+    kinds.push(if ranked.is_empty() {
+        "no transition enabled"
+    } else {
+        "ranked"
+    });
+
+    let ids: BTreeSet<&String> = order.iter().collect();
+    prop_assert_eq!(ids.len(), order.len(), "a transition is ranked twice");
+    prop_assert_eq!(
+        ids,
+        enabled
+            .iter()
+            .map(|b| &b.transition_id)
+            .collect::<BTreeSet<_>>()
+    );
+    for r in &ranked {
+        let minutes = f64::from(net.transition(&r.binding.transition_id).unwrap().duration);
+        prop_assert_eq!(
+            (r.delta_obj / minutes).to_bits(),
+            r.delta_per_minute.to_bits(),
+            "score is not delta / duration for {}",
+            r.binding.transition_id
+        );
+    }
+    for w in ranked.windows(2) {
+        let (a, b) = (w[0].delta_per_minute, w[1].delta_per_minute);
+        prop_assert!(
+            a > b || (a == b && w[0].binding.transition_id < w[1].binding.transition_id),
+            "not sorted: {a} then {b} in {order:?}"
+        );
+    }
+    Ok((kinds, order))
+}
+
+/// Two tokens; `spare` is consumed by `z_consume` and `kept` blown by `a_blow`.
+fn fixed_case(objective: Objective, constraints: Vec<Constraint>) -> RankCase {
+    let net = net_from_yaml(
+        r#"
+transitions:
+  a_blow:
+    inputs: [{ bind: k, token_type: kept }]
+    outputs: [{ from: k, postcond: { fuse: "0.0" } }]
+  z_consume:
+    inputs: [{ bind: s, token_type: spare, consume: true }]
+    outputs: []
+objective: { expr: "0.0" }
+"#,
+    );
+    let tokens = marking(vec![("kept", "kept", vec![]), ("spare", "spare", vec![])]).tokens;
+    RankCase::new(
+        net.transitions,
+        tokens,
+        "0.0",
+        BTreeSet::new(),
+        objective,
+        constraints,
+    )
+}
+
+/// `a` and `b` each move the token `q` from state 0 to their own state; the
+/// objective of a state is the literal at that position.
+fn scored_case(start: &str, after_a: &str, after_b: &str) -> RankCase {
+    let net = net_from_yaml(
+        r#"
+transitions:
+  a:
+    inputs: [{ bind: q, token_type: q }]
+    outputs: [{ from: q, postcond: { state: "1.0" } }]
+  b:
+    inputs: [{ bind: q, token_type: q }]
+    outputs: [{ from: q, postcond: { state: "2.0" } }]
+objective: { expr: "0.0" }
+"#,
+    );
+    let tokens = marking(vec![("q", "q", vec![("state", Value::Float(0.0))])]).tokens;
+    RankCase::new(
+        net.transitions,
+        tokens,
+        &format!(
+            "if q.state == 1.0 {{ {after_a} }} else if q.state == 2.0 {{ {after_b} }} else {{ {start} }}"
+        ),
+        BTreeSet::from(["q".to_string()]),
+        Objective::Finite,
+        vec![],
+    )
+}
+
+/// `(name, case, demanded order)`; an empty order for a refused case.
+fn fixed_rank_cases() -> Vec<(&'static str, RankCase, Vec<&'static str>)> {
+    use Constraint as C;
+    use Objective as O;
+    let both = vec!["a_blow", "z_consume"];
+    let mut no_transitions = fixed_case(O::Finite, vec![]);
+    no_transitions.net.transitions.clear();
+    vec![
+        (
+            "objective is finite",
+            fixed_case(O::Finite, vec![]),
+            both.clone(),
+        ),
+        (
+            "objective is NaN",
+            fixed_case(O::NonFinite(NonFinite::Nan), vec![]),
+            vec![],
+        ),
+        (
+            "objective is infinite",
+            fixed_case(O::NonFinite(NonFinite::Infinite), vec![]),
+            vec![],
+        ),
+        (
+            "objective is negative infinite",
+            fixed_case(O::NonFinite(NonFinite::NegativeInfinite), vec![]),
+            vec![],
+        ),
+        (
+            "objective is NaN after a firing",
+            fixed_case(O::NonFiniteOnceBlown(NonFinite::Nan, 0), vec![]),
+            vec![],
+        ),
+        (
+            "objective is infinite after a firing",
+            fixed_case(O::NonFiniteOnceBlown(NonFinite::Infinite, 0), vec![]),
+            vec![],
+        ),
+        (
+            "objective is negative infinite after a firing",
+            fixed_case(
+                O::NonFiniteOnceBlown(NonFinite::NegativeInfinite, 0),
+                vec![],
+            ),
+            vec![],
+        ),
+        (
+            "objective reads a consumed token",
+            fixed_case(O::NonFiniteOnceBlown(NonFinite::Nan, 1), vec![]),
+            vec![],
+        ),
+        (
+            "constraint is true",
+            fixed_case(O::Finite, vec![C::True]),
+            both.clone(),
+        ),
+        (
+            "constraint is false",
+            fixed_case(O::Finite, vec![C::False]),
+            both.clone(),
+        ),
+        (
+            "constraint names a missing token",
+            fixed_case(O::Finite, vec![C::UnknownName]),
+            vec![],
+        ),
+        (
+            "constraint reads a kept token",
+            fixed_case(O::Finite, vec![C::ReadsToken(0)]),
+            both,
+        ),
+        (
+            "constraint reads a consumed token",
+            fixed_case(O::Finite, vec![C::ReadsToken(1)]),
+            vec![],
+        ),
+        ("no transition", no_transitions, vec![]),
+        (
+            "0.0 and -0.0, a negative",
+            scored_case("0.0", "-0.0", "0.0"),
+            vec!["a", "b"],
+        ),
+        (
+            "0.0 and -0.0, b negative",
+            scored_case("0.0", "0.0", "-0.0"),
+            vec!["a", "b"],
+        ),
+        (
+            "infinite positive difference",
+            scored_case("-1e308", "0.0", "1e308"),
+            vec!["b", "a"],
+        ),
+        (
+            "infinite negative difference",
+            scored_case("1e308", "-1e308", "0.0"),
+            vec!["b", "a"],
+        ),
+    ]
+}
+
+#[test]
+fn rank_refuses_or_sorts_by_score() {
+    let mut wrong = Vec::new();
+    for (name, case, demanded) in fixed_rank_cases() {
+        match check_rank(&case) {
+            Ok((_, order)) if order == demanded => {}
+            Ok((_, order)) => wrong.push(format!("{name}: order {order:?}, not {demanded:?}")),
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "fixed cases:\n{}", wrong.join("\n"));
+
+    let reached: RefCell<BTreeMap<&str, usize>> = RefCell::default();
+    TestRunner::new(ProptestConfig {
+        cases: 400,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&arb_rank_case(), |case| {
+        for kind in check_rank(&case)?.0 {
+            *reached.borrow_mut().entry(kind).or_default() += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let reached = reached.into_inner();
+    println!("cases of each kind: {reached:?}");
+    assert_eq!(
+        reached.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(KINDS),
+        "the generator never reached a kind"
+    );
+}
+
 fn arb_net_and_marking() -> impl Strategy<Value = (YamlNet, YamlMarking)> {
+    arb_rank_case().prop_map(|case| (case.net, case.marking))
+}
+
+fn arb_rank_case() -> impl Strategy<Value = RankCase> {
     let n_tokens = 2..=5usize;
 
     n_tokens
@@ -203,10 +745,17 @@ fn arb_net_and_marking() -> impl Strategy<Value = (YamlNet, YamlMarking)> {
                 let trans_strats: Vec<_> = (0..n_trans)
                     .map(|i| arb_transition(format!("t{i}"), ti2.clone(), token_types.clone()))
                     .collect();
-                (Just(tokens), trans_strats)
+                let blows = proptest::collection::vec(proptest::bool::ANY, n_trans);
+                (
+                    Just(tokens),
+                    trans_strats,
+                    blows,
+                    arb_objective(),
+                    arb_constraints(),
+                )
             })
         })
-        .prop_map(|(tokens, mut transitions)| {
+        .prop_map(|(tokens, mut transitions, blows, objective, constraints)| {
             // Make firing move the objective: a kept arc shifts a float attr by
             // a k that varies per transition. `??` because the arc binds by
             // type, so the bound token may lack the attr.
@@ -226,8 +775,17 @@ fn arb_net_and_marking() -> impl Strategy<Value = (YamlNet, YamlMarking)> {
                                 .unwrap(),
                         );
                     }
+                    if blows[i] {
+                        out.postcond
+                            .insert(FUSE.to_string(), "0.0".parse().unwrap());
+                    }
                 }
             }
+            let objective_reads = tokens
+                .iter()
+                .filter(|t| t.attributes.values().any(|v| matches!(v, Value::Float(_))))
+                .map(|t| t.name.clone())
+                .collect();
             let obj_parts: Vec<String> = tokens
                 .iter()
                 .flat_map(|t| {
@@ -243,22 +801,14 @@ fn arb_net_and_marking() -> impl Strategy<Value = (YamlNet, YamlMarking)> {
                 obj_parts.join(" + ")
             };
 
-            let net = YamlNet::new(
+            RankCase::new(
                 transitions,
-                ObjectiveDef {
-                    expr: obj_expr,
-                    constraints: vec![],
-                    discount_rate: 0.0,
-                },
-            )
-            .expect("generated net should compile");
-
-            let marking = YamlMarking {
-                clock: chrono::DateTime::from_timestamp(1_000_000, 0).unwrap(),
                 tokens,
-            };
-
-            (net, marking)
+                &obj_expr,
+                objective_reads,
+                objective,
+                constraints,
+            )
         })
 }
 
@@ -342,42 +892,6 @@ proptest! {
                 "token_type mismatch for token {}", t_live.id());
             prop_assert_eq!(t_live.attrs(), t_replay.attrs(),
                 "attrs mismatch for token {}", t_live.id());
-        }
-    }
-
-    /// `rank` returns exactly the enabled transitions, best score first.
-    /// Err results (a simulated firing can make the objective unevaluable)
-    /// are skipped; only Ok results are asserted on.
-    #[test]
-    fn rank_returns_enabled_sorted_by_score(
-        (net, marking) in arb_net_and_marking()
-    ) {
-        let engine = Engine::new();
-        let enabled = engine.enabled(&net, &marking)
-            .expect("generated preconds cannot fail to evaluate");
-        if let Ok(ranked) = engine.rank(&net, &marking, &enabled) {
-            prop_assert_eq!(ranked.len(), enabled.len());
-            for r in &ranked {
-                prop_assert!(enabled.iter().any(|e| e.transition_id == r.binding.transition_id));
-                let minutes =
-                    f64::from(net.transition(&r.binding.transition_id).unwrap().duration);
-                prop_assert_eq!(
-                    (r.delta_obj / minutes).to_bits(),
-                    r.delta_per_minute.to_bits(),
-                    "score is not delta / duration for {}", r.binding.transition_id
-                );
-            }
-            for w in ranked.windows(2) {
-                if w[0].delta_per_minute == w[1].delta_per_minute {
-                    prop_assert!(w[0].binding.transition_id <= w[1].binding.transition_id);
-                }
-                prop_assert!(
-                    w[0].delta_per_minute.is_nan()
-                        || w[1].delta_per_minute.is_nan()
-                        || w[0].delta_per_minute >= w[1].delta_per_minute,
-                    "not sorted: {} then {}", w[0].delta_per_minute, w[1].delta_per_minute
-                );
-            }
         }
     }
 

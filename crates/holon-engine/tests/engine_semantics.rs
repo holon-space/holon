@@ -25,7 +25,7 @@ use holon_engine::yaml::net::YamlNetFile;
 use holon_engine::yaml::state::YamlMarking;
 use holon_engine::yaml::state::YamlToken;
 
-fn net_from_yaml(yaml: &str) -> YamlNet {
+pub(crate) fn net_from_yaml(yaml: &str) -> YamlNet {
     let file: YamlNetFile = serde_yaml::from_str(yaml).expect("net yaml must parse");
     let transitions = file
         .transitions
@@ -43,9 +43,9 @@ fn t0() -> DateTime<Utc> {
 }
 
 /// One token fixture: `(id, token_type, [(field, value)])`.
-type TokenSpec<'a> = (&'a str, &'a str, Vec<(&'a str, Value)>);
+pub(crate) type TokenSpec<'a> = (&'a str, &'a str, Vec<(&'a str, Value)>);
 
-fn marking(tokens: Vec<TokenSpec<'_>>) -> YamlMarking {
+pub(crate) fn marking(tokens: Vec<TokenSpec<'_>>) -> YamlMarking {
     YamlMarking {
         clock: t0(),
         tokens: tokens
@@ -631,4 +631,37 @@ fn cli_reports_an_unreplayable_history_and_exits_non_zero() {
         );
         assert!(stderr.contains(shown), "duration {duration}: {stderr}");
     }
+}
+
+/// Example-based: one command line exit from one state, no input space.
+#[test]
+fn cli_step_without_an_enabled_transition_exits_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let history = format!(
+        "events:\n- {{ step: 1, time: \"{}\", transition: walk, duration: 1, changes: [] }}\n",
+        t0().to_rfc3339()
+    );
+    std::fs::write(path("net.yaml"), "transitions: {}\n").unwrap();
+    std::fs::write(
+        path("state.yaml"),
+        format!("clock: {}\ntokens: {{}}\n", t0().to_rfc3339()),
+    )
+    .unwrap();
+    std::fs::write(path("history.yaml"), &history).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_holon-engine"))
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("step")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no transitions enabled"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(path("history.yaml")).unwrap(),
+        history
+    );
 }
