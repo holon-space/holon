@@ -5091,6 +5091,7 @@ impl FileSyncController {
     }
 
     fn disclose_copies(&self, id: &EntityUri) {
+        // Every caller has just recorded or looked up the entry.
         let copies = &self.copies[id];
         let mut files: Vec<&Path> = copies
             .copy_files
@@ -5232,6 +5233,7 @@ impl FileSyncController {
         for block in members {
             self.undone_leaves_file(&block, file);
         }
+        // Found above, and `undone_leaves_file` removes no entry.
         if !self.copies[id].copy_files.is_empty() {
             self.disclose_copies(id);
             return;
@@ -5834,6 +5836,7 @@ impl FileSyncController {
         id: &EntityUri,
     ) -> Result<HashSet<CanonicalPath>> {
         let mut holders = HashSet::new();
+        // Every caller takes `root` from the keys of `copies`.
         for file in &self.copies[root].copy_files {
             let path = file.as_path_buf();
             let text = self.last_projection.get(file).ok_or_else(|| {
@@ -8313,8 +8316,12 @@ impl FileSyncController {
                             )
                             .await?;
                         }
-                        let held = &self.copies[&block.id].ever_held;
-                        let held = held.get(&canonical);
+                        // No entry is a normal state here: a block that was cut
+                        // before it was pasted never stood in two files.
+                        let held = self
+                            .copies
+                            .get(&block.id)
+                            .and_then(|copies| copies.ever_held.get(&canonical));
                         let in_file: HashSet<&EntityUri> = file_ids.iter().collect();
                         for back in plan.tree.iter().filter(|b| {
                             held.is_some_and(|held| held.contains(&b.id))
@@ -9306,6 +9313,8 @@ impl FileSyncController {
                 if let Some(root) = held_elsewhere.get(id) {
                     // A released heading that no copy adopted stays here whole.
                     let holders = if !new_blocks.contains_key(root) {
+                        // `copy_roots` took `root` from the keys of `copies`,
+                        // and no call since then changes them.
                         self.copies[root].copy_files.iter().cloned().collect()
                     } else {
                         // The last text of this file can hold a copy of `root`

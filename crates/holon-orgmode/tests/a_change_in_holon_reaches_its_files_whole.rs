@@ -76,6 +76,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::writeback_compare_and_rename::World;
 
+mod cut_and_pasted;
 mod lines_outside_a_copy;
 mod pages_between_lines;
 mod returned_lines;
@@ -10926,6 +10927,10 @@ fn holon_changes(vault: &Vault, line: &EntityUri, content: &str) {
     });
 }
 
+/// Taken from the arming of a render hold to its release: the process has one
+/// hold for all tests of this binary.
+static RENDER_HOLD_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A file a.org that Holon left stale: a is a page with b below it, Holon
 /// changes b while the render of a.org is held, makes a a line, and lets the
 /// render go on. The vault at rest of the write-back, and the path of a.org.
@@ -10942,6 +10947,7 @@ async fn a_stale_page_file(errors: &Errors) -> (Vault, PathBuf) {
     vault.store.deliver();
     vault.settle().await;
     let a_org = vault.files()[&a].clone();
+    let turn = RENDER_HOLD_TURN.lock().await;
     crash_injection::hold_next_render(std::fs::canonicalize(&a_org).unwrap());
     holon_changes(&vault, &b, "b in holon");
     vault.store.deliver();
@@ -10955,6 +10961,7 @@ async fn a_stale_page_file(errors: &Errors) -> (Vault, PathBuf) {
     assert!(!vault.store.world.block(&a).unwrap().is_page());
     vault.store.deliver();
     crash_injection::release_render();
+    drop(turn);
     vault.settle().await;
     (vault, a_org)
 }
