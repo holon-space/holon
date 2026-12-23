@@ -1092,8 +1092,8 @@ fn in_turn(bursts: Vec<Vec<Op>>) -> Vec<Burst> {
 /// its last sequence, after all the burst's diffs.
 ///
 /// A write that is taken back without an event can leave its trace at rest
-/// until the next change of the group (#1938). `untold` counts the steps that
-/// show it; nothing else may differ at rest.
+/// until the next change of the group. `untold` counts the steps that show it;
+/// nothing else may differ at rest.
 fn run_convergence(
     bursts: &[Burst],
     engine: Engine,
@@ -1802,10 +1802,9 @@ fn prop_convergence() {
     );
 }
 
-/// A block is read while the page above it has no page mark for a moment. Every
-/// end is right when the event of the lost mark follows. Without that event the
-/// block stays in the document above the page (#1938): the known wrong ends are
-/// these and no others.
+/// A block is read while the page above it has no page mark for a moment. When
+/// no event of the lost mark follows, the block stays in the document above
+/// the page: the known wrong ends are these and no others.
 #[test]
 fn a_page_mark_is_off_while_a_block_below_is_read() {
     let set = |k, parent| Op::Set {

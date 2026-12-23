@@ -1,7 +1,7 @@
-//! The user pastes a copy of e with its lines into Notes.org and gives one of
-//! these lines another place. Holon then moves e into Notes. A line that
-//! Notes.org holds outside the copy stays only there. Holon refuses the file
-//! until a restart, because it counts that line two times (#2163).
+//! The user pastes a copy of e with its lines into Notes.org, gives one of
+//! these lines another place, and Holon then moves e into Notes: a line that
+//! Notes.org holds outside the copy stays only there. Holon counts that line
+//! two times and so refuses the file until a restart.
 //!
 //! Fixed cases, because each one needs its own order of the user's saves and
 //! Holon's changes.

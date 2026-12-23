@@ -272,7 +272,8 @@ struct Renamed {
 
 /// The last line of the red of a page whose write was refused before its hold:
 /// its file keeps the old name.
-const STAYS_AFTER_A_REFUSAL: &str = "known red of holon-work#2085: Holon's write before the hold was refused, and no file is at the new name";
+const STAYS_AFTER_A_REFUSAL: &str =
+    "known red: Holon's write before the hold was refused, and no file is at the new name";
 
 /// The checks of a file's new name at the end of a hold after a refused write,
 /// and those that found [`STAYS_AFTER_A_REFUSAL`].
@@ -5122,6 +5123,8 @@ impl Shown {
             .collect::<Result<Vec<_>, _>>()?;
         kept.sort();
         let root = root.display().to_string();
+        let page = doc_children(v);
+        let mut gone = Vec::new();
         let disclosures = v
             .disclosures
             .calls()
@@ -5131,6 +5134,7 @@ impl Shown {
                     true => c.split(": ").next().unwrap_or_default(),
                     false => c,
                 };
+                let c = with_named_blocks(c, &page, &mut gone);
                 without_copy_times(&c.replace(&root, "<vault>"))
             })
             .collect();
@@ -5141,6 +5145,32 @@ impl Shown {
             disclosures,
         })
     }
+}
+
+/// `text` with each block id that the store draws replaced by what two runs
+/// share: the number and the text of the block in `page`, or the number of its
+/// first mention among the blocks that are `gone` from it.
+fn with_named_blocks(text: &str, page: &[Block], gone: &mut Vec<String>) -> String {
+    let mut parts = text.split("block:");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |done, part| {
+        let end = part
+            .find(|c: char| !c.is_ascii_hexdigit() && c != '-')
+            .unwrap_or(part.len());
+        let (id, after) = part.split_at(end);
+        if uuid::Uuid::parse_str(id).is_err() {
+            return format!("{done}block:{part}");
+        }
+        let block = EntityUri::block(id);
+        if let Some(at) = page.iter().position(|b| b.id == block) {
+            return format!("{done}<block {at} {:?}>{after}", page[at].content);
+        }
+        let at = gone.iter().position(|g| g == id).unwrap_or_else(|| {
+            gone.push(id.to_string());
+            gone.len() - 1
+        });
+        format!("{done}<gone block {at}>{after}")
+    })
 }
 
 /// `text` with the time in the name of each kept copy masked, and the number
@@ -5582,6 +5612,27 @@ fn a_registered_mount_file_takes_edits_after_boot() {
                         ..Habits::default()
                     },
                 ),
+                // Found by the generator: a notice names a block whose id the
+                // store drew.
+                (
+                    page_share(vec![
+                        Step::HolonRaced {
+                            edit: Edit::Content { pick: 0 },
+                            save: OutsideEdit::IdlessHeadline,
+                            again: None,
+                        },
+                        Step::HolonRaced {
+                            edit: Edit::Content { pick: 2 },
+                            save: OutsideEdit::Delete { pick: 2 },
+                            again: None,
+                        },
+                    ]),
+                    Habits {
+                        second_name: Some(SecondName::InTheVault),
+                        render: RenderAfter::NoStep,
+                        ..Habits::default()
+                    },
+                ),
             ])
             .collect(),
     );
@@ -5613,7 +5664,7 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     });
     let all_after_a_refusal = after_a_refusal();
     println!(
-        "MOVES AT THE END OF A HOLD AFTER A REFUSED WRITE [drawn, lost to holon-work#2085]: \
+        "MOVES AT THE END OF A HOLD AFTER A REFUSED WRITE [drawn, file at the old name]: \
          random cases {:?}",
         [0, 1].map(|i| all_after_a_refusal[i] - fixed_after_a_refusal[i])
     );
@@ -5634,9 +5685,9 @@ fn a_registered_mount_file_takes_edits_after_boot() {
     );
 }
 
-/// A file that keeps its old name is the known red of holon-work#2085 only
-/// after a refused write and with nothing at the new name. An example table:
-/// each row breaks one condition of the first.
+/// A file that keeps its old name is the known red only after a refused write
+/// and with nothing at the new name. An example table: each row breaks one
+/// condition of the first.
 #[test]
 fn a_file_stays_after_a_refusal_only_with_nothing_at_the_new_name() {
     let known = |after_a_refusal, old, new| {
@@ -5661,8 +5712,8 @@ fn a_file_stays_after_a_refusal_only_with_nothing_at_the_new_name() {
 
 /// The write of Holon's edit is refused, then the held page gets a new title:
 /// its file takes the name of the title when the hold ends, as in each case of
-/// [`a_registered_mount_file_takes_edits_after_boot`]. An own test, as the
-/// known-red row of holon-work#2085 covers only this case of that property.
+/// [`a_registered_mount_file_takes_edits_after_boot`]. An own test, because the
+/// known-red row covers only this case of that property.
 #[test]
 fn a_page_retitled_in_its_hold_after_a_refused_write_moves_its_file() {
     let case = page_share(vec![
@@ -7520,6 +7571,8 @@ async fn a_hold_exit_reads_only_its_own_slot(
         // Only a write that a crash cut leaves a record.
         let mut rows = v.rows.lock().unwrap();
         let (id, row) = rows.iter_mut().next().ok_or("the boot records the file")?;
+        // Each write empties the hash of its row first.
+        row.content_hash.clear();
         row.exchange_inode = recorded.inode(&ground, &v.path);
         let intent = bases
             .join(holon_filesystem::base_sidecar::BaseSidecars::hash(

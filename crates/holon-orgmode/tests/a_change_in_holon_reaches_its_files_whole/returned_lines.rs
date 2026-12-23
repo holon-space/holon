@@ -353,7 +353,7 @@ fn known_red_2163_no_notice_names_a_line_the_user_made_a_top_line() {
         let mut wrong = faults(case);
         match wrong.iter().position(|w| w == "Holon refuses Notes.org") {
             Some(at) => drop(wrong.remove(at)),
-            None => wrong.push("#2163 is gone: Holon takes Notes.org".to_string()),
+            None => wrong.push("the known red is gone: Holon takes Notes.org".to_string()),
         }
         wrong
     });

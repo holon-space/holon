@@ -29,12 +29,26 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
-/// The text of the probe block. A suffix marks an edit of a line.
+/// The text of the probe block: what is typed at the end of each of its words.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Text {
     headline: &'static str,
+    /// Behind the first word of the body, without a space before it: a space
+    /// there could be the one before `body` or the one behind it.
+    first: &'static str,
+    /// Behind the second word of the body.
     body: &'static str,
     bold: bool,
+}
+
+impl Text {
+    fn typed(&self) -> [&'static str; 3] {
+        [self.headline, self.first, self.body]
+    }
+
+    fn body(&self) -> String {
+        format!("body{} line{}", self.first, self.body)
+    }
 }
 
 /// The blocks of a page; `added` and `beside` are Holon's.
@@ -150,6 +164,8 @@ enum Boot {
     /// The app stops with the change not on disk, and the save happens before
     /// the next start.
     Restarts,
+    /// The app runs during the save, and stops and starts after it.
+    StartsAgain,
 }
 
 fn page(case: usize) -> String {
@@ -161,7 +177,7 @@ fn id(case: usize, block: &str) -> String {
 }
 
 fn content(case: usize, text: &Text) -> String {
-    format!("Probe{case}{}\nbodyline{}", text.headline, text.body)
+    format!("Probe{case}{}\n{}", text.headline, text.body())
 }
 
 /// The page file with the probe as `fields` has it.
@@ -193,7 +209,7 @@ fn render(case: usize, fields: &Fields) -> String {
             format!("{task}{word}{}{tags}", text.headline),
             "probe",
             &drawer.unwrap_or_default(),
-            &format!("bodyline{}\n", text.body),
+            &format!("{}\n", text.body()),
         )
     };
     let other = |level: usize| heading(level, "Other".into(), "other", "", "");
@@ -256,9 +272,7 @@ fn pick<T: PartialEq + Clone>(base: &T, holon: &T, file: &T) -> (T, bool) {
 /// What the store must hold after the save, and the fields a condition must
 /// name.
 struct Expected {
-    /// The exact text, or the suffixes the headline must hold when both sides
-    /// edited that line.
-    contents: Vec<String>,
+    content: String,
     bold: bool,
     task: Option<&'static str>,
     owner: Option<&'static str>,
@@ -267,38 +281,29 @@ struct Expected {
     conflicts: BTreeSet<&'static str>,
 }
 
+/// Whether both sides type into one word.
+fn into_one_word(holon: &Text, file: &Text) -> bool {
+    std::iter::zip(holon.typed(), file.typed()).any(|(a, b)| !a.is_empty() && !b.is_empty())
+}
+
 fn expected(case: usize, change: &Case, file: &Fields) -> Expected {
     let holon = &change.holon;
     let base = Fields::default();
     let mut conflicts = BTreeSet::new();
 
     let (text, both) = pick(&base.text, &holon.text, &file.text);
-    let (contents, bold) = if !both {
-        (vec![content(case, &text)], text.bold)
-    } else if holon.text.bold || file.text.bold {
+    let text = if !both {
+        text
+    } else if holon.text.bold || file.text.bold || into_one_word(&holon.text, &file.text) {
         conflicts.insert("text");
-        (vec![content(case, &text)], text.bold)
+        text
     } else {
-        // What each side typed into a line stays, also when it is the same
-        // text; the order of the two has no meaning.
-        let line = |base: &'static str, holon: &'static str, file: &'static str| {
-            if holon != base && file != base {
-                vec![format!("{holon}{file}"), format!("{file}{holon}")]
-            } else {
-                vec![pick(&base, &holon, &file).0.to_string()]
-            }
-        };
-        let headlines = line("", holon.text.headline, file.text.headline);
-        let bodies = line("", holon.text.body, file.text.body);
-        let contents = headlines
-            .iter()
-            .flat_map(|h| {
-                bodies
-                    .iter()
-                    .map(move |b| format!("Probe{case}{h}\nbodyline{b}"))
-            })
-            .collect();
-        (contents, false)
+        Text {
+            headline: pick(&"", &holon.text.headline, &file.text.headline).0,
+            first: pick(&"", &holon.text.first, &file.text.first).0,
+            body: pick(&"", &holon.text.body, &file.text.body).0,
+            bold: false,
+        }
     };
 
     let (task, both) = pick(&base.task, &holon.task, &file.task);
@@ -343,8 +348,8 @@ fn expected(case: usize, change: &Case, file: &Fields) -> Expected {
         parents_of = parents(case, holon.place);
     }
     Expected {
-        contents,
-        bold,
+        content: content(case, &text),
+        bold: text.bold,
         task,
         owner,
         tags,
@@ -485,7 +490,7 @@ impl Vault {
         let (base, want) = (Fields::default(), &change.holon);
         let probe = Value::String(id(case, "probe"));
         let optional = |v: Option<&str>| v.map_or(Value::Null, |v| Value::String(v.into()));
-        if want.text.headline != base.text.headline || want.text.body != base.text.body {
+        if want.text.typed() != base.text.typed() {
             match change.author {
                 Author::Here => {
                     let text = content(case, &want.text);
@@ -619,7 +624,9 @@ impl Vault {
             .ensure_mergeable_text(holon_loro::CONTENT_RAW)
             .expect("the probe's text");
         live.insert(live.len_unicode(), text.body)
-            .expect("type in the body");
+            .expect("type behind the second word of the body");
+        live.insert(format!("Probe{case}\nbody").len(), text.first)
+            .expect("type behind the first word of the body");
         live.insert(format!("Probe{case}").len(), text.headline)
             .expect("type in the headline");
         peer.commit();
@@ -788,6 +795,20 @@ impl Vault {
             return Err(wrong.join("\n"));
         }
 
+        if boot == Boot::StartsAgain {
+            let before = self.at_rest(&numbered).await;
+            self.env.stop_app().await.expect("stop_app");
+            self.env.start_app(true).await.expect("start again");
+            self.env.settle().await;
+            let after = self.at_rest(&numbered).await;
+            if after != before {
+                return Err(format!(
+                    "loro={}: a restart at rest changed {before:#?} into {after:#?}",
+                    self.loro
+                ));
+            }
+        }
+
         let copies = self.all_conflict_copies(&numbered).await;
         let mut next = Vec::new();
         for (at, case) in &numbered {
@@ -829,6 +850,19 @@ impl Vault {
             ));
         }
         Ok(())
+    }
+
+    /// The probe's row, the file and the conflict copies of each page.
+    async fn at_rest(&self, cases: &[(usize, &Case)]) -> Vec<(String, String, Vec<String>)> {
+        let mut pages = Vec::new();
+        for (at, _) in cases {
+            pages.push((
+                format!("{:?}", self.row(*at, "probe").await),
+                self.disk(&self.path(*at)).await,
+                self.conflict_copies(*at).await,
+            ));
+        }
+        pages
     }
 
     async fn all_conflict_copies(&self, cases: &[(usize, &Case)]) -> Vec<Vec<String>> {
@@ -914,8 +948,8 @@ impl Vault {
         }
         let wrong =
             |what: &str, want: String| Err(format!("{what}: want {want}, the store holds {row:?}"));
-        if !want.contents.contains(&row.content) || want.bold != row.bold {
-            return wrong("text", format!("{:?} bold={}", want.contents, want.bold));
+        if want.content != row.content || want.bold != row.bold {
+            return wrong("text", format!("{:?} bold={}", want.content, want.bold));
         }
         if row.task.as_deref() != want.task {
             return wrong("task state", format!("{:?}", want.task));
@@ -947,7 +981,9 @@ impl Vault {
 
         let told: Vec<&String> = named
             .iter()
-            .filter(|c| c.contains("FileEditOverruled"))
+            .filter(|c| {
+                c.contains("FileEditOverruled") && c.contains(&format!("/{}.org\"", page(at)))
+            })
             .collect();
         let silent = want
             .conflicts
@@ -1083,6 +1119,7 @@ fn fields(bold: bool) -> impl Strategy<Value = Fields> {
     (
         (
             suffix(),
+            prop_oneof![3 => Just(""), 1 => Just("-one"), 1 => Just("-two")],
             suffix(),
             proptest::bool::weighted(if bold { 0.2 } else { 0.0 }),
         ),
@@ -1092,9 +1129,10 @@ fn fields(bold: bool) -> impl Strategy<Value = Fields> {
         place,
     )
         .prop_map(
-            |((headline, body, bold), task, owner, tags, place)| Fields {
+            |((headline, first, body, bold), task, owner, tags, place)| Fields {
                 text: Text {
                     headline,
+                    first,
                     body,
                     bold,
                 },
@@ -1173,6 +1211,13 @@ fn static_examples(loro: bool) -> Vec<Case> {
         },
         ..base()
     };
+    let first = |first| Fields {
+        text: Text {
+            first,
+            ..Text::default()
+        },
+        ..base()
+    };
     let bold = || Fields {
         text: Text {
             bold: true,
@@ -1200,7 +1245,7 @@ fn static_examples(loro: bool) -> Vec<Case> {
     };
 
     let mut cases = vec![
-        // Text: another line, the same line, the same edit, formatting.
+        // Text: another line, the same word, the same edit, formatting.
         edits(body(" inapp"), headline(" outside")),
         edits(headline(" inapp"), headline(" outside")),
         edits(headline(" same"), headline(" same")),
@@ -1238,6 +1283,8 @@ fn static_examples(loro: bool) -> Vec<Case> {
         beside(Beside::AddsFirst, Deleted::Probe),
         beside(Beside::AddsBetween, Deleted::Probe),
         beside(Beside::AddsBetween, Deleted::Parent),
+        // Text: another word of one line.
+        edits(first("-inapp"), body(" outside")),
     ];
     if loro {
         let of_peer = |case: Case| Case {
@@ -1281,7 +1328,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
     // SqlOnly keeps no record of a delete: after a restart the file brings a
     // block back that the store does not hold.
-    let delete_is_known = loro || boot == Boot::Runs;
+    let delete_is_known = loro || boot != Boot::Restarts;
     let known = |mut cases: Vec<Case>| {
         for case in &mut cases {
             case.deletes_other &= delete_is_known;
@@ -1299,7 +1346,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     // The write-back tries each refused file again after a fixed time. With
     // many such files one round of tries takes longer than that, and the
     // session cannot stop.
-    let pages = if boot == Boot::Runs { 64 } else { 6 };
+    let pages = if boot == Boot::Restarts { 6 } else { 64 };
     let all = others.chunks(pages).chain(crossed.chunks(pages));
     for examples in all.skip(part).step_by(parts) {
         rt.block_on(vault.run(examples, boot))
@@ -1310,7 +1357,7 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let batches = match boot {
         _ if part + 1 < parts => 0,
         Boot::Runs => 3,
-        Boot::Restarts => 1,
+        Boot::Restarts | Boot::StartsAgain => 1,
     };
     let mut runner = TestRunner::new(Config {
         cases: std::env::var("PROPTEST_CASES")
@@ -2228,6 +2275,240 @@ fn a_save_keeps_the_places_of_the_pages_between_the_lines_sqlonly() {
     pages_between_the_lines(false);
 }
 
+/// From where the line x of a [`PlacedBesidePages`] comes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum X {
+    New,
+    /// Out of another page. Holon reads the save without x first.
+    SourceFirst,
+    TargetFirst,
+}
+
+/// Holon wrote the file without the lines `pages`, and the user saves `save`.
+#[derive(Debug)]
+struct PlacedBesidePages {
+    seed: &'static [&'static str],
+    pages: &'static [&'static str],
+    /// Holon moves this page last before the save.
+    moved_last: Option<&'static str>,
+    save: &'static [&'static str],
+    x: X,
+    want: &'static str,
+}
+
+const LAST: PlacedBesidePages = PlacedBesidePages {
+    seed: &["a", "b"],
+    pages: &["b"],
+    moved_last: None,
+    save: &["a", "x"],
+    x: X::New,
+    want: "a x b",
+};
+
+const PLACED_BESIDE_PAGES: [PlacedBesidePages; 16] = [
+    // A line comes to the end of the file, and no line is behind the page.
+    LAST,
+    PlacedBesidePages {
+        x: X::SourceFirst,
+        ..LAST
+    },
+    PlacedBesidePages {
+        x: X::TargetFirst,
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "c"],
+        pages: &["b", "c"],
+        want: "a x b c",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "c"],
+        moved_last: Some("b"),
+        save: &["a", "c", "x"],
+        want: "a c x b",
+        ..LAST
+    },
+    // A line is behind the page, so the page stays with the line before it.
+    PlacedBesidePages {
+        seed: &["a", "b", "d"],
+        save: &["a", "x", "d"],
+        want: "a b x d",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "d"],
+        save: &["a", "x", "d"],
+        x: X::SourceFirst,
+        want: "a b x d",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "d"],
+        save: &["a", "x", "d"],
+        x: X::TargetFirst,
+        want: "a b x d",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "c"],
+        want: "a b x",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["b", "a"],
+        save: &["x", "a"],
+        want: "b x a",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["b", "a", "c"],
+        pages: &["b", "c"],
+        want: "b a x c",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "d"],
+        save: &["x", "a", "d"],
+        want: "x a b d",
+        ..LAST
+    },
+    // The user moves a line of the file.
+    PlacedBesidePages {
+        seed: &["a", "b", "c", "d"],
+        save: &["a", "d", "c"],
+        want: "a b d c",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "b", "c", "d"],
+        pages: &["a"],
+        save: &["c", "b", "d"],
+        want: "a c b d",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "c", "b"],
+        save: &["c", "a"],
+        want: "c b a",
+        ..LAST
+    },
+    PlacedBesidePages {
+        seed: &["a", "c", "d", "b"],
+        save: &["c", "d", "a"],
+        want: "c d b a",
+        ..LAST
+    },
+];
+
+impl Vault {
+    /// The order in Holon, with the order on disk when that is another one.
+    async fn seen(&self, at: usize, pages: &[&str]) -> String {
+        let order = self.order(at).await;
+        let disk = self.disk(&self.path(at)).await;
+        let of = format!(":ID: {}-", page(at));
+        let on_disk: Vec<_> = disk.lines().filter_map(|l| l.strip_prefix(&of)).collect();
+        let mut lines: Vec<_> = order.split_whitespace().collect();
+        lines.retain(|line| !pages.contains(line));
+        if on_disk == lines {
+            return order;
+        }
+        format!("{order} (on disk {})", on_disk.join(" "))
+    }
+
+    async fn save_a_blank_line_more(&self, at: usize) {
+        let disk = self.disk(&self.path(at)).await;
+        self.save(at, &disk.replacen("#+TITLE", "\n#+TITLE", 1))
+            .await;
+        self.saved().await;
+    }
+
+    /// `at` and the page after it. Returns the order after the save and after
+    /// one that changes no line.
+    async fn place_beside_pages(&self, at: usize, case: &PlacedBesidePages) -> Vec<String> {
+        let away = file_of(at + 1, &["k"], None);
+        let with_x = format!("{away}{}", line_text("*", &format!("{}-x", page(at))));
+        self.save(at, &file_of(at, case.seed, None)).await;
+        let other = if case.x == X::New { &away } else { &with_x };
+        self.save(at + 1, other).await;
+        self.saved().await;
+        self.become_pages(at, case.pages).await;
+        self.env.settle().await;
+        let staged = match case.moved_last {
+            None => case.seed.join(" "),
+            Some(moved) => {
+                let last = case.seed.iter().rfind(|line| **line != moved).unwrap();
+                let params = [
+                    ("id", Value::String(id(at, moved))),
+                    ("parent_id", Value::String(format!("block:{}", page(at)))),
+                    ("after_block_id", Value::String(id(at, last))),
+                ];
+                self.op("move_block", &params).await;
+                self.env.settle().await;
+                let left = case.seed.iter().filter(|line| **line != moved);
+                left.chain([&moved]).copied().collect::<Vec<_>>().join(" ")
+            }
+        };
+        assert_eq!(self.seen(at, case.pages).await, staged, "{case:?}");
+        let text = file_of(at, case.save, None);
+        if case.x == X::SourceFirst {
+            self.save(at + 1, &away).await;
+            self.read_by_holon().await;
+        }
+        self.save(at, &text).await;
+        if case.x == X::TargetFirst {
+            self.read_by_holon().await;
+            self.save(at + 1, &away).await;
+        }
+        self.saved().await;
+        let first = self.seen(at, case.pages).await;
+        self.save_a_blank_line_more(at).await;
+        vec![first, self.seen(at, case.pages).await]
+    }
+}
+
+/// A line that the user puts into the file stands where the file has it, and
+/// the next save and a restart move nothing. Fixed cases: each one needs its
+/// own order of saves.
+fn a_placed_line_stays_beside_the_pages(loro: bool) {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(2).enable_all();
+    attach_scope_to_runtime(&mut builder, begin_test_scope());
+    let rt = Arc::new(builder.build().expect("build runtime"));
+    let mut vault = rt.block_on(Vault::boot(rt.clone(), loro));
+    let wrong = rt.block_on(async {
+        let cases = || PLACED_BESIDE_PAGES.iter().enumerate();
+        let mut seen = Vec::new();
+        for (nth, case) in cases() {
+            seen.push(vault.place_beside_pages(2 * nth, case).await);
+        }
+        vault.env.stop_app().await.expect("stop_app");
+        vault.env.start_app(true).await.expect("restart");
+        vault.env.settle().await;
+        for (nth, case) in cases() {
+            seen[nth].push(vault.seen(2 * nth, case.pages).await);
+            vault.save_a_blank_line_more(2 * nth).await;
+            seen[nth].push(vault.seen(2 * nth, case.pages).await);
+        }
+        vault.env.stop_app().await.expect("stop_app");
+        cases()
+            .filter(|(nth, case)| seen[*nth].iter().any(|order| order != case.want))
+            .map(|(nth, case)| format!("{nth} {case:?}: {:?}", seen[nth]))
+            .collect::<Vec<_>>()
+    });
+    assert!(wrong.is_empty(), "loro={loro}:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_placed_line_stays_beside_the_pages_loro() {
+    a_placed_line_stays_beside_the_pages(true);
+}
+
+#[test]
+fn a_placed_line_stays_beside_the_pages_sqlonly() {
+    a_placed_line_stays_beside_the_pages(false);
+}
+
 /// Lines with one sort key stand in the order of their ids. A save that changes
 /// no line leaves that order, in the store and in the file. Only without Loro:
 /// its tree gives each line a sort key of its own.
@@ -2293,6 +2574,16 @@ fn an_outside_save_keeps_an_unsaved_edit_loro() {
 #[test]
 fn an_outside_save_keeps_an_unsaved_edit_sqlonly() {
     keeps_both(false, Boot::Runs, 0, 1);
+}
+
+#[test]
+fn an_outside_save_and_a_later_restart_keep_an_unsaved_edit_loro() {
+    keeps_both(true, Boot::StartsAgain, 0, 1);
+}
+
+#[test]
+fn an_outside_save_and_a_later_restart_keep_an_unsaved_edit_sqlonly() {
+    keeps_both(false, Boot::StartsAgain, 0, 1);
 }
 
 mod an_outside_save_before_a_restart_keeps_an_unsaved_edit {

@@ -111,6 +111,9 @@ crates/holon-app/tests/integration_set_field_op.rs	timing	holon_api::duration_bu
 crates/holon-app/tests/integrations_settings_vm.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-app/tests/page_slot_completes_a_placeholder.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-app/tests/quick_open_search_at_vault_scale.rs	timing	holon_api::duration_budget::DurationBudget::small(
+crates/holon-app/tests/real_new_start_reads_the_open_write.rs	liveness	assert!(began.elapsed() < HANG, "never reached: {what}");
+crates/holon-app/tests/real_new_start_reads_the_open_write.rs	liveness	assert!(began.elapsed() < HANG, "the session does not settle");
+crates/holon-app/tests/real_new_start_reads_the_open_write.rs	liveness	first.try_wait().unwrap().is_none() && began.elapsed() < HANG * 2,
 crates/holon-app/tests/refused_profile_boots_degraded.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-app/tests/refused_profile_boots_degraded.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-app/tests/settings_ics_calendar_url_credential.rs	lower-bound	call.ics_window.back.duration().as_secs() > 0,
@@ -252,6 +255,9 @@ crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let E
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	started.elapsed() < Duration::from_secs(20),
 crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
+crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	began.elapsed() < Duration::from_secs(10),
+crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	began.elapsed() < Duration::from_secs(10),
+crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole/pages_between_lines.rs	liveness	since.elapsed() < Duration::from_secs(5),
 crates/holon-plugin-host/tests/vault_scan_latency.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-rows/tests/mapper_bounds.rs	timing	holon_api::duration_budget::DurationBudget::small("refusal of 500 000 digits", CEILING)
 crates/holon-turso/tests/stuck_actor_watch.rs	liveness	Instant::now() < deadline,

@@ -54,6 +54,8 @@ mod param_entry_catalog;
 mod platform_capabilities_disclosure;
 mod quick_open_search_at_vault_scale;
 mod real_db_shape_dryrun;
+#[cfg(all(unix, feature = "crash-injection"))]
+mod real_new_start_reads_the_open_write;
 mod rebuild_views_discloses_while_it_runs;
 mod refused_profile_boots_degraded;
 mod rehome_entity_op;

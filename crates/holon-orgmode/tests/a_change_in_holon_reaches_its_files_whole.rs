@@ -1211,8 +1211,8 @@ impl std::fmt::Debug for Answered {
     }
 }
 
-/// The #2050 race: each Holon change came after the read that answers it. One
-/// change before its read, or without a read, is a fault of the ingest.
+/// Whether each Holon change came after the read that answers it. One change
+/// before its read, or without a read, is a fault of the ingest.
 fn all_after_their_reads(changes: &[Answered]) -> bool {
     !changes.is_empty()
         && changes
@@ -1531,7 +1531,7 @@ impl FileText {
 /// Whether `id` stayed in the file of `texts` over the Holon move with the
 /// number `moved` that took it out of the file's page: the last text before
 /// the move held it, each text since then too, and Holon read one of them
-/// after the move and `reported` the copy (#2052).
+/// after the move and `reported` the copy.
 fn stayed_over_a_move(reported: bool, texts: &[FileText], moved: u64, id: &EntityUri) -> bool {
     let on_disk = |t: &&FileText| t.by != By::HolonRead;
     let (before, after): (Vec<&FileText>, Vec<&FileText>) =
@@ -1546,8 +1546,8 @@ fn stayed_over_a_move(reported: bool, texts: &[FileText], moved: u64, id: &Entit
 
 /// Whether Holon replaced the last user save of `left` without a read of it:
 /// a write by [`FileSystem::write_if_unchanged`] began before the save ended
-/// and removed the text (#2079). Such a write compared the file with the text
-/// before the save, so its check came before the save.
+/// and removed the text. Such a write compared the file with the text before
+/// the save, so its check came before the save.
 fn replaced_unread(texts: &[FileText], left: &str) -> bool {
     let Some(at) = texts
         .iter()
@@ -4020,8 +4020,8 @@ fn any_states<'p>(files: impl IntoIterator<Item = &'p PathBuf>, line: &EntityUri
 }
 
 /// The blocks a file holds whose page has another file, when Holon wrote the
-/// file 0 times since the user last saved it (#2052). A copy with its own
-/// report counts only when an unreported copy is under it in that file.
+/// file 0 times since the user last saved it. A copy with its own report
+/// counts only when an unreported copy is under it in that file.
 fn kept_copies(
     files: &HashMap<EntityUri, PathBuf>,
     texts: &HashMap<PathBuf, String>,
@@ -4074,7 +4074,7 @@ fn kept_copies(
 }
 
 /// The group `parent`, `lines` differs from the store's `want` only by
-/// reported copies of blocks the store deleted (#2052).
+/// reported copies of blocks the store deleted.
 fn left_by_a_deleted_copy(
     parent: &EntityUri,
     lines: &[EntityUri],
@@ -4091,7 +4091,7 @@ fn left_by_a_deleted_copy(
 
 /// The store blocks under a parent the store lacks that no file holds: the
 /// user can reach them nowhere. The second list holds those whose missing
-/// parent Holon added in a burst with a failed read (#2081).
+/// parent Holon added in a burst with a failed read.
 fn orphans(
     blocks: &[Block],
     held: &HashSet<EntityUri>,
@@ -4112,18 +4112,18 @@ fn orphans(
 
 const ORPHAN: &str = "store blocks under a missing parent that no file holds";
 const STALE_SAVE: &str =
-    "a put-back line lost to a user save from a read older than Holon's last write (#2082)";
+    "a put-back line lost to a user save from a read older than Holon's last write";
 const STALE_SAVE_INSIDE: &str =
-    "a put-back line lost to a user save that landed inside Holon's write (#2082)";
+    "a put-back line lost to a user save that landed inside Holon's write";
 const LOST_BELOW_STALE_SAVE: &str =
-    "a block Holon moved below a line, lost with it to a stale user save (#2082)";
+    "a block Holon moved below a line, lost with it to a stale user save";
 const COPY_MOVED_OUT: &str =
-    "a reported copy of a deleted line that Holon put back and then moved out of the file (#2052)";
+    "a reported copy of a deleted line that Holon put back and then moved out of the file";
 const LOST_AFTER_THE_READ: &str =
-    "a line lost to an ingest that read the store before Holon's change of it (#2050)";
-const SAVE_REPLACED: &str = "a deletion lost because Holon's write replaced the user's save between its check and its rename (#2079)";
+    "a line lost to an ingest that read the store before Holon's change of it";
+const SAVE_REPLACED: &str = "a deletion lost because Holon's write replaced the user's save between its check and its rename";
 const FAILED_READ_ORPHAN: &str =
-    "store blocks under a missing parent that Holon added in a burst with a failed read (#2081)";
+    "store blocks under a missing parent that Holon added in a burst with a failed read";
 const FEED_BEHIND: &str = "RIG: the feed got a row of a block after a newer row of it";
 const FEED_MISSED: &str = "RIG: the feed did not get rows the store committed";
 
@@ -4198,7 +4198,7 @@ fn refusals_disagreeing(vault: &Vault) -> Vec<String> {
     disagreeing
 }
 
-/// How often the cases of this process drew each class of #2082, and how many
+/// How often the cases of this process drew each named class, and how many
 /// deletions they judged.
 static DRAWN: Mutex<std::collections::BTreeMap<&str, usize>> =
     Mutex::new(std::collections::BTreeMap::new());
@@ -4777,7 +4777,7 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
     for (n, death) in errors.0.lock().unwrap().iter().enumerate() {
         if death_of_1937(death, died.get(&n), &gone_at) {
             drew(DEATH_OF_1937);
-            note_known("#1937");
+            note_known("stream-death-on-a-deleted-block");
             eprintln!("{DEATH_OF_1937}, number {}: {death}", drawn(DEATH_OF_1937));
         }
     }
@@ -4872,7 +4872,7 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
     .into_iter()
     .chain(classes.iter().cloned())
     .collect();
-    // The known-red rows of #2009 and #2011 match the first line only.
+    // The known-red rows match the first line only.
     let beside = if invented.is_empty() && wrong.is_empty() && losses.is_empty() {
         "beside it: nothing at rest, no loss class".to_string()
     } else {
@@ -4911,9 +4911,9 @@ struct Saved {
     copies: HashSet<PathBuf>,
 }
 
-/// Whether a block a user save deleted is lost by #2082: the save is from a
-/// read older than Holon's last write of the file. Not when the save landed
-/// before Holon read that write back and the user did not read the block.
+/// Whether a block a user save deleted is lost because the save is from a read
+/// older than Holon's last write of the file. Not when the save landed before
+/// Holon read that write back and the user did not read the block.
 fn lost_to_a_stale_save(older_read: bool, before_read_back: bool, in_read: bool) -> bool {
     older_read && (in_read || !before_read_back)
 }
@@ -4968,7 +4968,7 @@ fn copy_became_the_block(d: &Deletion, owner: &Path, text: &str) -> bool {
 }
 
 /// When a user save from a read older than Holon's last write of the file
-/// landed ([`lost_to_a_stale_save`], #2082).
+/// landed ([`lost_to_a_stale_save`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum StaleSave {
     /// Between Holon's write and its read-back, by a
@@ -4990,8 +4990,8 @@ fn shown_below(text: &str, line: &EntityUri) -> HashSet<EntityUri> {
     found
 }
 
-/// Whether the store lost `block` with the line of `d`, as #2082: Holon had
-/// moved it below the line before the save, and the user had not read that.
+/// Whether the store lost `block` with the line of `d`: Holon had moved it
+/// below the line before the stale save, and the user had not read that.
 fn lost_below_a_stale_save(d: &Deletion, block: &EntityUri, moved: &Moved) -> bool {
     d.stale_save == Some(StaleSave::AfterReadBack)
         && *block != d.line
@@ -5007,8 +5007,7 @@ enum Unsaved {
     /// The line is net-moved ([`moved_among`]) by Holon in some store state
     /// the save can meet, but the rig cannot demand it back: it may stay gone.
     MayBeOfTheLine,
-    /// Another file owns the line: Holon moved it there, or it is a page
-    /// (#2077).
+    /// Another file owns the line: Holon moved it there, or it is a page.
     Elsewhere,
 }
 
@@ -5160,11 +5159,10 @@ fn held_as(text: &str, blocks: &[Block], page: bool) -> Option<EntityUri> {
 
 /// The deletions that should have put their line back, because Holon's change
 /// of it or below it was not in the file yet: the store and a file hold the
-/// line, the condition names the deleted block Holon changed, and no file edit
-/// of the deleted blocks is overruled into a conflict copy. A line another
-/// file owns needs no condition: it stays in that file and leaves the saved
-/// one. The losses of #2082 and #2050 stand apart by class: only a line gone
-/// from the store is one, and a wrong conflict copy never is.
+/// line, the condition names the deleted block Holon changed, no other file
+/// owns the line, and no file edit of the deleted blocks is overruled into a
+/// conflict copy. A line gone from the store is a loss with its own class; a
+/// wrong conflict copy never is.
 fn put_back_wrong(
     vault: &Vault,
     deleted: &[Deletion],
@@ -5187,8 +5185,7 @@ fn put_back_wrong(
             .any(|(parent, lines)| parent == *id || lines.contains(id))
     };
     // Holon moved the line, or made an ancestor a page or moved it, after the
-    // save: another file owns the line now, as for `Unsaved::Elsewhere`
-    // (#2077).
+    // save: another file owns the line now, as for `Unsaved::Elsewhere`.
     let owned_elsewhere_now = |d: &Deletion| {
         let mut chain = vec![d.line.clone()];
         for _ in 0..blocks.len() {
@@ -6177,15 +6174,13 @@ fn put_by_the_user(moved: &mut HashMap<EntityUri, Moved>, text: &str, left: &str
     }
 }
 
-/// The moves of Holon whose block the store does not hold below the parent
-/// Holon put it under: back below the parent it left, and gone or elsewhere.
-/// The Holon moves the store does not hold: undone, put elsewhere, and apart
-/// those of a block whose file edit was `overruled` into a conflict copy that
-/// does not hold the move (#2076), with what `overruled` tells of it.
 /// What an overrule tells of a lost move: the block, its move, and its
 /// parent in the store now.
 type Overruled<'a> = dyn Fn(&EntityUri, &Moved, Option<&EntityUri>) -> Option<String> + 'a;
 
+/// The Holon moves the store does not hold: undone, put elsewhere, and apart
+/// those of a block whose file edit was `overruled` into a conflict copy that
+/// does not hold the move, with what `overruled` tells of it.
 fn lost_moves(
     moved: &HashMap<EntityUri, Moved>,
     blocks: &[Block],
@@ -6250,7 +6245,7 @@ fn parent_in(text: &str, block: &EntityUri) -> Option<EntityUri> {
         .map(|(parent, _)| parent)
 }
 
-const AS_2076: &str = "#2076 shape: true";
+const AS_2076: &str = "rests where the overruling file puts it: true";
 const EACH_AS_2076: &str =
     " (each one a file edit overruled by a Holon move, and at rest where that file puts it)";
 
@@ -6329,7 +6324,11 @@ fn overrule_of_a_move(
             )
         })
         .collect();
-    let shape = if shape { AS_2076 } else { "#2076 shape: false" };
+    let shape = if shape {
+        AS_2076
+    } else {
+        "rests where the overruling file puts it: false"
+    };
     Some(format!(
         "; {shape}; the move at change {}; the notices {notices:#?}; the ingest moves of the block {ingest:#?}",
         m.change
@@ -6339,7 +6338,7 @@ fn overrule_of_a_move(
 const UNREADABLE: &str = "the store cannot be read";
 const STREAM_DIED: &str = "stream DIED";
 const GIVING_UP: &str = "GIVING UP";
-const DEATH_OF_1937: &str = "known red of #1937: a stream death on a block the store deleted";
+const DEATH_OF_1937: &str = "known red: a stream death on a block the store deleted";
 const SUBTREE_TWICE: &str = "[subtree_of]";
 const COPY: &str = "block is in more than one file";
 const QUARANTINING: &str = "ingest FAILED partway — QUARANTINING";
@@ -6357,7 +6356,7 @@ fn planted_report(error: &str) -> bool {
     error.contains(UNREADABLE) && !error.contains(GIVING_UP)
 }
 
-/// The `error` logged at `died` is the stream death of #1937:
+/// The `error` logged at `died` is a stream death on a deleted block:
 /// the feed has a block that the store does not have,
 /// the stream restarts, and the store deleted the block before the death.
 fn death_of_1937(error: &str, died: Option<&Instant>, gone_at: &HashMap<String, Instant>) -> bool {
@@ -6456,9 +6455,9 @@ impl Errors {
                 .contains(&(id.to_string(), path.to_path_buf()))
     }
 
-    /// The `n`th error is the #2052 quarantine: the file it names as holding
-    /// released blocks holds a reported copy, and the quarantine was lifted.
-    /// The OrgMode caller's log of the same failure counts with it.
+    /// The `n`th error is the quarantine of a reported copy: the file it names
+    /// as holding released blocks holds that copy, and the quarantine was
+    /// lifted. The OrgMode caller's log of the same failure counts with it.
     fn a_lifted_copy_quarantine(&self, n: usize) -> bool {
         let quarantines = self.2.lock().unwrap();
         let lifted = |(quarantined, holder): &(PathBuf, PathBuf)| {
@@ -7002,7 +7001,7 @@ fn a_stale_file_of_a_page_holon_made_a_line() -> Vec<Step> {
 }
 
 /// Holon moves lines between files and makes lines pages, and the user deletes
-/// a page's heading in another file: the page stays in its own file (#2077).
+/// a page's heading in another file: the page stays in its own file.
 fn a_page_deleted_in_another_file_after_holon_moves() -> Vec<Step> {
     use Edit::*;
     let holon = |before, edits, split, fault| Step::Holon {
@@ -7182,7 +7181,7 @@ fn a_move_of_a_line_the_feed_does_not_have_yet() -> Vec<Step> {
 }
 
 /// Holon moves a line while the user deletes lines of the same file: the
-/// move stays (#2050).
+/// move stays.
 fn a_move_while_the_user_deletes_lines() -> Vec<Step> {
     vec![
         Step::Disk {
@@ -7222,7 +7221,7 @@ fn a_move_while_the_user_deletes_lines() -> Vec<Step> {
 }
 
 /// Holon moves a line with lines below it into the other file while the user
-/// deletes a line of its old file: the old file keeps the moved lines (#2052).
+/// deletes a line of its old file: the old file keeps the moved lines.
 fn a_move_out_of_a_file_the_user_edits() -> Vec<Step> {
     let holon = |before, edits| Step::Holon {
         before,
@@ -7247,14 +7246,16 @@ fn a_move_out_of_a_file_the_user_edits() -> Vec<Step> {
                     to: 2,
                     at: 0,
                 },
-                Edit::Add { parent: 5, at: 0 },
+                // 6: a line below the moved one, with or without a new10 before
+                // it.
+                Edit::Add { parent: 6, at: 0 },
             ],
         ),
     ]
 }
 
-const MOVED_BACK: &str = "Holon moves that the store undid (#2050)";
-const LIFTED_2009: &str = "the only errors are the failed ingest of Notes.org that misses only c, its quarantine is lifted at rest, and c is in the store and in the file of its page (#2009)";
+const MOVED_BACK: &str = "Holon moves that the store undid";
+const LIFTED_2009: &str = "the only errors are the failed ingest of Notes.org that misses only c, its quarantine is lifted at rest, and c is in the store and in the file of its page";
 
 /// What [`a_lifted_2009_quarantine`] judges at rest.
 struct Lifted2009<'a> {
@@ -7272,7 +7273,7 @@ struct Lifted2009<'a> {
     c_in_its_file: bool,
 }
 
-/// The #2009 pin of the fixed case `foundf`: every error is a walk of
+/// The known red of the fixed case `foundf`: every error is a walk of
 /// Notes.org that misses exactly one expected block, c, the quarantine of
 /// Notes.org is lifted, and c is in the store and in the file of its page.
 fn a_lifted_2009_quarantine(l: &Lifted2009) -> bool {
@@ -7428,7 +7429,7 @@ fn only_a_lifted_walk_without_c_is_the_2009_pin() {
         check((reports, foundf, cleared, quarantined, c_in_store, c_in_its_file))?;
     });
 }
-const DELETED_IN_THE_2050_WINDOW: &str = "Holon moves of blocks a user save deleted before the move, which the ingest deleted after the move from a read before it (#2050)";
+const DELETED_IN_THE_2050_WINDOW: &str = "Holon moves of blocks a user save deleted before the move, which the ingest deleted after the move from a read before it";
 
 /// A Holon move of a block, with the rig's times around it.
 struct Window {
@@ -7445,10 +7446,9 @@ struct Window {
     named: bool,
 }
 
-/// The #2050 window: a user save deleted the block before Holon moved it, the
-/// last walk of its page before the delete came between the save and the
-/// move, the delete came after the move, and the block is gone without a
-/// notice.
+/// The ingest deleted a block after Holon moved it: a user save deleted the
+/// block before the move, the last walk of its page before the delete came
+/// between the save and the move, and the block is gone without a notice.
 fn in_the_2050_window(w: &Window) -> bool {
     let (Some(saved), Some(deleted)) = (w.saved, w.deleted) else {
         return false;
@@ -8410,15 +8410,12 @@ fn the_judge_of_user_moves_on_the_traces_of_run_6() {
     }
 }
 
-/// The ingest applies a delete it decided before a Holon move of the block
-/// (#2050).
+/// The ingest applies a delete it decided before a Holon move of the block.
 const DELETED_AFTER_THE_MOVE: &str = "b moved from below notes-page to below f, the store has None";
-const MOVED_LOST: &str =
-    "Holon moves lost by an overruled file edit that did not hold the move (#2076)";
-const OLD_FILE_KEEPS: &str =
-    "the old file of a Holon move keeps lines of the moved subtree (#2052)";
+const MOVED_LOST: &str = "Holon moves lost by an overruled file edit that did not hold the move";
+const OLD_FILE_KEEPS: &str = "the old file of a Holon move keeps lines of the moved subtree";
 const COPY_KEPT: &str =
-    "a file Holon did not write since the user's save keeps blocks of another page's file (#2052)";
+    "a file Holon did not write since the user's save keeps blocks of another page's file";
 
 /// Between two classes of one red. No `{:?}` text holds a line break.
 const ALSO: &str = "\nand also ";
@@ -8429,14 +8426,17 @@ fn class_red<T: std::fmt::Debug>(class: &str, lost: &[T]) -> Option<String> {
 
 /// The card and the text of each class a random case may be red with.
 const RANDOM_KNOWN: [(&str, &str); 8] = [
-    ("#2050", MOVED_BACK),
-    ("#2050 lost after the read", LOST_AFTER_THE_READ),
-    ("#2052", OLD_FILE_KEEPS),
-    ("#2052 copy kept", COPY_KEPT),
-    ("#2052 copy of a moved line", COPY_MOVED_OUT),
-    ("#2081 failed-read orphan", FAILED_READ_ORPHAN),
-    ("#2082 stale save", STALE_SAVE),
-    ("#2082 block below the line", LOST_BELOW_STALE_SAVE),
+    ("change-after-the-read", MOVED_BACK),
+    ("change-after-the-read lost line", LOST_AFTER_THE_READ),
+    ("old-file-keeps-lines", OLD_FILE_KEEPS),
+    ("old-file-keeps-lines copy kept", COPY_KEPT),
+    ("old-file-keeps-lines copy of a moved line", COPY_MOVED_OUT),
+    ("orphan-after-a-failed-read", FAILED_READ_ORPHAN),
+    ("stale-user-save", STALE_SAVE),
+    (
+        "stale-user-save block below the line",
+        LOST_BELOW_STALE_SAVE,
+    ),
 ];
 
 /// The cards of a random red, or `None` when it names anything besides
@@ -8477,8 +8477,9 @@ fn kept_only_in(red: &str, file: &str) -> bool {
 }
 
 /// The class of an accepted red of the fixed case
-/// `a_page_deleted_in_another_file_after_holon_moves`: a line lost to the #2050
-/// race, or blocks the old file a.org keeps (#2052), never both.
+/// `a_page_deleted_in_another_file_after_holon_moves`: a line lost to a Holon
+/// change after the ingest read the store, or blocks the old file a.org keeps,
+/// never both.
 fn deleted_page_red_class(red: &str) -> Option<&'static str> {
     if only_class(red, LOST_AFTER_THE_READ) {
         Some(LOST_AFTER_THE_READ)
@@ -8497,7 +8498,7 @@ fn edited_file_red_card(red: &str) -> Option<&'static str> {
         only_class(old, OLD_FILE_KEEPS)
             && kept_only_in(&format!("Case failed: {copies}"), "Notes.org")
     });
-    (only_class(red, OLD_FILE_KEEPS) || with_copies).then_some("#2052")
+    (only_class(red, OLD_FILE_KEEPS) || with_copies).then_some("old-file-keeps-lines")
 }
 
 /// Whether `result` is the red of exactly the kept `copies`.
@@ -8567,8 +8568,9 @@ fn a_fixed_case_keeps_exactly_its_pinned_copies() {
     assert!(!kept_exactly(&Ok(()), &E3RED_COPIES));
 }
 
-/// The old case accepts copies in a.org alone or the #2050 loss alone. Every
-/// combination of these copies with and without a second class, so not a PBT.
+/// The old case accepts only copies in a.org, or only a line lost to a Holon
+/// change after the read. Every combination of these copies with and without a
+/// second class, so not a PBT.
 #[test]
 fn a_deleted_page_keeps_copies_only_in_a_org() {
     let copies = ["b in a.org", "new12 in a.org", "a in b.org", "e in aa.org"];
@@ -8639,9 +8641,9 @@ fn an_edited_file_keeps_copies_only_in_notes_org() {
     }
 }
 
-/// A line lost to a stale save or to the #2050 race is a known loss only when
-/// it is gone from the store, and a wrong conflict copy is always red. Every
-/// input of the choice, so not a PBT.
+/// A line lost to a stale save or to a Holon change after the ingest's read is
+/// a known loss only when it is gone from the store, and a wrong conflict copy
+/// is always red. Every input of the choice, so not a PBT.
 #[test]
 fn only_a_line_gone_from_the_store_is_a_known_loss() {
     on_a_fresh_rig_running(|errors| async move {
@@ -8724,27 +8726,27 @@ fn put_elsewhere(lost: &[String]) -> String {
     format!("Holon moves whose block the store lost or put elsewhere: {lost:?}")
 }
 
-/// The card of a red of the fixed case `a_conflict_copy_beside_a_file`: the
-/// overrule of #2076, or the ingest of the older Notes.org that puts c below
-/// the page as the only lost move (#2050).
+/// The card of a red of the fixed case `a_conflict_copy_beside_a_file`: an
+/// overruled file edit that did not hold the move, or the ingest of the older
+/// Notes.org that puts c below the page as the only lost move.
 fn conflict_copy_red_card(red: &str) -> Option<&'static str> {
     let undone_by_ingest = [r#"c moved from below b to below d, the store has Some("notes-page")"#];
     if only_class(red, &format!("{MOVED_LOST}{EACH_AS_2076}")) {
-        Some("#2076")
+        Some("move-lost-to-an-overruled-edit")
     } else if names_only(red, &put_elsewhere(&undone_by_ingest.map(String::from))) {
-        Some("#2050")
+        Some("change-after-the-read")
     } else {
         None
     }
 }
 
-/// The card of a red of the fixed case `foundf`: a Holon move in the #2050
-/// window, or the lifted quarantine of #2009.
+/// The card of a red of the fixed case `foundf`: the ingest deleted a block
+/// after Holon moved it, or the lifted quarantine of Notes.org that misses c.
 fn foundf_red_card(red: &str) -> Option<&'static str> {
     if only_class(red, DELETED_IN_THE_2050_WINDOW) {
-        Some("#2050")
+        Some("change-after-the-read")
     } else if only_class(red, LIFTED_2009) {
-        Some("#2009")
+        Some("quarantine-lifted-at-rest")
     } else {
         None
     }
@@ -8764,8 +8766,8 @@ fn known_red(card: &str, assertion: &str, result: Result<(), TestCaseError>) {
 }
 
 /// The near miss of a deleted new parent: the user deletes the line a block
-/// was moved below, the block stays, and a store without the move is red. A
-/// lost move counts as #2076 only when an overrule explains it.
+/// was moved below, the block stays, and a store without the move is red. An
+/// overrule accounts for a lost move only when it explains the move.
 #[test]
 fn a_deleted_new_parent_overrules_no_move() {
     let line = |n: usize| EntityUri::block(&format!("l{n}"));
@@ -8799,7 +8801,7 @@ fn a_deleted_new_parent_overrules_no_move() {
     });
 }
 
-/// The #2050 pin of the fixed case takes only c undone below the page as the
+/// The known red of the fixed case takes only c undone below the page as the
 /// one lost move: c below another block, c gone, or a second lost block stay
 /// red.
 #[test]
@@ -8823,15 +8825,15 @@ fn only_c_below_the_page_alone_is_the_2050_pin() {
         }
         let (_, elsewhere, _) = lost_moves(&moved, &blocks, &|_, _, _| None);
         let red = TestCaseError::fail(put_elsewhere(&elsewhere)).to_string();
-        let pinned = conflict_copy_red_card(&red) == Some("#2050");
+        let pinned = conflict_copy_red_card(&red) == Some("change-after-the-read");
         prop_assert_eq!(pinned, parent == 0 && !second, "{}", red);
     });
 }
 
 /// A deleted line needs no condition only when another file owns it: Holon
-/// moved it out of the saved file, or it is a page (#2077). A line of the saved
-/// file and a line below another page without a Holon move from the saved file
-/// stay near misses.
+/// moved it out of the saved file, or it is a page. A line of the saved file
+/// and a line below another page without a Holon move from the saved file stay
+/// near misses.
 #[test]
 fn only_a_line_another_file_owns_needs_no_condition() {
     let x = EntityUri::block("x");
@@ -8865,8 +8867,8 @@ fn only_a_line_another_file_owns_needs_no_condition() {
 
 /// The deletion of a reported copy stays one, unless no other file states the
 /// line at the save and the user's own cut, not overruled, took it out of each
-/// other file that held it. The fixed inputs are the near
-/// misses of that ruling, one where no other file held the line, and the hit.
+/// other file that held it. The fixed inputs are the near misses of that rule,
+/// one where no other file held the line, and the hit.
 #[test]
 fn a_reported_copy_is_freed_only_at_the_last_place_the_user_cut() {
     use By::HolonRead as Read;
@@ -8964,12 +8966,11 @@ fn a_reported_copy_is_freed_only_at_the_last_place_the_user_cut() {
 }
 
 /// A Holon change of a block below the deleted line counts as not in the file,
-/// unless a written user save of this file, of no copy and not overruled, took
-/// the block out from a read that showed Holon's latest change of it,
-/// or Holon had not changed the block since rest.
-/// The fixed inputs are the near misses of the two rulings
-/// and their hits; the takeout goes through the same [`taken_out`] for a
-/// deletion and for the cut of a user move.
+/// unless Holon had not changed the block since rest, or a written user save of
+/// this file, of no copy and not overruled, took the block out from a read that
+/// showed Holon's latest change of it. The fixed inputs are the near misses and
+/// the hits of both exceptions; a deletion and the cut of a user move go
+/// through the same [`taken_out`].
 #[test]
 fn only_a_seen_takeout_by_the_user_frees_the_line_below() {
     // (in another file, of a copy, overruled, the read showed Holon's change,
@@ -9369,7 +9370,7 @@ fn a_kept_copy_is_a_block_of_another_file_the_user_saved_last() {
 }
 
 /// An overrule explains a lost move only when it names the moved block and its
-/// conflict copy does not hold the block below its Holon parent (#2076).
+/// conflict copy does not hold the block below its Holon parent.
 #[test]
 fn an_overrule_explains_a_move_its_copy_does_not_hold() {
     let dir = tempfile::tempdir().unwrap();
@@ -9543,7 +9544,7 @@ fn a_deleted_copy_stays_in_the_file_of_its_page() {
 #[test]
 fn a_move_into_a_deleted_line_leaves_no_orphan() {
     known_red(
-        "#2052",
+        "old-file-keeps-lines",
         OLD_FILE_KEEPS,
         on_a_fresh_rig(&a_move_into_a_line_the_user_deletes()),
     );
@@ -9975,14 +9976,14 @@ fn a_page_made_a_line_after_the_save(
             .any(|path| std::fs::read_to_string(path).unwrap().contains(F_CHANGED));
         let [d] = deleted;
         let split = a_page_split_from_its_file(vault, &errors, d, AfterRefusal::Restart).await;
-        eprintln!("the page case reached the state of #2095: {split}");
+        eprintln!("the page case reached the page split from its file: {split}");
         Some((back, wrong, in_store || in_a_file))
     })
 }
 
-/// The order of #2095: the user saves the file of the page e without f, and
-/// Holon makes e a line, refuses the save at the read and at the re-render of
-/// the file, and makes e a page again. Whether it reached the state of #2095.
+/// Whether a page is split from its file: the user saves the file of the page
+/// e without f, and Holon makes e a line, refuses the save at the read and at
+/// the re-render of the file, and makes e a page again.
 fn a_page_again_after_its_save_was_refused(then: AfterRefusal) -> bool {
     on_a_fresh_rig_running(|errors| async move {
         let vault = Vault::boot(&errors).await;
@@ -10021,7 +10022,7 @@ fn a_page_again_after_its_save_was_refused(then: AfterRefusal) -> bool {
     })
 }
 
-/// What happens between the state of #2095 and the restart.
+/// What happens between the split of the page from its file and the restart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AfterRefusal {
     Restart,
@@ -10189,11 +10190,11 @@ fn the_judge_of_f_after_a_restart_permits_only_the_users_deletion() {
     }
 }
 
-/// The state of #2095 after Holon refused the save `d` of the file of the
-/// page e: e is a page, the store holds f below e, and the file holds nothing
-/// below e. Whether `vault` reached it. When it did, the judge names only
-/// that, the notice of the refused save holds the saved text, and
-/// [`left_of_f_wrong`] names nothing after `then` and a restart.
+/// After Holon refused the save `d` of the file of the page e: e is a page, the
+/// store holds f below e, and the file holds nothing below e. When `vault`
+/// reached that, the judge names only that, the notice of the refused save
+/// holds the saved text, and [`left_of_f_wrong`] names nothing after `then` and
+/// a restart.
 async fn a_page_split_from_its_file(
     vault: Vault,
     errors: &Errors,
@@ -10239,7 +10240,7 @@ async fn a_page_split_from_its_file(
             [format!(
                 "{name} holds [] below e, and the store Some(\"[f]\")"
             )],
-            "the judge of the state of #2095"
+            "the judge of the page split from its file"
         );
         let overrules = vault.conditions.overrules.lock().unwrap().clone();
         assert!(
@@ -10318,14 +10319,15 @@ fn a_line_holon_changed_after_its_refused_save_stands_somewhere() {
 
 const F_CHANGED: &str = "f changed in Holon";
 
-/// The order of #2095 until it reaches its state, then `then` and a restart.
+/// Repeats [`a_page_again_after_its_save_was_refused`] until the page is split
+/// from its file, then `then` and a restart.
 fn a_restart_after_the_refused_save(then: AfterRefusal) {
     let reached = (0..20).any(|_| {
         let reached = a_page_again_after_its_save_was_refused(then);
-        eprintln!("the order of #2095 reached its state: {reached}");
+        eprintln!("the page is split from its file: {reached}");
         reached
     });
-    assert!(reached, "the state of #2095 in 20 runs");
+    assert!(reached, "the page split from its file in 20 runs");
 }
 
 /// Fixed case, not a PBT: the state needs one order of the user's save, two
@@ -10695,8 +10697,8 @@ fn siblings_that_may_have_moved_are_those_outside_a_longest_common_order() {
     }
 }
 
-/// Which lost blocks are #2082. A fixed-case test, not a PBT: these inputs are
-/// the whole input space of the pure predicate.
+/// Which lost blocks a stale save took. A fixed-case test, not a PBT: these
+/// inputs are the whole input space of the pure predicate.
 #[test]
 fn only_a_save_from_an_older_read_is_a_stale_save() {
     for (before_read_back, in_read) in [(true, true), (true, false), (false, true), (false, false)]
@@ -10715,7 +10717,7 @@ fn only_a_save_from_an_older_read_is_a_stale_save() {
     assert!(lost_to_a_stale_save(true, false, false));
 }
 
-/// Which block lost below a deleted line is #2082. A fixed-case test, not a
+/// Which block below a deleted line a stale save took. A fixed-case test, not a
 /// PBT: one case per condition of the pure predicate, each its sole cause.
 #[test]
 fn only_a_block_moved_unseen_before_a_stale_save_is_lost_to_it() {
@@ -10831,9 +10833,10 @@ fn a_lifted_slug_refusal_is_its_only_disclosure_of_a_cleared_file() {
     }
 }
 
-/// The near misses of the #2052 quarantine: the ERROR counts as known only
-/// when its holder file holds a reported copy and the quarantine was lifted,
-/// and a file group goes to #2052 only when the deleted copies explain it all.
+/// The near misses of the lifted quarantine of a reported copy: the ERROR
+/// counts as known only when its holder file holds a reported copy and the
+/// quarantine was lifted. A file group is known only when the deleted copies
+/// explain it all.
 #[test]
 fn a_lifted_copy_quarantine_is_2052_only() {
     let (other, notes) = (PathBuf::from("Other.org"), PathBuf::from("Notes.org"));
@@ -10982,8 +10985,8 @@ fn a_conflict_copy_is_no_page_file() {
 
 /// The near miss of an orphan: a block under a missing parent counts only
 /// when no file holds it, and a block under a parent the store has never. It
-/// is #2081 only when Holon added the missing parent in a burst with a failed
-/// read.
+/// is the known red only when Holon added the missing parent in a burst with a
+/// failed read.
 #[test]
 fn an_orphan_is_flagged() {
     let notes = || {
@@ -11091,7 +11094,7 @@ fn the_feed_gets_a_deleted_row_in_order() {
     assert!(behind.is_empty(), "{FEED_BEHIND}: {behind:?}");
 }
 
-/// The judge by time takes a lost line for the #2050 race only when each Holon
+/// The judge by time takes a lost line for a known loss only when each Holon
 /// change of it came after the read that answers that kind of change.
 #[test]
 fn only_a_change_after_the_read_that_answers_it_is_the_2050_race() {
@@ -11182,7 +11185,7 @@ fn only_a_change_after_the_read_that_answers_it_is_the_2050_race() {
 }
 
 /// The user deletes b in Notes.org, and Holon moves b below f after the
-/// ingest decided to delete b and before it applies the delete (#2050).
+/// ingest decided to delete b and before it applies the delete.
 fn a_line_holon_moved_between_the_decision_and_the_delete() -> Vec<Step> {
     vec![
         Step::MoveBeforeIngestDelete {
@@ -11752,15 +11755,18 @@ fn a_red_case_hides_no_later_one() {
     let mut reds = Reds::default();
     let mut ran = 0;
     for (name, card, red) in [
-        ("a", Some("#2076"), false),
-        ("b", Some("#2050 lost after the read"), false),
+        ("a", Some("move-lost-to-an-overruled-edit"), false),
+        ("b", Some("change-after-the-read lost line"), false),
         ("c", None, true),
-        ("d", Some("#2050"), true),
+        ("d", Some("change-after-the-read"), true),
         ("e", None, false),
     ] {
         if name == "c" {
             assert_eq!(reds.unknown_text(), None);
-            assert_eq!(reds.only_known(), "only known reds: #2050 (b), #2076 (a)");
+            assert_eq!(
+                reds.only_known(),
+                "only known reds: change-after-the-read (b), move-lost-to-an-overruled-edit (a)"
+            );
         }
         reds.case(name, || {
             ran += 1;
@@ -11790,7 +11796,9 @@ and more"
         "{text}"
     );
     assert!(
-        text.ends_with("only known reds: #2050 (b, d), #2076 (a)"),
+        text.ends_with(
+            "only known reds: change-after-the-read (b, d), move-lost-to-an-overruled-edit (a)"
+        ),
         "{text}"
     );
 }
@@ -11870,8 +11878,8 @@ fn a_written_file_holds_only_orders_the_store_had() {
             class
         });
     for (card, known) in [
-        ("#2050 lost after the read", LOST_AFTER_THE_READ),
-        ("#2078 copies kept in a.org", COPY_KEPT),
+        ("change-after-the-read lost line", LOST_AFTER_THE_READ),
+        ("user-save-keeps-the-old-page copies kept in a.org", COPY_KEPT),
     ] {
         eprintln!(
             "known reds of fixed case a_page_deleted_in_another_file_after_holon_moves ({card}): {}",
@@ -11898,11 +11906,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
         let c_kept = kept_exactly(&umc, &["c in c.org"]);
         assert!(umc.is_ok() || c_kept, "fixed case USERMOVE-COPY: {umc:?}");
         eprintln!(
-            "known reds of fixed case USERMOVE-COPY (#2102 c kept in c.org): {}",
+            "known reds of fixed case USERMOVE-COPY (c kept in c.org): {}",
             usize::from(c_kept)
         );
         if c_kept {
-            note_known("#2102");
+            note_known("old-page-file-keeps-a-user-move");
         }
         assert!(
             kept() > before,
@@ -11954,11 +11962,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
         let kept = kept_exactly(&e3red, &E3RED_COPIES);
         assert!(e3red.is_ok() || kept, "fixed case e3red: {e3red:?}");
         eprintln!(
-            "known reds of fixed case e3red (#2078 copy kept): {}",
+            "known reds of fixed case e3red (copy kept): {}",
             usize::from(kept)
         );
         if kept {
-            note_known("#2078");
+            note_known("user-save-keeps-the-old-page");
         }
     });
     reds.case("r4", || {
@@ -11976,11 +11984,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
         let kept = kept_exactly(&r4, &R4_COPIES);
         assert!(r4.is_ok() || kept, "fixed case r4: {r4:?}");
         eprintln!(
-            "known reds of fixed case r4 (#2052 copy kept): {}",
+            "known reds of fixed case r4 (copy kept): {}",
             usize::from(kept)
         );
         if kept {
-            note_known("#2052");
+            note_known("old-file-keeps-lines");
         }
         let refusal = refused.iter().any(|path| path.ends_with("Notes.org"));
         // The refusal depends on the order inside the write-back, which the rig
@@ -11993,7 +12001,7 @@ fn a_written_file_holds_only_orders_the_store_had() {
     });
     reds.case("a_move_while_the_user_deletes_lines", || {
         known_red(
-            "#2050",
+            "change-after-the-read",
             MOVED_BACK,
             on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
         );
@@ -12002,7 +12010,7 @@ fn a_written_file_holds_only_orders_the_store_had() {
         if let Err(e) = on_a_fresh_rig(&a_move_out_of_a_file_the_user_edits()) {
             let e = e.to_string();
             let card = edited_file_red_card(&e)
-                .unwrap_or_else(|| panic!("a red other than the known red of #2052: {e}"));
+                .unwrap_or_else(|| panic!("a red other than old-file-keeps-lines: {e}"));
             eprintln!("known red of {card}: {e}");
             note_known(card);
         }
@@ -12010,8 +12018,9 @@ fn a_written_file_holds_only_orders_the_store_had() {
     reds.case("a_line_holon_moved_below_a_deleted_line", || {
         if let Err(e) = on_a_fresh_rig(&a_line_holon_moved_below_a_deleted_line()) {
             let e = e.to_string();
-            let card = foundf_red_card(&e)
-                .unwrap_or_else(|| panic!("a red other than the known red of #2050 or #2009: {e}"));
+            let card = foundf_red_card(&e).unwrap_or_else(|| {
+                panic!("a red other than change-after-the-read or quarantine-lifted-at-rest: {e}")
+            });
             eprintln!("known red of {card}: {e}");
             note_known(card);
         }
@@ -12020,7 +12029,7 @@ fn a_written_file_holds_only_orders_the_store_had() {
         "a_line_holon_moved_between_the_decision_and_the_delete",
         || {
             known_red(
-                "#2050",
+                "change-after-the-read",
                 &format!(
                     "{DELETED_IN_THE_2050_WINDOW}: {:?}",
                     [DELETED_AFTER_THE_MOVE]
@@ -12032,8 +12041,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
     reds.case("a_conflict_copy_beside_a_file", || {
         if let Err(e) = on_a_fresh_rig(&a_conflict_copy_beside_a_file()) {
             let e = e.to_string();
-            let card = conflict_copy_red_card(&e)
-                .unwrap_or_else(|| panic!("a red other than the known red of #2076 or #2050: {e}"));
+            let card = conflict_copy_red_card(&e).unwrap_or_else(|| {
+                panic!(
+                    "a red other than move-lost-to-an-overruled-edit or change-after-the-read: {e}"
+                )
+            });
             eprintln!("known red of {card}: {e}");
             note_known(card);
         }
@@ -12153,9 +12165,8 @@ fn report(vault: &Vault, at: &str) {
     }
 }
 
-/// The known end of #2050 after Holon moved f below the deleted d: d is gone,
-/// f is in the store `below` d, no file states one of them, and no notice names
-/// one.
+/// The known end after Holon moved f below the deleted d: d is gone, f is in
+/// the store `below` d, no file states one of them, and no notice names one.
 fn is_the_2050_orphan(
     d_in_store: bool,
     below: Option<&EntityUri>,
@@ -12172,8 +12183,8 @@ fn is_the_2050_orphan(
     !d_in_store && below == Some(&EntityUri::block("d")) && !in_a_file && !named
 }
 
-/// Only the whole known end of #2050 is accepted. Every combination of its
-/// parts and their near misses, so not a PBT.
+/// Only the whole known end is accepted. Every combination of its parts and
+/// their near misses, so not a PBT.
 #[test]
 fn only_an_unnamed_orphan_below_d_is_the_2050_end() {
     let heard = |blocks: &[&str], detail: &str| Heard {
@@ -12209,8 +12220,8 @@ fn only_an_unnamed_orphan_below_d_is_the_2050_end() {
     }
 }
 
-/// The user deletes d from Notes.org. Holon moves f below d after the ingest
-/// read the store for that delete and before it deletes d. Known red of #2050:
+/// The user deletes d from Notes.org, and Holon moves f below d after the
+/// ingest read the store for that delete and before it deletes d. Known red:
 /// d is gone, f stays in the store below it, and nothing tells the user.
 #[test]
 fn a_block_holon_moved_below_a_line_after_the_ingest_read_the_store() {
@@ -12272,11 +12283,13 @@ fn a_block_holon_moved_below_a_line_after_the_ingest_read_the_store() {
         let in_a_file = [&d, &f].iter().any(|id| any_states(&on_disk, id));
         assert!(
             is_the_2050_orphan(in_store(&d), parent, in_a_file, &heard),
-            "a red other than the known red of #2050 after a delete from a read before Holon's move: read {:?}, move {:?} after the save; notices {noticed:?}",
+            "a red other than change-after-the-read after a delete from a read before Holon's move: read {:?}, move {:?} after the save; notices {noticed:?}",
             forced.and_then(|(read, _)| after_save(read)),
             forced.and_then(|(_, moved)| after_save(moved)),
         );
-        eprintln!("known red of #2050: d is gone and f is in the store below it, in no file");
+        eprintln!(
+            "known red of change-after-the-read: d is gone and f is in the store below it, in no file"
+        );
     });
 }
 
@@ -13151,9 +13164,8 @@ fn a_line_holon_moved_away_and_back_stays_after_a_stop_before_the_ingest() {
     });
 }
 
-/// Known red of holon-space/holon-work#1947: the page and its lines left the
-/// store and came back from the file, and d is lost. Any other end fails, the
-/// good one too.
+/// Known red: the page and its lines left the store and came back from the
+/// file, and d is lost. Any other end fails, the good one too.
 fn assert_pinned_1947(vault: &Vault) {
     let notes_page = page("Notes");
     let blocks = vault.store.blocks();
@@ -13174,17 +13186,17 @@ fn assert_pinned_1947(vault: &Vault) {
     assert_eq!(
         *vault.store.recreated.lock().unwrap(),
         vec![notes_page.clone()],
-        "pin of #1947: the page left the store and came back from the file"
+        "pinned loss of a line of a page that came back: the page left the store and came back from the file"
     );
     assert_eq!(
         lines_back,
         ["a", "b", "c"].map(EntityUri::block).into(),
-        "pin of #1947: the lines of the page left the store and came back from the file"
+        "pinned loss of a line of a page that came back: the lines of the page left the store and came back from the file"
     );
     assert_eq!(
         not_back,
         HashSet::from(["d last under notes-page".to_string()]),
-        "pin of #1947: d is lost"
+        "pinned loss of a line of a page that came back: d is lost"
     );
 }
 
@@ -13481,9 +13493,9 @@ fn a_start_on_a_row_with_the_hash_of_holons_text_keeps_both_changes() {
     });
 }
 
-/// Known red of holon-space/holon-work#2118: a page left the store and came
-/// back as `returned`, and the store and the file hold only its header. Without
-/// a change of b that is silent. Any other end fails, the good one too.
+/// Known red: a page left the store and came back as `returned`, and the store
+/// and the file hold only its header, silently without a change of b. Any other
+/// end fails, the good one too.
 fn assert_pinned_2118(vault: &Vault, returned: &str, b_changed: bool) {
     let page_only = vec![(page("Notes"), vec![])];
     let blocks = vault.store.blocks();
@@ -13524,7 +13536,7 @@ fn assert_pinned_2118(vault: &Vault, returned: &str, b_changed: bool) {
             pinned_overrules,
             0
         ),
-        "the pinned end of #2118 changed: {copy_text:?}"
+        "the pinned end of a page that came back with only its header changed: {copy_text:?}"
     );
 }
 
@@ -14438,7 +14450,7 @@ fn the_pin_of_2118_fails_when_no_line_is_lost() {
         assert_pinned_2118(vault, &text, false);
     });
     assert!(
-        message.contains("the pinned end of #2118 changed"),
+        message.contains("the pinned end of a page that came back with only its header changed"),
         "RIG: the pin failed for another reason: {message}"
     );
 }
@@ -14451,7 +14463,7 @@ fn the_pin_of_1947_fails_when_the_line_is_not_lost() {
         assert_pinned_1947(vault);
     });
     assert!(
-        message.contains("pin of #1947: d is lost"),
+        message.contains("pinned loss of a line of a page that came back: d is lost"),
         "RIG: the pin failed for another reason: {message}"
     );
 }
@@ -14517,7 +14529,7 @@ fn an_event_path_that_is_not_resolved_fails_the_case_with_its_reason() {
     );
 }
 
-/// NEW18: a line that Holon changed while the user pasted its parent.
+/// A line that Holon changed while the user pasted its parent.
 const NEW18_SEED: Seed = [
     ("Notes", &["* a", "* b", "* c", "* d"]),
     ("Other", &["* e", "** e1", "* f"]),
@@ -14867,9 +14879,9 @@ fn a_line_holon_added_below_an_old_copy_stays_after_holons_move() {
     });
 }
 
-/// #2145, pinned: the user copies e with e1 into Notes.org, Holon changes the
-/// text of `changed`, and Holon moves e below b. The user sees the old text
-/// again, and no notice tells that Holon's text is gone.
+/// Known red: the user copies e with e1 into Notes.org, Holon changes the text
+/// of `changed`, and Holon moves e below b. The user sees the old text again,
+/// and no notice tells that Holon's text is gone.
 fn the_old_text_comes_back_pinned_2145(changed: &'static str) {
     on_a_fresh_rig_running(|errors| async move {
         let (vault, tree) = new18_vault(&errors).await;
@@ -14886,14 +14898,14 @@ fn the_old_text_comes_back_pinned_2145(changed: &'static str) {
         let copies = files_in(&std::fs::canonicalize(vault.root.path()).unwrap()).1;
         assert!(
             copies.is_empty(),
-            "pin of #2145: no conflict copy, {copies:?}"
+            "pinned silent loss of Holon's change below a pasted copy: no conflict copy, {copies:?}"
         );
         let notices = notices_naming(&vault, &line);
         assert!(
             notices
                 .iter()
                 .all(|n| ["block_in_two_files", "block_in_one_file_again"].contains(n)),
-            "pin of #2145: no notice of the lost text, {notices:?}"
+            "pinned silent loss of Holon's change below a pasted copy: no notice of the lost text, {notices:?}"
         );
         let there = [(&e, "e"), (&e1, "e1"), (&f, "f")];
         assert_new18_end(&errors, vault, &there, &[]).await;
@@ -14935,7 +14947,10 @@ fn a_later_cut(paste_read_first: bool) {
             assert_new18_end(&errors, vault, &there, &[]).await;
         } else {
             let notices = notices_naming(&vault, &x);
-            assert!(notices.is_empty(), "pin of #2145: no notice, {notices:?}");
+            assert!(
+                notices.is_empty(),
+                "pinned silent loss of Holon's change below a pasted copy: no notice, {notices:?}"
+            );
             assert_new18_end(&errors, vault, &seeded, &[&x]).await;
         }
     });
@@ -14946,8 +14961,8 @@ fn a_line_holon_added_after_the_paste_was_read_stays_when_the_user_cuts_the_firs
     a_later_cut(true);
 }
 
-/// #2145, pinned: the user sees e in Notes.org without the line that Holon
-/// added, and no notice names that line.
+/// Known red: the user sees e in Notes.org without the line that Holon added,
+/// and no notice names that line.
 #[test]
 fn known_red_2145_a_later_cut_of_the_first_place_loses_the_line_holon_added() {
     a_later_cut(false);

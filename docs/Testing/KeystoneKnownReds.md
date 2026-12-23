@@ -764,6 +764,31 @@ two rows below it.
 | `window-moved-subtree-copy-left-in-old-file-reported` | known-red | `^(Test failed: )?the write-back reports \[.*blocks failed to land under this document` | `^crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole\.rs:[0-9]+:[0-9]+$` | `a_written_file_holds_only_orders_the_store_had`: `the write-back reports [...blocks failed to land under this document...]`. A moved subtree keeps a stale copy in its old file; the next ingest of that file finds the ids twice and quarantines it. The files at rest hold the right text, the copy is the fault. Matches also when another report is in the same list. | Lane tree with this row's test-file changes, in a proof copy with the window test's strategy pinned to the #2009 input (job c1796.test.20261218T013136Z): red in 3 of 3 runs. `docs/Testing/known-red-evidence/window-moved-subtree-copy-left-in-old-file-reported/pinned-red-excerpt.log.zst:180` quotes `blocks failed to land under this document`. The same input was red 5 of 5 on the lane, the base and main with the multi-line print (job c1796.test.20261218T004951Z). | holon-space/holon-work#2009 | holon-work#2009 | —; tests `holon-orgmode::main a_change_in_holon_reaches_its_files_whole::a_written_file_holds_only_orders_the_store_had` |
 | `window-page-toggle-move-leaves-empty-heading-in-old-file` | known-red | `^(Test failed: )?0 orders that nobody made: \[\] at rest: \["[^"]+ holds \[\] below [^ ,]+, and the store Some\(\\"\[[^]"]*\]\\"\)"(, "[^"]+ holds \[\] below [^ ,]+, and the store Some\(\\"\[[^]"]*\]\\"\)")*\] reported` | `^crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole\.rs:[0-9]+:[0-9]+$` | `a_written_file_holds_only_orders_the_store_had`: `0 orders that nobody made: [] at rest: ["Other.org holds [] below a, and the store Some(...)"]`, no report. After a page toggle and a move, the old file keeps a stale heading of the moved block with nothing below it, while the store holds its lines in the other file. Same family as #2009. | Lane tree in a proof copy with the window test's strategy pinned to the #2011 input (job c1796.test.20261218T013136Z): red in 3 of 3 runs. `docs/Testing/known-red-evidence/window-page-toggle-move-leaves-empty-heading-in-old-file/pinned-red-excerpt.log.zst:167` quotes `0 orders that nobody made: [] at rest: ["Other.org holds [] below a`. The same input was red 5 of 5 on the lane, the base and main with the multi-line print (job c1796.test.20261218T012258Z). | holon-space/holon-work#2011 | holon-work#2011 | —; tests `holon-orgmode::main a_change_in_holon_reaches_its_files_whole::a_written_file_holds_only_orders_the_store_had` |
 
+### Known reds that the window test accepts by itself
+
+`a_change_in_holon_reaches_its_files_whole` accepts these faults inside a case
+and prints `known red of <key>` or `only known reds: <key> (<cases>)`. They make
+no test red, so they have no row above.
+
+- `change-after-the-read`: holon-work#2050
+- `move-lost-to-an-overruled-edit`: holon-work#2076
+- `old-file-keeps-lines`: holon-work#2052
+- `old-page-file-keeps-a-user-move`: holon-work#2102
+- `orphan-after-a-failed-read`: holon-work#2081
+- `quarantine-lifted-at-rest`: holon-work#2009
+- `stale-user-save`: holon-work#2082
+- `stream-death-on-a-deleted-block`: holon-work#1937
+- `user-save-keeps-the-old-page`: holon-work#2078
+
+Classes and pinned ends that the test names without a key:
+
+- "a deletion lost because Holon's write replaced the user's save": holon-work#2079
+- "page split from its file": holon-work#2095
+- "pinned loss of a line of a page that came back": holon-work#1947
+- "the pinned end of a page that came back with only its header": holon-work#2118
+- "pinned silent loss of Holon's change below a pasted copy": holon-work#2145
+- "Holon refuses Notes.org", for a line outside a copy that is counted two times: holon-work#2163
+
 ## `holon-advice` test-binary known reds
 
 The crate's own `--test` binary, red at `main@origin` and at the chain tip with

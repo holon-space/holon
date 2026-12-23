@@ -340,11 +340,27 @@ impl Signals<'_> {
             org,
         }
     }
+
+    /// Asks for the poll pass that `owing` waits for, once per file change: the
+    /// loop's own tick would leave each such wait waiting out its period.
+    fn request_owed_poll(&self, progress: &Progress, owing: &[Owed], requested_for: &mut u64) {
+        if let (Some(idle), Some(org)) = (&self.org_idle, &progress.org)
+            && owing.iter().any(|o| o.stage() == "org-poll")
+            && org.changed > *requested_for
+        {
+            idle.request_poll();
+            *requested_for = org.changed;
+        }
+    }
 }
 
-/// The stages of `signals` short of their targets now.
-pub(crate) async fn owed_now(signals: &Signals<'_>) -> Vec<Owed> {
-    owed(&signals.progress().await)
+/// The stages of `signals` short of their targets now; asks for the poll pass
+/// they wait for, like the settle.
+pub(crate) async fn owed_now(signals: &Signals<'_>, poll_requested_for: &mut u64) -> Vec<Owed> {
+    let progress = signals.progress().await;
+    let owing = owed(&progress);
+    signals.request_owed_poll(&progress, &owing, poll_requested_for);
+    owing
 }
 
 /// Wait until every stage reached its target: Loro synced to the authority's
@@ -387,15 +403,7 @@ pub(crate) async fn converge_signals(
         for o in &owing {
             *polls_owed_by_stage.entry(o.stage()).or_default() += 1;
         }
-        // The loop's own poll tick would leave each such settle waiting out its
-        // period.
-        if let (Some(idle), Some(org)) = (&signals.org_idle, &now_progress.org)
-            && owing.iter().any(|o| o.stage() == "org-poll")
-            && org.changed > poll_requested_for
-        {
-            idle.request_poll();
-            poll_requested_for = org.changed;
-        }
+        signals.request_owed_poll(&now_progress, &owing, &mut poll_requested_for);
 
         let now = tokio::time::Instant::now();
         let now_work = work();
@@ -1244,8 +1252,107 @@ mod tests {
         );
     }
 
+    /// The loop's own poll tick retries a held write-back and so leaves file
+    /// changes behind it. A fixed point started there names org-poll while no
+    /// pass comes, and ends once the loop can answer the pass it asks for.
+    async fn a_fixed_point_asks_for_the_poll_pass_it_waits_for(
+        runtime: Arc<tokio::runtime::Runtime>,
+        titles: Vec<String>,
+    ) {
+        use crate::pbt::invariants::fixed_point::OwedProbe;
+        use crate::pbt::invariants::fixed_point::fixed_point;
+        use crate::pbt::invariants::fixed_point::fixed_point_within;
+        use crate::pbt::invariants::fixed_point::with_owed_probe;
+
+        let env = crate::TestEnvironmentBuilder::new()
+            .with_org_file(
+                "doc.org",
+                "* Fixture Heading\n:PROPERTIES:\n:ID: b-1\n:END:\n",
+            )
+            .build(runtime)
+            .await
+            .expect("build the environment");
+        env.settle().await;
+        let idle = env
+            .injector()
+            .expect("the app is running")
+            .resolve::<OrgSyncIdleSignal>();
+        let scanned_through = env.org_fs.last_change_seq();
+        let emitted = std::rc::Rc::new(EmittedChanges::watch(&env.org_fs));
+        let doc = env.org_file_path("doc.org");
+
+        env.org_fs.arm_write_churn(&doc);
+        for title in &titles {
+            env.update_block_content("b-1", title)
+                .await
+                .expect("edit the block");
+        }
+        crate::polling::wait_until("a tick leaves org-poll owed", HANG, || {
+            let signals = org_signals(&idle, &emitted, scanned_through);
+            async move {
+                let owing = owed(&signals.progress().await);
+                match &owing[..] {
+                    [only] if only.stage() == "org-poll" => crate::polling::Probe::Reached(()),
+                    _ => crate::polling::Probe::NotYet(format!("{owing:?}")),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
+        env.org_fs.hold_scans();
+        tokio::time::timeout(HANG, env.org_fs.scan_parked())
+            .await
+            .expect("the loop's discovery scan parks within the settle hang deadline");
+
+        let poll_requested_for = std::rc::Rc::new(std::cell::Cell::new(0));
+        let probe: OwedProbe = std::rc::Rc::new(move || {
+            let (idle, emitted) = (idle.clone(), emitted.clone());
+            let poll_requested_for = poll_requested_for.clone();
+            Box::pin(async move {
+                let mut requested_for = poll_requested_for.get();
+                let signals = org_signals(&idle, &emitted, scanned_through);
+                let owing = owed_now(&signals, &mut requested_for).await;
+                poll_requested_for.set(requested_for);
+                owing.iter().map(ToString::to_string).collect()
+            })
+        });
+        let stuck = with_owed_probe(
+            probe.clone(),
+            fixed_point_within(Duration::from_millis(200), "parked", (), || async {}),
+        )
+        .await
+        .expect_err("the parked loop runs no poll pass");
+        assert!(stuck.contains("stage org-poll"), "{stuck}");
+
+        env.org_fs.release_scans();
+        with_owed_probe(probe, fixed_point("resumed", (), || async {}))
+            .await
+            .unwrap_or_else(|stuck| panic!("{stuck}"));
+
+        env.org_fs.disarm_write_churn(&doc);
+        env.settle().await;
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4, max_shrink_iters: 4, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// A held write-back's retries never keep a fixed point waiting, and a
+        /// poll pass that never comes is named.
+        #[test]
+        fn a_fixed_point_ends_while_a_write_back_is_held(
+            titles in proptest::collection::vec("[a-z]{3,10}", 1..4),
+        ) {
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build the runtime"),
+            );
+            runtime.block_on(a_fixed_point_asks_for_the_poll_pass_it_waits_for(
+                runtime.clone(),
+                titles,
+            ));
+        }
 
         /// A render the write-back loop has queued but not drained holds the
         /// settle on stage org-writeback alone, and after the loop resumes a

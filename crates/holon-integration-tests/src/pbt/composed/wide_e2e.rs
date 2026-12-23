@@ -356,14 +356,15 @@ pub fn engine_owed(
 }
 
 fn stages_owed(handle: WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
+    let poll_requested_for = std::rc::Rc::new(std::cell::Cell::new(0));
     std::rc::Rc::new(move || {
-        let handle = handle.clone();
+        let (handle, poll_requested_for) = (handle.clone(), poll_requested_for.clone());
         Box::pin(async move {
-            crate::pbt::convergence::owed_now(&signals_of(&handle))
-                .await
-                .iter()
-                .map(ToString::to_string)
-                .collect()
+            let mut requested_for = poll_requested_for.get();
+            let owing =
+                crate::pbt::convergence::owed_now(&signals_of(&handle), &mut requested_for).await;
+            poll_requested_for.set(requested_for);
+            owing.iter().map(ToString::to_string).collect()
         })
     })
 }
