@@ -2047,7 +2047,12 @@ fn fixed_vaults() -> Vec<(String, Vec<RefBlock>, Vec<&'static str>)> {
     for kind in LINK_KINDS {
         let link = link(&link_target(kind, 0, "a"));
         let person = "M".to_string();
-        let question = open_task("a", Executor::Delegated { person }, true, &[link.clone()]);
+        let question = open_task(
+            "a",
+            Executor::Delegated { person },
+            true,
+            std::slice::from_ref(&link),
+        );
         vaults.push((
             format!("own task, link kind {kind}"),
             vec![own_task("a", &[link])],
