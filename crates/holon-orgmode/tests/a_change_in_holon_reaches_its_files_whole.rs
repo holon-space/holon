@@ -99,6 +99,10 @@ type Committed = (u64, Change<StorageEntity>);
 /// The blocks of one store state with their parents, in store order.
 type Places = Vec<(EntityUri, EntityUri)>;
 
+/// The lines a written user save took out of a file, each with the number of
+/// Holon's change of it that the text the user read showed.
+type Cuts = HashMap<(PathBuf, EntityUri), Option<u64>>;
+
 fn places(blocks: &[Block]) -> Places {
     blocks
         .iter()
@@ -217,11 +221,12 @@ struct FedStore {
     pasted: Arc<Mutex<HashSet<EntityUri>>>,
     /// The file each of them was pasted into, and the text of the paste.
     pasted_into: Arc<Mutex<HashMap<EntityUri, (PathBuf, String)>>>,
+    /// Holon's last change of each of them when the user began the move.
+    pasted_at: Arc<Mutex<HashMap<EntityUri, Option<u64>>>>,
     /// The step the case is at, counted from 0.
     step: Arc<AtomicUsize>,
     /// Per delete: the step, the deleted block, and a block below it that the
-    /// store still held. A tree delete would take that block too
-    /// (RIGDELETE1796, #2098).
+    /// store still held. A tree delete would take that block too.
     deleted_over: Arc<Mutex<Vec<(usize, EntityUri, EntityUri)>>>,
     /// A block and a parent: Holon moves the block below the parent right
     /// before the next ingest delete of the block is applied.
@@ -246,9 +251,10 @@ struct FedStore {
     gone_at: Arc<Mutex<HashMap<String, Instant>>>,
     /// Each line a user save deleted, and the time of its first such save.
     saved_without: Arc<Mutex<HashMap<EntityUri, Instant>>>,
-    /// Each block a written user save took out of a file, with the number of
-    /// Holon's change of it that the text the user read showed ([`taken_out`]).
-    taken_out: Arc<Mutex<HashMap<(PathBuf, EntityUri), u64>>>,
+    /// Each block a written user save took out of a file since rest, with the
+    /// number of Holon's change of it that the text the user read showed, none
+    /// when Holon had not changed it since rest ([`taken_out`]).
+    taken_out: Arc<Mutex<Cuts>>,
     /// Each line a written user save took out of a file, and whether that
     /// save was overruled, as of the last such save.
     cuts: Arc<Mutex<HashMap<(PathBuf, EntityUri), bool>>>,
@@ -264,6 +270,9 @@ struct FedStore {
     recreated: Arc<Mutex<Vec<EntityUri>>>,
     /// The lines created again.
     lines_back: Arc<Mutex<Vec<EntityUri>>>,
+    /// Each create of a line that the store held at the call, and whether the
+    /// user had pasted the line since rest.
+    creates_of_held: Arc<Mutex<Vec<(EntityUri, bool)>>>,
     /// The last parent of every block the store held.
     last_parent: Arc<Mutex<HashMap<EntityUri, EntityUri>>>,
 }
@@ -274,6 +283,9 @@ struct Moved {
     from: EntityUri,
     from_page: Option<EntityUri>,
     to: EntityUri,
+    /// The other parent that a user save put the block below, in a text that
+    /// showed this move ([`put_by_the_user`]).
+    user_put: Option<EntityUri>,
     /// The number of this Holon change.
     change: u64,
     at: Instant,
@@ -285,6 +297,7 @@ impl Moved {
             from: block.parent_id.clone(),
             from_page: page_of(blocks, &block.id),
             to: to.clone(),
+            user_put: None,
             change,
             at: Instant::now(),
         }
@@ -384,6 +397,7 @@ impl FedStore {
             rename_stops: Arc::default(),
             pasted: Arc::default(),
             pasted_into: Arc::default(),
+            pasted_at: Arc::default(),
             step: Arc::default(),
             deleted_over: Arc::default(),
             move_before_delete: Arc::default(),
@@ -403,6 +417,7 @@ impl FedStore {
             ever: Arc::new(Mutex::new(ever)),
             recreated: Arc::default(),
             lines_back: Arc::default(),
+            creates_of_held: Arc::default(),
             last_parent: Arc::default(),
         }
     }
@@ -631,12 +646,38 @@ impl FedStore {
         let moved = self.moved.lock().unwrap();
         let touched = self.touched.lock().unwrap();
         let taken_out = taken_out_of(&self.taken_out.lock().unwrap(), &canonical(path));
-        let unsaved = unsaved_change(text, blocks, &touched, &moved, line, &taken_out);
-        let without = unsaved_change(text, blocks, &touched, &moved, line, &HashMap::new());
+        let unsaved = unsaved_change(text, blocks, &touched, &moved, line, &taken_out, false);
+        let without = unsaved_change(text, blocks, &touched, &moved, line, &HashMap::new(), false);
         if unsaved != without {
             drew(FREED_BY_TAKEOUT);
         }
-        unsaved
+        let own_paste = deletes_own_paste(
+            text,
+            &canonical(path),
+            line,
+            self.pasted_into
+                .lock()
+                .unwrap()
+                .get(line)
+                .map(|(into, _)| into),
+            self.pasted_at.lock().unwrap().get(line).copied(),
+            &self.taken_out.lock().unwrap(),
+            touched.get(line).copied(),
+        );
+        let judged = unsaved_change(text, blocks, &touched, &moved, line, &taken_out, own_paste);
+        if judged != unsaved {
+            drew(DELETED_WHERE_PASTED);
+            eprintln!("RIG: {DELETED_WHERE_PASTED}: {}", line.id());
+        }
+        judged
+    }
+
+    /// The user begins to move `line` as `text` into the file `into`.
+    fn user_pastes(&self, line: &EntityUri, into: &Path, text: &str) {
+        let seen = self.touched.lock().unwrap().get(line).copied();
+        self.pasted_at.lock().unwrap().insert(line.clone(), seen);
+        let paste = (canonical(into), text.to_string());
+        self.pasted_into.lock().unwrap().insert(line.clone(), paste);
     }
 
     /// The Holon edit that moves `block` below `to`, first among its siblings.
@@ -1012,7 +1053,13 @@ impl BlockOrdering for FedStore {
         if back {
             self.lines_back.lock().unwrap().push(id.clone());
         }
-        if back || self.pasted.lock().unwrap().contains(id) {
+        let pasted = self.pasted.lock().unwrap().contains(id);
+        let held = self.world.block(id).is_some();
+        if held {
+            let create = (id.clone(), pasted);
+            self.creates_of_held.lock().unwrap().push(create);
+        }
+        if back || (pasted && !held) {
             if self.world.block(parent).is_none() {
                 self.fault(format!(
                     "a line comes back below a parent the store does not hold: {id} below {parent}"
@@ -1373,7 +1420,7 @@ impl DocumentManager for FedStore {
 }
 
 /// The page files below `root` by the page they state, and apart the conflict
-/// copies, which the product's discovery skips too (FOUNDG1796).
+/// copies, which the product's discovery skips too.
 fn files_in(root: &Path) -> (HashMap<EntityUri, PathBuf>, Vec<PathBuf>) {
     let mut found = HashMap::new();
     let mut copies = Vec::new();
@@ -1434,6 +1481,22 @@ fn groups_in(text: &str) -> Vec<Group> {
         }
     }
     found
+}
+
+/// The hold of a user's cut of a line, for one file.
+#[derive(Debug, Clone, Default, PartialEq)]
+enum LastCut {
+    #[default]
+    Off,
+    /// Holon's next read of the file without the line waits.
+    Armed {
+        path: PathBuf,
+        line: EntityUri,
+        /// The rig records the cut after that read, not before it.
+        read_first: bool,
+    },
+    /// Holon has read the file without the line, and waits.
+    Read,
 }
 
 /// Who read a file text or put it on disk.
@@ -1514,6 +1577,9 @@ struct WatchedWrites {
     inner: RealFileSystem,
     had: Arc<Mutex<HashSet<Group>>>,
     invented: Arc<Mutex<Vec<String>>>,
+    /// The orders in `invented` of writes that did not land and left no file,
+    /// with the page after the write when the write call changed it.
+    not_landed: Mutex<Vec<(String, Option<Vec<u8>>)>>,
     writes: AtomicU64,
     /// The writes of org files that are done.
     written: AtomicU64,
@@ -1527,6 +1593,8 @@ struct WatchedWrites {
     over_refused: Mutex<Vec<String>>,
     /// Holon's writes of each file since the user last saved it.
     since_save: Mutex<HashMap<PathBuf, u64>>,
+    /// The hold of a [`Step::DeletedAtItsLastPlace`].
+    last_cut: Mutex<LastCut>,
     /// Set at rest: each call then records its kind, path and calling place.
     idle: std::sync::atomic::AtomicBool,
     idle_calls: Mutex<Vec<String>>,
@@ -1629,7 +1697,7 @@ struct SavedInside {
 
 /// Holds Holon's reads of a file from the user save that takes the line `from`
 /// out of it until the user save that deletes the line `until` from it is on
-/// disk (PUTBACK1796-FORCE).
+/// disk.
 struct IngestHold {
     from: EntityUri,
     until: EntityUri,
@@ -1713,6 +1781,23 @@ impl WatchedWrites {
 
     fn changes(&self) -> u64 {
         self.store.changes.load(Ordering::SeqCst)
+    }
+
+    /// Holon read `text` from `path`: wait while a [`LastCut`] holds it.
+    async fn hold_after_the_cut(&self, path: &Path, text: &str) {
+        {
+            let mut cut = self.last_cut.lock().unwrap();
+            let LastCut::Armed { path: of, line, .. } = &*cut else {
+                return;
+            };
+            if *of != canonical(path) || ids_in(text).contains(line) {
+                return;
+            }
+            *cut = LastCut::Read;
+        }
+        while *self.last_cut.lock().unwrap() == LastCut::Read {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     fn wrote(&self, path: &Path, contents: &[u8], by: By, started: Instant) {
@@ -1991,6 +2076,45 @@ impl WatchedWrites {
         self.poll_parked.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Whether the write landed, and the answer that Holon gets.
+    async fn write_back(
+        &self,
+        path: &Path,
+        expected: &FileStamp,
+        contents: &[u8],
+    ) -> (bool, std::io::Result<WriteBack>) {
+        if let Err(e) = self.pass_stopped_writes(path, expected).await {
+            return (false, Err(e));
+        }
+        let started = Instant::now();
+        let saved = self.user_saves_before_the_write(path);
+        let written = self
+            .inner
+            .write_if_unchanged(path, expected, contents)
+            .await;
+        let landed = matches!(written, Ok(WriteBack::Written));
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => return (false, Err(e)),
+        };
+        if let Some((at, saves)) = saved {
+            if matches!(written, WriteBack::Changed) {
+                *self.save_kept_at.lock().unwrap() = Some(started);
+            }
+            self.holon_edits_after_the_save();
+            let _ = saves.send(at, FileChangeKind::Modify);
+        }
+        if matches!(written, WriteBack::Written) {
+            let lost = self.lose_the_answer(path);
+            self.wrote(path, contents, By::HolonReplace, started);
+            if lost {
+                let lost = std::io::Error::other("RIG: the write landed, its answer is lost");
+                return (true, Err(lost));
+            }
+        }
+        (landed, Ok(written))
+    }
+
     /// Marks an armed answer of Holon's write of `path` as lost, once per arm.
     fn lose_the_answer(&self, path: &Path) -> bool {
         match self.write_loses_its_answer.lock().unwrap().as_mut() {
@@ -2095,9 +2219,11 @@ impl WatchedWrites {
         call
     }
 
-    fn check(&self, path: &Path, contents: &[u8]) -> Option<InFlight<'_>> {
+    /// The call, and the orders that nobody made in `contents`. They count as
+    /// red unless [`Self::ended`] finds no trace of the write on the disk.
+    fn check(&self, path: &Path, contents: &[u8]) -> (Option<InFlight<'_>>, Vec<String>) {
         if path.extension().is_none_or(|ext| ext != "org") {
-            return None;
+            return (None, Vec::new());
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
         let call = self.note("write", path);
@@ -2105,6 +2231,7 @@ impl WatchedWrites {
         let blocks = self.world.store.lock().unwrap().clone();
         let had = self.had.lock().unwrap();
         let texts = self.texts.lock().unwrap();
+        let mut invented = Vec::new();
         for (parent, lines) in self.errors.without_copies(path, text, &blocks) {
             let group = (parent.clone(), lines.clone());
             if !had.contains(&group)
@@ -2116,7 +2243,7 @@ impl WatchedWrites {
                     .map(|g| names(&g.1))
                     .collect();
                 orders.sort();
-                self.invented.lock().unwrap().push(format!(
+                invented.push(format!(
                     "{} held {} below {}, and the store had {orders:?}",
                     path.file_name().unwrap().to_string_lossy(),
                     names(&lines),
@@ -2124,12 +2251,69 @@ impl WatchedWrites {
                 ));
             }
         }
-        Some(call)
+        self.invented.lock().unwrap().extend(invented.clone());
+        (Some(call), invented)
+    }
+
+    /// The write of `path` with the orders `invented` ended and did not land,
+    /// and `before` is what [`holons_files`] gave at its start. The disk says
+    /// if it left a trace, whatever Holon answered.
+    fn ended(&self, path: &Path, before: &HashMap<PathBuf, Vec<u8>>, invented: Vec<String>) {
+        let page = canonical(path);
+        let after = holons_files(path);
+        let changed = |at: &PathBuf| after.get(at) != before.get(at);
+        let staged = after.keys().any(|at| *at != page && changed(at));
+        if staged {
+            return;
+        }
+        let left = after.get(&page).filter(|_| changed(&page)).cloned();
+        let mut not_landed = self.not_landed.lock().unwrap();
+        not_landed.extend(invented.into_iter().map(|order| (order, left.clone())));
+    }
+
+    /// The orders that nobody made and that a write brought to the disk. Call
+    /// it when each save of the user is recorded: a page that changed during a
+    /// write that did not land holds a text of the user, else it is a trace.
+    fn invented_on_disk(&self) -> Vec<String> {
+        let mut counted = self.invented.lock().unwrap().clone();
+        let texts = self.texts.lock().unwrap();
+        let of_the_user = |page: &Vec<u8>| {
+            let mut all = texts.values().flatten();
+            all.any(|t| t.by == By::User && t.text.as_bytes() == page.as_slice())
+        };
+        for (order, page) in self.not_landed.lock().unwrap().iter() {
+            if page.as_ref().is_none_or(of_the_user) {
+                let at = counted.iter().position(|o| o == order);
+                counted.remove(at.expect("RIG: the check counted the order"));
+                drew(NOT_LANDED);
+                eprintln!("RIG: {NOT_LANDED}: {order}");
+            }
+        }
+        counted
     }
 }
 
+/// The bytes at `path`, and of each file that Holon stages beside it.
+fn holons_files(path: &Path) -> HashMap<PathBuf, Vec<u8>> {
+    let page = canonical(path);
+    let staged = format!(
+        ".{}.holon-tmp-",
+        page.file_name().unwrap().to_string_lossy()
+    );
+    let entries = std::fs::read_dir(page.parent().unwrap()).unwrap();
+    entries
+        .map(|entry| entry.unwrap())
+        .filter(|e| e.path() == page || e.file_name().to_string_lossy().starts_with(&staged))
+        .filter_map(|entry| match std::fs::read(entry.path()) {
+            // The user renames or removes the page meanwhile.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            read => Some((entry.path(), read.unwrap())),
+        })
+        .collect()
+}
+
 /// Whether `copy` is a conflict copy of a file that stated `group` in one of
-/// its `texts` (USERMOVE-COPY-1796).
+/// its `texts`.
 fn stood_in_the_file_it_copies(
     copy: &Path,
     group: &Group,
@@ -2187,6 +2371,7 @@ impl FileSystem for WatchedWrites {
         let (change, started) = (self.changes(), Instant::now());
         let text = self.inner.read_to_string(path).await?;
         self.seen(path, By::HolonRead, &text, change, started);
+        self.hold_after_the_cut(path, &text).await;
         self.user_renames_after_read_back(path);
         self.read_back_done(path);
         Ok(text)
@@ -2220,6 +2405,7 @@ impl FileSystem for WatchedWrites {
         let read = self.inner.read_stamped(path).await?;
         if let Some(text) = &read.content {
             self.seen(path, By::HolonRead, text, change, started);
+            self.hold_after_the_cut(path, text).await;
         }
         self.user_renames_after_read_back(path);
         self.read_back_done(path);
@@ -2270,31 +2456,15 @@ impl FileSystem for WatchedWrites {
         expected: &FileStamp,
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
-        let _call = self.check(path, contents);
-        self.pass_stopped_writes(path, expected).await?;
-        let started = Instant::now();
-        let saved = self.user_saves_before_the_write(path);
-        let written = self
-            .inner
-            .write_if_unchanged(path, expected, contents)
-            .await?;
-        if let Some((at, saves)) = saved {
-            if matches!(written, WriteBack::Changed) {
-                *self.save_kept_at.lock().unwrap() = Some(started);
-            }
-            self.holon_edits_after_the_save();
-            let _ = saves.send(at, FileChangeKind::Modify);
+        let (_call, invented) = self.check(path, contents);
+        let before = (!invented.is_empty()).then(|| holons_files(path));
+        let (landed, answer) = self.write_back(path, expected, contents).await;
+        // A user save right after a write that landed may be on the disk by
+        // now.
+        if let Some(before) = before.filter(|_| !landed) {
+            self.ended(path, &before, invented);
         }
-        if matches!(written, WriteBack::Written) {
-            let lost = self.lose_the_answer(path);
-            self.wrote(path, contents, By::HolonReplace, started);
-            if lost {
-                return Err(std::io::Error::other(
-                    "RIG: the write landed, its answer is lost",
-                ));
-            }
-        }
-        Ok(written)
+        answer
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
         let _call = self.note("remove", path);
@@ -2494,6 +2664,14 @@ enum Step {
     PanicHoldingErrors,
     /// The next stat of the next file Holon writes lasts until rest begins.
     HoldAStatAcrossRest,
+    /// [`Vault::delete_at_the_last_place`]. For fixed cases.
+    DeletedAtItsLastPlace {
+        read_first: bool,
+    },
+    /// The next render of the file waits until the next [`Step::Settle`], and a
+    /// later [`Step::UserMoveOf`] waits for that render. For fixed cases: a
+    /// hold that no render reached is red.
+    HoldRender(&'static str),
     /// Holon moves the block below the parent, and the case goes on when files
     /// and store agree. The judges still know the move, unlike after
     /// [`Step::Settle`]. For fixed cases.
@@ -2561,8 +2739,7 @@ enum Step {
     },
 }
 
-/// What the files must hold before a user step of a fixed case saves
-/// (STARTWAIT1796).
+/// What the files must hold before a user step of a fixed case saves.
 #[derive(Debug, Clone, Copy)]
 enum Start {
     /// Notes.org holds the line of the step as a leaf.
@@ -2571,7 +2748,7 @@ enum Start {
     /// line, and Other.org exists.
     LeafBelow(&'static str),
     /// Other.org holds the line of the step as a leaf. Not waited for: without
-    /// it the case is not built (NAMEMOVE1796).
+    /// it the case is not built.
     NowInOther,
 }
 
@@ -2725,6 +2902,7 @@ impl Vault {
             inner: RealFileSystem,
             had: store.had.clone(),
             invented: Arc::default(),
+            not_landed: Mutex::default(),
             writes: AtomicU64::new(0),
             errors: errors.clone(),
             world: store.world.clone(),
@@ -2740,6 +2918,7 @@ impl Vault {
             written: AtomicU64::new(0),
             over_refused: Mutex::default(),
             since_save: Mutex::default(),
+            last_cut: Mutex::default(),
             idle: Default::default(),
             idle_calls: Mutex::default(),
             hold_stat: Default::default(),
@@ -3113,14 +3292,93 @@ impl Vault {
                 .await
                 .unwrap();
             let written = matches!(saved, WriteBack::Written);
+            if written {
+                put_by_the_user(&mut self.store.moved.lock().unwrap(), &text, &left);
+            }
             if let (Some(line), Some(unsaved), Some(seen)) = (takes_out, unsaved, seen) {
                 self.take_out(path, line, &text, &blocks, unsaved, seen, written);
+            }
+            let read_first = matches!(
+                &*self.fs.last_cut.lock().unwrap(),
+                LastCut::Armed { path: of, read_first: true, .. } if *of == canonical(path)
+            );
+            if written && read_first {
+                self.idle.request_poll();
+                self.until(|| *self.fs.last_cut.lock().unwrap() == LastCut::Read)
+                    .await;
             }
             if written {
                 self.saved(path, &left, started);
                 return text;
             }
         }
+    }
+
+    /// Wait until `came`, or fail the case as not built.
+    async fn until(&self, came: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !came() {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "RIG: NOTREACHED: {:?}",
+                self.fs.last_cut.lock().unwrap()
+            );
+            self.tick().await;
+        }
+    }
+
+    /// The user pastes e into Notes.org, cuts it from Other.org when Holon has
+    /// reported the paste as a copy, and deletes it from Notes.org, its last
+    /// place, when Holon has read Other.org without e and not yet handled it.
+    async fn delete_at_the_last_place(&self, read_first: bool) -> (EntityUri, Deletion) {
+        let e = EntityUri::block("e");
+        let (notes, other) = (self.at("Notes.org"), self.at("Other.org"));
+        let text = std::fs::read_to_string(&other).unwrap();
+        let pasted = line_text(&text, &e).1.to_string();
+        self.store.pasted.lock().unwrap().insert(e.clone());
+        self.store.user_pastes(&e, &notes, &pasted);
+        let paste = |old: &str| format!("{}\n{pasted}", old.trim_end_matches('\n'));
+        self.save_on_disk(&notes, paste, None).await;
+        let copy = (e.to_string(), notes.clone());
+        self.until(|| self.errors.1.lock().unwrap().contains(&copy))
+            .await;
+        *self.fs.last_cut.lock().unwrap() = LastCut::Armed {
+            path: canonical(&other),
+            line: e.clone(),
+            read_first,
+        };
+        let cut = |old: &str| without_line(old, "e");
+        self.save_on_disk(&other, cut, Some(&e)).await;
+        self.until(|| *self.fs.last_cut.lock().unwrap() == LastCut::Read)
+            .await;
+        let stated: Vec<PathBuf> = self
+            .files()
+            .into_values()
+            .filter(|p| ids_in(&std::fs::read_to_string(p).unwrap()).contains(&e))
+            .collect();
+        assert_eq!(
+            stated,
+            [canonical(&notes)],
+            "RIG: NOTREACHED: the files with e"
+        );
+        assert!(
+            self.errors.1.lock().unwrap().contains(&copy),
+            "RIG: NOTREACHED: e is no reported copy"
+        );
+        let d = self
+            .delete_picked(Pick::Id(&e), Some(&canonical(&notes)))
+            .await
+            .expect("e is a leaf of Notes.org");
+        let order: Vec<(By, bool)> = self.fs.texts.lock().unwrap()[&canonical(&other)]
+            .iter()
+            .map(|t| (t.by, t.holds(&e)))
+            .collect();
+        eprintln!(
+            "LATE73 read_first {read_first}: judged as a copy {}, Other.org {order:?}",
+            d.copy
+        );
+        *self.fs.last_cut.lock().unwrap() = LastCut::Off;
+        (e, d)
     }
 
     /// Cut one line without lines below it from its file and paste it as a top
@@ -3154,11 +3412,7 @@ impl Vault {
         let stars = heading.bytes().take_while(|b| *b == b'*').count();
         let pasted = format!("*{}", &heading[stars..]);
         self.store.pasted.lock().unwrap().insert(line.clone());
-        self.store
-            .pasted_into
-            .lock()
-            .unwrap()
-            .insert(line.clone(), (canonical(&target), pasted.clone()));
+        self.store.user_pastes(&line, &target, &pasted);
         let paste = |text: &str| format!("{}\n{pasted}", text.trim_end_matches('\n'));
         let cut = |text: &str| {
             let (start, heading) = line_text(text, &line);
@@ -3205,6 +3459,7 @@ impl Vault {
                 .unwrap();
             let written = matches!(saved, WriteBack::Written);
             if written {
+                put_by_the_user(&mut self.store.moved.lock().unwrap(), &text, &left);
                 self.fs.hold_after_save(&path, &line);
             }
             self.take_out(&path, &line, &text, &blocks, unsaved, seen, written);
@@ -3264,11 +3519,28 @@ impl Vault {
             .filter(|p| *p != path)
             .map(|p| {
                 let states = |text: &str| ids_in(text).contains(line);
-                let mut history: Vec<(By, bool)> = texts
-                    .get(&p)
-                    .into_iter()
-                    .flatten()
-                    .map(|t| (t.by, states(&t.text)))
+                // Holon can read a save before the rig records it, and a read
+                // takes no line out.
+                let mut writes: Vec<&FileText> = texts.get(&p).into_iter().flatten().collect();
+                writes.retain(|t| t.by != By::HolonRead);
+                // When a write of Holon overlaps the user's save and ends after
+                // it, the text on disk is Holon's: Holon comes first.
+                let at = |t: &FileText| {
+                    let over = |u: &&&FileText| {
+                        u.by == By::User
+                            && u.started < t.started
+                            && t.started < u.ended
+                            && u.ended < t.ended
+                    };
+                    let saves = writes.iter().filter(over).map(|u| u.started);
+                    let first = saves.min().filter(|_| t.by != By::User);
+                    (first.unwrap_or(t.started), t.by == By::User)
+                };
+                let mut writes: Vec<(_, &FileText)> = writes.iter().map(|t| (at(t), *t)).collect();
+                writes.sort_by_key(|(at, _)| *at);
+                let mut history: Vec<(By, bool)> = writes
+                    .iter()
+                    .map(|(_, t)| (t.by, states(&t.text)))
                     .collect();
                 history.push((
                     By::HolonRead,
@@ -3307,12 +3579,12 @@ impl Vault {
                 .unwrap()
                 .insert((canonical(path), line.clone()), overruled);
         }
-        if let Some(change) = taken_out(written, copy, overruled, unsaved, seen) {
+        if taken_out(written, copy, overruled, unsaved) {
             self.store
                 .taken_out
                 .lock()
                 .unwrap()
-                .insert((canonical(path), line.clone()), change);
+                .insert((canonical(path), line.clone()), seen);
         }
     }
 
@@ -3383,6 +3655,7 @@ impl Vault {
                 .collect(),
             below,
             held_elsewhere: self.held_in_other_files(&line, &path),
+            home: page_of(blocks, &line).filter(|page| files.get(page) == Some(&path)),
             line,
             path,
             copy,
@@ -3460,6 +3733,91 @@ impl Vault {
             })
     }
 
+    /// Whether the line of `d` stands at rest only where the user pasted it: in
+    /// another file than that of `d`, which stated it when `d` was saved.
+    fn stands_where_pasted(&self, d: &Deletion) -> bool {
+        let pasted_into = self.store.pasted_into.lock().unwrap();
+        let Some((into, _)) = pasted_into.get(&d.line) else {
+            return false;
+        };
+        let from = canonical(&d.path);
+        let texts = self.fs.texts.lock().unwrap();
+        let saved = save_of(&texts[&from], d).ended;
+        let at_the_save = texts
+            .get(into)
+            .and_then(|texts| texts.iter().rfind(|t| t.ended <= saved));
+        let owner = page_of(&self.store.blocks(), &d.line)
+            .and_then(|page| self.files().remove(&page))
+            .map(|path| canonical(&path));
+        // The paste stood when the deletion was saved, so it is in another
+        // file.
+        let stands = at_the_save.is_some_and(|t| t.holds(&d.line))
+            && owner.as_ref() == Some(into)
+            && any_states([into], &d.line)
+            && !any_states([&from], &d.line);
+        if stands {
+            drew(STANDS_WHERE_PASTED);
+            eprintln!("RIG: {STANDS_WHERE_PASTED}: {}", d.line.id());
+        }
+        stands
+    }
+
+    /// Whether the deletion `d` frees its line: it took the line out of the
+    /// last file that held it, but for an old text, and it [`ends_the_demand`].
+    fn frees(&self, d: &Deletion, blocks: &[Block], touched: &HashMap<EntityUri, u64>) -> bool {
+        !d.copy
+            && (!d.held_elsewhere || self.only_an_old_text_held(d))
+            && ends_the_demand(d, blocks, |d| self.adopted(d), touched)
+    }
+
+    /// Whether the other file that stated the line of `d` after the save showed
+    /// an old text: the store held the line in the file of `d`, the ingest of
+    /// that save took it out of the store, and no file states it at rest.
+    fn only_an_old_text_held(&self, d: &Deletion) -> bool {
+        let Some(home) = &d.home else {
+            return false;
+        };
+        let Some(deleted) = self.store.deleted_at.lock().unwrap().get(&d.line).copied() else {
+            return false;
+        };
+        let saved = save_of(&self.fs.texts.lock().unwrap()[&canonical(&d.path)], d).started;
+        let reads = self.store.reads.lock().unwrap();
+        let ingested = reads
+            .iter()
+            .filter(|(at, _)| *at <= deleted)
+            .max_by_key(|(at, _)| *at);
+        let old = saved < deleted
+            && ingested.is_some_and(|(_, page)| page == home)
+            && self.store.world.block(&d.line).is_none()
+            && !self.held_in_files().contains(&d.line);
+        if old {
+            eprintln!("RIG: {ONLY_AN_OLD_TEXT}: {}", d.line.id());
+        }
+        old
+    }
+
+    /// Whether a notice that still stands names the file of `p`, and the paste
+    /// stands in that file or in the conflict copy of the notice: Holon refuses
+    /// the file, or the store holds the page it names as a line.
+    fn kept_beside_a_notice(&self, p: &Pasted) -> bool {
+        let text = |path: &Path| std::fs::read_to_string(path).ok();
+        let states = |text: &str| format!("\n{text}").contains(&format!("\n{}", p.text.trim_end()));
+        let refused = self.conditions.refused.lock().unwrap().contains(&p.to);
+        if refused && text(&p.to).is_some_and(|text| states(&text)) {
+            return true;
+        }
+        let overrules = self.conditions.overrules.lock().unwrap().clone();
+        let stands_beside = overrules
+            .iter()
+            .filter(|o| o.as_line && o.file == p.to)
+            .filter(|o| self.store.world.block(&o.id).is_some_and(|b| !b.is_page()))
+            .filter(|o| holon_core::conflict_copy::is_copy_of(&canonical(&o.copy), &p.to))
+            .flat_map(|o| [&p.to, &o.copy].map(|path| (o, path)))
+            .filter_map(|(o, path)| Some((o, text(path)?)))
+            .any(|(o, text)| ids_in(&text).first() == Some(&o.id) && states(&text));
+        stands_beside
+    }
+
     /// Whether the copy of `d.line` in the file of `d` [`stayed_over_a_move`].
     fn copy_moved_out(&self, d: &Deletion) -> bool {
         let path = canonical(&d.path);
@@ -3483,10 +3841,7 @@ impl Vault {
     fn calls_around(&self, d: &Deletion) -> String {
         let texts = self.fs.texts.lock().unwrap();
         let texts = &texts[&canonical(&d.path)];
-        let save = texts
-            .iter()
-            .rfind(|t| t.by == By::User && t.text == d.left)
-            .expect("RIG: the save of a deletion");
+        let save = save_of(texts, d);
         let since = |at: Instant| {
             let before = save.started.saturating_duration_since(at).as_micros() as i128;
             at.saturating_duration_since(save.started).as_micros() as i128 - before
@@ -3543,8 +3898,12 @@ impl Vault {
     /// The pages whose file does not hold the lines of the store, and apart
     /// the groups that the old file of a Holon move keeps of the moved subtree.
     /// A group that is not left behind and differs only by `kept` copies is
-    /// in neither.
-    fn wrong_files(&self, kept: &HashSet<(PathBuf, EntityUri)>) -> (Vec<String>, Vec<String>) {
+    /// in neither. Last the files that differ and are
+    /// [`Self::refused_as_saved`], whose groups are in neither too.
+    fn wrong_files(
+        &self,
+        kept: &HashSet<(PathBuf, EntityUri)>,
+    ) -> (Vec<String>, Vec<String>, HashSet<PathBuf>) {
         let blocks = self.store.blocks();
         let files = self.files();
         let in_store: HashMap<EntityUri, Vec<EntityUri>> = groups(&blocks).collect();
@@ -3559,6 +3918,7 @@ impl Vault {
             .collect();
         let mut wrong = Vec::new();
         let mut stale = Vec::new();
+        let mut refused = HashSet::new();
         for page in blocks.iter().filter(|b| b.is_page()) {
             let Some(path) = files.get(&page.id) else {
                 wrong.push(format!("{} has no file", page.id.id()));
@@ -3584,6 +3944,10 @@ impl Vault {
                     if !left_behind && only_kept {
                         continue;
                     }
+                    if self.refused_as_saved(path) {
+                        refused.insert(canonical(path));
+                        continue;
+                    }
                     let into = if left_behind { &mut stale } else { &mut wrong };
                     into.push(format!(
                         "{} holds {} below {}, and the store {:?}",
@@ -3595,7 +3959,29 @@ impl Vault {
                 }
             }
         }
-        (wrong, stale)
+        (wrong, stale, refused)
+    }
+
+    /// Whether Holon refuses the file `path`, a notice that stands names it,
+    /// and it holds, byte for byte, the user's last save, with no write of
+    /// Holon after it.
+    fn refused_as_saved(&self, path: &Path) -> bool {
+        let path = canonical(path);
+        let root = self.root.path().canonicalize().unwrap();
+        let file = EntityUri::file(path.strip_prefix(root).unwrap().to_str().unwrap());
+        let texts = self.fs.texts.lock().unwrap();
+        let last = texts[&path].iter().rfind(|t| t.by != By::HolonRead);
+        self.conditions.refused.lock().unwrap().contains(&path)
+            && self
+                .store
+                .files
+                .refusals
+                .lock()
+                .unwrap()
+                .contains_key(&file)
+            && last.is_some_and(|t| {
+                t.by == By::User && t.text.as_bytes() == std::fs::read(&path).unwrap()
+            })
     }
 
     /// The blocks that a line or a page of some file states.
@@ -3611,6 +3997,14 @@ impl Vault {
     fn held_in_other_files(&self, line: &EntityUri, path: &Path) -> bool {
         any_states(self.files().values().filter(|p| *p != path), line)
     }
+}
+
+/// The user's save of the deletion `d` among the `texts` of its file.
+fn save_of<'t>(texts: &'t [FileText], d: &Deletion) -> &'t FileText {
+    texts
+        .iter()
+        .rfind(|t| t.by == By::User && t.text == d.left)
+        .expect("RIG: the save of a deletion")
 }
 
 /// Whether one of `files` states `line`. Holon removes a page file at any
@@ -3821,8 +4215,8 @@ const LAST_PLACE: &str = "a reported copy the user deleted at its last place";
 /// user's last cut of the line from it was overruled.
 type FileHistory = (Vec<(By, bool)>, Option<bool>);
 
-/// The user's deletion of a reported copy deleted the last place of its line
-/// (COPYLAST-1796): another file held the line, and in each other file the
+/// The user's deletion of a reported copy deleted the last place of its line:
+/// another file held the line, and in each other file the
 /// user's own cut, not overruled, took it out last. Each history ends with the
 /// file at the save; the flag tells if the cut was overruled.
 fn took_its_last_place(others: &[FileHistory]) -> bool {
@@ -3834,6 +4228,33 @@ fn took_its_last_place(others: &[FileHistory]) -> bool {
                 && (!held(h)
                     || out.is_some_and(|i| h[i + 1].0 == By::User && *overruled == Some(false)))
         })
+}
+
+/// Each line that has a second row in `blocks`.
+fn two_rows(blocks: &[Block]) -> Vec<EntityUri> {
+    let mut seen = HashSet::new();
+    let ids = blocks.iter().map(|b| b.id.clone());
+    ids.filter(|id| !seen.insert(id.clone())).collect()
+}
+
+/// Say, without a red, each line with two rows in the store at rest, and the
+/// creates of a line that the store held: there only the question of the store
+/// before its write keeps the line from a second row.
+fn say_double_rows(vault: &Vault) {
+    for id in two_rows(&vault.store.blocks()) {
+        drew(TWO_ROWS);
+        eprintln!("RIG: {TWO_ROWS} for {}", id.id());
+    }
+    let creates = std::mem::take(&mut *vault.store.creates_of_held.lock().unwrap());
+    for (id, pasted) in creates {
+        let class = if pasted {
+            CREATE_OF_PASTED
+        } else {
+            CREATE_OF_HELD
+        };
+        drew(class);
+        eprintln!("RIG: {class}: {}", id.id());
+    }
 }
 
 fn drawn(class: &str) -> usize {
@@ -3858,8 +4279,21 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
     errors.1.lock().unwrap().clear();
     *errors.2.lock().unwrap() = Quarantines::default();
     let vault = Vault::boot_seeded(errors, seed, None).await;
+    let result = run_on(&vault, steps, errors).await;
+    say_double_rows(&vault);
+    if let Err(e) = &result {
+        report(&vault, &format!("the end of the red case {steps:?}: {e}"));
+    }
+    result
+}
+
+async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), TestCaseError> {
     let mut deleted: Vec<Deletion> = Vec::new();
     let mut user_moved: Vec<(EntityUri, usize)> = Vec::new();
+    let mut noticed: Vec<Pasted> = Vec::new();
+    let mut refused: HashSet<PathBuf> = HashSet::new();
+    let mut rested = Instant::now();
+    let mut render_held = false;
     let mut wrong = Vec::new();
     let mut stale = Vec::new();
     let mut copies_left = Vec::new();
@@ -4031,6 +4465,14 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                 paste_first,
                 start,
             } => {
+                let began = Instant::now();
+                while render_held && !holon_filesystem::crash_injection::render_held() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "RIG: NOTREACHED: no render came to the hold"
+                    );
+                    vault.tick().await;
+                }
                 vault.start_state(*start, block).await?;
                 let (line, page) = (EntityUri::block(block), EntityUri::block(to));
                 let line = vault
@@ -4040,13 +4482,23 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                 after_disk_deletion(&mut vault.store.moved.lock().unwrap(), &line);
                 user_moved.push((line, deleted.len()));
             }
+            Step::HoldRender(file) => {
+                holon_filesystem::crash_injection::hold_next_render(vault.at(file));
+                render_held = true;
+            }
+            Step::DeletedAtItsLastPlace { read_first } => {
+                let (e, d) = vault.delete_at_the_last_place(*read_first).await;
+                user_moved.push((e, deleted.len()));
+                deleted.push(d);
+            }
             Step::HoldAStatAcrossRest => vault.fs.hold_stat.store(true, Ordering::SeqCst),
             Step::HolonMoveAtRest { block, to } => {
                 let (block, to) = (EntityUri::block(block), EntityUri::block(to));
                 vault.store.move_as_holon(&block, &to);
                 vault.settle().await;
                 let wrong = vault.wrong_files(&HashSet::new());
-                assert_eq!(wrong, (vec![], vec![]), "RIG: the start is not at rest");
+                let at_rest = (vec![], vec![], HashSet::new());
+                assert_eq!(wrong, at_rest, "RIG: the start is not at rest");
             }
             Step::MoveBeforeIngestDelete { block, to } => {
                 *vault.store.move_before_delete.lock().unwrap() =
@@ -4054,7 +4506,10 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
             }
             Step::PanicHoldingErrors => {
                 let _held = errors.0.lock().unwrap();
-                panic!("RIG self-test: a case panics while it holds the errors guard");
+                // No panic hook: the text of a wanted red is not in the log.
+                std::panic::resume_unwind(Box::new(
+                    "RIG self-test: a case panics while it holds the errors guard",
+                ));
             }
             Step::HoldIngest { from, until } => {
                 vault.fs.ingest_gate.lock().unwrap().hold = Some(IngestHold {
@@ -4072,6 +4527,9 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
             }
             Step::Settle => {
                 vault.fs.hold_ended();
+                if std::mem::take(&mut render_held) {
+                    holon_filesystem::crash_injection::release_render();
+                }
                 vault.settle().await;
                 *vault.store.fault.lock().unwrap() = None;
                 vault.store.under_way.lock().unwrap().clear();
@@ -4105,7 +4563,7 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                     &deleted,
                     &at_rest,
                     |line| vault.store.world.block(line).is_some(),
-                    |d| vault.adopted(d),
+                    |d| vault.adopted(d) || vault.stands_where_pasted(d),
                     &touched,
                 ) {
                     let back = format!("{} came back", d.line.id());
@@ -4119,7 +4577,13 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                 for _ in deleted.iter().filter(|d| vault.save_replaced(d)) {
                     drew(SAVE_REPLACED);
                 }
-                wrong.extend(copies_kept_wrong(&vault, &deleted, &gone));
+                wrong.extend(copies_kept_wrong(
+                    vault,
+                    &user_moved,
+                    &deleted,
+                    &gone,
+                    &touched,
+                ));
                 let kept = vault.kept_copies();
                 copies_left.extend(kept.iter().map(|(path, id)| {
                     format!(
@@ -4128,10 +4592,10 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                         path.file_name().unwrap().to_string_lossy()
                     )
                 }));
-                let put_back = put_back_wrong(&vault, &deleted, &touched, &kept);
+                let put_back = put_back_wrong(vault, &deleted, &touched, &kept);
                 wrong.extend(put_back.wrong);
                 wrong.extend(changed_after_a_refused_save_lost(
-                    &vault, &deleted, &touched, &gone,
+                    vault, &deleted, &touched, &gone,
                 ));
                 by_stale_save.extend(put_back.by_stale_save);
                 by_save_inside.extend(put_back.by_save_inside);
@@ -4145,21 +4609,33 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                         }
                     }
                 }
-                wrong.extend(copies_wrong(&vault));
-                let holds = |d: &Deletion| must_hold(d, &at_rest, |d| vault.adopted(d), &touched);
-                wrong.extend(user_moves_lost(
-                    &vault,
-                    &user_moved,
-                    &deleted,
-                    holds,
-                    &gone,
-                    &touched,
-                ));
+                wrong.extend(copies_wrong(vault));
+                // A later act on the line takes the place of its paste.
+                noticed.retain(|p: &Pasted| {
+                    !gone.contains(&p.line)
+                        && user_moved.iter().all(|(line, _)| *line != p.line)
+                        && deleted.iter().all(|d| d.line != p.line)
+                });
+                let (lost, beside_a_notice) =
+                    user_moves_lost(vault, &user_moved, &deleted, &gone, &touched);
+                wrong.extend(lost);
+                noticed.extend(beside_a_notice);
+                let by_ingest: HashSet<EntityUri> = {
+                    let deleted_at = vault.store.deleted_at.lock().unwrap();
+                    let since = deleted_at.iter().filter(|(_, at)| **at >= rested);
+                    since.map(|(id, _)| id.clone()).collect()
+                };
+                let now = vault.store.blocks();
+                let by_no_save = deleted_by_no_save(&by_ingest, &now, &deleted, &user_moved, &gone);
+                wrong.extend(by_no_save);
+                rested = Instant::now();
                 deleted.clear();
                 vault.store.changed_at.lock().unwrap().clear();
+                vault.store.taken_out.lock().unwrap().clear();
                 user_moved.clear();
                 vault.store.pasted.lock().unwrap().clear();
                 vault.store.pasted_into.lock().unwrap().clear();
+                vault.store.pasted_at.lock().unwrap().clear();
                 let (plain, after_failed_read) = orphans(
                     &vault.store.blocks(),
                     &vault.held_in_files(),
@@ -4167,7 +4643,8 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
                 );
                 orphaned.extend(plain);
                 failed_read_orphaned.extend(after_failed_read);
-                let (files, left_behind) = vault.wrong_files(&kept);
+                let (files, left_behind, differ) = vault.wrong_files(&kept);
+                refused = differ;
                 wrong.extend(files);
                 stale.extend(left_behind);
                 let reports = errors.0.lock().unwrap().len();
@@ -4191,8 +4668,8 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
         forced.is_none(),
         "RIG: the forced move of {forced:?} did not happen"
     );
-    let invented = vault.fs.invented.lock().unwrap().clone();
-    let mut refusals = refusals_disagreeing(&vault);
+    let invented = vault.fs.invented_on_disk();
+    let mut refusals = refusals_disagreeing(vault);
     refusals.extend(vault.fs.over_refused.lock().unwrap().iter().cloned());
     if vault.fs.hold_stat.load(Ordering::SeqCst) {
         vault.stat_held().await;
@@ -4213,7 +4690,7 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
             .collect();
     if !still_below.is_empty() {
         eprintln!(
-            "RIGDELETE1796: {} blocks below a deleted block are still in the store \
+            "{} blocks below a deleted block are still in the store \
              (step, deleted, below): {still_below:?} in the case {steps:?}",
             still_below.len()
         );
@@ -4222,7 +4699,7 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
     lost_below.retain(|block| moved.contains_key(block) && at_rest.iter().all(|b| b.id != *block));
     moved.retain(|block, _| !lost_below.contains(block));
     let (back, elsewhere, by_overrule) = lost_moves(&moved, &at_rest, &|block, m, now| {
-        overrule_of_a_move(&vault, block, m, now)
+        overrule_of_a_move(vault, block, m, now)
     });
     let in_the_window: Vec<&EntityUri> = {
         let named = vault.conditions.named.lock().unwrap();
@@ -4251,33 +4728,59 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
             .map(|(block, _)| block)
             .collect()
     };
+    let unknown_now = || -> std::collections::BTreeSet<usize> {
+        let gone_at = vault.store.gone_at.lock().unwrap().clone();
+        let died = errors.2.lock().unwrap().died.clone();
+        let reports = errors.0.lock().unwrap().clone();
+        let unknown = reports
+            .iter()
+            .enumerate()
+            // The walk of a moved subtree reads its children one parent at a
+            // time, so a second move between two reads of one burst shows it a
+            // block twice.
+            .filter(|(n, e)| !(two_moves_at_once.contains(n) && e.contains(SUBTREE_TWICE)))
+            .filter(|(n, _)| !errors.a_lifted_copy_quarantine(*n))
+            .filter(|(n, _)| !errors.a_lifted_slug_refusal(*n))
+            .filter(|(n, e)| !planted_report(e) && !death_of_1937(e, died.get(n), &gone_at));
+        unknown.map(|(n, _)| n).collect()
+    };
+    let mut unknown_at = std::collections::BTreeSet::new();
+    let holon_deleted: HashSet<String> = vault
+        .store
+        .gone_at
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let left = (!noticed.is_empty() || !refused.is_empty()).then(|| {
+        vault
+            .store
+            .stop_copy(vault.root.path(), "the end of the case")
+    });
+    if !refused.is_empty() {
+        drew(REFUSED_AS_SAVED);
+        eprintln!("RIG: {REFUSED_AS_SAVED}: {refused:?}");
+        // The correction may lift a quarantine, which must excuse no report
+        // from before it.
+        unknown_at.extend(unknown_now());
+        wrong.extend(wrong_after_a_correction(vault, &refused, &holon_deleted).await);
+    }
     vault
         .shutdown
         .shutdown(Duration::from_secs(10))
         .await
         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+    unknown_at.extend(unknown_now());
     let gone_at = vault.store.gone_at.lock().unwrap().clone();
     let died = errors.2.lock().unwrap().died.clone();
     for (n, death) in errors.0.lock().unwrap().iter().enumerate() {
         if death_of_1937(death, died.get(&n), &gone_at) {
             drew(DEATH_OF_1937);
+            note_known("#1937");
             eprintln!("{DEATH_OF_1937}, number {}: {death}", drawn(DEATH_OF_1937));
         }
     }
-    // The walk of a moved subtree reads its children one parent at a time, so
-    // a second move between two reads of one burst shows it a block twice.
-    let unknown_at: Vec<usize> = errors
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .filter(|(n, e)| !(two_moves_at_once.contains(n) && e.contains(SUBTREE_TWICE)))
-        .filter(|(n, _)| !errors.a_lifted_copy_quarantine(*n))
-        .filter(|(n, _)| !errors.a_lifted_slug_refusal(*n))
-        .filter(|(n, e)| !planted_report(e) && !death_of_1937(e, died.get(n), &gone_at))
-        .map(|(n, _)| n)
-        .collect();
     let mut unknown: Vec<String> = unknown_at
         .iter()
         .map(|n| errors.0.lock().unwrap()[*n].clone())
@@ -4314,6 +4817,16 @@ async fn run_seeded(steps: &[Step], seed: &Seed, errors: &Errors) -> Result<(), 
     } else {
         Vec::new()
     };
+    if !noticed.is_empty() {
+        drew(KEPT_BESIDE_A_NOTICE);
+        eprintln!("RIG: {KEPT_BESIDE_A_NOTICE}: {noticed:?}");
+    }
+    if let Some(left) = left {
+        let root = vault.root.path();
+        let again =
+            wrong_after_a_restart(left, root, errors, &noticed, &refused, &holon_deleted).await;
+        wrong.extend(again);
+    }
     prop_assert!(orphaned.is_empty(), "{ORPHAN}: {orphaned:?}");
     prop_assert!(refusals.is_empty(), "{REFUSAL_DISAGREES}: {refusals:?}");
     prop_assert!(
@@ -4443,6 +4956,8 @@ struct Deletion {
     copies: HashSet<PathBuf>,
     /// Another file stated the line right after the save.
     held_elsewhere: bool,
+    /// The page of the file when the store held the line there at the save.
+    home: Option<EntityUri>,
 }
 
 /// Whether a copy of the line of `d` that Holon reported before the save is
@@ -4509,14 +5024,16 @@ impl Unsaved {
 /// user replaced does not show: a block absent, below another parent, or
 /// net-moved among its siblings. The order of `line` itself comes at rest
 /// ([`Vault::unsaved_at_rest`]). A block below the line that is absent counts
-/// not when `taken_out` holds Holon's latest change of it.
+/// not when `taken_out` holds Holon's latest change of it. The place of `line`
+/// itself counts not when it is the user's `own_paste` ([`deletes_own_paste`]).
 fn unsaved_change(
     text: &str,
     blocks: &[Block],
     touched: &HashMap<EntityUri, u64>,
     moved: &HashMap<EntityUri, Moved>,
     line: &EntityUri,
-    taken_out: &HashMap<EntityUri, u64>,
+    taken_out: &HashMap<EntityUri, Option<u64>>,
+    own_paste: bool,
 ) -> Unsaved {
     let file_page = groups_in(text).first().map(|(page, _)| page.clone());
     let owner = page_of(blocks, line);
@@ -4536,6 +5053,9 @@ fn unsaved_change(
         group.map(|(_, lines)| lines.clone()).unwrap_or_default()
     };
     let shown = |id: &EntityUri| {
+        if own_paste && id == line {
+            return true;
+        }
         let block = blocks.iter().find(|b| b.id == *id).expect("a store block");
         let file = in_file(&block.parent_id);
         file.contains(id)
@@ -4545,7 +5065,7 @@ fn unsaved_change(
     let seen_out = |id: &EntityUri| {
         taken_out
             .get(id)
-            .is_some_and(|c| touched.get(id) == Some(c))
+            .is_some_and(|c| touched.get(id) == c.as_ref())
     };
     if !shown(line) {
         Unsaved::OfTheLine
@@ -4556,21 +5076,72 @@ fn unsaved_change(
     }
 }
 
-/// The change of Holon that a user save took the line out of its file with:
-/// the save was written, of no copy, not overruled, and the text the user read
-/// showed Holon's change `seen` of the line and below it (PUTBACK-NEW20-1796).
-fn taken_out(
-    written: bool,
-    copy: bool,
-    overruled: bool,
-    unsaved: Unsaved,
-    seen: Option<u64>,
-) -> Option<u64> {
-    seen.filter(|_| written && !copy && !overruled && unsaved == Unsaved::No)
+/// Whether the user, who reads `text` in the file `path`, deletes `line` where
+/// the user pasted it: the file states it, the user cut
+/// it from another file that showed Holon's last change of it (`cuts`, as
+/// [`taken_out`]), and Holon changed it neither since the move began
+/// (`at_paste`) nor since the cut. `now` is Holon's last change of it.
+fn deletes_own_paste(
+    text: &str,
+    path: &Path,
+    line: &EntityUri,
+    pasted_into: Option<&PathBuf>,
+    at_paste: Option<Option<u64>>,
+    cuts: &Cuts,
+    now: Option<u64>,
+) -> bool {
+    let stated = pasted_into.is_some_and(|into| into == path) && ids_in(text).contains(line);
+    let cut_seen = cuts
+        .iter()
+        .any(|((from, id), change)| id == line && from != path && *change == now);
+    let unchanged = at_paste == Some(now);
+    stated && cut_seen && unchanged
+}
+
+/// Whether the user's later deletion `again` takes out the line that Holon put
+/// back after the deletion `d`: a notice names the
+/// put-back (`noticed`), Holon wrote the line between the two saves into the
+/// file the user then read, and that text showed Holon's last change of the
+/// line (`cuts`, as [`taken_out`]). `now` is that change at rest, so a change
+/// after the read counts too.
+fn deletes_the_put_back(
+    d: &Deletion,
+    again: &Deletion,
+    texts: &HashMap<PathBuf, Vec<FileText>>,
+    noticed: bool,
+    cuts: &Cuts,
+    now: Option<u64>,
+) -> bool {
+    let path = canonical(&again.path);
+    let saved = save_of(&texts[&path], again);
+    // Both saves can leave the same text, so the first is the last one before
+    // `again`.
+    let first = texts[&canonical(&d.path)]
+        .iter()
+        .rfind(|t| t.by == By::User && t.text == d.left && t.ended < saved.started);
+    let written = first.is_some_and(|first| {
+        texts[&path].iter().any(|t| {
+            matches!(t.by, By::HolonWrite | By::HolonReplace)
+                && t.holds(&d.line)
+                && first.ended < t.ended
+                && t.ended < saved.started
+        })
+    });
+    let read = again.read.is_some();
+    let all_seen = again.unsaved == Unsaved::No && again.stale.is_none();
+    let unchanged = cuts.get(&(path, d.line.clone())) == Some(&now);
+    noticed && written && read && all_seen && unchanged
+}
+
+/// Whether a user save took the line out of its file: the save was written, of
+/// no copy, not overruled, and the text the user read showed each change of
+/// Holon of the line and below it.
+fn taken_out(written: bool, copy: bool, overruled: bool, unsaved: Unsaved) -> bool {
+    written && !copy && !overruled && unsaved == Unsaved::No
 }
 
 /// The blocks of [`taken_out`] that a user save took out of the file `path`.
-fn taken_out_of(all: &HashMap<(PathBuf, EntityUri), u64>, path: &Path) -> HashMap<EntityUri, u64> {
+fn taken_out_of(all: &Cuts, path: &Path) -> HashMap<EntityUri, Option<u64>> {
     all.iter()
         .filter(|((p, _), _)| p == path)
         .map(|((_, id), change)| (id.clone(), *change))
@@ -4711,15 +5282,36 @@ fn put_back_wrong(
         };
         let line = d.line.id();
         let below_now = below(&blocks, &d.line);
-        if gone {
-            out.push(format!(
-                "{line} is gone though Holon's change was not in the file: {answered:?}"
-            ));
-        }
-        if !held.contains(&d.line) {
-            out.push(format!("{line} is not back in a file"));
-        }
         let names = |id: &EntityUri| named.contains(&(DELETED_CHANGED, id.clone()));
+        let deleted_again = gone
+            && deleted[i + 1..]
+                .iter()
+                .rfind(|later| !later.copy && later.line == d.line)
+                .is_some_and(|again| {
+                    deletes_the_put_back(
+                        d,
+                        again,
+                        &vault.fs.texts.lock().unwrap(),
+                        names(&d.line),
+                        &vault.store.taken_out.lock().unwrap(),
+                        touched.get(&d.line).copied(),
+                    )
+                });
+        if deleted_again {
+            drew(DELETED_AGAIN);
+            eprintln!(
+                "RIG: {DELETED_AGAIN}: {line}, else: {line} is gone though Holon's change was not in the file: {answered:?}"
+            );
+        } else {
+            if gone {
+                out.push(format!(
+                    "{line} is gone though Holon's change was not in the file: {answered:?}"
+                ));
+            }
+            if !held.contains(&d.line) {
+                out.push(format!("{line} is not back in a file"));
+            }
+        }
         // A later save deleted an ancestor that holds d now; the ancestor's
         // put-back takes d along.
         let ancestor_put_back = deleted[i + 1..].iter().any(|later| {
@@ -4783,6 +5375,8 @@ const DELETED_CHANGED: &str = "deleted_block_changed_in_holon";
 struct Conditions {
     named: Mutex<Vec<(&'static str, EntityUri)>>,
     overrules: Mutex<Vec<Overrule>>,
+    /// The files whose refusal stands, as [`canonical`].
+    refused: Mutex<HashSet<PathBuf>>,
     /// Every notice of the session, in order, also the ones no judge reads.
     heard: Mutex<Vec<Heard>>,
     world: World,
@@ -4952,9 +5546,11 @@ impl WritebackDisclosure for Conditions {
             &[],
             &format!("{format:?} {reason:?}"),
         );
+        self.refused.lock().unwrap().insert(canonical(path));
     }
     fn ingest_recovered(&self, path: &Path) {
         self.hear("ingest_recovered", &[path], &[], "");
+        self.refused.lock().unwrap().remove(&canonical(path));
     }
     fn vault_file_emptied(&self, path: &Path, seen: &str) {
         self.hear("vault_file_emptied", &[path], &[], seen);
@@ -5164,6 +5760,19 @@ fn must_hold(
         && !adopted(d)
 }
 
+/// Whether the deletion `d` ends the demand to keep its line: it
+/// [`must_hold`], or the line is gone and Holon did not change it after the
+/// save.
+fn ends_the_demand(
+    d: &Deletion,
+    blocks: &[Block],
+    adopted: impl Fn(&Deletion) -> bool,
+    touched: &HashMap<EntityUri, u64>,
+) -> bool {
+    must_hold(d, blocks, adopted, touched)
+        || (!blocks.iter().any(|b| b.id == d.line) && !changed_after_the_save(d, blocks, touched))
+}
+
 /// Whether Holon changed the deleted line, or a block the store now holds
 /// below it, after the user's save.
 fn changed_after_the_save(
@@ -5178,16 +5787,17 @@ fn changed_after_the_save(
 
 /// A line the user moved between files stays in the store and in a file,
 /// unless Holon deleted it or the user [`released`] it, or the store lost it
-/// and it is [`kept_in_a_copy`] (USERMOVE-COPY-1796, #2102). `moved` holds
-/// each move with the number of deletions before it.
+/// and it is [`kept_in_a_copy`]. `moved` holds
+/// each move with the number of deletions before it. Apart the lines
+/// [`Vault::kept_beside_a_notice`], which [`wrong_after_a_restart`] judges.
 fn user_moves_lost(
     vault: &Vault,
     moved: &[(EntityUri, usize)],
     deleted: &[Deletion],
-    must_hold: impl Fn(&Deletion) -> bool,
     gone: &HashSet<EntityUri>,
     touched: &HashMap<EntityUri, u64>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Pasted>) {
+    let blocks = vault.store.blocks();
     let held = vault.held_in_files();
     let pasted_into = vault.store.pasted_into.lock().unwrap().clone();
     let overrules = vault.conditions.overrules.lock().unwrap().clone();
@@ -5200,15 +5810,190 @@ fn user_moves_lost(
         }
         kept
     };
-    moved
+    let (kept, lost): (Vec<Pasted>, Vec<Pasted>) = moved
         .iter()
         .map(|(line, _)| line)
         .filter(|line| !gone.contains(*line))
-        .filter(|line| !released(line, moved, deleted, &must_hold))
+        .filter(|line| !released(line, moved, deleted, |d| vault.frees(d, &blocks, touched)))
         .filter(|line| vault.store.world.block(line).is_some() || !in_a_copy(line))
         .filter(|line| vault.store.world.block(line).is_none() || !held.contains(*line))
-        .map(|line| format!("{USER_MOVE_LOST}: {}", line.id()))
+        .map(|line| {
+            let (to, text) = pasted_into[line].clone();
+            let line = line.clone();
+            Pasted { line, to, text }
+        })
+        .partition(|p| vault.store.world.block(&p.line).is_none() && vault.kept_beside_a_notice(p));
+    let lost = lost
+        .iter()
+        .map(|p| format!("{USER_MOVE_LOST}: {}", p.line.id()))
+        .collect();
+    (lost, kept)
+}
+
+/// A line the user cut from its file and pasted into the file `to` as `text`.
+#[derive(Debug, Clone)]
+struct Pasted {
+    line: EntityUri,
+    to: PathBuf,
+    text: String,
+}
+
+const ONLY_AN_OLD_TEXT: &str = "deleted where it stood, beside an old text of another file";
+const KEPT_BESIDE_A_NOTICE: &str = "a user move kept only in a file or a copy that a notice names";
+
+const REFUSED_AS_SAVED: &str = "a refused file differs from the store, as the user saved it";
+const TWO_ROWS: &str = "two rows";
+const CREATE_OF_HELD: &str = "a create of a line that the store holds";
+const CREATE_OF_PASTED: &str = "a create of a pasted line that the store holds";
+const NOT_LANDED: &str = "an order that nobody made, in a write that did not land";
+const DELETED_AGAIN: &str = "the user deleted a line again that Holon had put back";
+const DELETED_WHERE_PASTED: &str = "the user deleted a line where the user pasted it";
+const STANDS_WHERE_PASTED: &str = "a deleted line stands where the user pasted it before";
+const PUT_BY_THE_USER: &str = "a user save put a block that Holon moved below another parent";
+const DELETED_BY_NO_SAVE: &str = "an ingest deleted a line that no user save took out";
+
+/// The lines that an ingest deleted, and that are not in the store at rest,
+/// though neither Holon nor a save of the user took them out.
+fn deleted_by_no_save(
+    by_ingest: &HashSet<EntityUri>,
+    at_rest: &[Block],
+    deleted: &[Deletion],
+    user_moved: &[(EntityUri, usize)],
+    gone: &HashSet<EntityUri>,
+) -> Vec<String> {
+    let mut lost: Vec<&EntityUri> = by_ingest
+        .iter()
+        .filter(|id| at_rest.iter().all(|b| b.id != **id) && !gone.contains(*id))
+        .filter(|id| {
+            deleted
+                .iter()
+                .all(|d| d.line != **id && !d.below.contains(*id))
+        })
+        .filter(|id| user_moved.iter().all(|(line, _)| line != *id))
+        .collect();
+    lost.sort();
+    lost.iter()
+        .map(|id| format!("{DELETED_BY_NO_SAVE}: {}", id.id()))
         .collect()
+}
+
+/// `text` with only the first statement of each line that it states twice.
+fn stated_once(text: &str) -> String {
+    let start = text.find("\n*").map_or(text.len(), |at| at + 1);
+    let (mut once, mut rest) = (text[..start].to_string(), &text[start..]);
+    let mut seen = HashSet::new();
+    while !rest.is_empty() {
+        let end = rest.find("\n*").map_or(rest.len(), |at| at + 1);
+        let id = rest[..end].lines().find(|line| line.starts_with(":ID: "));
+        if id.is_none_or(|id| seen.insert(id)) {
+            once += &rest[..end];
+        }
+        rest = &rest[end..];
+    }
+    once
+}
+
+/// What is wrong after the user corrected the `refused` files in the running
+/// session `vault`: each of them states each line once.
+async fn wrong_after_a_correction(
+    vault: &Vault,
+    refused: &HashSet<PathBuf>,
+    gone: &HashSet<String>,
+) -> Vec<String> {
+    let mut stated = HashSet::new();
+    for path in refused {
+        let lines = ids_in(&stated_once(&std::fs::read_to_string(path).unwrap()));
+        // A correction pastes the lines that the store does not hold.
+        let pasted = lines
+            .iter()
+            .filter(|line| vault.store.world.block(line).is_none());
+        vault.store.pasted.lock().unwrap().extend(pasted.cloned());
+        vault.save_on_disk(path, stated_once, None).await;
+        stated.extend(lines);
+    }
+    vault.settle().await;
+    vault.rest_after_scans().await;
+    vault.settle().await;
+    corrected_wrong(vault, refused, &stated, gone)
+}
+
+/// The `corrected` files whose refusal stands or that differ from the store,
+/// and the lines they `stated` that are in no file and not in the store, unless
+/// Holon deleted them, which `gone` names.
+fn corrected_wrong(
+    vault: &Vault,
+    corrected: &HashSet<PathBuf>,
+    stated: &HashSet<EntityUri>,
+    gone: &HashSet<String>,
+) -> Vec<String> {
+    let standing = vault.conditions.refused.lock().unwrap();
+    let mut wrong: Vec<String> = corrected
+        .intersection(&standing)
+        .map(|path| format!("{} is refused after its correction", path.display()))
+        .collect();
+    drop(standing);
+    wrong.extend(differing(vault, corrected));
+    let (files, copies) = files_in(vault.root.path());
+    let somewhere = |line: &EntityUri| {
+        vault.store.world.block(line).is_some() || any_states(files.values().chain(&copies), line)
+    };
+    let lost = stated
+        .iter()
+        .filter(|line| !somewhere(line) && !gone.contains(&line.to_string()));
+    wrong.extend(lost.map(|line| {
+        let line = line.id();
+        format!("{line} of a corrected file is in no file and not in the store")
+    }));
+    wrong
+}
+
+/// How the `files` differ from the store, but for a
+/// [`Vault::refused_as_saved`].
+fn differing(vault: &Vault, files: &HashSet<PathBuf>) -> Vec<String> {
+    let (wrong, stale, _) = vault.wrong_files(&HashSet::new());
+    let names: Vec<String> = files
+        .iter()
+        .map(|path| format!("{} holds ", path.file_name().unwrap().to_string_lossy()))
+        .collect();
+    let of_files = |red: &String| names.iter().any(|name| red.starts_with(name));
+    wrong.into_iter().chain(stale).filter(of_files).collect()
+}
+
+/// What a new session on `left`, a copy of the vault at `root`, does wrong: a
+/// line of `kept` is neither in the store and a file nor
+/// [`Vault::kept_beside_a_notice`], or a file of `refused` differs without a
+/// standing refusal, or after the user corrected it.
+async fn wrong_after_a_restart(
+    left: StopCopy,
+    root: &Path,
+    errors: &Errors,
+    kept: &[Pasted],
+    refused: &HashSet<PathBuf>,
+    gone: &HashSet<String>,
+) -> Vec<String> {
+    let again = start_from(errors, left).await;
+    let (from, to) = (canonical(root), canonical(again.root.path()));
+    let there = |path: &Path| to.join(path.strip_prefix(&from).unwrap());
+    again.rest().await;
+    let held = again.held_in_files();
+    let mut wrong: Vec<String> = kept
+        .iter()
+        .filter(|p| again.store.world.block(&p.line).is_none() || !held.contains(&p.line))
+        .filter(|p| {
+            let to = there(&p.to);
+            !again.kept_beside_a_notice(&Pasted { to, ..(*p).clone() })
+        })
+        .map(|p| format!("{USER_MOVE_LOST} after a restart: {}", p.line.id()))
+        .collect();
+    let refused: HashSet<PathBuf> = refused.iter().map(|path| there(path)).collect();
+    let red = |red: String| format!("after a restart: {red}");
+    wrong.extend(differing(&again, &refused).into_iter().map(red));
+    if !refused.is_empty() {
+        let corrected = wrong_after_a_correction(&again, &refused, gone).await;
+        wrong.extend(corrected.into_iter().map(red));
+    }
+    stop(&again).await;
+    wrong
 }
 
 const KEPT_IN_A_COPY: &str = "a user move kept only in a conflict copy";
@@ -5235,25 +6020,23 @@ fn kept_in_a_copy(
     })
 }
 
-/// Whether the user's last act on `line`, which they moved between files, is
-/// a deletion that took it out of the last file that held it and that
-/// [`must_hold`].
+/// Whether the user's last act on `line` is a deletion that `frees` it.
 fn released(
     line: &EntityUri,
     moved: &[(EntityUri, usize)],
     deleted: &[Deletion],
-    must_hold: impl Fn(&Deletion) -> bool,
+    frees: impl Fn(&Deletion) -> bool,
 ) -> bool {
-    let (_, since) = moved
+    let since = moved
         .iter()
         .rev()
         .find(|(m, _)| m == line)
-        .expect("RIG: the user moved the line");
-    deleted[*since..]
+        .map_or(0, |(_, since)| *since);
+    deleted[since..]
         .iter()
         .rev()
         .find(|d| d.line == *line)
-        .is_some_and(|d| !d.held_elsewhere && must_hold(d))
+        .is_some_and(frees)
 }
 
 const USER_MOVE_LOST: &str = "a line the user moved between files is lost";
@@ -5302,12 +6085,14 @@ fn changed_after_a_refused_save_lost(
 }
 
 /// After the user deleted a copy, the block stays below its store parent in
-/// the file of its page, unless Holon deleted it, and the copy is no longer
-/// reported.
+/// the file of its page, unless Holon deleted it or the user [`released`] it,
+/// and the copy is no longer reported.
 fn copies_kept_wrong(
     vault: &Vault,
+    moved: &[(EntityUri, usize)],
     deleted: &[Deletion],
     gone: &HashSet<EntityUri>,
+    touched: &HashMap<EntityUri, u64>,
 ) -> Vec<String> {
     let blocks = vault.store.blocks();
     let files: HashMap<EntityUri, String> = vault
@@ -5330,7 +6115,8 @@ fn copies_kept_wrong(
             ));
         }
         let Some(block) = blocks.iter().find(|b| b.id == d.line) else {
-            if !gone.contains(&d.line) {
+            let frees = |d: &Deletion| vault.frees(d, &blocks, touched);
+            if !gone.contains(&d.line) && !released(&d.line, moved, deleted, frees) {
                 wrong.push(format!(
                     "the deletion of a copy took {} from the store",
                     d.line.id()
@@ -5376,6 +6162,21 @@ fn after_disk_deletion(moved: &mut HashMap<EntityUri, Moved>, line: &EntityUri) 
     moved.remove(line);
 }
 
+/// The user replaced `text` with `left`: record where `left` puts each block
+/// that `text` showed where Holon's move of it, or the user after that, had put
+/// it. A line taken out above a block gives the block another parent.
+fn put_by_the_user(moved: &mut HashMap<EntityUri, Moved>, text: &str, left: &str) {
+    for (block, m) in moved {
+        let shown = parent_in(text, block);
+        if shown.is_none() || (shown.as_ref() != Some(&m.to) && shown != m.user_put) {
+            continue;
+        }
+        if let Some(put) = parent_in(left, block) {
+            m.user_put = (put != m.to).then_some(put);
+        }
+    }
+}
+
 /// The moves of Holon whose block the store does not hold below the parent
 /// Holon put it under: back below the parent it left, and gone or elsewhere.
 /// The Holon moves the store does not hold: undone, put elsewhere, and apart
@@ -5396,6 +6197,11 @@ fn lost_moves(
     for (block, m) in moved {
         let now = blocks.iter().find(|b| b.id == *block).map(|b| &b.parent_id);
         if now == Some(&m.to) {
+            continue;
+        }
+        if now.is_some() && now == m.user_put.as_ref() {
+            drew(PUT_BY_THE_USER);
+            eprintln!("RIG: {PUT_BY_THE_USER}: {} {m:?}", block.id());
             continue;
         }
         let overrule = overruled(block, m, now);
@@ -5551,8 +6357,8 @@ fn planted_report(error: &str) -> bool {
     error.contains(UNREADABLE) && !error.contains(GIVING_UP)
 }
 
-/// The `error` logged at `died` is the stream death of #1937
-/// (STREAMDEATH1796-COUNT): the feed has a block that the store does not have,
+/// The `error` logged at `died` is the stream death of #1937:
+/// the feed has a block that the store does not have,
 /// the stream restarts, and the store deleted the block before the death.
 fn death_of_1937(error: &str, died: Option<&Instant>, gone_at: &HashMap<String, Instant>) -> bool {
     error
@@ -5667,7 +6473,7 @@ impl Errors {
     }
 
     /// The `n`th error is the only DUPLICATE disclosure of a slug refusal
-    /// whose file is cleared at rest (ORACLE1796).
+    /// whose file is cleared at rest.
     fn a_lifted_slug_refusal(&self, n: usize) -> bool {
         let quarantines = self.2.lock().unwrap();
         quarantines.lifted.contains(&n)
@@ -5928,7 +6734,7 @@ fn a_deleted_copy_of_a_moved_line() -> Vec<Step> {
 }
 
 /// Holon's lines and a deletion end in a conflict copy of Notes.org beside
-/// it (FOUNDG1796): the copy is no file of the page.
+/// it: the copy is no file of the page.
 fn a_conflict_copy_beside_a_file() -> Vec<Step> {
     vec![
         Step::Holon {
@@ -5980,7 +6786,7 @@ fn a_conflict_copy_beside_a_file() -> Vec<Step> {
 }
 
 /// Holon moves d below a, and the user deletes d before the move is in
-/// Notes.org: d goes back below a with its condition (ORACLED1796). `waits`
+/// Notes.org: d goes back below a with its condition. `waits`
 /// saves the deletion after the move is in the file, where d is the third
 /// line without a line below it, and `unrelated` moves another line instead:
 /// then the deletion stands.
@@ -6004,7 +6810,7 @@ fn a_deleted_line_holon_moved(waits: bool, unrelated: Option<usize>) -> Vec<Step
 }
 
 /// Holon moves f below a, and the user deletes a before the move is in the
-/// file: a goes back with f below it (REFINE1796).
+/// file: a goes back with f below it.
 fn a_deleted_line_holon_moved_a_line_below() -> Vec<Step> {
     vec![
         Step::Holon {
@@ -6025,7 +6831,7 @@ fn a_deleted_line_holon_moved_a_line_below() -> Vec<Step> {
 }
 
 /// The user deletes a, then f, and Holon moves a below f before the save of
-/// f is ingested: f goes back with a below it (FOUNDF1796).
+/// f is ingested: f goes back with a below it.
 fn a_line_holon_moved_below_a_deleted_line() -> Vec<Step> {
     let disk = |line| Step::Disk { line, waits: false };
     vec![
@@ -6098,7 +6904,7 @@ fn a_user_move_after_a_holon_move(paste_first: bool) -> Vec<Step> {
 }
 
 /// Holon makes pages lines while their files are still on disk: a re-read of
-/// such a file makes no page again (E3RED1796).
+/// such a file makes no page again.
 fn a_stale_file_of_a_page_holon_made_a_line() -> Vec<Step> {
     use Edit::*;
     let holon = |before, edits, split, fault| Step::Holon {
@@ -6277,8 +7083,8 @@ fn a_page_deleted_in_another_file_after_holon_moves() -> Vec<Step> {
 /// The user deletes lines of Notes while Holon moves a line of Other below a
 /// line of Notes, and then that line's parent becomes a page: Notes keeps the
 /// moved subtree while its page has another file. The user's next edit of
-/// Notes is applied, and no file declares a block whose page has another file
-/// (WAIT1796). `late` puts the last deletion after the page toggle. Without
+/// Notes is applied, and no file declares a block whose page has another file.
+/// `late` puts the last deletion after the page toggle. Without
 /// `moves`, Holon does not move the deleted line or a line above it after the
 /// last deletion, so a deleted line the store keeps came back.
 fn an_edit_of_a_file_a_moved_subtree_left(late: bool, moves: bool) -> Vec<Step> {
@@ -6732,82 +7538,876 @@ fn only_a_delete_from_a_walk_before_the_move_is_the_2050_window() {
     });
 }
 
-/// Only the user's last act on a moved line releases it, and only a deletion
-/// that must hold, of no copy, with no other file stating the line: a deletion
-/// of another line, of a copy, beside the pasted line, before a later move, or
-/// that Holon overrules keeps the demand.
+/// Only the user's last act on a line releases it, and only a deletion of no
+/// copy, with no other file stating the line. A line the store still holds
+/// needs a deletion that must hold; a line that is gone needs that Holon did
+/// not change it after the save.
 #[test]
-fn only_the_users_last_deletion_releases_a_moved_line() {
-    // (deletes, of e, copy, another file states the line, overrule: 0 none,
-    // 1 the page is a line, 2 the file did not show Holon's change)
-    type Act = (bool, bool, bool, bool, u8);
-    const MOVE_E: Act = (false, true, false, false, 0);
-    const DELETE_E: Act = (true, true, false, false, 0);
-    let fixed: [Vec<Act>; 9] = [
-        // The user deleted another line.
-        vec![(true, false, false, false, 0)],
-        // The user deleted a copy.
-        vec![(true, true, true, false, 0)],
-        // The pasted line stands in another file.
-        vec![(true, true, false, true, 0)],
-        // The user moved the line again after the deletion.
-        vec![DELETE_E, MOVE_E],
-        // Holon overrules the deletion: the page is a line.
-        vec![(true, true, false, false, 1)],
-        // Holon overrules the deletion: the file did not show its change.
-        vec![(true, true, false, false, 2)],
-        // The last deletion is of a copy.
-        vec![DELETE_E, (true, true, true, false, 0)],
-        // The hit after a second move.
-        vec![DELETE_E, MOVE_E, DELETE_E],
-        // The hit.
-        vec![DELETE_E],
-    ];
-    let check = |acts: Vec<Act>| {
-        let e = EntityUri::block("e");
-        let mut moved = vec![(e.clone(), 0)];
-        let mut deleted = Vec::new();
-        let mut expected = false;
-        for &(deletes, of_e, copy, elsewhere, overrule) in &acts {
-            let line = if of_e { "e" } else { "d" };
-            if !deletes {
-                moved.push((EntityUri::block(line), deleted.len()));
-                expected &= !of_e;
-                continue;
-            }
-            if of_e {
-                expected = !copy && !elsewhere && overrule == 0;
-            }
-            deleted.push(Deletion {
-                copy,
-                held_elsewhere: elsewhere,
-                stale: (overrule == 1).then(|| page("Notes")),
-                unsaved: if overrule == 2 {
-                    Unsaved::OfTheLine
-                } else {
-                    Unsaved::No
-                },
-                ..a_plain_deletion(line, PathBuf::from("Notes.org"), "")
-            });
-        }
-        let holds = |d: &Deletion| must_hold(d, &[], |_| false, &HashMap::new());
-        prop_assert_eq!(
-            released(&e, &moved, &deleted, holds),
-            expected,
-            "acts {:?}",
-            acts
-        );
-        Ok(())
-    };
-    for (n, acts) in fixed.into_iter().enumerate() {
-        check(acts.clone()).unwrap_or_else(|e| panic!("fixed input {n} {acts:?}: {e}"));
+fn only_the_users_last_deletion_releases_a_line() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum HolonsPart {
+        Nothing,
+        PageIsALine,
+        ChangeNotShown,
+        ChangedAfterTheSave,
     }
-    proptest!(|(acts in prop::collection::vec(
-        (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), 0u8..3),
-        0..6,
-    ))| {
-        check(acts)?;
+    #[derive(Debug, Clone, Copy)]
+    enum Act {
+        Paste,
+        Delete {
+            of_x: bool,
+            copy: bool,
+            elsewhere: bool,
+            part: HolonsPart,
+        },
+    }
+    use HolonsPart::*;
+    let delete = |copy, elsewhere, part| Act::Delete {
+        of_x: true,
+        copy,
+        elsewhere,
+        part,
+    };
+    let (copy, last) = (delete(true, true, Nothing), delete(false, false, Nothing));
+    let other = Act::Delete {
+        of_x: false,
+        copy: false,
+        elsewhere: false,
+        part: Nothing,
+    };
+    // The acts, and whether they release x: while the store holds it, and gone.
+    let fixed = [
+        (vec![], [false, false]),
+        (vec![other], [false, false]),
+        (vec![copy], [false, false]),
+        (vec![delete(true, false, Nothing)], [false, false]),
+        (vec![last], [true, true]),
+        (vec![copy, last], [true, true]),
+        (vec![copy, last, other], [true, true]),
+        (vec![last, copy], [false, false]),
+        (vec![copy, last, Act::Paste], [false, false]),
+        (vec![copy, last, Act::Paste, last], [true, true]),
+        (vec![copy, delete(false, true, Nothing)], [false, false]),
+        (vec![copy, delete(false, false, PageIsALine)], [false, true]),
+        (
+            vec![copy, delete(false, false, ChangeNotShown)],
+            [false, true],
+        ),
+        (
+            vec![copy, delete(false, false, ChangedAfterTheSave)],
+            [false, false],
+        ),
+    ];
+    let act = prop_oneof![
+        Just(Act::Paste),
+        (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            prop::sample::select(vec![
+                Nothing,
+                PageIsALine,
+                ChangeNotShown,
+                ChangedAfterTheSave
+            ])
+        )
+            .prop_map(|(of_x, copy, elsewhere, part)| Act::Delete {
+                of_x,
+                copy,
+                elsewhere,
+                part
+            }),
+    ];
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        let x = EntityUri::block("x");
+        let touched = HashMap::from([(x.clone(), 1)]);
+        let mut in_store = vault.store.blocks();
+        let gone = in_store.clone();
+        in_store[0].id = x.clone();
+        let check = |acts: &[Act], expected: Option<[bool; 2]>| {
+            let (mut moved, mut deleted) = (Vec::new(), Vec::new());
+            let (mut by_acts, mut a_copy_deleted) = ([false, false], false);
+            for act in acts {
+                let Act::Delete {
+                    of_x,
+                    copy,
+                    elsewhere,
+                    part,
+                } = *act
+                else {
+                    moved.push((x.clone(), deleted.len()));
+                    by_acts = [false, false];
+                    continue;
+                };
+                if of_x {
+                    let last_place = !copy && !elsewhere;
+                    by_acts = [
+                        last_place && part == Nothing,
+                        last_place && part != ChangedAfterTheSave,
+                    ];
+                    a_copy_deleted |= copy;
+                }
+                deleted.push(Deletion {
+                    copy,
+                    held_elsewhere: elsewhere,
+                    stale: (part == PageIsALine).then(|| page("Notes")),
+                    unsaved: if part == ChangeNotShown {
+                        Unsaved::OfTheLine
+                    } else {
+                        Unsaved::No
+                    },
+                    after: u64::from(part != ChangedAfterTheSave),
+                    ..a_plain_deletion(if of_x { "x" } else { "d" }, "Notes.org".into(), "")
+                });
+            }
+            let expected = expected.unwrap_or(by_acts);
+            let released = [&in_store, &gone].map(|blocks| {
+                let frees = |d: &Deletion| vault.frees(d, blocks, &touched);
+                released(&x, &moved, &deleted, frees)
+            });
+            prop_assert_eq!(released, expected, "acts {:?}", acts);
+            let wrong = copies_kept_wrong(&vault, &moved, &deleted, &HashSet::new(), &touched);
+            prop_assert_eq!(
+                wrong.contains(&"the deletion of a copy took x from the store".to_string()),
+                a_copy_deleted && !expected[1],
+                "acts {:?}: {:?}",
+                acts,
+                wrong
+            );
+            Ok(())
+        };
+        for (acts, expected) in &fixed {
+            check(acts, Some(*expected)).unwrap_or_else(|e| panic!("fixed input {acts:?}: {e}"));
+        }
+        proptest!(|(acts in prop::collection::vec(act, 0..6))| {
+            check(&acts, None)?;
+        });
     });
+}
+
+/// Holon moves e from Other.org to Notes.org, and the user deletes it in `file`
+/// while Holon has written Notes.org and not yet Other.org. The session is
+/// stopped at rest.
+async fn deleted_beside_an_old_text(errors: &Errors, file: &str) -> (Vault, Deletion) {
+    use holon_filesystem::crash_injection;
+    let vault = Vault::boot(errors).await;
+    let e = EntityUri::block("e");
+    let states =
+        |name: &str| ids_in(&std::fs::read_to_string(vault.at(name)).unwrap()).contains(&e);
+    crash_injection::hold_next_render(vault.at("Other.org"));
+    // Holon writes the file of the first change first.
+    holon_changes(&vault, &EntityUri::block("a"), "a in holon");
+    holon_moves(&vault, "e", &page("Notes"), 0);
+    vault.store.deliver();
+    let began = Instant::now();
+    while !(crash_injection::render_held() && states("Notes.org"))
+        && began.elapsed() < Duration::from_secs(5)
+    {
+        vault.tick().await;
+    }
+    assert!(
+        crash_injection::render_held() && states("Notes.org") && states("Other.org"),
+        "RIG: Notes.org was not written before Other.org, no verdict: held {}, e in Notes {}, in Other {}",
+        crash_injection::render_held(),
+        states("Notes.org"),
+        states("Other.org")
+    );
+    let d = vault
+        .delete_picked(Pick::Id(&e), Some(&vault.at(file)))
+        .await
+        .expect("e is a leaf of the file");
+    crash_injection::release_render();
+    vault.settle().await;
+    vault.rest().await;
+    stop(&vault).await;
+    (vault, d)
+}
+
+/// What [`user_moves_lost`] says of `line`, which the user pasted into `to` as
+/// `text` before `deleted`: the red, and whether a notice keeps the line.
+fn judged_after_a_paste(
+    vault: &Vault,
+    line: &EntityUri,
+    to: &Path,
+    text: &str,
+    deleted: &[Deletion],
+    touched: &HashMap<EntityUri, u64>,
+) -> (bool, Vec<Pasted>) {
+    let paste = (canonical(to), text.to_string());
+    let mut pasted_into = vault.store.pasted_into.lock().unwrap();
+    pasted_into.insert(line.clone(), paste);
+    drop(pasted_into);
+    let moved = [(line.clone(), 0)];
+    let (lost, kept) = user_moves_lost(vault, &moved, deleted, &HashSet::new(), touched);
+    (!lost.is_empty(), kept)
+}
+
+fn heading_text(line: &str) -> String {
+    format!("* {line}\n:PROPERTIES:\n:ID: {line}\n:END:\n")
+}
+
+/// A line the user deleted beside another file that still stated it is free
+/// only when that file showed an old text. Every subset of the near misses
+/// runs on one real order, so there is nothing to draw.
+#[test]
+fn a_line_deleted_beside_an_old_text_is_free_only_by_the_save_that_took_it_out() {
+    const MISSES: [&str; 7] = [
+        "the deletion was in the old file",
+        "no ingest took the line out",
+        "the store lost it before the save",
+        "the ingest of another file took it out",
+        "the old file shows it at rest",
+        "the store holds it again",
+        "Holon changed it after the save",
+    ];
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, mut d) = deleted_beside_an_old_text(&errors, "Notes.org").await;
+        assert!(
+            d.held_elsewhere && !d.copy,
+            "RIG: Other.org is no old text: {d:?}"
+        );
+        let e = d.line.clone();
+        let home = d.home.clone();
+        let deleted = vault.store.deleted_at.lock().unwrap()[&e];
+        let saved = save_of(&vault.fs.texts.lock().unwrap()[&canonical(&d.path)], &d).started;
+        let reads = vault.store.reads.lock().unwrap().clone();
+        let blocks = vault.store.blocks();
+        let other = vault.at("Other.org");
+        let text = std::fs::read_to_string(&other).unwrap();
+        for subset in 0..1u32 << MISSES.len() {
+            let misses = [0, 1, 2, 3, 4, 5, 6].map(|n| subset & (1 << n) != 0);
+            let [in_old, never, before, by_other, shown, in_store, changed] = misses;
+            d.home = home.clone().filter(|_| !in_old);
+            let at = if before {
+                saved - Duration::from_micros(1)
+            } else {
+                deleted
+            };
+            let mut deleted_at = vault.store.deleted_at.lock().unwrap();
+            deleted_at.remove(&e);
+            if !never {
+                deleted_at.insert(e.clone(), at);
+            }
+            drop(deleted_at);
+            let mut seen = reads.clone();
+            if by_other {
+                seen.retain(|(read, _)| *read <= at);
+                seen.push((at, page("Other")));
+            }
+            *vault.store.reads.lock().unwrap() = seen;
+            let shows = if shown {
+                heading_text("e")
+            } else {
+                String::new()
+            };
+            std::fs::write(&other, format!("{text}\n{shows}")).unwrap();
+            let mut store = blocks.clone();
+            if in_store {
+                store.push(Block::new_text(e.clone(), page("Notes"), "e"));
+            }
+            *vault.store.world.store.lock().unwrap() = store;
+            let touched = HashMap::from([(e.clone(), d.after + u64::from(changed))]);
+            let deletions = std::slice::from_ref(&d);
+            let (lost, kept) =
+                judged_after_a_paste(&vault, &e, &other, &heading_text("e"), deletions, &touched);
+            let case: Vec<&str> = (0..7).filter(|n| misses[*n]).map(|n| MISSES[n]).collect();
+            assert_eq!(lost, subset != 0 && !(shown && in_store), "{case:?}");
+            assert!(kept.is_empty(), "{case:?}: {kept:?}");
+        }
+    });
+}
+
+/// Fixed case, not a PBT: the one order of
+/// [`a_line_deleted_beside_an_old_text_is_free_only_by_the_save_that_took_it_out`]
+/// with the deletion in the old file, whose record must not say that the store
+/// held the line there.
+#[test]
+fn a_deletion_in_the_old_file_frees_nothing() {
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, d) = deleted_beside_an_old_text(&errors, "Other.org").await;
+        assert_eq!((&d.home, d.held_elsewhere), (&None, true));
+        let blocks = vault.store.blocks();
+        assert!(!vault.frees(&d, &blocks, &HashMap::new()));
+        vault
+            .store
+            .world
+            .store
+            .lock()
+            .unwrap()
+            .retain(|b| b.id != d.line);
+        std::fs::write(vault.at("Notes.org"), "#+ID: notes-page\n").unwrap();
+        let (lost, _) = judged_after_a_paste(
+            &vault,
+            &d.line,
+            &d.path,
+            &heading_text("e"),
+            std::slice::from_ref(&d),
+            &HashMap::new(),
+        );
+        assert!(lost);
+    });
+}
+
+/// A paste that the store did not take in is kept only when it stands in the
+/// file or the conflict copy that a standing notice names. Each place runs
+/// with each notice, so there is nothing to draw.
+#[test]
+fn a_paste_outside_the_store_is_kept_only_where_a_standing_notice_names_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stands {
+        InTheFile,
+        InTheCopy,
+        InAnotherFile,
+        WithAnotherText,
+        BelowMoreStars,
+        Nowhere,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Notice {
+        None,
+        Refused,
+        RefusedThenRecovered,
+        AnotherRefused,
+        NoPageAnyMore,
+        NoPageThenAPage,
+        OfALine,
+        OfAnotherFile,
+        WithACopyOfAnotherFile,
+        TheFileWon,
+    }
+    use Notice::*;
+    use Stands::*;
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, a_org) = a_stale_page_file(&errors).await;
+        stop(&vault).await;
+        let (a, b, d) = (
+            EntityUri::block("a"),
+            EntityUri::block("b"),
+            EntityUri::block("d"),
+        );
+        let (notes, other) = (vault.at("Notes.org"), vault.at("Other.org"));
+        let mut world = vault.store.blocks();
+        world.retain(|block| block.id != d);
+        let mut a_page = world.clone();
+        a_page
+            .iter_mut()
+            .find(|block| block.id == a)
+            .unwrap()
+            .set_page(true);
+        let notes_text = without_line(&std::fs::read_to_string(&notes).unwrap(), "d");
+        std::fs::write(&notes, notes_text).unwrap();
+        let other_text = std::fs::read_to_string(&other).unwrap();
+        let copy = holon_core::conflict_copy::path_for(&a_org, 1_766_000_000_000, 0);
+        let other_copy = holon_core::conflict_copy::path_for(&other, 1_766_000_000_000, 0);
+        let pasted = heading_text("d");
+        for stands in [
+            InTheFile,
+            InTheCopy,
+            InAnotherFile,
+            WithAnotherText,
+            BelowMoreStars,
+            Nowhere,
+        ] {
+            let with = |text: &str, place| match stands {
+                _ if stands == place => format!("{text}\n{pasted}"),
+                WithAnotherText if place != InAnotherFile => {
+                    format!(
+                        "{text}\n{}",
+                        heading_text("d").replacen("* d", "* d, changed", 1)
+                    )
+                }
+                BelowMoreStars if place != InAnotherFile => format!("{text}\n*{pasted}"),
+                _ => text.to_string(),
+            };
+            std::fs::write(&a_org, with("#+ID: a\n", InTheFile)).unwrap();
+            std::fs::write(&copy, with("#+ID: a\n", InTheCopy)).unwrap();
+            std::fs::write(&other_copy, format!("#+ID: a\n{pasted}")).unwrap();
+            std::fs::write(&other, with(&other_text, InAnotherFile)).unwrap();
+            for notice in [
+                None,
+                Refused,
+                RefusedThenRecovered,
+                AnotherRefused,
+                NoPageAnyMore,
+                NoPageThenAPage,
+                OfALine,
+                OfAnotherFile,
+                WithACopyOfAnotherFile,
+                TheFileWon,
+            ] {
+                let conditions = &vault.conditions;
+                conditions.refused.lock().unwrap().clear();
+                conditions.overrules.lock().unwrap().clear();
+                *vault.store.world.store.lock().unwrap() = world.clone();
+                let overruled = |id: &EntityUri, file: &Path, copy: &Path| {
+                    let change = holon_conditions::HolonChange::Moved;
+                    conditions.file_edit_overruled(id, file, "", change, copy)
+                };
+                match notice {
+                    None => {}
+                    Refused => conditions.ingest_refused(&a_org, "org", ""),
+                    RefusedThenRecovered => {
+                        conditions.ingest_refused(&a_org, "org", "");
+                        conditions.ingest_recovered(&a_org);
+                    }
+                    AnotherRefused => conditions.ingest_refused(&other, "org", ""),
+                    NoPageAnyMore => overruled(&a, &a_org, &copy),
+                    NoPageThenAPage => {
+                        overruled(&a, &a_org, &copy);
+                        *vault.store.world.store.lock().unwrap() = a_page.clone();
+                    }
+                    OfALine => overruled(&b, &a_org, &copy),
+                    OfAnotherFile => overruled(&a, &other, &copy),
+                    WithACopyOfAnotherFile => overruled(&a, &a_org, &other_copy),
+                    TheFileWon => conditions.holon_edit_overruled(&a, &a_org, "", &[], &copy),
+                }
+                let (lost, kept) =
+                    judged_after_a_paste(&vault, &d, &a_org, &pasted, &[], &HashMap::new());
+                let expected = matches!(
+                    (stands, notice),
+                    (InTheFile, Refused | NoPageAnyMore) | (InTheCopy, NoPageAnyMore)
+                );
+                assert_eq!(
+                    (lost, kept.len()),
+                    (!expected, usize::from(expected)),
+                    "{stands:?}, {notice:?}"
+                );
+            }
+        }
+    });
+}
+
+/// The paste of d into a file that Holon does not take in: Other.org, which
+/// states d twice then, or the file of the page a that Holon made a line. The
+/// stopped session, the paste, and the conflict copies.
+async fn a_paste_holon_does_not_take_in(errors: &Errors, twice: bool) -> (Vault, Pasted) {
+    let (vault, to) = if twice {
+        let vault = Vault::boot(errors).await;
+        let other = vault.at("Other.org");
+        (vault, other)
+    } else {
+        a_stale_page_file(errors).await
+    };
+    let d = EntityUri::block("d");
+    let text = heading_text("d");
+    let times = if twice { 2 } else { 1 };
+    let paste = |old: &str| format!("{}\n{}", old.trim_end_matches('\n'), text.repeat(times));
+    vault.save_on_disk(&to, paste, Option::None).await;
+    let cut = |old: &str| without_line(old, "d");
+    vault
+        .save_on_disk(&vault.at("Notes.org"), cut, Some(&d))
+        .await;
+    vault.settle().await;
+    vault.rest_after_scans().await;
+    vault.settle().await;
+    report(
+        &vault,
+        "the user moved d into a file Holon does not take in",
+    );
+    let (lost, mut kept) = judged_after_a_paste(&vault, &d, &to, &text, &[], &HashMap::new());
+    assert_eq!((lost, kept.len()), (false, 1), "twice {twice}");
+    stop(&vault).await;
+    (vault, kept.remove(0))
+}
+
+/// The judge after a restart, in both files that Holon does not take in: the
+/// paste is kept while it stands there with a notice of the new session, and
+/// lost without its text. Fixed cases, not a PBT: the list is complete.
+#[test]
+fn a_paste_beside_a_notice_is_judged_again_after_a_restart() {
+    for twice in [true, false] {
+        for without_text in [false, true] {
+            let (lost, notices) = on_a_fresh_rig_running(|errors| async move {
+                let (vault, pasted) = a_paste_holon_does_not_take_in(&errors, twice).await;
+                if without_text {
+                    let copies = files_in(vault.root.path()).1;
+                    for path in copies.iter().chain([&pasted.to]) {
+                        let text = std::fs::read_to_string(path).unwrap();
+                        std::fs::write(path, text.replace(&pasted.text, "")).unwrap();
+                    }
+                }
+                let notices = format!("{:?}", vault.conditions.heard.lock().unwrap());
+                let left = vault.store.stop_copy(vault.root.path(), "the paste");
+                let (root, none) = (vault.root.path(), HashSet::new());
+                let (kept, gone) = ([pasted], HashSet::new());
+                let lost = wrong_after_a_restart(left, root, &errors, &kept, &none, &gone).await;
+                (lost, notices)
+            });
+            let red = format!("{USER_MOVE_LOST} after a restart: d");
+            let expected = if without_text { vec![red] } else { vec![] };
+            assert_eq!(lost, expected, "twice {twice}: {notices}");
+        }
+    }
+}
+
+/// A line that an ingest deleted is red unless it is in the store at rest, or
+/// Holon deleted it, or the user deleted it, deleted a line above it or cut it.
+/// Every input of the choice, so not a PBT.
+#[test]
+fn a_line_an_ingest_deleted_without_a_user_save_is_red() {
+    let (line, above) = (EntityUri::block("new18"), EntityUri::block("e"));
+    let by_ingest = HashSet::from([line.clone()]);
+    for mask in 0..32usize {
+        let on = |bit: usize| mask & (1 << bit) != 0;
+        let at_rest = Block::new_text(line.clone(), above.clone(), "new18");
+        let at_rest: Vec<Block> = on(0).then_some(at_rest).into_iter().collect();
+        let gone: HashSet<EntityUri> = on(1).then(|| line.clone()).into_iter().collect();
+        let mut deleted = vec![a_plain_deletion("a", "Notes.org".into(), "")];
+        if on(2) {
+            deleted.push(a_plain_deletion("new18", "Notes.org".into(), ""));
+        }
+        if on(3) {
+            let mut d = a_plain_deletion("e", "Notes.org".into(), "");
+            d.below.insert(line.clone());
+            deleted.push(d);
+        }
+        let user_moved = vec![(if on(4) { &line } else { &above }.clone(), 0)];
+        let wrong = deleted_by_no_save(&by_ingest, &at_rest, &deleted, &user_moved, &gone);
+        let red = vec![format!("{DELETED_BY_NO_SAVE}: new18")];
+        assert_eq!(wrong, if mask == 0 { red } else { vec![] }, "{mask:05b}");
+    }
+}
+
+/// A file may differ from the store only while its own refusal stands with a
+/// notice that names it, and it holds the user's last save. Every subset of
+/// the near misses runs, so there is nothing to draw.
+#[test]
+fn a_file_differs_from_the_store_only_while_its_refusal_and_its_notice_stand() {
+    const MISSES: [&str; 5] = [
+        "no notice names it",
+        "a notice names another file",
+        "its refusal ended",
+        "Holon wrote it after the save",
+        "it does not hold the save",
+    ];
+    on_a_fresh_rig_running(|errors| async move {
+        let (vault, pasted) = a_paste_holon_does_not_take_in(&errors, true).await;
+        let (notes, other) = (canonical(&vault.at("Notes.org")), pasted.to);
+        let saved = std::fs::read_to_string(&other).unwrap();
+        let recorded = vault.store.files.refusals.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "RIG: the refusals {recorded:?}");
+        let now = Instant::now();
+        for subset in 0..1u32 << MISSES.len() {
+            let misses = [0, 1, 2, 3, 4].map(|n| subset & (1 << n) != 0);
+            let [silent, of_another, ended, written, cut_short] = misses;
+            let mut noticed = HashSet::new();
+            if !silent {
+                noticed.insert(other.clone());
+            }
+            if of_another {
+                noticed.insert(notes.clone());
+            }
+            *vault.conditions.refused.lock().unwrap() = noticed;
+            let mut refusals = recorded.clone();
+            if ended {
+                refusals.clear();
+            }
+            *vault.store.files.refusals.lock().unwrap() = refusals;
+            std::fs::write(&other, &saved).unwrap();
+            vault.fs.seen(&other, By::User, &saved, 0, now);
+            if written {
+                vault.fs.seen(&other, By::HolonWrite, &saved, 0, now);
+            }
+            if cut_short {
+                std::fs::write(&other, saved.trim_end()).unwrap();
+            }
+            let case: Vec<&str> = (0..5).filter(|n| misses[*n]).map(|n| MISSES[n]).collect();
+            // A notice about another file beside the own one takes nothing
+            // away.
+            let red = silent || ended || written || cut_short;
+            let (wrong, stale, refused) = vault.wrong_files(&HashSet::new());
+            assert!(stale.is_empty(), "{case:?}: {stale:?}");
+            assert_eq!(wrong.len(), usize::from(red), "{case:?}: {wrong:?}");
+            assert!(wrong.iter().all(|w| w.starts_with("Other.org holds")));
+            assert_eq!(refused.contains(&other), !red, "{case:?}");
+        }
+        // The refusal of Other.org excuses no difference of Notes.org.
+        vault.conditions.refused.lock().unwrap().insert(other);
+        let text = std::fs::read_to_string(&notes).unwrap();
+        std::fs::write(&notes, without_line(&text, "a")).unwrap();
+        let (wrong, _, _) = vault.wrong_files(&HashSet::new());
+        assert!(
+            wrong.iter().any(|w| w.starts_with("Notes.org holds")),
+            "{wrong:?}"
+        );
+    });
+}
+
+/// After the user corrected a refused file, a refusal that stands, a file that
+/// differs and a line that is nowhere are each red. Every subset runs, so there
+/// is nothing to draw.
+#[test]
+fn a_corrected_file_is_equal_to_the_store_and_keeps_each_line() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        stop(&vault).await;
+        let other = canonical(&vault.at("Other.org"));
+        let text = std::fs::read_to_string(&other).unwrap();
+        let blocks = vault.store.blocks();
+        let files = HashSet::from([other.clone()]);
+        for subset in 0..16u32 {
+            let [stands, differs, lost, by_holon] = [0, 1, 2, 3].map(|n| subset & (1 << n) != 0);
+            let mut refused = vault.conditions.refused.lock().unwrap();
+            refused.clear();
+            if stands {
+                refused.insert(other.clone());
+            }
+            drop(refused);
+            let shown = if differs {
+                without_line(&text, "e")
+            } else {
+                text.clone()
+            };
+            std::fs::write(&other, shown).unwrap();
+            let mut stated = HashSet::from([EntityUri::block("e"), EntityUri::block("f")]);
+            if lost {
+                stated.insert(EntityUri::block("x"));
+            }
+            let gone: HashSet<String> = by_holon
+                .then(|| EntityUri::block("x").to_string())
+                .into_iter()
+                .collect();
+            let wrong = corrected_wrong(&vault, &files, &stated, &gone);
+            let expected =
+                usize::from(stands) + usize::from(differs) + usize::from(lost && !by_holon);
+            assert_eq!(wrong.len(), expected, "{subset:04b}: {wrong:?}");
+        }
+        *vault.store.world.store.lock().unwrap() = blocks;
+    });
+}
+
+/// A file that Holon refuses, from the refusal to its end: the file differs,
+/// the user corrects it, and file and store are equal in the same session, and
+/// again in a session that starts on the refused file. The two files that Holon
+/// does not take in are the whole list, so not a PBT.
+#[test]
+fn a_refused_file_ends_equal_to_the_store_when_the_user_corrects_it() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        let other = vault.at("Other.org");
+        let twice = heading_text("d").repeat(2);
+        let paste = |old: &str| format!("{}\n{twice}", old.trim_end_matches('\n'));
+        vault.save_on_disk(&other, paste, None).await;
+        let (d, cut) = (EntityUri::block("d"), |old: &str| without_line(old, "d"));
+        vault
+            .save_on_disk(&vault.at("Notes.org"), cut, Some(&d))
+            .await;
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        vault.settle().await;
+        let (wrong, stale, refused) = vault.wrong_files(&HashSet::new());
+        assert_eq!((wrong, stale), (vec![], vec![]));
+        assert_eq!(refused, HashSet::from([canonical(&other)]));
+        let left = vault.store.stop_copy(vault.root.path(), "the refusal");
+        let gone = HashSet::new();
+        let here = wrong_after_a_correction(&vault, &refused, &gone).await;
+        assert_eq!(here, Vec::<String>::new());
+        assert!(vault.store.world.block(&d).is_some());
+        stop(&vault).await;
+        let root = vault.root.path();
+        let again = wrong_after_a_restart(left, root, &errors, &[], &refused, &gone).await;
+        assert_eq!(again, Vec::<String>::new());
+    });
+}
+
+/// Holon moves f into Notes.org and has not yet written Other.org, which still
+/// shows f. The user cuts f from Notes.org and pastes it into Other.org, so
+/// that Other.org states f twice and Holon refuses it (case 09, 9 of run 6).
+fn a_paste_beside_the_old_text_of_the_line() -> Vec<Step> {
+    vec![
+        Step::HoldRender("Other.org"),
+        Step::Holon {
+            before: 0,
+            // The first change is in Notes.org, which Holon writes first.
+            edits: vec![
+                Edit::Add { parent: 6, at: 0 },
+                Edit::Move {
+                    block: 5,
+                    to: 6,
+                    at: 0,
+                },
+            ],
+            split: false,
+            fault: None,
+        },
+        Step::UserMoveOf {
+            block: "f",
+            to: "other-page",
+            paste_first: true,
+            start: Start::Leaf,
+        },
+    ]
+}
+
+/// The judges of a paste beside a notice and of a refused file run in a whole
+/// case, with the user's correction and the restart. One forced order, so not
+/// a PBT.
+#[test]
+fn a_case_with_a_refused_file_is_judged_after_a_restart_and_a_correction() {
+    let before = [KEPT_BESIDE_A_NOTICE, REFUSED_AS_SAVED].map(drawn);
+    let judged = on_a_fresh_rig(&a_paste_beside_the_old_text_of_the_line());
+    assert!(judged.is_ok(), "{judged:?}");
+    let after = [KEPT_BESIDE_A_NOTICE, REFUSED_AS_SAVED].map(drawn);
+    assert_eq!(after, before.map(|n| n + 1));
+}
+
+/// Five lost user moves that a random series found, as the judge sees them,
+/// with the times of their traces in milliseconds. Fixed inputs, not a PBT.
+#[test]
+fn the_judge_of_user_moves_on_the_traces_of_run_6() {
+    struct Trace {
+        case: &'static str,
+        line: &'static str,
+        /// The page of the file with the deletion, whether the store held the
+        /// line there, whether another file stated it, and the save.
+        deletion: Option<(&'static str, bool, bool, f64)>,
+        /// Whether Holon changed the line after the save.
+        changed: bool,
+        reads: &'static [(f64, &'static str)],
+        deleted: f64,
+        /// The file of the paste refused, or of a page that is a line now.
+        refused: Option<bool>,
+        lost: bool,
+    }
+    let traces = [
+        Trace {
+            case: "10, 20",
+            line: "a",
+            deletion: Some(("Notes", true, true, 64.0)),
+            changed: false,
+            reads: &[
+                (57.0, "Notes"),
+                (67.3, "Notes"),
+                (68.6, "Notes"),
+                (68.7, "Notes"),
+            ],
+            deleted: 68.5,
+            refused: None,
+            lost: false,
+        },
+        Trace {
+            case: "12, 6",
+            line: "d",
+            deletion: Some(("Notes", true, true, 82.8)),
+            changed: false,
+            reads: &[
+                (81.8, "a"),
+                (87.7, "Other"),
+                (91.3, "Notes"),
+                (95.0, "Notes"),
+                (102.1, "f"),
+            ],
+            deleted: 94.9,
+            refused: None,
+            lost: false,
+        },
+        Trace {
+            case: "03, 53",
+            line: "d",
+            deletion: Some(("Other", false, false, 66.6)),
+            changed: true,
+            reads: &[(67.9, "Notes"), (71.8, "Notes")],
+            deleted: 71.2,
+            refused: None,
+            lost: true,
+        },
+        Trace {
+            case: "09, 9",
+            line: "f",
+            deletion: None,
+            changed: false,
+            reads: &[],
+            deleted: 56.5,
+            refused: Some(true),
+            lost: false,
+        },
+        Trace {
+            case: "17, 27",
+            line: "new110",
+            deletion: None,
+            changed: false,
+            reads: &[(815.6, "Other")],
+            deleted: 955.1,
+            refused: Some(false),
+            lost: false,
+        },
+    ];
+    for trace in traces {
+        let case = trace.case;
+        let lost = on_a_fresh_rig_running(|errors| async move {
+            let vault = Vault::boot(&errors).await;
+            stop(&vault).await;
+            let line = EntityUri::block(trace.line);
+            let start = Instant::now();
+            let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+            let text = heading_text(trace.line);
+            let (notes, other) = (vault.at("Notes.org"), vault.at("Other.org"));
+            for file in [&notes, &other] {
+                let old = std::fs::read_to_string(file).unwrap();
+                if ids_in(&old).contains(&line) {
+                    std::fs::write(file, without_line(&old, trace.line)).unwrap();
+                }
+            }
+            vault
+                .store
+                .world
+                .store
+                .lock()
+                .unwrap()
+                .retain(|b| b.id != line);
+            let mut deleted_at = vault.store.deleted_at.lock().unwrap();
+            deleted_at.insert(line.clone(), at(trace.deleted));
+            drop(deleted_at);
+            *vault.store.reads.lock().unwrap() = trace
+                .reads
+                .iter()
+                .map(|(ms, of)| (at(*ms), page(of)))
+                .collect();
+            let mut to = other.clone();
+            match trace.refused {
+                Some(true) => {
+                    let old = std::fs::read_to_string(&other).unwrap();
+                    std::fs::write(&other, format!("{old}\n{text}{text}")).unwrap();
+                    vault
+                        .conditions
+                        .ingest_refused(&other, "org", "org id collision");
+                }
+                Some(false) => {
+                    to = vault.at("new105.org");
+                    let of = EntityUri::block("new105");
+                    let block = Block::new_text(of.clone(), page("Other"), "new105");
+                    vault.store.world.store.lock().unwrap().push(block);
+                    let copy = holon_core::conflict_copy::path_for(&to, 1_766_000_000_000, 0);
+                    let held = format!("#+ID: new105\n{text}");
+                    std::fs::write(&to, &held).unwrap();
+                    std::fs::write(&copy, &held).unwrap();
+                    let change = holon_conditions::HolonChange::Moved;
+                    vault
+                        .conditions
+                        .file_edit_overruled(&of, &to, &held, change, &copy);
+                }
+                None => {}
+            }
+            let deleted: Vec<Deletion> = trace
+                .deletion
+                .map(|(of, home, held_elsewhere, saved)| {
+                    let path = vault.at(&format!("{of}.org"));
+                    let left = std::fs::read_to_string(&path).unwrap();
+                    vault.fs.seen(&path, By::User, &left, 0, at(saved));
+                    Deletion {
+                        held_elsewhere,
+                        home: home.then(|| page(of)),
+                        ..a_plain_deletion(trace.line, path, &left)
+                    }
+                })
+                .into_iter()
+                .collect();
+            let touched = HashMap::from([(line.clone(), u64::from(trace.changed))]);
+            judged_after_a_paste(&vault, &line, &to, &text, &deleted, &touched).0
+        });
+        assert_eq!(lost, trace.lost, "case {case}");
+    }
 }
 
 /// The ingest applies a delete it decided before a Holon move of the block
@@ -7159,6 +8759,7 @@ fn known_red(card: &str, assertion: &str, result: Result<(), TestCaseError>) {
             "a red other than the known red of {card}: {e}"
         );
         eprintln!("known red of {card}: {e}");
+        note_known(card);
     }
 }
 
@@ -7174,7 +8775,7 @@ fn a_deleted_new_parent_overrules_no_move() {
         prop_assume!(block != parent);
         let mut moved = HashMap::from([(
             block.clone(),
-            Moved { from: page("Notes"), from_page: Some(page("Notes")), to: parent.clone(), change: 1, at: Instant::now() },
+            Moved { from: page("Notes"), from_page: Some(page("Notes")), to: parent.clone(), user_put: None, change: 1, at: Instant::now() },
         )]);
         after_disk_deletion(&mut moved, &parent);
         let mut blocks = vec![Block::new_text(page("Notes"), EntityUri::no_parent(), "Notes")];
@@ -7214,7 +8815,7 @@ fn only_c_below_the_page_alone_is_the_2050_pin() {
         if let Some(under) = [Some(&notes), Some(&b), Some(&d), Some(&e), None][parent] {
             blocks.push(Block::new_text(c.clone(), under.clone(), "c"));
         }
-        let move_ = |at: &EntityUri| (at.clone(), Moved { from: b.clone(), from_page: Some(notes.clone()), to: d.clone(), change: 1, at: Instant::now() });
+        let move_ = |at: &EntityUri| (at.clone(), Moved { from: b.clone(), from_page: Some(notes.clone()), to: d.clone(), user_put: None, change: 1, at: Instant::now() });
         let mut moved = HashMap::from([move_(&c)]);
         if second {
             blocks.push(Block::new_text(x.clone(), notes.clone(), "x"));
@@ -7250,13 +8851,13 @@ fn only_a_line_another_file_owns_needs_no_condition() {
         let moved: HashMap<EntityUri, Moved> = from
             .map(|notes_page| {
                 let from_page = if notes_page { notes.clone() } else { other.clone() };
-                (x.clone(), Moved { from: from_page.clone(), from_page: Some(from_page), to: other.clone(), change: 1, at: Instant::now() })
+                (x.clone(), Moved { from: from_page.clone(), from_page: Some(from_page), to: other.clone(), user_put: None, change: 1, at: Instant::now() })
             })
             .into_iter()
             .collect();
         let touched = if touched { HashMap::from([(x.clone(), 1)]) } else { HashMap::new() };
         let text = "#+ID: notes-page\n* x\n:PROPERTIES:\n:ID: x\n:END:\n";
-        let elsewhere = unsaved_change(text, &blocks, &touched, &moved, &x, &HashMap::new()) == Unsaved::Elsewhere;
+        let elsewhere = unsaved_change(text, &blocks, &touched, &moved, &x, &HashMap::new(), false) == Unsaved::Elsewhere;
         let owned = placement == 2 || (placement == 1 && from == Some(true));
         prop_assert_eq!(elsewhere, owned, "placement {} move from Notes {:?}", placement, from);
     });
@@ -7264,7 +8865,7 @@ fn only_a_line_another_file_owns_needs_no_condition() {
 
 /// The deletion of a reported copy stays one, unless no other file states the
 /// line at the save and the user's own cut, not overruled, took it out of each
-/// other file that held it (COPYLAST-1796). The fixed inputs are the near
+/// other file that held it. The fixed inputs are the near
 /// misses of that ruling, one where no other file held the line, and the hit.
 #[test]
 fn a_reported_copy_is_freed_only_at_the_last_place_the_user_cut() {
@@ -7364,9 +8965,10 @@ fn a_reported_copy_is_freed_only_at_the_last_place_the_user_cut() {
 
 /// A Holon change of a block below the deleted line counts as not in the file,
 /// unless a written user save of this file, of no copy and not overruled, took
-/// the block out from a read that showed Holon's latest change of it
-/// (PUTBACK-NEW20-1796). The fixed inputs are the near misses of that ruling
-/// and its two hits; the takeout goes through the same [`taken_out`] for a
+/// the block out from a read that showed Holon's latest change of it,
+/// or Holon had not changed the block since rest.
+/// The fixed inputs are the near misses of the two rulings
+/// and their hits; the takeout goes through the same [`taken_out`] for a
 /// deletion and for the cut of a user move.
 #[test]
 fn only_a_seen_takeout_by_the_user_frees_the_line_below() {
@@ -7374,50 +8976,79 @@ fn only_a_seen_takeout_by_the_user_frees_the_line_below() {
     // written)
     type Takeout = (bool, bool, bool, bool, bool);
     // (the takeout of new25, Holon changes new25 after it, new26 below new20
-    // has a Holon change the file does not show)
-    type Draw = (Option<Takeout>, bool, bool);
+    // has a Holon change the file does not show, Holon changed new25 since rest
+    // before the takeout)
+    type Draw = (Option<Takeout>, bool, bool, bool);
     let seen: Takeout = (false, false, false, true, true);
-    let fixed: [(&str, Draw); 11] = [
+    let fixed: [(&str, Draw); 16] = [
         (
             "1 Holon changes new25 again after the save",
-            (Some(seen), true, false),
+            (Some(seen), true, false, true),
         ),
         (
             "2 the deletion of new25 from a read without Holon's change",
-            (Some((false, false, false, false, true)), false, false),
+            (Some((false, false, false, false, true)), false, false, true),
         ),
         (
             "3 another block below new20 with an unshown Holon change",
-            (Some(seen), false, true),
+            (Some(seen), false, true, true),
         ),
         (
             "4 the deletion of a copy",
-            (Some((false, true, false, true, true)), false, false),
+            (Some((false, true, false, true, true)), false, false, true),
         ),
         (
             "4 the deletion in another file",
-            (Some((true, false, false, true, true)), false, false),
+            (Some((true, false, false, true, true)), false, false, true),
         ),
         (
             "5 the save overruled into a conflict copy",
-            (Some((false, false, true, true, true)), false, false),
+            (Some((false, false, true, true, true)), false, false, true),
         ),
         (
             "6 the user move cut from a read without Holon's change",
-            (Some((false, false, false, false, true)), false, false),
+            (Some((false, false, false, false, true)), false, false, true),
         ),
-        ("7 Holon's own write took new25 out", (None, false, false)),
+        (
+            "7 Holon's own write took new25 out",
+            (None, false, false, true),
+        ),
         (
             "8 the save was not written",
-            (Some((false, false, false, true, false)), false, false),
+            (Some((false, false, false, true, false)), false, false, true),
         ),
         (
             "the hit: a deletion of new25 from a read with Holon's change",
-            (Some(seen), false, false),
+            (Some(seen), false, false, true),
         ),
         (
             "the hit: a user move cut of new25 from a read with Holon's change",
-            (Some(seen), false, false),
+            (Some(seen), false, false, true),
+        ),
+        (
+            "unchanged since rest: Holon changes new25 after the cut",
+            (Some(seen), true, false, false),
+        ),
+        (
+            "unchanged since rest: Holon's own write took new25 out",
+            (None, false, false, false),
+        ),
+        (
+            "unchanged since rest: another block below new20",
+            (Some(seen), false, true, false),
+        ),
+        (
+            "unchanged since rest: the save was not written",
+            (
+                Some((false, false, false, true, false)),
+                false,
+                false,
+                false,
+            ),
+        ),
+        (
+            "the hit: a cut of new25 that Holon did not change since rest",
+            (Some(seen), false, false, false),
         ),
     ];
     let notes_path = PathBuf::from("/vault/Notes.org");
@@ -7446,62 +9077,70 @@ fn only_a_seen_takeout_by_the_user_frees_the_line_below() {
             .collect();
         format!("#+ID: {}\n{body}", notes.id())
     };
-    let check = |label: &str, (takeout, after, another): Draw| -> Result<(), TestCaseError> {
-        let mut touched = HashMap::from([(new20.clone(), 5), (new25.clone(), 5)]);
-        let mut all = HashMap::new();
-        if let Some((other, copy, overruled, read_shows, written)) = takeout {
-            let read = match read_shows {
-                true => file(&[(1, "new20"), (2, "new25"), (2, "new26")]),
-                false => file(&[(1, "new20"), (2, "new26"), (1, "new25")]),
+    let check =
+        |label: &str, (takeout, after, another, changed): Draw| -> Result<(), TestCaseError> {
+            let mut touched = HashMap::from([(new20.clone(), 5)]);
+            if changed {
+                touched.insert(new25.clone(), 5);
+            }
+            let mut all = HashMap::new();
+            if let Some((other, copy, overruled, read_shows, written)) = takeout {
+                let read = match read_shows {
+                    true => file(&[(1, "new20"), (2, "new25"), (2, "new26")]),
+                    false => file(&[(1, "new20"), (2, "new26"), (1, "new25")]),
+                };
+                let unsaved = unsaved_change(
+                    &read,
+                    &blocks,
+                    &touched,
+                    &HashMap::new(),
+                    &new25,
+                    &HashMap::new(),
+                    false,
+                );
+                if taken_out(written, copy, overruled, unsaved) {
+                    let path = if other { &other_path } else { &notes_path };
+                    all.insert((path.clone(), new25.clone()), touched.get(&new25).copied());
+                }
+            }
+            if after {
+                touched.insert(new25.clone(), 6);
+            }
+            let deleted_from = if another {
+                touched.extend([(new20.clone(), 7), (new26.clone(), 7)]);
+                file(&[(1, "new20")])
+            } else {
+                file(&[(1, "new20"), (2, "new26")])
             };
-            let unsaved = unsaved_change(
-                &read,
+            let got = unsaved_change(
+                &deleted_from,
                 &blocks,
                 &touched,
                 &HashMap::new(),
-                &new25,
-                &HashMap::new(),
+                &new20,
+                &taken_out_of(&all, &notes_path),
+                false,
             );
-            if let Some(change) = taken_out(
-                written,
-                copy,
-                overruled,
-                unsaved,
-                touched.get(&new25).copied(),
-            ) {
-                let path = if other { &other_path } else { &notes_path };
-                all.insert((path.clone(), new25.clone()), change);
-            }
-        }
-        if after {
-            touched.insert(new25.clone(), 6);
-        }
-        let deleted_from = if another {
-            touched.extend([(new20.clone(), 7), (new26.clone(), 7)]);
-            file(&[(1, "new20")])
-        } else {
-            file(&[(1, "new20"), (2, "new26")])
+            let freed = takeout.is_some_and(|(other, copy, overruled, read_shows, written)| {
+                // Another place in the file is no change of Holon when it made
+                // none.
+                !other && !copy && !overruled && (read_shows || !changed) && written
+            }) && !after
+                && !another;
+            let expected = if freed {
+                Unsaved::No
+            } else {
+                Unsaved::BelowTheLine
+            };
+            prop_assert_eq!(
+                got,
+                expected,
+                "{}: {:?}",
+                label,
+                (takeout, after, another, changed)
+            );
+            Ok(())
         };
-        let got = unsaved_change(
-            &deleted_from,
-            &blocks,
-            &touched,
-            &HashMap::new(),
-            &new20,
-            &taken_out_of(&all, &notes_path),
-        );
-        let freed = takeout.is_some_and(|(other, copy, overruled, read_shows, written)| {
-            !other && !copy && !overruled && read_shows && written
-        }) && !after
-            && !another;
-        let expected = if freed {
-            Unsaved::No
-        } else {
-            Unsaved::BelowTheLine
-        };
-        prop_assert_eq!(got, expected, "{}: {:?}", label, (takeout, after, another));
-        Ok(())
-    };
     let failed: Vec<String> = fixed
         .into_iter()
         .filter_map(|(label, draw)| check(label, draw).err().map(|e| e.to_string()))
@@ -7514,15 +9153,15 @@ fn only_a_seen_takeout_by_the_user_frees_the_line_below() {
         any::<bool>(),
         any::<bool>(),
     );
-    proptest!(|(takeout in prop::option::of(takeout), after: bool, another: bool)| {
-        check("random", (takeout, after, another))?;
+    proptest!(|(takeout in prop::option::of(takeout), after: bool, another: bool, changed: bool)| {
+        check("random", (takeout, after, another, changed))?;
     });
 }
 
 /// A user move whose line the store lost is not lost only when a conflict
 /// copy of the file the user pasted into holds the line as pasted, a notice
-/// names that copy and that file, and Holon changed the block of the notice
-/// (USERMOVE-COPY-1796). The fixed inputs are the near misses of each
+/// names that copy and that file, and Holon changed the block of the notice.
+/// The fixed inputs are the near misses of each
 /// condition and the hit.
 #[test]
 fn only_a_paste_in_a_noticed_copy_after_a_holon_change_is_kept() {
@@ -7601,7 +9240,7 @@ fn only_a_paste_in_a_noticed_copy_after_a_holon_change_is_kept() {
 }
 
 /// An order that a conflict copy states needs no store order only when a text
-/// of the file it copies stated it (USERMOVE-COPY-1796). Another file's text,
+/// of the file it copies stated it. Another file's text,
 /// no text, and a file that is no copy are near misses.
 #[test]
 fn an_order_of_a_copy_stood_in_the_file_it_copies() {
@@ -7816,6 +9455,7 @@ fn a_deleted_owner_line_is_no_copy() {
             stale_save: None,
             copies: HashSet::new(),
             held_elsewhere: false,
+            home: None,
         };
         let deleted = [deletion];
         let named = came_back(&deleted, &[], |_| true, |_| false, &HashMap::new());
@@ -7930,7 +9570,7 @@ fn a_save_inside_holon_write(line: usize) -> Vec<Step> {
 
 /// The user deletes e from a read before Holon moved a below e, and the save
 /// lands right after Holon's write of Other: e and a stay in the store and a
-/// file, or a conflict copy and a notice name them (RUN8-TRACE-1796).
+/// file, or a conflict copy and a notice name them.
 #[test]
 fn a_save_inside_holon_write_keeps_holon_change() {
     on_a_fresh_rig(&a_save_inside_holon_write(3)).unwrap();
@@ -8114,6 +9754,7 @@ fn a_plain_deletion(line: &str, path: PathBuf, left: &str) -> Deletion {
         stale_save: None,
         copies: HashSet::new(),
         held_elsewhere: false,
+        home: None,
     }
 }
 
@@ -8589,7 +10230,7 @@ async fn a_page_split_from_its_file(
             &vault, deleted, &touched, &gone,
         ));
         wrong.extend(copies_wrong(&vault));
-        let (files, left_behind) = vault.wrong_files(&kept);
+        let (files, left_behind, _) = vault.wrong_files(&kept);
         wrong.extend(files);
         wrong.extend(left_behind);
         let name = d.path.file_name().unwrap().to_string_lossy();
@@ -9108,11 +10749,13 @@ fn only_a_block_moved_unseen_before_a_stale_save_is_lost_to_it() {
             stale_save,
             copies: HashSet::new(),
             held_elsewhere: false,
+            home: None,
         };
         let moved = Moved {
             from: page("Notes"),
             from_page: Some(page("Notes")),
             to: line.clone(),
+            user_put: None,
             change,
             at: Instant::now(),
         };
@@ -9133,7 +10776,7 @@ fn only_a_block_moved_unseen_before_a_stale_save_is_lost_to_it() {
 }
 
 /// A DUPLICATE disclosure is known only when it is the one disclosure of a
-/// refusal whose file is cleared at rest (ORACLE1796).
+/// refusal whose file is cleared at rest.
 #[test]
 fn a_lifted_slug_refusal_is_its_only_disclosure_of_a_cleared_file() {
     let notes = std::env::temp_dir().join("Notes.org");
@@ -9307,7 +10950,7 @@ fn a_lifted_copy_quarantine_is_2052_only() {
 }
 
 /// A conflict copy is no file of its page, and a file whose name only looks
-/// like a copy is one (FOUNDG1796).
+/// like a copy is one.
 #[test]
 fn a_conflict_copy_is_no_page_file() {
     let root = tempfile::tempdir().unwrap();
@@ -9581,7 +11224,7 @@ fn a_line_the_user_moved_then_deleted() -> Vec<Step> {
 }
 
 /// Holon adds and moves lines while the user moves e into Notes.org and deletes
-/// it there, its last place (COPYLAST-1796).
+/// it there, its last place.
 fn a_moved_in_line_deleted_after_holon_moves() -> Vec<Step> {
     vec![
         Step::Holon {
@@ -9696,7 +11339,7 @@ const PUTBACK_SEED: Seed = [
 /// At rest Notes.org holds d, a, b, new20 and new25, each below the one
 /// before, and Holon put new25 there. The user takes new25 out (`take_out`),
 /// moves f into Notes.org, and deletes new20. The store still holds new25
-/// below new20 at that save (PUTBACK1796-FORCE, NAMEDCASE1796).
+/// below new20 at that save.
 fn a_line_deleted_after_its_new_line_went_out(take_out: Step) -> Vec<Step> {
     vec![
         Step::HoldIngest {
@@ -9724,8 +11367,7 @@ fn a_line_deleted_after_its_new_line_went_out(take_out: Step) -> Vec<Step> {
 
 /// Holon makes c a page and a line again while the user deletes in c.org,
 /// then the user cuts a from Notes.org and pastes it into c.org: a stands in
-/// the conflict copy of c.org with the notice, and c in Notes.org
-/// (USERMOVE-COPY-1796, usermovecopy1796-run-1.out, #2102).
+/// the conflict copy of c.org with the notice, and c in Notes.org.
 fn a_user_move_into_the_file_of_a_page_holon_made_a_line() -> Vec<Step> {
     vec![
         Step::Race {
@@ -9778,7 +11420,7 @@ fn on_a_fresh_rig_running<F: std::future::Future>(body: impl FnOnce(Errors) -> F
 }
 
 /// The rig self-test of [`death_of_1937`]: the texts of the supervisor
-/// (r30-1c.out:235) with every state of the block in the store. The input is
+/// with every state of the block in the store. The input is
 /// this table, so not a PBT.
 #[test]
 fn only_a_death_on_a_deleted_block_is_the_one_of_1937() {
@@ -10038,6 +11680,121 @@ fn the_place_of_a_lost_block_is_reported() {
     );
 }
 
+const RANDOM_CASES: &str = "the random cases";
+
+thread_local!(static KNOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
+/// The case that runs now on this thread is red with the known fault `card`.
+fn note_known(card: &str) {
+    let number = card.split(' ').next().unwrap().to_string();
+    KNOWN.with_borrow_mut(|known| known.push(number));
+}
+
+/// The reds of a list of cases. A red case stops no later one.
+#[derive(Default)]
+struct Reds {
+    unknown: Vec<(String, String)>,
+    /// The cases of each card.
+    known: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Reds {
+    fn case(&mut self, name: &str, body: impl FnOnce()) {
+        KNOWN.take();
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+            self.unknown.push((name.to_string(), message_of(p)));
+        }
+        for card in KNOWN.take() {
+            let cases = self.known.entry(card).or_default();
+            if cases.last().is_none_or(|last| last != name) {
+                cases.push(name.to_string());
+            }
+        }
+    }
+
+    fn only_known(&self) -> String {
+        let cards: Vec<String> = self
+            .known
+            .iter()
+            .map(|(card, cases)| format!("{card} ({})", cases.join(", ")))
+            .collect();
+        format!("only known reds: {}", cards.join(", "))
+    }
+
+    /// The text of the unknown reds. The classifier of the known reds reads
+    /// its first line, so that line is the first unknown red.
+    fn unknown_text(&self) -> Option<String> {
+        let (name, text) = self.unknown.first()?;
+        let first = text.lines().next().unwrap_or_default();
+        let all: Vec<String> = self
+            .unknown
+            .iter()
+            .map(|(name, text)| format!("- case {name}: {text}"))
+            .collect();
+        Some(format!(
+            "{first} [case {name}]
+{} unknown red cases, each with its end state above:
+{}
+beside them, {}",
+            all.len(),
+            all.join(
+                "
+"
+            ),
+            self.only_known()
+        ))
+    }
+}
+
+/// The rig self-test of [`Reds`]: its input is this list, so not a PBT.
+#[test]
+fn a_red_case_hides_no_later_one() {
+    let mut reds = Reds::default();
+    let mut ran = 0;
+    for (name, card, red) in [
+        ("a", Some("#2076"), false),
+        ("b", Some("#2050 lost after the read"), false),
+        ("c", None, true),
+        ("d", Some("#2050"), true),
+        ("e", None, false),
+    ] {
+        if name == "c" {
+            assert_eq!(reds.unknown_text(), None);
+            assert_eq!(reds.only_known(), "only known reds: #2050 (b), #2076 (a)");
+        }
+        reds.case(name, || {
+            ran += 1;
+            if let Some(card) = card {
+                note_known(card);
+            }
+            if red {
+                std::panic::resume_unwind(Box::new(format!("{name} is red\nand more")));
+            }
+        });
+    }
+    assert_eq!(ran, 5);
+    let text = reds.unknown_text().unwrap();
+    assert!(
+        text.starts_with(
+            "c is red [case c]
+2 unknown red cases"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "
+- case d: d is red
+and more"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("only known reds: #2050 (b, d), #2076 (a)"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_written_file_holds_only_orders_the_store_had() {
     let panicked = std::thread::spawn(|| on_a_fresh_rig(&[Step::PanicHoldingErrors])).join();
@@ -10047,13 +11804,16 @@ fn a_written_file_holds_only_orders_the_store_had() {
         matches!(clean, Ok(Ok(()))),
         "RIG: a clean case after a case that panicked holding the errors guard fails"
     );
-    let cycle =
-        on_a_fresh_rig(&a_line_moved_below_its_own_line()).expect_err("a parent cycle is reported");
-    assert!(
-        cycle.to_string().contains("the write-back reports")
-            && cycle.to_string().contains(SUBTREE_TWICE),
-        "a parent cycle after one move is a failure, not a race: {cycle}"
-    );
+    let mut reds = Reds::default();
+    reds.case("a_line_moved_below_its_own_line", || {
+        let cycle = on_a_fresh_rig(&a_line_moved_below_its_own_line())
+            .expect_err("a parent cycle is reported");
+        assert!(
+            cycle.to_string().contains("the write-back reports")
+                && cycle.to_string().contains(SUBTREE_TWICE),
+            "a parent cycle after one move is a failure, not a race: {cycle}"
+        );
+    });
     for (case, steps) in [
         ("one_move", one_move()),
         (
@@ -10094,8 +11854,11 @@ fn a_written_file_holds_only_orders_the_store_had() {
             a_deleted_line_holon_moved(false, Some(UNRELATED)),
         ),
     ] {
-        on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("fixed case {case}: {e}"));
+        reds.case(case, || {
+            on_a_fresh_rig(&steps).unwrap_or_else(|e| panic!("{e}"));
+        });
     }
+    reds.case("a_page_deleted_in_another_file_after_holon_moves", || {
     let class = on_a_fresh_rig(&a_page_deleted_in_another_file_after_holon_moves())
         .err()
         .map(|e| {
@@ -10114,29 +11877,38 @@ fn a_written_file_holds_only_orders_the_store_had() {
             "known reds of fixed case a_page_deleted_in_another_file_after_holon_moves ({card}): {}",
             usize::from(class == Some(known))
         );
+        if class == Some(known) {
+            note_known(card);
+        }
     }
-    let kept = || {
-        DRAWN
-            .lock()
-            .unwrap()
-            .get(KEPT_IN_A_COPY)
-            .copied()
-            .unwrap_or_default()
-    };
-    let before = kept();
-    // The old c.org keeps c in some runs (COPYKEPT-UMC-1796, #2102): only this
-    // one `COPY_KEPT` red, with no other class, is accepted.
-    let umc = on_a_fresh_rig(&a_user_move_into_the_file_of_a_page_holon_made_a_line());
-    let c_kept = kept_exactly(&umc, &["c in c.org"]);
-    assert!(umc.is_ok() || c_kept, "fixed case USERMOVE-COPY: {umc:?}");
-    eprintln!(
-        "known reds of fixed case USERMOVE-COPY (#2102 c kept in c.org): {}",
-        usize::from(c_kept)
-    );
-    assert!(
-        kept() > before,
-        "fixed case USERMOVE-COPY: a is not {KEPT_IN_A_COPY}"
-    );
+    });
+    reds.case("USERMOVE-COPY", || {
+        let kept = || {
+            DRAWN
+                .lock()
+                .unwrap()
+                .get(KEPT_IN_A_COPY)
+                .copied()
+                .unwrap_or_default()
+        };
+        let before = kept();
+        // The old c.org keeps c in some runs: only
+        // this one `COPY_KEPT` red, with no other class, is accepted.
+        let umc = on_a_fresh_rig(&a_user_move_into_the_file_of_a_page_holon_made_a_line());
+        let c_kept = kept_exactly(&umc, &["c in c.org"]);
+        assert!(umc.is_ok() || c_kept, "fixed case USERMOVE-COPY: {umc:?}");
+        eprintln!(
+            "known reds of fixed case USERMOVE-COPY (#2102 c kept in c.org): {}",
+            usize::from(c_kept)
+        );
+        if c_kept {
+            note_known("#2102");
+        }
+        assert!(
+            kept() > before,
+            "fixed case USERMOVE-COPY: a is not {KEPT_IN_A_COPY}"
+        );
+    });
     // The user's takeout of new25 frees the deletion of new20, which must
     // hold; the user move keeps new25.
     let start = Start::LeafBelow("new20");
@@ -10156,139 +11928,188 @@ fn a_written_file_holds_only_orders_the_store_had() {
         ("cut first", cut(false)),
         ("pasted first", cut(true)),
     ] {
-        let holding = || DRAWN.lock().unwrap().get(FREED_BY_TAKEOUT).copied();
-        let before = holding().unwrap_or_default();
-        let steps = a_line_deleted_after_its_new_line_went_out(take_out);
-        on_a_fresh_rig_seeded(&steps, &PUTBACK_SEED)
-            .unwrap_or_else(|e| panic!("fixed case PUTBACK-NEW20 {label}: {e}"));
-        assert!(
-            holding().unwrap_or_default() > before,
-            "fixed case PUTBACK-NEW20 {label}: no deletion {FREED_BY_TAKEOUT}"
-        );
+        reds.case(&format!("PUTBACK-NEW20 {label}"), || {
+            let holding = || DRAWN.lock().unwrap().get(FREED_BY_TAKEOUT).copied();
+            let before = holding().unwrap_or_default();
+            let steps = a_line_deleted_after_its_new_line_went_out(take_out);
+            on_a_fresh_rig_seeded(&steps, &PUTBACK_SEED)
+                .unwrap_or_else(|e| panic!("fixed case PUTBACK-NEW20 {label}: {e}"));
+            assert!(
+                holding().unwrap_or_default() > before,
+                "fixed case PUTBACK-NEW20 {label}: no deletion {FREED_BY_TAKEOUT}"
+            );
+        });
     }
-    // COPYLAST-1796 (copylast1796-run3.digest:31-38): the user moves e into
+    // The user moves e into
     // Notes.org and deletes it there, its last place, while Holon reports it
     // as a copy there in some runs only.
-    on_a_fresh_rig(&a_moved_in_line_deleted_after_holon_moves())
-        .unwrap_or_else(|e| panic!("fixed case COPYLAST e: {e}"));
+    reds.case("COPYLAST e", || {
+        on_a_fresh_rig(&a_moved_in_line_deleted_after_holon_moves())
+            .unwrap_or_else(|e| panic!("fixed case COPYLAST e: {e}"));
+    });
     // The save of the old file races the write-back, so the copy is left behind
     // in some runs only.
-    let e3red = on_a_fresh_rig(&a_stale_file_of_a_page_holon_made_a_line());
-    let kept = kept_exactly(&e3red, &E3RED_COPIES);
-    assert!(e3red.is_ok() || kept, "fixed case e3red: {e3red:?}");
-    eprintln!(
-        "known reds of fixed case e3red (#2078 copy kept): {}",
-        usize::from(kept)
-    );
-    let (r4, cleared) = on_a_fresh_rig_running(|errors| async move {
-        let result = run(
-            &an_edit_of_a_file_a_moved_subtree_left(false, true),
-            &errors,
-        )
-        .await;
-        let quarantines = errors.2.lock().unwrap();
-        let refused: Vec<PathBuf> = quarantines.disclosed.values().cloned().collect();
-        (result, (refused, quarantines.cleared.clone()))
+    reds.case("e3red", || {
+        let e3red = on_a_fresh_rig(&a_stale_file_of_a_page_holon_made_a_line());
+        let kept = kept_exactly(&e3red, &E3RED_COPIES);
+        assert!(e3red.is_ok() || kept, "fixed case e3red: {e3red:?}");
+        eprintln!(
+            "known reds of fixed case e3red (#2078 copy kept): {}",
+            usize::from(kept)
+        );
+        if kept {
+            note_known("#2078");
+        }
     });
-    let (refused, cleared) = cleared;
-    let kept = kept_exactly(&r4, &R4_COPIES);
-    assert!(r4.is_ok() || kept, "fixed case r4: {r4:?}");
-    eprintln!(
-        "known reds of fixed case r4 (#2052 copy kept): {}",
-        usize::from(kept)
-    );
-    let refusal = refused.iter().any(|path| path.ends_with("Notes.org"));
-    // The refusal depends on the order inside the write-back, which the rig
-    // cannot force (R4SEAM1796).
-    eprintln!("fixed case r4: a slug refusal of Notes.org happened: {refusal}");
-    assert!(
-        !refusal || cleared.iter().any(|path| path.ends_with("Notes.org")),
-        "fixed case r4: the slug refusal of Notes.org is not CLEARED: {cleared:?}"
-    );
-    known_red(
-        "#2050",
-        MOVED_BACK,
-        on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
-    );
-    if let Err(e) = on_a_fresh_rig(&a_move_out_of_a_file_the_user_edits()) {
-        let e = e.to_string();
-        let card = edited_file_red_card(&e)
-            .unwrap_or_else(|| panic!("a red other than the known red of #2052: {e}"));
-        eprintln!("known red of {card}: {e}");
-    }
-    if let Err(e) = on_a_fresh_rig(&a_line_holon_moved_below_a_deleted_line()) {
-        let e = e.to_string();
-        let card = foundf_red_card(&e)
-            .unwrap_or_else(|| panic!("a red other than the known red of #2050 or #2009: {e}"));
-        eprintln!("known red of {card}: {e}");
-    }
-    known_red(
-        "#2050",
-        &format!(
-            "{DELETED_IN_THE_2050_WINDOW}: {:?}",
-            [DELETED_AFTER_THE_MOVE]
-        ),
-        on_a_fresh_rig(&a_line_holon_moved_between_the_decision_and_the_delete()),
-    );
-    if let Err(e) = on_a_fresh_rig(&a_conflict_copy_beside_a_file()) {
-        let e = e.to_string();
-        let card = conflict_copy_red_card(&e)
-            .unwrap_or_else(|| panic!("a red other than the known red of #2076 or #2050: {e}"));
-        eprintln!("known red of {card}: {e}");
-    }
-    let failed: Vec<String> = an_added_line_and_a_deleted_one()
-        .iter()
-        .filter_map(|steps| Some((steps, on_a_fresh_rig(steps).err()?)))
-        .map(|(steps, e)| format!("{steps:?}: {e}"))
-        .collect();
-    assert!(
-        failed.is_empty(),
-        "{} fixed cases: {}",
-        failed.len(),
-        failed.join("\n")
-    );
-    let mut runner = TestRunner::new(ProptestConfig {
-        cases: 64,
-        failure_persistence: None,
-        ..ProptestConfig::default()
+    reds.case("r4", || {
+        let (r4, cleared) = on_a_fresh_rig_running(|errors| async move {
+            let result = run(
+                &an_edit_of_a_file_a_moved_subtree_left(false, true),
+                &errors,
+            )
+            .await;
+            let quarantines = errors.2.lock().unwrap();
+            let refused: Vec<PathBuf> = quarantines.disclosed.values().cloned().collect();
+            (result, (refused, quarantines.cleared.clone()))
+        });
+        let (refused, cleared) = cleared;
+        let kept = kept_exactly(&r4, &R4_COPIES);
+        assert!(r4.is_ok() || kept, "fixed case r4: {r4:?}");
+        eprintln!(
+            "known reds of fixed case r4 (#2052 copy kept): {}",
+            usize::from(kept)
+        );
+        if kept {
+            note_known("#2052");
+        }
+        let refusal = refused.iter().any(|path| path.ends_with("Notes.org"));
+        // The refusal depends on the order inside the write-back, which the rig
+        // cannot force.
+        eprintln!("fixed case r4: a slug refusal of Notes.org happened: {refusal}");
+        assert!(
+            !refusal || cleared.iter().any(|path| path.ends_with("Notes.org")),
+            "fixed case r4: the slug refusal of Notes.org is not CLEARED: {cleared:?}"
+        );
     });
-    let known: Mutex<HashMap<&str, usize>> = Mutex::default();
-    eprintln!(
-        "{DEATH_OF_1937}, in the fixed cases: {}",
-        drawn(DEATH_OF_1937)
-    );
-    DRAWN.lock().unwrap().clear();
-    // After the first other red, the runner only shrinks it.
-    let shrinking = std::sync::atomic::AtomicBool::new(false);
-    let result = runner.run(
-        &prop::collection::vec(step(), 1..12),
-        |steps| match on_a_fresh_rig(&steps) {
-            Err(e) => {
-                let Some(classes) = random_red_cards(&e.to_string()) else {
-                    shrinking.store(true, Ordering::SeqCst);
-                    return Err(e);
-                };
-                eprintln!("known red of {classes:?} in a random case: {e}\nits steps: {steps:?}");
-                if !shrinking.load(Ordering::SeqCst) {
-                    for card in classes {
-                        *known.lock().unwrap().entry(card).or_default() += 1;
-                    }
-                }
-                Ok(())
-            }
-            Ok(()) => Ok(()),
+    reds.case("a_move_while_the_user_deletes_lines", || {
+        known_red(
+            "#2050",
+            MOVED_BACK,
+            on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
+        );
+    });
+    reds.case("a_move_out_of_a_file_the_user_edits", || {
+        if let Err(e) = on_a_fresh_rig(&a_move_out_of_a_file_the_user_edits()) {
+            let e = e.to_string();
+            let card = edited_file_red_card(&e)
+                .unwrap_or_else(|| panic!("a red other than the known red of #2052: {e}"));
+            eprintln!("known red of {card}: {e}");
+            note_known(card);
+        }
+    });
+    reds.case("a_line_holon_moved_below_a_deleted_line", || {
+        if let Err(e) = on_a_fresh_rig(&a_line_holon_moved_below_a_deleted_line()) {
+            let e = e.to_string();
+            let card = foundf_red_card(&e)
+                .unwrap_or_else(|| panic!("a red other than the known red of #2050 or #2009: {e}"));
+            eprintln!("known red of {card}: {e}");
+            note_known(card);
+        }
+    });
+    reds.case(
+        "a_line_holon_moved_between_the_decision_and_the_delete",
+        || {
+            known_red(
+                "#2050",
+                &format!(
+                    "{DELETED_IN_THE_2050_WINDOW}: {:?}",
+                    [DELETED_AFTER_THE_MOVE]
+                ),
+                on_a_fresh_rig(&a_line_holon_moved_between_the_decision_and_the_delete()),
+            );
         },
     );
-    eprintln!(
-        "known reds of random cases per card and class: {:?}",
-        known.lock().unwrap()
-    );
-    eprintln!(
-        "{DEATH_OF_1937}, in the random cases: {}",
-        drawn(DEATH_OF_1937)
-    );
-    eprintln!("draws of random cases: {:?}", DRAWN.lock().unwrap());
-    result.unwrap_or_else(|e| panic!("{e}"));
+    reds.case("a_conflict_copy_beside_a_file", || {
+        if let Err(e) = on_a_fresh_rig(&a_conflict_copy_beside_a_file()) {
+            let e = e.to_string();
+            let card = conflict_copy_red_card(&e)
+                .unwrap_or_else(|| panic!("a red other than the known red of #2076 or #2050: {e}"));
+            eprintln!("known red of {card}: {e}");
+            note_known(card);
+        }
+    });
+    reds.case("an_added_line_and_a_deleted_one", || {
+        let failed: Vec<String> = an_added_line_and_a_deleted_one()
+            .iter()
+            .filter_map(|steps| Some((steps, on_a_fresh_rig(steps).err()?)))
+            .map(|(steps, e)| format!("{steps:?}: {e}"))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} fixed cases: {}",
+            failed.len(),
+            failed.join("\n")
+        );
+    });
+    reds.case(RANDOM_CASES, || {
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let known: Mutex<HashMap<&str, usize>> = Mutex::default();
+        eprintln!(
+            "{DEATH_OF_1937}, in the fixed cases: {}",
+            drawn(DEATH_OF_1937)
+        );
+        DRAWN.lock().unwrap().clear();
+        // After the first other red, the runner only shrinks it.
+        let shrinking = std::sync::atomic::AtomicBool::new(false);
+        let result = runner.run(
+            &prop::collection::vec(step(), 1..12),
+            |steps| match on_a_fresh_rig(&steps) {
+                Err(e) => {
+                    let Some(classes) = random_red_cards(&e.to_string()) else {
+                        shrinking.store(true, Ordering::SeqCst);
+                        return Err(e);
+                    };
+                    eprintln!(
+                        "known red of {classes:?} in a random case: {e}\nits steps: {steps:?}"
+                    );
+                    if !shrinking.load(Ordering::SeqCst) {
+                        for card in classes {
+                            note_known(card);
+                            *known.lock().unwrap().entry(card).or_default() += 1;
+                        }
+                    }
+                    Ok(())
+                }
+                Ok(()) => Ok(()),
+            },
+        );
+        eprintln!(
+            "known reds of random cases per card and class: {:?}",
+            known.lock().unwrap()
+        );
+        eprintln!(
+            "{DEATH_OF_1937}, in the random cases: {}",
+            drawn(DEATH_OF_1937)
+        );
+        eprintln!("draws of random cases: {:?}", DRAWN.lock().unwrap());
+        result.unwrap_or_else(|e| panic!("{e}"));
+    });
+    // The random part is the last case, and its unknown red comes first.
+    if reds
+        .unknown
+        .last()
+        .is_some_and(|(name, _)| name == RANDOM_CASES)
+    {
+        reds.unknown.rotate_right(1);
+    }
+    if let Some(text) = reds.unknown_text() {
+        panic!("{text}");
+    }
+    eprintln!("{}", reds.only_known());
 }
 
 /// Every page file and conflict copy below `root`.
@@ -10505,6 +12326,112 @@ fn b_changed_by_the_user(text: &str) -> String {
 fn without_line(text: &str, line: &str) -> String {
     let (start, heading) = line_text(text, &EntityUri::block(line));
     format!("{}{}", &text[..start], &text[start + heading.len()..])
+}
+
+/// The user moves e into Notes.org and deletes it there, its last place, while
+/// Holon still reports it as a copy. The judge gives the same verdict whether
+/// the rig records the cut before or after Holon's read of the cut file. The
+/// two orders are the whole list, so not a PBT.
+#[test]
+fn late_record_forced() {
+    let judged = on_a_fresh_rig(&[Step::DeletedAtItsLastPlace { read_first: true }]);
+    eprintln!("LATE73 forced verdict {judged:?}");
+    judged.unwrap();
+}
+
+/// The user moves e into Notes.org and deletes it there, its last place, while
+/// Holon still reports it as a copy. The judge gives the same verdict whether
+/// the rig records the cut before or after Holon's read of the cut file. The
+/// two orders are the whole list, so not a PBT.
+#[test]
+fn late_record_control() {
+    let judged = on_a_fresh_rig(&[Step::DeletedAtItsLastPlace { read_first: false }]);
+    eprintln!("LATE73 control verdict {judged:?}");
+    judged.unwrap();
+}
+
+/// Only the user's own cut makes a deletion the last one: when Holon's write
+/// took e out of Other.org, or overlaps the cut and ends after it, the demand
+/// stays. Each case runs in every order in which the rig can record its calls,
+/// so not a PBT.
+#[test]
+fn the_order_of_the_records_does_not_say_who_took_a_line_out() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        stop(&vault).await;
+        let (notes, other) = (vault.at("Notes.org"), vault.at("Other.org"));
+        let e = EntityUri::block("e");
+        let text = std::fs::read_to_string(&other).unwrap();
+        let without = without_line(&text, "e");
+        std::fs::write(&other, &without).unwrap();
+        let cut = (canonical(&other), e.clone());
+        vault.store.cuts.lock().unwrap().insert(cut, false);
+        let start = Instant::now();
+        let call = |by, from, to, text: &str| FileText {
+            by,
+            text: text.to_string(),
+            change: 0,
+            started: start + Duration::from_millis(from),
+            ended: start + Duration::from_millis(to),
+            stayed: true,
+        };
+        use By::HolonRead as Read;
+        use By::HolonReplace as Holon;
+        use By::User;
+        // The calls without e with their start and end, and whether the user
+        // took e out.
+        let cases = [
+            (
+                "the user, then Holon",
+                [(User, 2, 3), (Read, 4, 5), (Holon, 6, 7)],
+                true,
+            ),
+            (
+                "a read inside the record of the cut",
+                [(User, 2, 6), (Read, 4, 5), (Holon, 7, 8)],
+                true,
+            ),
+            (
+                "a read that begins before the cut and ends after it",
+                [(Read, 2, 5), (User, 3, 4), (Holon, 6, 7)],
+                true,
+            ),
+            (
+                "Holon, then the user",
+                [(Holon, 2, 3), (Read, 4, 5), (User, 6, 7)],
+                false,
+            ),
+            (
+                "Holon begins first and ends last",
+                [(Holon, 2, 6), (User, 3, 4), (Read, 7, 8)],
+                false,
+            ),
+            (
+                "the user begins first, Holon ends last",
+                [(User, 2, 5), (Holon, 3, 6), (Read, 7, 8)],
+                false,
+            ),
+        ];
+        for (case, calls, by_user) in cases {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut texts = vec![call(User, 0, 1, &text)];
+                texts.extend(order.map(|n: usize| {
+                    let (by, from, to) = calls[n];
+                    call(by, from, to, &without)
+                }));
+                *vault.fs.texts.lock().unwrap() = HashMap::from([(canonical(&other), texts)]);
+                let last = took_its_last_place(&vault.other_histories(&notes, &e));
+                assert_eq!(last, by_user, "{case}, recorded as {order:?}");
+            }
+        }
+    });
 }
 
 /// Holon moves `line` in the store. The feed gets it with the next delivery.
@@ -13024,4 +14951,642 @@ fn a_line_holon_added_after_the_paste_was_read_stays_when_the_user_cuts_the_firs
 #[test]
 fn known_red_2145_a_later_cut_of_the_first_place_loses_the_line_holon_added() {
     a_later_cut(false);
+}
+
+/// A create adds the pasted line that the store does not hold, and no second
+/// row of a line that it holds, as each product store asks for the id first.
+/// Every input of the choice, so not a PBT.
+#[test]
+fn a_create_of_a_pasted_line_adds_it_only_when_the_store_does_not_hold_it() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        stop(&vault).await;
+        let blocks = vault.store.blocks();
+        let line = EntityUri::block("e");
+        for (held, pasted) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut store = blocks.clone();
+            store.retain(|b| held || b.id != line);
+            *vault.store.world.store.lock().unwrap() = store;
+            vault.store.pasted.lock().unwrap().clear();
+            if pasted {
+                vault.store.pasted.lock().unwrap().insert(line.clone());
+            }
+            vault.store.faults.lock().unwrap().clear();
+            vault.store.creates_of_held.lock().unwrap().clear();
+            let (rig, id) = (vault.store.clone(), line.clone());
+            // A rig fault panics in the task that makes it.
+            let created = tokio::spawn(async move {
+                let content = holon_api::BlockContent::text("e");
+                let edges = holon_api::BlockEdges::default();
+                rig.create_in_tree(&page("Notes"), None, &id, content, &HashMap::new(), &edges)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(created.is_err(), !held && !pasted);
+            let rows = vault.store.blocks().iter().filter(|b| b.id == line).count();
+            let faults = std::mem::take(&mut *vault.store.faults.lock().unwrap());
+            let case = format!("held {held}, pasted {pasted}: {faults:?}");
+            assert_eq!(rows, usize::from(held || pasted), "{case}");
+            assert_eq!(faults.len(), usize::from(!held && !pasted), "{case}");
+            let counted = vault.store.creates_of_held.lock().unwrap().clone();
+            let expected = if held {
+                vec![(line.clone(), pasted)]
+            } else {
+                vec![]
+            };
+            assert_eq!(counted, expected, "{case}");
+            assert!(two_rows(&vault.store.blocks()).is_empty(), "{case}");
+        }
+        let mut twice = blocks.clone();
+        twice.extend(blocks.iter().filter(|b| b.id == line).cloned());
+        assert_eq!(two_rows(&twice), [line]);
+    });
+}
+
+/// An order that nobody made is red when Holon's text was on the disk, whatever
+/// Holon answered, and when a write that did not land left any trace there. A
+/// save of the user in the same moment is none. The ends of a
+/// write are the whole list, so not a PBT.
+#[test]
+fn an_order_nobody_made_is_red_when_the_write_left_a_trace_on_the_disk() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        stop(&vault).await;
+        let notes = canonical(&vault.at("Notes.org"));
+        let good = std::fs::read_to_string(&notes).unwrap();
+        let without_b = without_line(&good, "b");
+        let (a, d) = (heading_text("a"), heading_text("d"));
+        let swapped = good.replace(&a, "<>").replace(&d, &a).replace("<>", &d);
+        assert_ne!(names(&ids_in(&swapped)), names(&ids_in(&good)));
+        let half = &swapped[..swapped.len() / 2];
+        let fresh = || {
+            std::fs::write(&notes, &good).unwrap();
+            vault.fs.invented.lock().unwrap().clear();
+            vault.fs.not_landed.lock().unwrap().clear();
+        };
+        for (end, red) in [
+            ("landed", 1),
+            ("answer lost", 1),
+            ("failed", 0),
+            ("the user saved first", 0),
+        ] {
+            fresh();
+            let stamp = RealFileSystem.read_stamped(&notes).await.unwrap().stamp;
+            match end {
+                "answer lost" => {
+                    *vault.fs.write_loses_its_answer.lock().unwrap() = Some((notes.clone(), false));
+                }
+                "failed" => {
+                    *vault.fs.stopped_writes.lock().unwrap() = Some(StoppedWrites {
+                        file: notes.clone(),
+                        fails: true,
+                        tried: false,
+                    });
+                }
+                "the user saved first" => std::fs::write(&notes, &without_b).unwrap(),
+                _ => {}
+            }
+            let answer = vault
+                .fs
+                .write_if_unchanged(&notes, &stamp, swapped.as_bytes())
+                .await;
+            assert_eq!(
+                answer.is_err(),
+                ["answer lost", "failed"].contains(&end),
+                "{end}: {answer:?}"
+            );
+            let on_disk = std::fs::read_to_string(&notes).unwrap();
+            assert_eq!(on_disk == swapped, red == 1, "{end}");
+            let judged = vault.fs.invented_on_disk();
+            assert_eq!(judged.len(), red, "{end}: {judged:?}");
+            *vault.fs.write_loses_its_answer.lock().unwrap() = None;
+            *vault.fs.stopped_writes.lock().unwrap() = None;
+        }
+        // What a write that did not land leaves on the disk.
+        let stage = |page: &str| notes.with_file_name(format!(".{page}.holon-tmp-1-1"));
+        let (staged, of_other) = (stage("Notes.org"), stage("Other.org"));
+        let user = "* The user saved this meanwhile\n";
+        for (trace, at, text, red) in [
+            ("nothing", &notes, good.as_str(), 0),
+            ("the whole text", &notes, swapped.as_str(), 1),
+            ("half of the text", &notes, half, 1),
+            ("an empty page", &notes, "", 1),
+            ("a staged file", &staged, swapped.as_str(), 1),
+            ("half of a staged file", &staged, half, 1),
+            (
+                "a staged file of another page",
+                &of_other,
+                swapped.as_str(),
+                0,
+            ),
+            ("a save of the user", &notes, user, 0),
+        ] {
+            fresh();
+            let (_call, invented) = vault.fs.check(&notes, swapped.as_bytes());
+            assert_eq!(invented.len(), 1, "{trace}: {invented:?}");
+            let before = holons_files(&notes);
+            std::fs::write(at, text).unwrap();
+            vault.fs.ended(&notes, &before, invented);
+            if text == user {
+                // The record of a save comes after the save.
+                vault.fs.seen(&notes, By::User, user, 0, Instant::now());
+            }
+            let judged = vault.fs.invented_on_disk();
+            assert_eq!(judged.len(), red, "{trace}: {judged:?}");
+            for staged in [&staged, &of_other] {
+                let _ = std::fs::remove_file(staged);
+            }
+        }
+        // A staged file from before the write is no trace of it.
+        fresh();
+        std::fs::write(&staged, half).unwrap();
+        let (_call, invented) = vault.fs.check(&notes, swapped.as_bytes());
+        let before = holons_files(&notes);
+        vault.fs.ended(&notes, &before, invented);
+        assert!(vault.fs.invented_on_disk().is_empty());
+        std::fs::remove_file(&staged).unwrap();
+        // The user's save without b, which Holon had changed: the notice of b
+        // is demanded, and only b's counts.
+        std::fs::write(&notes, &without_b).unwrap();
+        let mut deletion = a_plain_deletion("b", notes, &without_b);
+        deletion.unsaved = Unsaved::OfTheLine;
+        for (named, demanded) in [(None, true), (Some("a"), true), (Some("b"), false)] {
+            *vault.conditions.named.lock().unwrap() = named
+                .map(|line| (DELETED_CHANGED, EntityUri::block(line)))
+                .into_iter()
+                .collect();
+            let deleted = std::slice::from_ref(&deletion);
+            let wrong = put_back_wrong(&vault, deleted, &HashMap::new(), &HashSet::new()).wrong;
+            let asks = wrong
+                .iter()
+                .any(|w| w.starts_with("no condition names the put-back of b"));
+            assert_eq!(asks, demanded, "{named:?}: {wrong:?}");
+        }
+    });
+}
+
+/// The user pastes b into Other.org and deletes it from Notes.org. That b
+/// stands in Other.org is no "came back", and each near miss is.
+/// Every subset of the near misses runs, so there is nothing
+/// to draw.
+#[test]
+fn a_deleted_line_came_back_unless_it_stands_only_where_the_user_pasted_it() {
+    const MISSES: [&str; 5] = [
+        "the user pasted it nowhere",
+        "Holon took the paste out before the deletion, and put it in after it",
+        "the store has it in the file of the deletion",
+        "the file of the paste does not state it at rest",
+        "the file of the deletion states it at rest",
+    ];
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        stop(&vault).await;
+        let b = EntityUri::block("b");
+        let [notes, other] = ["Notes.org", "Other.org"].map(|file| canonical(&vault.at(file)));
+        let [notes_text, other_text] =
+            [&notes, &other].map(|p| std::fs::read_to_string(p).unwrap());
+        let left = without_line(&notes_text, "b");
+        let pasted = format!("{other_text}\n{}", heading_text("b"));
+        let mut blocks = vault.store.blocks();
+        blocks.retain(|block| block.id != b);
+        let d = a_plain_deletion("b", notes.clone(), &left);
+        let untouched = HashMap::new();
+        for subset in 0..1u32 << MISSES.len() {
+            let misses = [0, 1, 2, 3, 4].map(|n| subset & (1 << n) != 0);
+            let [nowhere, taken_out, in_store, not_there, still_here] = misses;
+            vault.store.pasted_into.lock().unwrap().clear();
+            if !nowhere {
+                let paste = (other.clone(), heading_text("b"));
+                vault
+                    .store
+                    .pasted_into
+                    .lock()
+                    .unwrap()
+                    .insert(b.clone(), paste);
+            }
+            vault.fs.texts.lock().unwrap().clear();
+            let seen = |path: &Path, by, text: &str| {
+                std::fs::write(path, text).unwrap();
+                vault.fs.seen(path, by, text, 0, Instant::now());
+            };
+            seen(&other, By::User, &pasted);
+            if taken_out {
+                seen(&other, By::HolonReplace, &other_text);
+            }
+            seen(&notes, By::User, &left);
+            let at_rest = if not_there { &other_text } else { &pasted };
+            seen(&other, By::HolonReplace, at_rest);
+            if still_here {
+                seen(&notes, By::HolonReplace, &notes_text);
+            }
+            let mut store = blocks.clone();
+            let parent = page(if in_store { "Notes" } else { "Other" });
+            store.push(Block::new_text(b.clone(), parent, "b"));
+            *vault.store.world.store.lock().unwrap() = store.clone();
+            let back = came_back(
+                std::slice::from_ref(&d),
+                &store,
+                |line| vault.store.world.block(line).is_some(),
+                |d| vault.adopted(d) || vault.stands_where_pasted(d),
+                &untouched,
+            );
+            let case: Vec<&str> = (0..5).filter(|n| misses[*n]).map(|n| MISSES[n]).collect();
+            assert_eq!(back.len(), usize::from(subset != 0), "{case:?}");
+        }
+        // When Holon loses the pasted line, the paste is lost.
+        *vault.store.world.store.lock().unwrap() = blocks;
+        std::fs::write(&notes, &left).unwrap();
+        std::fs::write(&other, &other_text).unwrap();
+        let mut d = d;
+        d.held_elsewhere = true;
+        let text = heading_text("b");
+        let (lost, kept) = judged_after_a_paste(&vault, &b, &other, &text, &[d], &untouched);
+        assert!(lost && kept.is_empty(), "lost {lost}, kept {kept:?}");
+    });
+}
+
+/// Holon moves b below a. The user takes the line a out of a text of the file,
+/// which leaves b below d. The move is not lost when the text showed it and the
+/// store holds b below d, and it is lost in each near miss.
+/// Every input runs, so there is nothing to draw.
+#[test]
+fn a_holon_move_is_lost_unless_a_later_user_save_put_the_block_there() {
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(EntityUri::block);
+    let text = |lines: &[(usize, &str)]| {
+        let body: String = lines
+            .iter()
+            .map(|(stars, id)| format!("{}{}", "*".repeat(stars - 1), heading_text(id)))
+            .collect();
+        format!("#+ID: notes-page\n{body}")
+    };
+    let shows_the_move = text(&[(1, "d"), (2, "a"), (3, "b"), (1, "c")]);
+    let before_the_move = text(&[(1, "d"), (2, "a"), (2, "b"), (1, "c")]);
+    let after_the_save = text(&[(1, "d"), (3, "b"), (1, "c")]);
+    assert_eq!(parent_in(&shows_the_move, &b), Some(a.clone()));
+    assert_eq!(parent_in(&after_the_save, &b), Some(d.clone()));
+    for (shown, saved_again, holon_again, now) in [None, Some(&a), Some(&c), Some(&d)]
+        .into_iter()
+        .flat_map(|now| (0..8).map(move |n| (n & 1 != 0, n & 2 != 0, n & 4 != 0, now)))
+    {
+        let mut moved = HashMap::from([(b.clone(), a_move(&page("Notes"), &a))]);
+        let read = if shown {
+            &shows_the_move
+        } else {
+            &before_the_move
+        };
+        put_by_the_user(&mut moved, read, &after_the_save);
+        if saved_again {
+            put_by_the_user(&mut moved, &after_the_save, &after_the_save);
+        }
+        if holon_again {
+            // The user saved before this move of Holon.
+            moved.insert(b.clone(), a_move(&d, &a));
+        }
+        let mut blocks = vec![Block::new_text(
+            page("Notes"),
+            EntityUri::no_parent(),
+            "Notes",
+        )];
+        blocks.extend(now.map(|parent| Block::new_text(b.clone(), parent.clone(), "b")));
+        let (back, elsewhere, _) = lost_moves(&moved, &blocks, &|_, _, _| None);
+        let kept = now == Some(&a) || (now == Some(&d) && shown && !holon_again);
+        let case = format!(
+            "shown {shown}, saved again {saved_again}, Holon again {holon_again}, now {now:?}"
+        );
+        assert_eq!(back.len() + elsewhere.len(), usize::from(!kept), "{case}");
+    }
+}
+
+fn a_move(from: &EntityUri, to: &EntityUri) -> Moved {
+    Moved {
+        from: from.clone(),
+        from_page: Some(page("Notes")),
+        to: to.clone(),
+        user_put: None,
+        change: 1,
+        at: Instant::now(),
+    }
+}
+
+/// A line that the user moved into another file and deleted there is the user's
+/// deletion only when that file stated it, the user saw Holon's last change of
+/// it before the cut, and Holon changed it at no moment of the move. A line
+/// that Holon put below it unseen keeps it red. All 256
+/// inputs, so not a PBT.
+#[test]
+fn a_line_deleted_where_the_user_pasted_it_is_free_only_when_the_user_saw_all_of_it() {
+    let (from, into) = (
+        PathBuf::from("/vault/Notes.org"),
+        PathBuf::from("/vault/c.org"),
+    );
+    let (notes, c) = (page("Notes"), EntityUri::block("c"));
+    let [x, old, child] = ["x", "old", "child"].map(EntityUri::block);
+    let heading = |stars: usize, id: &str| {
+        format!(
+            "{} {id}\n:PROPERTIES:\n:ID: {id}\n:END:\n",
+            "*".repeat(stars)
+        )
+    };
+    let mut free = 0;
+    for n in 0..1u32 << 8 {
+        let miss = |bit: u32| n >> bit & 1 == 1;
+        let [
+            not_stated,
+            other_file,
+            cut_unseen,
+            no_cut,
+            changed_before_cut,
+            changed_after_cut,
+            child_below,
+            cut_here,
+        ] = std::array::from_fn(|bit| miss(bit as u32));
+        // The store: Holon moved x below old, and no ingest saw the paste yet.
+        let mut blocks = Vec::new();
+        for (page, name) in [(&notes, "Notes"), (&c, "c")] {
+            let mut block = Block::new_text(page.clone(), EntityUri::no_parent(), name);
+            block.set_page(true);
+            blocks.push(block);
+        }
+        blocks.push(Block::new_text(old.clone(), notes.clone(), "old"));
+        blocks.push(Block::new_text(x.clone(), old.clone(), "x"));
+        let mut touched = HashMap::from([(x.clone(), 5)]);
+        let at_paste = touched.get(&x).copied();
+        if changed_before_cut {
+            touched.insert(x.clone(), 6);
+        }
+        let read = match cut_unseen {
+            true => format!(
+                "#+ID: {}\n{}{}",
+                notes.id(),
+                heading(1, "x"),
+                heading(1, "old")
+            ),
+            false => format!(
+                "#+ID: {}\n{}{}",
+                notes.id(),
+                heading(1, "old"),
+                heading(2, "x")
+            ),
+        };
+        let seen = unsaved_change(
+            &read,
+            &blocks,
+            &touched,
+            &HashMap::new(),
+            &x,
+            &HashMap::new(),
+            false,
+        );
+        let mut cuts = HashMap::new();
+        if taken_out(!no_cut, false, false, seen) {
+            let cut_from = if cut_here { &into } else { &from };
+            cuts.insert((cut_from.clone(), x.clone()), touched.get(&x).copied());
+        }
+        if changed_after_cut {
+            touched.insert(x.clone(), 7);
+        }
+        if child_below {
+            blocks.push(Block::new_text(child.clone(), x.clone(), "child"));
+            touched.insert(child.clone(), 8);
+        }
+        let text = match not_stated {
+            true => format!("#+ID: {}\n", c.id()),
+            false => format!("#+ID: {}\n{}", c.id(), heading(1, "x")),
+        };
+        let pasted_into = if other_file {
+            PathBuf::from("/vault/Other.org")
+        } else {
+            into.clone()
+        };
+        let now = touched.get(&x).copied();
+        let own = deletes_own_paste(
+            &text,
+            &into,
+            &x,
+            Some(&pasted_into),
+            Some(at_paste),
+            &cuts,
+            now,
+        );
+        let got = unsaved_change(
+            &text,
+            &blocks,
+            &touched,
+            &HashMap::new(),
+            &x,
+            &HashMap::new(),
+            own,
+        );
+        let expected = match n {
+            0 => Unsaved::No,
+            _ if child_below && n == 1 << 6 => Unsaved::BelowTheLine,
+            _ => Unsaved::OfTheLine,
+        };
+        assert_eq!(
+            got, expected,
+            "not stated {not_stated}, other file {other_file}, cut unseen {cut_unseen}, no cut {no_cut}, changed before the cut {changed_before_cut}, after it {changed_after_cut}, child {child_below}, cut in the file of the paste {cut_here}"
+        );
+        free += usize::from(got == Unsaved::No);
+    }
+    assert_eq!(free, 1);
+}
+
+/// A line that Holon put back with a notice goes with the user's second
+/// deletion only when each condition of [`deletes_the_put_back`] holds. All 512
+/// inputs, so not a PBT.
+#[test]
+fn a_put_back_line_goes_only_when_the_user_deletes_it_again_and_saw_all_of_it() {
+    let path = std::env::temp_dir().join("Notes.org");
+    let x = EntityUri::block("x");
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let (without, with) = (
+        "#+ID: notes-page\n".to_string(),
+        "#+ID: notes-page\n* x\n:PROPERTIES:\n:ID: x\n:END:\n".to_string(),
+    );
+    let text = |by, text: &str, began: u64| FileText {
+        by,
+        text: text.to_string(),
+        change: 0,
+        started: at(began),
+        ended: at(began + 1),
+        stayed: true,
+    };
+    let misses = [
+        "no notice names the put-back",
+        "Holon wrote the file without the line",
+        "Holon wrote the line before the first deletion only",
+        "the user pasted the line, Holon did not write it",
+        "the user read no line",
+        "the user did not see a change below the line",
+        "the save is overruled",
+        "the second save took nothing out",
+        "Holon changed the line after the user's read",
+    ];
+    for n in 0..1usize << misses.len() {
+        let miss: [bool; 9] = std::array::from_fn(|bit| n >> bit & 1 == 1);
+        let [
+            silent,
+            not_stated,
+            too_early,
+            pasted,
+            not_read,
+            below_unseen,
+            overruled,
+            no_cut,
+            changed,
+        ] = miss;
+        let by = if pasted { By::User } else { By::HolonReplace };
+        let put_back = text(
+            by,
+            if not_stated { &without } else { &with },
+            if too_early { 2 } else { 20 },
+        );
+        // Both saves leave the same text.
+        let mut texts = vec![
+            text(By::User, &without, 10),
+            text(By::User, &without, 30),
+            put_back,
+        ];
+        texts.sort_by_key(|t| t.ended);
+        let first = Deletion {
+            unsaved: Unsaved::OfTheLine,
+            ..a_plain_deletion("x", path.clone(), &without)
+        };
+        let again = Deletion {
+            read: (!not_read).then(|| (page("Notes"), vec![x.clone()])),
+            unsaved: match below_unseen {
+                true => Unsaved::BelowTheLine,
+                false => Unsaved::No,
+            },
+            stale: overruled.then(|| page("Notes")),
+            ..first.clone()
+        };
+        let mut cuts = HashMap::new();
+        if !no_cut {
+            cuts.insert((canonical(&path), x.clone()), Some(5));
+        }
+        let goes = deletes_the_put_back(
+            &first,
+            &again,
+            &HashMap::from([(canonical(&path), texts)]),
+            !silent,
+            &cuts,
+            Some(if changed { 6 } else { 5 }),
+        );
+        let missing: Vec<&str> = (0..misses.len())
+            .filter(|bit| miss[*bit])
+            .map(|bit| misses[bit])
+            .collect();
+        assert_eq!(
+            goes,
+            missing.is_empty(),
+            "a put-back line goes: {missing:?}"
+        );
+    }
+}
+
+/// Holon moves d below a, the user deletes d from a read before that, and
+/// Holon puts d back; then the steps `end`.
+fn a_put_back_line_and_then(end: [Step; 2]) -> Vec<Step> {
+    let below_a = Edit::Move {
+        block: 3,
+        to: 0,
+        at: 0,
+    };
+    let feed = Step::Holon {
+        before: 0,
+        edits: Vec::new(),
+        split: false,
+        fault: None,
+    };
+    let delete = Step::DiskOf {
+        block: "d",
+        waits: false,
+        start: Start::Leaf,
+    };
+    let [first, second] = end;
+    vec![Step::HolonUnfed(vec![below_a]), delete, feed, first, second]
+}
+
+/// Fixed cases, not a PBT: the two ends of one order, with and without a second
+/// deletion of the user; the random runner draws the steps.
+#[test]
+fn a_line_that_holon_put_back_may_go_only_with_a_second_deletion() {
+    let delete = |block, start| Step::DiskOf {
+        block,
+        waits: false,
+        start,
+    };
+    let used = || drawn(DELETED_AGAIN);
+    on_a_fresh_rig(&a_put_back_line_and_then([
+        delete("d", Start::LeafBelow("a")),
+        Step::Settle,
+    ]))
+    .unwrap();
+    assert_eq!(used(), 1, "the second deletion of d is not judged as one");
+    on_a_fresh_rig(&a_put_back_line_and_then([
+        Step::HolonMoveAtRest {
+            block: "f",
+            to: "e",
+        },
+        delete("b", Start::Leaf),
+    ]))
+    .unwrap();
+    assert_eq!(used(), 1, "no second deletion of d");
+}
+
+/// A line of the store that no file states is red, also after a second
+/// deletion of the user. A fixed case, not a PBT: the one input that
+/// [`deletes_the_put_back`] does not take.
+#[test]
+fn a_put_back_line_that_the_store_keeps_must_stand_in_a_file() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        vault.settle().await;
+        let (d, notes) = (EntityUri::block("d"), vault.at("Notes.org"));
+        let with = std::fs::read_to_string(&notes).unwrap();
+        let left = without_line(&with, "d");
+        std::fs::write(&notes, &left).unwrap();
+        for (by, text) in [
+            (By::User, &left),
+            (By::HolonReplace, &with),
+            (By::User, &left),
+        ] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            vault.fs.seen(&notes, by, text, 0, Instant::now());
+        }
+        vault
+            .store
+            .taken_out
+            .lock()
+            .unwrap()
+            .insert((canonical(&notes), d.clone()), None);
+        vault
+            .conditions
+            .named
+            .lock()
+            .unwrap()
+            .push((DELETED_CHANGED, d.clone()));
+        let first = Deletion {
+            unsaved: Unsaved::OfTheLine,
+            below: HashSet::from([d.clone()]),
+            ..a_plain_deletion("d", notes.clone(), &left)
+        };
+        let again = Deletion {
+            read: Some((page("Notes"), vec![d.clone()])),
+            ..a_plain_deletion("d", notes.clone(), &left)
+        };
+        let judged = |deleted: &[Deletion]| {
+            put_back_wrong(&vault, deleted, &HashMap::new(), &HashSet::new()).wrong
+        };
+        let both = [first, again];
+        assert_eq!(judged(&both), ["d is not back in a file"]);
+        let blocks = vault.store.blocks();
+        *vault.store.world.store.lock().unwrap() =
+            blocks.iter().filter(|b| b.id != d).cloned().collect();
+        assert!(judged(&both).is_empty(), "{:?}", judged(&both));
+        assert_eq!(judged(&both[..1]).len(), 2, "{:?}", judged(&both[..1]));
+    });
 }

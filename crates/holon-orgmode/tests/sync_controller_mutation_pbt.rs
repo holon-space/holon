@@ -4951,10 +4951,9 @@ mod duplicate_block_slug_tests {
         }
     }
 
-    /// Fixed cases first: the authority-unknown refusal and the claimant
-    /// admission of D102.a, and the leftover copy of #1796's r4 and w5 inputs
-    /// (the authority moved the slug to a third file while the edited file
-    /// still held Holon's put-back of it).
+    /// Fixed cases first: the authority-unknown refusal, the claimant
+    /// admission, and a leftover copy (the authority moved the slug to a third
+    /// file while the edited file still held Holon's put-back of it).
     #[test]
     fn a_colliding_slug_is_refused_only_when_contested() {
         let rt = tokio::runtime::Runtime::new().unwrap();
