@@ -620,6 +620,32 @@ fn a_failed_look_at_a_leader_is_no_dead_leader() {
     leader_runs(std::path::Path::new("/usr/bin/false"), own);
 }
 
+/// The exit code of a look that fails.
+fn failed_look() -> impl Strategy<Value = u8> {
+    1u8..=127
+}
+
+proptest! {
+    #![proptest_config(Config {
+        cases: 8,
+        failure_persistence: None,
+        ..Config::default()
+    })]
+
+    #[test]
+    fn a_leader_that_is_gone_does_not_run_when_its_look_fails(code in failed_look()) {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().expect("a child starts");
+        let pid = i32::try_from(child.id()).expect("a pid fits");
+        child.wait().expect("the child can be waited for");
+        let dir = tempfile::tempdir().expect("a directory for the program");
+        let ps = dir.path().join("ps");
+        std::fs::write(&ps, format!("#!/bin/sh\nexit {code}\n")).expect("the program is written");
+        std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("the program is executable");
+        prop_assert!(!leader_runs(&ps, pid));
+    }
+}
+
 /// The scenarios the property holds for before it draws any.
 fn fixed_scenarios() -> Vec<Scenario> {
     use proptest::strategy::ValueTree;

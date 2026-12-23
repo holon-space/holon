@@ -267,6 +267,56 @@ proptest! {
     }
 }
 
+/// Failed looks before and after one that answers, and how far the answer comes
+/// after the limit of the kills, in milliseconds.
+fn failed_looks_around_an_answer() -> impl Strategy<Value = (usize, u64, usize)> {
+    (1usize..=3, 0u64..300, 1usize..=3)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 4,
+        max_shrink_iters: 4,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Only looks that fail without an answer between them end the kill: a group
+    /// that shows after the answer is killed too.
+    #[test]
+    fn an_answer_between_failed_looks_starts_their_limit_again(
+        (before, late, after) in failed_looks_around_an_answer()
+    ) {
+        const LIMIT: Duration = Duration::from_millis(1500);
+        let token = format!("{}91003", std::process::id());
+        let mut first = Foreign::start(&token);
+        let mut second = None;
+        let mut look = 0;
+        let told = kill_groups(
+            || {
+                look += 1;
+                if look == before + 1 {
+                    std::thread::sleep(LIMIT + Duration::from_millis(late));
+                    let left = restart_support::token_processes(&token);
+                    second = Some(Foreign::start(&token));
+                    left
+                } else if look <= before + 1 + after {
+                    restart_support::token_processes_by(Path::new("/usr/bin/false"), &token)
+                } else {
+                    restart_support::token_processes(&token)
+                }
+            },
+            LIMIT,
+            ANSWER,
+        );
+        prop_assert!(!first.alive(), "the first group survives, the kill says {told:?}");
+        let mut second = second.expect("a look answered");
+        prop_assert!(!second.alive(), "the second group survives, the kill says {told:?}");
+        let told = told.expect_err("a failed look is named");
+        prop_assert!(told.contains("exit status: 1"), "{told}");
+    }
+}
+
 /// One fixed input: the limit of a look is the only way to fail a cleanup
 /// without a process that survives SIGKILL.
 #[test]
@@ -291,17 +341,55 @@ fn a_failed_cleanup_fails_its_case() {
     assert!(told.contains("no answer"), "{told}");
 }
 
+/// A program that prints `lines` as its process list; it lies in the directory.
+fn ps_that_prints(lines: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("a directory for the program");
+    let ps = dir.path().join("ps");
+    std::fs::write(&ps, format!("#!/bin/sh\ncat <<'END'\n{lines}\nEND\n"))
+        .expect("the program is written");
+    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the program is executable");
+    (dir, ps)
+}
+
 /// One fixed input: a line that names the case and no process.
 #[test]
 fn a_process_line_that_cannot_be_read_is_an_error() {
-    let dir = tempfile::tempdir().expect("a directory for the program");
-    let ps = dir.path().join("ps");
     let line = restart_support::sleep_arg("1");
-    std::fs::write(&ps, format!("#!/bin/sh\necho {line}\n")).expect("the program is written");
-    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("the program is executable");
+    let (_dir, ps) = ps_that_prints(&line);
     let told = restart_support::token_processes_by(&ps, "1").expect_err("no process is named");
     assert!(told.contains(&line), "{told}");
+}
+
+/// The processes of a case as `ps` lists them: process, group and state, dead
+/// (`Z`) or living.
+fn listed_processes() -> impl Strategy<Value = Vec<(i32, i32, &'static str)>> {
+    let state = prop::sample::select(vec!["Z", "Zs", "Z+", "S", "Ss", "R+"]);
+    prop::collection::vec((2..99_999i32, 2..99_999i32, state), 1..=6)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_dead_process_is_no_process_of_the_case(listed in listed_processes()) {
+        let mark = restart_support::sleep_arg("1");
+        let lines: Vec<_> = listed
+            .iter()
+            .map(|(pid, pgid, state)| format!("{pid} {pgid} {state} /bin/sleep {mark}"))
+            .collect();
+        let (_dir, ps) = ps_that_prints(&lines.join("\n"));
+        let living: Vec<_> = listed
+            .iter()
+            .filter(|(_, _, state)| !state.starts_with('Z'))
+            .map(|&(pid, pgid, _)| (pid, pgid))
+            .collect();
+        prop_assert_eq!(restart_support::token_processes_by(&ps, "1"), Ok(living));
+    }
 }
 
 /// Fixed inputs: the reasons are a closed list.
@@ -384,6 +472,35 @@ proptest! {
         });
         prop_assert!(red.is_empty(), "{}", red.join("\n"));
         check_bad_look(&drawn).map_err(TestCaseError::fail)?;
+    }
+}
+
+/// A look that ends the leader, then fails: its exit code and how long it
+/// goes on after the leader ended, in milliseconds.
+fn look_that_outlives_the_leader() -> impl Strategy<Value = (u8, u64)> {
+    (1u8..=127, 0u64..300)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_leader_that_ends_during_a_failing_look_is_named_as_ended(
+        (code, after) in look_that_outlives_the_leader()
+    ) {
+        let leader = Foreign::start(LONG_LIVED_LEADER);
+        let dir = tempfile::tempdir().expect("a directory for the program");
+        let ps = dir.path().join("ps");
+        let body = format!("kill -9 {}\nsleep 0.{after:03}\nexit {code}", leader.pgid);
+        std::fs::write(&ps, format!("#!/bin/sh\n{body}\n")).expect("the program is written");
+        std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("the program is executable");
+        let told = leader_runs_by(&ps, leader.pgid, Leader::Setuid).expect_err("the leader ended");
+        prop_assert!(told.contains("ended by itself"), "{told}");
     }
 }
 
