@@ -272,7 +272,7 @@ fn listed_are_recorded(lab: &Lab, model: &Model, groups: &[Group]) -> Result<(),
         return Ok(());
     };
     for g in groups {
-        if !read_back(&left, g) && alive(g.pgid) {
+        if !read_back(&left, g) && group_runs(g.pgid) {
             // A replaced or forgotten group leaves the listing for good, so a
             // group still listed after the read was listed and unrecorded at
             // once.
