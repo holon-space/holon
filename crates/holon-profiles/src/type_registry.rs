@@ -835,12 +835,15 @@ fn check_computed_types_match_columns(type_def: &TypeDefinition) -> Result<()> {
     Ok(())
 }
 
-/// A format is text in, text out: the column holding it must be TEXT.
+/// A format is text in, text out: the column holding it must be TEXT. The
+/// format must read every text, because one unreadable cell fails the query of
+/// all rows.
 fn check_formats_on_text_columns(type_def: &TypeDefinition) -> Result<()> {
     for field in &type_def.fields {
-        if let Some(format) = &field.format
-            && !field.sql_type.eq_ignore_ascii_case("TEXT")
-        {
+        let Some(format) = &field.format else {
+            continue;
+        };
+        if !field.sql_type.eq_ignore_ascii_case("TEXT") {
             anyhow::bail!(
                 "field '{}' on entity '{}' declares format '{}', but its column is {}; a \
                  format's cells are TEXT",
@@ -848,6 +851,15 @@ fn check_formats_on_text_columns(type_def: &TypeDefinition) -> Result<()> {
                 type_def.name,
                 format.format().name(),
                 field.sql_type
+            );
+        }
+        if let Some(text) = format.format().unreadable_text() {
+            anyhow::bail!(
+                "field '{}' on entity '{}' declares format '{}', which cannot read every text, \
+                 for example {text:?}; add `otherwise: {{ copy: \"(?s).*\" }}` to its union",
+                field.name,
+                type_def.name,
+                format.format().name()
             );
         }
     }
@@ -1273,6 +1285,28 @@ mod tests {
             msg.contains("count") && msg.contains("tsl_count"),
             "the refusal must name the field and the format: {msg}"
         );
+    }
+
+    /// Not random: the input is the full list of formats.
+    #[test]
+    fn a_format_that_cannot_read_every_text_is_refused_at_registration() {
+        for name in holon_api::bundled_names() {
+            let td = formatted_type("TEXT", name).expect("parses");
+            let format = holon_api::FieldFormat::named(name).expect("bundled");
+            let registry = TypeRegistry::new();
+            let checked = registry.check(&td).map_err(|e| format!("{e:#}"));
+            let registered = registry.register(td).map_err(|e| format!("{e:#}"));
+            assert_eq!(checked, registered, "{name}");
+            match format.format().unreadable_text() {
+                None => assert_eq!(registered, Ok(()), "{name}"),
+                Some(text) => {
+                    let msg = registered.expect_err(name);
+                    for part in ["'count'", "'t_formatted'", name, &format!("{text:?}")] {
+                        assert!(msg.contains(part), "{part} missing in: {msg}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

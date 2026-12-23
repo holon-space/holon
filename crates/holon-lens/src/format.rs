@@ -92,6 +92,12 @@ impl Format {
         Ok(quantity_of(&t))
     }
 
+    /// A shortest text that [`Self::parse`] refuses; `None` when it reads
+    /// every text.
+    pub fn unreadable_text(&self) -> Option<String> {
+        self.node.lang.complement().example()
+    }
+
     /// Prints `q`; with `original`, every chunk whose value did not change
     /// keeps its bytes.
     pub fn print(

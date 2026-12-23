@@ -155,6 +155,19 @@ async fn a_query_row_of_a_formatted_column_is_a_quantity() {
         .await
         .expect("expression");
     assert_eq!(rows[0].get("raw"), Some(&Value::String(AMOUNT.into())));
+
+    let two_lines = "2kg\nfresh";
+    insert_amount(&handle, "c", Some(two_lines)).await;
+    let sql = "SELECT id, c FROM t WHERE c IS NOT NULL ORDER BY id";
+    for rows in [
+        handle.query(sql, HashMap::new()).await,
+        handle.query_positional(sql, vec![]).await,
+    ] {
+        let rows = rows.expect("an amount with a line break does not hide the other rows");
+        assert_eq!(rows.len(), 2);
+        assert_quantity(rows[0].get("c"), AMOUNT, sql);
+        assert_quantity(rows[1].get("c"), two_lines, sql);
+    }
 }
 
 #[tokio::test]

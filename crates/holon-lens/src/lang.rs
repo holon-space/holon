@@ -431,6 +431,14 @@ impl Dfa {
         )
     }
 
+    /// Every text this language does not hold.
+    pub fn complement(&self) -> Dfa {
+        let mut all = Dfa::empty(&self.alpha);
+        all.trans = vec![0; all.k];
+        all.accept = vec![true];
+        all.minus(self)
+    }
+
     pub fn minus(&self, other: &Dfa) -> Dfa {
         product(self, other, |a, b| a == Some(true) && b != Some(true), true)
     }

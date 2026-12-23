@@ -24,4 +24,4 @@ lens:
                         copy: "[\\p{L}.]+( [\\p{L}.]+)*"
   # Anything else, the empty amount of a cleared field too, is opaque text.
   otherwise:
-    copy: ".*"
+    copy: "(?s).*"

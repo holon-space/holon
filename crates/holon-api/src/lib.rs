@@ -286,6 +286,7 @@ pub use holon_lens::FormatError;
 pub use holon_lens::QUANTITY_MARKER_KEY;
 pub use holon_lens::Quantity;
 pub use holon_lens::QuantityCell;
+pub use holon_lens::bundled_names;
 pub use holon_lens::quantity;
 // The guard AST, the transition-arc vocabulary and the dynamic `Value` live in
 // the leaf crate `holon-pattern` (reachable from `holon-macros`, which parses

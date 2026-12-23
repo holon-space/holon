@@ -2,17 +2,20 @@
 //! GetPut: print(parse(s), s) == s. PutGet: parse(print(q, s)) == q.
 //! CreateGet: parse(print(q)) == q.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 use holon_lens::Format;
 use holon_lens::FormatError;
 use holon_lens::bundled;
+use holon_lens::bundled_names;
 use holon_lens::quantity::Amount;
 use holon_lens::quantity::Quantity;
 use holon_lens::quantity::Rational;
 use holon_lens::quantity::Term;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 static TSL: LazyLock<Arc<Format>> = LazyLock::new(|| bundled("tsl_count").unwrap());
 static COOK: LazyLock<Arc<Format>> = LazyLock::new(|| bundled("cooklang_quantity").unwrap());
@@ -302,5 +305,146 @@ proptest! {
         for (n, d) in [(29890635088163560541127132423768202995, 135), (m * 10i128.pow(e), d)] {
             tsl_refuses_past_the_bound(n, d)?;
         }
+    }
+}
+
+/// Any Unicode text, with weight on the chars that formats treat specially.
+fn any_text() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        3 => Just("\n".to_string()),
+        1 => Just("\r".to_string()),
+        2 => Just("%".to_string()),
+        2 => Just("+".to_string()),
+        3 => " {1,2}",
+        4 => digits(4),
+        2 => prop::sample::select(UNITS).prop_map(str::to_string),
+        4 => any::<char>().prop_map(String::from),
+    ];
+    prop::collection::vec(piece, 0..8).prop_map(|pieces| pieces.concat())
+}
+
+fn reads_back(f: &Format, s: &str) -> Result<(), TestCaseError> {
+    let parsed = f.parse(s).map_err(fail)?;
+    prop_assert_eq!(f.print(parsed.as_ref(), Some(s)).map_err(fail)?, s);
+    Ok(())
+}
+
+/// A text with a line break is opaque: never a number with a unit, and an
+/// edit replaces the whole of it.
+fn tsl_line_break_is_opaque(s: &str) -> Result<(), TestCaseError> {
+    let opaque = Quantity::one(Amount::Text(s.to_string()), None);
+    prop_assert_eq!(TSL.parse(s).map_err(fail)?, Some(opaque));
+    let three_kg = Quantity::one(Amount::Exact(Rational::int(3)), Some("kg"));
+    prop_assert_eq!(TSL.print(Some(&three_kg), Some(s)).map_err(fail)?, "3kg");
+    Ok(())
+}
+
+#[test]
+fn a_format_reads_every_text_or_names_one_it_refuses() {
+    assert_eq!(TSL.unreadable_text(), None, "tsl_count reads every text");
+    let reads_all: Vec<Arc<Format>> = bundled_names()
+        .map(|name| bundled(name).unwrap())
+        .filter(|f| match f.unreadable_text() {
+            None => true,
+            Some(t) => {
+                assert!(f.parse(&t).is_err(), "{f:?} reads {t:?}");
+                false
+            }
+        })
+        .collect();
+    let check = |s: &str| {
+        reads_all.iter().try_for_each(|f| reads_back(f, s))?;
+        if s.contains('\n') {
+            tsl_line_break_is_opaque(s)?;
+        }
+        Ok(())
+    };
+    for s in ["", "1", "1\n", "2kg\n", "2kg\nfresh", "1 %% x"] {
+        check(s).unwrap_or_else(|e: TestCaseError| panic!("{s:?}: {e}"));
+    }
+
+    const CASES: u32 = 2000;
+    let line_breaks = std::cell::Cell::new(0);
+    TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(CASES)
+    })
+    .run(&any_text(), |s| {
+        line_breaks.set(line_breaks.get() + u32::from(s.contains('\n')));
+        check(&s)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    println!(
+        "{} of {CASES} drawn texts have a line break",
+        line_breaks.get()
+    );
+    assert!(line_breaks.get() > CASES / 4);
+}
+
+const READS_ALL: &str = "(?s).*";
+
+fn union_of_constants(texts: &BTreeSet<String>, otherwise: Option<&str>) -> Format {
+    use serde_yaml::Mapping;
+    use serde_yaml::Value;
+    let one = |key: &str, v: Value| Value::from(Mapping::from_iter([(key.into(), v)]));
+    let cases: Vec<Value> = texts
+        .iter()
+        .map(|t| one("const", t.as_str().into()))
+        .collect();
+    let mut lens = one("union", cases.into());
+    if let Some(regex) = otherwise {
+        lens["otherwise"] = one("copy", regex.into());
+    }
+    let mut declaration = one("lens", lens);
+    declaration["name"] = "drawn".into();
+    declaration["target"] = "quantity".into();
+    Format::from_yaml(&serde_yaml::to_string(&declaration).unwrap()).unwrap()
+}
+
+/// Only an `otherwise` over all chars makes a format total; the text named for
+/// any other declaration is refused, and every shorter one reads.
+fn names_a_shortest_refused_text(
+    texts: &BTreeSet<String>,
+    otherwise: Option<&str>,
+) -> Result<(), TestCaseError> {
+    let f = union_of_constants(texts, otherwise);
+    let refused = f.unreadable_text();
+    prop_assert_eq!(refused.is_none(), otherwise == Some(READS_ALL));
+    if let Some(t) = refused {
+        prop_assert!(f.parse(&t).is_err(), "{:?} is readable", t);
+        let shorter = ["", "a", "1", " ", "%", "\n", "\r", "ü"];
+        for s in shorter
+            .iter()
+            .filter(|s| s.chars().count() < t.chars().count())
+        {
+            prop_assert!(f.parse(s).is_ok(), "{:?} is shorter than {:?}", s, t);
+        }
+    }
+    Ok(())
+}
+
+const OTHERWISE: [Option<&str>; 4] = [None, Some(".*"), Some(READS_ALL), Some("[^%]*")];
+
+#[test]
+fn each_otherwise_names_a_shortest_refused_text() {
+    let mut wrong = vec![];
+    for otherwise in OTHERWISE {
+        for texts in [&["1"][..], &["%"], &["\n"], &["", "%", "\n"]] {
+            let texts = texts.iter().map(|t| t.to_string()).collect();
+            if let Err(e) = names_a_shortest_refused_text(&texts, otherwise) {
+                wrong.push(format!("{texts:?} otherwise {otherwise:?}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+proptest! {
+    #[test]
+    fn a_drawn_union_names_a_shortest_refused_text(
+        texts in prop::collection::btree_set("[a1 %\n\r]{0,2}", 1..=3),
+        otherwise in prop::sample::select(&OTHERWISE[..]),
+    ) {
+        names_a_shortest_refused_text(&texts, otherwise)?;
     }
 }
