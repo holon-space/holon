@@ -267,7 +267,9 @@ class ScratchRepo:
 
     def __init__(self, root):
         self.repo, self.bin, self.ran = root / "repo", root / "bin", root / "ran"
-        self.just = shutil.which("just")
+        # The gate's recording shim runs the next `just` on PATH: below, that is this repo's own one, which would run the shim again.
+        self.just = shutil.which("just", path=os.pathsep.join(
+            d for d in os.environ["PATH"].split(os.pathsep) if Path(d).resolve() != REPO / "scripts/shims"))
         shutil.copytree(REPO / SPECS, self.repo / SPECS, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(REPO / "justfile", self.repo / "justfile")
         scripts = [p for folder in ("scripts", SPECS) for p in (REPO / folder).rglob("*")
