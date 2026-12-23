@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::RwLock;
+
+use tokio::sync::watch;
 
 /// The compilation/runtime status of one advice-rule block.
 ///
@@ -63,8 +64,14 @@ impl std::fmt::Display for AdviceRuleStatus {
 /// The engine's reconciler task is the sole writer; the UI watchers are
 /// readers. Reads clone the status out so no lock is held across the caller's
 /// `await`.
-#[derive(Clone, Default)]
-pub struct AdviceRuleStatusHandle(Arc<RwLock<HashMap<String, AdviceRuleStatus>>>);
+#[derive(Clone)]
+pub struct AdviceRuleStatusHandle(Arc<watch::Sender<HashMap<String, AdviceRuleStatus>>>);
+
+impl Default for AdviceRuleStatusHandle {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(HashMap::new()).0))
+    }
+}
 
 impl AdviceRuleStatusHandle {
     /// A fresh, empty handle (the no-advice / no-Turso default).
@@ -74,26 +81,30 @@ impl AdviceRuleStatusHandle {
 
     /// Record (or overwrite) the status for a rule block id.
     pub fn set(&self, block_id: impl Into<String>, status: AdviceRuleStatus) {
-        self.0
-            .write()
-            .expect("advice status map poisoned")
-            .insert(block_id.into(), status);
+        self.0.send_modify(|all| {
+            all.insert(block_id.into(), status);
+        });
     }
 
     /// Forget any status for a rule block id (e.g. the block was deleted).
     pub fn clear(&self, block_id: &str) {
-        self.0
-            .write()
-            .expect("advice status map poisoned")
-            .remove(block_id);
+        self.0.send_modify(|all| {
+            all.remove(block_id);
+        });
     }
 
     /// The current status for a block id, cloned out (no lock held on return).
     pub fn get(&self, block_id: &str) -> Option<AdviceRuleStatus> {
-        self.0
-            .read()
-            .expect("advice status map poisoned")
-            .get(block_id)
-            .cloned()
+        self.0.borrow().get(block_id).cloned()
+    }
+
+    /// The status that replaces the render of a block, if it has one.
+    pub fn error(&self, block_id: &str) -> Option<AdviceRuleStatus> {
+        self.get(block_id).filter(|status| !status.is_active())
+    }
+
+    /// Moves after each write, for any block.
+    pub fn changes(&self) -> watch::Receiver<HashMap<String, AdviceRuleStatus>> {
+        self.0.subscribe()
     }
 }

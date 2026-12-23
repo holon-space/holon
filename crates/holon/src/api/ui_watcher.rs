@@ -45,6 +45,9 @@ enum RenderTrigger {
     /// whether a perspective without displayable panels is pending or an
     /// error — increment generation.
     LayoutSeedSettled,
+    /// The error on this advice-rule block came, changed or went — increment
+    /// generation.
+    AdviceErrorChange,
     /// User requested a different entity profile variant — same generation,
     /// but the data forwarder restarts with the updated profile context
     /// (fixing the stale-context bug in the previous implementation).
@@ -179,6 +182,8 @@ pub async fn watch_ui(engine: Arc<BackendEngine>, block_id: EntityUri) -> Result
     let trigger_stream = merge_triggers(
         struct_stream,
         focus_stream,
+        engine.advice_status().clone(),
+        &block_id,
         layout_seed,
         command_rx,
         profile_signal,
@@ -221,12 +226,37 @@ impl UiWatcher for BackendEngine {
 fn merge_triggers(
     struct_stream: RowChangeStream,
     focus_stream: RowChangeStream,
+    advice_status: holon_advice::AdviceRuleStatusHandle,
+    block_id: &EntityUri,
     layout_seed: Option<tokio::sync::watch::Receiver<LayoutSeedPhase>>,
     command_rx: mpsc::Receiver<WatcherCommand>,
     profile_signal: futures_signals::signal::Mutable<Arc<crate::entity_profile::ProfileCache>>,
     aborts: &mut ActorAbortGuard,
 ) -> ReceiverStream<RenderTrigger> {
     let (tx, rx) = mpsc::channel(64);
+
+    // Read before the initial render: an error that comes after it is a change.
+    let mut advice_changes = advice_status.changes();
+    let mut advice_error = advice_status.error(block_id.as_str());
+    let advice_block = block_id.clone();
+    let tx_advice = tx.clone();
+    let advice_handle = tokio::spawn(async move {
+        while advice_changes.changed().await.is_ok() {
+            let now = advice_status.error(advice_block.as_str());
+            if now == advice_error {
+                continue;
+            }
+            advice_error = now;
+            if tx_advice
+                .send(RenderTrigger::AdviceErrorChange)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    aborts.push(advice_handle.abort_handle());
 
     // Initial trigger
     let tx_init = tx.clone();
@@ -353,6 +383,10 @@ async fn run_reactive_watcher(
                 generation += 1;
                 tracing::info!("[UiWatcher] Layout seed settled — re-rendering '{block_id}'");
             }
+            RenderTrigger::AdviceErrorChange => {
+                generation += 1;
+                tracing::info!("[UiWatcher] Advice error of '{block_id}' changed — re-rendering");
+            }
             RenderTrigger::VariantChange(v) => {
                 variant = Some(v.clone());
                 tracing::info!("[UiWatcher] SetVariant('{v}') for block '{block_id}'");
@@ -452,9 +486,7 @@ async fn render_and_forward(
         // render replaced by the error surface, so parse errors and async DDL
         // failures are visible in place (v1 replaces, like the existing
         // render-failure path; over-cap banner comes later).
-        if let Some(status) = engine.advice_status().get(block_id.as_str())
-            && !status.is_active()
-        {
+        if let Some(status) = engine.advice_status().error(block_id.as_str()) {
             let _ = tx
                 .send(UiEvent::Structure {
                     render_expr: error_render_expr(&format!("advice rule: {status}")),
