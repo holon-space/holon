@@ -22,6 +22,10 @@ use futures_signals::signal_vec::SignalVecExt;
 use futures_signals::signal_vec::VecDiff;
 use holon_api::EntityUri;
 use holon_api::ReactiveRowProvider;
+use holon_api::render_eval::AFTER_ALL_ROWS;
+use holon_api::render_eval::SortKey;
+use holon_api::render_eval::SortRank;
+use holon_api::render_eval::sorted_rows;
 use holon_api::render_types::RenderExpr;
 
 use crate::reactive_view_model::CollectionVariant;
@@ -208,10 +212,9 @@ fn creation_slot_keyed_row(
         "parent_id".to_string(),
         Value::String(parent.as_str().to_string()),
     );
-    // Max-scalar string sentinel so the slot sorts last (see `Static` note).
     row.insert(
         "sort_key".to_string(),
-        Value::String("\u{10FFFF}".to_string()),
+        Value::String(AFTER_ALL_ROWS.to_string()),
     );
     let key =
         holon_api::data_row_entity_uri(&row).expect("creation-slot row carries an 'id' column");
@@ -495,7 +498,7 @@ fn placed_occurrence_row(
     );
     row.insert(
         "sort_key".to_string(),
-        Value::String("\u{10FFFF}".to_string()),
+        Value::String(AFTER_ALL_ROWS.to_string()),
     );
     Arc::new(row)
 }
@@ -605,7 +608,7 @@ pub(crate) fn caret_is_on_row(
 pub struct CollectionConfig {
     pub layout: CollectionVariant,
     pub item_template: RenderExpr,
-    pub sort_key: Option<String>,
+    pub sort_key: Option<SortKey>,
     /// When set, the driver appends a virtual editable placeholder after all
     /// real rows. The virtual entity is rendered through the normal entity
     /// profile pipeline via `render_entity()`.
@@ -675,7 +678,7 @@ enum ReactiveViewInner {
         /// When set, the driver sorts incoming rows by this column name
         /// before pushing them into `items`. Only plain `col(name)` sort keys
         /// are supported — expression-derived keys are a compile error.
-        sort_key: Option<String>,
+        sort_key: Option<SortKey>,
         /// Container-query allocation for this collection's subtree.
         /// See `Block::space` for the full story.
         space: Mutable<Option<AvailableSpace>>,
@@ -726,7 +729,7 @@ enum ReactiveViewInner {
         lane_order: Vec<String>,
         /// Per-card sort column inside a lane. Rows missing this column
         /// fall back to insertion order.
-        sort_key: Option<String>,
+        sort_key: Option<SortKey>,
         /// Container-query allocation for this collection's subtree.
         space: Mutable<Option<AvailableSpace>>,
     },
@@ -888,7 +891,7 @@ impl ReactiveView {
         lane_field: String,
         lane_label_default: String,
         lane_order: Vec<String>,
-        sort_key: Option<String>,
+        sort_key: Option<SortKey>,
         initial_space: Option<AvailableSpace>,
         rules: Vec<holon_api::render_types::RuleSpec>,
     ) -> Self {
@@ -1184,7 +1187,6 @@ impl ReactiveView {
         services: Arc<dyn crate::reactive::BuilderServices>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         use holon_api::widget_spec::data_row_parent_id as extract_parent_id;
-        use holon_api::widget_spec::data_row_sort_key as extract_sort_key;
 
         use crate::mutable_tree::MutableTree;
 
@@ -1211,7 +1213,7 @@ impl ReactiveView {
         let tmpl = item_template.clone();
         let space_handle = space.clone();
 
-        let config_sort_key: Option<String> = match &self.inner {
+        let config_sort_key: Option<SortKey> = match &self.inner {
             ReactiveViewInner::Collection { sort_key, .. } => sort_key.clone(),
             _ => None,
         };
@@ -1411,27 +1413,9 @@ impl ReactiveView {
             depth
         }
 
-        let get_sort_key: Arc<dyn Fn(&holon_api::widget_spec::DataRow) -> String + Send + Sync> = {
-            Arc::new(move |row: &holon_api::widget_spec::DataRow| -> String {
-                match &config_sort_key {
-                    Some(spec) => {
-                        // Honor the `-`-prefixed DESCENDING convention (e.g.
-                        // `sortkey: "-content"` for the newest-first journal
-                        // feed). The tree sorts keys ascending, so a descending
-                        // spec inverts the key ordering — mirroring the static
-                        // path's `sorted_rows` reverse.
-                        let (col, descending) = holon_api::render_eval::parse_sort_key(spec);
-                        let key = holon_api::render_eval::sort_value(row.get(col));
-                        if descending {
-                            holon_api::render_eval::reverse_order_key(&key)
-                        } else {
-                            key
-                        }
-                    }
-                    None => extract_sort_key(row),
-                }
-            })
-        };
+        let sort_key = config_sort_key.unwrap_or_else(SortKey::store_order);
+        let get_sort_key: Arc<dyn Fn(&holon_api::widget_spec::DataRow) -> SortRank + Send + Sync> =
+            Arc::new(move |row| sort_key.rank(row));
 
         let data_driver = {
             let tree = tree.clone();
@@ -1478,7 +1462,7 @@ impl ReactiveView {
                     let parent_key = |row: &holon_api::widget_spec::DataRow| {
                         extract_parent_id(row).map(|p| (p, holon_api::Occurrence::Canonical))
                     };
-                    let reinterpret_adopted = |tree: &mut crate::mutable_tree::MutableTree,
+                    let reinterpret_adopted = |tree: &mut MutableTree<SortRank>,
                                                row_map: &HashMap<
                         holon_api::RowKey,
                         Arc<holon_api::widget_spec::DataRow>,
@@ -1488,7 +1472,7 @@ impl ReactiveView {
                                                get_sort_key: &dyn Fn(
                         &holon_api::widget_spec::DataRow,
                     )
-                        -> String| {
+                        -> SortRank| {
                         for id in adopted {
                             let Some(row) = row_map.get(&id).cloned() else {
                                 continue;
@@ -1508,7 +1492,7 @@ impl ReactiveView {
                     // `adopt_orphans` re-attaches it. Skipping this desyncs
                     // `key_index` from upstream indices and strands the
                     // survivors for `tree.update` to trip over.
-                    let reinstate_evicted = |tree: &mut crate::mutable_tree::MutableTree,
+                    let reinstate_evicted = |tree: &mut MutableTree<SortRank>,
                                              row_map: &HashMap<
                         holon_api::RowKey,
                         Arc<holon_api::widget_spec::DataRow>,
@@ -1518,7 +1502,7 @@ impl ReactiveView {
                                              get_sort_key: &dyn Fn(
                         &holon_api::widget_spec::DataRow,
                     )
-                        -> String| {
+                        -> SortRank| {
                         for id in evicted {
                             let row = row_map
                             .get(&id)
@@ -1806,7 +1790,7 @@ impl ReactiveView {
                             // The row_map lock is released before the tree lock
                             // is taken (the data driver takes tree, then
                             // row_map).
-                            let updates: Vec<crate::mutable_tree::TreeEntry> = {
+                            let updates: Vec<crate::mutable_tree::TreeEntry<SortRank>> = {
                                 let rm = row_map.lock().unwrap();
                                 affected
                                     .iter()
@@ -2003,21 +1987,8 @@ impl ReactiveView {
             let interpret = interpret_and_attach.clone();
             Arc::new(move || {
                 let mut ordered = entries.lock().unwrap().clone();
-                if let Some(ref spec) = sort_key {
-                    // Honor the `-`-prefixed DESCENDING convention (e.g.
-                    // `sortkey: "-content"` for the newest-first journal feed).
-                    // The raw spec is a sort DIRECTIVE, not a column name —
-                    // using it verbatim as `row.get("-content")` finds no
-                    // column and silently degrades to the `ka.cmp(kb)`
-                    // arrival-order tie (dogfood #6 row 34: feed rendered
-                    // arrival-order). Mirrors the static `sorted_rows` +
-                    // tree-driver `parse_sort_key`.
-                    let (col, descending) = holon_api::render_eval::parse_sort_key(spec);
-                    ordered.sort_by(|(ka, a), (kb, b)| {
-                        let ord = holon_api::render_eval::cmp_values(a.get(col), b.get(col));
-                        let ord = if descending { ord.reverse() } else { ord };
-                        ord.then_with(|| ka.cmp(kb))
-                    });
+                if let Some(sort_key) = &sort_key {
+                    ordered.sort_by_cached_key(|(key, row)| (sort_key.rank(row), key.clone()));
                 }
                 let mut pass = inputs.pass();
                 let items: Vec<Arc<ReactiveViewModel>> = ordered
@@ -2162,7 +2133,7 @@ impl ReactiveView {
         lane_field: &str,
         lane_label_default: &str,
         lane_order: &[String],
-        sort_key: &Option<String>,
+        sort_key: &Option<SortKey>,
         space: &Mutable<Option<AvailableSpace>>,
         services: Arc<dyn crate::reactive::BuilderServices>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -2264,30 +2235,8 @@ impl ReactiveView {
                     buckets.entry(title).or_default().push(row.clone());
                 }
 
-                // Sort within each bucket by sort_key when configured. The
-                // spec is a sort DIRECTIVE, not a column name — a `-` prefix
-                // means DESCENDING (mirrors the flat driver's `full_rebuild`
-                // and the tree driver's `get_sort_key`); using it verbatim
-                // finds no column and degrades to the id tie-break.
-                if let Some(ref spec) = sort_key {
-                    let (key, descending) = holon_api::render_eval::parse_sort_key(spec);
-                    for rows in buckets.values_mut() {
-                        rows.sort_by(|a, b| {
-                            let ord = holon_api::render_eval::cmp_values(a.get(key), b.get(key));
-                            let ord = if descending { ord.reverse() } else { ord };
-                            ord.then_with(|| {
-                                // ALLOW(raw_row_id_column): key — sort
-                                // tie-break; the id orders rows and resolves
-                                // nothing
-                                let id_a = a.get("id").and_then(|v| v.as_string()).unwrap_or("");
-                                // ALLOW(raw_row_id_column): key — sort
-                                // tie-break; the id orders rows and resolves
-                                // nothing
-                                let id_b = b.get("id").and_then(|v| v.as_string()).unwrap_or("");
-                                id_a.cmp(id_b)
-                            })
-                        });
-                    }
+                for rows in buckets.values_mut() {
+                    *rows = sorted_rows(rows, sort_key.as_ref());
                 }
 
                 // Order lanes: caller-preferred first (only those present),
@@ -3321,33 +3270,14 @@ mod tests {
             ..proptest::test_runner::Config::default()
         })]
 
-        /// Sort-order contract between the virtual-child creation slot and real
-        /// `FractionalIndex` sibling keys.
-        ///
-        /// `AppendedRowsProvider` (creation-slot case) appends its creation row
-        /// with a sentinel `sort_key` intending "sorts last". But the
-        /// tree driver (`get_sort_key` → `mutable_tree::SortedChild`) orders
-        /// siblings by the *string* produced by
-        /// `holon_api::render_eval::sort_value`, which encodes a float via its
-        /// IEEE-754 bits as a 20-digit decimal (f64::MAX → "18442240474082181119",
-        /// leading '1'). Real rows carry raw hex `FractionalIndex` strings
-        /// ("A0", "7F80", "80", …) whose leading bytes are '2'..'F'. Since
-        /// '1' < '2'..'F' lexicographically, the virtual row sorts FIRST, not
-        /// last — the creation slot jumps to the top of every child list.
-        ///
-        /// This test asserts the intended contract (virtual sorts AFTER any
-        /// real key) and is RED until the sentinel-key fix lands.
-        /// See devlog/2026-07-05-011500-gpui-dogfood-triage.md issue #4.
+        /// The creation slot stands after every real sibling, whatever the
+        /// direction of the view's sort key.
         #[test]
         fn virtual_child_sort_key_sorts_after_any_fractional_index_key(
             positions in proptest::collection::vec(0usize..8usize, 1..40),
         ) {
-            use holon_api::render_eval::sort_value;
-
             // Pull the virtual row's sort_key from an ACTUAL constructed
-            // provider so the test tracks the real production value (not a
-            // hand-copied f64::MAX), then encode it through the SAME code path
-            // the tree driver uses (`get_sort_key` → `sort_value`).
+            // provider so the test tracks the real production value.
             let slot = VirtualChildSlot {
                 defaults: HashMap::new(),
                 parent_id: EntityUri::block("parent-under-test"),
@@ -3376,7 +3306,6 @@ mod tests {
                     crate::row_origin::RowOrigin::from_row(r).is_creation_placeholder()
                 })
                 .expect("creation slot row present");
-            let virtual_encoded = sort_value(slot_row.get("sort_key"));
 
             let mut keys = mint_fractional_keys(&positions);
             // Always include an after-chain off the greatest key so far (the
@@ -3395,25 +3324,16 @@ mod tests {
             }
             keys.push(holon_core::fractional_index::default_sort_key());
 
-            for k in &keys {
-                // SortedChild::cmp orders by `sort_key.cmp(other.sort_key)` first;
-                // the id tiebreak only fires on equal keys, which never happens
-                // here — so this String cmp IS the decisive sibling comparison.
-                let real_encoded = sort_value(Some(&Value::String(k.clone())));
-                let ord = virtual_encoded.cmp(&real_encoded);
-                proptest::prop_assert_eq!(
-                    ord,
-                    std::cmp::Ordering::Greater,
-                    "virtual creation-slot sort_key {:?} must sort AFTER real \
-                     FractionalIndex key {:?} (encoded {:?}), but it sorts {:?}. \
-                     f64::MAX encodes to a leading-'1' decimal that loses the \
-                     lexicographic race against hex keys — the virtual row jumps \
-                     to the TOP of the child list. RED until the sentinel fix lands.",
-                    virtual_encoded,
-                    k,
-                    real_encoded,
-                    ord
-                );
+            for descending in [false, true] {
+                let sort_key = SortKey { descending, ..SortKey::store_order() };
+                for k in &keys {
+                    let real =
+                        DataRow::from([("sort_key".to_string(), Value::String(k.clone()))]);
+                    proptest::prop_assert!(
+                        sort_key.rank(slot_row) > sort_key.rank(&real),
+                        "the creation slot must stand after the key {k:?} (descending: {descending})"
+                    );
+                }
             }
         }
     }
@@ -3738,7 +3658,7 @@ mod tests {
             CollectionConfig {
                 layout: CollectionVariant::from_name("list", 0.0).expect("`list` layout"),
                 item_template,
-                sort_key: Some("-content".to_string()),
+                sort_key: Some(SortKey::parse("-content").unwrap()),
                 virtual_child: None,
                 rules: Vec::new(),
                 context_root_id: None,
@@ -3822,7 +3742,7 @@ mod tests {
             CollectionConfig {
                 layout: CollectionVariant::from_name("list", 0.0).expect("`list` layout"),
                 item_template,
-                sort_key: Some("-content".to_string()),
+                sort_key: Some(SortKey::parse("-content").unwrap()),
                 virtual_child: None,
                 rules: Vec::new(),
                 context_root_id: None,
@@ -3932,7 +3852,7 @@ mod tests {
         model: &std::collections::BTreeMap<String, Arc<DataRow>>,
         spec: &str,
     ) -> Vec<String> {
-        let (col, descending) = holon_api::render_eval::parse_sort_key(spec);
+        let sort_key = SortKey::parse(spec).expect("the spec names a column");
         let mut rows: Vec<(holon_api::EntityUri, Arc<DataRow>)> = model
             .values()
             .map(|row| {
@@ -3940,11 +3860,7 @@ mod tests {
                 (uri, row.clone())
             })
             .collect();
-        rows.sort_by(|(ka, a), (kb, b)| {
-            let ord = holon_api::render_eval::cmp_values(a.get(col), b.get(col));
-            let ord = if descending { ord.reverse() } else { ord };
-            ord.then_with(|| ka.cmp(kb))
-        });
+        rows.sort_by_cached_key(|(key, row)| (sort_key.rank(row), key.clone()));
         rows.iter()
             .map(|(_, row)| {
                 row.get("id")
@@ -3985,7 +3901,7 @@ mod tests {
             CollectionConfig {
                 layout: CollectionVariant::from_name("list", 0.0).expect("`list` layout"),
                 item_template,
-                sort_key: Some(spec.to_string()),
+                sort_key: Some(SortKey::parse(spec).expect("the spec names a column")),
                 virtual_child: None,
                 rules: Vec::new(),
                 context_root_id: None,

@@ -10,6 +10,7 @@ use holon_api::render_eval::CallKind;
 use holon_api::render_eval::EvalEnv;
 use holon_api::render_eval::OutlineTree;
 use holon_api::render_eval::ResolvedArgs;
+use holon_api::render_eval::SortKey;
 use holon_api::render_eval::ValueFnLookup;
 use holon_api::render_eval::choose_branch;
 use holon_api::render_eval::column_ref_name;
@@ -620,27 +621,29 @@ pub struct TreeInputs<'a> {
     pub item_template: &'a RenderExpr,
     /// Row column holding each row's parent id.
     pub parent_id_col: &'a str,
-    /// Row column each sibling bucket is sorted by.
-    pub sort_col: &'a str,
+    /// The order of each sibling bucket.
+    pub sort_key: &'a SortKey,
+    /// The order of the roots, when a level-0 rule declares one.
+    pub root_sort_key: Option<&'a SortKey>,
     /// The collection's parsed `rules:`.
     pub rules: &'a [holon_api::render_types::RuleSpec],
 }
 
 impl<'a> TreeInputs<'a> {
-    /// Build from the widget's `item_template` / `parent_id` / `sortkey`
-    /// expressions. The two column args are authored as `col("x")`; anything
-    /// else (absent, or a non-column expression) means the conventional
-    /// column name.
+    /// `parent_id` is authored as `col("x")`; anything else (absent, or a
+    /// non-column expression) means the conventional column name.
     pub fn new(
         item_template: &'a RenderExpr,
         parent_id: Option<&'a RenderExpr>,
-        sortkey: Option<&'a RenderExpr>,
+        sort_key: &'a SortKey,
+        root_sort_key: Option<&'a SortKey>,
         rules: &'a [holon_api::render_types::RuleSpec],
     ) -> Self {
         Self {
             item_template,
             parent_id_col: parent_id.and_then(column_ref_name).unwrap_or("parent_id"),
-            sort_col: sortkey.and_then(column_ref_name).unwrap_or("sort_key"),
+            sort_key,
+            root_sort_key,
             rules,
         }
     }
@@ -685,7 +688,8 @@ pub fn shared_tree_build<W: WithEntity>(
     let TreeInputs {
         item_template: tmpl,
         parent_id_col,
-        sort_col,
+        sort_key,
+        root_sort_key,
         rules,
     } = *inputs;
 
@@ -698,15 +702,8 @@ pub fn shared_tree_build<W: WithEntity>(
     // `rules:` predicates can match `eq("level", 0)` for root rows or
     // `gt("depth", 1)` for deeply-nested rows.
 
-    // RULING C1': roots may sort by a per-level ROOT key the render declares
-    // through the SAME rules mechanism as the level-0 role/bullet overrides (a
-    // `sortkey` inside a level-0 rule), so a tree honors its backing query's
-    // top-level `ORDER BY` (which the CDC pipeline's `HashMap` accumulator
-    // drops the row order of) for roots while child buckets keep `sort_col`.
-    // `None` = no declared root key = pre-C1' behavior.
-    let root_sort_key = crate::row_pipeline::extract_root_sort_key(rules);
     let context_root_id = collection_context_root_id(ba);
-    let tree = OutlineTree::from_rows(rows, parent_id_col, sort_col, root_sort_key.as_deref());
+    let tree = OutlineTree::from_rows(rows, parent_id_col, sort_key, root_sort_key);
     tree.walk_depth_first(|resolved_row, depth| {
         // Tree adjusts `ctx.depth` before the pipeline applies, so child
         // builders see the cumulative depth (parent's + tree's own).

@@ -70,7 +70,7 @@ pub enum CollectionData {
     Streaming {
         item_template: RenderExpr,
         data_source: std::sync::Arc<dyn holon_api::ReactiveRowProvider>,
-        sort_key: Option<String>,
+        sort_key: Option<holon_api::render_eval::SortKey>,
         /// Optional `rules:` arg parsed by the macro and threaded through to
         /// the streaming driver, which evaluates each rule's predicate per
         /// row and merges matching `override` maps into the row's
@@ -2075,7 +2075,7 @@ impl ReactiveViewModel {
         data_source: std::sync::Arc<dyn holon_api::ReactiveRowProvider>,
         gap: f32,
         flow: ItemFlow,
-        sort_key: Option<String>,
+        sort_key: Option<holon_api::render_eval::SortKey>,
         parent_space: Option<crate::render_context::AvailableSpace>,
         child_space_fn: Option<std::sync::Arc<crate::reactive_view::ChildSpaceFn>>,
         virtual_child: Option<crate::reactive_view::VirtualChildSlot>,

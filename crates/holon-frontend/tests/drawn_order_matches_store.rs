@@ -1046,7 +1046,11 @@ fn columns_read(expr: &RenderExpr, out: &mut BTreeSet<String>) {
             },
         ) = (name, value)
         {
-            out.insert(holon_api::render_eval::parse_sort_key(spec).0.to_string());
+            out.insert(
+                holon_api::render_eval::SortKey::parse(spec)
+                    .expect("a column")
+                    .column,
+            );
         }
     };
     match expr {

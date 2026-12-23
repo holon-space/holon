@@ -143,7 +143,10 @@ holon_macros::widget_builder! {
             .get_template("item_template")
             .or(ba.args.get_template("item"))
             .cloned();
-        let sort_key = holon_api::render_eval::sort_key_column(ba.args).map(|s| s.to_string());
+        let sort_key = match holon_api::render_eval::SortKey::from_args(ba.args) {
+            Ok(sort_key) => sort_key,
+            Err(msg) => return ViewModel::error("columns", msg),
+        };
 
         // Data-source precedence mirrors the macro's `Collection` extraction:
         // explicit `collection:` named arg (populated by `resolve_args_with`
@@ -187,7 +190,7 @@ holon_macros::widget_builder! {
                 // Snapshot over ctx.data_rows. Partition per-row so that
                 // if_space inside the template sees the slot width.
                 let sorted =
-                    holon_api::render_eval::sorted_rows(&ba.ctx.data_rows, sort_key.as_deref());
+                    holon_api::render_eval::sorted_rows(&ba.ctx.data_rows, sort_key.as_ref());
                 let count = sorted.len();
                 let items: Vec<ViewModel> = sorted
                     .into_iter()

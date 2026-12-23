@@ -22,7 +22,7 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
 
-const VIEWS: [&str; 5] = ["list", "table", "columns", "tree", "outline"];
+const VIEWS: [&str; 6] = ["list", "table", "columns", "tree", "outline", "board"];
 
 /// The values of the sort column, one row each.
 type Column = Vec<Value>;
@@ -53,7 +53,7 @@ fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::String(a), Value::String(b)) => a.cmp(b),
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b).expect("finite"),
         other => panic!("one kind of value in a column, not {other:?}"),
     }
 }

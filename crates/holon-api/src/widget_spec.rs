@@ -136,20 +136,6 @@ pub fn data_row_parent_id(row: &DataRow) -> Option<EntityUri> {
         .and_then(|id| id.entity())
 }
 
-/// Typed accessor for the sibling-ordering key of a row.
-///
-/// `sort_key` (the Loro/Turso fractional index) is the authority: it can
-/// represent an insert *between* two siblings, which the legacy integer
-/// `sequence` cannot. `split_block` gives its new block a fractional `sort_key`
-/// between the source and the next sibling but no `sequence` — preferring
-/// `sequence` here sorted that new block to the end (its absent `sequence`
-/// lost to the existing 0,1,2…). Prefer `sort_key`, falling back to `sequence`
-/// only for rows that predate the fractional index.
-pub fn data_row_sort_key(row: &DataRow) -> String {
-    let v = row.get("sort_key").or_else(|| row.get("sequence"));
-    crate::render_eval::sort_value(v)
-}
-
 /// Deterministic content hash of a value-shaped row.
 ///
 /// Stable across incremental matview recompute: a matview `_rowid` is NOT

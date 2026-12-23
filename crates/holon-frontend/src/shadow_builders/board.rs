@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use holon_api::ReactiveRowProvider;
+use holon_api::render_eval::SortKey;
+use holon_api::render_eval::sorted_rows;
 
 use super::prelude::*;
 
@@ -31,6 +33,8 @@ use super::prelude::*;
 //   lanes sort lexicographically (deterministic across reloads).
 // - `lane_label_default: "No status"` — title used for the lane that collects
 //   rows whose `lane_field` value is missing or the empty string.
+// - `sortkey` — order of the cards in a lane, the order of the store by
+//   default. Inline rows keep the order of their author.
 // - `lane_width` — pixel width override for each lane (default: GPUI side).
 //
 // The "static positional" shape (`board(board_lane(...), board_lane(...))`)
@@ -52,6 +56,10 @@ holon_macros::widget_builder! {
         };
         let rules = match crate::row_pipeline::parse_rules_arg(ba.args.named.get("rules")) {
             Ok(rules) => rules,
+            Err(msg) => return ViewModel::error("board", msg),
+        };
+        let sort_key = match SortKey::from_args(ba.args) {
+            Ok(sort_key) => sort_key.unwrap_or_else(SortKey::store_order),
             Err(msg) => return ViewModel::error("board", msg),
         };
         let lane_field = ba
@@ -146,7 +154,7 @@ holon_macros::widget_builder! {
                     lane_field.clone(),
                     lane_label_default.clone(),
                     lane_order_pref.clone(),
-                    Some("sort_key".to_string()),
+                    Some(sort_key),
                     ba.ctx.available_space,
                     rules,
                 );
@@ -160,7 +168,7 @@ holon_macros::widget_builder! {
             // ── Shape 3: static (non-streaming) over ctx.data_rows ──────
             return interpret_static(
                 &tmpl,
-                &ba.ctx.data_rows,
+                &sorted_rows(&ba.ctx.data_rows, Some(&sort_key)),
                 &ba,
                 &lane_value_of,
                 &order_lanes,

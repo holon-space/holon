@@ -307,7 +307,7 @@ fn test_sorted_rows() {
             ("sort".into(), Value::Integer(3)),
         ])),
     ];
-    let sorted = sorted_rows(&rows, Some("sort"));
+    let sorted = sorted_rows(&rows, Some(&SortKey::parse("sort").unwrap()));
     assert_eq!(sorted[0].get("name"), Some(&Value::String("a".into())));
     assert_eq!(sorted[2].get("name"), Some(&Value::String("c".into())));
 
@@ -335,7 +335,7 @@ fn test_outline_tree() {
         ])),
     ];
 
-    let tree = OutlineTree::from_rows(&rows, "parent_id", "sort_key", None);
+    let tree = OutlineTree::from_rows(&rows, "parent_id", &SortKey::store_order(), None);
     assert_eq!(tree.roots.len(), 2);
 
     let items: Vec<(String, usize)> = tree.walk_depth_first(|row, depth| {
@@ -408,7 +408,12 @@ fn from_rows_roots_sort_by_root_key_children_keep_sort_key() {
             ("added_ts", i(5)),
         ]),
     ];
-    let tree = OutlineTree::from_rows(&rows, "parent_id", "sort_key", Some("-added_ts"));
+    let tree = OutlineTree::from_rows(
+        &rows,
+        "parent_id",
+        &SortKey::store_order(),
+        Some(&SortKey::parse("-added_ts").unwrap()),
+    );
     assert_eq!(
         tree_ids(&tree),
         vec![
@@ -442,7 +447,7 @@ fn from_rows_none_root_key_keeps_sort_key_order_exactly() {
             ("added_ts", i(20)),
         ]),
     ];
-    let tree = OutlineTree::from_rows(&rows, "parent_id", "sort_key", None);
+    let tree = OutlineTree::from_rows(&rows, "parent_id", &SortKey::store_order(), None);
     assert_eq!(
         tree_ids(&tree),
         vec!["zebra".to_string(), "apple".to_string()],
@@ -451,7 +456,7 @@ fn from_rows_none_root_key_keeps_sort_key_order_exactly() {
 }
 
 /// Roots that TIE on the root key fall back to `sort_key` order
-/// deterministically (the re-sort is stable over the `sort_col`-ordered
+/// deterministically (the re-sort is stable over the `sort_key`-ordered
 /// bucket). `zebra` (sort_key=1) precedes `apple` (sort_key=2) despite both
 /// having `added_ts=10`.
 #[test]
@@ -472,7 +477,12 @@ fn from_rows_root_key_ties_fall_back_to_sort_key_deterministically() {
             ("added_ts", i(10)),
         ]),
     ];
-    let tree = OutlineTree::from_rows(&rows, "parent_id", "sort_key", Some("-added_ts"));
+    let tree = OutlineTree::from_rows(
+        &rows,
+        "parent_id",
+        &SortKey::store_order(),
+        Some(&SortKey::parse("-added_ts").unwrap()),
+    );
     assert_eq!(
         tree_ids(&tree),
         vec!["zebra".to_string(), "apple".to_string()],

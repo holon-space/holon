@@ -16,45 +16,6 @@ fn empty_args() -> ResolvedArgs {
 }
 
 #[test]
-fn sort_value_orders_ints_floats_strings_and_missing() {
-    let sv = |v: &Value| sort_value(Some(v));
-
-    assert!(sv(&Value::Integer(2)) < sv(&Value::Integer(10)));
-    assert!(sv(&Value::Integer(0)) < sv(&Value::Integer(7)));
-
-    // IEEE bit-flip trick must order negatives < zero < positives.
-    assert!(sv(&Value::Float(-2.5)) < sv(&Value::Float(-1.5)));
-    assert!(sv(&Value::Float(-1.5)) < sv(&Value::Float(0.0)));
-    assert!(sv(&Value::Float(0.0)) < sv(&Value::Float(2.5)));
-    assert!(sv(&Value::Float(2.5)) < sv(&Value::Float(10.25)));
-
-    // FractionalIndex hex strings pass through untouched.
-    assert_eq!(sv(&Value::String("7F80".to_string())), "7F80");
-
-    // Missing sorts after any string/int representation.
-    let missing = sort_value(None);
-    assert_eq!(missing, "\u{10FFFF}");
-    assert!(sv(&Value::String("zz".to_string())) < missing);
-    assert!(sv(&Value::Integer(i64::MAX)) < missing);
-}
-
-#[test]
-fn cmp_values_total_order() {
-    use std::cmp::Ordering::*;
-    let int = |i: i64| Value::Integer(i);
-    let f = |x: f64| Value::Float(x);
-    let s = |x: &str| Value::String(x.to_string());
-
-    assert_eq!(cmp_values(Some(&int(1)), Some(&int(2))), Less);
-    assert_eq!(cmp_values(Some(&int(2)), Some(&int(1))), Greater);
-    assert_eq!(cmp_values(Some(&f(1.5)), Some(&f(2.5))), Less);
-    assert_eq!(cmp_values(Some(&s("a")), Some(&s("b"))), Less);
-    assert_eq!(cmp_values(None, None), Equal);
-    assert_eq!(cmp_values(None, Some(&int(1))), Greater);
-    assert_eq!(cmp_values(Some(&int(1)), None), Less);
-}
-
-#[test]
 fn non_finite_float_arithmetic_result_is_refused() {
     let f = |x: f64| Value::Float(x);
     for (op, a, b, symbol) in [
@@ -408,16 +369,6 @@ fn drawer_rows_and_column_refs() {
     };
     assert_eq!(column_ref_name(&col), Some("title"));
     assert_eq!(column_ref_name(&RenderExpr::Array { items: vec![] }), None);
-
-    let mut args = empty_args();
-    assert_eq!(sort_key_column(&args), None);
-    args.templates.insert(
-        "sort_key".to_string(),
-        RenderExpr::ColumnRef {
-            name: "seq".to_string(),
-        },
-    );
-    assert_eq!(sort_key_column(&args), Some("seq"));
 }
 
 #[test]

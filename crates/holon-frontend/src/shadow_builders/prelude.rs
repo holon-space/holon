@@ -89,7 +89,7 @@ pub(crate) fn virtual_child_slot_from_arg(
 /// entity type. `parse_virtual_id` (`view_event_handler.rs`) recognises this
 /// shape and dispatches `<entity>.create` on submit.
 ///
-/// `sort_key: MAX` keeps the row sorted last; the `defaults` HashMap from the
+/// The `defaults` HashMap from the
 /// entity profile fills in the rest of the columns.
 pub(crate) fn virtual_child_row(
     parent: &holon_api::EntityUri,
@@ -104,7 +104,10 @@ pub(crate) fn virtual_child_row(
         "parent_id".to_string(),
         Value::String(parent.as_str().to_string()),
     );
-    row.insert("sort_key".to_string(), Value::Float(f64::MAX));
+    row.insert(
+        "sort_key".to_string(),
+        Value::String(holon_api::render_eval::AFTER_ALL_ROWS.to_string()),
+    );
     Arc::new(row)
 }
 

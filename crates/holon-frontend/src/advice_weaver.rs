@@ -50,6 +50,7 @@ use holon_api::OccurrenceId;
 use holon_api::QueryLanguage;
 use holon_api::RowKey;
 use holon_api::Value;
+use holon_api::render_eval::AFTER_ALL_ROWS;
 use holon_api::render_requirements::RenderRequirements;
 use holon_api::widget_spec::DataRow;
 
@@ -58,18 +59,11 @@ use holon_api::widget_spec::DataRow;
 /// [`recompute_sidecar`].
 pub type AdviceSidecar = Arc<Mutex<HashMap<EntityUri, Vec<Arc<DataRow>>>>>;
 
-/// Max-scalar sentinel prefix (same one the creation slot uses): sorts a woven
-/// advice row AFTER every real sibling under `sort_value`'s string compare. The
-/// 4-digit zero-padded rank suffix then orders advice rows AMONG THEMSELVES by
-/// score (rank 0 = best), so MutableTree's `(sort_key, id)` ordering renders
-/// SCORE order — not lesson-id order. A single flat sentinel key would collapse
-/// that ordering; the keystone invariant (non-increasing score) is designed to
-/// go red on exactly that mistake.
-const ADVICE_SORT_SENTINEL: char = '\u{10FFFF}';
-
-/// Rank-encoded suffix `sort_key` for the advice row at 0-based `rank`.
+/// The `sort_key` of the advice row at 0-based `rank`: after every real
+/// sibling, and among advice rows by score (rank 0 = best) instead of by lesson
+/// id.
 pub fn advice_sort_key(rank: usize) -> String {
-    format!("{ADVICE_SORT_SENTINEL}{rank:04}")
+    format!("{AFTER_ALL_ROWS}{rank:04}")
 }
 
 /// The canonical advice read (ADR 0022) over EVERY anchor the rule produces,

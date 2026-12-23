@@ -20,45 +20,28 @@ use crate::reactive_view_model::ReactiveViewModel;
 
 /// One flat row entry as passed to [`MutableTree::rebuild`]: (id, parent_id,
 /// sort_key, view model, props).
-pub(crate) type TreeEntry = (
+pub(crate) type TreeEntry<K> = (
     RowKey,
     Option<RowKey>,
-    String,
+    K,
     Arc<ReactiveViewModel>,
     HashMap<String, Value>,
 );
 
-/// A node in the sort order. `Ord` sorts by (sort_key, id) so siblings
-/// appear in the right order. `sort_key` is a string whose lexicographic
-/// byte order matches the desired sort order (FractionalIndex hex strings
-/// or zero-padded numeric values from [`holon_api::render_eval::sort_value`]).
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct SortedChild {
-    sort_key: String,
+/// A node in the sort order: by `sort_key`, then by id.
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Ord)]
+struct SortedChild<K> {
+    sort_key: K,
     id: RowKey,
 }
 
-impl SortedChild {
-    fn new(sort_key: String, id: RowKey) -> Self {
+impl<K> SortedChild<K> {
+    fn new(sort_key: K, id: RowKey) -> Self {
         Self { sort_key, id }
     }
 }
 
-impl Ord for SortedChild {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.sort_key
-            .cmp(&other.sort_key)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-impl PartialOrd for SortedChild {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-struct TreeNode {
+struct TreeNode<K> {
     /// Effective parent: the stated parent if it is present in the tree, else
     /// `None` (rendered as a root until the real parent arrives).
     parent_id: Option<RowKey>,
@@ -66,7 +49,7 @@ struct TreeNode {
     /// insert of that parent can adopt this orphan (the row stream is keyed by
     /// id, not topological, so children can arrive before their parent).
     stated_parent: Option<RowKey>,
-    sort_key: String,
+    sort_key: K,
     depth: usize,
     /// The raw widget (before TreeItem wrapping).
     widget: Arc<ReactiveViewModel>,
@@ -84,10 +67,10 @@ struct TreeNode {
 /// tree.insert("b", Some("a"), "0.0".into(), widget_b, HashMap::new());
 /// // collection_items now has [TreeItem(a, depth=0), TreeItem(b, depth=1)]
 /// ```
-pub struct MutableTree {
-    nodes: HashMap<RowKey, TreeNode>,
+pub struct MutableTree<K> {
+    nodes: HashMap<RowKey, TreeNode<K>>,
     /// parent_id → sorted children. `None` key = root nodes.
-    children: HashMap<Option<RowKey>, BTreeSet<SortedChild>>,
+    children: HashMap<Option<RowKey>, BTreeSet<SortedChild<K>>>,
     /// Current DFS order — mirrors indices in `flat`.
     flat_order: Vec<RowKey>,
     /// id → index in flat_order/flat. O(1) position lookups.
@@ -96,7 +79,7 @@ pub struct MutableTree {
     flat: MutableVec<Arc<ReactiveViewModel>>,
 }
 
-impl MutableTree {
+impl<K: Ord + Clone> MutableTree<K> {
     /// Create a new MutableTree that writes to the given MutableVec.
     pub fn new(flat: MutableVec<Arc<ReactiveViewModel>>) -> Self {
         Self {
@@ -139,7 +122,7 @@ impl MutableTree {
         &mut self,
         id: RowKey,
         parent_id: Option<RowKey>,
-        sort_key: String,
+        sort_key: K,
         widget: Arc<ReactiveViewModel>,
         overrides: HashMap<String, Value>,
     ) -> Vec<RowKey> {
@@ -296,7 +279,7 @@ impl MutableTree {
         &mut self,
         id: &RowKey,
         parent_id: Option<RowKey>,
-        sort_key: String,
+        sort_key: K,
         widget: Arc<ReactiveViewModel>,
         overrides: HashMap<String, Value>,
     ) {
@@ -414,7 +397,7 @@ impl MutableTree {
     }
 
     /// Rebuild from scratch. Emits a single `VecDiff::Replace`.
-    pub fn rebuild(&mut self, entries: Vec<TreeEntry>) {
+    pub fn rebuild(&mut self, entries: Vec<TreeEntry<K>>) {
         self.nodes.clear();
         self.children.clear();
         self.flat_order.clear();
@@ -680,7 +663,7 @@ mod tests {
         (EntityUri::block(s), Occurrence::Canonical)
     }
 
-    fn make_tree() -> (MutableTree, MutableVec<Arc<ReactiveViewModel>>) {
+    fn make_tree() -> (MutableTree<String>, MutableVec<Arc<ReactiveViewModel>>) {
         let flat = MutableVec::new();
         let tree = MutableTree::new(flat.clone());
         (tree, flat)

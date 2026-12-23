@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use holon_api::Value;
+use holon_api::render_eval::SortKey;
 use holon_api::render_types::OperationWiring;
 use holon_api::render_types::RenderExpr;
 use holon_api::render_types::RuleSpec;
@@ -84,26 +85,29 @@ pub fn parse_rules_arg(value: Option<&Value>) -> Result<Vec<RuleSpec>, String> {
 /// order is one decision for the whole bucket). Last matching override wins,
 /// matching `evaluate_rules_with_positional`'s declaration-order semantics.
 ///
-/// `None` (no rule declares a root key) leaves roots in `sort_col` order — the
-/// pre-C1' behavior.
-pub fn extract_root_sort_key(rules: &[RuleSpec]) -> Option<String> {
+/// `None` (no rule declares a root key) leaves roots in the order of their
+/// siblings.
+pub fn extract_root_sort_key(rules: &[RuleSpec]) -> Result<Option<SortKey>, String> {
     let probe: HashMap<String, Value> = HashMap::from([
         ("level".to_string(), Value::Integer(0)),
         ("depth".to_string(), Value::Integer(0)),
     ]);
-    let mut spec: Option<String> = None;
-    for rule in rules {
-        if rule.when.evaluate(&probe) {
-            if let Some(Value::String(s)) = rule
-                .overrides
+    let declared = rules
+        .iter()
+        .filter(|rule| rule.when.evaluate(&probe))
+        .filter_map(|rule| {
+            rule.overrides
                 .get("sortkey")
                 .or_else(|| rule.overrides.get("sort_key"))
-            {
-                spec = Some(s.clone());
-            }
-        }
+        })
+        .last();
+    match declared {
+        None => Ok(None),
+        Some(Value::String(spec)) => SortKey::parse(spec).map(Some),
+        Some(other) => Err(format!(
+            "the sortkey of a level-0 rule is \"name\" or \"-name\", not {other:?}"
+        )),
     }
-    spec
 }
 
 /// Evaluate every rule's `when` predicate against the per-row context and
@@ -371,7 +375,7 @@ mod tests {
     #[test]
     fn extract_root_sort_key_reads_level0_rule_override() {
         // No rules → None.
-        assert_eq!(extract_root_sort_key(&[]), None);
+        assert_eq!(extract_root_sort_key(&[]), Ok(None));
 
         // Level-0 rule with a `sortkey` override → that spec.
         let rules = vec![RuleSpec {
@@ -387,7 +391,10 @@ mod tests {
                 ),
             ]),
         }];
-        assert_eq!(extract_root_sort_key(&rules), Some("-added_ts".to_string()));
+        assert_eq!(
+            extract_root_sort_key(&rules),
+            Ok(Some(SortKey::parse("-added_ts").unwrap()))
+        );
 
         // A rule that does NOT fire on roots (depth > 1) must not set the key.
         let deep_rules = vec![RuleSpec {
@@ -400,7 +407,7 @@ mod tests {
                 Value::String("content".to_string()),
             )]),
         }];
-        assert_eq!(extract_root_sort_key(&deep_rules), None);
+        assert_eq!(extract_root_sort_key(&deep_rules), Ok(None));
 
         // Level-0 rules WITHOUT a sortkey override → None (the common case:
         // role/bullet-only rules leave roots in sort_key order).
@@ -414,7 +421,7 @@ mod tests {
                 Value::String("page_title".to_string()),
             )]),
         }];
-        assert_eq!(extract_root_sort_key(&role_only), None);
+        assert_eq!(extract_root_sort_key(&role_only), Ok(None));
     }
 
     /// Last matching override wins, matching declaration-order semantics: a
@@ -441,7 +448,10 @@ mod tests {
                 )]),
             },
         ];
-        assert_eq!(extract_root_sort_key(&rules), Some("-added_ts".to_string()));
+        assert_eq!(
+            extract_root_sort_key(&rules),
+            Ok(Some(SortKey::parse("-added_ts").unwrap()))
+        );
     }
 
     /// Last rule wins per key when multiple rules match — declaration order

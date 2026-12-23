@@ -260,14 +260,10 @@ fn generate_extraction(widget_name: &str, params: &[WidgetParam]) -> proc_macro2
                         let __template = ba.args.get_template("item_template")
                             .or(ba.args.get_template("item"))
                             .cloned();
-                        // Extract sort_key as a plain column name. The DSL
-                        // only supports `sort_key: col("name")`; anything else
-                        // silently yields None (no sort). This matches the
-                        // PR4 plan's restriction — expression-derived keys
-                        // would hit Rhai int/float type ambiguity and have
-                        // been ruled out.
-                        let __sort_key: Option<String> = holon_api::render_eval::sort_key_column(ba.args)
-                            .map(|s| s.to_string());
+                        let __sort_key = match holon_api::render_eval::SortKey::from_args(ba.args) {
+                            Ok(sort_key) => sort_key,
+                            Err(msg) => return ViewModel::error(#widget_name, msg),
+                        };
                         // Data-source precedence: an explicit `collection:`
                         // named arg (populated by `resolve_args_with` when a
                         // value-fn returns `InterpValue::Rows`) wins over
@@ -317,7 +313,7 @@ fn generate_extraction(widget_name: &str, params: &[WidgetParam]) -> proc_macro2
                             (Some(tmpl), None) => {
                                 let __sorted = holon_api::render_eval::sorted_rows(
                                     &ba.ctx.data_rows,
-                                    __sort_key.as_deref(),
+                                    __sort_key.as_ref(),
                                 );
                                 let __count = __sorted.len();
                                 let items = __sorted.into_iter()

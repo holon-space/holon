@@ -326,7 +326,10 @@ holon_macros::widget_builder! {
         };
         let props = geometry_props(&columns, min_width);
         let item_template = row_template(&columns);
-        let sort_key = holon_api::render_eval::sort_key_column(ba.args).map(|s| s.to_string());
+        let sort_key = match holon_api::render_eval::SortKey::from_args(ba.args) {
+            Ok(sort_key) => sort_key,
+            Err(msg) => return ViewModel::error("table", msg),
+        };
         let rules = match crate::row_pipeline::parse_rules_arg(ba.args.named.get("rules")) {
             Ok(rules) => rules,
             Err(msg) => return ViewModel::error("table", msg),
@@ -344,7 +347,7 @@ holon_macros::widget_builder! {
                 __parent_space, None, virtual_child, rules, None, props,
             ),
             None => {
-                let sorted = holon_api::render_eval::sorted_rows(&ba.ctx.data_rows, sort_key.as_deref());
+                let sorted = holon_api::render_eval::sorted_rows(&ba.ctx.data_rows, sort_key.as_ref());
                 let count = sorted.len();
                 let items = sorted
                     .into_iter()

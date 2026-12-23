@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,97 +29,163 @@ pub fn column_ref_name(expr: &RenderExpr) -> Option<&str> {
     }
 }
 
-pub fn sort_key_column(args: &ResolvedArgs) -> Option<&str> {
-    // Both spellings are accepted template args (see `is_template_arg`);
-    // profiles/index.org write `sortkey:`, so ignoring it here silently
-    // fell back to `data_row_sort_key`.
-    //
-    // Two authoring forms are honored: `sortkey: col("name")` and the plain
-    // string form `sortkey: "name"` / `sortkey: "-name"`. The leading `-`
-    // means DESCENDING (`sorted_rows` strips it and reverses); the journal
-    // feed uses `"-content"` for newest-first. The string form is returned
-    // verbatim (with any `-`) so the direction survives to the sort.
-    match args
-        .get_template("sortkey")
-        .or_else(|| args.get_template("sort_key"))
-    {
-        Some(RenderExpr::ColumnRef { name }) => Some(name.as_str()),
-        Some(RenderExpr::Literal {
-            value: Value::String(s),
-        }) => Some(s.as_str()),
-        _ => None,
-    }
+/// The `sort_key` of a row that stands after all stored rows, in either
+/// direction: the creation slot and placed rows. It is the first character;
+/// what follows orders such rows among each other. No minted key holds it.
+pub const AFTER_ALL_ROWS: char = '\u{10FFFF}';
+
+/// The column a view sorts by. Authored as `sortkey: col("name")`,
+/// `sortkey: "name"`, or with a leading `-` for descending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortKey {
+    pub column: String,
+    pub descending: bool,
 }
 
-/// Split a sort-key spec into `(column, descending)`. A leading `-` marks a
-/// descending sort (e.g. `"-content"` → `("content", true)`); otherwise
-/// ascending.
-pub fn parse_sort_key(spec: &str) -> (&str, bool) {
-    match spec.strip_prefix('-') {
-        Some(rest) => (rest, true),
-        None => (spec, false),
-    }
-}
-
-/// Invert the lexicographic ordering of a `sort_value` key so an
-/// ASCENDING string sort (the streaming `MutableTree`'s only order) yields a
-/// DESCENDING result. Each Unicode scalar is complemented against the scalar
-/// range; the streaming path uses this for `-`-prefixed sort keys so its order
-/// matches the static path's `ord.reverse()`. Exact for the fixed-width keys
-/// `sort_value` emits (ISO dates, zero-padded numbers); it does not attempt to
-/// correct prefix-length effects for ragged strings.
-pub fn reverse_order_key(key: &str) -> String {
-    key.chars()
-        .map(|c| char::from_u32(0x0010_FFFF - c as u32).unwrap_or('\u{FFFD}'))
-        .collect()
-}
-
-/// Convert a sort key value to a string whose lexicographic ordering
-/// matches the desired sort order.
-///
-/// FractionalIndex hex strings (e.g. `"80"`, `"7F80"`, `"A0"`) are passed
-/// through as-is — their lexicographic byte order is the correct sort order.
-/// Integers are zero-padded to 20 digits, floats are converted via their
-/// IEEE 754 bits (with sign-bit flipping for negative values).
-pub fn sort_value(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::Integer(i)) => format!("{:020}", *i as i128),
-        Some(Value::Float(f)) => {
-            let bits = f.to_bits();
-            // Flip sign bit so IEEE 754 bit order matches numeric order.
-            let adjusted = if bits & (1 << 63) != 0 {
-                !bits
-            } else {
-                bits | (1 << 63)
-            };
-            format!("{:020}", adjusted)
+impl SortKey {
+    /// The order in which the store holds siblings.
+    pub fn store_order() -> Self {
+        Self {
+            column: "sort_key".to_string(),
+            descending: false,
         }
-        Some(Value::String(s)) => s.clone(),
-        _ => "\u{10FFFF}".to_string(),
     }
-}
 
-pub fn cmp_values(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
-    match (a, b) {
-        (Some(Value::Integer(a)), Some(Value::Integer(b))) => a.cmp(b),
-        (Some(Value::Float(a)), Some(Value::Float(b))) => {
-            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (column, descending) = match spec.strip_prefix('-') {
+            Some(rest) => (rest, true),
+            None => (spec, false),
+        };
+        if column.is_empty() {
+            return Err(format!("the sort key {spec:?} names no column"));
         }
-        (Some(Value::String(a)), Some(Value::String(b))) => a.cmp(b),
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, _) => std::cmp::Ordering::Greater,
-        (_, None) => std::cmp::Ordering::Less,
-        _ => std::cmp::Ordering::Equal,
+        Ok(Self {
+            column: column.to_string(),
+            descending,
+        })
+    }
+
+    /// `None` when the view declares no sort key.
+    pub fn from_args(args: &ResolvedArgs) -> Result<Option<Self>, String> {
+        match args
+            .get_template("sortkey")
+            .or_else(|| args.get_template("sort_key"))
+        {
+            None => Ok(None),
+            Some(RenderExpr::ColumnRef { name }) => Self::parse(name).map(Some),
+            Some(RenderExpr::Literal {
+                value: Value::String(spec),
+            }) => Self::parse(spec).map(Some),
+            Some(other) => Err(format!(
+                "sortkey takes col(\"name\"), \"name\" or \"-name\", not {other:?}"
+            )),
+        }
+    }
+
+    /// The place of `row` among the rows of one view. Equal ranks are ordered
+    /// by the row id.
+    pub fn rank(&self, row: &DataRow) -> SortRank {
+        let place = row.get("sort_key").and_then(SortValue::of);
+        if let Some(SortValue::Text(key)) = &place {
+            if key.starts_with(AFTER_ALL_ROWS) {
+                return SortRank::AfterAll(key.clone());
+            }
+        }
+        match row.get(&self.column).and_then(SortValue::of) {
+            Some(value) if self.descending => SortRank::Descending(Reverse(value)),
+            Some(value) => SortRank::Ascending(value),
+            None => SortRank::NoValue {
+                unplaced: place.is_none(),
+                place,
+            },
+        }
     }
 }
 
-pub fn sorted_rows(rows: &[Arc<DataRow>], sort_key: Option<&str>) -> Vec<Arc<DataRow>> {
-    let mut sorted: Vec<_> = rows.to_vec();
-    if let Some(spec) = sort_key {
-        let (col, descending) = parse_sort_key(spec);
-        sorted.sort_by(|a, b| {
-            let ord = cmp_values(a.get(col), b.get(col));
-            if descending { ord.reverse() } else { ord }
+/// See [`SortKey::rank`]. The order of the variants is the order of the rows:
+/// rows without a value stand after the others in both directions, among
+/// themselves in the order of the store.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortRank {
+    Ascending(SortValue),
+    Descending(Reverse<SortValue>),
+    NoValue {
+        unplaced: bool,
+        place: Option<SortValue>,
+    },
+    AfterAll(String),
+}
+
+/// A cell as a sort key. Integers and floats share one order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortValue {
+    Boolean(bool),
+    Number(SortNumber),
+    Text(String),
+    /// Lists and maps have no order; the row id decides.
+    Unordered,
+}
+
+impl SortValue {
+    /// `None` for null: the row does not have the property.
+    fn of(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Null => return None,
+            Value::Boolean(b) => Self::Boolean(*b),
+            Value::Integer(i) => Self::Number(SortNumber {
+                rounded: *i as f64,
+                whole: i128::from(*i),
+            }),
+            Value::Float(f) => Self::Number(SortNumber {
+                // -0.0 and 0.0 are one number.
+                rounded: *f + 0.0,
+                whole: *f as i128,
+            }),
+            Value::String(s) | Value::DateTime(s) | Value::Json(s) => Self::Text(s.clone()),
+            Value::Quantity(cell) => Self::Text(cell.original().to_string()),
+            Value::Array(_) | Value::Object(_) | Value::Removed(_) => Self::Unordered,
+        })
+    }
+}
+
+/// `whole` separates integers that round to the same float.
+#[derive(Debug, Clone, Copy)]
+pub struct SortNumber {
+    rounded: f64,
+    whole: i128,
+}
+
+impl Ord for SortNumber {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rounded
+            .total_cmp(&other.rounded)
+            .then(self.whole.cmp(&other.whole))
+    }
+}
+
+impl PartialOrd for SortNumber {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SortNumber {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SortNumber {}
+
+/// `rows` in the order of `sort_key`; as given when the view declares none.
+pub fn sorted_rows(rows: &[Arc<DataRow>], sort_key: Option<&SortKey>) -> Vec<Arc<DataRow>> {
+    let mut sorted = rows.to_vec();
+    if let Some(sort_key) = sort_key {
+        sorted.sort_by_cached_key(|row| {
+            // ALLOW(raw_row_id_column): key — sort tie-break; the id orders
+            // rows and resolves nothing
+            let id = row.get("id").and_then(|v| v.as_string());
+            (sort_key.rank(row), id.map(str::to_string))
         });
     }
     sorted
@@ -305,31 +372,17 @@ pub struct OutlineTree {
 }
 
 impl OutlineTree {
-    /// Build the sibling-bucketed tree with **per-level sort keys** (RULING
-    /// C1'). Bucketing under a parent is structural (a row is a child iff its
-    /// `parent_id_col` names a present `id`); only the *within-bucket* order is
-    /// a sort concern, and it differs by level:
-    ///
-    /// - **CHILD buckets** keep `sort_col` (document order) — the streaming
-    ///   `sort_value` order the global sort below applies.
-    /// - **ROOTS** sort by `root_sort_key` when the render declares one (a spec
-    ///   like `"-added_ts"`, `-` = descending), so a tree can honor its backing
-    ///   query's top-level `ORDER BY` even though query row order does not
-    ///   survive the CDC pipeline (`CdcAccumulator` is a `HashMap`). A `None`
-    ///   root key leaves roots in `sort_col` order — **byte-identical** to the
-    ///   pre-C1' behavior for every render that declares no root key.
+    /// Bucket the rows under their parents. A row is a child iff its
+    /// `parent_id_col` names a present `id`. Every bucket is in the order of
+    /// `sort_key`; the roots are in the order of `root_sort_key` when the view
+    /// declares one, and roots of equal rank keep the order of `sort_key`.
     pub fn from_rows(
         rows: &[Arc<DataRow>],
         parent_id_col: &str,
-        sort_col: &str,
-        root_sort_key: Option<&str>,
+        sort_key: &SortKey,
+        root_sort_key: Option<&SortKey>,
     ) -> Self {
-        let mut sorted_rows = rows.to_vec();
-        sorted_rows.sort_by(|a, b| {
-            let ka = sort_value(a.get(sort_col));
-            let kb = sort_value(b.get(sort_col));
-            ka.cmp(&kb)
-        });
+        let sorted_rows = sorted_rows(rows, Some(sort_key));
 
         let mut roots: Vec<usize> = Vec::new();
         let mut children_of: HashMap<String, Vec<usize>> = HashMap::new();
@@ -356,18 +409,8 @@ impl OutlineTree {
             }
         }
 
-        // Per-level sort keys: child buckets already carry `sort_col` order
-        // (the global sort above); ROOTS re-sort by the declared root key when
-        // present. The re-sort is STABLE over the `sort_col`-ordered `roots`
-        // vec, so roots that tie on the root key keep `sort_col` order (the
-        // deterministic tie-break). `None` skips it → roots stay in `sort_col`
-        // order (pre-C1', byte-identical).
-        if let Some(spec) = root_sort_key {
-            let (col, descending) = parse_sort_key(spec);
-            roots.sort_by(|&a, &b| {
-                let ord = cmp_values(sorted_rows[a].get(col), sorted_rows[b].get(col));
-                if descending { ord.reverse() } else { ord }
-            });
+        if let Some(root_sort_key) = root_sort_key {
+            roots.sort_by_cached_key(|&i| root_sort_key.rank(&sorted_rows[i]));
         }
 
         Self {
@@ -1116,3 +1159,6 @@ mod tests;
 
 #[cfg(test)]
 mod mutation_gap_tests;
+
+#[cfg(test)]
+mod sort_key_tests;

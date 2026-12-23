@@ -157,42 +157,6 @@ impl TreeNavigator {
             first_child_of,
         }
     }
-
-    /// Convenience: build from rows with `id`, `parent_id` columns,
-    /// using the same DFS walk as `shared_tree_build`.
-    pub fn from_rows(
-        rows: &[std::sync::Arc<holon_api::widget_spec::DataRow>],
-        id_col: &str,
-        parent_id_col: &str,
-        sort_col: &str,
-    ) -> Self {
-        use holon_api::render_eval::OutlineTree;
-
-        // Navigation's flat DFS index has no per-level root ordering concern —
-        // roots keep `sort_col` order (RULING C1' root key = None).
-        let tree = OutlineTree::from_rows(rows, parent_id_col, sort_col, None);
-        let mut dfs_order = Vec::new();
-        let mut parent_map = HashMap::new();
-
-        tree.walk_depth_first(|row, _depth| {
-            if let Some(id) = row.get(id_col).and_then(|v| v.as_string()) {
-                // Typed-id boundary: matview row columns → EntityUri, once.
-                let holon_api::RowId::Entity(id) = holon_api::row_id_of_str(id) else {
-                    return;
-                };
-                dfs_order.push(id.clone());
-                if let Some(holon_api::RowId::Entity(pid)) = row
-                    .get(parent_id_col)
-                    .and_then(|v| v.as_string())
-                    .map(holon_api::row_id_of_str)
-                {
-                    parent_map.insert(id, pid);
-                }
-            }
-        });
-
-        Self::from_dfs_and_parents(dfs_order, parent_map)
-    }
 }
 
 impl CollectionNavigator for TreeNavigator {

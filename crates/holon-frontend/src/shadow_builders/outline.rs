@@ -5,22 +5,26 @@ use crate::shadow_builders::tree::flat_tree_items;
 
 holon_macros::widget_builder! {
     raw fn outline(ba: BA<'_>) -> ViewModel {
-        // These three become typed `Expr` params when `outline` migrates off
+        // These two become typed `Expr` params when `outline` migrates off
         // `raw fn`; the helpers they feed no longer read the arg bag.
         let __template = ba.args.get_template("item_template")
             .or(ba.args.get_template("item"));
         let __parent_id = ba.args.get_template("parent_id");
-        let __sortkey = ba.args.get_template("sortkey")
-            .or(ba.args.get_template("sort_key"));
 
-        let __sort_key: Option<String> = holon_api::render_eval::sort_key_column(ba.args)
-            .map(|s| s.to_string());
+        let __sort_key = match holon_api::render_eval::SortKey::from_args(ba.args) {
+            Ok(sort_key) => sort_key.unwrap_or_else(holon_api::render_eval::SortKey::store_order),
+            Err(msg) => return ViewModel::error("outline", msg),
+        };
         let __layout = match CollectionVariant::parse("outline", "outline", &ba.args.named) {
             Ok(layout) => layout,
             Err(msg) => return ViewModel::error("outline", msg),
         };
         let __rules = match crate::row_pipeline::parse_rules_arg(ba.args.named.get("rules")) {
             Ok(rules) => rules,
+            Err(msg) => return ViewModel::error("outline", msg),
+        };
+        let __root_sort_key = match crate::row_pipeline::extract_root_sort_key(&__rules) {
+            Ok(root_sort_key) => root_sort_key,
             Err(msg) => return ViewModel::error("outline", msg),
         };
 
@@ -32,11 +36,11 @@ holon_macros::widget_builder! {
                     Err(msg) => return ViewModel::error("outline", msg),
                 };
                 let __context_root = crate::render_interpreter::collection_context_root_id(&ba);
-                ViewModel::streaming_collection("outline", tmpl.clone(), ds, __layout.gap, __layout.flow, __sort_key, __parent_space, None, virtual_child, __rules, __context_root, Default::default())
+                ViewModel::streaming_collection("outline", tmpl.clone(), ds, __layout.gap, __layout.flow, Some(__sort_key), __parent_space, None, virtual_child, __rules, __context_root, Default::default())
             }
             (Some(tmpl), None) => {
                 let mut flat: Vec<(ViewModel, usize, std::collections::HashMap<String, Value>)> =
-                    shared_tree_build(&ba, &TreeInputs::new(tmpl, __parent_id, __sortkey, &__rules));
+                    shared_tree_build(&ba, &TreeInputs::new(tmpl, __parent_id, &__sort_key, __root_sort_key.as_ref(), &__rules));
                 if flat.is_empty() {
                     return ViewModel::error("outline", "no item_template");
                 }

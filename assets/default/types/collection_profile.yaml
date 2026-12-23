@@ -17,8 +17,7 @@ variants:
     # tree builder reads the resolved string to construct the slot's
     # synthetic data row id (`<scheme>:__virtual:<parent_local>`).
     # Sort by `sort_key` (FractionalIndex), not `sequence`: blocks minted by
-    # split/insert carry no `sequence` and would sort to the end (see
-    # `data_row_sort_key` in holon-api/src/widget_spec.rs).
+    # split/insert carry no `sequence` and would sort to the end.
     # The page_title rule fires on `is_context_root` (row id == the resolved
     # virtual_parent / surrounding entity id), NOT on `eq("level", 0)`: a flat
     # query over foreign blocks (the vault's Now list) makes EVERY result row
