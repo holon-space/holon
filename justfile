@@ -1657,11 +1657,16 @@ cargo-free-checks *skip:
 # The fast checks a lane runs before verify. The cargo-free checks of the kind tree, machete and arch-validate run
 # always; deny, archlint and the other cargo-free checks run only when the diff from the fork point of `base` reaches
 # them (scripts/lane-check-map.py), so a new advisory on an unchanged lock file stays the gate's. Each mapped check it
-# skips prints why.
+# skips prints why. A diff that touches the map, its test, its recording or this file runs every check: a broken map
+# could skip its own test.
 lane-checks base:
     #!/usr/bin/env bash
     set -euo pipefail
     changed=$(python3 scripts/select-tests.py --changed-paths {{base}})
+    all=""
+    for path in justfile scripts/lane-check-map.py scripts/test-lane-check-map.py scripts/fixtures/lane-check-opened.txt; do
+        ! grep -qxF "$path" <<<"$changed" || all=1
+    done
     failed=""
     run() {
         local name=$1
@@ -1677,6 +1682,7 @@ lane-checks base:
     # so a broken map cannot skip a check.
     ask() {
         local rc=0
+        [ -z "$all" ] || { verdict=run; return; }
         verdict=$(./scripts/lane-check-map.py "$1" <<<"$changed") || rc=$?
         if [ "$rc" -eq 0 ] && [[ $verdict != *$'\n'* ]] && [[ $verdict = run || $verdict = "$1 skipped: "* ]]; then
             return
