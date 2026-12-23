@@ -963,8 +963,9 @@ fn check_event_sourcing(net: &YamlNet, marking: &YamlMarking) -> Result<bool, Te
     history.replay(&mut replayed).map_err(TestCaseError::fail)?;
     prop_assert_eq!(state_of(&replayed), state_of(&live));
 
-    let created = history.events.iter().flat_map(|e| &e.created);
-    let Some(again) = created.cloned().find(|t| live.token(&t.id).is_some()) else {
+    let mut created = history.events.iter().flat_map(|e| &e.created);
+    let again = created.find(|t| live.token(&t.id).is_some()).cloned();
+    let Some(again) = again else {
         return Ok(false);
     };
     let step = history.next_step();
