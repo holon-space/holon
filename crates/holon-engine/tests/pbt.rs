@@ -317,11 +317,17 @@ const NON_FINITE: [NonFinite; 3] = [
 ];
 
 fn arb_objective() -> impl Strategy<Value = Objective> {
-    let non_finite = || proptest::sample::select(&NON_FINITE[..]);
+    // NaN has a kind of its own, the two infinities share one.
+    let non_finite = || {
+        prop_oneof![
+            Just(NonFinite::Nan),
+            proptest::sample::select(&NON_FINITE[1..]),
+        ]
+    };
     prop_oneof![
-        4 => Just(Objective::Finite),
+        2 => Just(Objective::Finite),
         1 => non_finite().prop_map(Objective::NonFinite),
-        3 => (non_finite(), 0..5usize)
+        5 => (non_finite(), 0..5usize)
             .prop_map(|(value, token)| Objective::NonFiniteOnceBlown(value, token)),
     ]
 }
@@ -853,7 +859,7 @@ fn check_drawn_rank_cases(
 ) {
     let reached: RefCell<BTreeMap<&str, usize>> = RefCell::default();
     TestRunner::new(ProptestConfig {
-        cases: 400,
+        cases: 800,
         failure_persistence: None,
         ..ProptestConfig::default()
     })
