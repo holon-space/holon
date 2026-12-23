@@ -30,6 +30,7 @@ use pid_file_support::dropped_group_dies;
 use pid_file_support::ended;
 use pid_file_support::eventually;
 use pid_file_support::flavor;
+use pid_file_support::group_runs;
 use pid_file_support::held_plan;
 use pid_file_support::read_back;
 use pid_file_support::record;
@@ -74,6 +75,9 @@ enum Op {
     /// wherever it waits then.
     DropAtStart(u64, ChildPlan, usize),
     Await(Index),
+    /// Lets a listed child end while the runtime is held: the child is dead,
+    /// not collected and still listed.
+    EndUncollected(Index),
     InFlight(Caller),
     Restart,
 }
@@ -178,6 +182,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0..ATTEMPTS, held_plan(), 0..DROP_DELAYS.len())
             .prop_map(|(a, plan, delay)| Op::DropAtStart(a, plan, delay)),
         1 => any::<Index>().prop_map(Op::Await),
+        1 => any::<Index>().prop_map(Op::EndUncollected),
         1 => caller().prop_map(Op::InFlight),
         1 => Just(Op::Restart),
     ]
@@ -326,6 +331,28 @@ fn durable(lab: &Lab, model: &Model, exact: bool, when: &str) -> Result<(), Stri
     })
 }
 
+/// The listing check of a run whose child was told to end while the runtime is
+/// held, once the child is dead.
+fn listed_uncollected(lab: &Lab, model: &Model, attempt: u64) -> Result<(), String> {
+    let pgid = lab.pgid(attempt).expect("a settled listing named the run");
+    eventually(|| match group_runs(pgid) {
+        true => Err(format!("the group {pgid} of run {attempt} still runs")),
+        false => Ok(()),
+    })?;
+    if !alive(pgid) {
+        return Err(format!(
+            "the dead child {pgid} was collected under the hold"
+        ));
+    }
+    let Answer::InTime(groups) = lab.in_flight(Caller::Thread).within(SETTLE) else {
+        return Err("in_flight never answered under the hold".to_owned());
+    };
+    if !groups.iter().any(|g| g.pgid == pgid) {
+        return Err(format!("run {attempt} left the listing under the hold"));
+    }
+    listed_are_recorded(lab, model, &groups)
+}
+
 fn check_end(run: &Run, model: &mut Model, i: usize) -> Option<String> {
     let m = &model.runs[i];
     let (attempt, abandoned_shared) = (m.attempt, m.abandoned && model.shared(m.attempt));
@@ -356,6 +383,7 @@ fn check_end(run: &Run, model: &mut Model, i: usize) -> Option<String> {
 }
 
 fn play(s: &Scenario) -> Vec<String> {
+    eprintln!("case {s:?}");
     let lab = Lab::new(s.flavor);
     let mut model = Model::default();
     let mut runs: Vec<Run> = Vec::new();
@@ -497,6 +525,23 @@ fn play(s: &Scenario) -> Vec<String> {
                 }
                 failures.extend(check_end(&runs[i], &mut model, i));
             }
+            Op::EndUncollected(pick) => {
+                if runs.is_empty() {
+                    continue;
+                }
+                let i = pick.index(runs.len());
+                let m = &model.runs[i];
+                if !m.listed() || model.shared(m.attempt) {
+                    continue;
+                }
+                let held = lab.hold_runtime();
+                model.runs[i].told = true;
+                runs[i].tell();
+                if let Err(e) = listed_uncollected(&lab, &model, runs[i].attempt) {
+                    failures.push(format!("{when}: {e}"));
+                }
+                drop(held);
+            }
             Op::InFlight(caller) => match lab.in_flight(*caller).within(SETTLE) {
                 Answer::InTime(groups) => {
                     lab.note_seen(&groups);
@@ -520,6 +565,7 @@ fn play(s: &Scenario) -> Vec<String> {
             failures.push(e);
         }
         if !failures.is_empty() {
+            eprintln!("red {failures:?}");
             break;
         }
     }
@@ -558,6 +604,36 @@ fn play(s: &Scenario) -> Vec<String> {
         run.tell();
     }
     failures
+}
+
+/// The scenarios the property holds for before it draws any.
+fn fixed_scenarios() -> Vec<Scenario> {
+    use proptest::strategy::ValueTree;
+    let first = any::<Index>()
+        .new_tree(&mut proptest::test_runner::TestRunner::deterministic())
+        .expect("an index draws")
+        .current();
+    let held = ChildPlan {
+        held: true,
+        exit: Exit::Code(0),
+        transition: "t".to_owned(),
+        subject: "s".to_owned(),
+    };
+    [Flavor::CurrentThread, Flavor::MultiThread(2)]
+        .map(|flavor| Scenario {
+            flavor,
+            ops: vec![
+                Op::Start(vec![(0, held.clone())]),
+                Op::EndUncollected(first),
+            ],
+        })
+        .into()
+}
+
+#[test]
+fn a_restart_reads_exactly_the_groups_that_still_run_after_every_fixed_scenario() {
+    let failures: Vec<String> = fixed_scenarios().iter().flat_map(play).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 proptest! {

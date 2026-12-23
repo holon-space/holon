@@ -486,6 +486,33 @@ impl Lab {
         Pending { started, answer }
     }
 
+    /// Blocks every worker of the runtime until the returned senders drop, so
+    /// a child that ends meanwhile is dead and not collected. Not in
+    /// `block_in_place`, which would move the worker's other tasks to a new
+    /// thread.
+    #[must_use]
+    pub fn hold_runtime(&self) -> Vec<mpsc::Sender<()>> {
+        let workers = self.handle.metrics().num_workers();
+        let (held, holding) = mpsc::channel();
+        let releases = (0..workers)
+            .map(|_| {
+                let (release, released) = mpsc::channel::<()>();
+                let held = held.clone();
+                self.handle.spawn(async move {
+                    held.send(()).expect("the test waits for the hold");
+                    released.recv().expect_err("the hold ends by its drop");
+                });
+                release
+            })
+            .collect();
+        for _ in 0..workers {
+            holding
+                .recv_timeout(SETTLE)
+                .expect("every worker of the runtime is held");
+        }
+        releases
+    }
+
     pub fn note_seen(&self, groups: &[Group]) {
         let mut seen = self.seen.lock().unwrap();
         for g in groups {
@@ -582,6 +609,23 @@ pub fn alive(pgid: Pgid) -> bool {
     assert!(pgid > 1, "{pgid} is not one process group");
     // SAFETY: signal 0 checks the group and changes nothing.
     unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// Whether a member of the group runs; a dead child that is not collected does
+/// not.
+pub fn group_runs(pgid: Pgid) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .output()
+        .expect("ps runs");
+    assert!(out.status.success(), "ps failed: {out:?}");
+    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let (group, stat) = line
+            .trim()
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("ps names a group and a state: {line:?}"));
+        group.parse() == Ok(pgid) && !stat.trim_start().starts_with(['Z', 'X'])
+    })
 }
 
 /// How long a dropped run's group may outlive the drop: the kill grace plus
