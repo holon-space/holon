@@ -49,7 +49,7 @@ SCOPES = {
     **dict.fromkeys(("admission-sites-count", "check-target-leftovers", "timing-gate-verdict", "windowed-gate-proof",
                      "nextest-no-tests-cases", "count-hash-folders", "integrate-track-walls", "known-red-evidence-row-key",
                      "known-red-gate-load", "twin-own-red-names", "planted-fault-verdict", "bugfunnel-pbt",
-                     "wait-profile-pbt", "just-calls-once", "select-tests-fork-point"), SCRIPTS),
+                     "wait-profile-pbt", "just-calls-once"), SCRIPTS),
 }
 
 

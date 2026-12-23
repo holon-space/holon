@@ -116,8 +116,6 @@ lane-check-map	scripts/lane-check-map.py
 lane-check-map	scripts/python311
 lane-check-map	scripts/select-tests.py
 lane-check-map	scripts/test-lane-check-map.py
-select-tests-fork-point	scripts/select-tests.py
-select-tests-fork-point	scripts/test-select-tests-fork-point.py
 nextest-no-tests-cases	scripts/check-nextest-no-tests.py
 nextest-no-tests-cases	scripts/test-check-nextest-no-tests.py
 deny	.cargo/config.toml

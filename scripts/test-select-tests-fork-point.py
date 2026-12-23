@@ -30,11 +30,14 @@ spec.loader.exec_module(st)
 
 POOL = ["crates/core/src/lib.rs", "crates/core/src/a.rs", "crates/rows/src/lib.rs", "crates/app/src/lib.rs",
         "crates/leaf/src/lib.rs", "crates/bare/src/lib.rs", "crates/ofmt/src/lib.rs", "assets/default/seed.yaml",
-        "docs/x.md", "docs/y.md"]
+        "docs/x.md", "docs/y.md",
+        # What lane-checks looks for in the list: without them it skips the tests of the map and of the scripts.
+        "justfile", "scripts/lane-check-map.py", "scripts/select-tests.py"]
 EXAMPLES = [
     # The lane forked off an older main; two landings later `main` holds unrelated crates and docs.
     {"lane": ["crates/core/src/lib.rs"], "fix": [], "landed": ["crates/leaf/src/lib.rs", "docs/x.md", "crates/rows/src/lib.rs"]},
     {"lane": ["crates/core/src/lib.rs", "docs/y.md"], "fix": ["docs/y.md"], "landed": ["crates/app/src/lib.rs"]},
+    {"lane": ["justfile", "scripts/lane-check-map.py", "scripts/select-tests.py"], "fix": [], "landed": ["docs/x.md"]},
 ]
 
 
@@ -56,7 +59,8 @@ def selected(root, meta, changed):
 def write(root, paths, tag):
     for p in paths:
         (root / p).parent.mkdir(parents=True, exist_ok=True)
-        (root / p).write_text(f"{tag} {p}\n")
+        with (root / p).open("a") as f:
+            f.write(f"{tag} {p}\n")
 
 
 def run_case(case, counts):

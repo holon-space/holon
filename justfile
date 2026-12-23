@@ -1553,9 +1553,13 @@ cargo-free-checks *skip:
             || { echo "cargo-free-checks: $step is no step that a caller may skip"; exit 1; }
     done
     # check <kind> <name> <log> <command...>: the exit is the command's, or tee's when only tee failed.
-    # tree: reads the tree, always runs. scoped: reads files of the tree that scripts/lane-check-map.py lists.
-    # script: tests a script with made input; its files stand in that map too.
+    # tree: reads the tree, or tests the list of changed paths; always runs. scoped: reads files of the tree that
+    # scripts/lane-check-map.py lists. script: tests a script with made input; its files stand in that map too.
     check() {
+        case ${1:-} in
+        tree | scoped | script) ;;
+        *) echo "cargo-free-checks: a step needs a kind, tree, scoped or script: check $*"; exit 1 ;;
+        esac
         local name=$2 log=$3 st rc
         shift 3
         case " {{skip}} " in *" $name "*)
@@ -1644,7 +1648,8 @@ cargo-free-checks *skip:
     check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log uv run --no-project --with hypothesis python scripts/test_wait_profile.py
     check script just-calls-once target/gate-logs/gate-arch-just-calls-once.log ./scripts/test-just-calls-once.py
     check script lane-check-map target/gate-logs/gate-arch-lane-check-map.log ./scripts/python311 scripts/test-lane-check-map.py
-    check script select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log ./scripts/test-select-tests-fork-point.py
+    # Tests the program that lists the changed paths, so that list must not decide whether it runs.
+    check tree select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log ./scripts/test-select-tests-fork-point.py
     # Keeps the deny.toml ignore of RUSTSEC-2026-0514 true.
     check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log \
         with_self_check ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
@@ -1738,6 +1743,10 @@ gate-arch:
     # and names each one's verdict, so a red log cites every red check. The exit is the command's, or tee's when only
     # tee failed.
     check() {
+        case ${1:-} in
+        tree | scoped | script) ;;
+        *) echo "gate-arch: a step needs a kind, tree, scoped or script: check $*"; exit 1 ;;
+        esac
         local name=$2 log=$3 st rc
         shift 3
         set +e

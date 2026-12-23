@@ -27,7 +27,9 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
 - P12 `just cargo-free-checks` and `just gate-arch` with one step that has no kind, or a word that is no kind, are red,
   name the step and start nothing;
 - P13 the steps with a kind that may be skipped are the ones with a recording and a scope, and no step whose recording
-  holds a Rust file is of the kind `script`.
+  holds a Rust file is of the kind `script`;
+- P14 a call of `check` without a kind makes both recipes red in each form of the call that bash accepts;
+- P15 `just lane-checks` runs the test of select-tests.py whatever a broken select-tests.py lists.
 PBT fit (property-based-testing/reference/when-to-use-pbt.md): the input is a set of paths with a crisp oracle (the
 scope's membership, and archlint's own file list for P1), so it fits. Fixed near misses run first through P2.
 """
@@ -120,7 +122,9 @@ def recorded():
 
 
 OPENED = recorded()
-STEP_SCRIPTS = {step: starts(step) for step in OPENED if step != "deny"}
+# The test of the program that lists the changed paths: it runs for every diff.
+LIST_TEST = "select-tests-fork-point"
+STEP_SCRIPTS = {step: starts(step) for step in [*OPENED, LIST_TEST] if step != "deny"}
 TRIGGER, CACHE, FIXTURE, PROPERTIES = "model-checking-trigger", "model-checking-cache", "known-reds-fixture", "known-reds-property-checks"
 SPEC_TEXT = "\n".join(p.read_text() for p in sorted((REPO / SPECS).iterdir()) if p.suffix in (".tla", ".py", ".txt"))
 HOME_BY = "crates/holon-api/src/live_data/home_by.rs"
@@ -375,7 +379,7 @@ def kind_problems():
     kinds = {step: kind for step, (kind, _) in STEPS[FREE].items()}
     skippable = {step for step, kind in kinds.items() if kind in ("scoped", "script")}
     problems = [f"P13 {what} {sorted(got)}, skippable steps {sorted(skippable)}" for what, got in (
-        ("recorded steps", set(STEP_SCRIPTS)), ("scopes", set(lcm.SCOPES) - {"archlint", "deny"})) if got != skippable]
+        ("recorded steps", set(STEP_SCRIPTS) - {LIST_TEST}), ("scopes", set(lcm.SCOPES) - {"archlint", "deny"})) if got != skippable]
     return problems + [f"P13 {step} opens {name} and is of the kind script" for step, names in OPENED.items()
                        for name in names if name.endswith(".rs") and kinds.get(step) == "script"]
 
@@ -463,6 +467,7 @@ def lane_checks_problems(repo, diff, steps, red, map_text=None):
     rc, out, ran = repo.run("just", "lane-checks", repo.base, red=red)
     label = f"P8 {diff} red={sorted(red)}"
     problems = []
+    steps = {*steps, LIST_TEST}
     red_steps = {step for step in steps if set(STEP_SCRIPTS[step]) & set(red)}
     for step, scripts in STEP_SCRIPTS.items():
         skip = [line for line in out if line.startswith(f"{step} skipped: diff touches none of ")]
