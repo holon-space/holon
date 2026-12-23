@@ -1158,6 +1158,7 @@ impl HeadlessFrontendComponent {
             .expect("boot cell poisoned")
             .take()
             .expect("[snapshot boot] the template has no boot to shut down");
+        booted.live_queries.close();
         let database = holon_app::session_database(&booted.injector)
             .expect("[snapshot boot] a Turso session has a database");
         holon_app::shutdown_session(&booted.injector)
@@ -1660,6 +1661,7 @@ impl HeadlessFrontendComponent {
             .expect("boot cell poisoned")
             .take()
             .expect("[reboot] no boot installed — reboot is only reachable from a booted session");
+        old.live_queries.close();
         let database = holon_app::session_database(&old.injector)
             .expect("[reboot] a Turso session has a database");
         // The production teardown: the session's watchers stop, THEN the store

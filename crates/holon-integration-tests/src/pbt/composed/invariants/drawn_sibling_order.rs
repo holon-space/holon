@@ -2,6 +2,8 @@
 
 use holon_pbt_core::RunMode;
 use holon_pbt_core::capabilities::RefBlockTree;
+use holon_pbt_core::capabilities::RefJournalFeed;
+use holon_pbt_core::capabilities::RefToggle;
 use holon_pbt_core::capabilities::SutExpandedRender;
 use holon_pbt_core::capabilities::SutRenderer;
 use holon_pbt_core::capabilities::SutSqlProjection;
@@ -25,7 +27,11 @@ pub fn wire() -> Box<dyn CapInvariant> {
                 CapId::of::<dyn SutSqlProjection>(),
             ],
             sut_absent: Vec::new(),
-            ref_present: vec![CapId::of::<dyn RefBlockTree>()],
+            ref_present: vec![
+                CapId::of::<dyn RefBlockTree>(),
+                CapId::of::<dyn RefJournalFeed>(),
+                CapId::of::<dyn RefToggle>(),
+            ],
         },
         Attribution::at(Layer::ViewModel, file!()),
     ))

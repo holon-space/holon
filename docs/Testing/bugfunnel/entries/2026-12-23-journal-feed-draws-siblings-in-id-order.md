@@ -35,7 +35,7 @@ page inside a page draws its lines with the same query, so it had the same fault
 - `block_with_path`, `descendants` and `focused_children` give `sort_key`.
 - The keystone reads the rows of a live query through `watch_query_live`, as
   the window does, and `inv-drawn-sibling-order` compares the order in each
-  view that draws lines. Two hand-authored cases open the feed.
+  view that draws lines. Hand-authored cases open the feed.
 - `crates/holon-frontend/tests/drawn_order_matches_store.rs` draws random trees
   over both queries and edits them.
 - `frontends/gpui/tests/drawn_sibling_order_windowed.rs` presses Enter in the

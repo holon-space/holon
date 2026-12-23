@@ -9,6 +9,8 @@
 //! Each collection node is judged on its own rows; a collection nested in a row
 //! is judged separately. Rows are grouped by their store parent, so a query
 //! result that holds only some siblings is still judged on the ones it holds.
+//! The views that the reference says are open in the main panel must be judged
+//! with all their lines: see `unjudged`.
 //!
 //! Three views declare another order than the store's. Two are held to that
 //! order: the left sidebar (by name), the day list of the Journals feed (newest
@@ -22,6 +24,8 @@ use std::collections::BTreeSet;
 use holon_api::EntityUri;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::RefBlockTree;
+use holon_pbt_core::capabilities::RefJournalFeed;
+use holon_pbt_core::capabilities::RefToggle;
 use holon_pbt_core::capabilities::SutExpandedRender;
 use holon_pbt_core::capabilities::SutRenderer;
 use holon_pbt_core::capabilities::SutSqlProjection;
@@ -58,6 +62,8 @@ pub enum View {
 #[derive(Debug, PartialEq)]
 struct DrawnCollection {
     view: View,
+    /// The page whose lines a query inside the main panel's collection draws.
+    page: Option<EntityUri>,
     kind: String,
     rows: Vec<EntityUri>,
     /// The rows that stand at depth 0.
@@ -114,14 +120,94 @@ fn view_of(node: &WidgetSnapshot, outer: View, ref_: &impl RefBlockTree) -> View
     }
 }
 
+/// The lines that the order check took, per view, page and store parent.
+type Judged = BTreeMap<(View, Option<EntityUri>, EntityUri), BTreeSet<EntityUri>>;
+
+/// One text for each group of two or more lines that the main panel must draw
+/// and that was not compared with the store as a whole.
+fn unjudged(
+    ref_: &(impl RefBlockTree + RefJournalFeed + RefToggle),
+    judged: &Judged,
+) -> Vec<String> {
+    let main = main_view(ref_);
+    let mut open: Vec<(View, Option<EntityUri>, EntityUri)> = ref_
+        .focus_root_ids(CapRegion::Main)
+        .into_iter()
+        .map(|root| (main, None, root))
+        .collect();
+    let mut texts = Vec::new();
+    while let Some((view, page, parent)) = open.pop() {
+        // A block that owns a query draws the rows of the query, not its lines.
+        if view != View::JournalsFeedDays && ref_.owns_query_source(&parent) {
+            continue;
+        }
+        let lines: Vec<EntityUri> = if view == View::JournalsFeedDays {
+            ref_.feed_day_pages()
+        } else {
+            ref_.sorted_children(&parent)
+                .into_iter()
+                // `from descendants` leaves out the source blocks.
+                .filter(|line| !ref_.is_source_block(line))
+                // The panel's own query has a depth limit.
+                .filter(|line| page.is_some() || ref_.main_panel_renders(line))
+                .collect()
+        };
+        let key = (view, page, parent);
+        if lines.len() > 1 {
+            let compared = judged.get(&key);
+            let missing: Vec<&EntityUri> = lines
+                .iter()
+                .filter(|line| !compared.is_some_and(|rows| rows.contains(line)))
+                .collect();
+            if compared.is_none() {
+                texts.push(format!(
+                    "{view:?} is open and not judged: no drawn collection shows the {} lines of \
+                     {}.",
+                    lines.len(),
+                    key.2,
+                ));
+            } else if !missing.is_empty() {
+                texts.push(format!(
+                    "{view:?} misses {} of the {} lines of {}: {missing:?}",
+                    missing.len(),
+                    lines.len(),
+                    key.2,
+                ));
+            }
+        }
+        for line in lines {
+            if key.1.is_none() && ref_.is_page_block(&line) {
+                // A closed toggle draws no lines.
+                if ref_.is_expanded(&line) {
+                    let inside = if view == View::JournalsFeedDays {
+                        View::JournalsFeedLines
+                    } else {
+                        View::PageInsidePage
+                    };
+                    open.push((inside, Some(line.clone()), line));
+                }
+            } else if !ref_.is_collapsed(&line) {
+                open.push((view, key.1.clone(), line));
+            }
+        }
+    }
+    texts
+}
+
 fn collect(
     node: &WidgetSnapshot,
     outer: View,
+    page: Option<&EntityUri>,
     current: Option<usize>,
     ref_: &impl RefBlockTree,
     out: &mut Vec<DrawnCollection>,
 ) {
     let view = view_of(node, outer, ref_);
+    let context = node
+        .props
+        .get("query_context_id")
+        .map(|id| EntityUri::parse(id).expect("the context of a drawn query is a block id"));
+    let page = context.as_ref().or(page);
     if let (Some(i), Some(depth)) = (current, node.props.get("depth")) {
         out[i].depth = depth.parse().expect("a tree_item depth is a number");
     }
@@ -137,6 +223,7 @@ fn collect(
     let current = if is_collection(&node.kind) {
         out.push(DrawnCollection {
             view,
+            page: page.cloned(),
             kind: node.kind.clone(),
             rows: Vec::new(),
             top: BTreeSet::new(),
@@ -149,14 +236,14 @@ fn collect(
         current
     };
     for child in &node.children {
-        collect(child, view, current, ref_, out);
+        collect(child, view, page, current, ref_, out);
     }
 }
 
 #[allow(async_fn_in_trait)]
 impl<R, S> Invariant<R, S> for InvDrawnSiblingOrder
 where
-    R: RefBlockTree,
+    R: RefBlockTree + RefJournalFeed + RefToggle,
     S: SutRenderer + SutExpandedRender + SutSqlProjection,
 {
     fn id(&self) -> InvariantId {
@@ -174,11 +261,12 @@ where
         };
 
         let mut drawn = Vec::new();
-        collect(&root, View::Elsewhere, None, ref_, &mut drawn);
+        collect(&root, View::Elsewhere, None, None, ref_, &mut drawn);
 
         // Per view and kind of collection, for the log: the rows drawn and the
         // sibling groups judged.
         let mut reach: BTreeMap<(View, &str), (usize, usize)> = BTreeMap::new();
+        let mut judged = Judged::new();
         let mut wrong = Vec::new();
         for collection in &drawn {
             let reached = reach
@@ -197,9 +285,16 @@ where
                     by_parent.entry(parent).or_default().push(id.clone());
                 }
             }
-            for (parent, rows) in by_parent.into_iter().filter(|(_, rows)| rows.len() > 1) {
+            for (parent, rows) in by_parent {
                 let view = collection.view;
                 if view == View::RightSidebar && rows.iter().all(|r| collection.top.contains(r)) {
+                    continue;
+                }
+                judged
+                    .entry((view, collection.page.clone(), parent.clone()))
+                    .or_default()
+                    .extend(rows.iter().cloned());
+                if rows.len() < 2 {
                     continue;
                 }
                 let members: BTreeSet<&EntityUri> = rows.iter().collect();
@@ -242,6 +337,7 @@ where
             eprintln!("[drawn-sibling-order] {view:?} {kind} rows={rows} judged={groups}");
         }
 
+        wrong.extend(unjudged(ref_, &judged));
         if !wrong.is_empty() {
             return InvariantResult::Fail(format!("[{}] {}", Self::ID.0, wrong.join("\n")));
         }

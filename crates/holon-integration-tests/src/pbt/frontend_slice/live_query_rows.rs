@@ -41,6 +41,12 @@ impl LiveQueryRows {
         }
     }
 
+    /// Releases the open queries. The session's shutdown takes the watchers
+    /// away, so a query that is released after it finds none.
+    pub(crate) fn close(&self) {
+        self.open.lock().expect("open poisoned").clear();
+    }
+
     /// The root layout with the rows of each `live_query` in place.
     pub(crate) async fn root_view_model(&self) -> ViewModel {
         self.drawn.lock().expect("drawn poisoned").clear();
