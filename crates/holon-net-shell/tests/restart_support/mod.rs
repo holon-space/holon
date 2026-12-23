@@ -198,7 +198,8 @@ pub fn token_processes(token: &str) -> Vec<(i32, i32)> {
 }
 
 /// SIGKILLs every group that carries `token` until none is left for a quiet
-/// window after its last kill; `Err` when one survives `limit`. A fork in
+/// window after its last kill; `Err` when one survives its first kill by
+/// `limit`, or when a look at the processes took longer than `look`. A fork in
 /// flight escapes the killpg and shows only after it.
 pub fn kill_token_groups(token: &str, limit: Duration, look: Duration) -> Result<(), String> {
     kill_groups(|| token_processes(token), limit, look)
@@ -208,24 +209,32 @@ pub fn kill_token_groups(token: &str, limit: Duration, look: Duration) -> Result
 pub fn kill_groups(
     mut processes: impl FnMut() -> Vec<(i32, i32)>,
     limit: Duration,
-    _look: Duration,
+    look: Duration,
 ) -> Result<(), String> {
     const QUIET: Duration = Duration::from_millis(500);
-    let deadline = Instant::now() + limit;
+    let mut deadline = None;
+    let mut slow = None;
     let mut quiet_since = Instant::now() - QUIET;
     loop {
+        let asked = Instant::now();
         let left = processes();
+        let took = asked.elapsed();
+        if took > look {
+            slow.get_or_insert(format!(
+                "a look at the processes of this case took {took:?}, longer than {look:?}"
+            ));
+        }
         if left.is_empty() {
-            if quiet_since.elapsed() >= QUIET {
-                return Ok(());
+            if asked.duration_since(quiet_since) >= QUIET {
+                return slow.map_or(Ok(()), Err);
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
         quiet_since = Instant::now();
-        if Instant::now() >= deadline {
+        if asked >= *deadline.get_or_insert(quiet_since + limit) {
             return Err(format!(
-                "processes of this case outlive their kill: {left:?}"
+                "processes of this case outlive their kill: {left:?}; {slow:?}"
             ));
         }
         for (_, pgid) in left {
@@ -398,9 +407,49 @@ pub enum Member {
 pub enum Leader {
     /// Blocks on its FIFO until the test releases it.
     Reads,
-    /// Execs a setuid-root program that runs until killed: its effective user
-    /// is not the runner's.
+    /// Execs a setuid-root program that runs until killed: the runner must read
+    /// the start time of a child that runs as another user.
     Setuid,
+}
+
+/// The program of [`Leader::Setuid`] and its arguments.
+#[cfg(target_os = "macos")]
+const SETUID: (&str, &str) = ("/usr/bin/top", "-l 0 -s 1");
+/// It waits for a line on the child's FIFO, where nobody writes one, and
+/// ignores SIGTERM.
+#[cfg(target_os = "linux")]
+const SETUID: (&str, &str) = ("/usr/bin/passwd", "<> \"$0.fifo\"");
+
+/// Why `program`, started by the user `own`, does not run as another user.
+pub fn no_other_user(program: &str, own: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if own == 0 {
+        return Some("the tests run as root".to_owned());
+    }
+    match std::fs::metadata(program) {
+        Ok(m) if m.uid() == 0 && m.mode() & 0o4000 != 0 => None,
+        Ok(m) => Some(format!(
+            "{program} is not setuid-root: mode {:o}, user {}",
+            m.mode(),
+            m.uid()
+        )),
+        Err(e) => Some(format!("{program}: {e}")),
+    }
+}
+
+/// Why [`Leader::Setuid`] tests nothing on this machine.
+pub fn setuid_not_run() -> Option<&'static str> {
+    static REASON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    REASON
+        .get_or_init(|| {
+            // SAFETY: reads this process's own user.
+            let reason = no_other_user(SETUID.0, unsafe { libc::geteuid() });
+            if let Some(reason) = &reason {
+                println!("not run: every case with a setuid leader: {reason}");
+            }
+            reason
+        })
+        .as_deref()
 }
 
 /// One child: a leader that blocks on its FIFO until the test releases it and
@@ -439,7 +488,11 @@ pub fn member() -> impl Strategy<Value = Member> {
 }
 
 pub fn leader() -> impl Strategy<Value = Leader> {
-    prop_oneof![5 => Just(Leader::Reads), 1 => Just(Leader::Setuid)]
+    let mut forms = vec![(5, Just(Leader::Reads))];
+    if setuid_not_run().is_none() {
+        forms.push((1, Just(Leader::Setuid)));
+    }
+    prop::strategy::Union::new_weighted(forms)
 }
 
 /// The `DurationSpec` of a descriptor takes whole milliseconds and refuses
@@ -508,7 +561,10 @@ pub fn script(plan: &ChildPlan, token: &str) -> String {
     let end = match plan.leader {
         Leader::Reads => format!("read x < \"$0.fifo\"; exit {}", plan.code),
         // The sleeper carries the token once the leader no longer does.
-        Leader::Setuid => format!("{sleep} & exec /usr/bin/top -l 0 -s 1 >/dev/null 2>&1"),
+        Leader::Setuid => {
+            let (program, args) = SETUID;
+            format!("{sleep} & exec {program} {args} >/dev/null 2>&1")
+        }
     };
     format!(
         "{trap}echo $$ > \"$0.pgid.w\" && mv \"$0.pgid.w\" \"$0.pgid\"; : {mark}; {member}{end}",

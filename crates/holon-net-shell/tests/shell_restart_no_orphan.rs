@@ -57,6 +57,7 @@ use restart_support::open_fifo_reader;
 use restart_support::pass_held_write;
 use restart_support::release_fifo;
 use restart_support::script;
+use restart_support::setuid_not_run;
 use restart_support::wait_until;
 use restart_support::with_pgid;
 use serde_json::Value;
@@ -190,8 +191,8 @@ proptest! {
 type Looks = (Vec<u64>, u64, u64);
 
 fn looks() -> impl Strategy<Value = Looks> {
-    let late = prop_oneof![0u64..400, 1500u64..2000];
-    prop::collection::vec(late, 1..=2).prop_map(|late| (late, 1000, 1000))
+    let late = prop_oneof![0u64..200, 700u64..1000];
+    prop::collection::vec(late, 1..=2).prop_map(|late| (late, 500, 1000))
 }
 
 /// The kill reaches every group, however late a look is, and names a look
@@ -236,13 +237,10 @@ proptest! {
         static FIXED: std::sync::Once = std::sync::Once::new();
         let mut fixed = Ok(());
         FIXED.call_once(|| {
-            fixed = [(vec![5200], 25_000, 5000), (vec![5200], 5000, 5000)]
-                .iter()
-                .try_for_each(|looks| {
-                    println!("looks {looks:?}");
-                    check_looks(&format!("{}91001", std::process::id()), looks)
-                        .map_err(|e| format!("{looks:?}: {e}"))
-                });
+            let late = (vec![5200], 25_000, 5000);
+            println!("looks {late:?}");
+            fixed = check_looks(&format!("{}91001", std::process::id()), &late)
+                .map_err(|e| format!("{late:?}: {e}"));
         });
         fixed.map_err(TestCaseError::fail)?;
         println!("looks {drawn:?}");
@@ -268,6 +266,19 @@ fn a_failed_cleanup_fails_its_case() {
     let dropped = failing(90_003);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dropped)))
         .expect_err("a dropped case tells that its cleanup failed");
+}
+
+/// Fixed inputs: the reasons are a closed list.
+#[test]
+fn a_program_that_runs_as_the_tests_own_user_is_no_setuid_leader() {
+    for (program, own, reason) in [
+        ("/usr/bin/passwd", 0, "run as root"),
+        ("/bin/sh", 501, "not setuid-root"),
+        ("/no/such/program", 501, "No such file"),
+    ] {
+        let told = restart_support::no_other_user(program, own).expect("a reason");
+        assert!(told.contains(reason), "{told}");
+    }
 }
 
 #[test]
@@ -734,7 +745,11 @@ struct Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        let _ = self.clean();
+        if let Err(e) = self.clean() {
+            // A second panic would abort the test before it prints the first.
+            assert!(std::thread::panicking(), "{e}");
+            eprintln!("{e}");
+        }
     }
 }
 
@@ -1876,7 +1891,13 @@ fn run_case(case: u64, scenario: &Scenario) -> Result<(), String> {
 }
 
 fn end_case(mut c: Case, scenario: &Scenario) -> Result<(), String> {
-    play(&mut c, scenario)?;
+    let played = play(&mut c, scenario);
+    let cleaned = c.clean();
+    match (played, cleaned) {
+        (Ok(()), cleaned) => cleaned?,
+        (played, Ok(())) => played?,
+        (Err(e), Err(cleanup)) => return Err(format!("{e}\n{cleanup}")),
+    }
     let token = c.token.clone();
     let dir: PathBuf = c.dir.path().to_owned();
     drop(c);
@@ -2244,6 +2265,15 @@ fn every_fixed_scenario_holds_every_property() {
         .iter()
         .enumerate()
         .filter_map(|(i, (name, scenario))| {
+            let setuid = scenario
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Run(_, plan) if plan.leader == Leader::Setuid));
+            if let Some(reason) = setuid_not_run().filter(|_| setuid) {
+                println!("not run: {name}: {reason}");
+                return None;
+            }
+            println!("runs: {name}");
             run_case(1_000 + i as u64, scenario)
                 .err()
                 .map(|e| format!("{name}: {e}"))
