@@ -2136,10 +2136,11 @@ fn the_mirror_follows_the_store() {
         .filter_map(|(name, case)| {
             println!("fixed case: {name}");
             let faults = rt.block_on(rig.faults(&case));
-            (!faults.is_empty()).then(|| format!("{name}:\n    {}", faults.join("\n    ")))
+            (!faults.is_empty()).then(|| format!("{} (case: {name})", faults.join("; ")))
         })
         .collect();
-    assert!(broken.is_empty(), "\n{}", broken.join("\n"));
+    // The known-red classifier reads only the first line.
+    assert!(broken.is_empty(), "{}", broken.join("; "));
 
     TestRunner::new(ProptestConfig {
         cases: 16,
@@ -2153,9 +2154,9 @@ fn the_mirror_follows_the_store() {
         println!("drawn case: {case:?}");
         let faults = rt.block_on(rig.faults(&case));
         if !faults.is_empty() {
-            println!("RED: {}", faults.join("\n"));
+            println!("RED: {}", faults.join("; "));
         }
-        prop_assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+        prop_assert!(faults.is_empty(), "{}", faults.join("; "));
         Ok(())
     })
     .unwrap_or_else(|e| panic!("{e}"));

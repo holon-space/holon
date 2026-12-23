@@ -420,6 +420,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `matview-pin-not-counted-under-load`
 - `metamorphic-undo-facet-unchanged`
 - `metamorphic-undo-snapshot-missing`
+- `mirror-two-projections-side-by-side`
 - `mirrored-entity-authority-ops-missing`
 - `multiline-property-create-block-missing-load`
 - `no-proptest-regressions-seed-file-under-load`
