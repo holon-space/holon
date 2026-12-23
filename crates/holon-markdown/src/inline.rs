@@ -510,6 +510,7 @@ fn percent_decoded(text: &str) -> String {
             })
             .collect();
         let decoded = (1..=bytes.len())
+            // ALLOW(ok): bytes that end inside a character are tried again with one more byte
             .find_map(|n| std::str::from_utf8(&bytes[..n]).ok().map(|c| (c, n * 3)));
         let (text, len) = decoded.unwrap_or(("%", 1));
         out.push_str(text);
