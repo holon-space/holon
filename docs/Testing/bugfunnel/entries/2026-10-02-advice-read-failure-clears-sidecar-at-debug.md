@@ -40,11 +40,11 @@ must become visible. The keystone sees an empty sidecar as a valid "no advice" s
 
 ## Remedy
 
-- Repaired: a failed rule read and a failed canonical read log at WARN and still clear the advice. A
-  rule watch that does not start logs at ERROR; a data watch that does not start, and each watch that
-  ends, log at WARN.
-- `discover_active_rule` gives "no rule" and "the read failed" as two answers.
-- Test: `advice_weaver::tests::session` draws one failed read, failed watch or ended watch per case and
+- A failed advice read logs at WARN and still clears the advice. A data watch that does not start and
+  one that ends log at WARN too.
+- The weaver does not read the rules any more. The reconciler gives it one value, and a rule without a
+  view shows its error on its rule block. A reconciler that is gone logs at ERROR.
+- Test: `advice_weaver::tests::session` draws failed reads, failed watches and ended watches and
   demands one line at WARN or higher for each. It was red before the repair.
-- OPEN: the user does not see the failure in the UI, only the log has it.
-- OPEN: a release build still keeps one of two active rules without a message.
+- OPEN: the user does not see a failed advice read in the UI, only the log has it.
+- OPEN: with two active rules one is shown without a message.

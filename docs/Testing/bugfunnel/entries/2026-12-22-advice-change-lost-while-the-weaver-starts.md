@@ -24,10 +24,10 @@ summary: >-
 - Can the keystone reach the state? Yes, but its settle calls `refresh_advice_sidecar` after each step, which computes the advice again and hides a weaver that missed a change
 - Would an invariant go red? Not behind that settle
 - No test drove the weaver itself
-- Model: no spec names the weaver. A spec does not pay off: it is one task with one order and no second actor, and the property test below draws a change before each engine call
+- Model: no spec named the weaver at the time of the find. `AdviceRuleWatch.tla` now has the rule `after` (compute after the watch is open), red when it is off
 
 ## Remedy
-- The weaver opens both watches, then computes, then waits
-- An ended data watch waits for the next rule change; an ended rule watch ends the weaver. Each logs one warning
-- `advice_weaver::tests::session`: a property test that draws the changes, their place before any engine call, and one failure. The dismissal before the data snapshot is a fixed case, red before the repair
+- The reconciler gives the active rule as one value. The weaver opens the data watch, then computes, then waits
+- An ended data watch waits for the next rule change and logs a warning; a reconciler that is gone ends the weaver with an error
+- `advice_weaver::tests::session`: a property test that draws the changes, their place before any engine call, and the failures. The dismissal before the data snapshot is a fixed case, red before the repair
 - Not covered: the order inside the real engine; the test uses a double for it
