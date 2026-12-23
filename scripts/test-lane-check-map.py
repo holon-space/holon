@@ -402,6 +402,61 @@ def unkinded_problems(repo, rng):
     return problems
 
 
+# How a recipe line can call `check`: what stands before the call, and what stands between the word and its arguments.
+CALL_LEADS = ["    ", "    \t", '    [ -z "" ] && ', "    if true; then "]
+CALL_GAPS = [" ", "  ", " \\\n        ", "\\\n        "]
+
+
+def draw_unkinded_call(rng, lead, gap):
+    """A call of `check` without a kind in one of the forms that bash accepts."""
+    name = f"new-{rng.choice(WORDS).replace('_', '-')}"
+    return f"{lead}check{gap}{name} target/new.log ./scripts/new.sh" + ("; fi" if "then" in lead else "")
+
+
+def unkinded_form_problems(repo, rng):
+    """P14: a step without a kind is refused in each form of the call, never passed."""
+    problems = []
+    live = (REPO / "justfile").read_text()
+    repo.change([])
+    for recipe, steps in STEPS.items():
+        for lead in CALL_LEADS:
+            for gap in CALL_GAPS:
+                step, (kind, _) = rng.choice(sorted(steps.items()))
+                before = f"    check {kind} {step} target/"
+                call = draw_unkinded_call(rng, lead, gap)
+                repo.write("justfile", live.replace(before, f"{call}\n{before}"))
+                rc, out, _ = repo.run(repo.just, recipe)
+                if rc == 0:
+                    problems.append(f"P14 {recipe} with the call {call!r}: exit 0, {[line for line in out if 'new.log' in line]}")
+    return problems
+
+
+def draw_blind_selector(rng, live):
+    """scripts/select-tests.py with a fault that leaves the script itself out of the changed paths."""
+    kept = rng.choice(ROOTS[:3])
+    old, new = rng.choice([('revset = f"fork_point(@ | {base})"', 'revset = "@"'),
+                           ("    return sorted(paths)\n", f"    return sorted(p for p in paths if p.startswith({kept!r}))\n"),
+                           ("    return sorted(paths)\n", "    return []\n")])
+    assert live.count(old) == 1, old
+    return live.replace(old, new)
+
+
+def blind_selector_problems(repo, rng):
+    """P15: a diff that breaks the list of changed paths still runs the test of that list."""
+    problems = []
+    live = (REPO / "scripts/select-tests.py").read_text()
+    for _ in range(6):
+        repo.change([])
+        broken = draw_blind_selector(rng, live)
+        repo.write("scripts/select-tests.py", broken, 0o755)
+        rc, _, ran = repo.run("just", "lane-checks", repo.base, red=STEP_SCRIPTS["select-tests-fork-point"])
+        if rc == 0:
+            fault = next(new for old, new in zip(live.splitlines(), broken.splitlines()) if old != new)
+            problems.append(f"P15 select-tests.py with {fault.strip()!r}: lane-checks exit 0, "
+                            f"its test started: {STEP_SCRIPTS['select-tests-fork-point'][0] in ran}")
+    return problems
+
+
 def lane_checks_problems(repo, diff, steps, red, map_text=None):
     """P8 for one diff whose steps to run are `steps`, with the scripts `red` red."""
     repo.change(diff, map_text)
@@ -528,6 +583,9 @@ def main():
         repo = ScratchRepo(Path(scratch))
         failures += unkinded_problems(repo, rng)
         repo.write("justfile", (REPO / "justfile").read_text())
+        failures += unkinded_form_problems(repo, rng)
+        repo.write("justfile", (REPO / "justfile").read_text())
+        failures += blind_selector_problems(repo, rng)
         for diff, steps in STATIC_DIFFS:
             failures += lane_checks_problems(repo, diff, steps, set())
         for path, red in zip(MAP_FILES, ({scripts[-1] for scripts in STEP_SCRIPTS.values() if scripts}, STEP_SCRIPTS["lane-check-map"], (), ())):
