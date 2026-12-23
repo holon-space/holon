@@ -2215,6 +2215,7 @@ pub fn cap_ids_for_wiring(wiring: &Wiring) -> Vec<CapId> {
         ids.extend(cap_ids![
             SutErrorLog,
             SutRenderer,
+            SutExpandedRender,
             SutViewSelection,
             SutBackend,
             SutOrderKeys,

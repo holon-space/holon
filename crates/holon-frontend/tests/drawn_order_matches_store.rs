@@ -419,6 +419,21 @@ async fn judge(
         booted
             .execute("block", "delete", &[("id", Value::String(marker.clone()))])
             .await;
+        // With Loro on, the relation follows the delete later; the next step
+        // must not take the marker as its target.
+        while booted
+            .stored()
+            .await
+            .values()
+            .flatten()
+            .any(|(id, _)| *id == marker)
+        {
+            assert!(
+                start.elapsed() <= GUARD,
+                "the store still holds {marker} after its delete"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         want.retain(|id| *id != marker);
         got.retain(|id| *id != marker);
         if got == want {

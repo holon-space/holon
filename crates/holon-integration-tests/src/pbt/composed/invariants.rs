@@ -37,6 +37,7 @@ pub mod declared_column_gaps;
 pub mod display_placement_canonical_inert;
 pub mod displayed_text;
 pub mod drawer_open_matches_ref;
+pub mod drawn_sibling_order;
 pub mod editable_text_has_draggable;
 pub mod embedded_page_collapsed_lazy;
 pub mod engine_views_match_reference;

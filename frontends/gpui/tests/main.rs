@@ -34,6 +34,7 @@ mod collection_gap_windowed;
 mod condition_bus_container;
 mod degraded_bus_bridge_windowed;
 mod deliver_block_content_windowed_pbt;
+mod drawn_sibling_order_windowed;
 mod editor_ime_commit_sequence;
 mod editor_ime_deferred_replay;
 mod editor_task_keyword_promotion;

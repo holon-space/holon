@@ -2329,6 +2329,15 @@ pub struct RenderedElement {
     pub styled_runs: Option<Vec<holon_api::StyledRun>>,
 }
 
+/// The widget tree with its `live_query` rows in place.
+///
+/// [`SutRenderer::widget_tree_snapshot`] leaves a `live_query` without rows,
+/// because the platform layer runs that query.
+#[holon_macros::capmap_adapter]
+pub trait SutExpandedRender {
+    async fn expanded_widget_tree(&self) -> WidgetSnapshot;
+}
+
 /// Windowed frontends whose production mount path wraps each PANEL block
 /// (`block:default-*`) in its own `ReactiveShell` entity and tracks that
 /// wrapper in the geometry registry. GPUI does this

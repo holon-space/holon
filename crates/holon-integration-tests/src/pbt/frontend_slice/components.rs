@@ -57,6 +57,7 @@ use holon_pbt_core::capabilities::SutEditorMirrorWrite;
 use holon_pbt_core::capabilities::SutEngineViews;
 use holon_pbt_core::capabilities::SutEntityTypeRegister;
 use holon_pbt_core::capabilities::SutErrorLog;
+use holon_pbt_core::capabilities::SutExpandedRender;
 use holon_pbt_core::capabilities::SutFocus;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use holon_pbt_core::capabilities::SutFsWrites;
@@ -348,6 +349,7 @@ fn clone_dir(from: &Path, to: &Path) {
 struct BootedSession {
     engine: Arc<BackendEngine>,
     reactive: Arc<ReactiveEngine>,
+    live_queries: super::live_query_rows::LiveQueryRows,
     driver: Arc<ReactiveEngineDriver>,
     session: Arc<FrontendSession>,
     injector: fluxdi::Injector,
@@ -1422,6 +1424,7 @@ impl HeadlessFrontendComponent {
 
         BootedSession {
             engine,
+            live_queries: super::live_query_rows::LiveQueryRows::new(reactive.clone()),
             reactive,
             driver,
             session,
@@ -3093,6 +3096,13 @@ fn inject_into_widget(
         }
     }
     false
+}
+
+#[async_trait::async_trait(?Send)]
+impl SutExpandedRender for HeadlessFrontendComponent {
+    async fn expanded_widget_tree(&self) -> WidgetSnapshot {
+        view_model_to_snapshot(&self.booted().live_queries.root_view_model().await)
+    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -6895,6 +6905,7 @@ impl HeadlessFrontendComponent {
     pub(crate) fn register_non_gesture(self: Arc<Self>, caps: &mut CapMap) {
         caps.insert(self.clone() as Arc<dyn SutErrorLog>);
         caps.insert(self.clone() as Arc<dyn SutRenderer>);
+        caps.insert(self.clone() as Arc<dyn SutExpandedRender>);
         caps.insert(self.clone() as Arc<dyn SutViewSelection>);
         caps.insert(self.clone() as Arc<dyn SutBackend>);
         caps.insert(self.clone() as Arc<dyn SutOrderKeys>);

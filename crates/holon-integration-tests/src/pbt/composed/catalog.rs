@@ -250,6 +250,7 @@ fn central_invariants() -> Vec<Box<dyn CapInvariant>> {
         // focus-root subtree. Needs SutRenderer +
         // RefViewSelection/RefLayout/RefFocus.
         invariants::main_panel_rows_match_focus::wire(),
+        invariants::drawn_sibling_order::wire(),
         // Embedded-page collapsed+lazy (Phase 1 RED): non-seed pages that are
         // strict descendants of the main focus root must render collapsed with
         // children lazy-loaded. Needs SutRenderer + RefBlockTree/RefLayout/

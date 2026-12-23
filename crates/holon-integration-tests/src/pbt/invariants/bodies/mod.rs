@@ -12,6 +12,7 @@ pub mod block_ids_match_ref;
 pub mod block_tags_references_exist;
 pub mod boundary_respected;
 pub mod displayed_text;
+pub mod drawn_sibling_order;
 pub mod editable_text_has_draggable;
 pub mod engine_views_match_reference;
 pub mod focus_matches_ref;
