@@ -3625,14 +3625,6 @@ mod tests {
     /// the journal feed's own render path (`block:journals::render::0`) — must
     /// honor the `-`-prefixed DESCENDING sort convention. Rows arrive
     /// ASCENDING; `sort_key = "-content"` must render them NEWEST-FIRST.
-    ///
-    /// RED before the `parse_sort_key` fix in `create_flat_driver`'s
-    /// `full_rebuild`: it used the raw spec `"-content"` verbatim as a column
-    /// name (`row.get("-content")` → no such column → `None` for every row →
-    /// the `cmp_values` result is always `Equal` and the sort degrades to the
-    /// `ka.cmp(kb)` arrival-order tie). The static `sorted_rows` and the tree
-    /// driver already parse the prefix; only this flat streaming driver was
-    /// missed by the A2/A3 landing.
     #[tokio::test]
     async fn flat_driver_honors_descending_sort_key_prefix() {
         crate::shadow_builders::register_render_dsl_widget_names();

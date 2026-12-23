@@ -100,7 +100,7 @@ pub fn extract_root_sort_key(rules: &[RuleSpec]) -> Result<Option<SortKey>, Stri
                 .get("sortkey")
                 .or_else(|| rule.overrides.get("sort_key"))
         })
-        .last();
+        .next_back();
     match declared {
         None => Ok(None),
         Some(Value::String(spec)) => SortKey::parse(spec).map(Some),
