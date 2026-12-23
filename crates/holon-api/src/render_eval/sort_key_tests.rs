@@ -202,9 +202,10 @@ fn check_verdict(column: &str, cells: &[(Option<&str>, Option<Value>)]) -> SortC
     } else {
         SortColumn::Usable
     };
-    let judged = SortColumn::judge(column, &rows, &profiles());
-    assert_eq!(judged, asked, "{column} in {cells:?}");
-    judged
+    let judged = SortColumns::new([column.to_string()], rows, Arc::new(profiles()));
+    let judged: Vec<_> = judged.verdicts().collect();
+    assert_eq!(judged, [(column, asked)], "{column} in {cells:?}");
+    asked
 }
 
 proptest! {
@@ -260,5 +261,102 @@ fn each_verdict_on_a_sort_column() {
             verdict,
             "{column} in {cells:?}"
         );
+    }
+}
+
+/// A row of one of [`TYPES`] with any part of the columns.
+fn judged_row() -> impl Strategy<Value = Arc<DataRow>> {
+    let columns = prop::sample::subsequence(vec!["sort_key", "n", "x"], 0..=3);
+    (prop::sample::select(TYPES.to_vec()), columns).prop_map(|(kind, columns)| {
+        let id = kind.map(|kind| ("id".to_string(), Value::String(format!("{kind}:1"))));
+        let cells = columns
+            .into_iter()
+            .map(|column| (column.to_string(), Value::Null));
+        Arc::new(id.into_iter().chain(cells).collect())
+    })
+}
+
+/// A change of the rows, its places drawn as shares of the rows at that time.
+#[derive(Debug, Clone)]
+enum Change {
+    Rows(
+        u8,
+        prop::sample::Index,
+        prop::sample::Index,
+        Vec<Arc<DataRow>>,
+    ),
+    Profiles(bool),
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    prop_oneof![
+        8 => (0u8..8, any::<prop::sample::Index>(), any::<prop::sample::Index>(),
+              prop::collection::vec(judged_row(), 1..4))
+            .prop_map(|(kind, at, to, rows)| Change::Rows(kind, at, to, rows)),
+        1 => any::<bool>().prop_map(Change::Profiles),
+    ]
+}
+
+fn row_diff(
+    kind: u8,
+    at: prop::sample::Index,
+    to: prop::sample::Index,
+    values: Vec<Arc<DataRow>>,
+    len: usize,
+) -> VecDiff<Arc<DataRow>> {
+    let value = values[0].clone();
+    match kind {
+        0 => VecDiff::Replace { values },
+        1 => VecDiff::Clear {},
+        2 => VecDiff::InsertAt {
+            index: at.index(len + 1),
+            value,
+        },
+        3 if len > 0 => VecDiff::UpdateAt {
+            index: at.index(len),
+            value,
+        },
+        4 if len > 0 => VecDiff::RemoveAt {
+            index: at.index(len),
+        },
+        5 if len > 0 => VecDiff::Move {
+            old_index: at.index(len),
+            new_index: to.index(len),
+        },
+        6 if len > 0 => VecDiff::Pop {},
+        _ => VecDiff::Push { value },
+    }
+}
+
+proptest! {
+    /// Also under a change of the profiles, which decides anew for every row.
+    #[test]
+    fn the_kept_counts_are_those_of_a_fresh_count(
+        first in prop::collection::vec(judged_row(), 0..5),
+        batches in prop::collection::vec(prop::collection::vec(change(), 1..4), 1..12),
+    ) {
+        let caches = [Arc::new(ProfileCache::new(HashMap::new())), Arc::new(profiles())];
+        let columns = ["sort_key", "n", "x"].map(String::from);
+        let mut current = caches[1].clone();
+        let mut rows = first.clone();
+        let mut kept = SortColumns::new(columns.clone(), first, current.clone());
+        for batch in batches {
+            for change in batch {
+                match change {
+                    Change::Rows(kind, at, to, values) => {
+                        let diff = row_diff(kind, at, to, values, rows.len());
+                        diff.clone().apply_to_vec(&mut rows);
+                        kept.apply(diff);
+                    }
+                    Change::Profiles(full) => {
+                        current = caches[usize::from(full)].clone();
+                        kept.set_profiles(current.clone());
+                    }
+                }
+            }
+            let fresh = SortColumns::new(columns.clone(), rows.clone(), current.clone());
+            prop_assert_eq!(&kept.counts, &fresh.counts);
+            prop_assert_eq!(&kept.rows, &rows);
+        }
     }
 }

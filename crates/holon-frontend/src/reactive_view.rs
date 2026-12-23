@@ -1234,14 +1234,16 @@ impl ReactiveView {
             .or_else(|| source.delivery().map(|d| d.label().to_string()));
         let notice = self.notice.clone();
         let rows = source.rows_signal_vec();
+        let columns = Arc::new(Mutex::new(holon_api::render_eval::SortColumns::new(
+            columns,
+            Vec::new(),
+            services.profile_signal().get_cloned(),
+        )));
+        let counted = columns.clone();
         let judge = move |profiles: Arc<holon_api::ProfileCache>| {
-            let judged = crate::sort_notice::sort_notice(
-                &widget,
-                &columns,
-                query.as_deref(),
-                &source.rows_snapshot(),
-                &profiles,
-            );
+            let mut columns = columns.lock().unwrap();
+            columns.set_profiles(profiles);
+            let judged = crate::sort_notice::sort_notice(&widget, &columns, query.as_deref());
             let message = |node: &Option<Arc<ReactiveViewModel>>| {
                 node.as_ref().and_then(|node| node.prop_str("message"))
             };
@@ -1258,7 +1260,11 @@ impl ReactiveView {
                 pass.finish();
             };
             futures::future::join(
-                report.drive_batches(rows, |_| {}, || profiles.interpreting(judge)),
+                report.drive_batches(
+                    rows,
+                    |diff| counted.lock().unwrap().apply(diff),
+                    || profiles.interpreting(judge),
+                ),
                 profiles.drive(&|| true, &rejudge),
             )
             .await;

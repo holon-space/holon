@@ -1,14 +1,12 @@
 //! What a view says when its query left out a column the view sorts by.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use holon_api::ProfileCache;
 use holon_api::render_eval::SortColumn;
-use holon_api::widget_spec::DataRow;
+use holon_api::render_eval::SortColumns;
 
 use crate::reactive_view_model::ReactiveViewModel;
 
@@ -20,14 +18,12 @@ use crate::reactive_view_model::ReactiveViewModel;
 /// that is not set looks the same. It is logged once per view.
 pub(crate) fn sort_notice(
     widget: &str,
-    columns: &BTreeSet<String>,
+    columns: &SortColumns,
     source: Option<&str>,
-    rows: &[Arc<DataRow>],
-    profiles: &ProfileCache,
 ) -> Option<Arc<ReactiveViewModel>> {
     let mut left_out = Vec::new();
-    for column in columns {
-        match SortColumn::judge(column, rows, profiles) {
+    for (column, verdict) in columns.verdicts() {
+        match verdict {
             SortColumn::Usable => {}
             SortColumn::LeftOut => left_out.push(format!("`{column}`")),
             SortColumn::Unknown => warn_unknown_column(widget, column, source),

@@ -1,6 +1,9 @@
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use futures_signals::signal_vec::VecDiff;
 
 use crate::Value;
 use crate::computation::ArithOp;
@@ -126,18 +129,103 @@ pub enum SortColumn {
     Unknown,
 }
 
-impl SortColumn {
-    /// Without rows nothing has an order, so nothing is wrong with it.
-    pub fn judge(column: &str, rows: &[Arc<DataRow>], profiles: &ProfileCache) -> Self {
-        if rows
-            .iter()
-            .any(|row| omits_declared_column(column, row, profiles))
+/// The rows of a view, counted by what they say about its sort columns, so
+/// that a verdict costs nothing per row that did not change.
+pub struct SortColumns {
+    counts: BTreeMap<String, SortColumnCount>,
+    rows: Vec<Arc<DataRow>>,
+    /// What `counts` was counted with.
+    profiles: Arc<ProfileCache>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SortColumnCount {
+    left_out: usize,
+    present: usize,
+}
+
+impl SortColumns {
+    pub fn new(
+        columns: impl IntoIterator<Item = String>,
+        rows: Vec<Arc<DataRow>>,
+        profiles: Arc<ProfileCache>,
+    ) -> Self {
+        let mut this = Self {
+            counts: columns
+                .into_iter()
+                .map(|column| (column, SortColumnCount::default()))
+                .collect(),
+            rows,
+            profiles,
+        };
+        this.recount();
+        this
+    }
+
+    pub fn apply(&mut self, diff: VecDiff<Arc<DataRow>>) {
+        match &diff {
+            VecDiff::Replace { .. } | VecDiff::Clear {} => {
+                diff.apply_to_vec(&mut self.rows);
+                self.recount();
+                return;
+            }
+            VecDiff::UpdateAt { index, .. } | VecDiff::RemoveAt { index } => {
+                let row = self.rows[*index].clone();
+                self.count(&row, |n| *n -= 1);
+            }
+            VecDiff::Pop {} => {
+                let row = self.rows.last().expect("a row to pop").clone();
+                self.count(&row, |n| *n -= 1);
+            }
+            VecDiff::InsertAt { .. } | VecDiff::Push { .. } | VecDiff::Move { .. } => {}
+        }
+        if let VecDiff::InsertAt { value, .. }
+        | VecDiff::UpdateAt { value, .. }
+        | VecDiff::Push { value } = &diff
         {
-            Self::LeftOut
-        } else if rows.is_empty() || rows.iter().any(|row| row.contains_key(column)) {
-            Self::Usable
-        } else {
-            Self::Unknown
+            self.count(value, |n| *n += 1);
+        }
+        diff.apply_to_vec(&mut self.rows);
+    }
+
+    pub fn set_profiles(&mut self, profiles: Arc<ProfileCache>) {
+        if !Arc::ptr_eq(&self.profiles, &profiles) {
+            self.profiles = profiles;
+            self.recount();
+        }
+    }
+
+    /// Without rows nothing has an order, so nothing is wrong with a column.
+    pub fn verdicts(&self) -> impl Iterator<Item = (&str, SortColumn)> {
+        self.counts.iter().map(|(column, count)| {
+            let verdict = if count.left_out > 0 {
+                SortColumn::LeftOut
+            } else if self.rows.is_empty() || count.present > 0 {
+                SortColumn::Usable
+            } else {
+                SortColumn::Unknown
+            };
+            (column.as_str(), verdict)
+        })
+    }
+
+    fn recount(&mut self) {
+        self.counts
+            .values_mut()
+            .for_each(|count| *count = SortColumnCount::default());
+        for row in std::mem::take(&mut self.rows) {
+            self.count(&row, |n| *n += 1);
+            self.rows.push(row);
+        }
+    }
+
+    fn count(&mut self, row: &DataRow, step: impl Fn(&mut usize)) {
+        for (column, count) in &mut self.counts {
+            if row.contains_key(column) {
+                step(&mut count.present);
+            } else if omits_declared_column(column, row, &self.profiles) {
+                step(&mut count.left_out);
+            }
         }
     }
 }
