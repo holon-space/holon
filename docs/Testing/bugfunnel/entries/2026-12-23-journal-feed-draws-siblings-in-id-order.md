@@ -21,7 +21,8 @@ opened by itself was right in 10 of 10 tries. Reported by Martin. Card: #2202.
 The feed draws a day with `from descendants`. That query gave no `sort_key`,
 because `block_with_path` had no such column. The tree sorts by
 `col("sort_key")` and gives a row without that column the largest key, so all
-siblings were equal and the id decided. `focused_children` had the same gap.
+siblings were equal and the id decided. `focused_children` had the same gap. A
+page inside a page draws its lines with the same query, so it had the same fault.
 
 ## Missing piece
 - ENVIRONMENT: the keystone visits the feed, but its headless renderer drew
@@ -39,5 +40,13 @@ siblings were equal and the id decided. `focused_children` had the same gap.
   over both queries and edits them.
 - `frontends/gpui/tests/drawn_sibling_order_windowed.rs` presses Enter in the
   feed of a real window.
-- Open: a view whose sort column is missing still draws without an error
-  (#2202, second landing).
+- Open, each a known red or a named gap:
+  - a view whose sort column is missing draws the lines in the order of their
+    ids without a notice (#2202, second landing)
+  - the live tree ignores a sort rule above its item template, so the right
+    sidebar draws the oldest pin first; the snapshot tree ignores `"-sort_key"`
+    written as a string, and the snapshot board does not sort (#2202, second
+    landing)
+  - a live list without `sortkey` ignores the `ORDER BY` of its query (#2204)
+  - `descendants` does not give `tags`, which a condition of the block profile
+    reads (#2207)
