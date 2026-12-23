@@ -144,6 +144,7 @@ pub use proposal::is_proposals_place;
 pub use provenance::ENGINE_OWNED_PARAM_KEYS;
 pub use provenance::PROVENANCE_PROPERTY;
 pub use provenance::ProvenanceStamp;
+pub use query_engine::AdviceRuleState;
 pub use query_engine::OpenTab;
 pub use query_engine::QueryEngine;
 pub use query_engine::QueryRefused;

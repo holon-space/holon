@@ -38,6 +38,22 @@ impl std::fmt::Display for QueryRefused {
 
 impl std::error::Error for QueryRefused {}
 
+/// What the active advice rule offers to a reader of its view. The advice
+/// reconciler is the one writer, and a reader opens the view only at `Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdviceRuleState {
+    /// The view is about to be dropped or built.
+    Building,
+    /// `k` is the number of lessons shown for one anchor.
+    Ready { view: String, k: u8 },
+    /// No view stands; the text says why.
+    Failed(String),
+    NoRule,
+    /// The session ends in order. A channel that closes without this value
+    /// lost its writer.
+    Stopped,
+}
+
 /// A count that moves after every change of an engine's emitted seq, routed
 /// seq or operations in flight: a waiter re-reads them when it moves.
 #[derive(Clone)]
@@ -230,6 +246,12 @@ pub trait QueryEngine: Send + Sync {
     /// Moves after each change of [`Self::emitted_through`],
     /// [`Self::routed_through`] and [`Self::operations_in_flight`].
     fn progress(&self) -> EngineProgress;
+
+    /// The state of the active advice rule; each write is a new version. An
+    /// engine without a reconciler answers with a closed channel.
+    fn advice_rule(&self) -> tokio::sync::watch::Receiver<AdviceRuleState> {
+        tokio::sync::watch::channel(AdviceRuleState::Building).1
+    }
 
     /// Non-settling read of a single block's stored task keyword
     /// (`properties.task_state`), the companion of

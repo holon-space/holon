@@ -338,6 +338,13 @@ impl QueryEngine for BackendEngine {
         }))
     }
 
+    fn advice_rule(&self) -> tokio::sync::watch::Receiver<holon_api::AdviceRuleState> {
+        match &self.advice_reconciler {
+            Some(reconciler) => reconciler.rule.clone(),
+            None => tokio::sync::watch::channel(holon_api::AdviceRuleState::Building).1,
+        }
+    }
+
     async fn block_editor_source_by_id(
         &self,
         id: &EntityUri,

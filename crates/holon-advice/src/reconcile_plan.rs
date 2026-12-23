@@ -35,6 +35,14 @@ pub enum RuleEvent {
     Deleted { block_id: String },
 }
 
+impl RuleEvent {
+    pub fn block_id(&self) -> &str {
+        match self {
+            RuleEvent::Upserted { block_id, .. } | RuleEvent::Deleted { block_id } => block_id,
+        }
+    }
+}
+
 /// What the reconciler task must do for one event, in order: drop the named
 /// views first, then (optionally) reconcile a rule, then apply the status.
 #[derive(Debug, Clone, PartialEq)]

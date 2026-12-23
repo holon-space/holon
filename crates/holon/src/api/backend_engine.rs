@@ -313,11 +313,9 @@ pub struct BackendEngine {
     /// half of [`Self::derived_net`]'s source union. Written by the watcher's
     /// discovery loop, read on every derive.
     accepted_rules: crate::api::accepted_rules::AcceptedRuleHandle,
-    /// Keeps the advice reconciler's background tasks alive (mirrors how the
-    /// profile watcher / `advice reconciler` stay alive by being held on
-    /// the engine). `None` in configs that never install one (tests,
-    /// no-advice sessions).
-    _advice_reconciler: Option<Arc<crate::sync::AdviceReconcilerHandle>>,
+    /// Gives the state of the active advice rule. `None` when no reconciler
+    /// runs (tests, a reconciler that did not start).
+    pub(crate) advice_reconciler: Option<crate::sync::AdviceReconcilerHandle>,
     /// Which watches of THIS engine hold each place's membership row. See
     /// [`WatchPlaces`]; it is also what
     /// [`Self::unowned_watch_context_rows`] compares the table against, so a
@@ -408,7 +406,7 @@ impl BackendEngine {
             watch_opens: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             watch_releases: Arc::new(WatchReleases::default()),
             watch_registrations_in_flight: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            _advice_reconciler: None,
+            advice_reconciler: None,
             _clock_scheduler: None,
             session_clock_grains: std::sync::Mutex::new(Vec::new()),
             clock,
@@ -455,15 +453,14 @@ impl BackendEngine {
     }
 
     /// Install the advice reconciler: share the status handle the reconciler
-    /// writes to and hold its keep-alive handle. Called once during engine
-    /// initialization.
+    /// writes to and its handle. Called once during engine initialization.
     pub fn install_advice_reconciler(
         &mut self,
         status: holon_advice::AdviceRuleStatusHandle,
         handle: crate::sync::AdviceReconcilerHandle,
     ) {
         self.advice_status = status;
-        self._advice_reconciler = Some(Arc::new(handle));
+        self.advice_reconciler = Some(handle);
     }
 
     /// Install the clock scheduler (ADR 0024 P5): hold its keep-alive handle so

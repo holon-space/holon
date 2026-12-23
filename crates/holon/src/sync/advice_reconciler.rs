@@ -20,10 +20,15 @@
 //!    the DROP/reconcile DDL one event at a time. Records the outcome in the
 //!    [`AdviceRuleStatusHandle`].
 //!
-//! Initial rows are pushed through the same channel *before* the stream drainer
-//! starts, so the reconciler sees them first (ordering).
+//! The reconciler applies the initial rows before the first event of the
+//! channel.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use holon_advice::AdviceReconcilerState;
+use holon_advice::AdviceRule;
+use holon_advice::AdviceRuleParseError;
 use holon_advice::AdviceRuleStatus;
 use holon_advice::AdviceRuleStatusHandle;
 use holon_advice::ReconcilePlan;
@@ -31,10 +36,14 @@ use holon_advice::RuleEvent;
 use holon_advice::StatusOutcome;
 use holon_advice::parse_advice_rule;
 use holon_advice::reconcile_advice_rule;
+use holon_api::AdviceRuleState;
 use holon_api::StorageEntity;
 use holon_api::streaming::Change;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::storage::turso::DbHandle;
 use crate::sync::MatviewManager;
@@ -42,7 +51,9 @@ use crate::sync::matview_manager::drop_named_view;
 
 /// Marker that the reconciler is running. Its two tasks belong to the session's
 /// `SessionShutdown`, which is what stops them — this handle owns no lifetime.
-pub struct AdviceReconcilerHandle;
+pub struct AdviceReconcilerHandle {
+    pub rule: watch::Receiver<AdviceRuleState>,
+}
 
 /// Distil a CDC `Change` over the `(id, content)` discovery view into a
 /// [`RuleEvent`].
@@ -76,13 +87,77 @@ fn change_to_event(change: Change<StorageEntity>) -> Option<RuleEvent> {
     }
 }
 
+/// The one writer of all that others see of the rules: the state of the
+/// active rule and the status on each rule block. Dropped before
+/// [`Self::stop`], it leaves an error on every rule block, and the closed
+/// channel tells the weaver.
+struct RuleBoard {
+    state: watch::Sender<AdviceRuleState>,
+    status: AdviceRuleStatusHandle,
+    /// What each rule block offers: its view, the reason why it has none, or
+    /// nothing.
+    offers: BTreeMap<String, Option<AdviceRuleState>>,
+}
+
+impl RuleBoard {
+    /// Takes the offered view away before a plan drops or builds it. A plan
+    /// for another view leaves it open.
+    fn begin(&self, plan: &ReconcilePlan) {
+        self.state.send_if_modified(|state| {
+            let untouched = matches!(&*state, AdviceRuleState::Ready { view, .. }
+                if !plan
+                    .drops
+                    .iter()
+                    .chain(plan.reconcile.iter().map(|rule| &rule.name))
+                    .any(|slug| slug.matview_name() == *view));
+            if !untouched {
+                *state = AdviceRuleState::Building;
+            }
+            !untouched
+        });
+    }
+
+    /// Offers one built view (v1 shows one rule), else one failure.
+    fn publish(&self) {
+        let mut offers = self.offers.values().flatten();
+        let offer = offers
+            .clone()
+            .rfind(|offer| matches!(offer, AdviceRuleState::Ready { .. }))
+            .or_else(|| offers.next_back())
+            .cloned()
+            .unwrap_or(AdviceRuleState::NoRule);
+        self.state.send_if_modified(|state| {
+            let changed = *state != offer;
+            *state = offer;
+            changed
+        });
+    }
+
+    fn stop(&self) {
+        self.state.send_replace(AdviceRuleState::Stopped);
+    }
+}
+
+impl Drop for RuleBoard {
+    fn drop(&mut self) {
+        if *self.state.borrow() == AdviceRuleState::Stopped {
+            return;
+        }
+        for block_id in self.offers.keys() {
+            self.status.set(
+                block_id,
+                AdviceRuleStatus::DdlError(
+                    "the advice reconciler ended; advice does not update until the next start"
+                        .into(),
+                ),
+            );
+        }
+    }
+}
+
 /// Execute one plan against the live DB, recording status. DDL failures are
 /// surfaced (status + `tracing::error`), never swallowed.
-async fn apply_reconcile_plan(
-    db_handle: &DbHandle,
-    status: &AdviceRuleStatusHandle,
-    plan: ReconcilePlan,
-) {
+async fn apply_reconcile_plan(db_handle: &DbHandle, board: &mut RuleBoard, plan: ReconcilePlan) {
     // Drops first (rename / teardown), so a rename can't briefly have two live
     // views.
     let mut ddl_error: Option<String> = None;
@@ -115,7 +190,10 @@ async fn apply_reconcile_plan(
     }
 
     match plan.status {
-        StatusOutcome::Clear { block_id } => status.clear(&block_id),
+        StatusOutcome::Clear { block_id } => {
+            board.status.clear(&block_id);
+            board.offers.remove(&block_id);
+        }
         StatusOutcome::Set {
             block_id,
             status: intended,
@@ -126,17 +204,70 @@ async fn apply_reconcile_plan(
                 Some(msg) => AdviceRuleStatus::DdlError(msg),
                 None => intended,
             };
-            status.set(block_id, recorded);
+            let offer = if recorded.is_active() {
+                plan.reconcile
+                    .filter(|rule| rule.active)
+                    .map(|rule| AdviceRuleState::Ready {
+                        view: rule.name.matview_name(),
+                        k: rule.k.get(),
+                    })
+            } else {
+                Some(AdviceRuleState::Failed(recorded.to_string()))
+            };
+            board.status.set(block_id.clone(), recorded);
+            board.offers.insert(block_id, offer);
         }
+    }
+}
+
+/// Applies the initial rules, then each event, one at a time.
+async fn reconcile_rules(
+    initial: Vec<RuleEvent>,
+    events: mpsc::Receiver<RuleEvent>,
+    mut board: RuleBoard,
+    db_handle: DbHandle,
+    ddl_mutex: Arc<Mutex<()>>,
+    cancelled: impl Future<Output = ()>,
+    parse: impl Fn(&str) -> Result<AdviceRule, AdviceRuleParseError>,
+) {
+    let mut state = AdviceReconcilerState::new();
+    for event in &initial {
+        board.offers.insert(event.block_id().to_string(), None);
+    }
+    let mut initial_left = initial.len();
+    let mut events = tokio_stream::iter(initial).chain(ReceiverStream::new(events));
+    tokio::pin!(cancelled);
+    loop {
+        if initial_left == 0 {
+            board.publish();
+        }
+        // `biased`: a shutdown wins over a queued event, so no plan starts
+        // against a store that is closing.
+        let event = tokio::select! {
+            biased;
+            () = &mut cancelled => return board.stop(),
+            event = events.next() => match event {
+                Some(event) => event,
+                None => return,
+            },
+        };
+        initial_left = initial_left.saturating_sub(1);
+        board
+            .offers
+            .entry(event.block_id().to_string())
+            .or_default();
+        let plan = state.plan(event, &parse);
+        board.begin(&plan);
+        let _no_new_watch = ddl_mutex.lock().await;
+        apply_reconcile_plan(&db_handle, &mut board, plan).await;
     }
 }
 
 /// Discover advice-rule blocks and keep their matviews reconciled with live
 /// edits.
 ///
-/// Returns a handle that must be held (on the engine) for the reconciler to
-/// keep running. Watches [`holon_advice::GET_ADVICE_RULES_SQL`] via
-/// `matview_manager` exactly like the profile resolver watches `PROFILE_SQL`.
+/// Watches [`holon_advice::GET_ADVICE_RULES_SQL`] via `matview_manager`
+/// exactly like the profile resolver watches `PROFILE_SQL`.
 pub async fn spawn_advice_reconciler(
     matview_manager: &MatviewManager,
     db_handle: DbHandle,
@@ -147,41 +278,32 @@ pub async fn spawn_advice_reconciler(
         .watch(holon_advice::GET_ADVICE_RULES_SQL)
         .await?;
 
-    let (event_tx, mut event_rx) = mpsc::channel::<RuleEvent>(64);
+    let (event_tx, event_rx) = mpsc::channel::<RuleEvent>(64);
+    let (state, rule) = watch::channel(AdviceRuleState::Building);
 
     // Reconciler task: owns the DbHandle, runs DDL sequentially. Registered
     // with the session because a DDL statement issued after the storage actor
     // closes is exactly what an orderly shutdown exists to prevent.
-    let reconciler_cancel = shutdown.token();
-    let ddl_mutex = matview_manager.ddl_mutex();
-    shutdown.spawn("advice-reconciler", async move {
-        let mut state = AdviceReconcilerState::new();
-        loop {
-            // `biased`: a shutdown wins over a queued event, so no plan starts
-            // against a store that is closing.
-            let event = tokio::select! {
-                biased;
-                () = reconciler_cancel.cancelled() => return,
-                event = event_rx.recv() => match event {
-                    Some(event) => event,
-                    None => return,
-                },
-            };
-            let plan = state.plan(event, parse_advice_rule);
-            let _no_new_watch = ddl_mutex.lock().await;
-            apply_reconcile_plan(&db_handle, &status, plan).await;
-        }
-    });
-
-    // Feed initial rows through the SAME channel first (ordering before the
-    // stream).
-    for row in watch.initial_rows {
-        if let Some(event) = row_to_event(row)
-            && event_tx.send(event).await.is_err()
-        {
-            return Ok(AdviceReconcilerHandle);
-        }
-    }
+    shutdown.spawn(
+        "advice-reconciler",
+        reconcile_rules(
+            watch
+                .initial_rows
+                .into_iter()
+                .filter_map(row_to_event)
+                .collect(),
+            event_rx,
+            RuleBoard {
+                state,
+                status,
+                offers: BTreeMap::new(),
+            },
+            db_handle,
+            matview_manager.ddl_mutex(),
+            shutdown.cancelled(),
+            parse_advice_rule,
+        ),
+    );
 
     // Drainer task: CDC stream → RuleEvent → channel. No DB work here, but it
     // feeds the task above, so it stops with the session too.
@@ -207,7 +329,7 @@ pub async fn spawn_advice_reconciler(
         }
     });
 
-    Ok(AdviceReconcilerHandle)
+    Ok(AdviceReconcilerHandle { rule })
 }
 
 /// Fixed cases, because each one forces a single order of events by a hold.
@@ -329,6 +451,154 @@ mod tests {
         .expect("write the rule");
     }
 
+    /// A reconciler whose next event is in the hand of the test. The word
+    /// `panic` as a rule makes it panic.
+    fn reconciler_by_hand(
+        session: &Session,
+    ) -> (
+        mpsc::Sender<RuleEvent>,
+        watch::Receiver<AdviceRuleState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (events, event_rx) = mpsc::channel(64);
+        let (state, rule) = watch::channel(AdviceRuleState::Building);
+        let board = RuleBoard {
+            state,
+            status: session.status.clone(),
+            offers: BTreeMap::new(),
+        };
+        let task = tokio::spawn(reconcile_rules(
+            Vec::new(),
+            event_rx,
+            board,
+            session.db.clone(),
+            session.views.ddl_mutex(),
+            session.shutdown.cancelled(),
+            |yaml| {
+                assert!(yaml != "panic", "a forced panic");
+                parse_advice_rule(yaml)
+            },
+        ));
+        (events, rule, task)
+    }
+
+    fn rule_named(block_id: &str, name: &str, anchor_tag: &str) -> RuleEvent {
+        RuleEvent::Upserted {
+            block_id: block_id.into(),
+            content: format!(
+                "name: {name}\nactive: true\nk: 3\nanchor:\n  has_tag: \
+                 {anchor_tag}\ncandidates:\n  tag_overlap_recency:\n    source:\n      has_tag: \
+                 lesson\n"
+            ),
+        }
+    }
+
+    async fn ready(rule: &mut watch::Receiver<AdviceRuleState>, name: &str) {
+        let is_ready = rule.wait_for(|state| {
+            matches!(state, AdviceRuleState::Ready { view, .. } if *view == format!("advice_rule_{name}"))
+        });
+        tokio::time::timeout(LIMIT, is_ready)
+            .await
+            .expect("the view is ready in time")
+            .expect("the reconciler lives");
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        EventsEnd,
+        Panic,
+        Shutdown,
+    }
+
+    async fn the_end_of_the_reconciler_is_visible(end: End) {
+        let folder = tempfile::tempdir().expect("temp folder");
+        let session = Session::boot(&folder.path().join("advice.db")).await;
+        let (events, mut rule, task) = reconciler_by_hand(&session);
+        let first = rule_named(RULE, "lessons", "task");
+        events.send(first).await.expect("the reconciler lives");
+        ready(&mut rule, "lessons").await;
+        let new_block = "block:new-rule";
+        match end {
+            End::EventsEnd => drop(events),
+            End::Panic => {
+                let event = RuleEvent::Upserted {
+                    block_id: new_block.into(),
+                    content: "panic".into(),
+                };
+                events.send(event).await.expect("the reconciler lives");
+            }
+            End::Shutdown => session.shutdown.shutdown(LIMIT).await.expect("stop"),
+        }
+        let joined = tokio::time::timeout(LIMIT, task).await.expect("it ends");
+        assert_eq!(joined.is_err(), end == End::Panic);
+
+        let orderly = end == End::Shutdown;
+        assert!(rule.has_changed().is_err(), "the channel is closed");
+        assert_eq!(*rule.borrow() == AdviceRuleState::Stopped, orderly);
+        assert_eq!(session.status.error(RULE).is_none(), orderly);
+        assert_eq!(session.status.error(new_block).is_some(), end == End::Panic);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconciler_without_events_leaves_an_error() {
+        the_end_of_the_reconciler_is_visible(End::EventsEnd).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconciler_that_panics_leaves_an_error() {
+        the_end_of_the_reconciler_is_visible(End::Panic).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconciler_that_is_stopped_leaves_no_error() {
+        the_end_of_the_reconciler_is_visible(End::Shutdown).await;
+    }
+
+    /// The offered rule and its open watch stay as they are while another rule
+    /// is edited and removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_rule_leaves_the_offered_view_open() {
+        let folder = tempfile::tempdir().expect("temp folder");
+        let session = Session::boot(&folder.path().join("advice.db")).await;
+        let (events, mut rule, _task) = reconciler_by_hand(&session);
+        let offered = rule_named("block:z", "offered", "task");
+        events.send(offered).await.expect("the reconciler lives");
+        ready(&mut rule, "offered").await;
+        let sql = "SELECT lesson_id AS id FROM advice_rule_offered";
+        let mut open = session.views.watch(sql).await.expect("open a watch");
+        rule.mark_unchanged();
+
+        for event in [
+            rule_named("block:a", "other", "task"),
+            rule_named("block:a", "other", "project"),
+            RuleEvent::Deleted {
+                block_id: "block:a".into(),
+            },
+        ] {
+            let removed = matches!(event, RuleEvent::Deleted { .. });
+            events.send(event).await.expect("the reconciler lives");
+            let applied = async {
+                while session.status.get("block:a").is_none() != removed {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, applied).await.expect("in time");
+        }
+        assert!(!rule.has_changed().expect("the reconciler lives"));
+
+        for sql in [
+            "INSERT INTO block_raw (id) VALUES ('block:t'), ('block:l')",
+            "INSERT INTO block_tags VALUES ('block:t', 'task'), ('block:t', 'x'), ('block:l', \
+             'lesson'), ('block:l', 'x')",
+        ] {
+            session.db.execute(sql, vec![]).await.expect("write rows");
+        }
+        tokio::time::timeout(LIMIT, open.stream.next())
+            .await
+            .expect("the watch still reports")
+            .expect("the watch is open");
+    }
+
     async fn watch_views(db: &DbHandle) -> usize {
         let sql = "SELECT name FROM sqlite_master WHERE name LIKE 'watch_view_%'";
         let views = db.query(sql, Default::default()).await;
@@ -407,7 +677,10 @@ mod tests {
         create_is_next.notified().await;
         if cancel_the_watch {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(!watch.is_finished(), "the CREATE still waits in the database");
+            assert!(
+                !watch.is_finished(),
+                "the CREATE still waits in the database"
+            );
             watch.abort();
         }
         session.view_built_for("project").await;
