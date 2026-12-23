@@ -154,3 +154,111 @@ fn a_sort_key_that_names_no_column_is_refused() {
         );
     }
 }
+
+/// The types of the drawn rows; only `thing` has a profile, and it declares
+/// `n`. The last one is a row without an id.
+const TYPES: [Option<&str>; 4] = [Some("block"), Some("thing"), Some("other"), None];
+
+fn profiles() -> ProfileCache {
+    let name = crate::EntityName::new("thing");
+    ProfileCache::new(HashMap::from([(
+        name.clone(),
+        crate::entity_profile::EntityProfile {
+            entity_name: name,
+            variants: Vec::new(),
+            computed_fields: Vec::new(),
+            virtual_child: None,
+            declared_columns: ["n".to_string()].into(),
+            render_requirements: Default::default(),
+        },
+    )]))
+}
+
+/// Rows of the given types, each with its cell in `column`.
+fn check_verdict(column: &str, cells: &[(Option<&str>, Option<Value>)]) -> SortColumn {
+    let rows: Vec<Arc<DataRow>> = cells
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, cell))| {
+            let id = kind.map(|kind| ("id".to_string(), Value::String(format!("{kind}:{i}"))));
+            let cell = cell.clone().map(|cell| (column.to_string(), cell));
+            Arc::new(id.into_iter().chain(cell).collect())
+        })
+        .collect();
+    let missing: Vec<Option<&str>> = cells
+        .iter()
+        .filter(|(_, cell)| cell.is_none())
+        .map(|(kind, _)| *kind)
+        .collect();
+    let declaring = match column {
+        "sort_key" => Some("block"),
+        "n" => Some("thing"),
+        _ => None,
+    };
+    let asked = if declaring.is_some() && missing.contains(&declaring) {
+        SortColumn::LeftOut
+    } else if !cells.is_empty() && missing.len() == cells.len() {
+        SortColumn::Unknown
+    } else {
+        SortColumn::Usable
+    };
+    let judged = SortColumn::judge(column, &rows, &profiles());
+    assert_eq!(judged, asked, "{column} in {cells:?}");
+    judged
+}
+
+proptest! {
+    #[test]
+    fn a_sort_column_is_left_out_only_where_a_type_declares_it(
+        column in prop::sample::select(vec!["sort_key", "n", "x"]),
+        cells in prop::collection::vec(
+            (
+                prop::sample::select(TYPES.to_vec()),
+                prop_oneof![
+                    2 => Just(None),
+                    1 => Just(Some(Value::Null)),
+                    2 => Just(Some(Value::Integer(1))),
+                ],
+            ),
+            0..5,
+        ),
+    ) {
+        check_verdict(column, &cells);
+    }
+}
+
+/// One case for each verdict and each way to it, through the same check.
+#[test]
+fn each_verdict_on_a_sort_column() {
+    let (block, thing, other) = (Some("block"), Some("thing"), Some("other"));
+    let value = || Some(Value::Integer(1));
+    for (column, cells, verdict) in [
+        ("sort_key", vec![], SortColumn::Usable),
+        ("sort_key", vec![(block, None)], SortColumn::LeftOut),
+        (
+            "sort_key",
+            vec![(block, Some(Value::Null))],
+            SortColumn::Usable,
+        ),
+        ("sort_key", vec![(thing, None)], SortColumn::Unknown),
+        ("n", vec![(thing, None)], SortColumn::LeftOut),
+        (
+            "n",
+            vec![(other, value()), (thing, None)],
+            SortColumn::LeftOut,
+        ),
+        ("n", vec![(block, None)], SortColumn::Unknown),
+        (
+            "n",
+            vec![(block, None), (block, value())],
+            SortColumn::Usable,
+        ),
+        ("x", vec![(None, None)], SortColumn::Unknown),
+    ] {
+        assert_eq!(
+            check_verdict(column, &cells),
+            verdict,
+            "{column} in {cells:?}"
+        );
+    }
+}

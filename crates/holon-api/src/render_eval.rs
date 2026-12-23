@@ -9,6 +9,7 @@ use crate::computation::ComputeError;
 use crate::computation::arith_apply;
 use crate::computation::as_bool;
 use crate::computation::concat_apply;
+use crate::entity_profile::ProfileCache;
 use crate::interp_value::InterpValue;
 use crate::interp_value::ReactiveRowProvider;
 use crate::render_types::Arg;
@@ -98,6 +99,45 @@ impl SortKey {
                 unplaced: place.is_none(),
                 place,
             },
+        }
+    }
+}
+
+/// Whether the query of `row` left out a column that every row of its type
+/// has. A null column is in the row, so a missing key was not queried.
+pub fn omits_declared_column(column: &str, row: &DataRow, profiles: &ProfileCache) -> bool {
+    !row.contains_key(column)
+        && crate::widget_spec::data_row_entity_uri(row).is_some_and(|uri| {
+            // `sort_key` is a column of every block outside `Block` (ADR 0005).
+            (uri.is_block() && column == "sort_key")
+                || profiles
+                    .get(uri.scheme())
+                    .is_some_and(|profile| profile.declared_columns.contains(column))
+        })
+}
+
+/// What the rows of a view say about a column it sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Usable,
+    /// The type of a row declares it, and the query left it out.
+    LeftOut,
+    /// No row has it, and the type of no row declares it.
+    Unknown,
+}
+
+impl SortColumn {
+    /// Without rows nothing has an order, so nothing is wrong with it.
+    pub fn judge(column: &str, rows: &[Arc<DataRow>], profiles: &ProfileCache) -> Self {
+        if rows
+            .iter()
+            .any(|row| omits_declared_column(column, row, profiles))
+        {
+            Self::LeftOut
+        } else if rows.is_empty() || rows.iter().any(|row| row.contains_key(column)) {
+            Self::Usable
+        } else {
+            Self::Unknown
         }
     }
 }
