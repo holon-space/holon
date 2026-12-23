@@ -1309,6 +1309,25 @@ mod tests {
         }
     }
 
+    /// Not random: every ordered pair of formats.
+    #[test]
+    fn each_formatted_field_is_checked_not_only_the_first() {
+        for first in holon_api::bundled_names() {
+            for second in holon_api::bundled_names() {
+                let mut td = formatted_type("TEXT", first).expect("parses");
+                let mut other = formatted_type("TEXT", second).expect("parses").fields[1].clone();
+                other.name = "other".into();
+                td.fields.push(other);
+                let unreadable = [first, second].iter().any(|name| {
+                    let format = holon_api::FieldFormat::named(name).expect("bundled");
+                    format.format().unreadable_text().is_some()
+                });
+                let refused = TypeRegistry::new().check(&td).is_err();
+                assert_eq!(refused, unreadable, "{first}, {second}");
+            }
+        }
+    }
+
     #[test]
     fn parse_person_yaml() {
         let yaml = std::fs::read_to_string("../../assets/default/types/person.yaml")
