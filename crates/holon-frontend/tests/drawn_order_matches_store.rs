@@ -682,20 +682,25 @@ impl Shown {
     }
 }
 
-async fn shown_live(booted: &Booted, live: &mut LiveBlock, page: &str, want: &[String]) -> Shown {
+/// Takes each new tree of `live`, as the platform layer does.
+fn catch_up(booted: &Booted, live: &mut LiveBlock) {
     use futures::FutureExt;
     use futures::StreamExt;
     let services: Arc<dyn BuilderServices> = booted.engine.clone();
+    while let Some(Some(tree)) = live.structural_changes.next().now_or_never() {
+        holon_frontend::reactive_view::start_reactive_views(
+            &tree,
+            &services,
+            &services.runtime_handle(),
+        );
+        live.tree = tree;
+    }
+}
+
+async fn shown_live(booted: &Booted, live: &mut LiveBlock, page: &str, want: &[String]) -> Shown {
     let start = tokio::time::Instant::now();
     loop {
-        while let Some(Some(tree)) = live.structural_changes.next().now_or_never() {
-            holon_frontend::reactive_view::start_reactive_views(
-                &tree,
-                &services,
-                &services.runtime_handle(),
-            );
-            live.tree = tree;
-        }
+        catch_up(booted, live);
         let shown = Shown::of(&live.tree, page);
         let all = shown.lines.iter().collect::<BTreeSet<_>>() == want.iter().collect();
         if all || !shown.errors.is_empty() || start.elapsed() > GUARD {
@@ -812,6 +817,124 @@ fn a_view_without_its_sort_column_draws_an_error_naming_it() {
 #[test]
 fn a_view_with_its_sort_column_draws_the_lines_in_order() {
     check_views(true, "a view over a query with `sort_key` draws its order");
+}
+
+/// Pages in the order of their pins, and how many are pinned before the
+/// sidebar opens.
+#[derive(Clone, Debug)]
+struct Pins {
+    pages: Vec<u128>,
+    before: usize,
+}
+
+/// The shipped right sidebar draws the newest pin first, each page above its
+/// lines in store order. Pins of earlier cases stay in the sidebar and do not
+/// count.
+async fn run_pins(booted: &Booted, pins: &Pins) -> Result<(), TestCaseError> {
+    let salt = uuid::Uuid::new_v4().as_u128() >> 64;
+    let mut pages = Vec::new();
+    for (n, id) in pins.pages.iter().enumerate() {
+        let own = |lead: u128, n: usize| {
+            fresh((lead >> 64 << 64) | (salt.wrapping_add(n as u128) & u64::MAX as u128))
+        };
+        let page = own(*id, 3 * n);
+        booted.create(&page, "block:root-layout").await;
+        let lines = [own(u128::MAX, 3 * n + 1), own(0, 3 * n + 2)];
+        for line in &lines {
+            booted.create(line, &page).await;
+        }
+        pages.push((page, lines));
+    }
+    let pin = |page: String| async move {
+        booted
+            .execute(
+                "navigation",
+                "focus_pin",
+                &[
+                    ("region", Value::String("right_sidebar".into())),
+                    ("block_id", Value::String(page)),
+                ],
+            )
+            .await
+    };
+    for (page, _) in &pages[..pins.before] {
+        pin(page.clone()).await;
+    }
+    let sidebar = EntityUri::parse("block:default-right-sidebar").expect("sidebar id");
+    let mut live = booted.engine.watch_live(&sidebar, booted.engine.clone());
+    for count in pins.before..=pages.len() {
+        if count > pins.before {
+            pin(pages[count - 1].0.clone()).await;
+        }
+        let want: Vec<String> = pages[..count]
+            .iter()
+            .rev()
+            .flat_map(|(page, lines)| std::iter::once(page).chain(lines).cloned())
+            .collect();
+        let start = tokio::time::Instant::now();
+        let shown = loop {
+            catch_up(booted, &mut live);
+            let mut shown = Shown::of(&live.tree, "");
+            shown.lines.retain(|id| want.contains(id));
+            if shown.lines.len() == want.len() || start.elapsed() > GUARD {
+                break shown;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        prop_assert!(
+            shown.errors.is_empty() && shown.lines == want,
+            "{count} pins, {} of them before the sidebar opened\n asked: {want:#?}\n drawn: \
+             {:#?}\n errors: {:?}",
+            pins.before,
+            shown.lines,
+            shown.errors
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_right_sidebar_draws_the_newest_pin_first() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let booted = runtime.block_on(boot(false));
+    let ids = [0x8888, 0xffff, 0x1111].map(|lead: u128| lead << 112);
+    let red: Vec<String> = [0, 1, 3]
+        .into_iter()
+        .filter_map(|before| {
+            let pins = Pins {
+                pages: ids.to_vec(),
+                before,
+            };
+            runtime
+                .block_on(run_pins(&booted, &pins))
+                .err()
+                .map(|e| e.to_string())
+        })
+        .collect();
+    assert!(
+        red.is_empty(),
+        "{} of 3 fixed cases are red:\n{}",
+        red.len(),
+        red.join("\n")
+    );
+
+    let strategy = prop::collection::vec(any::<u128>(), 1..6).prop_flat_map(|pages| {
+        (0..=pages.len()).prop_map(move |before| Pins {
+            pages: pages.clone(),
+            before,
+        })
+    });
+    TestRunner::new(Config {
+        cases: 16,
+        max_shrink_iters: 40,
+        failure_persistence: None,
+        ..Config::default()
+    })
+    .run(&strategy, |pins| runtime.block_on(run_pins(&booted, &pins)))
+    .unwrap();
 }
 
 /// A template of `assets/default` and the query whose rows it draws.
