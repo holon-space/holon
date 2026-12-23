@@ -383,6 +383,13 @@ fn fixed_cases(loro: bool) -> Vec<Case> {
             vec![Step::Retitle(0), Step::Restart],
             End::CorrectAndRetitle(ByHand::Cut),
         ),
+        // The correction changes a note that Holon deleted.
+        case(
+            Refusal::TwoPageIds,
+            true,
+            vec![Step::Delete(0)],
+            End::CorrectAndRetitle(ByHand::Appended),
+        ),
         moved_out(Then::EditTheCopy),
         moved_out(Then::Restart),
         case(

@@ -86,6 +86,16 @@ before the implementation, as the PBT does.
 - No anchored function in the diff: the sheet says so in one line.
 - A verifier refutes a card that touches an anchored function and has no spec step.
 
+## 1c. A change of the org sync runs the drawn series against its base
+
+A lane, feature or bug fix, whose diff touches `crates/holon-orgmode/`,
+`crates/holon-filesystem/` or `crates/holon-org-format/` runs
+`just org-sync-series <base commit>` before its evidence round: 640 drawn cases
+per side, the lane beside its base. A FINDING (exit 1) is a fault of the lane until
+a forced or replayed case shows that the base comes to it too; NO VERDICT (exit 2)
+is no evidence. A red `move-lost-or-put-elsewhere` can hide a loss in the same case,
+so compare its count too. The change summary cites the log, and the verifier asks for it.
+
 ## 2. Which tier — lowest observing layer, keystone, or GPUI windowed
 
 Pick the LOWEST layer whose interface can observe the behaviour. Use the

@@ -49,6 +49,22 @@ const SAME_WORDS: Texts = Texts {
     in_holon: "edit 0",
 };
 
+/// Holon has the outside text and one word more.
+const ONE_WORD_MORE: Texts = Texts {
+    base: "Block 0",
+    in_holon: "Saved 0 more",
+};
+/// Holon and the outside save type at the two ends of one word.
+const ENDS_OF_A_WORD: Texts = Texts {
+    base: "Save 0",
+    in_holon: "reSave 0",
+};
+/// Holon types behind letters that the outside save deletes.
+const DELETED_LETTERS: Texts = Texts {
+    base: "Saved 0 old",
+    in_holon: "Saved 0 older",
+};
+
 /// The block after both edits, with the conflict copies and the notices of a
 /// conflict that the app shows then. `changes` holds the subject and the change
 /// of each notice, without the temporary paths.
@@ -335,9 +351,52 @@ fn a_held_page_gives_the_conflict_of_a_page_without_a_hold() {
         !without_a_hold.2.is_empty() && !without_a_hold.1.is_empty(),
         "both sides edit one word, so a notice and a copy: {without_a_hold:?}"
     );
+    assert_eq!(without_a_hold.0, SAME_WORD.in_holon);
+    assert!(
+        without_a_hold.1[0].contains(&format!("* {OUTSIDE}\n")),
+        "the copy holds the outside text: {without_a_hold:?}"
+    );
     assert_eq!(run(OffDisk::Refused, false), without_a_hold, "without Loro");
     for off_disk in [OffDisk::HeldUntilTheSave, OffDisk::HeldAfterTheSave] {
         assert_eq!(run(off_disk, true), without_a_hold, "{off_disk:?}");
+    }
+}
+
+/// The block holds the merged text, or Holon's text beside a conflict copy with
+/// the outside text and a notice.
+#[test]
+fn edits_that_touch_each_other_leave_both_texts() {
+    let rt = runtime();
+    for (texts, merged) in [
+        (ONE_WORD_MORE, "Saved 0 more"),
+        (ENDS_OF_A_WORD, "reSaved 0"),
+        (DELETED_LETTERS, "Saved 0er"),
+    ] {
+        for (off_disk, loro) in [
+            (OffDisk::Refused, false),
+            (OffDisk::Refused, true),
+            (OffDisk::HeldUntilTheSave, true),
+            (OffDisk::HeldAfterTheSave, true),
+        ] {
+            let end = rt.block_on(both_edits(rt.clone(), texts, off_disk, loro));
+            let form = format!(
+                "{:?} {off_disk:?} loro={loro}: {:?}, copies {:?}, notices {:?}",
+                texts.in_holon, end.text, end.copies, end.overruled
+            );
+            println!("END {form}");
+            if end.copies.is_empty() && end.overruled.is_empty() {
+                assert_eq!(end.text, merged, "{form}");
+                continue;
+            }
+            assert_eq!(end.text, texts.in_holon, "{form}");
+            let subject = format!("subject: {:?}", block_id(0));
+            assert!(
+                end.overruled.iter().any(|n| n.contains(&subject))
+                    && end.copies.len() == 1
+                    && end.copies[0].contains(&format!("* {OUTSIDE}\n")),
+                "{form}"
+            );
+        }
     }
 }
 

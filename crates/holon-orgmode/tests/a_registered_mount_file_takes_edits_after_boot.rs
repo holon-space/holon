@@ -1965,6 +1965,12 @@ fn static_cases() -> Vec<Case> {
                     save: O::Content { pick: 1 },
                     again: None,
                 }],
+                // The save changes the headline that Holon writes.
+                vec![Step::HolonRaced {
+                    edit: Edit::Content { pick: 0 },
+                    save: O::Content { pick: 0 },
+                    again: None,
+                }],
                 // A TLC trace: the user saves before the exchange and again
                 // over Holon's text before the swap back. The older save is
                 // read in, the newer one is kept in a copy.
@@ -3333,10 +3339,11 @@ impl Run {
         }
     }
 
-    /// The user's save survives Holon's write and reaches the store; Holon's
-    /// edit stays. A newer save
-    /// over Holon's text (`again`, only a mount file is exchanged) is kept in
-    /// a copy that is disclosed as the user's latest save.
+    /// The user's save survives Holon's write and reaches the store, or a
+    /// conflict copy when Holon's edit has the same headline; Holon's edit
+    /// stays. A newer save over Holon's text (`again`, only a mount file is
+    /// exchanged) is kept in a copy that is disclosed as the user's latest
+    /// save.
     async fn holon_raced(
         &mut self,
         i: usize,
@@ -3368,10 +3375,13 @@ impl Run {
         if let Some(block) = expect.block() {
             self.unseen.retain(|e| !e.mentions(block));
         }
-        self.unseen.push(expect);
+        self.unseen.push(expect.clone());
         self.stalls()?;
         self.watch().await?;
         self.seen_all()?;
+        if let Expect::Content { id, text, .. } = &expect {
+            in_the_line_or_a_conflict_copy(self, id, text)?;
+        }
         if let Some(newer) = newer.lock().unwrap().take() {
             self.kept_latest_save(&newer?, calls)?;
         }
@@ -8006,9 +8016,28 @@ fn an_ambiguous_boot_takes_the_base_per_block() {
 /// A user save of the text from before Holon's exchange lands after the
 /// exchange and before the read-back: Holon's change and the user's headline
 /// both stay in the store and the file, or a disclosed copy keeps the change.
-/// A fixed-case test, not a PBT: the case has one instant and one text.
+/// When the save changes Holon's headline, Holon's text stays and a conflict
+/// copy with a notice keeps the user's.
+/// Fixed cases, not a PBT: one instant and two saves.
 #[tokio::test]
 async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result<(), String> {
+    let mut lost = Vec::new();
+    for save in [
+        OutsideEdit::IdlessHeadline,
+        OutsideEdit::Content { pick: 0 },
+    ] {
+        if let Some(e) = a_save_of_older_text_after_the_exchange(&save).await? {
+            lost.push(format!("--- save {save:?}\n{e}"));
+        }
+    }
+    assert!(lost.is_empty(), "a change is lost.\n{}", lost.join("\n"));
+    Ok(())
+}
+
+/// What the store, the file and the disclosures hold when a change is lost.
+async fn a_save_of_older_text_after_the_exchange(
+    save: &OutsideEdit,
+) -> Result<Option<String>, String> {
     let mut run = Run::start(
         MountKind::PageShare,
         Registered::BeforeBoot,
@@ -8019,7 +8048,7 @@ async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result
     )
     .await?;
     let path = run.v.path.clone();
-    let (_, older) = edited(&read_page(&path)?, 1, &OutsideEdit::IdlessHeadline);
+    let (expect, older) = edited(&read_page(&path)?, 1, save);
     let calls = run.v.disclosures.calls().len();
     let saved = Arc::new(AtomicBool::new(false));
     let (to, done) = (path.clone(), saved.clone());
@@ -8027,7 +8056,7 @@ async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result
         std::fs::write(&to, older).expect("the user's save");
         done.store(true, Ordering::SeqCst);
     }));
-    run.apply(0, &Edit::Content { pick: 0 }).await?;
+    let (line, _) = run.apply(0, &Edit::Content { pick: 0 }).await?;
     assert!(saved.load(Ordering::SeqCst), "the save landed");
     for _ in 0..3 {
         run.watch().await?;
@@ -8046,11 +8075,16 @@ async fn a_save_of_older_text_after_the_exchange_keeps_holons_change() -> Result
                 .filter_map(|name| std::fs::read_to_string(name).ok())
                 .any(|copy| copy.contains("* edit 0\n"))
         });
-    assert!(
-        both("outside 1") && (both("edit 0") || copied),
-        "a change is lost.\n--- store\n{store:?}\n--- file\n{page}\n--- disclosures\n{calls:?}"
-    );
-    Ok(())
+    let kept = match &expect {
+        Expect::Content { id, text, .. } => {
+            assert_eq!(*id, line, "both sides change one headline");
+            in_the_line_or_a_conflict_copy(&run, id, text)?;
+            both("edit 0") && calls.contains(&format!("overruled {id}"))
+        }
+        _ => both("outside 1") && (both("edit 0") || copied),
+    };
+    Ok((!kept)
+        .then(|| format!("--- store\n{store:?}\n--- file\n{page}\n--- disclosures\n{calls:?}")))
 }
 
 /// The user saves before Holon's exchange and again over Holon's text, while
@@ -8442,6 +8476,19 @@ fn conflict_copies_of(r: &Run) -> Result<Vec<String>, String> {
         }
     }
     Ok(copies)
+}
+
+/// `text` is in the line `id`, or in a conflict copy.
+fn in_the_line_or_a_conflict_copy(r: &Run, id: &EntityUri, text: &str) -> Result<(), String> {
+    let line = doc_children(&r.v).into_iter().find(|b| b.id == *id);
+    let copies = conflict_copies_of(r)?;
+    let in_a_copy = copies.iter().any(|c| headlines_of(c).contains(&text));
+    match line.as_ref().is_some_and(|b| b.content == text) || in_a_copy {
+        true => Ok(()),
+        false => Err(format!(
+            "the user's {text:?} is nowhere: the line is {line:?}, the conflict copies {copies:?}"
+        )),
+    }
 }
 
 /// Fixed cases, no draw: the hand-over has four orders, all four run here with

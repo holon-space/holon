@@ -17,10 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_api::EntityUri;
 use holon_api::InlineMark;
 use holon_api::Value;
+use holon_filesystem::DocumentManager;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
+use holon_integration_tests::polling;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
@@ -1029,6 +1032,10 @@ impl Vault {
         if !disk.contains(&headline) {
             return Err(format!("the write-back left out {headline:?}:\n{disk}"));
         }
+        let (_, body) = row.content.split_once('\n').expect("a body");
+        if !disk.contains(&format!("\n{body}\n")) {
+            return Err(format!("the write-back left out {body:?}:\n{disk}"));
+        }
         Ok(())
     }
 
@@ -1299,6 +1306,18 @@ fn static_examples(loro: bool) -> Vec<Case> {
             of_peer(deletes(headline(" peer"), Deleted::Parent)),
         ]);
     }
+    // The file has Holon's edit and one more.
+    cases.push(edits(
+        headline(" same"),
+        Fields {
+            text: Text {
+                headline: " same",
+                body: " outside",
+                ..Text::default()
+            },
+            ..base()
+        },
+    ));
     cases
 }
 
@@ -2181,6 +2200,28 @@ impl Vault {
         }
     }
 
+    /// Until the list of pages that Holon asks when it reads a file has
+    /// `lines`.
+    async fn listed_as_pages(&self, case: usize, lines: &[&str]) {
+        let injector = self.env.injector().expect("injector");
+        let pages = injector.resolve_async::<dyn DocumentManager>().await;
+        for line in lines {
+            let page = EntityUri::from_raw(&id(case, line));
+            polling::wait_until(
+                "the new page is listed",
+                Duration::from_secs(60),
+                || async {
+                    match pages.get_by_id(&page).await.expect("read the page list") {
+                        Some(_) => polling::Probe::Reached(()),
+                        None => polling::Probe::NotYet(format!("no {page}")),
+                    }
+                },
+            )
+            .await
+            .unwrap_or_else(|hung| panic!("{hung}"));
+        }
+    }
+
     async fn read_by_holon(&self) {
         let seq = self.env.org_fs.last_change_seq();
         self.env
@@ -2217,6 +2258,10 @@ impl Vault {
         self.saved().await;
         self.env.org_fs.arm_write_failure(&self.path(at));
         self.become_pages(at, case.pages).await;
+        // Not covered: a save that Holon reads before its list of pages has the
+        // new page. Holon then takes the page's line for a copy of a line of
+        // another file, and the page can lose its place.
+        self.listed_as_pages(at, case.pages).await;
         let first = file_of(at, case.save, case.changed);
         self.save(at, &first).await;
         self.read_by_holon().await;

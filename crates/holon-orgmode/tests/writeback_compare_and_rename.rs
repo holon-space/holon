@@ -1054,6 +1054,46 @@ async fn a_save_of_older_text_over_holons_write_keeps_holons_new_line() {
     }
 }
 
+/// The user's save changes the line that Holon writes. It lands inside Holon's
+/// write, or after it from a read before it.
+/// Fixed cases, not a PBT: two instants on two write paths, all of them run.
+#[tokio::test]
+async fn a_save_of_the_line_that_holon_writes_leaves_both_texts() {
+    for re_render in [false, true] {
+        for after_the_write in [false, true] {
+            println!("re_render {re_render}, after the write {after_the_write}");
+            let mut h = Harness::ingested().await;
+            let line = h.world.block_with_text("Buy milk").unwrap();
+            let save = h.disk().replace("Buy milk", "Buy soy milk");
+            if after_the_write {
+                h.fs.arm_after_write(AfterWrite::Save(save));
+            } else {
+                h.fs.arm(Interference::Edit(save));
+            }
+
+            let block = h.edit_store();
+            if re_render {
+                h.controller
+                    .re_render_all_tracked(&HashSet::new())
+                    .await
+                    .expect("the re-render runs");
+            } else {
+                h.block_changed(&block).await;
+            }
+            if after_the_write {
+                h.fs.assert_fired_after_write();
+            } else {
+                h.fs.assert_fired();
+            }
+            h.poll().await;
+            h.settle().await;
+
+            assert_the_stores_line_stands(&h, line.id);
+            assert_eq!(headlines(&h), ["Buy oat milk"]);
+        }
+    }
+}
+
 /// A save that puts the text from before Holon's write back over it: Holon's
 /// change is not on disk, so the write-back is disclosed until its retry lands.
 #[tokio::test]

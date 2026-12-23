@@ -846,6 +846,51 @@ owning-page-cost *FLAGS:
     grep -q 'test result: ok. 1 passed' "$L" \
         || { echo "owning-page-cost: the walk did not run"; exit 1; }
 
+# Compare the drawn org sync cases of this tree with the ones of `base`: a commit, or a folder with its tree on a
+# machine without the repository. Both sides run at the same time, so that they bear the same load. The rule of the
+# verdict stands in scripts/org-sync-series.py. A base without the test gets this tree's holon-orgmode tests; when
+# they do not compile there, the recipe names the errors and stops.
+org-sync-series base cases='640':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ $(({{cases}} % 8)) = 0 ] && [ {{cases}} -gt 0 ] || { echo "org-sync-series: cases must be a multiple of 8"; exit 2; }
+    tests=crates/holon-orgmode/tests
+    name=drawn_steps_leave_only_orders_the_store_had
+    out=$PWD/target/org-sync-series
+    mkdir -p "$out/base"
+    rm -rf "$out/base/tree" "$out/base/logs" "$out/lane"
+    mkdir -p "$out/base/tree" "$out/base/logs" "$out/lane/logs"
+    if [ -d "{{base}}" ]; then
+        tar -C "{{base}}" --exclude ./target --exclude ./.git --exclude ./.jj -cf - . | tar -C "$out/base/tree" -xmf -
+    else
+        git archive "{{base}}" | tar -C "$out/base/tree" -xmf -
+    fi
+    if grep -rq "fn $name" "$out/base/tree/$tests"; then
+        echo "org-sync-series: the base runs its own test"
+    else
+        echo "org-sync-series: the base lacks the test and runs the tests of this tree"
+        rm -r "$out/base/tree/$tests"
+        cp -R "$tests" "$out/base/tree/$tests"
+    fi
+    build() {
+        local side=$1 tree=$2
+        if ! (cd "$tree" && CARGO_TARGET_DIR="$out/target-$side" cargo test -p holon-orgmode --features di,crash-injection \
+            --test main --no-run --message-format=json-render-diagnostics) >"$out/$side/build.json" 2>"$out/$side/build.log"; then
+            echo "org-sync-series: the tests do not compile on the $side:"
+            grep -A6 '^error' "$out/$side/build.log" || tail -40 "$out/$side/build.log"
+            exit 2
+        fi
+        jq -r 'select(.target.name == "main" and .executable != null) | .executable' "$out/$side/build.json" >"$out/$side/binary"
+        [ -x "$(cat "$out/$side/binary")" ] || { echo "org-sync-series: no test binary for the $side"; exit 2; }
+    }
+    build lane "$PWD"
+    build base "$out/base/tree"
+    export out name PROPTEST_CASES=$(({{cases}} / 8))
+    # A run with a red case exits 101; the script counts the cases that ran.
+    printf '%s\n' {1..8}' '{lane,base} | xargs -P 8 -L 1 bash -c '"$(cat "$out/$2/binary")" --ignored --nocapture "$name" \
+        >"$out/$2/logs/$1.log" 2>&1 || echo "exit $?" >>"$out/$2/logs/$1.log"' _
+    ./scripts/org-sync-series.py {{cases}} "$out/lane/logs" "$out/base/logs" 2>&1 | tee "$out/verdict.log"
+
 # Scale-soak: drive the REAL pipeline against a seeded 5–10k-block vault WITH CRDT on,
 # measuring per-action latency vs the p95<200ms SLO plus RSS growth. Boots the keystone
 # (`general_e2e_composed_pbt`, forced to the full_headless/CRDT wiring) over a synthetic
@@ -1633,6 +1678,7 @@ cargo-free-checks *skip:
     check script compile-shape target/gate-logs/gate-arch-compile-shape.log ./scripts/test-check-compile-shape.py
     check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log nextest_no_tests
     check script nextest-no-tests-cases target/gate-logs/gate-arch-nextest-no-tests-cases.log ./scripts/test-check-nextest-no-tests.py
+    check tree org-sync-series target/gate-logs/gate-arch-org-sync-series.log ./scripts/org-sync-series.py --self-check
     check script count-hash-folders target/gate-logs/gate-arch-count-hash-folders.log ./scripts/test-count-hash-folders.py
     check script integrate-track-walls target/gate-logs/gate-arch-integrate-track-walls.log ./scripts/test-integrate-track-walls.py
     check script known-red-evidence-row-key target/gate-logs/gate-arch-known-red-evidence-row-key.log ./scripts/test-known-red-evidence-row-key.py
