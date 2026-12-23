@@ -1873,7 +1873,8 @@ timing-gate:
     # not a load cap of this recipe's invention — bounded, and then judge
     # anyway: a timed-out wait yields no verdict, never a fabricated green.
     P=target/gate-logs/timing-gate-settle.log
-    deadline=$(( $(date +%s) + 600 ))
+    limit=${TIMING_SETTLE_LIMIT_S:-600}
+    deadline=$(( $(date +%s) + limit ))
     round=0
     while :; do
         round=$(( round + 1 ))
@@ -1895,11 +1896,11 @@ timing-gate:
             break
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "timing-gate settle: round $round: ${probe:-probe line absent} — 600s bound reached; judging anyway, so a busy host yields NO VERDICT rather than a wait without end"
+            echo "timing-gate settle: round $round: ${probe:-probe line absent} — ${limit}s bound reached; judging anyway, so a busy host yields NO VERDICT rather than a wait without end"
             break
         fi
         echo "timing-gate settle: round $round: ${probe:-probe line absent} — too busy, waiting"
-        sleep 30
+        sleep "${GATE_STEP_POLL_S:-30}"
     done
     # The steps are independent and the verdict is one; the runner is a script
     # so planted steps can pin it (scripts/check-timing-gate-verdict.sh).

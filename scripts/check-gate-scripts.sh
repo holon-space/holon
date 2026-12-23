@@ -111,6 +111,12 @@ case " $* " in *" --evaluate "*) exec "$REAL_JUST" "$@" ;; esac
 [ "$*" != timing-gate-build ] || printf '%s\n' "${BUILD_OUT:-}"
 for kv in ${STUB_EXIT:-}; do [ "${kv%=*}" != "$(basename "$0"):${1:-}" ] || exit "${kv#*=}"; done
 [ "$*" != gate-compile ] || [ -z "${GATE_HOLD_FIRST:-}" ] || "$HOME/.claude/skills/orchestrator/scripts/with-build-slot.sh" --quiet-hold "$GATE_PID"
+[ "${1:-}" != latency-slo-gate ] || [ -z "${STUB_BUSY_ROUNDS:-}" ] || {
+  round=$(grep -c '^just latency-slo-gate ' "$GATE_PROBE") which=refused
+  [ "$round" -le "$STUB_BUSY_ROUNDS" ] || which=admitted
+  cat "$SETTLE_LOGS/settle-probe-$which.txt"
+  exit 0
+}
 [ "${1:-}" != latency-slo-gate ] || printf '%b' "${SETTLE_OUT-mean boot matview_ddl 1.0ms\nhost admitted\n}"
 [ "$*" != "${STUB_RED:-}" ] || exit 1
 [ "$*" != "${STUB_SLEEP:-}" ] || sleep 2
@@ -139,7 +145,7 @@ sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Every call gets a job id of its own (a case may pass its own after it): a track's slot run records
 # "<id>.track<n>", and no two runs may record one id twice.
 job_prefix="check-gate-scripts.${scratch##*/}" draws=0
-in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" HOLON_BUILD_SLOT_HOLDER=$$ GATE_STEP_POLL_S=0.1 FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
+in_stubs() { env -u HOLON_PBT_TIMING REAL_JUST="$real_just" HOME="$home" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$stubs:$PATH" GATE_PROBE="$probe" HOLON_BUILD_SLOT_HOLDER=$$ GATE_STEP_POLL_S=0.1 SETTLE_LOGS="$here/fixtures" FLOW_JOB_ID="$job_prefix.$BASHPID.$((++draws))" "$@"; }
 marker="$home/.cache/holon-build/quiet"
 # The probe lines of the steps that go red on a loaded host: the extra nextest
 # and the windowed gate.
@@ -1235,6 +1241,34 @@ for case in "host admitted\n|probe line absent — judging" "|the probe round pr
   expect "settle output '${case%%|*}': exits 0 (got $rc)" [ "$rc" = 0 ]
   expect "settle output '${case%%|*}': names the state '${case#*|}'" grep -q "${case#*|}" "$scratch/recipe-noprobe.out"
 done
+
+echo "== the timing-gate recipe on the probe's recorded logs"
+# The probe refuses the first $1 rounds, then admits; $never refuses every round.
+never=999
+settle_case() {
+  local busy=$1 limit=20 rc=0 out="$scratch/recipe-settle.out" rounds
+  [ "$busy" != "$never" ] || limit=2
+  : > "$probe"
+  in_stubs STUB_BUSY_ROUNDS="$busy" TIMING_SETTLE_LIMIT_S=$limit \
+    "$real_just" --justfile "$here/../justfile" --working-directory "$recipe" timing-gate >"$out" 2>&1 || rc=$?
+  rounds=$(grep -c '^just latency-slo-gate ' "$probe")
+  expect "$busy busy rounds: exits 0 (got $rc)" [ "$rc" = 0 ]
+  expect "$busy busy rounds: runs its steps once" [ "$(grep -c '^timing-gate-steps ' "$probe")" = 1 ]
+  if [ "$busy" = "$never" ]; then
+    expect "a machine that never gets quiet: probes again and again (got $rounds)" [ "$rounds" -gt 1 ]
+    expect "a machine that never gets quiet: says that the limit is reached" grep -q "round $rounds: .* — 2s bound reached; judging anyway" "$out"
+  else
+    expect "$busy busy rounds: judges in round $((busy + 1)) (got $rounds)" [ "$rounds" = $((busy + 1)) ]
+    expect "$busy busy rounds: names the admission" grep -qE "round $rounds: mean boot matview_ddl [0-9.]+ms, cut [0-9]+ms — judging" "$out"
+  fi
+}
+for busy in 0 1 "$never" $((2 + RANDOM % 4)); do settle_case "$busy"; done
+# The recorded admission is a line the program prints, from one place.
+slo_gate="$here/../crates/holon-integration-tests/tests/latency_slo_gate.rs"
+admission=$(grep 'host admitted' "$here/fixtures/settle-probe-admitted.txt" || true)
+expect "require_a_judgeable_host prints the recorded admission '$admission'" \
+  grep -qF "eprintln!(\"$admission\");" <(sed -n '/^fn require_a_judgeable_host() {/,/^}/p' "$slo_gate")
+expect "no other place prints it" [ "$(grep -c 'host admitted' "$slo_gate")" = 1 ]
 
 echo "== a rerun of a red gate job's failed tests, from any caller env"
 # The caller's own values of the variables the gate pins, drawn unset or stale: the rerun's

@@ -1,0 +1,9 @@
+[latency-slo gate] host contention: mean boot matview_ddl 0.5ms, cut 0ms
+[latency-slo gate] drain calibration: delay=200ms/row C/L=- verdict=WindowHeld { write: 117, pending: 60 } limit=20.4s longest_wait=8.849969969s
+[latency-slo gate] drain host: host load unmeasured on this platform
+[latency-slo gate] drain window: [origin=ui] service p95 unjudged (n=1 < 30) [p50 223ms max 223ms] | drain estimate (disclosure) 5.0/s BELOW 10.0/s over 14 saturated passes (26 deliveries, slowest source block)
+[latency-slo gate] WARNING (disclosure, not a verdict): the passive drain estimate is below the floor over this run: Below { rate: 4.989200519993936, passes: 14, deliveries: 26 }
+[latency-slo gate] drain teeth timing: boot+setup 48.859730113s, drive 11.926639358s
+[latency-slo gate] drain teeth: judged Invalid(Unmeasured) (FAIL on a quiet host, INVALID on a busy one) — wall verdict WindowHeld { write: 117, pending: 60 } with 200ms per row armed, longest per-write wait 8.849969969s; host load unmeasured on this platform
+        PASS [  61.021s] (1/1) holon-integration-tests::integration latency_slo_gate::a_slowed_pipeline_fails_the_drain_test
+     Summary [  61.039s] 1 test run: 1 passed (1 slow), 836 skipped
