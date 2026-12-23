@@ -1,0 +1,22 @@
+pair | gate845 build | load | gate1189 build | load
+1 | green | 18.29 | RED | 18.43
+2 | green | 18.26 | green | 18.31
+3 | green | 17.60 | green | 17.77
+4 | green | 17.56 | green | 16.88
+5 | green | 16.78 | green | 17.25
+6 | green | 18.76 | green | 19.06
+7 | green | 18.38 | green | 17.11
+8 | RED | 17.42 | green | 17.54
+9 | green | 17.98 | green | 17.97
+10 | RED | 17.97 | green | 16.43
+11 | green | 16.09 | RED | 16.09
+12 | green | 15.46 | green | 15.24
+13 | green | 15.27 | green | 15.76
+14 | green | 15.93 | green | 16.09
+15 | green | 16.33 | green | 16.11
+16 | green | 16.67 | green | 16.49
+17 | green | 16.69 | RED | 16.69
+18 | green | 16.64 | green | 18.15
+19 | green | 17.67 | RED | 17.93
+20 | green | 17.79 | green | 17.19
+red: gate845 2 of 20, gate1189 4 of 20
