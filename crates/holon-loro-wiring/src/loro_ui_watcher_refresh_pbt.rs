@@ -3,7 +3,8 @@
 //! them a snapshot; P2, after every step
 //! the resolver's lookups and the vault profile rows equal a recomputation
 //! from a fresh snapshot; P3, after a poll whose version read failed the
-//! block shows the error, after every other poll it shows a fresh render.
+//! block shows the error, after every other poll it shows a fresh render; P4,
+//! while the block has an advice error it shows that one.
 //!
 //! Time is paused on a current-thread runtime, so the poller runs only while
 //! the test waits for its next poll and every wait ends at a whole poll.
@@ -16,6 +17,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use holon_advice::AdviceRuleStatus;
 use holon_api::EntityUri;
 use holon_api::UiState;
 use holon_api::streaming::WatchHandle;
@@ -174,8 +176,9 @@ fn expected_profile_rows(snapshot: &BlockSnapshot) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A churn step, and whether the pollers' version reads fail after it.
-type FaultyStep = (DocChurnStep, bool);
+/// A churn step, whether the pollers' version reads fail after it, and the
+/// advice status of the watched block after it.
+type FaultyStep = (DocChurnStep, bool, Option<AdviceRuleStatus>);
 
 async fn refresh_follows_the_doc(
     shared_trees: usize,
@@ -186,10 +189,11 @@ async fn refresh_follows_the_doc(
     let mut polls = source.polls.subscribe();
     let watcher_source = CountingSource::new(&churn.backend);
     let mut watcher_polls = watcher_source.polls.subscribe();
+    let advice = holon_advice::AdviceRuleStatusHandle::new();
     let mut watcher = super::loro_watch_ui(
         Arc::clone(&watcher_source) as Arc<dyn BlockQuerySource>,
         churn.root.clone(),
-        holon_advice::AdviceRuleStatusHandle::new(),
+        advice.clone(),
     )
     .await
     .expect("the watcher starts");
@@ -206,7 +210,11 @@ async fn refresh_follows_the_doc(
     wait_polls(&mut polls, 1).await;
     wait_polls(&mut watcher_polls, 1).await;
 
-    for (i, (step, versions_fail)) in steps.iter().enumerate() {
+    for (i, (step, versions_fail, status)) in steps.iter().enumerate() {
+        match status {
+            Some(status) => advice.set(churn.root.as_str(), status.clone()),
+            None => advice.clear(churn.root.as_str()),
+        }
         source.fail_versions(*versions_fail);
         watcher_source.fail_versions(*versions_fail);
         let before = source.inner.snapshot().await.expect("a snapshot");
@@ -220,7 +228,15 @@ async fn refresh_follows_the_doc(
         wait_polls(&mut watcher_polls, 1).await;
         drain(&mut watcher, &mut ui);
 
-        if *versions_fail {
+        if let Some(error) = status.as_ref().filter(|status| !status.is_active()) {
+            prop_assert_eq!(
+                ui.render_expr(),
+                super::error_render_expr(&format!("advice rule: {error}")),
+                "P4: the advice error after step {} {:?} is not rendered",
+                i,
+                step
+            );
+        } else if *versions_fail {
             prop_assert_eq!(
                 ui.render_expr(),
                 super::error_render_expr(&format!("{:#}", injected_failure())),
@@ -321,7 +337,8 @@ fn text(s: &str) -> ChurnContent {
 
 /// Fixed cases, run through the property before the generated ones.
 fn fixed_cases() -> Vec<(usize, Vec<FaultyStep>)> {
-    let reads_succeed = |steps: Vec<DocChurnStep>| steps.into_iter().map(|s| (s, false)).collect();
+    let reads_succeed =
+        |steps: Vec<DocChurnStep>| steps.into_iter().map(|s| (s, false, None)).collect();
     vec![
         // An attached shared tree must not make an idle doc re-read itself.
         (1, reads_succeed(vec![DocChurnStep::Idle { polls: 40 }])),
@@ -339,11 +356,24 @@ fn fixed_cases() -> Vec<(usize, Vec<FaultyStep>)> {
                         },
                     },
                     true,
+                    None,
                 ),
-                (DocChurnStep::Idle { polls: 1 }, false),
-                (DocChurnStep::Idle { polls: 1 }, true),
-                (DocChurnStep::Idle { polls: 1 }, false),
+                (DocChurnStep::Idle { polls: 1 }, false, None),
+                (DocChurnStep::Idle { polls: 1 }, true, None),
+                (DocChurnStep::Idle { polls: 1 }, false, None),
             ],
+        ),
+        // An advice error comes, changes and goes over an idle doc.
+        (
+            0,
+            [
+                Some(AdviceRuleStatus::Active { slug: "r".into() }),
+                Some(AdviceRuleStatus::ParseError("a".into())),
+                Some(AdviceRuleStatus::DdlError("b".into())),
+                None,
+            ]
+            .map(|status| (DocChurnStep::Idle { polls: 1 }, false, status))
+            .to_vec(),
         ),
         // A peer's import whose Lamport stamps lie below the doc's own.
         (
@@ -417,6 +447,11 @@ fn the_live_entity_refresh_reads_the_tree_exactly_when_it_changed() {
                 (
                     doc_churn_step(MAX_IDLE_POLLS),
                     proptest::bool::weighted(0.25),
+                    proptest::option::of(proptest::sample::select(vec![
+                        AdviceRuleStatus::Active { slug: "r".into() },
+                        AdviceRuleStatus::ParseError("a".into()),
+                        AdviceRuleStatus::DdlError("b".into()),
+                    ])),
                 ),
                 1..12,
             ),
