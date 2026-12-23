@@ -76,6 +76,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::writeback_compare_and_rename::World;
 
+mod lines_outside_a_copy;
 mod pages_between_lines;
 
 /// One sibling group: its parent and its lines from first to last. A page
@@ -12691,9 +12692,16 @@ async fn the_paste_is_heard(vault: &Vault) {
 /// Holon adds a line below `parent`: the line, and its text in a file.
 fn added_below(vault: &Vault, parent: &EntityUri) -> (EntityUri, String) {
     let blocks = vault.store.blocks();
-    let parent = blocks.iter().position(|b| b.id == *parent).unwrap();
-    assert_eq!(vault.store.edit(&Edit::Add { parent, at: 0 }), 1);
+    let nth = (0..blocks.len())
+        .find(|n| nth_fitting(&blocks, *n, &|_| true).unwrap().id == *parent)
+        .expect("RIG: the store holds the parent");
+    assert_eq!(vault.store.edit(&Edit::Add { parent: nth, at: 0 }), 1);
     let line = vault.store.adds.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        vault.store.world.block(&line).map(|b| b.parent_id),
+        Some(parent.clone()),
+        "RIG: Holon's new line does not stand below the line of the copy"
+    );
     let text = format!(":ID: {}\n", line.id());
     (line, text)
 }
