@@ -23,7 +23,6 @@ use pid_file_support::NoResult;
 use pid_file_support::Run;
 use pid_file_support::SETTLE;
 use pid_file_support::abandoned;
-use pid_file_support::alive;
 use pid_file_support::caller;
 use pid_file_support::child_plan;
 use pid_file_support::dropped_group_dies;
@@ -339,7 +338,9 @@ fn listed_uncollected(lab: &Lab, model: &Model, attempt: u64) -> Result<(), Stri
         true => Err(format!("the group {pgid} of run {attempt} still runs")),
         false => Ok(()),
     })?;
-    if !alive(pgid) {
+    // macOS refuses a signal to a group with only dead members.
+    // SAFETY: signal 0 checks the child and changes nothing.
+    if unsafe { libc::kill(pgid, 0) } != 0 {
         return Err(format!(
             "the dead child {pgid} was collected under the hold"
         ));
