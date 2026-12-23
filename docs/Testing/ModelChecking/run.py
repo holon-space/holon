@@ -23,7 +23,7 @@ that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
 Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
-WORK_RUNTIME, INTEGRATION_SUPERVISOR, KEYSTROKE) is one property with its expected outcome. The rows of one
+WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
@@ -524,6 +524,31 @@ INTEGRATION_SUPERVISOR = {
     "IntegrationSupervisor_async": {"StatusDerived": ("INVARIANT", True, "teeth: the status is written outside the commit")},
     "IntegrationSupervisor_keeplive": {"OneGenerationPerInstance": ("INVARIANT", True,
                                        "teeth: reload and switch_off leave Live[c]")},
+}
+ADVICE_RULE_WATCH = {
+    "AdviceRuleWatch_holds": {
+        "AdviceFollows": ("PROPERTY", False, "property"),
+        **{p: ("INVARIANT", False, "property")
+           for p in ("ReadyMeansBuilt", "NoDropRefused", "NoDropBesideCreate", "NoCircle", "NoFalseAlarm")},
+        "NeverCancelledCreate": ("INVARIANT", True, "witness of NoDropBesideCreate"),
+        "NeverParked": ("INVARIANT", True, "witness of NoCircle"),
+        "NeverLateWeaver": ("INVARIANT", True, "witness of ReadyMeansBuilt"),
+        "NeverAlarm": ("INVARIANT", True, "witness of NoFalseAlarm"),
+        "NeverTwoEditsWait": ("INVARIANT", True, "witness of AdviceFollows"),
+    },
+    **{f"AdviceRuleWatch_no_{rule}": {prop: ("PROPERTY" if prop == "AdviceFollows" else "INVARIANT", True,
+                                             f"teeth: the rule {rule!r} is off") for prop in props}
+       for rule, props in {
+           "takeaway": ("ReadyMeansBuilt",),
+           "version": ("AdviceFollows",),
+           "dependents": ("AdviceFollows", "NoDropRefused"),
+           "mutex": ("AdviceFollows", "NoDropRefused", "NoDropBesideCreate"),
+           "inorder": ("AdviceFollows", "NoDropRefused", "NoDropBesideCreate"),
+           "freewait": ("AdviceFollows", "NoCircle"),
+           "after": ("AdviceFollows",),
+           "closed": ("AdviceFollows",),
+           "stopped": ("NoFalseAlarm",),
+       }.items()},
 }
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[
@@ -1031,7 +1056,8 @@ def all_rows() -> list[Row]:
             for label, cfg, case, kind, names, expected in RI_ROWS]
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
     out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
-            for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+            for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR,
+                                **ADVICE_RULE_WATCH, **keystroke}.items() for prop, (kind, v, why) in props.items()]
     keys = [r.key for r in out]
     assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
     return out
