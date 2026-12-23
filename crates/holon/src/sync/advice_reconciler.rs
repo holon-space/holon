@@ -743,8 +743,17 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_watch_between_the_list_and_the_drop_waits() {
+    /// The reconciler has `change` of the offered rule and is held before the
+    /// drop of its view.
+    struct HeldBeforeTheDrop {
+        session: Session,
+        rule: watch::Receiver<AdviceRuleState>,
+        go_on: std::sync::mpsc::Sender<()>,
+        _events: mpsc::Sender<RuleEvent>,
+        _folder: tempfile::TempDir,
+    }
+
+    async fn held_before_the_drop(change: RuleEvent) -> HeldBeforeTheDrop {
         let folder = tempfile::tempdir().expect("temp folder");
         let session = Session::boot(&folder.path().join("advice.db")).await;
         let (reached, at_the_drop) = oneshot::channel();
@@ -756,14 +765,50 @@ mod tests {
         events.send(first).await.expect("the reconciler lives");
         ready(&mut rule, "lessons").await;
         let sql = format!("SELECT lesson_id AS id FROM {VIEW}");
-        let _open = session.views.watch(&sql).await.expect("open a watch");
+        session.views.watch(&sql).await.expect("open a watch");
 
-        let edit = rule_named(RULE, "lessons", "project");
-        events.send(edit).await.expect("the reconciler lives");
+        events.send(change).await.expect("the reconciler lives");
         tokio::time::timeout(LIMIT, at_the_drop)
             .await
             .expect("the reconciler comes to the drop")
             .expect("the hold is in place");
+        HeldBeforeTheDrop {
+            session,
+            rule,
+            go_on,
+            _events: events,
+            _folder: folder,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_is_not_offered_when_its_drop_starts() {
+        let mut at_the_drops = Vec::new();
+        for change in [
+            rule_named(RULE, "lessons", "project"),
+            rule_named(RULE, "renamed", "task"),
+            RuleEvent::Deleted {
+                block_id: RULE.into(),
+            },
+        ] {
+            let held = held_before_the_drop(change.clone()).await;
+            at_the_drops.push((change, held.rule.borrow().clone()));
+            held.go_on.send(()).expect("the reconciler is held");
+        }
+        at_the_drops.retain(|(_, state)| *state != AdviceRuleState::Building);
+        assert!(at_the_drops.is_empty(), "still offered: {at_the_drops:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_between_the_list_and_the_drop_waits() {
+        let edit = rule_named(RULE, "lessons", "project");
+        let HeldBeforeTheDrop {
+            session,
+            mut rule,
+            go_on,
+            _events,
+            _folder,
+        } = held_before_the_drop(edit).await;
         let views = session.views.clone();
         let mut late = tokio::spawn(async move {
             let sql = format!("SELECT anchor_id AS id FROM {VIEW}");
@@ -865,6 +910,8 @@ mod tests {
     /// reader that opens the offered view as the weaver does. What a reader
     /// shows of an open view is drawn in the test of the weaver.
     mod drawn {
+        use std::collections::BTreeSet;
+
         use proptest::prelude::*;
         use proptest::sample::select;
         use proptest::test_runner::Config;
@@ -873,21 +920,20 @@ mod tests {
 
         use super::*;
 
-        const BLOCKS: [&str; 3] = ["block:a", "block:b", "block:c"];
         /// A rule name must be a slug.
         const UNPARSEABLE: &str = "Not A Slug";
 
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         struct Rule {
-            name: &'static str,
+            name: String,
             active: bool,
-            anchor_tag: &'static str,
+            anchor_tag: String,
             k: u8,
         }
 
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Debug)]
         struct Step {
-            block: &'static str,
+            block: String,
             /// `None` removes the block.
             rule: Option<Rule>,
             /// Whether the test looks before the next step comes.
@@ -903,13 +949,13 @@ mod tests {
 
         impl Step {
             fn event(&self) -> RuleEvent {
-                let block_id = self.block.to_string();
-                match self.rule {
+                let block_id = self.block.clone();
+                match &self.rule {
                     None => RuleEvent::Deleted { block_id },
                     Some(rule) => RuleEvent::Upserted {
                         block_id,
                         content: format!(
-                            "name: {}\nactive: {}\nk: {}\nanchor:\n  has_tag: \"{}\"\ncandidates:\n  \
+                            "name: \"{}\"\nactive: {}\nk: {}\nanchor:\n  has_tag: \"{}\"\ncandidates:\n  \
                              tag_overlap_recency:\n    source:\n      has_tag: lesson\n",
                             rule.name, rule.active, rule.k, rule.anchor_tag
                         ),
@@ -918,7 +964,7 @@ mod tests {
             }
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Debug, PartialEq)]
         enum Block {
             Offers(Rule),
             SwitchedOff,
@@ -928,40 +974,40 @@ mod tests {
         #[derive(Default)]
         struct Model {
             /// The first block with a name keeps it.
-            owners: BTreeMap<&'static str, &'static str>,
-            blocks: BTreeMap<&'static str, Block>,
+            owners: BTreeMap<String, String>,
+            blocks: BTreeMap<String, Block>,
         }
 
         impl Model {
             fn apply(&mut self, step: &Step) {
-                let Step { block, rule, .. } = *step;
+                let Step { block, rule, .. } = step;
                 let Some(rule) = rule else {
-                    self.owners.retain(|_, owner| *owner != block);
+                    self.owners.retain(|_, owner| owner != block);
                     self.blocks.remove(block);
                     return;
                 };
                 let free = self
                     .owners
-                    .get(rule.name)
-                    .is_none_or(|owner| *owner == block);
-                self.owners.retain(|_, owner| *owner != block);
-                let accepted = free && rule.name != UNPARSEABLE;
+                    .get(&rule.name)
+                    .is_none_or(|owner| owner == block);
+                self.owners.retain(|_, owner| owner != block);
+                let accepted = free && rule.name != UNPARSEABLE && (1..=10).contains(&rule.k);
                 if accepted {
-                    self.owners.insert(rule.name, block);
+                    self.owners.insert(rule.name.clone(), block.clone());
                 }
                 // The boundary to SQL refuses a quote in a tag.
                 let now = match rule {
                     _ if !accepted => Block::Refused,
                     Rule { active: false, .. } => Block::SwitchedOff,
                     _ if rule.anchor_tag.contains('\'') => Block::Refused,
-                    _ => Block::Offers(rule),
+                    _ => Block::Offers(rule.clone()),
                 };
-                self.blocks.insert(block, now);
+                self.blocks.insert(block.clone(), now);
             }
 
-            fn offered(&self) -> Option<(&'static str, Rule)> {
+            fn offered(&self) -> Option<(String, Rule)> {
                 self.blocks.iter().rev().find_map(|(block, now)| match now {
-                    Block::Offers(rule) => Some((*block, *rule)),
+                    Block::Offers(rule) => Some((block.clone(), rule.clone())),
                     _ => None,
                 })
             }
@@ -973,7 +1019,7 @@ mod tests {
                         k: rule.k,
                     };
                 }
-                let refused = |(_, now): &(&&str, &Block)| **now == Block::Refused;
+                let refused = |(_, now): &(&String, &Block)| **now == Block::Refused;
                 match self.blocks.iter().rev().find(refused) {
                     Some((block, _)) => AdviceRuleState::Failed(
                         status.get(block).map(|s| s.to_string()).unwrap_or_default(),
@@ -1057,14 +1103,23 @@ mod tests {
         async fn run(case: &Case) -> Result<(), String> {
             let folder = tempfile::tempdir().expect("temp folder");
             let session = Session::boot(&folder.path().join("advice.db")).await;
-            // One anchor for each tag, one lesson for both.
-            for sql in [
-                "INSERT INTO block_raw (id) VALUES ('task'), ('project'), ('lesson')",
-                "INSERT INTO block_tags VALUES ('task', 'task'), ('task', 'x'), ('project', \
-                 'project'), ('project', 'x'), ('lesson', 'lesson'), ('lesson', 'x')",
-            ] {
-                session.db.execute(sql, vec![]).await.expect("write rows");
+            // One anchor for each tag of a rule, one lesson for all. `%` joins
+            // them, because no rule can name it.
+            let mut ids: BTreeSet<_> = case
+                .steps
+                .iter()
+                .filter_map(|step| Some(step.rule.as_ref()?.anchor_tag.replace('\'', "''")))
+                .collect();
+            ids.insert("lesson".into());
+            for id in ids {
+                for sql in [
+                    format!("INSERT INTO block_raw (id) VALUES ('{id}')"),
+                    format!("INSERT INTO block_tags VALUES ('{id}', '{id}'), ('{id}', '%')"),
+                ] {
+                    session.db.execute(&sql, vec![]).await.expect("write rows");
+                }
             }
+            let blocks: BTreeSet<_> = case.steps.iter().map(|step| &step.block).collect();
             let mut model = Model::default();
             let (initial, later) = case.steps.split_at(case.initial.min(case.steps.len()));
             initial.iter().for_each(|step| model.apply(step));
@@ -1089,18 +1144,18 @@ mod tests {
                         .await
                         .expect("the reconciler lives");
                 }
-                // On this one thread the reconciler holds the lock at each of
-                // its waits, except for the wait for the next event.
+                // The reconciler waits without the lock only for the next
+                // event, and one that merely yields runs on before this test.
                 loop {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
                     if events.capacity() == events.max_capacity() && lock.try_lock().is_ok() {
                         break;
                     }
                 }
 
-                for block in BLOCKS {
+                for block in &blocks {
                     let status = session.status.get(block);
-                    let holds = match model.blocks.get(block) {
+                    let holds = match model.blocks.get(*block) {
                         None => status.is_none(),
                         Some(Block::Refused) => status.as_ref().is_some_and(|s| !s.is_active()),
                         Some(_) => status.as_ref().is_some_and(AdviceRuleStatus::is_active),
@@ -1115,7 +1170,8 @@ mod tests {
                 if state != demanded {
                     return Err(format!("after {round:?}: {state:?}, demanded {demanded:?}"));
                 }
-                let of_another_rule = |(block, _)| matches!(round, [step] if step.block != block);
+                let of_another_rule =
+                    |(block, _): (String, _)| matches!(round, [step] if step.block != block);
                 if moved && before == model.offered() && before.is_some_and(of_another_rule) {
                     return Err(format!("{round:?} moved the value of another rule"));
                 }
@@ -1142,9 +1198,7 @@ mod tests {
                     .await
                     .map_err(|_| "the reader's watch does not open".to_string())?
                     .expect("the reader lives");
-                let anchors = model
-                    .offered()
-                    .map(|(_, rule)| Ok(vec![rule.anchor_tag.to_string()]));
+                let anchors = model.offered().map(|(_, rule)| Ok(vec![rule.anchor_tag]));
                 if read.anchors != anchors {
                     return Err(format!("after {round:?}: {read:?}, demanded {anchors:?}"));
                 }
@@ -1156,26 +1210,70 @@ mod tests {
         }
 
         fn case() -> impl Strategy<Value = Case> {
-            let rule = (
-                select(vec!["lessons", "lessons", "other", UNPARSEABLE]),
-                proptest::bool::weighted(0.8),
-                select(vec!["task", "task", "project", "project", "a'b"]),
-                1..=3u8,
-            )
-                .prop_map(|(name, active, anchor_tag, k)| Rule {
+            // Most often few names, tags and blocks, so that the steps meet.
+            let name = prop_oneof![
+                3 => select(vec!["lessons", "lessons", "other", UNPARSEABLE])
+                    .prop_map(String::from),
+                1 => "[a-z0-9_]{1,40}",
+            ];
+            let anchor_tag = prop_oneof![
+                4 => select(vec!["task", "task", "project", "project", "a'b"])
+                    .prop_map(String::from),
+                1 => "[A-Za-z0-9_./:-][A-Za-z0-9 _./:-]{0,40}",
+            ];
+            let block = prop_oneof![
+                4 => select(vec!["block:a", "block:b", "block:c"]).prop_map(String::from),
+                1 => any::<u8>().prop_map(|n| format!("block:{n}")),
+            ];
+            let rule = (name, proptest::bool::weighted(0.8), anchor_tag, 0..=11u8).prop_map(
+                |(name, active, anchor_tag, k)| Rule {
                     name,
                     active,
                     anchor_tag,
                     k,
-                });
-            let step = (
-                select(BLOCKS.to_vec()),
-                proptest::option::weighted(0.8, rule),
-                any::<bool>(),
-            )
+                },
+            );
+            let step = (block, proptest::option::weighted(0.8, rule), any::<bool>())
                 .prop_map(|(block, rule, look)| Step { block, rule, look });
-            (0..4usize, proptest::collection::vec(step, 0..12))
-                .prop_map(|(initial, steps)| Case { initial, steps })
+            let steps = |most| proptest::collection::vec(step.clone(), 0..most);
+            prop_oneof![
+                3 => (0..4usize, steps(12)),
+                1 => (0..100usize, steps(100)),
+            ]
+            .prop_map(|(initial, steps)| Case { initial, steps })
+        }
+
+        /// A start with so many rules that the reconciler yields between two.
+        fn long_start() -> Case {
+            let removed = Step {
+                block: "block:a".into(),
+                rule: None,
+                look: false,
+            };
+            let last = Step {
+                block: "block:c".into(),
+                rule: Some(Rule {
+                    name: "lessons".into(),
+                    active: true,
+                    anchor_tag: "task".into(),
+                    k: 3,
+                }),
+                look: false,
+            };
+            let mut steps = vec![removed; 32];
+            steps.push(last);
+            Case { initial: 33, steps }
+        }
+
+        fn check(case: &Case) -> Result<(), String> {
+            eprintln!("CASE {case:?}");
+            tokio::runtime::Builder::new_current_thread()
+                .event_interval(u32::MAX)
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(run(case))
+                .inspect_err(|wrong| eprintln!("RED {wrong}"))
         }
 
         /// Assures that after each drawn history the value, the status of each
@@ -1183,24 +1281,15 @@ mod tests {
         /// the rules.
         #[test]
         fn a_reader_of_the_value_follows_every_history_of_the_rules() {
+            check(&long_start()).unwrap_or_else(|wrong| panic!("{wrong}"));
             TestRunner::new(Config {
                 cases: 256,
                 max_shrink_iters: 200,
+                max_shrink_time: 60_000,
                 failure_persistence: None,
                 ..Config::default()
             })
-            .run(&case(), |case| {
-                eprintln!("CASE {case:?}");
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a runtime")
-                    .block_on(run(&case))
-                    .map_err(|wrong| {
-                        eprintln!("RED {wrong}");
-                        TestCaseError::fail(wrong)
-                    })
-            })
+            .run(&case(), |case| check(&case).map_err(TestCaseError::fail))
             .unwrap_or_else(|e| panic!("{e}"));
         }
     }

@@ -432,18 +432,28 @@ enum Edit {
         anchor_tag: &'static str,
         k: u8,
     },
-    LessonText(u16),
+    LessonText {
+        lesson: &'static str,
+        text: u16,
+    },
 }
 
-/// Edits of the active rule and of a lesson that it shows, in any order.
+/// Edits of the active rule and of the lessons that it shows, in any order.
 fn rule_and_lesson_edits() -> impl proptest::strategy::Strategy<Value = Vec<Edit>> {
     use proptest::prelude::*;
     let edit = prop_oneof![
-        (prop_oneof![Just("task"), Just("p3")], 1..=2u8)
+        (
+            prop_oneof![Just("task"), Just("p3"), Just("nobody")],
+            1..=10u8
+        )
             .prop_map(|(anchor_tag, k)| Edit::Rule { anchor_tag, k }),
-        any::<u16>().prop_map(Edit::LessonText),
+        (
+            prop_oneof![Just("block:lesson-b"), Just("block:lesson-c")],
+            any::<u16>()
+        )
+            .prop_map(|(lesson, text)| Edit::LessonText { lesson, text }),
     ];
-    proptest::collection::vec(edit, 4..12)
+    proptest::collection::vec(edit, 1..12)
 }
 
 /// Assures that the running weaver alone, without a refresh from the test,
@@ -497,7 +507,7 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
                      lesson\nk: {k}\n"
                 ),
             ),
-            Edit::LessonText(n) => ("block:lesson-b", format!("text {n}")),
+            Edit::LessonText { lesson, text } => (*lesson, format!("text {text}")),
         };
         let params = [
             ("id", id.to_string()),
@@ -523,12 +533,18 @@ fn the_running_weaver_follows_edits_of_the_rule_and_of_its_lessons() {
             anchor_tag: "p3",
             k: 2,
         },
-        Edit::LessonText(1),
+        Edit::LessonText {
+            lesson: "block:lesson-b",
+            text: 1,
+        },
         Edit::Rule {
             anchor_tag: "task",
             k: 2,
         },
-        Edit::LessonText(2),
+        Edit::LessonText {
+            lesson: "block:lesson-b",
+            text: 2,
+        },
     ]];
     cases.extend((0..5).map(|_| {
         rule_and_lesson_edits()

@@ -370,6 +370,10 @@ fn fixed_cases() -> Vec<(usize, Vec<FaultyStep>)> {
                 Some(AdviceRuleStatus::Active { slug: "r".into() }),
                 Some(AdviceRuleStatus::ParseError("a".into())),
                 Some(AdviceRuleStatus::DdlError("b".into())),
+                Some(AdviceRuleStatus::SlugCollision {
+                    slug: "r".into(),
+                    owner: "block:other".into(),
+                }),
                 None,
             ]
             .map(|status| (DocChurnStep::Idle { polls: 1 }, false, status))
@@ -423,6 +427,17 @@ fn fixed_cases() -> Vec<(usize, Vec<FaultyStep>)> {
     ]
 }
 
+fn advice_status() -> impl Strategy<Value = AdviceRuleStatus> {
+    use AdviceRuleStatus::*;
+    let text = || "[ab]|.{0,8}";
+    prop_oneof![
+        text().prop_map(|slug| Active { slug }),
+        text().prop_map(ParseError),
+        text().prop_map(DdlError),
+        (text(), text()).prop_map(|(slug, owner)| SlugCollision { slug, owner }),
+    ]
+}
+
 #[test]
 fn the_live_entity_refresh_reads_the_tree_exactly_when_it_changed() {
     let failures: Vec<String> = fixed_cases()
@@ -435,6 +450,14 @@ fn the_live_entity_refresh_reads_the_tree_exactly_when_it_changed() {
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
+    let steps = |most: usize| {
+        let step = (
+            doc_churn_step(MAX_IDLE_POLLS),
+            proptest::bool::weighted(0.25),
+            proptest::option::of(advice_status()),
+        );
+        proptest::collection::vec(step, 0..most)
+    };
     TestRunner::new(Config {
         cases: 64,
         failure_persistence: None,
@@ -442,19 +465,8 @@ fn the_live_entity_refresh_reads_the_tree_exactly_when_it_changed() {
     })
     .run(
         &(
-            0..=2usize,
-            proptest::collection::vec(
-                (
-                    doc_churn_step(MAX_IDLE_POLLS),
-                    proptest::bool::weighted(0.25),
-                    proptest::option::of(proptest::sample::select(vec![
-                        AdviceRuleStatus::Active { slug: "r".into() },
-                        AdviceRuleStatus::ParseError("a".into()),
-                        AdviceRuleStatus::DdlError("b".into()),
-                    ])),
-                ),
-                1..12,
-            ),
+            prop_oneof![3 => 0..=2usize, 1 => 0..=20usize],
+            prop_oneof![3 => steps(12), 1 => steps(50)],
         ),
         |(shared_trees, steps)| run(shared_trees, &steps),
     )

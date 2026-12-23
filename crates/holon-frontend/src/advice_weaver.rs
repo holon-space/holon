@@ -559,7 +559,18 @@ mod tests {
                 lesson: u8,
                 score: u8,
             },
+            /// Takes a candidate out of the view of rule `slug`.
+            Leave {
+                slug: u8,
+                anchor: u8,
+                lesson: u8,
+            },
             Dismiss {
+                anchor: u8,
+                lesson: u8,
+            },
+            /// Takes a dismissal back.
+            Restore {
                 anchor: u8,
                 lesson: u8,
             },
@@ -584,9 +595,13 @@ mod tests {
         enum When {
             /// Just before the engine answers the n-th call (from 1) of a kind.
             Before(Call, usize),
-            /// While the weaver waits. A `Before` whose call never comes also
+            /// Just after that answer, before the weaver sees it.
+            After(Call, usize),
+            /// While the weaver waits. A change at a call that never comes also
             /// lands here.
             Waiting,
+            /// While the weaver waits, before it sees the change listed before.
+            AtOnce,
         }
 
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -609,7 +624,7 @@ mod tests {
         struct Case {
             start: Vec<Change>,
             changes: Vec<(When, Change)>,
-            fault: Option<Fault>,
+            faults: Vec<Fault>,
         }
 
         fn view(slug: u8) -> String {
@@ -658,6 +673,12 @@ mod tests {
                 .collect()
         }
 
+        fn view_of(sql: &str) -> &str {
+            sql.split_whitespace()
+                .find(|word| word.starts_with("advice_rule_"))
+                .expect("a query names the view of a rule")
+        }
+
         type Shown = BTreeMap<String, Vec<(String, String)>>;
 
         impl Model {
@@ -673,8 +694,18 @@ mod tests {
                     } => {
                         self.candidates.insert((slug, anchor, lesson), score);
                     }
+                    Change::Leave {
+                        slug,
+                        anchor,
+                        lesson,
+                    } => {
+                        self.candidates.remove(&(slug, anchor, lesson));
+                    }
                     Change::Dismiss { anchor, lesson } => {
                         self.dismissed.insert((anchor, lesson));
+                    }
+                    Change::Restore { anchor, lesson } => {
+                        self.dismissed.remove(&(anchor, lesson));
                     }
                     Change::Retext { lesson, text } => {
                         self.texts.insert(lesson, text);
@@ -723,10 +754,10 @@ mod tests {
             }
 
             fn call_of(&self, sql: &str) -> Call {
-                let slugs = 0..SLUGS;
-                if slugs.clone().any(|s| sql == advice_read_all_sql(&view(s))) {
+                let view = view_of(sql);
+                if sql == advice_read_all_sql(view) {
                     Call::AdviceRead
-                } else if slugs.clone().any(|s| sql == advice_watch_sql(&view(s))) {
+                } else if sql == advice_watch_sql(view) {
                     Call::DataWatch
                 } else {
                     panic!("the weaver sent an unknown query: {sql}")
@@ -747,7 +778,7 @@ mod tests {
                 let Given::Ready(rule) = self.given else {
                     anyhow::bail!("no such table")
                 };
-                if !sql.contains(&view(rule.slug)) {
+                if view_of(sql) != view(rule.slug) {
                     anyhow::bail!("no such table")
                 }
                 let mut found = self.candidates_of(rule.slug);
@@ -789,28 +820,34 @@ mod tests {
             model: Model,
             /// `None` after the end of the reconciler.
             rule: Option<watch::Sender<AdviceRuleState>>,
+            given: watch::Receiver<AdviceRuleState>,
             due: Vec<(When, Change)>,
-            fault: Option<Fault>,
+            faults: Vec<Fault>,
             watches: Vec<Watch>,
             /// Watches on a view that is gone: open, and silent for ever.
             silent: Vec<Watch>,
             calls: Vec<Call>,
-            /// A call has not answered yet.
-            answering: bool,
+            /// The weaver goes on without a further change.
+            busy: bool,
             /// The calls that a drawn change came before.
             changed_before: BTreeSet<(Call, usize)>,
             versions: usize,
             data_batches: usize,
-            /// What may stay on the screen while no state replaces it.
+            /// What may be on the screen: the answer of the last read, or
+            /// nothing since a state without a view.
             kept: Vec<Shown>,
+            /// The advice at the last answer to a read of this version; `None`
+            /// when a batch came after it.
+            read_at: Option<Shown>,
+            /// No watch carries a change of this version to the weaver.
+            unwatched: bool,
             stopped: bool,
             closed: bool,
             /// The messages of the calls the engine refused.
             refused: Vec<String>,
-            fault_hit: bool,
-            changed_since_fault: bool,
-            version_since_fault: bool,
-            stream_ended: bool,
+            ended_watches: usize,
+            /// The ended watches whose version is over.
+            ended_before: usize,
             runaway: bool,
         }
 
@@ -845,32 +882,42 @@ mod tests {
 
         impl Store {
             fn new(case: &Case) -> Self {
-                let mut model = Model::default();
-                for change in &case.start {
-                    model.apply(change);
-                }
-                Self {
-                    rule: Some(watch::channel(model.given.state()).0),
-                    model,
+                let (rule, given) = watch::channel(Given::default().state());
+                let mut store = Self {
+                    rule: Some(rule),
+                    given,
+                    model: Model::default(),
                     due: case.changes.clone(),
-                    fault: case.fault,
+                    faults: case.faults.clone(),
                     watches: Vec::new(),
                     silent: Vec::new(),
                     calls: Vec::new(),
-                    answering: false,
+                    busy: false,
                     changed_before: BTreeSet::new(),
                     versions: 0,
                     data_batches: 0,
                     kept: vec![Shown::new()],
+                    read_at: None,
+                    unwatched: false,
                     stopped: false,
                     closed: false,
                     refused: Vec::new(),
-                    fault_hit: false,
-                    changed_since_fault: false,
-                    version_since_fault: false,
-                    stream_ended: false,
+                    ended_watches: 0,
+                    ended_before: 0,
                     runaway: false,
+                };
+                for change in &case.start {
+                    store.change(change);
                 }
+                store.versions = 0;
+                store
+            }
+
+            fn end_version(&mut self) {
+                self.silent.append(&mut self.watches);
+                self.ended_before = self.ended_watches;
+                self.read_at = None;
+                self.unwatched = false;
             }
 
             fn change(&mut self, change: &Change) {
@@ -878,9 +925,8 @@ mod tests {
                     Change::Give(_) | Change::Stop | Change::Close if self.rule.is_none() => {}
                     Change::Give(given) => {
                         self.model.apply(change);
-                        self.silent.append(&mut self.watches);
+                        self.end_version();
                         self.versions += 1;
-                        self.version_since_fault |= self.fault_hit;
                         if matches!(given, Given::NoRule | Given::Failed) {
                             self.kept.push(Shown::new());
                         }
@@ -890,10 +936,12 @@ mod tests {
                     Change::Stop => {
                         let rule = self.rule.take().expect("the reconciler lives");
                         rule.send_replace(AdviceRuleState::Stopped);
+                        self.end_version();
                         self.stopped = true;
                     }
                     Change::Close => {
                         self.rule = None;
+                        self.end_version();
                         self.closed = true;
                     }
                     _ => self.change_rows(change),
@@ -903,9 +951,7 @@ mod tests {
             /// Applies the change and sends one batch to each open watch whose
             /// rows it changed.
             fn change_rows(&mut self, change: &Change) {
-                let before = self.model.clone();
                 self.model.apply(change);
-                self.changed_since_fault |= self.fault_hit && self.model != before;
                 self.watches.retain(|w| !w.tx.is_closed());
                 for watch in &mut self.watches {
                     let now = self.model.rows(&watch.sql).expect("the view stands");
@@ -915,6 +961,7 @@ mod tests {
                     watch.seen = now;
                     watch.tx.try_send(batch()).expect("the watch has room");
                     self.data_batches += 1;
+                    self.read_at = None;
                 }
             }
 
@@ -929,24 +976,38 @@ mod tests {
                 anyhow::anyhow!(message)
             }
 
-            /// Applies the changes due before this call; answers with the fault
-            /// drawn for it.
-            fn arrive(&mut self, call: Call) -> Option<FaultKind> {
+            /// Applies the changes due at this place of a call.
+            fn apply_due(&mut self, at: impl Fn(&When) -> bool) -> bool {
+                let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.due)
+                    .into_iter()
+                    .partition(|(when, _)| at(when));
+                self.due = later;
+                for (_, change) in &now {
+                    self.change(change);
+                }
+                !now.is_empty()
+            }
+
+            fn arrive(&mut self, call: Call) -> usize {
                 self.calls.push(call);
                 self.runaway |= self.calls.len() > self.call_limit();
                 let nth = self.calls.iter().filter(|c| **c == call).count();
-                let (now, later) = std::mem::take(&mut self.due).into_iter().partition(
-                    |(when, _)| matches!(when, When::Before(c, n) if (*c, *n) == (call, nth)),
-                );
-                self.due = later;
-                let now: Vec<(When, Change)> = now;
-                for (_, change) in &now {
-                    self.change(change);
+                if self
+                    .apply_due(|when| matches!(when, When::Before(c, n) if (*c, *n) == (call, nth)))
+                {
                     self.changed_before.insert((call, nth));
                 }
-                self.fault
-                    .filter(|f| (f.call, f.nth) == (call, nth))
-                    .map(|f| f.kind)
+                nth
+            }
+
+            fn answered(&mut self, call: Call, nth: usize) {
+                self.busy |= self
+                    .apply_due(|when| matches!(when, When::After(c, n) if (*c, *n) == (call, nth)));
+            }
+
+            fn fault_of(&self, call: Call, nth: usize) -> Option<FaultKind> {
+                let mut faults = self.faults.iter();
+                Some(faults.find(|f| (f.call, f.nth) == (call, nth))?.kind)
             }
         }
 
@@ -955,11 +1016,12 @@ mod tests {
         impl StoreEngine {
             /// A call that the engine answers later, so that the weaver can go
             /// away from it. A weaver past its call limit gets no answer.
-            async fn arrive(&self, call: Call) -> Option<FaultKind> {
-                let fault = {
+            async fn arrive(&self, sql: &str) -> (Call, usize) {
+                let (call, nth) = {
                     let mut store = self.0.lock().unwrap();
-                    store.answering = true;
-                    store.arrive(call)
+                    store.busy = true;
+                    let call = store.model.call_of(sql);
+                    (call, store.arrive(call))
                 };
                 let mut asked = false;
                 std::future::poll_fn(|_| {
@@ -969,8 +1031,7 @@ mod tests {
                     Poll::Pending
                 })
                 .await;
-                self.0.lock().unwrap().fault_hit |= fault.is_some();
-                fault
+                (call, nth)
             }
         }
 
@@ -978,7 +1039,7 @@ mod tests {
         impl holon_api::QueryEngine for StoreEngine {
             fn advice_rule(&self) -> watch::Receiver<AdviceRuleState> {
                 let store = self.0.lock().unwrap();
-                store.rule.as_ref().expect("the weaver starts").subscribe()
+                store.given.clone()
             }
 
             async fn execute_query(
@@ -988,9 +1049,9 @@ mod tests {
                 _: HashMap<String, Value>,
                 _: Option<holon_api::QueryContext>,
             ) -> Result<Vec<DataRow>> {
-                let call = self.0.lock().unwrap().model.call_of(sql);
-                let fault = self.arrive(call).await;
+                let (call, nth) = self.arrive(sql).await;
                 let mut store = self.0.lock().unwrap();
+                let fault = store.fault_of(call, nth);
                 let answer = match fault {
                     Some(_) => Err(store.refuse("drawn")),
                     None => store
@@ -1002,6 +1063,8 @@ mod tests {
                     Ok(_) => store.model.advice(),
                     Err(_) => Shown::new(),
                 }];
+                store.read_at = Some(store.model.advice());
+                store.answered(call, nth);
                 answer
             }
 
@@ -1013,30 +1076,38 @@ mod tests {
                 _: Option<holon_api::QueryContext>,
                 _: RenderRequirements,
             ) -> Result<EnrichedChangeStream> {
-                let call = self.0.lock().unwrap().model.call_of(sql);
-                let fault = self.arrive(call).await;
+                let (call, nth) = self.arrive(sql).await;
                 let mut store = self.0.lock().unwrap();
-                if fault == Some(FaultKind::Refuse) {
-                    return Err(store.refuse("drawn"));
-                }
-                let seen = store
-                    .model
-                    .rows(sql)
-                    .map_err(|e| store.refuse(&e.to_string()))?;
+                let fault = store.fault_of(call, nth);
+                let rows = match fault {
+                    Some(FaultKind::Refuse) => Err(store.refuse("drawn")),
+                    _ => store
+                        .model
+                        .rows(sql)
+                        .map_err(|e| store.refuse(&e.to_string())),
+                };
                 let (tx, rx) = mpsc::channel(64);
                 if fault != Some(FaultKind::EndEmpty) {
                     tx.try_send(batch()).expect("a new watch has room");
                 }
-                if fault.is_some() {
-                    store.stream_ended = true;
-                } else {
-                    store.watches.push(Watch {
-                        sql: sql.to_string(),
-                        seen,
-                        tx,
-                    });
+                let answer = rows.map(|_| tokio_stream::wrappers::ReceiverStream::new(rx));
+                match (&answer, fault) {
+                    (Err(_), _) => store.unwatched = true,
+                    (Ok(_), Some(_)) => {
+                        store.unwatched = true;
+                        store.ended_watches += 1;
+                    }
+                    (Ok(_), None) => {
+                        let seen = store.model.rows(sql).expect("it was there just now");
+                        store.watches.push(Watch {
+                            sql: sql.to_string(),
+                            seen,
+                            tx,
+                        });
+                    }
                 }
-                Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+                store.answered(call, nth);
+                answer
             }
 
             async fn lookup_block_path(&self, _: &EntityUri) -> Result<String> {
@@ -1125,22 +1196,16 @@ mod tests {
         /// What a waiting weaver may show, and why.
         fn judge_advice(store: &Store, shown: &Shown) -> Result<(), String> {
             let advice = store.model.advice();
-            let fault = store
-                .fault
-                .filter(|_| store.fault_hit && !store.version_since_fault);
+            let up_to_date = store
+                .read_at
+                .as_ref()
+                .is_some_and(|read| store.unwatched || *read == advice);
             let demanded: Vec<Shown> = if store.closed {
                 vec![Shown::new()]
-            } else if store.stopped || store.model.given == Given::Building {
+            } else if store.stopped || store.model.given == Given::Building || up_to_date {
                 store.kept.clone()
             } else {
-                match fault.map(|f| f.call) {
-                    None => vec![advice],
-                    // No watch carries a later change to the weaver.
-                    Some(Call::DataWatch) if store.changed_since_fault => return Ok(()),
-                    Some(Call::DataWatch) => vec![advice],
-                    Some(Call::AdviceRead) if store.data_batches == 0 => vec![Shown::new()],
-                    Some(Call::AdviceRead) => vec![advice, Shown::new()],
-                }
+                vec![advice]
             };
             if demanded.contains(shown) {
                 return Ok(());
@@ -1159,9 +1224,8 @@ mod tests {
                 .count();
             // A new version or an end of the reconciler can come before the
             // weaver sees the end of the watch.
-            let replaced = store.version_since_fault || store.rule.is_none();
-            let ended_is_right = ended == usize::from(store.stream_ended)
-                || (ended == 0 && store.stream_ended && replaced);
+            let ended_is_right =
+                (store.ended_watches - store.ended_before..=store.ended_watches).contains(&ended);
             let each_refusal_once = store
                 .refused
                 .iter()
@@ -1175,8 +1239,8 @@ mod tests {
                 return Ok(());
             }
             Err(format!(
-                "LOG: refused {:?}, watch ended {}, closed {}, lines {lines:?}",
-                store.refused, store.stream_ended, store.closed
+                "LOG: refused {:?}, watches ended {}, closed {}, lines {lines:?}",
+                store.refused, store.ended_watches, store.closed
             ))
         }
 
@@ -1195,7 +1259,7 @@ mod tests {
                     loop {
                         ended = ended || weaver.as_mut().poll(&mut context) == Poll::Ready(());
                         let mut store = engine.0.lock().unwrap();
-                        if std::mem::take(&mut store.answering) && !store.runaway {
+                        if std::mem::take(&mut store.busy) && !store.runaway {
                             continue;
                         }
                         if store.runaway {
@@ -1209,8 +1273,13 @@ mod tests {
                         if store.due.is_empty() {
                             return;
                         }
-                        let (_, change) = store.due.remove(0);
-                        store.change(&change);
+                        loop {
+                            let (_, change) = store.due.remove(0);
+                            store.change(&change);
+                            if !matches!(store.due.first(), Some((When::AtOnce, _))) {
+                                break;
+                            }
+                        }
                     }
                 },
             );
@@ -1222,62 +1291,82 @@ mod tests {
             Err(wrong.join("\n  "))
         }
 
-        const SLUGS: u8 = 2;
+        /// Any value, most often one of the first `often`, so that changes
+        /// meet.
+        fn mostly(often: u8) -> impl Strategy<Value = u8> + Clone {
+            prop_oneof![9 => 0..often, 1 => any::<u8>()]
+        }
+
+        /// The parser of a rule refuses another `k`.
+        fn k() -> impl Strategy<Value = u8> {
+            prop_oneof![3 => 1..=3u8, 1 => 1..=10u8]
+        }
 
         fn change() -> impl Strategy<Value = Change> {
-            let rule = (0..SLUGS, 1..=3u8).prop_map(|(slug, k)| Rule { slug, k });
+            let (slug, anchor, lesson) = (mostly(2), mostly(2), mostly(4));
+            let rule = (slug.clone(), k()).prop_map(|(slug, k)| Rule { slug, k });
+            let place = (anchor.clone(), lesson.clone());
+            let candidate = (slug, anchor, lesson.clone());
             prop_oneof![
-                3 => prop_oneof![
+                9 => prop_oneof![
                     4 => rule.prop_map(Given::Ready),
                     2 => Just(Given::Building),
                     1 => Just(Given::NoRule),
                     1 => Just(Given::Failed),
                 ]
                 .prop_map(Change::Give),
-                4 => (0..SLUGS, 0..2u8, 0..4u8, 0..4u8).prop_map(|(slug, anchor, lesson, score)| {
-                    Change::Score { slug, anchor, lesson, score }
-                }),
-                2 => (0..2u8, 0..4u8).prop_map(|(anchor, lesson)| Change::Dismiss { anchor, lesson }),
-                1 => (0..4u8, 0..3u8).prop_map(|(lesson, text)| Change::Retext { lesson, text }),
-                1 => (0..4u8, 0..3u8).prop_map(|(lesson, at)| Change::Touch { lesson, at }),
+                12 => (candidate.clone(), mostly(4)).prop_map(
+                    |((slug, anchor, lesson), score)| Change::Score { slug, anchor, lesson, score }
+                ),
+                2 => candidate
+                    .prop_map(|(slug, anchor, lesson)| Change::Leave { slug, anchor, lesson }),
+                5 => place
+                    .clone()
+                    .prop_map(|(anchor, lesson)| Change::Dismiss { anchor, lesson }),
+                2 => place.prop_map(|(anchor, lesson)| Change::Restore { anchor, lesson }),
+                3 => (lesson.clone(), mostly(3))
+                    .prop_map(|(lesson, text)| Change::Retext { lesson, text }),
+                3 => (lesson, mostly(3)).prop_map(|(lesson, at)| Change::Touch { lesson, at }),
+                1 => Just(Change::Stop),
+                1 => Just(Change::Close),
             ]
         }
 
-        fn call() -> impl Strategy<Value = Call> {
-            prop_oneof![Just(Call::DataWatch), Just(Call::AdviceRead)]
+        /// The n-th call of a kind. No drawn case makes more than fifty.
+        fn place() -> impl Strategy<Value = (Call, usize)> {
+            let call = prop_oneof![Just(Call::DataWatch), Just(Call::AdviceRead)];
+            (call, prop_oneof![3 => 1..=3usize, 1 => 1..=50usize])
         }
 
         fn case() -> impl Strategy<Value = Case> {
+            use proptest::collection::vec;
             let when = prop_oneof![
-                2 => (call(), 1..=3usize).prop_map(|(call, nth)| When::Before(call, nth)),
+                3 => place().prop_map(|(call, nth)| When::Before(call, nth)),
+                1 => place().prop_map(|(call, nth)| When::After(call, nth)),
                 1 => Just(When::Waiting),
+                1 => Just(When::AtOnce),
             ];
             let kind = prop_oneof![
                 Just(FaultKind::Refuse),
                 Just(FaultKind::EndEmpty),
                 Just(FaultKind::EndAfterSnapshot),
             ];
-            let fault =
-                (call(), 1..=3usize, kind).prop_map(|(call, nth, kind)| Fault { call, nth, kind });
+            let fault = (place(), kind).prop_map(|((call, nth), kind)| Fault { call, nth, kind });
+            let changes = vec((when, change()), 0..50);
             (
-                proptest::collection::vec(change(), 0..12),
-                proptest::collection::vec(
-                    (
-                        when,
-                        prop_oneof![
-                            12 => change(),
-                            1 => Just(Change::Stop),
-                            1 => Just(Change::Close),
-                        ],
-                    ),
-                    0..6,
+                prop_oneof![3 => vec(change(), 0..12), 1 => vec(change(), 0..100)],
+                (changes, prop_oneof![3 => 0..6usize, 1 => 0..50usize]).prop_map(
+                    |(mut changes, most)| {
+                        changes.truncate(most);
+                        changes
+                    },
                 ),
-                proptest::option::of(fault),
+                vec(fault, 0..4),
             )
-                .prop_map(|(start, changes, fault)| Case {
+                .prop_map(|(start, changes, faults)| Case {
                     start,
                     changes,
-                    fault,
+                    faults,
                 })
         }
 
@@ -1297,11 +1386,20 @@ mod tests {
                 anchor: 0,
                 lesson: 0,
             };
-            let fault = |call, nth, kind| Some(Fault { call, nth, kind });
-            let case = |start, changes, fault| Case {
+            let restore = Restore {
+                anchor: 0,
+                lesson: 0,
+            };
+            let leave = Leave {
+                slug: 0,
+                anchor: 0,
+                lesson: 0,
+            };
+            let fault = |call, nth, kind| vec![Fault { call, nth, kind }];
+            let case = |start, changes, faults| Case {
                 start,
                 changes,
-                fault,
+                faults,
             };
             vec![
                 (
@@ -1309,7 +1407,7 @@ mod tests {
                     case(
                         with_rule(),
                         vec![(Before(Call::DataWatch, 1), dismiss.clone())],
-                        None,
+                        vec![],
                     ),
                 ),
                 (
@@ -1321,7 +1419,7 @@ mod tests {
                             (Waiting, dismiss.clone()),
                             (Waiting, rule(2)),
                         ],
-                        None,
+                        vec![],
                     ),
                 ),
                 (
@@ -1333,39 +1431,55 @@ mod tests {
                             (Before(Call::DataWatch, 2), rule(2)),
                             (Waiting, dismiss.clone()),
                         ],
-                        None,
+                        vec![],
                     ),
                 ),
                 (
                     "the build fails",
-                    case(with_rule(), vec![(Waiting, Give(Given::Failed))], None),
+                    case(with_rule(), vec![(Waiting, Give(Given::Failed))], vec![]),
                 ),
                 (
                     "the reconciler is gone while the view is built",
                     case(
                         with_rule(),
                         vec![(Waiting, Give(Given::Building)), (Waiting, Close)],
-                        None,
+                        vec![],
                     ),
                 ),
                 (
+                    "a dismissal is taken back",
+                    case(
+                        with_rule(),
+                        vec![(Waiting, dismiss.clone()), (Waiting, restore)],
+                        vec![],
+                    ),
+                ),
+                (
+                    "a lesson leaves the view",
+                    case(with_rule(), vec![(Waiting, leave)], vec![]),
+                ),
+                (
+                    "the reconciler is gone before the weaver starts",
+                    case([with_rule(), vec![Close]].concat(), vec![], vec![]),
+                ),
+                (
                     "the session stops",
-                    case(with_rule(), vec![(Waiting, Stop)], None),
+                    case(with_rule(), vec![(Waiting, Stop)], vec![]),
                 ),
                 (
                     "the first rule comes while the weaver waits",
-                    case(lessons(), vec![(Waiting, rule(2))], None),
+                    case(lessons(), vec![(Waiting, rule(2))], vec![]),
                 ),
                 (
                     "the score of a lesson changes while the weaver waits",
-                    case(with_rule(), vec![(Waiting, lesson(2, 4))], None),
+                    case(with_rule(), vec![(Waiting, lesson(2, 4))], vec![]),
                 ),
                 (
                     "only updated_at of a lesson changes while the weaver waits",
                     case(
                         vec![rule(1), lesson(0, 1), lesson(1, 1)],
                         vec![(Waiting, Touch { lesson: 1, at: 1 })],
-                        None,
+                        vec![],
                     ),
                 ),
                 (
