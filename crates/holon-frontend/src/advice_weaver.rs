@@ -15,8 +15,8 @@
 //! whole sidecar. It is driven two ways, both writing the SAME sidecar:
 //! - deterministically from the composed test/keystone settle
 //!   (`ReactiveEngine::refresh_advice_sidecar`, fail-loud convergence), and
-//! - reactively in a live session by [`spawn_session_weaver`], which watches
-//!   the rule set + suppression table and recomputes on each change.
+//! - reactively in a live session by [`spawn_session_weaver`], which follows
+//!   the active rule and recomputes on each change of its view.
 //!
 //! ## Read = one-shot (Rust top-K); trigger = watch the canonical read matview
 //!
@@ -26,11 +26,11 @@
 //! [`holon_api::QueryEngine::execute_query`] for the actual data (ordering +
 //! top-K are read-time / Rust-side, not maintained by IVM).
 //!
-//! To know WHEN to recompute, [`spawn_session_weaver`] watches (via
-//! `watch_query`) two things: the rule set (`GET_ADVICE_RULES_SQL`) and the
-//! active rule's canonical read as an entity-shaped matview
-//! ([`advice_watch_sql`], `lesson_id AS id`). The latter transitively depends
-//! on both the rule matview AND `advice_suppressed`; Turso IVM DOES
+//! To know WHEN to recompute, [`spawn_session_weaver`] follows two things: the
+//! state of the active rule ([`holon_api::QueryEngine::advice_rule`]) and,
+//! while its view is ready, the rule's canonical read as an entity-shaped
+//! matview ([`advice_watch_sql`], `lesson_id AS id`). The latter transitively
+//! depends on both the rule matview AND `advice_suppressed`; Turso IVM DOES
 //! incrementally maintain the suppression anti-join in that non-aggregating
 //! outer view (proven by holon-advice
 //! `probe_outer_antijoin_is_incrementally_maintained`), so ONE watch fires on
@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use anyhow::Context;
+use holon_api::AdviceRuleState;
 use holon_api::EntityUri;
 use holon_api::Occurrence;
 use holon_api::OccurrenceId;
@@ -196,43 +196,37 @@ pub fn advice_row_occurrence(row: &DataRow) -> Occurrence {
     }
 }
 
-/// The active rule's read parameters (the only slice of the rule the weaver
-/// read needs). Discovered by parsing the rule blocks; v1 narrows to ≤1 active
-/// rule (matches the keystone).
-struct ActiveRule {
-    view: String,
-    k: u8,
+/// ONE recompute pass for the active rule as it stands now.
+pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
+    let rule = query_engine.advice_rule().borrow().clone();
+    show_advice(query_engine, &rule, sidecar).await;
 }
 
-/// ONE recompute pass: discover the active rule, run the canonical all-anchor
-/// read ONCE, group by anchor, apply the per-anchor top-K, and replace the
-/// whole sidecar. No active rule → clear the sidecar (teardown: rule deleted /
-/// inactive / unparseable). Read failure → clear + disclose (the reconciler may
-/// not have created `advice_rule_{slug}` yet — a real boot race).
-pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
-    let rule = match discover_active_rule(query_engine).await {
-        Ok(Some(rule)) => rule,
-        Ok(None) => {
-            sidecar.lock().unwrap().clear();
-            return;
-        }
-        Err(e) => {
-            tracing::warn!("advice sidecar: {e:#}; clearing");
+/// Runs the canonical all-anchor read ONCE, groups by anchor, applies the
+/// per-anchor top-K, and replaces the whole sidecar. The advice stays while
+/// the view is built and when the session ends; without a view it is cleared.
+async fn show_advice(
+    query_engine: &dyn holon_api::QueryEngine,
+    rule: &AdviceRuleState,
+    sidecar: &AdviceSidecar,
+) {
+    let (view, k) = match rule {
+        AdviceRuleState::Ready { view, k } => (view, usize::from(*k)),
+        AdviceRuleState::Building | AdviceRuleState::Stopped => return,
+        AdviceRuleState::NoRule | AdviceRuleState::Failed(_) => {
             sidecar.lock().unwrap().clear();
             return;
         }
     };
 
-    let sql = advice_read_all_sql(&rule.view);
+    let sql = advice_read_all_sql(view);
     let rows = match query_engine
         .execute_query(&sql, QueryLanguage::HolonSql, HashMap::new(), None)
         .await
     {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::warn!(
-                "advice sidecar: canonical read failed ({e:#}); clearing (rule matview not ready?)"
-            );
+            tracing::warn!("advice sidecar: canonical read failed ({e:#}); clearing");
             sidecar.lock().unwrap().clear();
             return;
         }
@@ -252,7 +246,6 @@ pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sideca
     // Tracked in docs/Testing/BugFunnel.md (deferred-perf).
     let mut per_anchor: Vec<(EntityUri, Vec<EntityUri>)> = Vec::new();
     let mut content_map: HashMap<EntityUri, Arc<DataRow>> = HashMap::new();
-    let k = rule.k as usize;
     for r in &rows {
         let (Some(anchor), Some(lesson)) = (
             r.get("anchor_id")
@@ -303,69 +296,11 @@ pub async fn recompute_sidecar(query_engine: &dyn holon_api::QueryEngine, sideca
     *sidecar.lock().unwrap() = map;
 }
 
-/// Discover the single active advice rule (v1 narrows to ≤1). Reads the rule
-/// blocks via the plain `GET_ADVICE_RULES_SQL` (a one-shot; safe SELECT over
-/// the block matview), parses each with the typed boundary parser, and keeps
-/// the only `Ok` + `active` rule.
-async fn discover_active_rule(
-    query_engine: &dyn holon_api::QueryEngine,
-) -> anyhow::Result<Option<ActiveRule>> {
-    let rows = query_engine
-        .execute_query(
-            holon_advice::GET_ADVICE_RULES_SQL,
-            QueryLanguage::HolonSql,
-            HashMap::new(),
-            None,
-        )
-        .await
-        .context("rule discovery read failed")?;
-
-    let mut active: Vec<ActiveRule> = rows
-        .iter()
-        .filter_map(|r| {
-            // ALLOW(raw_row_id_column): label — `DiscoveredRule.block_id` is a
-            // String field for diagnostics; nothing converts it
-            let block_id = r.get("id").and_then(|v| v.as_string())?;
-            let content = r.get("content").and_then(|v| v.as_string())?;
-            let discovered = holon_advice::parse_discovered_rule(block_id, content);
-            match discovered.result {
-                Ok(rule) if rule.active => Some(ActiveRule {
-                    view: rule.name.matview_name(),
-                    k: rule.k.get(),
-                }),
-                Ok(_) => None,
-                Err(e) => {
-                    // Rule blocks render their own status (ADR 0022); here we
-                    // just skip an unparseable/inactive rule, disclosed.
-                    tracing::debug!("advice weaver: skipping unparseable rule {block_id}: {e}");
-                    None
-                }
-            }
-        })
-        .collect();
-
-    debug_assert!(
-        active.len() <= 1,
-        "advice v1 expects at most one active rule, found {}",
-        active.len()
-    );
-    Ok(active.pop())
-}
-
 /// Spawn the session-level reactive weaver: a [`recompute_sidecar`] at the
 /// start, then one on every advice-relevant change. Runs for as long as the
 /// session lives; holds only the query engine + the shared sidecar (no engine
 /// back-reference), so it is spawned lazily from `advice_children` without a
 /// self-referential Arc.
-///
-/// Two `watch_query` streams, re-established per active-rule generation:
-/// - the rule SET (`GET_ADVICE_RULES_SQL`) — a change may swap which matview is
-///   active, so it breaks the inner loop to re-establish;
-/// - the active rule's canonical read ([`advice_watch_sql`]) — fires on
-///   suppression + scoring/lesson changes, so each batch just recomputes.
-///
-/// Both streams are entity-shaped (rows carry `id`), so enrichment never sees
-/// an id-less junction row.
 pub fn spawn_session_weaver(
     runtime: &tokio::runtime::Handle,
     query_engine: Arc<dyn holon_api::QueryEngine>,
@@ -374,15 +309,45 @@ pub fn spawn_session_weaver(
     runtime.spawn(async move { run_session_weaver(query_engine.as_ref(), &sidecar).await });
 }
 
-/// Each generation skips the first batch of both watches: it is the snapshot
-/// at the open of the watch, and the compute reads after it. An ended stream
-/// answers `None` again, so the wait below reports it.
+/// Follows each version of the rule until the next one; a new version ends all
+/// work for the old one, also a watch that is still being opened.
 async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: &AdviceSidecar) {
-    use futures::StreamExt;
+    let mut rule = query_engine.advice_rule();
     loop {
-        let mut rules_stream = match query_engine
+        let state = rule.borrow_and_update().clone();
+        if state == AdviceRuleState::Stopped {
+            return;
+        }
+        tokio::select! {
+            biased;
+            changed = rule.changed() => if changed.is_err() {
+                tracing::error!(
+                    "advice weaver: no reconciler gives the advice rule; advice is cleared and \
+                     does not update until the next start"
+                );
+                sidecar.lock().unwrap().clear();
+                return;
+            },
+            () = follow_rule(query_engine, &state, sidecar) => unreachable!("it waits for ever"),
+        }
+    }
+}
+
+/// Shows the advice of one version of the rule and updates it; never returns.
+/// The first batch of the watch is the snapshot at its open, and the compute
+/// reads after it. An ended stream answers `None` again, so the loop reports
+/// it.
+async fn follow_rule(
+    query_engine: &dyn holon_api::QueryEngine,
+    rule: &AdviceRuleState,
+    sidecar: &AdviceSidecar,
+) {
+    use futures::StreamExt;
+    let mut data_stream = None;
+    if let AdviceRuleState::Ready { view, .. } = rule {
+        match query_engine
             .watch_query(
-                holon_advice::GET_ADVICE_RULES_SQL,
+                &advice_watch_sql(view),
                 QueryLanguage::HolonSql,
                 HashMap::new(),
                 None,
@@ -390,84 +355,27 @@ async fn run_session_weaver(query_engine: &dyn holon_api::QueryEngine, sidecar: 
             )
             .await
         {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(
-                    "advice weaver: rule-set watch not established ({e:#}); advice does not \
-                     update until the next start"
-                );
-                recompute_sidecar(query_engine, sidecar).await;
-                return;
+            Ok(mut stream) => {
+                stream.next().await;
+                data_stream = Some(stream);
             }
-        };
-        rules_stream.next().await;
-
-        let mut data_stream = match discover_active_rule(query_engine).await {
-            Ok(Some(rule)) => match query_engine
-                .watch_query(
-                    &advice_watch_sql(&rule.view),
-                    QueryLanguage::HolonSql,
-                    HashMap::new(),
-                    None,
-                    RenderRequirements::none(),
-                )
-                .await
-            {
-                Ok(mut s) => {
-                    s.next().await;
-                    Some(s)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "advice weaver: data watch not established ({e:#}); advice will not \
-                         react to suppression/scoring until the rule set changes"
-                    );
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    "advice weaver: {e:#}; advice will not react to suppression/scoring until \
-                     the rule set changes"
-                );
-                None
-            }
-        };
-
-        recompute_sidecar(query_engine, sidecar).await;
-
-        loop {
-            let data_next = async {
-                match data_stream.as_mut() {
-                    Some(s) => s.next().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                batch = rules_stream.next() => match batch {
-                    Some(_) => break, // rule set changed → re-establish
-                    None => {
-                        tracing::warn!(
-                            "advice weaver: rule-set watch ended; advice does not update until \
-                             the next start"
-                        );
-                        return;
-                    }
-                },
-                batch = data_next => match batch {
-                    Some(_) => recompute_sidecar(query_engine, sidecar).await,
-                    None => {
-                        tracing::warn!(
-                            "advice weaver: data watch ended; advice will not react to \
-                             suppression/scoring until the rule set changes"
-                        );
-                        data_stream = None;
-                    }
-                },
-            }
+            Err(e) => tracing::warn!(
+                "advice weaver: data watch not established ({e:#}); advice will not react to \
+                 suppression/scoring until the rule changes"
+            ),
         }
     }
+    show_advice(query_engine, rule, sidecar).await;
+    if let Some(mut stream) = data_stream {
+        while stream.next().await.is_some() {
+            show_advice(query_engine, rule, sidecar).await;
+        }
+        tracing::warn!(
+            "advice weaver: data watch ended; advice will not react to suppression/scoring until \
+             the rule changes"
+        );
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]
@@ -614,6 +522,7 @@ mod tests {
         use proptest::test_runner::TestCaseError;
         use proptest::test_runner::TestRunner;
         use tokio::sync::mpsc;
+        use tokio::sync::watch;
         use tracing::Level;
         use tracing_subscriber::prelude::*;
 
@@ -625,9 +534,23 @@ mod tests {
             k: u8,
         }
 
+        /// A state that the reconciler gives.
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        enum Given {
+            #[default]
+            NoRule,
+            Building,
+            Ready(Rule),
+            Failed,
+        }
+
         #[derive(Clone, Debug)]
         enum Change {
-            SetRule(Option<Rule>),
+            Give(Given),
+            /// The session ends in order.
+            Stop,
+            /// The reconciler is gone without a stop.
+            Close,
             /// Adds a candidate to the view of rule `slug`, or changes its
             /// score.
             Score {
@@ -653,9 +576,7 @@ mod tests {
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         enum Call {
-            RuleWatch,
             DataWatch,
-            RuleRead,
             AdviceRead,
         }
 
@@ -697,7 +618,7 @@ mod tests {
 
         #[derive(Clone, Debug, Default, PartialEq)]
         struct Model {
-            rule: Option<Rule>,
+            given: Given,
             /// (rule slug, anchor, lesson) → score
             candidates: BTreeMap<(u8, u8, u8), u8>,
             dismissed: BTreeSet<(u8, u8)>,
@@ -742,7 +663,8 @@ mod tests {
         impl Model {
             fn apply(&mut self, change: &Change) {
                 match *change {
-                    Change::SetRule(rule) => self.rule = rule,
+                    Change::Give(given) => self.given = given,
+                    Change::Stop | Change::Close => {}
                     Change::Score {
                         slug,
                         anchor,
@@ -781,10 +703,10 @@ mod tests {
                     .collect()
             }
 
-            /// The advice a user must see.
+            /// The advice a user must see, unless the view is being built.
             fn advice(&self) -> Shown {
                 let mut shown = Shown::new();
-                let Some(rule) = self.rule else {
+                let Given::Ready(rule) = self.given else {
                     return shown;
                 };
                 let mut best = self.candidates_of(rule.slug);
@@ -802,9 +724,7 @@ mod tests {
 
             fn call_of(&self, sql: &str) -> Call {
                 let slugs = 0..SLUGS;
-                if sql == holon_advice::GET_ADVICE_RULES_SQL {
-                    Call::RuleRead
-                } else if slugs.clone().any(|s| sql == advice_read_all_sql(&view(s))) {
+                if slugs.clone().any(|s| sql == advice_read_all_sql(&view(s))) {
                     Call::AdviceRead
                 } else if slugs.clone().any(|s| sql == advice_watch_sql(&view(s))) {
                     Call::DataWatch
@@ -814,8 +734,8 @@ mod tests {
             }
 
             /// The rows of one query of the weaver, with the columns that the
-            /// query selects. The view of a rule is there exactly as long as
-            /// the rule.
+            /// query selects. The view of a rule is there exactly while the
+            /// rule is ready.
             fn rows(&self, sql: &str) -> Result<Vec<DataRow>> {
                 let row = |cells: Vec<(&str, String)>| -> DataRow {
                     cells
@@ -824,21 +744,12 @@ mod tests {
                         .collect()
                 };
                 let call = self.call_of(sql);
-                if call == Call::RuleRead {
-                    return Ok(self
-                        .rule
-                        .iter()
-                        .map(|r| {
-                            row(vec![
-                                ("id", uri("rule").to_string()),
-                                ("content", rule_yaml(*r)),
-                            ])
-                        })
-                        .collect());
-                }
-                let Some(rule) = self.rule.filter(|r| sql.contains(&view(r.slug))) else {
+                let Given::Ready(rule) = self.given else {
                     anyhow::bail!("no such table")
                 };
+                if !sql.contains(&view(rule.slug)) {
+                    anyhow::bail!("no such table")
+                }
                 let mut found = self.candidates_of(rule.slug);
                 // A watch is a set of rows: their order is no change.
                 match call {
@@ -866,18 +777,6 @@ mod tests {
             }
         }
 
-        fn rule_yaml(rule: Rule) -> String {
-            let yaml = format!(
-                "name: r{}\nactive: true\nanchor:\n  has_tag: task\ncandidates:\n  \
-                 tag_overlap_recency:\n    source:\n      has_tag: lesson\nk: {}\n",
-                rule.slug, rule.k
-            );
-            holon_advice::parse_discovered_rule("rule", &yaml)
-                .result
-                .expect("the rule of the store parses");
-            yaml
-        }
-
         struct Watch {
             sql: String,
             seen: Vec<DataRow>,
@@ -886,24 +785,47 @@ mod tests {
             >,
         }
 
-        #[derive(Default)]
         struct Store {
             model: Model,
+            /// `None` after the end of the reconciler.
+            rule: Option<watch::Sender<AdviceRuleState>>,
             due: Vec<(When, Change)>,
             fault: Option<Fault>,
             watches: Vec<Watch>,
+            /// Watches on a view that is gone: open, and silent for ever.
+            silent: Vec<Watch>,
             calls: Vec<Call>,
+            /// A call has not answered yet.
+            answering: bool,
             /// The calls that a drawn change came before.
             changed_before: BTreeSet<(Call, usize)>,
-            rule_batches: usize,
+            versions: usize,
             data_batches: usize,
+            /// What may stay on the screen while no state replaces it.
+            kept: Vec<Shown>,
+            stopped: bool,
+            closed: bool,
             /// The messages of the calls the engine refused.
             refused: Vec<String>,
             fault_hit: bool,
             changed_since_fault: bool,
-            rule_batch_since_fault: bool,
+            version_since_fault: bool,
             stream_ended: bool,
             runaway: bool,
+        }
+
+        impl Given {
+            fn state(self) -> AdviceRuleState {
+                match self {
+                    Given::NoRule => AdviceRuleState::NoRule,
+                    Given::Building => AdviceRuleState::Building,
+                    Given::Ready(rule) => AdviceRuleState::Ready {
+                        view: view(rule.slug),
+                        k: rule.k,
+                    },
+                    Given::Failed => AdviceRuleState::Failed("drawn".into()),
+                }
+            }
         }
 
         fn batch() -> holon_api::streaming::BatchWithMetadata<holon_api::streaming::EnrichedChange>
@@ -922,35 +844,83 @@ mod tests {
         }
 
         impl Store {
+            fn new(case: &Case) -> Self {
+                let mut model = Model::default();
+                for change in &case.start {
+                    model.apply(change);
+                }
+                Self {
+                    rule: Some(watch::channel(model.given.state()).0),
+                    model,
+                    due: case.changes.clone(),
+                    fault: case.fault,
+                    watches: Vec::new(),
+                    silent: Vec::new(),
+                    calls: Vec::new(),
+                    answering: false,
+                    changed_before: BTreeSet::new(),
+                    versions: 0,
+                    data_batches: 0,
+                    kept: vec![Shown::new()],
+                    stopped: false,
+                    closed: false,
+                    refused: Vec::new(),
+                    fault_hit: false,
+                    changed_since_fault: false,
+                    version_since_fault: false,
+                    stream_ended: false,
+                    runaway: false,
+                }
+            }
+
+            fn change(&mut self, change: &Change) {
+                match change {
+                    Change::Give(_) | Change::Stop | Change::Close if self.rule.is_none() => {}
+                    Change::Give(given) => {
+                        self.model.apply(change);
+                        self.silent.append(&mut self.watches);
+                        self.versions += 1;
+                        self.version_since_fault |= self.fault_hit;
+                        if matches!(given, Given::NoRule | Given::Failed) {
+                            self.kept.push(Shown::new());
+                        }
+                        let rule = self.rule.as_ref().expect("the reconciler lives");
+                        rule.send_replace(given.state());
+                    }
+                    Change::Stop => {
+                        let rule = self.rule.take().expect("the reconciler lives");
+                        rule.send_replace(AdviceRuleState::Stopped);
+                        self.stopped = true;
+                    }
+                    Change::Close => {
+                        self.rule = None;
+                        self.closed = true;
+                    }
+                    _ => self.change_rows(change),
+                }
+            }
+
             /// Applies the change and sends one batch to each open watch whose
             /// rows it changed.
-            fn change(&mut self, change: &Change) {
+            fn change_rows(&mut self, change: &Change) {
                 let before = self.model.clone();
                 self.model.apply(change);
                 self.changed_since_fault |= self.fault_hit && self.model != before;
                 self.watches.retain(|w| !w.tx.is_closed());
                 for watch in &mut self.watches {
-                    let Ok(now) = self.model.rows(&watch.sql) else {
-                        continue;
-                    };
+                    let now = self.model.rows(&watch.sql).expect("the view stands");
                     if now == watch.seen {
                         continue;
                     }
                     watch.seen = now;
                     watch.tx.try_send(batch()).expect("the watch has room");
-                    if watch.sql == holon_advice::GET_ADVICE_RULES_SQL {
-                        self.rule_batches += 1;
-                        self.rule_batch_since_fault |= self.fault_hit;
-                    } else {
-                        self.data_batches += 1;
-                    }
+                    self.data_batches += 1;
                 }
             }
 
-            /// One generation of the weaver needs five calls, one data batch
-            /// two.
+            /// One version of the rule needs two calls, one data batch one.
             fn call_limit(&self) -> usize {
-                5 * (1 + self.rule_batches) + 2 * self.data_batches
+                2 * (1 + self.versions) + self.data_batches
             }
 
             fn refuse(&mut self, why: &str) -> anyhow::Error {
@@ -974,26 +944,43 @@ mod tests {
                     self.change(change);
                     self.changed_before.insert((call, nth));
                 }
-                let fault = self.fault.filter(|f| (f.call, f.nth) == (call, nth))?;
-                self.fault_hit = true;
-                Some(fault.kind)
+                self.fault
+                    .filter(|f| (f.call, f.nth) == (call, nth))
+                    .map(|f| f.kind)
             }
         }
 
-        #[derive(Default)]
         struct StoreEngine(Mutex<Store>);
 
         impl StoreEngine {
-            /// A weaver past its call limit would never yield to the test.
-            async fn stop_a_runaway(&self) {
-                if self.0.lock().unwrap().runaway {
-                    std::future::pending::<()>().await
-                }
+            /// A call that the engine answers later, so that the weaver can go
+            /// away from it. A weaver past its call limit gets no answer.
+            async fn arrive(&self, call: Call) -> Option<FaultKind> {
+                let fault = {
+                    let mut store = self.0.lock().unwrap();
+                    store.answering = true;
+                    store.arrive(call)
+                };
+                let mut asked = false;
+                std::future::poll_fn(|_| {
+                    if std::mem::replace(&mut asked, true) && !self.0.lock().unwrap().runaway {
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending
+                })
+                .await;
+                self.0.lock().unwrap().fault_hit |= fault.is_some();
+                fault
             }
         }
 
         #[async_trait::async_trait]
         impl holon_api::QueryEngine for StoreEngine {
+            fn advice_rule(&self) -> watch::Receiver<AdviceRuleState> {
+                let store = self.0.lock().unwrap();
+                store.rule.as_ref().expect("the weaver starts").subscribe()
+            }
+
             async fn execute_query(
                 &self,
                 sql: &str,
@@ -1001,18 +988,20 @@ mod tests {
                 _: HashMap<String, Value>,
                 _: Option<holon_api::QueryContext>,
             ) -> Result<Vec<DataRow>> {
-                let answer = {
-                    let mut store = self.0.lock().unwrap();
-                    let call = store.model.call_of(sql);
-                    match store.arrive(call) {
-                        Some(_) => Err(store.refuse("drawn")),
-                        None => store
-                            .model
-                            .rows(sql)
-                            .map_err(|e| store.refuse(&e.to_string())),
-                    }
+                let call = self.0.lock().unwrap().model.call_of(sql);
+                let fault = self.arrive(call).await;
+                let mut store = self.0.lock().unwrap();
+                let answer = match fault {
+                    Some(_) => Err(store.refuse("drawn")),
+                    None => store
+                        .model
+                        .rows(sql)
+                        .map_err(|e| store.refuse(&e.to_string())),
                 };
-                self.stop_a_runaway().await;
+                store.kept = vec![match answer {
+                    Ok(_) => store.model.advice(),
+                    Err(_) => Shown::new(),
+                }];
                 answer
             }
 
@@ -1024,13 +1013,9 @@ mod tests {
                 _: Option<holon_api::QueryContext>,
                 _: RenderRequirements,
             ) -> Result<EnrichedChangeStream> {
-                self.stop_a_runaway().await;
+                let call = self.0.lock().unwrap().model.call_of(sql);
+                let fault = self.arrive(call).await;
                 let mut store = self.0.lock().unwrap();
-                let call = match store.model.call_of(sql) {
-                    Call::RuleRead => Call::RuleWatch,
-                    call => call,
-                };
-                let fault = store.arrive(call);
                 if fault == Some(FaultKind::Refuse) {
                     return Err(store.refuse("drawn"));
                 }
@@ -1140,22 +1125,22 @@ mod tests {
         /// What a waiting weaver may show, and why.
         fn judge_advice(store: &Store, shown: &Shown) -> Result<(), String> {
             let advice = store.model.advice();
-            let fault = store.fault.filter(|_| store.fault_hit);
-            let demanded: Vec<Shown> = match fault.map(|f| f.call) {
-                None => vec![advice],
-                Some(Call::DataWatch | Call::RuleRead | Call::AdviceRead)
-                    if store.rule_batch_since_fault =>
-                {
-                    vec![advice]
+            let fault = store
+                .fault
+                .filter(|_| store.fault_hit && !store.version_since_fault);
+            let demanded: Vec<Shown> = if store.closed {
+                vec![Shown::new()]
+            } else if store.stopped || store.model.given == Given::Building {
+                store.kept.clone()
+            } else {
+                match fault.map(|f| f.call) {
+                    None => vec![advice],
+                    // No watch carries a later change to the weaver.
+                    Some(Call::DataWatch) if store.changed_since_fault => return Ok(()),
+                    Some(Call::DataWatch) => vec![advice],
+                    Some(Call::AdviceRead) if store.data_batches == 0 => vec![Shown::new()],
+                    Some(Call::AdviceRead) => vec![advice, Shown::new()],
                 }
-                Some(Call::AdviceRead) if store.rule_batches + store.data_batches == 0 => {
-                    vec![Shown::new()]
-                }
-                Some(Call::AdviceRead) => vec![advice, Shown::new()],
-                // No watch carries a later change to the weaver.
-                Some(_) if store.changed_since_fault => return Ok(()),
-                Some(Call::RuleRead) => vec![advice, Shown::new()],
-                Some(Call::RuleWatch | Call::DataWatch) => vec![advice],
             };
             if demanded.contains(shown) {
                 return Ok(());
@@ -1165,54 +1150,39 @@ mod tests {
             ))
         }
 
-        /// One line for each refused call and each ended watch, and no other.
+        /// One line for each refused call, each ended watch and a reconciler
+        /// that is gone, and no other.
         fn judge_log(store: &Store, lines: &[(Level, String)]) -> Result<(), String> {
-            let ended = lines.iter().filter(|(_, l)| l.contains("ended")).count();
-            // A rule change replaces an ended data watch, perhaps before the
-            // weaver sees the end.
-            let ended_is_right = if store.stream_ended && store.rule_batches == 0 {
-                ended == 1
-            } else {
-                ended <= usize::from(store.stream_ended)
-            };
+            let ended = lines
+                .iter()
+                .filter(|(_, l)| l.contains("watch ended"))
+                .count();
+            // A new version or an end of the reconciler can come before the
+            // weaver sees the end of the watch.
+            let replaced = store.version_since_fault || store.rule.is_none();
+            let ended_is_right = ended == usize::from(store.stream_ended)
+                || (ended == 0 && store.stream_ended && replaced);
             let each_refusal_once = store
                 .refused
                 .iter()
                 .all(|refusal| lines.iter().filter(|(_, l)| l.contains(refusal)).count() == 1);
-            let rule_watch_refused = matches!(
-                store.fault,
-                Some(Fault {
-                    call: Call::RuleWatch,
-                    kind: FaultKind::Refuse,
-                    ..
-                })
-            ) && store.fault_hit;
             let errors = lines.iter().filter(|(l, _)| *l == Level::ERROR).count();
             if ended_is_right
                 && each_refusal_once
-                && lines.len() == store.refused.len() + ended
-                && errors == usize::from(rule_watch_refused)
+                && lines.len() == store.refused.len() + ended + errors
+                && errors == usize::from(store.closed)
             {
                 return Ok(());
             }
             Err(format!(
-                "LOG: refused {:?}, watch ended {}, lines {lines:?}",
-                store.refused, store.stream_ended
+                "LOG: refused {:?}, watch ended {}, closed {}, lines {lines:?}",
+                store.refused, store.stream_ended, store.closed
             ))
         }
 
         /// The store after the run of a case that holds every property.
         fn run_case(case: &Case) -> Result<Store, String> {
-            let mut model = Model::default();
-            for change in &case.start {
-                model.apply(change);
-            }
-            let engine = StoreEngine(Mutex::new(Store {
-                model,
-                due: case.changes.clone(),
-                fault: case.fault,
-                ..Store::default()
-            }));
+            let engine = StoreEngine(Mutex::new(Store::new(case)));
             let sidecar = AdviceSidecar::default();
             let lines = Lines::default();
             let mut wrong = Vec::new();
@@ -1225,13 +1195,14 @@ mod tests {
                     loop {
                         ended = ended || weaver.as_mut().poll(&mut context) == Poll::Ready(());
                         let mut store = engine.0.lock().unwrap();
+                        if std::mem::take(&mut store.answering) && !store.runaway {
+                            continue;
+                        }
                         if store.runaway {
                             wrong.push(format!("RUNAWAY: calls {:?}", store.calls));
                             return;
                         }
-                        let rule_watch_failed =
-                            store.fault_hit && store.fault.unwrap().call == Call::RuleWatch;
-                        if ended != rule_watch_failed {
+                        if ended != store.rule.is_none() {
                             wrong.push(format!("END: the weaver ended: {ended}"));
                         }
                         wrong.extend(judge_advice(&store, &shown(&sidecar)).err());
@@ -1256,7 +1227,13 @@ mod tests {
         fn change() -> impl Strategy<Value = Change> {
             let rule = (0..SLUGS, 1..=3u8).prop_map(|(slug, k)| Rule { slug, k });
             prop_oneof![
-                2 => proptest::option::weighted(0.75, rule).prop_map(Change::SetRule),
+                3 => prop_oneof![
+                    4 => rule.prop_map(Given::Ready),
+                    2 => Just(Given::Building),
+                    1 => Just(Given::NoRule),
+                    1 => Just(Given::Failed),
+                ]
+                .prop_map(Change::Give),
                 4 => (0..SLUGS, 0..2u8, 0..4u8, 0..4u8).prop_map(|(slug, anchor, lesson, score)| {
                     Change::Score { slug, anchor, lesson, score }
                 }),
@@ -1267,12 +1244,7 @@ mod tests {
         }
 
         fn call() -> impl Strategy<Value = Call> {
-            prop_oneof![
-                Just(Call::RuleWatch),
-                Just(Call::DataWatch),
-                Just(Call::RuleRead),
-                Just(Call::AdviceRead),
-            ]
+            prop_oneof![Just(Call::DataWatch), Just(Call::AdviceRead)]
         }
 
         fn case() -> impl Strategy<Value = Case> {
@@ -1289,7 +1261,17 @@ mod tests {
                 (call(), 1..=3usize, kind).prop_map(|(call, nth, kind)| Fault { call, nth, kind });
             (
                 proptest::collection::vec(change(), 0..12),
-                proptest::collection::vec((when, change()), 0..6),
+                proptest::collection::vec(
+                    (
+                        when,
+                        prop_oneof![
+                            12 => change(),
+                            1 => Just(Change::Stop),
+                            1 => Just(Change::Close),
+                        ],
+                    ),
+                    0..6,
+                ),
                 proptest::option::of(fault),
             )
                 .prop_map(|(start, changes, fault)| Case {
@@ -1302,7 +1284,7 @@ mod tests {
         fn fixed_cases() -> Vec<(&'static str, Case)> {
             use Change::*;
             use When::*;
-            let rule = |k| SetRule(Some(Rule { slug: 0, k }));
+            let rule = |k| Give(Given::Ready(Rule { slug: 0, k }));
             let lesson = |lesson, score| Score {
                 slug: 0,
                 anchor: 0,
@@ -1331,12 +1313,44 @@ mod tests {
                     ),
                 ),
                 (
-                    "a rule added before the rule snapshot",
-                    case(lessons(), vec![(Before(Call::RuleWatch, 1), rule(2))], None),
+                    "the value is taken away while the watch opens",
+                    case(
+                        with_rule(),
+                        vec![
+                            (Before(Call::DataWatch, 1), Give(Given::Building)),
+                            (Waiting, dismiss.clone()),
+                            (Waiting, rule(2)),
+                        ],
+                        None,
+                    ),
                 ),
                 (
-                    "a rule added between the rule snapshot and the rule search",
-                    case(lessons(), vec![(Before(Call::RuleRead, 1), rule(2))], None),
+                    "two versions of one view, then a lesson",
+                    case(
+                        with_rule(),
+                        vec![
+                            (Before(Call::AdviceRead, 1), rule(1)),
+                            (Before(Call::DataWatch, 2), rule(2)),
+                            (Waiting, dismiss.clone()),
+                        ],
+                        None,
+                    ),
+                ),
+                (
+                    "the build fails",
+                    case(with_rule(), vec![(Waiting, Give(Given::Failed))], None),
+                ),
+                (
+                    "the reconciler is gone while the view is built",
+                    case(
+                        with_rule(),
+                        vec![(Waiting, Give(Given::Building)), (Waiting, Close)],
+                        None,
+                    ),
+                ),
+                (
+                    "the session stops",
+                    case(with_rule(), vec![(Waiting, Stop)], None),
                 ),
                 (
                     "the first rule comes while the weaver waits",
@@ -1355,22 +1369,6 @@ mod tests {
                     ),
                 ),
                 (
-                    "the rule watch does not start",
-                    case(
-                        with_rule(),
-                        vec![],
-                        fault(Call::RuleWatch, 1, FaultKind::Refuse),
-                    ),
-                ),
-                (
-                    "the rule watch ends",
-                    case(
-                        with_rule(),
-                        vec![],
-                        fault(Call::RuleWatch, 1, FaultKind::EndAfterSnapshot),
-                    ),
-                ),
-                (
                     "the data watch does not start and a rule change repairs it",
                     case(
                         with_rule(),
@@ -1384,14 +1382,6 @@ mod tests {
                         with_rule(),
                         vec![(Waiting, dismiss)],
                         fault(Call::DataWatch, 1, FaultKind::EndAfterSnapshot),
-                    ),
-                ),
-                (
-                    "the rule search fails",
-                    case(
-                        with_rule(),
-                        vec![],
-                        fault(Call::RuleRead, 1, FaultKind::Refuse),
                     ),
                 ),
                 (
