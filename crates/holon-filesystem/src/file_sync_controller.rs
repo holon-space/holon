@@ -14749,12 +14749,25 @@ fn moved_siblings(base: &[EntityUri], now: &[EntityUri]) -> HashSet<EntityUri> {
 
 /// Put `others`, children in `live` that `order` lacks, into `order`: each
 /// after the closest entry before it in `live` that `order` holds, else first.
+/// One with only others behind it in `live` stays behind the entries that come
+/// new to `live` there.
 fn insert_in_place(order: &mut Vec<EntityUri>, live: &[EntityUri], others: &HashSet<&EntityUri>) {
     let held: HashSet<EntityUri> = order.iter().cloned().collect();
+    let known: HashSet<&EntityUri> = live.iter().collect();
+    let lines_end = live
+        .iter()
+        .rposition(|id| !others.contains(id))
+        .map_or(0, |at| at + 1);
     let mut before: Option<&EntityUri> = None;
-    for id in live {
+    for (at, id) in live.iter().enumerate() {
         if others.contains(id) && !held.contains(id) {
-            let slot = before.map_or(0, |b| order.iter().position(|o| o == b).unwrap() + 1);
+            let mut slot = before.map_or(0, |b| order.iter().position(|o| o == b).unwrap() + 1);
+            if at >= lines_end {
+                slot += order[slot..]
+                    .iter()
+                    .take_while(|o| !known.contains(o))
+                    .count();
+            }
             order.insert(slot, id.clone());
         } else if !held.contains(id) {
             continue;
