@@ -223,6 +223,7 @@ impl UiWatcher for BackendEngine {
 /// All spawned actors register their abort handles with `aborts` so that
 /// dropping the owning `WatchHandle` cancels them immediately rather than
 /// waiting for their (possibly long-lived) source streams to terminate.
+#[allow(clippy::too_many_arguments)] // one source of triggers each
 fn merge_triggers(
     struct_stream: RowChangeStream,
     focus_stream: RowChangeStream,

@@ -478,10 +478,7 @@ mod tests {
         db.execute(
             "INSERT OR REPLACE INTO block (id, content, content_type, source_language) VALUES (?, \
              ?, 'source', 'holon_advice_rule_yaml')",
-            vec![
-                turso::Value::Text(RULE.into()),
-                turso::Value::Text(yaml.into()),
-            ],
+            vec![turso::Value::Text(RULE.into()), turso::Value::Text(yaml)],
         )
         .await
         .expect("write the rule");
@@ -543,7 +540,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum End {
-        EventsEnd,
+        Events,
         Panic,
         Shutdown,
     }
@@ -556,7 +553,7 @@ mod tests {
         ready(&mut rule, "lessons").await;
         let new_block = "block:new-rule";
         match end {
-            End::EventsEnd => drop(events),
+            End::Events => drop(events),
             End::Panic => {
                 let event = RuleEvent::Upserted {
                     block_id: new_block.into(),
@@ -579,7 +576,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reconciler_without_events_leaves_an_error() {
-        the_end_of_the_reconciler_is_visible(End::EventsEnd).await;
+        the_end_of_the_reconciler_is_visible(End::Events).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
