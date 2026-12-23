@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::panic::catch_unwind;
 
 use holon_api::EntityUri;
 use holon_api::block::Block;
@@ -15,6 +17,7 @@ use holon_org_format::OrgBlockExt;
 use crate::documents::Doc;
 use crate::documents::Flavor;
 use crate::documents::Want;
+use crate::documents::docs_starting_with;
 use crate::documents::every_doc;
 use crate::documents::mark_name;
 
@@ -124,32 +127,150 @@ fn difference(doc: &Doc, parsed: &FileFormatParseResult) -> Option<String> {
         .map(|b| format!("no piece wrote block {:?}", b.content))
 }
 
-/// The documents of one header or piece come first and are all checked, so a
-/// red run names every red piece.
-#[test]
-fn every_authored_character_is_where_its_piece_says() {
+/// The property that `doc` breaks, if any: `panic`, `refusal` or `characters`.
+fn broken(flavor: Flavor, doc: &Doc) -> Option<String> {
+    let Ok(result) = catch_unwind(|| flavor.parse(&doc.source)) else {
+        return Some("panic: the parse has no result".to_string());
+    };
+    match (doc.first_duplicate(), result) {
+        (None, Ok(parsed)) => difference(doc, &parsed).map(|d| format!("characters: {d}")),
+        (None, Err(e)) => Some(format!("refusal: declares no id twice, refused with {e:#}")),
+        (Some((id, ..)), Ok(_)) => Some(format!("refusal: declares {id:?} twice, accepted")),
+        (Some((id, first, second)), Err(e)) => {
+            let message = format!("{e:#}");
+            let wanted = [
+                format!("{id:?}"),
+                format!("line {first} "),
+                format!("line {second}"),
+            ];
+            wanted
+                .iter()
+                .find(|text| !message.contains(*text))
+                .map(|text| format!("refusal: {text:?} is not in {message:?}"))
+        }
+    }
+}
+
+const MAX_PIECES: usize = 3;
+
+/// Parses each document that starts with `first` once. The documents of one
+/// piece come first and are all checked, so a red run names every red header.
+fn walk(flavor: Flavor, first: Option<usize>) {
     let mut red = Vec::new();
-    for flavor in Flavor::ALL {
-        let mut checked = 0;
-        for doc in every_doc(flavor, 3) {
-            if doc.first_duplicate().is_some() {
-                continue;
+    let mut checked = 0;
+    for doc in docs_starting_with(flavor, first, MAX_PIECES) {
+        if doc.pieces.len() > 1 && !red.is_empty() {
+            break;
+        }
+        checked += 1;
+        if let Some(property) = broken(flavor, &doc) {
+            red.push(format!("RED {flavor:?} {:?}\n  {property}", doc.source));
+        }
+    }
+    println!("{flavor:?} {first:?}: {checked} documents");
+    assert!(
+        red.is_empty(),
+        "{} documents:\n{}",
+        red.len(),
+        red.join("\n")
+    );
+}
+
+/// One test for each first piece, and the list of these pieces.
+macro_rules! walks {
+    ($flavor:ident: $($name:ident = $first:expr,)*) => {
+        pub const FIRST_PIECES: &[Option<usize>] = &[$($first),*];
+        $(
+            #[test]
+            fn $name() {
+                super::walk(super::Flavor::$flavor, $first);
             }
-            if doc.pieces > 1 && !red.is_empty() {
-                break;
-            }
-            checked += 1;
-            let result = flavor
-                .parse(&doc.source)
-                .unwrap_or_else(|e| panic!("{flavor:?} {:?} refused: {e:#}", doc.source));
-            if let Some(difference) = difference(&doc, &result) {
-                println!("RED {flavor:?} {:?}\n  {difference}", doc.source);
-                red.push(doc.source);
+        )*
+    };
+}
+
+mod every_authored_character_of_logseq_is_where_its_piece_says {
+    walks!(Logseq:
+        no_piece = None,
+        piece_0 = Some(0),
+        piece_1 = Some(1),
+        piece_2 = Some(2),
+        piece_3 = Some(3),
+        piece_4 = Some(4),
+        piece_5 = Some(5),
+        piece_6 = Some(6),
+        piece_7 = Some(7),
+        piece_8 = Some(8),
+        piece_9 = Some(9),
+        piece_10 = Some(10),
+        piece_11 = Some(11),
+        piece_12 = Some(12),
+        piece_13 = Some(13),
+        piece_14 = Some(14),
+        piece_15 = Some(15),
+        piece_16 = Some(16),
+        piece_17 = Some(17),
+        piece_18 = Some(18),
+        piece_19 = Some(19),
+        piece_20 = Some(20),
+        piece_21 = Some(21),
+        piece_22 = Some(22),
+        piece_23 = Some(23),
+    );
+}
+
+mod every_authored_character_of_obsidian_is_where_its_piece_says {
+    walks!(Obsidian:
+        no_piece = None,
+        piece_0 = Some(0),
+        piece_1 = Some(1),
+        piece_2 = Some(2),
+        piece_3 = Some(3),
+        piece_4 = Some(4),
+        piece_5 = Some(5),
+        piece_6 = Some(6),
+        piece_7 = Some(7),
+        piece_8 = Some(8),
+        piece_9 = Some(9),
+        piece_10 = Some(10),
+        piece_11 = Some(11),
+        piece_12 = Some(12),
+        piece_13 = Some(13),
+        piece_14 = Some(14),
+        piece_15 = Some(15),
+        piece_16 = Some(16),
+        piece_17 = Some(17),
+        piece_18 = Some(18),
+        piece_19 = Some(19),
+    );
+}
+
+#[test]
+fn the_walks_cover_every_document_once() {
+    use every_authored_character_of_logseq_is_where_its_piece_says as logseq;
+    use every_authored_character_of_obsidian_is_where_its_piece_says as obsidian;
+    for (flavor, first_pieces) in [
+        (Flavor::Logseq, logseq::FIRST_PIECES),
+        (Flavor::Obsidian, obsidian::FIRST_PIECES),
+    ] {
+        let mut left: HashSet<String> = every_doc(flavor, MAX_PIECES).map(|d| d.source).collect();
+        let all = left.len();
+        let mut walked = 0;
+        for first in first_pieces {
+            for doc in docs_starting_with(flavor, *first, MAX_PIECES) {
+                assert_eq!(doc.pieces.first(), first.as_ref(), "{:?}", doc.source);
+                assert!(left.remove(&doc.source), "drawn twice: {:?}", doc.source);
+                walked += 1;
             }
         }
-        println!("{flavor:?}: {checked} documents");
+        println!("{flavor:?}: {walked} of {all} documents");
+        assert_eq!(
+            walked,
+            all,
+            "{flavor:?}: no test walks {:?}",
+            left.iter().next()
+        );
     }
-    assert!(red.is_empty(), "{} documents are red", red.len());
 }
 
 /// Every sequence of up to `max` entries of `alphabet`, shortest first.

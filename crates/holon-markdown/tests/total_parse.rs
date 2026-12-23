@@ -10,18 +10,6 @@ use holon_markdown::LogseqMarkdownAdapter;
 use holon_markdown::ObsidianMarkdownAdapter;
 use holon_markdown::inline::scan_inline;
 
-use crate::documents::Flavor;
-use crate::documents::every_doc;
-
-#[test]
-fn parse_never_panics_on_enumerated_documents() {
-    for flavor in Flavor::ALL {
-        for doc in every_doc(flavor, 3) {
-            let _ = flavor.parse(&doc.source);
-        }
-    }
-}
-
 /// An inline scan of `text` finishing inside `bound`. The quadratic scan needs
 /// hours for these inputs and the linear one milliseconds, so the bound cannot
 /// pass or fail by machine load.

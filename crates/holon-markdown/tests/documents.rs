@@ -32,6 +32,13 @@ impl Flavor {
         }
     }
 
+    fn alphabet(self) -> (&'static [Piece], &'static [Header]) {
+        match self {
+            Flavor::Logseq => (LOGSEQ_PIECES, LOGSEQ_HEADERS),
+            Flavor::Obsidian => (OBSIDIAN_PIECES, OBSIDIAN_HEADERS),
+        }
+    }
+
     pub fn parse(self, source: &str) -> anyhow::Result<FileFormatParseResult> {
         let root = Path::new(ROOT);
         self.adapter()
@@ -775,7 +782,8 @@ pub struct Doc {
     pub wants: Vec<Want>,
     /// The declared ids in source order, each with its 1-based line.
     pub declared: Vec<(&'static str, usize)>,
-    pub pieces: usize,
+    /// The index of each piece, in order.
+    pub pieces: Vec<usize>,
 }
 
 impl Doc {
@@ -794,21 +802,49 @@ impl Doc {
 }
 
 pub fn every_doc(flavor: Flavor, max_pieces: usize) -> impl Iterator<Item = Doc> {
-    let (pieces, headers) = match flavor {
-        Flavor::Logseq => (LOGSEQ_PIECES, LOGSEQ_HEADERS),
-        Flavor::Obsidian => (OBSIDIAN_PIECES, OBSIDIAN_HEADERS),
+    let (pieces, _) = flavor.alphabet();
+    (0..=max_pieces).flat_map(move |len| docs_of(flavor, len, 0..pieces.len().pow(len as u32)))
+}
+
+/// The documents of [`every_doc`] that start with the piece of index `first`,
+/// or those without a piece, shortest first.
+pub fn docs_starting_with(
+    flavor: Flavor,
+    first: Option<usize>,
+    max_pieces: usize,
+) -> impl Iterator<Item = Doc> {
+    let (pieces, _) = flavor.alphabet();
+    let lengths = match first {
+        None => 0..=0,
+        Some(first) => {
+            assert!(first < pieces.len(), "{flavor:?} has no piece {first}");
+            1..=max_pieces
+        }
     };
-    (0..=max_pieces).flat_map(move |len| {
-        (0..pieces.len().pow(len as u32)).flat_map(move |n| {
-            headers.iter().map(move |header| {
-                let mut n = n;
-                let chosen = (0..len).map(|_| {
-                    let p = &pieces[n % pieces.len()];
-                    n /= pieces.len();
-                    p
-                });
-                build(flavor, header, chosen)
-            })
+    lengths.flat_map(move |len| {
+        let numbers = first.unwrap_or(0)..pieces.len().pow(len as u32);
+        docs_of(flavor, len, numbers.step_by(pieces.len()))
+    })
+}
+
+/// The documents of `len` pieces that `numbers` spell, with every header. The
+/// lowest digit of a number, to the base of the piece count, is the first
+/// piece.
+fn docs_of(
+    flavor: Flavor,
+    len: usize,
+    numbers: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = Doc> {
+    let (pieces, headers) = flavor.alphabet();
+    numbers.flat_map(move |n| {
+        headers.iter().map(move |header| {
+            let mut n = n;
+            let chosen = (0..len).map(|_| {
+                let index = n % pieces.len();
+                n /= pieces.len();
+                (index, &pieces[index])
+            });
+            build(flavor, header, chosen)
         })
     })
 }
@@ -816,16 +852,16 @@ pub fn every_doc(flavor: Flavor, max_pieces: usize) -> impl Iterator<Item = Doc>
 fn build(
     flavor: Flavor,
     header: &'static Header,
-    pieces: impl Iterator<Item = &'static Piece>,
+    pieces: impl Iterator<Item = (usize, &'static Piece)>,
 ) -> Doc {
     let mut doc = Doc {
         source: header.text.to_string(),
         header,
         wants: header.wants.to_vec(),
         declared: header.id.map(|id| (id, 1)).into_iter().collect(),
-        pieces: 0,
+        pieces: Vec::new(),
     };
-    for p in pieces {
+    for (index, p) in pieces {
         let line = doc.source.lines().count() + 1;
         doc.declared
             .extend(p.wants.iter().filter_map(|w| w.id).map(|id| (id, line)));
@@ -835,7 +871,7 @@ fn build(
             Flavor::Logseq => "\n",
             Flavor::Obsidian => "\n\n",
         });
-        doc.pieces += 1;
+        doc.pieces.push(index);
     }
     doc
 }
