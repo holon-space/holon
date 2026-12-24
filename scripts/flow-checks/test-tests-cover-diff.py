@@ -1876,6 +1876,7 @@ def per_change(cases):
 
 
 if __name__ == "__main__":
+    shutil.which("jj") or sys.exit("test-tests-cover-diff.py needs jj on PATH")
     fixtures()
     cases = int(sys.argv[1]) if len(sys.argv) > 1 else 300
     generated(cases)
