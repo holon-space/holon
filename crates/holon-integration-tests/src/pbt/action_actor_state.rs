@@ -13,6 +13,8 @@
 //!   undo/redo by design (prod never reuses a burned id, see
 //! `pop_undo_to_redo`).
 
+use std::collections::HashMap;
+
 use holon_api::entity_uri::EntityUri;
 
 use super::block_state::BlockState;
@@ -36,6 +38,71 @@ pub struct ActionActorState {
 
     /// Redo stack: the state before each undo.
     pub redo_stack: Vec<HistoryEntry>,
+
+    /// Block text as the write authority holds it, where the stored form in
+    /// `block_state` has lost spaces.
+    pub held_texts: HashMap<EntityUri, String>,
+
+    /// The run of keystrokes that the next one can join, and its block.
+    pub open_run: Option<(EntityUri, TypingRun)>,
+}
+
+/// A run of single-character edits that one undo takes back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TypingRun {
+    Typing,
+    Deleting,
+}
+
+/// The grouping rule of `holon_core::undo`: typed letters run together, any
+/// other character joins the run and ends it, deletions run together, and
+/// every other change is a step of its own. Returns whether `before -> after`
+/// joins `open`, and the run that stays open behind it.
+pub fn typed_step(open: Option<TypingRun>, before: &str, after: &str) -> (bool, Option<TypingRun>) {
+    let added = one_inserted(before, after);
+    let run = match added {
+        Some(c) if c.is_alphanumeric() => Some(TypingRun::Typing),
+        None if is_one_deletion(before, after) => Some(TypingRun::Deleting),
+        _ => None,
+    };
+    let joins = match open {
+        Some(TypingRun::Typing) => added.is_some(),
+        Some(TypingRun::Deleting) => run == open,
+        None => false,
+    };
+    (joins, run)
+}
+
+fn one_inserted(before: &str, after: &str) -> Option<char> {
+    let (kept, added) = split_at_change(before, after);
+    let mut added = added.chars();
+    match (kept.is_empty(), added.next(), added.next()) {
+        (true, Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// `DeleteBackward` commits all its backspaces at once, so a deletion of
+/// several neighbouring characters stands for a run of them.
+fn is_one_deletion(before: &str, after: &str) -> bool {
+    let (removed, added) = split_at_change(before, after);
+    !removed.is_empty() && added.is_empty()
+}
+
+/// What `before` and `after` hold between their common start and common end.
+fn split_at_change(before: &str, after: &str) -> (String, String) {
+    let (b, a): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let start = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let end = b[start..]
+        .iter()
+        .rev()
+        .zip(a[start..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (
+        b[start..b.len() - end].iter().collect(),
+        a[start..a.len() - end].iter().collect(),
+    )
 }
 
 /// One undo/redo step: what a restore puts back.
@@ -43,6 +110,7 @@ pub struct ActionActorState {
 pub struct HistoryEntry {
     pub blocks: BlockState,
     pub typed: super::reference_state::TypedEntityRows,
+    pub held_texts: HashMap<EntityUri, String>,
 }
 
 impl ActionActorState {
@@ -53,6 +121,8 @@ impl ActionActorState {
             last_transition_kind: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            held_texts: HashMap::new(),
+            open_run: None,
         }
     }
 

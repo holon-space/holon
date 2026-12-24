@@ -25,6 +25,8 @@ use holon_api::Value;
 use holon_api::content_canonical::canonicalize_stored_content;
 use holon_core::DataSource;
 use holon_core::OperationProvider;
+use holon_integration_tests::pbt::action_actor_state::TypingRun;
+use holon_integration_tests::pbt::action_actor_state::typed_step;
 use holon_loro::LoroBlockOperations;
 use holon_loro::LoroDocumentStore;
 use holon_loro::LoroProjection;
@@ -147,13 +149,11 @@ fn fixed_cases() -> Vec<Case> {
     ]
 }
 
-/// What the typed text leaves in the write authority after each undo step,
-/// from the grouping rule of `holon_core::undo`: typed letters run together,
-/// any other character joins the run and ends it, and every other change is a
-/// step of its own. A write that leaves the held text alone is no step.
+/// What the typed text leaves in the write authority after each undo step. A
+/// write that leaves the held text alone is no step.
 struct Steps {
     texts: Vec<String>,
-    run_open: bool,
+    open: Option<TypingRun>,
 }
 
 impl Steps {
@@ -162,18 +162,13 @@ impl Steps {
         if held == before {
             return;
         }
-        let mut added = typed.strip_prefix(before.as_str()).unwrap_or("").chars();
-        let one_char = match (added.next(), added.next()) {
-            (Some(c), None) => Some(c),
-            _ => None,
-        };
-        let joins = self.run_open && one_char.is_some();
+        let (joins, open) = typed_step(self.open, &before, typed);
         if joins {
             *self.texts.last_mut().expect("the open run") = held;
         } else {
             self.texts.push(held);
         }
-        self.run_open = one_char.is_some_and(char::is_alphanumeric);
+        self.open = open;
     }
 }
 
@@ -414,7 +409,7 @@ impl Rig {
         };
         let mut steps = Steps {
             texts: vec![authority_form(&case.base)],
-            run_open: false,
+            open: None,
         };
         let mut typed = case.base.clone();
         for piece in &case.pieces {

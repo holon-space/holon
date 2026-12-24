@@ -408,6 +408,11 @@ impl RefBlockTreeMut for ReferenceState {
         self.refresh_clean_active_editor(&uri);
     }
 
+    fn commit_editor_text(&mut self, id: &EntityUri, text: &str) {
+        self.record_typed_step(&parse_id_must(id), text, false);
+        self.set_block_content(id, text);
+    }
+
     fn commit_editor_source(&mut self, id: &EntityUri, source: &str) {
         let vocabulary = self.block_task_vocabulary(id);
         let parsed = holon_org_format::converge_keyword_headed(source, &vocabulary);
@@ -418,6 +423,11 @@ impl RefBlockTreeMut for ReferenceState {
             // value the blank ring slot writes, not a removal path of its own.
             None => (source.to_string(), String::new()),
         };
+        self.record_typed_step(
+            &parse_id_must(id),
+            &content,
+            prior.clone().unwrap_or_default() != keyword,
+        );
         self.set_block_content(id, &content);
         if parsed.is_none() && prior.is_none() {
             // Nothing to clear: writing the empty keyword anyway would add a
