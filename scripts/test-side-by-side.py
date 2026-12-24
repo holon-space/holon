@@ -77,15 +77,15 @@ def expected(name, behaviour):
     return start + out.replace("@", name), f"PASS {name}" if rc is None else f"FAIL {name} (exit {rc})"
 
 
-def recipe_text(recipe, lines):
-    """The recipe with `lines` in the place of its check lines; the text around them is the real one."""
+def recipe_text(recipe, lines, seconds):
+    """The recipe with `lines` in the place of its check lines and `seconds` as the time limit; the text around them is the real one."""
     text = subprocess.run(["just", "--show", recipe], cwd=REPO, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
     rows = text.splitlines()
     first = next(i for i, row in enumerate(rows) if re.match(r" *check (tree|scoped|script) ", row))
     tail = next(i for i, row in enumerate(rows) if row.strip().startswith("run_checks "))
     assert first < tail, f"{recipe}: no check line before its end"
     head = [row for row in rows[:first] if not row.strip().startswith("row ")]
-    return "\n".join(head + ["    " + line for line in lines] + rows[tail:]) + "\n"
+    return "\n".join(head + ["    " + line for line in lines] + [f"{rows[tail]} {seconds}"] + rows[tail + 1:]) + "\n"
 
 
 def check_line(name):
@@ -101,8 +101,8 @@ class Run:
             path.chmod(0o755)
         (self.dir / "scripts").symlink_to(REPO / "scripts")
         (self.dir / "justfile").write_text(
-            recipe_text(recipe, [*extra, form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]]))
-        env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit), "HOLON_CHECK_SECONDS": str(seconds)}
+            recipe_text(recipe, [*extra, form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]], seconds))
+        env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit)}
         self.out = self.dir / "out"
         with open(self.out, "wb") as out:
             self.proc = subprocess.Popen(["just", recipe], cwd=self.dir, env=env, stdin=subprocess.DEVNULL, stdout=out,

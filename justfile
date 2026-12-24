@@ -1581,7 +1581,8 @@ check-web-arm:
 # feature-map step, landing-gate and prepush run them, each once. The only
 # cargo command allowed here is `cargo fmt` (it reads the tree and builds
 # nothing): any other fails scripts/test-cargo-free-checks.py.
-# Every script runs and prints one `PASS <name>` or `FAIL <name> (exit N)` line.
+# The checks run side by side (scripts/side-by-side.sh). Every one runs, has its own log and prints one `PASS <name>` or
+# `FAIL <name> (exit N)` line, in the order of the list.
 # `skip` names steps that the caller's diff cannot turn red: only `lane-checks` gives it, a gate never does.
 cargo-free-checks *skip:
     #!/usr/bin/env bash
@@ -1676,26 +1677,18 @@ cargo-free-checks *skip:
 # always; deny, archlint and the other cargo-free checks run only when the diff from the fork point of `base` reaches
 # them (scripts/lane-check-map.py), so a new advisory on an unchanged lock file stays the gate's. Each mapped check it
 # skips prints why. A diff that touches the map, its test, its recording or this file runs every check: a broken map
-# could skip its own test.
+# could skip its own test. The checks run side by side, those of cargo-free-checks too; the output of each one is
+# printed when it ends, and its log in target/gate-logs grows while it runs.
 lane-checks base:
     #!/usr/bin/env bash
     set -euo pipefail
+    mkdir -p target/gate-logs
+    source scripts/side-by-side.sh
     changed=$(python3 scripts/select-tests.py --changed-paths {{base}})
     all=""
     for path in justfile scripts/lane-check-map.py scripts/test-lane-check-map.py scripts/fixtures/lane-check-opened.txt; do
         ! grep -qxF "$path" <<<"$changed" || all=1
     done
-    failed=""
-    run() {
-        local name=$1
-        shift
-        if "$@"; then
-            echo "PASS $name"
-        else
-            echo "FAIL $name (exit $?)"
-            failed+=" $name"
-        fi
-    }
     # ask <check>: sets `verdict` to `run` or to the check's one skip line. Any other answer ends the recipe,
     # so a broken map cannot skip a check.
     ask() {
@@ -1710,31 +1703,25 @@ lane-checks base:
     }
     skippable=$(just --show cargo-free-checks | sed -nE 's/^ *check (scoped|script) ([a-z0-9_-]+) target\/.*/\2/p')
     [ -n "$skippable" ] || { echo "lane-checks: cargo-free-checks names no scoped or script step"; exit 1; }
-    skip=""
+    free_skip=""
     for step in $skippable; do
+        ask "$step"
+        [ "$verdict" = run ] || free_skip+=" $step"
+    done
+    skip=""
+    for step in deny archlint; do
         ask "$step"
         [ "$verdict" = run ] || skip+=" $step"
     done
     # shellcheck disable=SC2086 # one word per step
-    run cargo-free-checks env MODEL_CHECK_BASE={{base}} just cargo-free-checks $skip
-    run machete just machete
-    run arch-validate just arch-validate
-    ask deny
-    if [ "$verdict" = run ]; then
-        run deny just deny
-    else
-        echo "$verdict"
-    fi
-    ask archlint
-    if [ "$verdict" = run ]; then
-        run archlint just analyze-arch
-    else
-        echo "$verdict"
-    fi
-    if [ -n "$failed" ]; then
-        echo "lane-checks: red checks:$failed"
-        exit 1
-    fi
+    check tree cargo-free-checks target/gate-logs/lane-cargo-free-checks.log 'cargo-free-checks: * passed, * skipped' \
+        env MODEL_CHECK_BASE={{base}} just cargo-free-checks $free_skip
+    check tree machete target/gate-logs/lane-machete.log 'Done!' just machete
+    check tree arch-validate target/gate-logs/lane-arch-validate.log 'Design validation passed*' just arch-validate
+    check scoped deny target/gate-logs/lane-deny.log 'licenses ok' just deny
+    check scoped archlint target/gate-logs/lane-archlint.log 'archlint: *, 0 new violation(s).' just analyze-arch
+    # cargo-free-checks limits each of its own checks.
+    run_checks "red checks" 14400
 
 # Architecture rules (archlint + the Rust-side structural tests). Its own
 # package, so `cargo nextest run --workspace` was the only thing that ran it and

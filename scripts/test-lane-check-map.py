@@ -30,6 +30,8 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
   holds a Rust file is of the kind `script`;
 - P14 a call of `check` without a kind makes both recipes red in each form of the call that bash accepts;
 - P15 `just lane-checks` runs the test of select-tests.py whatever a broken select-tests.py lists.
+- P16 `just lane-checks` is red, and names the step, when a recipe that it calls exits non-zero, or exits 0 without the
+  last line that its step waits for.
 PBT fit (property-based-testing/reference/when-to-use-pbt.md): the input is a set of paths with a crisp oracle (the
 scope's membership, and archlint's own file list for P1), so it fits. Fixed near misses run first through P2.
 """
@@ -103,6 +105,11 @@ STEP_LINE = re.compile(rf"^( *)check (?:({'|'.join(KINDS)}) )?([\w-]+) target/\S
 STEPS = {name: {step: (kind, command) for _, kind, step, _, command in STEP_LINE.findall(text)} for name, text in RECIPES.items()}
 # step -> a last line that its recipe takes for green
 GREEN = {step: last.split("|")[0].replace("*", "0") for text in RECIPES.values() for _, _, step, last, _ in STEP_LINE.findall(text)}
+# recipe that lane-checks calls -> (step, a last line that lane-checks takes for green)
+CALLED = {recipe: (step, last.split("|")[0].replace("*", "0")) for _, _, step, last, command in STEP_LINE.findall(
+    subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--show", "lane-checks"], capture_output=True, text=True, check=True).stdout)
+    for recipe in re.findall(r"\bjust ([\w-]+)", command)}
+LANE_STEPS = {"machete": "machete", "arch-validate": "arch-validate", "deny": "deny", "analyze-arch": "archlint"}
 
 
 def body(recipe, step):
@@ -301,7 +308,11 @@ class ScratchRepo:
         self.bin.mkdir()
         self.tool("cargo", "exit 0")
         self.tool("uv", 'while [ "$1" != python ]; do shift; done\nshift\nexec python3 "$@"')
-        self.tool("just", f'case $1 in cargo-free-checks|lane-checks|--show) exec "{self.just}" "$@" ;; *) echo "just $*" >>"$RAN" ;; esac')
+        last = " ".join(f"{recipe}) echo {shlex.quote(line)} ;;" for recipe, (_, line) in CALLED.items())
+        self.tool("just", f'case $1 in cargo-free-checks|lane-checks|--show) exec "{self.just}" "$@" ;; esac\n'
+                  'echo "just $*" >>"$RAN"\n'
+                  """case $RED in *'"quiet '"$1"'": '*) exit 0 ;; *'"just '"$1"'": '*) rc=3 ;; *) rc=0 ;; esac\n"""
+                  f'case $1 in {last} *) ;; esac\nexit $rc')
         self.jj("git", "init", ".")
         self.jj("describe", "-m", "base")
         self.root = self.base = self.commit("@")
@@ -510,6 +521,18 @@ def lane_checks_problems(repo, diff, steps, red, map_text=None):
     return problems
 
 
+def called_recipe_problems(repo):
+    """P16."""
+    problems = []
+    repo.change([("touch", "Cargo.lock"), ("touch", "Cargo.toml")])
+    for recipe, step in LANE_STEPS.items():
+        for how, code in (("just", RED_EXIT), ("quiet", 0)):
+            rc, out, ran = repo.run("just", "lane-checks", repo.base, red=[f"{how} {recipe}"])
+            if rc == 0 or f"just {recipe}" not in ran or f"FAIL {step} (exit {code})" not in out or f"lane-checks: red checks: {step}" not in out:
+                problems.append(f"P16 {how} {recipe}, exit {code}: lane-checks exit {rc}, last {out[-1:]}")
+    return problems
+
+
 def other_steps():
     return set(STEPS[FREE]) - set(STEP_SCRIPTS)
 
@@ -672,6 +695,7 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         repo = ScratchRepo(Path(scratch))
         failures += gate_problems(repo)
+        failures += called_recipe_problems(repo)
         for check, output, code in broken_check_cases():
             failures += broken_check_problems(repo, check, output, code)
 
