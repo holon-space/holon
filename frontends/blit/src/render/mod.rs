@@ -359,6 +359,20 @@ fn text<C: Gfx>(mut ui: Ui<'_, C>, content: &str, style: Style) {
     C::text(&mut ui, content, style);
 }
 
+pub(crate) fn render_badge<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel) {
+    let Some(words) = node.badge_words() else {
+        return;
+    };
+    let mut col = ui.layout(flex::column());
+    for line in words.split('\n') {
+        text(
+            col.child().item(flex::item()),
+            &format!(" [{line}] "),
+            Style::new(BADGE).bold(),
+        );
+    }
+}
+
 /// Builds `node` into `ui`. `engine` resolves `live_block` / `render_entity`
 /// slots through `snapshot_reactive`, which also starts their watchers.
 pub fn render_view_model<C: Gfx>(
@@ -398,18 +412,7 @@ fn render_widget<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel, ctx: &mut Rend
             };
             text(ui, glyph, Style::new(color));
         }
-        "badge" => {
-            if let Some(words) = node.badge_words() {
-                let mut col = ui.layout(flex::column());
-                for line in words.split('\n') {
-                    text(
-                        col.child().item(flex::item()),
-                        &format!(" [{line}] "),
-                        Style::new(BADGE).bold(),
-                    );
-                }
-            }
-        }
+        "badge" => render_badge(ui, node),
         "icon" => {
             let symbol = node.prop_str("symbol").unwrap_or_else(|| "●".to_string());
             text(ui, &format!("{symbol} "), TEXT);

@@ -1110,19 +1110,20 @@ impl HeadlessScreen {
 
     /// Builds and paints one frame that carries `input`.
     pub fn frame(&mut self, state: &mut TuiState, input: Input<i32>) {
+        let mut screen = std::mem::take(&mut self.screen);
+        self.draw(input, |ui| state.build(ui, &mut screen));
+        self.screen = screen;
+        state.after_paint(&mut self.screen);
+    }
+
+    fn draw(&mut self, input: Input<i32>, build: impl FnOnce(Ui<'_, blit_tui::TuiContext>)) {
         self.frames += 1;
         // A frame counter, not the clock: no widget here animates.
         let now = std::time::Duration::from_millis(u64::from(self.frames) * 16);
         let cx = &mut self.context;
-        let screen = &mut self.screen;
         cx.store.clear();
-        self.tree.build(
-            cx,
-            blit::FrameInfo::new(self.size),
-            now,
-            input,
-            |ui: Ui<'_, blit_tui::TuiContext>| state.build(ui, screen),
-        );
+        self.tree
+            .build(cx, blit::FrameInfo::new(self.size), now, input, build);
         self.tree.layout(cx);
         cx.renderer.begin_frame();
         self.tree.paint(
@@ -1132,7 +1133,6 @@ impl HeadlessScreen {
         );
         cx.store.clear();
         cx.renderer.end_frame();
-        state.after_paint(&mut self.screen);
     }
 
     pub fn plain_text(&self) -> String {
@@ -1213,6 +1213,64 @@ mod tests {
             field: "content".to_string(),
             current_content: "hello".to_string(),
         }
+    }
+
+    /// One kept node over three frames of one screen. Not drawn:
+    /// `row_notices_follow_the_bus` draws the words, this adds the paint.
+    #[test]
+    fn a_kept_notice_paints_its_words_only_while_the_bus_has_them() {
+        use std::collections::HashMap;
+
+        use futures::FutureExt;
+        use holon_conditions::Condition;
+        use holon_conditions::ConditionBus;
+        use holon_conditions::ConditionKind;
+        use holon_frontend::ReactiveViewModel;
+        use holon_frontend::row_notices::RowNotices;
+
+        let bus = Arc::new(ConditionBus::new());
+        let notices = Arc::new(RowNotices::default());
+        let mut follow = std::pin::pin!(Arc::clone(&notices).follow(Arc::clone(&bus)));
+        let node = ReactiveViewModel {
+            notice: Some(notices.listen("block:waiter")),
+            ..ReactiveViewModel::from_widget("badge", HashMap::new())
+        };
+        let mut screen = HeadlessScreen::new(120, 6);
+        let mut paint = || {
+            screen.draw(Input::default(), |ui| {
+                crate::render::render_badge(ui, &node)
+            });
+            screen.plain_text().trim().to_string()
+        };
+        assert_eq!(paint(), "");
+
+        let targets = vec!["block:other".to_string()];
+        let conditions = [
+            ConditionKind::RequiredTargetMissing {
+                targets: targets.clone(),
+            },
+            ConditionKind::RequirementCircle { members: targets },
+        ]
+        .map(|reason| Condition {
+            subject: "block:waiter".to_string(),
+            reason,
+        });
+        for condition in &conditions {
+            bus.emit(condition.clone());
+        }
+        assert!(follow.as_mut().now_or_never().is_none());
+        let painted = paint();
+        assert_eq!(painted.lines().count(), conditions.len(), "{painted}");
+        for condition in &conditions {
+            let words = condition.reason.profile().label();
+            assert!(painted.contains(words), "{words:?} is not in {painted}");
+        }
+
+        for condition in &conditions {
+            bus.clear(&condition.condition_key());
+        }
+        assert!(follow.as_mut().now_or_never().is_none());
+        assert_eq!(paint(), "");
     }
 
     #[test]
