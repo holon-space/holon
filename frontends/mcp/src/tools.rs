@@ -3294,8 +3294,8 @@ impl HolonMcpServer {
     #[tool(
         description = "Rank active tasks using WSJF (Weighted Shortest Job First). Returns tasks \
                        ordered by value-per-minute: highest priority and shortest duration tasks \
-                       rank first. Uses a Petri Net model where task dependencies (depends_on \
-                       property) block dependent tasks until prerequisites are complete."
+                       rank first. Uses a Petri Net model where the tasks that a task names in \
+                       `:REQUIRES:` block it until they are done."
     )]
     async fn rank_tasks(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let rank_result = self.service().rank_tasks().await.map_err(|e| {

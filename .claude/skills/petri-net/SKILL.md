@@ -120,7 +120,7 @@ tokens:
 - **Placeholders (`$name`):** In precond, captures the current value. In postcond, uses it.
 - **Token creation (`creates`):** Output arcs can create new tokens. `id_expr` is a Rhai expression for the new ID, `token_type` is the type, `attrs` are Rhai expressions for initial attributes.
 - **Token consumption (`consume: true`):** Input arcs with `consume: true` remove the bound token after the transition fires. Consumed inputs don't need a matching output arc.
-- **Materialization:** The `rank_tasks` tool auto-materializes org task blocks into a Petri Net: task blocks become transitions, `self` is always a token, `[[wiki links]]` create entity tokens, and `depends_on` creates dependency chains via completion tokens.
+- **Materialization:** The `rank_tasks` tool auto-materializes org task blocks into a Petri Net: task blocks become transitions, `self` is always a token, `[[wiki links]]` create entity tokens, and `:REQUIRES:` creates dependency chains via completion tokens.
 
 ## Commands
 

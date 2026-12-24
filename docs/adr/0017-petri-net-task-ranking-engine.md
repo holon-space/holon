@@ -26,7 +26,7 @@ engine ranks by **WSJF = Δobjective / duration**
 the constraints that make personal ranking correct:
 
 1. **Dependency-gated availability.** A task blocked on another task (`>`
-   sequential sibling, or an explicit `depends_on`) must not be *rankable at
+   sequential sibling, or an explicit `:REQUIRES:`) must not be *rankable at
    all* until its blocker is done — not merely scored lower. A scoring function
    has no notion of "not yet enabled".
 
@@ -136,7 +136,8 @@ and returns `RankResult`. The mapping is:
   a `{id}_delegate` sub-transition that *creates* a `waiting` token, plus the
   main transition that requires (and `consume`s) that `waiting` token — the
   Petri encoding of "you can't mark it done until the delegate reports back."
-  Sequential deps and `depends_on` become input arcs on `completion` tokens
+  Sequential deps and `:REQUIRES:` targets become input arcs on `completion` tokens,
+  for both transitions of a delegated task
   (`lib.rs:1195-1212`), so a blocked task is simply *not enabled* until its
   blocker's completion token exists.
 - **The objective** is generated Rhai summing per-task weights over completion

@@ -958,17 +958,9 @@ impl TaskInfo {
             None => None,
         };
 
-        let depends_on = match props.get("depends_on") {
-            Some(HValue::String(s)) => DependsOn::from_csv(s),
-            Some(other) => {
-                return Err(PetriError::UnexpectedPropertyType {
-                    block_id: block.id.to_string(),
-                    field: "depends_on".to_string(),
-                    detail: format!("{other:?}"),
-                });
-            }
-            None => DependsOn::default(),
-        };
+        // Two arcs of a transition never bind one token, so a target that is
+        // named twice counts once.
+        let depends_on = DependsOn::from(distinct(block.requires.iter().map(|id| id.to_string())));
 
         let duration_minutes = match props.get("duration") {
             Some(v) => {
@@ -1286,6 +1278,26 @@ fn build_delegate_tokens(active: &[&TaskInfo]) -> Vec<TaskToken> {
     tokens
 }
 
+/// One arc on a completion token for each dependency of `task`.
+fn dependency_arcs(task: &TaskInfo) -> (Vec<InputArc>, Vec<OutputArc>) {
+    let arcs = task.depends_on.iter().enumerate().map(|(i, dep_id)| {
+        let bind = format!("dep_{i}");
+        let source_task = PrecondSpec::Exact(dep_id.clone());
+        let input = InputArc {
+            bind: bind.clone(),
+            token_type: "completion".to_string(),
+            precond: BTreeMap::from([("source_task".to_string(), source_task)]),
+            consume: false,
+        };
+        let output = OutputArc {
+            from: bind,
+            postcond: BTreeMap::new(),
+        };
+        (input, output)
+    });
+    arcs.unzip()
+}
+
 /// Build transitions for a single task. Returns 1 transition for self-executed
 /// tasks, 2 for delegated tasks (delegate sub-transition + main transition).
 /// `resolved` holds the prototype's values for this task.
@@ -1299,6 +1311,7 @@ fn build_task_transitions(
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut creates = Vec::new();
+    let (dependency_inputs, dependency_outputs) = dependency_arcs(task);
 
     match &task.executor {
         // `@agent:` async firing is not yet wired; until then an agent-executed
@@ -1318,20 +1331,24 @@ fn build_task_transitions(
             });
         }
         Executor::Delegated { person } => {
+            let mut delegate_inputs = vec![InputArc {
+                bind: "self".to_string(),
+                token_type: "person".to_string(),
+                precond: BTreeMap::new(),
+                consume: false,
+            }];
+            delegate_inputs.extend(dependency_inputs.iter().cloned());
+            let mut delegate_outputs = vec![OutputArc {
+                from: "self".to_string(),
+                postcond: BTreeMap::new(),
+            }];
+            delegate_outputs.extend(dependency_outputs.iter().cloned());
             transitions.push(TaskTransition {
                 id: format!("{}_delegate", task.block_id),
                 source_block_id: task.block_id.clone(),
                 label: format!("Delegate to {person}"),
-                inputs: vec![InputArc {
-                    bind: "self".to_string(),
-                    token_type: "person".to_string(),
-                    precond: BTreeMap::new(),
-                    consume: false,
-                }],
-                outputs: vec![OutputArc {
-                    from: "self".to_string(),
-                    postcond: BTreeMap::new(),
-                }],
+                inputs: delegate_inputs,
+                outputs: delegate_outputs,
                 creates: vec![CreateArc {
                     id_expr: format!("\"waiting_for_{}\"", rhai_ident_fragment(&task.block_id))
                         .parse()
@@ -1401,27 +1418,8 @@ fn build_task_transitions(
         });
     }
 
-    // Two arcs of a transition never bind one token, so a dependency that is
-    // named twice needs one arc.
-    let dependencies = distinct(task.depends_on.iter().cloned());
-    for (i, dep_id) in dependencies.iter().enumerate() {
-        let bind_name = format!("dep_{i}");
-        let mut precond = BTreeMap::new();
-        precond.insert(
-            "source_task".to_string(),
-            PrecondSpec::Exact(dep_id.clone()),
-        );
-        inputs.push(InputArc {
-            bind: bind_name.clone(),
-            token_type: "completion".to_string(),
-            precond,
-            consume: false,
-        });
-        outputs.push(OutputArc {
-            from: bind_name,
-            postcond: BTreeMap::new(),
-        });
-    }
+    inputs.extend(dependency_inputs);
+    outputs.extend(dependency_outputs);
 
     creates.push(CreateArc {
         id_expr: format!("\"completed_{}\"", rhai_ident_fragment(&task.block_id))
