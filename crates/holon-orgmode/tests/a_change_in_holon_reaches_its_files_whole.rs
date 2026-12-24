@@ -83,6 +83,7 @@ mod cut_and_pasted;
 mod lines_outside_a_copy;
 mod pages_between_lines;
 mod returned_lines;
+mod scans_that_a_rest_asks_for;
 
 /// One sibling group: its parent and its lines from first to last. A page
 /// below another page is a file of its own, so it is no line.
@@ -1733,8 +1734,11 @@ struct WatchedWrites {
     /// Set: each write of a merge base fails.
     refuses_bases: std::sync::atomic::AtomicBool,
     rest_begins: std::sync::atomic::AtomicBool,
-    /// Discovery passes that began their scan.
-    discoveries: AtomicU64,
+    /// When each discovery pass began its scan.
+    discoveries: Mutex<Vec<tokio::time::Instant>>,
+    /// From this entry of `discoveries` on, a discovery pass waits at the
+    /// begin of its scan.
+    hold_scans_from: std::sync::atomic::AtomicUsize,
     /// The file calls that started and did not return yet.
     in_flight: AtomicU64,
     /// A user save that lands right after Holon's next write of its file, and
@@ -2661,7 +2665,15 @@ impl FileSystem for WatchedWrites {
             .to_string()
             .contains("poll_new_files")
         {
-            self.discoveries.fetch_add(1, Ordering::SeqCst);
+            let now = tokio::time::Instant::now();
+            let scan = {
+                let mut discoveries = self.discoveries.lock().unwrap();
+                discoveries.push(now);
+                discoveries.len() - 1
+            };
+            while scan >= self.hold_scans_from.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         self.inner.scan_directory(root).await
     }
@@ -3146,7 +3158,8 @@ impl Vault {
             intent_drop_fault: AtomicU64::new(0),
             refuses_bases: Default::default(),
             rest_begins: Default::default(),
-            discoveries: AtomicU64::new(0),
+            discoveries: Mutex::default(),
+            hold_scans_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
             in_flight: AtomicU64::new(0),
             save_inside_write: Mutex::default(),
             edit_inside_write: Mutex::default(),
@@ -3273,24 +3286,48 @@ impl Vault {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    /// [`Self::rest`] after the fourth discovery scan since now begins. The
-    /// passes of the scans before it ended, because one loop runs them all.
+    /// [`Self::rest`] after four whole discovery scans that begin after now.
+    /// The rest asks for them, so it does not wait for the product's ticks.
+    /// Holon takes in the saves so far before the first of them, else that scan
+    /// sees the state before the save and does not count for the rest. A
+    /// poll pass comes between them, as the product's own tick makes one in
+    /// each four scans. With `HOLON_LONG_REST` set, the scans are 2 s apart as
+    /// the product's ticks are, so damage that comes seconds after the last
+    /// write is seen too.
     async fn rest_after_scans(&self) {
-        const REST_SCANS: u64 = 4;
-        let discoveries = self.fs.discoveries.load(Ordering::SeqCst);
+        const REST_SCANS: usize = 4;
+        // Between two scans a refused write has its next try, and a bulk
+        // re-render its flush after 50 ms.
+        let between = if std::env::var_os("HOLON_LONG_REST").is_some() {
+            Duration::from_secs(2)
+        } else {
+            holon_filesystem::writeback_net::CATCH_UP_BACKOFF + Duration::from_millis(50)
+        };
+        let saves = self.saves.seq.load(Ordering::SeqCst);
         let scans = async {
-            while self.fs.discoveries.load(Ordering::SeqCst) < discoveries + REST_SCANS {
+            while self.idle.processed_change_seq() < saves {
                 self.tick().await;
+            }
+            for scan in 1..=REST_SCANS {
+                let ask = self.idle.request_scan();
+                while self.idle.scans_answered() < ask {
+                    self.tick().await;
+                }
+                if scan == REST_SCANS / 2 {
+                    let passes = self.idle.polls();
+                    self.idle.request_poll();
+                    while self.idle.polls() <= passes {
+                        self.tick().await;
+                    }
+                }
+                tokio::time::sleep(between).await;
             }
         };
         tokio::time::timeout(Duration::from_secs(20), scans)
             .await
             .unwrap_or_else(|_| {
                 self.store.fail_on_faults();
-                panic!(
-                    "no rest: {} discovery scans in 20 s",
-                    self.fs.discoveries.load(Ordering::SeqCst) - discoveries
-                )
+                panic!("no rest: the {REST_SCANS} scans do not end in 20 s")
             });
         self.rest().await;
     }

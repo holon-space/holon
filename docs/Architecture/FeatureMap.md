@@ -418,6 +418,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `loro-backend-change-count`
 - `loro-compaction-peer-trimmed-below-lacked`
 - `loro-move-false-cycle-duplicate-id`
+- `loro-settle-other-doc-commit-not-settled`
 - `metamorphic-undo-facet-unchanged`
 - `metamorphic-undo-snapshot-missing`
 - `mirror-two-projections-side-by-side`

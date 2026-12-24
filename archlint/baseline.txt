@@ -5,7 +5,7 @@
 # as debt-free. Ratchet DOWN: as violations are fixed, regenerate with
 #   ./archlint/archlint --update-baseline
 # See archlint/BURNDOWN.md for the category table and burn-down priority.
-# Snapshot total: 367 violation(s) across 10 rule(s).
+# Snapshot total: 365 violation(s) across 10 rule(s).
 #
 #   deleted_cell_symbol: 2
 #   entity_uri_from_raw: 9
@@ -14,7 +14,7 @@
 #   loro_doc_escape: 16
 #   no-underscore-params: 22
 #   ok: 2
-#   physical_time: 303
+#   physical_time: 301
 #   raw_sql_in_frontend: 3
 #   sole_block_writer: 1
 
@@ -239,9 +239,7 @@ physical_time	crates/holon-orgmode/src/di.rs	backlog_disclosed_at = std::time::I
 physical_time	crates/holon-orgmode/src/di.rs	let _ = tokio::time::timeout(remaining, notified).await;
 physical_time	crates/holon-orgmode/src/di.rs	let deadline = tokio::time::Instant::now() + timeout;
 physical_time	crates/holon-orgmode/src/di.rs	let mut backlog_disclosed_at = std::time::Instant::now();
-physical_time	crates/holon-orgmode/src/di.rs	let mut discovery_tick = tokio::time::interval(tokio::time::Duration::from_secs(2));
-physical_time	crates/holon-orgmode/src/di.rs	let mut poll_tick = tokio::time::interval(tokio::time::Duration::from_secs(5));
-physical_time	crates/holon-orgmode/src/di.rs	let mut rerender_flush_tick = tokio::time::interval(tokio::time::Duration::from_millis(50));
+physical_time	crates/holon-orgmode/src/di.rs	let mut tick = tokio::time::interval(period);
 physical_time	crates/holon-orgmode/src/di.rs	let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
 physical_time	crates/holon-orgmode/src/di.rs	let t_file = std::time::Instant::now();
 physical_time	crates/holon-orgmode/src/di.rs	let t_file = std::time::Instant::now();
