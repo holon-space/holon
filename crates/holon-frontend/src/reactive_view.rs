@@ -1259,11 +1259,19 @@ impl ReactiveView {
                 pass.row(judge);
                 pass.finish();
             };
+            // Kept apart from the counted rows, so a profile change in the
+            // middle of a batch judges the rows before it.
+            let batch = Mutex::new(Vec::new());
             futures::future::join(
                 report.drive_batches(
                     rows,
-                    |diff| counted.lock().unwrap().apply(diff),
-                    || profiles.interpreting(judge),
+                    |diff| batch.lock().unwrap().push(diff),
+                    || {
+                        for diff in batch.lock().unwrap().drain(..) {
+                            counted.lock().unwrap().apply(diff);
+                        }
+                        profiles.interpreting(judge);
+                    },
                 ),
                 profiles.drive(&|| true, &rejudge),
             )
@@ -1859,12 +1867,14 @@ impl ReactiveView {
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    let delivered = report.drained_through(|| {
+                    let whole = report.drained_through(|| {
                         while let Some(Some(queued)) = diff_stream.next().now_or_never() {
                             queued.into_iter().for_each(&mut apply_one);
                         }
                     });
-                    report.applied(delivered);
+                    if let Some(delivered) = whole {
+                        report.applied(delivered);
+                    }
                 }
             }
         };
@@ -2698,13 +2708,19 @@ impl DriverReport {
     /// row diffs are queued before it is counted, so the batches read before a
     /// drain are in it; the drain can also take the notice of a later batch,
     /// so that batch is drained and reported now, else nothing wakes the
-    /// driver for it.
-    fn drained_through(&self, mut drain: impl FnMut()) -> holon_api::live_data::Delivered {
+    /// driver for it. `None` when the drain can hold a part of a batch: its
+    /// delivery wakes the driver.
+    fn drained_through(&self, mut drain: impl FnMut()) -> Option<holon_api::live_data::Delivered> {
         let mut delivered = self.delivered_so_far();
         loop {
             drain();
+            // Read before the count: a batch that ends in between is counted.
+            let in_batch = self
+                .0
+                .as_ref()
+                .is_some_and(|inner| inner.delivery.in_batch());
             match self.delivered_so_far() {
-                now if now == delivered => return delivered,
+                now if now == delivered => return (!in_batch).then_some(delivered),
                 now => delivered = now,
             }
         }
@@ -2728,8 +2744,8 @@ impl DriverReport {
         self.drive_batches(diffs, apply, || {}).await;
     }
 
-    /// [`Self::drive`], with `settle` run once per drained batch before the
-    /// batch is reported.
+    /// [`Self::drive`], with `settle` run on whole batches only, before they
+    /// are reported.
     async fn drive_batches<T: Clone + Send + 'static>(
         self,
         diffs: std::pin::Pin<Box<dyn futures_signals::signal_vec::SignalVec<Item = T> + Send>>,
@@ -2741,13 +2757,15 @@ impl DriverReport {
         let mut events = self.events(diffs);
         while let Some(first) = events.next().await {
             first.into_iter().for_each(&mut apply);
-            let delivered = self.drained_through(|| {
+            let whole = self.drained_through(|| {
                 while let Some(Some(event)) = events.next().now_or_never() {
                     event.into_iter().for_each(&mut apply);
                 }
             });
-            settle();
-            self.applied(delivered);
+            if let Some(delivered) = whole {
+                settle();
+                self.applied(delivered);
+            }
         }
     }
 }

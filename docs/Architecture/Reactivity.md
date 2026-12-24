@@ -30,7 +30,7 @@ Three refinements that make this precise:
    missing signal into an error. The hop from a provider's rows to a view's
    items (a started `ReactiveView` driver on tokio) reports to the
    `UiWatermark`: the tree, flat and grouped drivers owe each provider batch
-   (`RowDelivery`) until they wrote it; the tree and flat drivers owe a focus
+   (`RowDelivery`) until they wrote it, and report only whole batches; the tree and flat drivers owe a focus
    change, the flat and grouped drivers a space change, the flat driver a
    profile-cache or item-template change, and the partitioned driver each
    `parent_space` change, until they re-interpreted their rows for the

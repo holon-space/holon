@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -891,6 +892,7 @@ impl Routers {
 pub struct RowDelivery {
     label: String,
     state: futures_signals::signal::Mutable<Delivered>,
+    in_batch: AtomicBool,
     consumers: Mutex<Vec<std::sync::Weak<DeliveryCursor>>>,
 }
 
@@ -907,6 +909,7 @@ impl RowDelivery {
         Self {
             label: label.into(),
             state: futures_signals::signal::Mutable::new(Delivered::default()),
+            in_batch: AtomicBool::new(false),
             consumers: Mutex::new(Vec::new()),
         }
     }
@@ -925,6 +928,16 @@ impl RowDelivery {
     /// reads it.
     pub fn delivered_so_far(&self) -> Delivered {
         self.state.get()
+    }
+
+    /// The rows of a batch follow; [`Self::delivered`] ends it.
+    pub fn begin(&self) {
+        self.in_batch.store(true, Ordering::Release);
+    }
+
+    /// The rows can hold a part of a batch that is not counted yet.
+    pub fn in_batch(&self) -> bool {
+        self.in_batch.load(Ordering::Acquire)
     }
 
     /// Changes after each [`Self::delivered`], also for a batch that changed
@@ -962,6 +975,9 @@ impl RowDelivery {
         let mut state = self.state.lock_mut();
         state.batches += 1;
         state.seq = state.seq.max(seq);
+        // Before the unlock wakes a consumer, which must not find the batch
+        // still open: no later wake comes for it.
+        self.in_batch.store(false, Ordering::Release);
     }
 }
 

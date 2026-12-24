@@ -1285,6 +1285,19 @@ fn fixed_gaps() -> Vec<Gaps> {
         steps: vec![Set(0, None)],
     };
     out.extend([lost(false), lost(true)]);
+    // The first line of the first batch has no value, a later one has.
+    out.push(Gaps {
+        tree: false,
+        descending: false,
+        declared: false,
+        gives_sort_key: true,
+        lines: vec![
+            (0x1111 << 112, None),
+            (0x8888 << 112, Some(1)),
+            (0xffff << 112, None),
+        ],
+        steps: vec![],
+    });
     out
 }
 

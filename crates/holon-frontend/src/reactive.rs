@@ -1340,6 +1340,12 @@ impl ReactiveRenderedRows {
         }
     }
 
+    /// The rows of an engine batch follow: until [`Self::delivered`] nothing
+    /// is judged on them.
+    pub fn begin_batch(&self) {
+        self.delivery.begin();
+    }
+
     /// The rows hold engine batch `seq`: the collections built from them owe
     /// it until their drivers wrote it.
     pub fn delivered(&self, seq: u64) {
@@ -1536,6 +1542,7 @@ impl ReactiveRenderedRows {
                     .swap(generation, std::sync::atomic::Ordering::AcqRel)
                     != generation;
                 let mut snapshot_keys: Vec<EntityUri> = Vec::new();
+                self.begin_batch();
                 for change in batch.inner.items {
                     // UiEvent::Data carries Change<DataRow> (MapChange) for FFI
                     // compat, but the data was enriched by forward_data_stream
@@ -3934,6 +3941,7 @@ impl ReactiveEngine {
                                         reactive.set_degraded(note.clone());
                                     }
                                 }
+                                reactive.begin_batch();
                                 for enriched_change in batch.inner.items {
                                     reactive.apply_change(enriched_change, 1);
                                 }

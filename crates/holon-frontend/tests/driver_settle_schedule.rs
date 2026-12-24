@@ -81,6 +81,20 @@ enum ArmedTrip {
 }
 
 impl WatchedServices {
+    fn new(interpret_delay: Duration, rt_handle: &tokio::runtime::Handle) -> Self {
+        Self {
+            interpreter: Arc::new(holon_frontend::shadow_builders::build_shadow_interpreter()),
+            watermark: UiWatermark::new(None),
+            profiles: Mutable::new(Arc::new(ProfileCache::empty())),
+            published: Arc::default(),
+            focus: Mutable::new(None),
+            trip: Arc::default(),
+            interpret_delay,
+            rt_handle: rt_handle.clone(),
+            link_classifier: Arc::new(holon_api::link_parser::LinkTargetClassifier::default()),
+        }
+    }
+
     fn take_trip(&self, ctx: &RenderContext) -> Option<ArmedTrip> {
         let Some(Value::String(id)) = ctx.row().get("id") else {
             return None;
@@ -779,18 +793,8 @@ impl Run {
             .enable_all()
             .build()
             .expect("test runtime");
-        let services_watermark = UiWatermark::new(None);
-        let services = WatchedServices {
-            interpreter: Arc::new(holon_frontend::shadow_builders::build_shadow_interpreter()),
-            watermark: services_watermark.clone(),
-            profiles: Mutable::new(Arc::new(ProfileCache::empty())),
-            published: Arc::default(),
-            focus: Mutable::new(None),
-            trip: Arc::default(),
-            interpret_delay: case.interpret_delay,
-            rt_handle: rt.handle().clone(),
-            link_classifier: Arc::new(holon_api::link_parser::LinkTargetClassifier::default()),
-        };
+        let services = WatchedServices::new(case.interpret_delay, rt.handle());
+        let services_watermark = services.watermark.clone();
         let providers = (0..PROVIDERS)
             .map(|p| {
                 let rows = ReactiveRenderedRows::labeled(label(p));
@@ -930,6 +934,7 @@ impl Run {
                 seq,
             } => {
                 let p = *provider as usize;
+                self.providers[p].begin_batch();
                 for change in changes {
                     self.apply_row_change(p, *change);
                 }
@@ -2196,5 +2201,161 @@ fn a_partitioned_view_settles_on_each_resize() {
     .run(&partitioned_case(), |case| {
         settles(&case).map_err(TestCaseError::fail)
     })
+    .unwrap();
+}
+
+/// What comes in one engine batch of a view that sorts by `weight`.
+#[derive(Clone, Copy, Debug)]
+enum InBatch {
+    /// A row arrives or changes; `None`: it does not have the column.
+    Row(u8, Option<i64>),
+    /// The profiles are published again between two rows.
+    Profiles,
+}
+
+fn in_batch() -> impl Strategy<Value = InBatch> {
+    prop_oneof![
+        4 => (0..ROWS, prop::option::of(0i64..3)).prop_map(|(row, weight)| InBatch::Row(row, weight)),
+        1 => Just(InBatch::Profiles),
+    ]
+}
+
+/// How many warnings came that a view sorts by a column no row has.
+#[derive(Clone, Default)]
+struct UnknownColumns(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for UnknownColumns {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Message(bool);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= field.name() == "message"
+                    && format!("{value:?}").contains("sorts by a column that no row has");
+            }
+        }
+        let mut message = Message(false);
+        event.record(&mut message);
+        if message.0 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// One thread, and every task runs until it waits after each part of a batch:
+/// so each part is seen by the drivers, in each run.
+fn run_whole_batches(batches: &[Vec<InBatch>]) -> Result<(), String> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    async fn all_tasks_wait() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+    static CASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let case = CASES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let warnings = UnknownColumns::default();
+    let _capture =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let warned = || warnings.0.load(std::sync::atomic::Ordering::SeqCst);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let services = WatchedServices::new(Duration::ZERO, rt.handle());
+    let rows = Arc::new(ReactiveRenderedRows::labeled(format!(
+        "whole batches {case}"
+    )));
+    rows.set_generation(1);
+    let view = ReactiveView::new_collection(
+        CollectionConfig {
+            layout: CollectionVariant::from_name("list", 0.0).expect("`list` is registered"),
+            item_template: text_of(content_column()),
+            sort_key: Some(holon_api::render_eval::SortKey::parse("weight").expect("a sort key")),
+            virtual_child: None,
+            rules: Vec::new(),
+            context_root_id: None,
+        },
+        rows.clone(),
+        None,
+        None,
+    );
+    rt.block_on(async {
+        view.start(Arc::new(services.clone()), rt.handle());
+        all_tasks_wait().await;
+        let mut model: BTreeMap<u8, Option<i64>> = BTreeMap::new();
+        let mut asked = 0;
+        for (n, batch) in batches.iter().enumerate() {
+            rows.begin_batch();
+            for part in batch {
+                match *part {
+                    InBatch::Row(row, weight) => {
+                        let mut data: DataRow = HashMap::from([
+                            ("id".to_string(), Value::String(row_id(row))),
+                            ("content".to_string(), Value::String("x".to_string())),
+                        ]);
+                        data.extend(weight.map(|w| ("weight".to_string(), Value::Integer(w))));
+                        let data = EnrichedRow::from_raw(data, |_| HashMap::new());
+                        let change = match model.insert(row, weight) {
+                            Some(_) => Change::Updated {
+                                id: row_id(row),
+                                data,
+                                origin: remote(),
+                            },
+                            None => Change::Created {
+                                data,
+                                origin: remote(),
+                            },
+                        };
+                        rows.apply_change(change, 1);
+                    }
+                    InBatch::Profiles => {
+                        services.profiles.set(Arc::new(ProfileCache::empty()));
+                    }
+                }
+                all_tasks_wait().await;
+                if warned() != asked {
+                    return Err(format!("batch {n}: warned at {part:?}, before its end"));
+                }
+            }
+            rows.delivered(n as u64 + 1);
+            all_tasks_wait().await;
+            if !model.is_empty() && model.values().all(Option::is_none) {
+                asked = 1;
+            }
+            let owed = services.watermark.owed();
+            if warned() != asked || !owed.is_empty() {
+                return Err(format!(
+                    "after batch {n}, rows {model:?}: {} warnings, asked for {asked}; owed: \
+                     {owed:?}",
+                    warned()
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The rows of a batch come one by one, so a part of it can lack a column that
+/// the batch has.
+#[test]
+fn a_sort_column_is_judged_on_whole_batches() {
+    use InBatch::Profiles;
+    use InBatch::Row;
+    for fixed in [
+        vec![vec![Row(0, None), Row(1, Some(1))]],
+        vec![vec![Row(0, None), Profiles, Row(1, Some(1))]],
+        vec![vec![Row(0, Some(1))], vec![Row(0, None), Row(1, Some(1))]],
+        vec![vec![], vec![Row(0, None)], vec![Row(0, Some(1))]],
+    ] {
+        run_whole_batches(&fixed).unwrap_or_else(|e| panic!("fixed case {fixed:?}: {e}"));
+    }
+    TestRunner::new(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(
+        &prop::collection::vec(prop::collection::vec(in_batch(), 0..5), 1..5),
+        |batches| run_whole_batches(&batches).map_err(TestCaseError::fail),
+    )
     .unwrap();
 }
