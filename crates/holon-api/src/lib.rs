@@ -171,6 +171,11 @@ pub use ui_watcher::UiWatcher;
 /// change.
 pub const SOURCE_TEXT_FIELD: &str = "source_text";
 
+/// The `set_field` param of a text a person typed: the text the editor held
+/// before the key. A CRDT store writes only what the person changed in it, at
+/// its place in the stored text, which can hold letters of another device.
+pub const BEFORE_TEXT_PARAM: &str = "before_text";
+
 /// Fixed root layout block ID — must match `:ID:` property on the root heading
 /// in index.org. Stored with the `block:` EntityUri scheme prefix.
 pub const ROOT_LAYOUT_BLOCK_ID: &str = "block:root-layout";

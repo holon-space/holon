@@ -415,7 +415,9 @@ fn a_case() -> impl Strategy<Value = Case> {
             |((kind, editor), before, word, after, carets, rounds)| Case {
                 kind,
                 editor,
-                before,
+                // An emptied task shows no space behind its keyword, so the
+                // word would have no fixed start there.
+                before: if kind == Kind::Task { "say " } else { before },
                 carets: carets.map(|at| at.index(word.len() + 1)),
                 word: word.into_iter().collect(),
                 after,

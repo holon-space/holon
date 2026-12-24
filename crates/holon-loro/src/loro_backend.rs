@@ -1065,6 +1065,13 @@ fn diff_blocks_changed(a: &SnapshotBlock, b: &SnapshotBlock) -> bool {
 
 // -- Writing block data to tree node metadata --
 
+/// The stored text around one [`LoroBackend::splice_block_text`].
+#[derive(Debug)]
+pub struct SplicedText {
+    pub old: holon_api::MarkedText,
+    pub new_text: String,
+}
+
 fn update_text_field(
     doc: &loro::LoroDoc,
     meta: &loro::LoroMap,
@@ -3646,6 +3653,74 @@ impl LoroBackend {
             origin: ChangeOrigin::local_with_current_span(),
         });
         Ok(())
+    }
+
+    /// Write what a person changed when they typed `typed` over `before`, at
+    /// its place in the stored text. Letters another device put there stay.
+    /// `marks` index `typed` and replace the marks of the block.
+    pub async fn splice_block_text(
+        &self,
+        id: &str,
+        before: &str,
+        typed: &str,
+        marks: Option<&[holon_api::MarkSpan]>,
+    ) -> Result<SplicedText, ApiError> {
+        let target = self.resolve_write_target_checked(id).await?;
+        let (write_doc, tree_id) = self.target_doc(&target);
+
+        let (spliced, changed) = write_doc
+            .with_write(WriteOrigin::BlockOps, |doc| {
+                let meta = doc.get_tree(TREE_NAME).get_meta(tree_id)?;
+                let is_source = meta.get_typed(CONTENT_TYPE, |val| {
+                    val.as_string().map(|s| s.as_str() == "source")
+                }) == Some(true);
+                let key = if is_source { SOURCE_CODE } else { CONTENT_RAW };
+                let text = crate::mergeable_child::ensure_text(&meta, key)?;
+                let old = holon_api::MarkedText {
+                    text: text.to_string(),
+                    marks: read_marks_from_text(&text),
+                };
+                let trimmed = before != old.text
+                    && holon_api::content_canonical::canonicalize_stored_content(before, is_source)
+                        == old.text;
+                let edits = crate::typed_splice::typed_edits(before, typed, &old.text, trimmed);
+                crate::doc_lock::mutate_guarded(doc, "a typed text splice", || {
+                    crate::typed_splice::apply(&text, &edits)
+                })?;
+                let new_text = text.to_string();
+                let mut changed = !edits.is_empty();
+                if let Some(marks) = marks {
+                    anyhow::ensure!(
+                        !is_source || marks.is_empty(),
+                        "source blocks cannot carry inline marks"
+                    );
+                    let marks = crate::typed_splice::carry_marks(marks, typed, &new_text)?;
+                    if marks != read_marks_from_text(&text) {
+                        crate::doc_lock::mutate_guarded(doc, "a typed mark write", || {
+                            set_marks(&text, &marks)
+                        })?;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
+                    doc.commit();
+                }
+                Ok((SplicedText { old, new_text }, changed))
+            })
+            .map_err(|e| ApiError::InternalError {
+                message: format!("Failed to write the typed text of block {id}: {e:#}"),
+            })?;
+
+        if changed {
+            let block = self.get_block(id).await?;
+            self.emit_change(Change::Updated {
+                id: id.to_string(),
+                data: block,
+                origin: ChangeOrigin::local_with_current_span(),
+            });
+        }
+        Ok(spliced)
     }
 
     /// Write `content` onto a node the caller has established is content-less

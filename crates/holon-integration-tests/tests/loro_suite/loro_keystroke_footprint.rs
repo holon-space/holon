@@ -98,16 +98,19 @@ fn a_keystroke_on_the_loro_authority_changes_only_its_block() {
             "bravo typed\nsecond line\n** looks like a child",
             "DONE bravo again",
         ];
+        let mut shown = "Bravo";
         for source in sources {
             let before = loro_blocks(&env).await;
             env.engine()
                 .commit_keystroke(SourceKeystroke {
                     id: TYPED.to_string(),
                     source: source.to_string(),
+                    before: shown.to_string(),
                     write_seq: None,
                 })
                 .await
                 .unwrap_or_else(|e| panic!("commit_keystroke({source:?}): {e:#}"));
+            shown = source;
             let written = loro_blocks(&env).await;
             settle(&env).await;
             let settled = loro_blocks(&env).await;

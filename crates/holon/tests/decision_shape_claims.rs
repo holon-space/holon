@@ -521,6 +521,7 @@ async fn a_keystroke_into_a_child_of_a_claimed_decision_waits_for_the_held_write
     let keystroke = tokio::spawn(engine.commit_keystroke(holon_api::SourceKeystroke {
         id: OPTION_B.to_string(),
         source: "Turso db".to_string(),
+        before: "Turso".to_string(),
         write_seq: None,
     }));
     let waited = waiting(

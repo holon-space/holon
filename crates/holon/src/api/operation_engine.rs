@@ -3166,6 +3166,15 @@ impl DispatchingOperationEngine {
 
         let vocabulary = self.document_vocabulary(SOURCE_TEXT_FIELD, &id).await?;
         let parsed = converge_keyword_headed(&source, &vocabulary);
+        let content_before = params
+            .get(holon_api::BEFORE_TEXT_PARAM)
+            .and_then(|v| v.as_string())
+            .map(
+                |before| match converge_keyword_headed(before, &vocabulary) {
+                    Some(p) => p.stripped,
+                    None => before.to_string(),
+                },
+            );
         let (content, keyword) = match &parsed {
             Some(p) => (p.stripped.clone(), p.keyword.keyword.clone()),
             // Empty string is how `set_field("task_state")` clears the property
@@ -3180,10 +3189,16 @@ impl DispatchingOperationEngine {
             p.insert("id".into(), Value::String(id.clone()));
             p.insert("field".into(), Value::String(field.to_string()));
             p.insert("value".into(), Value::String(value.to_string()));
-            if field == "content"
-                && let Some(seq) = &write_seq
-            {
-                p.insert("write_seq".into(), seq.clone());
+            if field == "content" {
+                if let Some(seq) = &write_seq {
+                    p.insert("write_seq".into(), seq.clone());
+                }
+                if let Some(before) = &content_before {
+                    p.insert(
+                        holon_api::BEFORE_TEXT_PARAM.into(),
+                        Value::String(before.clone()),
+                    );
+                }
             }
             p
         };
@@ -4898,6 +4913,10 @@ impl OperationEngine for DispatchingOperationEngine {
         params.insert("id".into(), Value::String(keystroke.id));
         params.insert("field".into(), Value::String(SOURCE_TEXT_FIELD.into()));
         params.insert("value".into(), Value::String(keystroke.source));
+        params.insert(
+            holon_api::BEFORE_TEXT_PARAM.into(),
+            Value::String(keystroke.before),
+        );
         if let Some(seq) = keystroke.write_seq {
             params.insert("write_seq".into(), Value::Integer(seq));
         }

@@ -1885,6 +1885,19 @@ impl OperationDispatcher {
                                     "value".into(),
                                     holon_api::Value::String(label.clone()),
                                 );
+                                if let Some(before) = params
+                                    .get(holon_api::BEFORE_TEXT_PARAM)
+                                    .and_then(|v| v.as_string())
+                                {
+                                    let (before, _) = holon_org_format::extract_block_marks_with(
+                                        before,
+                                        &self.link_classifier,
+                                    );
+                                    params.insert(
+                                        holon_api::BEFORE_TEXT_PARAM.into(),
+                                        holon_api::Value::String(before),
+                                    );
+                                }
                                 Some((id, label, marks))
                             }
                             None => None,
@@ -2053,6 +2066,12 @@ impl OperationDispatcher {
                 // - Unreadable provider (test stubs): fail safe — dispatch only
                 //   when the new content actually yields marks (a link was
                 //   typed); never null on an unknown prior state.
+                // The marks of a typed text index the text the editor holds,
+                // which can differ from the stored one.
+                let typed_label = params
+                    .contains_key(holon_api::BEFORE_TEXT_PARAM)
+                    .then(|| params.get("value").cloned())
+                    .flatten();
                 let content_marks_followup: Option<(String, holon_api::Value)> =
                     if let Some((id, label, extracted)) = content_edit {
                         let marks_value = |marks: &[holon_api::MarkSpan]| {
@@ -2126,6 +2145,9 @@ impl OperationDispatcher {
                     marks_params.insert("id".into(), holon_api::Value::String(id));
                     marks_params.insert("field".into(), holon_api::Value::String("marks".into()));
                     marks_params.insert("value".into(), marks_value);
+                    if let Some(label) = typed_label {
+                        marks_params.insert(holon_api::BEFORE_TEXT_PARAM.into(), label);
+                    }
                     provider
                         .execute_operation(&resolved_entity_name_typed, "set_field", marks_params)
                         .await
