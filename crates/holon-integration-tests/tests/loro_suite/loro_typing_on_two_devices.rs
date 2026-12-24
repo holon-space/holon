@@ -371,13 +371,16 @@ async fn type_on_two_devices(case: &Case) -> TestCaseResult {
         sync(&devices);
         if case.editor == Editor::ShowsPeer {
             for device in &mut devices {
-                let anchor = device.letter_before_caret(word_start);
+                let left = device.body()[word_start..device.caret].to_string();
                 device.show_stored();
-                // The caret stays behind the letter it stood behind; when the
-                // other device erased that letter, at the start of the word.
-                device.caret = anchor
-                    .and_then(|c| device.body()[word_start..].rfind(c).map(|at| (c, at)))
-                    .map_or(word_start, |(c, at)| word_start + at + c.len_utf8());
+                // The caret stays behind the nearest letter to its left that
+                // the other device did not erase.
+                let body = device.body();
+                device.caret = left
+                    .chars()
+                    .rev()
+                    .find_map(|c| body[word_start..].rfind(c).map(|at| at + c.len_utf8()))
+                    .map_or(word_start, |at| word_start + at);
             }
         }
     }
@@ -838,6 +841,30 @@ fn scenes() -> Vec<Scene> {
             ],
         ),
         (
+            "the other device types in a word that the person marks",
+            LINES,
+            HELP,
+            vec![
+                PeerTypes("say heXlp now"),
+                Sync,
+                Types("say ~helpa~ now"),
+                Stored("say ~heXlpa~ now"),
+                Undo(Applied),
+                Stored("say heXlp now"),
+            ],
+        ),
+        (
+            "a key in a marked word that the other device unmarks",
+            LINES,
+            "say ~help~ now",
+            vec![
+                PeerTypes("say help now"),
+                Sync,
+                Types("say ~heXlp~ now"),
+                Stored("say heXlp now"),
+            ],
+        ),
+        (
             "undo of an erased letter in a mark",
             LINES,
             "say ~help~ now",
@@ -1267,6 +1294,7 @@ fn undo_takes_back_only_the_persons_letters() {
 /// a word, so a word is marked as a whole or not at all.
 const WORDS: [&str; 3] = ["ab", "cd", "ef"];
 const MARKS: [InlineMark; 2] = [InlineMark::Bold, InlineMark::Italic];
+const WORD_MARKS: [(usize, usize); 6] = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)];
 
 /// One drawn step in a marked text; `peer`: the other device does it.
 #[derive(Debug, Clone)]
@@ -1314,20 +1342,24 @@ fn word_at(text: &str, word: usize) -> std::ops::Range<usize> {
     ends.next().expect("two letters")..ends.next().expect("two letters") + 1
 }
 
-type WordMarks = [[bool; MARKS.len()]; WORDS.len()];
+/// For each mark of each word: is it there? `None`: on a part of the word.
+type WordMarks = [[Option<bool>; MARKS.len()]; WORDS.len()];
 
-/// Which word has which mark. Each mark covers whole words, one by one.
-fn word_marks(device: &Device) -> Result<WordMarks, String> {
+fn word_marks(device: &Device) -> WordMarks {
     let block = stored(&device.doc).block;
-    let mut found = WordMarks::default();
-    for span in block.marks.as_deref().unwrap_or_default() {
-        let word = (0..WORDS.len())
-            .find(|w| word_at(&block.content, *w) == (span.start..span.end))
-            .ok_or_else(|| format!("{span:?} covers no whole word of {:?}", block.content))?;
-        let mark = MARKS.iter().position(|m| *m == span.mark);
-        found[word][mark.ok_or_else(|| format!("nobody set {span:?}"))?] = true;
-    }
-    Ok(found)
+    let spans = block.marks.unwrap_or_default();
+    std::array::from_fn(|word| {
+        let place = word_at(&block.content, word);
+        std::array::from_fn(|mark| {
+            let on = |at: usize| {
+                spans
+                    .iter()
+                    .any(|s| s.mark == MARKS[mark] && (s.start..s.end).contains(&at))
+            };
+            let first = on(place.start);
+            place.clone().all(|at| on(at) == first).then_some(first)
+        })
+    })
 }
 
 async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<(), String> {
@@ -1336,16 +1368,19 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
         content[*word] = format!("*{}*", content[*word]);
     }
     let mut devices = two_devices(kind, &content.join(" ")).await;
-    let at_first = word_marks(&devices[0])?;
+    let at_first = word_marks(&devices[0]);
     let mut touched = Touched::default();
     let mut marked_by = [[[false; MARKS.len()]; WORDS.len()]; 2];
     for draw in draws {
         match draw {
+            MarkDraw::Mark { peer, word, .. } | MarkDraw::Letter { peer, word, .. }
+                if word_marks(&devices[usize::from(*peer)])[*word].contains(&None) => {}
             MarkDraw::Mark { peer, .. } | MarkDraw::Letter { peer, .. } => {
                 let device = &mut devices[usize::from(*peer)];
                 if *peer {
                     device.show_stored();
                 }
+                let before = word_marks(device);
                 let (mut text, mut marks) = holon_org_format::extract_block_marks(&device.body());
                 let mut wanted = None;
                 let (word, at) = match draw {
@@ -1385,13 +1420,12 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
                 }
                 holon_api::canonicalize_marks(&mut marks);
                 let line = holon_org_format::render_inline_marks(&text, &marks);
-                let before = word_marks(device)?;
                 device.types(&line).await;
                 let mut expected = before;
                 if let Some((word, mark, there)) = wanted {
-                    expected[word][mark] = there;
+                    expected[word][mark] = Some(there);
                 }
-                let after = word_marks(device)?;
+                let after = word_marks(device);
                 if after != expected {
                     return Err(format!(
                         "{draw:?}: the marks are {after:?}, not {expected:?}"
@@ -1403,21 +1437,31 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
             MarkDraw::Undo => drop(step_back(&mut devices[0], &touched, false).await?),
             MarkDraw::Redo => drop(step_back(&mut devices[0], &touched, true).await?),
         }
-        word_marks(&devices[0])?;
+        // Only where both changed the same mark can it be on a part of a word.
+        for (word, mark) in WORD_MARKS {
+            if word_marks(&devices[0])[word][mark].is_none()
+                && !marked_by.iter().all(|by| by[word][mark])
+            {
+                return Err(format!(
+                    "{draw:?}: {:?} is on a part of {:?}",
+                    MARKS[mark], WORDS[word]
+                ));
+            }
+        }
     }
     sync(&devices);
 
-    let of_the_other = word_marks(&devices[1])?;
+    let of_the_other = word_marks(&devices[1]);
     let mine = &mut devices[0];
     all_back(mine, &touched, true).await?;
-    let newest = word_marks(mine)?;
+    let newest = word_marks(mine);
     let newest_text = held(mine);
     all_back(mine, &touched, false).await?;
-    let oldest = word_marks(mine)?;
+    let oldest = word_marks(mine);
     let oldest_text = held(mine);
     all_back(mine, &touched, true).await?;
-    let again = word_marks(mine)?;
-    for (word, mark) in (0..WORDS.len()).flat_map(|w| (0..MARKS.len()).map(move |m| (w, m))) {
+    let again = word_marks(mine);
+    for (word, mark) in WORD_MARKS {
         // Where both changed the same mark, either one may count.
         let (undone, redone) = match marked_by.map(|by| by[word][mark]) {
             [true, true] => continue,
@@ -1427,7 +1471,7 @@ async fn marks_among(kind: Kind, first: &[usize], draws: &[MarkDraw]) -> Result<
         for (step, held, expected) in [("undone", oldest, undone), ("redone", again, redone)] {
             if held[word][mark] != expected {
                 return Err(format!(
-                    "{step}: {:?} of {:?} is {}",
+                    "{step}: {:?} of {:?} is {:?}",
                     MARKS[mark], WORDS[word], held[word][mark]
                 ));
             }
