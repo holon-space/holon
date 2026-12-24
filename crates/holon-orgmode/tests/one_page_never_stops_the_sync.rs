@@ -64,15 +64,16 @@ enum Step {
     Save(usize, Text),
     /// Holon turns the page into a line of the page `Notes`.
     MakeLine(usize),
-    /// Holon turns that line into a page again, as an undo does. Not drawn to
-    /// its end while the old file is refused: the write of `Notes` then waits
-    /// for that file.
+    /// Holon turns that line into a page again, as an undo does.
     MakePage(usize),
     /// The user deletes the file of a line.
     Lose(usize),
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
     SaveUnanswered(usize, Text, Answer),
+    /// The same while Holon is closed; it starts while the file does not
+    /// answer.
+    SavedWhileClosed(usize, Text, Answer),
     /// Holon changes the line of the page and one of another page, and only the
     /// pass over all files writes them. The file of the page does not answer.
     EditUnanswered(usize, Answer),
@@ -82,6 +83,10 @@ enum Step {
     /// Holon has three pages without a file; the path of the second does not
     /// answer at first.
     NewPages(Answer),
+    /// Holon gives three pages new names while their files are refused. Then
+    /// the files read again, and the new path of the second does not answer at
+    /// first.
+    NewNames(Answer, Again),
     /// The user copies a line from the file `Other` into the file of the page,
     /// in this form of [`COPIES`], and then cuts it from `Other`.
     TakeLine(usize, usize),
@@ -117,6 +122,19 @@ enum Answer {
     NoRead,
     NoStat,
 }
+
+/// How the files of [`Step::NewNames`] read again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Again {
+    /// The user saves one after the other.
+    Saved,
+    /// As `Saved`, but at first no new path answers.
+    SavedAllFail,
+    /// The user saves them while Holon is closed.
+    WhileClosed,
+}
+
+const AGAIN: [Again; 3] = [Again::Saved, Again::SavedAllFail, Again::WhileClosed];
 
 /// More polls than the write-back tries again by itself.
 const POLLS: usize = 4;
@@ -314,12 +332,19 @@ async fn boot(v: &mut Vault, fs: &Arc<CountedReads>) {
         .into_iter()
         .filter(|p| formats.handles(p))
     {
-        read(v, &path).await;
+        let answers = !fs.fails.lock().unwrap().contains_key(&path);
+        match v.controller.on_file_changed(&path).await {
+            Err(e) if answers && !e.is::<holon_filesystem::AdapterRefusal>() => {
+                panic!("{}: {e:#}", path.display())
+            }
+            _ => {}
+        }
     }
     v.controller
         .finish_initial_scan(30_000)
         .await
         .expect("finish the scan");
+    v.controller.materialize_missing_page_files().await.unwrap();
 }
 
 /// The file changed; false when Holon refused its text.
@@ -481,15 +506,19 @@ impl Page {
     async fn save_unanswered(
         &mut self,
         v: &mut Vault,
-        fs: &CountedReads,
+        fs: &Arc<CountedReads>,
         n: usize,
         saved: Text,
         fails: Answer,
+        while_closed: bool,
     ) {
         let known = std::mem::replace(&mut self.on_disk, text(n, saved));
         std::fs::write(&self.path, &self.on_disk).unwrap();
         fs.fails.lock().unwrap().insert(self.path.clone(), fails);
         let before = v.disclosures.calls().len();
+        if while_closed {
+            boot(v, fs).await;
+        }
         let words = format!("unreported {before}");
         write_other(v, &words);
         for _ in 0..POLLS {
@@ -501,7 +530,10 @@ impl Page {
             "the poll stops at the file of another page"
         );
         if fails == Answer::NoRead {
-            open_stall(v, &self.path).expect("no notice for a file that gives no answer");
+            assert!(
+                open_stall(v, &self.path).is_some() || open_refusal(v, &self.path).is_some(),
+                "no notice for a file that gives no answer"
+            );
         }
         fs.fails.lock().unwrap().clear();
         poll(v).await;
@@ -639,6 +671,15 @@ impl Page {
             },
         )
         .await;
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        assert!(
+            !notes.contains(self.id.id()),
+            "the page stands in the file that held its line: {notes}"
+        );
+        if self.refused {
+            self.owes = true;
+            return;
+        }
         let notices = v.disclosures.calls().split_off(before);
         self.settled(v, &notices);
     }
@@ -742,6 +783,12 @@ impl Page {
                 self.on_disk
             );
         }
+        let refusal = open_refusal(v, &self.path);
+        assert_eq!(
+            refusal.is_some(),
+            self.refused,
+            "the notice of a refused text: {refusal:?}"
+        );
         let copies = self.copies();
         for saved in &self.saved_as_line {
             assert!(
@@ -754,13 +801,22 @@ impl Page {
 
 /// The notice that says why the file at `path` and Holon do not agree.
 fn open_stall(v: &Vault, path: &Path) -> Option<String> {
-    let stalled = format!("stalled {}: ", path.display());
-    let resumed = format!("resumed {}", path.display());
+    open_notice(v, path, "stalled", "resumed")
+}
+
+/// The notice that Holon could not take the text of the file at `path`.
+fn open_refusal(v: &Vault, path: &Path) -> Option<String> {
+    open_notice(v, path, "refused", "recovered")
+}
+
+fn open_notice(v: &Vault, path: &Path, begin: &str, end: &str) -> Option<String> {
+    let begin = format!("{begin} {}: ", path.display());
+    let end = format!("{end} {}", path.display());
     let calls = v.disclosures.calls();
     let last = calls
         .iter()
-        .rfind(|c| c.starts_with(&stalled) || **c == resumed)?;
-    (*last != resumed).then(|| last.clone())
+        .rfind(|c| c.starts_with(&begin) || **c == end)?;
+    (*last != end).then(|| last.clone())
 }
 
 async fn poll(v: &mut Vault) {
@@ -837,6 +893,76 @@ async fn new_pages(v: &mut Vault, fs: &CountedReads, n: usize, fails: Answer) {
     assert_eq!(open_stall(v, &pages[1].1), None);
 }
 
+/// Each page gets the file of its new name and keeps its line; the old files
+/// are gone.
+async fn new_names(v: &mut Vault, fs: &Arc<CountedReads>, n: usize, fails: Answer, again: Again) {
+    let old = three(v, "Before", n);
+    let new = three(v, "After", n);
+    let save = |extra: &str| {
+        for (id, path) in &old {
+            let id = id.id();
+            let text = format!(
+                ":PROPERTIES:\n:ID: {id}\n:END:\n#+TITLE: {id}\n* named\n:PROPERTIES:\n:ID: \
+                 {id}l\n{extra}:END:\n"
+            );
+            std::fs::write(path, text).unwrap();
+        }
+    };
+    save("");
+    for (_, path) in &old {
+        assert!(read(v, path).await, "a new file is refused");
+    }
+    save(":WIDGET_ONLY: no\n");
+    for (_, path) in &old {
+        assert!(!read(v, path).await, "the text is not refused");
+    }
+    for ((id, _), (title, _)) in old.iter().zip(&new) {
+        let mut row = Block::new_text(id.clone(), EntityUri::no_parent(), title.id());
+        row.set_page(true);
+        v.put(row.clone());
+        let block = BlockDelta::Upsert {
+            block: row,
+            prev: None,
+        };
+        changed(v, id, block).await;
+    }
+    let moved = || {
+        let at = |i: usize| new[i].1.exists() && !old[i].1.exists();
+        [at(0), at(1), at(2)]
+    };
+    assert_eq!(moved(), [false; 3], "a refused file moved");
+    if again == Again::SavedAllFail {
+        for (_, path) in &new {
+            fs.fails.lock().unwrap().insert(path.clone(), fails);
+        }
+    } else {
+        fs.fails.lock().unwrap().insert(new[1].1.clone(), fails);
+    }
+    save("");
+    if again == Again::WhileClosed {
+        boot(v, fs).await;
+    } else {
+        for (_, path) in &old {
+            assert!(read(v, path).await, "the good text is refused");
+        }
+    }
+    if again == Again::SavedAllFail {
+        println!("{fails:?}, no path answers: {:?}", moved());
+        fs.fails.lock().unwrap().retain(|path, _| *path == new[1].1);
+    }
+    poll(v).await;
+    let first = moved();
+    println!("{fails:?}, {again:?}, the second does not answer: {first:?}");
+    assert!(first[0] && first[2], "the pass stops at a page: {first:?}");
+    fs.fails.lock().unwrap().clear();
+    poll(v).await;
+    assert_eq!(moved(), [true; 3], "a path that answers again");
+    for (_, path) in &new {
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains("* named\n"), "{file}");
+    }
+}
+
 fn page_row(n: usize) -> Block {
     let id = EntityUri::block(&page_id(n));
     let mut row = Block::new_text(id, EntityUri::no_parent(), format!("Old{n}"));
@@ -894,7 +1020,7 @@ async fn run(steps: &[Step]) {
                 Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
                 Step::MakeLine(p) if pages[p].is_line => {}
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
-                Step::MakePage(p) if !pages[p].is_line || pages[p].refused => {}
+                Step::MakePage(p) if !pages[p].is_line => {}
                 Step::MakePage(p) => pages[p].make_page(&mut v).await,
                 Step::Lose(p) if !pages[p].is_line || pages[p].on_disk.is_empty() => {}
                 Step::Lose(p) => {
@@ -902,7 +1028,14 @@ async fn run(steps: &[Step]) {
                     read(&mut v, &pages[p].path).await;
                 }
                 Step::SaveUnanswered(p, text, fails) => {
-                    pages[p].save_unanswered(&mut v, &fs, p, text, fails).await
+                    let page = &mut pages[p];
+                    page.save_unanswered(&mut v, &fs, p, text, fails, false)
+                        .await
+                }
+                Step::SavedWhileClosed(p, text, fails) => {
+                    let page = &mut pages[p];
+                    page.save_unanswered(&mut v, &fs, p, text, fails, true)
+                        .await
                 }
                 Step::EditUnanswered(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
@@ -911,6 +1044,7 @@ async fn run(steps: &[Step]) {
                 }
                 Step::NewFiles(fails) => new_files(&mut v, &fs, n, fails).await,
                 Step::NewPages(fails) => new_pages(&mut v, &fs, n, fails).await,
+                Step::NewNames(fails, again) => new_names(&mut v, &fs, n, fails, again).await,
                 Step::TakeLine(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
                 Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
@@ -958,7 +1092,12 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0..PAGES).prop_map(Step::Lose),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
-        1 => (0..PAGES, text, fails.clone()).prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
+        1 => (0..PAGES, text.clone(), fails.clone())
+            .prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
+        1 => (0..PAGES, text, fails.clone())
+            .prop_map(|(p, t, f)| Step::SavedWhileClosed(p, t, f)),
+        1 => (fails.clone(), prop::sample::select(&AGAIN[..]))
+            .prop_map(|(f, again)| Step::NewNames(f, again)),
         1 => (0..PAGES, fails.clone()).prop_map(|(p, f)| Step::EditUnanswered(p, f)),
         1 => fails.clone().prop_map(Step::NewFiles),
         1 => fails.prop_map(Step::NewPages),
@@ -1141,6 +1280,32 @@ fn a_new_file_that_gives_no_answer_stops_no_other_file() {
 fn a_new_page_whose_path_gives_no_answer_stops_no_other_page() {
     check(&[Step::NewPages(Answer::NoRead)]);
     check(&[Step::NewPages(Answer::NoStat)]);
+}
+
+#[test]
+fn a_file_that_gives_no_answer_at_the_start_stops_no_other_page() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        check(&[Step::SavedWhileClosed(0, Text::Line(1), fails)]);
+    }
+}
+
+#[test]
+fn a_new_name_whose_path_gives_no_answer_stops_no_other_page() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        for again in AGAIN {
+            check(&[Step::NewNames(fails, again)]);
+        }
+    }
+}
+
+/// The write of the page that held the line needs no text of the refused file.
+#[test]
+fn a_line_that_is_a_page_again_leaves_its_page_while_its_old_file_is_refused() {
+    let unreadable = Step::Save(0, Text::Unreadable);
+    let steps = [Step::MakeLine(0), unreadable, Step::MakePage(0)];
+    check(&steps);
+    check(&[&steps[..], &[Step::Save(0, Text::Line(1))]].concat());
+    check(&[&steps[..], &[Step::Restart, Step::Save(0, Text::Line(1))]].concat());
 }
 
 #[test]
