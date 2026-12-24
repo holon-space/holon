@@ -437,9 +437,17 @@ fn undo_then_blur(
     );
 }
 
-/// Types five words, takes them back with cmd+z and brings them back with
-/// cmd+shift+z. `steps` is the text behind the seeded content after each step.
-fn undo_and_redo_five_words(rig: &Rig, steps: &[&str]) {
+#[derive(PartialEq)]
+enum Pace {
+    /// Keys can wait and go to the store together.
+    Burst,
+    EachKeyStored,
+}
+
+/// Types the last of `steps`, takes it back with cmd+z, brings it back with
+/// cmd+shift+z and types one more key. `steps` is the text behind the seeded
+/// content after each step.
+fn undo_and_redo_typing(rig: &Rig, pace: Pace, steps: &[&str]) {
     let Rig {
         app,
         env,
@@ -460,13 +468,17 @@ fn undo_and_redo_five_words(rig: &Rig, steps: &[&str]) {
     settle_frame(app, bounds, env, SETTLE_DEADLINE);
     futures::executor::block_on(driver.send_raw_keystroke("end", &[]))
         .expect("caret to the end of the row");
-    for key in "one two three four five".chars() {
+    let last = steps.len() - 1;
+    for key in steps[last].chars() {
         let key = match key {
             ' ' => "space".to_string(),
             letter => letter.to_string(),
         };
         futures::executor::block_on(driver.send_raw_keystroke(&key, &[]))
             .unwrap_or_else(|e| panic!("typing {key:?}: {e}"));
+        if pace == Pace::EachKeyStored {
+            settle_frame(app, bounds, env, SETTLE_DEADLINE);
+        }
     }
     settle_frame(app, bounds, env, SETTLE_DEADLINE);
 
@@ -491,7 +503,6 @@ fn undo_and_redo_five_words(rig: &Rig, steps: &[&str]) {
         settle_frame(app, bounds, env, SETTLE_DEADLINE);
     };
 
-    let last = steps.len() - 1;
     holds(steps[last], "typing");
     for (n, step) in steps[..last].iter().rev().enumerate() {
         press(&[Key::Cmd, Key::Char('z')]);
@@ -501,6 +512,9 @@ fn undo_and_redo_five_words(rig: &Rig, steps: &[&str]) {
         press(&[Key::Cmd, Key::Shift, Key::Char('z')]);
         holds(step, &format!("redo {}", n + 1));
     }
+    futures::executor::block_on(driver.send_raw_keystroke("x", &[])).expect("a key after the redo");
+    settle_frame(app, bounds, env, SETTLE_DEADLINE);
+    holds(&format!("{}x", steps[last]), "the key x");
 }
 
 /// THE ARM THE FINDING IS ABOUT: SqlOnly. A focused SqlOnly editor
@@ -563,6 +577,17 @@ fn undone_content_edit_survives_clicking_another_row_sqlonly_keys_past_merge_win
     );
 }
 
+/// One word comes back in several pieces, and all of them are painted.
+#[test]
+fn one_typed_word_comes_back_whole_loro_operations() {
+    with_two_painted_rows(
+        Editor::LoroOperations,
+        "word-loro",
+        "Holon-TestPlatform-UndoWord-Loro",
+        |rig| undo_and_redo_typing(rig, Pace::Burst, &["", "one"]),
+    );
+}
+
 /// The shipped desktop: each word with its space is one step.
 #[test]
 fn five_typed_words_come_back_one_by_one_loro_operations() {
@@ -571,8 +596,9 @@ fn five_typed_words_come_back_one_by_one_loro_operations() {
         "words-loro",
         "Holon-TestPlatform-UndoWords-Loro",
         |rig| {
-            undo_and_redo_five_words(
+            undo_and_redo_typing(
                 rig,
+                Pace::Burst,
                 &[
                     "",
                     "one",
@@ -587,7 +613,8 @@ fn five_typed_words_come_back_one_by_one_loro_operations() {
 }
 
 /// The table stores no space at the end, so the letter behind a space arrives
-/// together with it and is a step of its own.
+/// together with it and is a step of its own. Keys that go to the table in one
+/// write are one step, so here each key is stored before the next one.
 #[test]
 fn five_typed_words_come_back_step_by_step_sqlonly() {
     with_two_painted_rows(
@@ -595,8 +622,9 @@ fn five_typed_words_come_back_step_by_step_sqlonly() {
         "words-sqlonly",
         "Holon-TestPlatform-UndoWords-SqlOnly",
         |rig| {
-            undo_and_redo_five_words(
+            undo_and_redo_typing(
                 rig,
+                Pace::EachKeyStored,
                 &[
                     "",
                     "one",
