@@ -464,11 +464,17 @@ impl FileSyncController {
             wn::PUBLISH_HERE => self.publish_here_effect(&request.subject, &doc).await,
             other => panic!("the write-back net has no effect for {other}"),
         };
+        // A read for a line took nothing for the page, which may come back
+        // with the same two texts. Without a render no write asks for a read.
+        let rests_as_a_line =
+            self.net_token(wn::AUTHORITY, &doc, "hash").as_deref() == Some(wn::SEED);
         if let EffectResult::Done(outputs) = &mut result {
             let subject = &request.subject;
             if wn::USER_ANSWERS.contains(&transition) {
                 outputs.push(wn::nothing_tried(subject));
-            } else if transition == wn::CATCH_UP_INGEST && !stops_the_page(outputs)
+            } else if transition == wn::CATCH_UP_INGEST
+                && !stops_the_page(outputs)
+                && !rests_as_a_line
                 || transition == wn::CATCH_UP_WRITE && asks_for_a_read(outputs)
             {
                 let tried = self
