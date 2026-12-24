@@ -140,7 +140,7 @@ fn expected(files: &[File]) -> Notices {
             if is_open(*id) {
                 targets.insert(*id, all);
             }
-            if matches!(task.state, State::Todo | State::Done) {
+            if task.state != State::NoTask {
                 before = Some(*id);
             }
         }
@@ -567,6 +567,31 @@ fn a_circle_has_a_notice_on_each_member_until_it_opens() {
             write(0, vec![put(0, State::Todo, &[3]), put(1, State::Todo, &[])]),
             write(1, vec![put(0, State::Todo, &[0])]),
             write(1, vec![put(0, State::Done, &[0])]),
+        ],
+        held_writes: 0,
+    });
+}
+
+/// A note between does not open the circle, a question does.
+#[test]
+fn an_open_question_between_opens_a_circle_through_the_sibling() {
+    let after = Change::Put {
+        slot: 2,
+        position: 2,
+        task: Task {
+            state: State::Todo,
+            after_sibling: true,
+            requires: BTreeSet::new(),
+        },
+    };
+    let between = |state| write(0, vec![put(1, state, &[])]);
+    run(&Case {
+        before: vec![write(0, vec![put(0, State::Todo, &[2]), after])],
+        writes: vec![
+            between(State::NoTask),
+            between(State::Question),
+            write(0, vec![Change::Remove { slot: 1 }]),
+            between(State::Question),
         ],
         held_writes: 0,
     });

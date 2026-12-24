@@ -161,6 +161,14 @@ impl RefBlock {
     }
 }
 
+/// A block that is no task for the ranking: an open question or a note.
+#[derive(Clone, Debug)]
+struct RefBeside {
+    is_question: bool,
+    parent_id: String,
+    position: usize,
+}
+
 /// Blocks that are in each vault beside its tasks, and an id that is in none.
 const NOTE: &str = "a_note";
 const OPEN_QUESTION: &str = "an_open_question";
@@ -317,6 +325,7 @@ impl RefPrototypeBlock {
 #[derive(Clone, Debug)]
 struct PetriRefState {
     blocks: BTreeMap<String, RefBlock>,
+    beside: BTreeMap<String, RefBeside>,
     self_block: Option<RefSelfBlock>,
     prototype_block: Option<RefPrototypeBlock>,
     counter: usize,
@@ -385,8 +394,17 @@ impl PetriRefState {
                 position: 1,
             },
         );
+        let beside = [(NOTE, false), (OPEN_QUESTION, true)].map(|(id, is_question)| {
+            let block = RefBeside {
+                is_question,
+                parent_id: "__beside__".to_string(),
+                position: 0,
+            };
+            (id.to_string(), block)
+        });
         Self {
             blocks,
+            beside: beside.into(),
             self_block: None,
             prototype_block: None,
             counter: 2,
@@ -407,6 +425,36 @@ impl PetriRefState {
         let mut ids = self.active_block_ids();
         ids.retain(|id| !id.starts_with("canary_"));
         ids
+    }
+
+    fn drawn_beside_ids(&self) -> Vec<String> {
+        let ids = self.beside.keys().cloned();
+        ids.filter(|id| ![NOTE, OPEN_QUESTION].contains(&&**id))
+            .collect()
+    }
+
+    fn is_question(&self, id: &str) -> bool {
+        self.beside.get(id).is_some_and(|b| b.is_question)
+    }
+
+    fn is_note(&self, id: &str) -> bool {
+        self.beside.get(id).is_some_and(|b| !b.is_question)
+    }
+
+    /// A note stands between `block` and the entry that it waits for.
+    fn skips_a_note(&self, block: &RefBlock) -> bool {
+        let Some(sibling) = self.awaited_sibling(block) else {
+            return false;
+        };
+        let start = match self.blocks.get(&sibling) {
+            Some(task) => task.position,
+            None => self.beside[&sibling].position,
+        };
+        self.beside.values().any(|b| {
+            !b.is_question
+                && b.parent_id == block.parent_id
+                && (start..block.position).contains(&b.position)
+        })
     }
 
     fn completed_block_ids(&self) -> Vec<String> {
@@ -458,8 +506,8 @@ impl PetriRefState {
         ids.into_iter()
             .map(|id| {
                 let reason = match &*id {
-                    NOTE => WaitReason::TargetWithoutState,
-                    OPEN_QUESTION => WaitReason::OpenTask,
+                    id if self.is_note(id) => WaitReason::TargetWithoutState,
+                    id if self.is_question(id) => WaitReason::OpenTask,
                     _ if !self.blocks.contains_key(&id) => WaitReason::TargetMissing,
                     _ if !self.all_awaited(&id).contains(&block.id) => WaitReason::OpenTask,
                     _ => WaitReason::Circle {
@@ -497,9 +545,15 @@ impl PetriRefState {
         let open = self.blocks.values().filter(|b| !b.is_completed());
         open.flat_map(|block| {
             let sibling = self.awaited_sibling(block);
+            let skips = self.skips_a_note(block).then_some(NOTE_IS_SKIPPED);
             self.open_targets(block)
                 .into_iter()
                 .map(move |(id, reason)| match reason {
+                    WaitReason::OpenTask
+                        if sibling.as_ref() == Some(&id) && self.is_question(&id) =>
+                    {
+                        WAITS_FOR_QUESTION_BEFORE
+                    }
                     WaitReason::OpenTask => WAITS_FOR_OPEN,
                     WaitReason::TargetMissing => WAITS_FOR_MISSING,
                     WaitReason::TargetWithoutState => WAITS_FOR_NOTE,
@@ -515,6 +569,7 @@ impl PetriRefState {
                         _ => CIRCLE_OF_MORE,
                     },
                 })
+                .chain(skips)
         })
         .collect()
     }
@@ -522,8 +577,8 @@ impl PetriRefState {
     fn target_kind(&self, owner: &str, target: &str) -> &'static str {
         match self.blocks.get(target) {
             _ if target == owner => TARGET_ITSELF,
-            _ if target == NOTE => TARGET_NOTE,
-            _ if target == OPEN_QUESTION => TARGET_QUESTION,
+            _ if self.is_note(target) => TARGET_NOTE,
+            _ if self.is_question(target) => TARGET_QUESTION,
             None => TARGET_MISSING,
             Some(block) if !block.is_completed() => TARGET_OPEN,
             Some(block) if block.task_state == DONE => TARGET_DONE,
@@ -565,6 +620,39 @@ impl PetriRefState {
                 _ => None,
             })
             .collect()
+    }
+
+    /// How `operation` changed what a `>` task waits for since `before`.
+    fn moves_behind_an_entry(
+        &self,
+        before: &Self,
+        operation: &PetriTransition,
+    ) -> Vec<&'static str> {
+        let waits_behind = |id: &str| {
+            before.blocks.values().any(|b| {
+                !b.is_completed()
+                    && before.awaited_sibling(b).as_deref() == Some(id)
+                    && self
+                        .blocks
+                        .get(&b.id)
+                        .is_some_and(|b| self.awaited_sibling(b).is_some())
+            })
+        };
+        let in_circle = |vault: &Self| vault.wait_kinds().contains(&CIRCLE_THROUGH_SIBLING);
+        match operation {
+            PetriTransition::DeleteBlock { id } if waits_behind(id) => vec![TARGET_BEFORE_GOES],
+            PetriTransition::GiveState { id, state: DONE }
+                if before.is_question(id) && waits_behind(id) =>
+            {
+                vec![QUESTION_ANSWERED]
+            }
+            PetriTransition::PutBeside { block, .. }
+                if block.is_question && in_circle(before) && !in_circle(self) =>
+            {
+                vec![QUESTION_OPENS_CIRCLE]
+            }
+            _ => vec![],
+        }
     }
 
     fn prototype(&self) -> &RefPrototypeBlock {
@@ -744,8 +832,7 @@ impl PetriRefState {
         let done = self.completed_block_ids();
         let mut kinds = vec![
             prop::sample::select(self.active_block_ids()).boxed(),
-            Just(NOTE.to_string()).boxed(),
-            Just(OPEN_QUESTION.to_string()).boxed(),
+            prop::sample::select(self.beside.keys().cloned().collect::<Vec<_>>()).boxed(),
             Just(NOWHERE.to_string()).boxed(),
             Just(made_next).boxed(),
             Just(itself).boxed(),
@@ -856,8 +943,51 @@ impl PetriRefState {
         })
     }
 
+    /// An open question or a note in front of a `>` task or at the end of a list.
+    fn gen_put_beside(&self) -> BoxedStrategy<PetriTransition> {
+        let id = format!("beside-{}", self.counter);
+        let end = |list: &str| (list.to_string(), self.counter);
+        let mut places = vec![(1, Just(end("parent_0")).boxed())];
+        let in_front: Vec<(String, usize)> = self
+            .blocks
+            .values()
+            .filter(|b| b.has_sequential_dep && !b.is_completed())
+            .map(|b| (b.parent_id.clone(), b.position))
+            .collect();
+        if !in_front.is_empty() {
+            places.push((3, prop::sample::select(in_front).boxed()));
+        }
+        (
+            prop::strategy::Union::new_weighted(places),
+            prop::bool::weighted(0.7),
+        )
+            .prop_map(
+                move |((parent_id, position), is_question)| PetriTransition::PutBeside {
+                    id: id.clone(),
+                    block: RefBeside {
+                        is_question,
+                        parent_id,
+                        position,
+                    },
+                },
+            )
+            .boxed()
+    }
+
+    /// Somebody answers a question or gives a note a state.
+    fn gen_give_state(&self) -> Option<BoxedStrategy<PetriTransition>> {
+        let id_strat = gen_id_from(&self.drawn_beside_ids())?;
+        Some(
+            (id_strat, prop::sample::select(vec![TODO, DONE]))
+                .prop_map(|(id, state)| PetriTransition::GiveState { id, state })
+                .boxed(),
+        )
+    }
+
     fn gen_delete_block(&self) -> Option<BoxedStrategy<PetriTransition>> {
-        let id_strat = gen_id_from(&self.active_block_ids())?;
+        let mut ids = self.active_block_ids();
+        ids.extend(self.drawn_beside_ids());
+        let id_strat = gen_id_from(&ids)?;
         Some(
             id_strat
                 .prop_map(|id| PetriTransition::DeleteBlock { id })
@@ -956,6 +1086,16 @@ enum PetriTransition {
     CloseCircle {
         edges: Vec<(String, String)>,
     },
+    /// All that stands at its position or behind it moves back by one.
+    PutBeside {
+        id: String,
+        block: RefBeside,
+    },
+    /// A question or a note becomes a task.
+    GiveState {
+        id: String,
+        state: StoredState,
+    },
     DeleteBlock {
         id: String,
     },
@@ -990,12 +1130,14 @@ impl ReferenceStateMachine for PetriRefState {
     fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
         let mut strategies: Vec<(u32, BoxedStrategy<PetriTransition>)> = vec![
             (2, state.gen_create_block()),
+            (2, state.gen_put_beside()),
             (1, PetriRefState::gen_set_self_block()),
             (1, PetriRefState::gen_set_prototype()),
         ];
         strategies.extend(state.gen_update_block().map(|s| (1, s)));
         strategies.extend(state.gen_switch_target().map(|s| (2, s)));
         strategies.extend(state.gen_close_circle().map(|s| (2, s)));
+        strategies.extend(state.gen_give_state().map(|s| (1, s)));
         strategies.extend(state.gen_delete_block().map(|s| (1, s)));
         strategies.extend(state.gen_fire_transition().map(|s| (1, s)));
 
@@ -1071,6 +1213,27 @@ impl ReferenceStateMachine for PetriRefState {
             }
             PetriTransition::DeleteBlock { id } => {
                 state.blocks.remove(id);
+                state.beside.remove(id);
+            }
+            PetriTransition::PutBeside { id, block } => {
+                let tasks = state.blocks.values_mut().map(|b| &mut b.position);
+                let beside = state.beside.values_mut().map(|b| &mut b.position);
+                for position in tasks.chain(beside).filter(|p| **p >= block.position) {
+                    *position += 1;
+                }
+                state.beside.insert(id.clone(), block.clone());
+                state.counter += 1;
+            }
+            PetriTransition::GiveState { id, state: given } => {
+                let block = state.beside.remove(id).expect("a precondition");
+                state.blocks.insert(
+                    id.clone(),
+                    RefBlock {
+                        parent_id: block.parent_id,
+                        position: block.position,
+                        ..in_state(*given, own_task(id, &[]))
+                    },
+                );
             }
             PetriTransition::SetSelfBlock {
                 mental_slots_capacity,
@@ -1099,8 +1262,11 @@ impl ReferenceStateMachine for PetriRefState {
                     .iter()
                     .all(|(task, target)| open.contains(task) && open.contains(target))
             }
+            PetriTransition::PutBeside { block, .. } => block.position <= state.counter,
+            PetriTransition::GiveState { id, .. } => state.beside.contains_key(id),
             PetriTransition::DeleteBlock { id } => {
-                state.blocks.contains_key(id) && !id.starts_with("canary_")
+                state.beside.contains_key(id)
+                    || state.blocks.contains_key(id) && !id.starts_with("canary_")
             }
             PetriTransition::SetSelfBlock { .. } => true,
             PetriTransition::SetPrototype(_) => true,
@@ -1499,15 +1665,17 @@ fn sut_id(ref_id: &str) -> String {
     EntityUri::from_raw(ref_id).to_string()
 }
 
-/// Find the previous sibling (same parent, position just before this block).
+/// The nearest task or open question before `block` under the same parent.
 fn find_previous_sibling(ref_state: &PetriRefState, block: &RefBlock) -> Option<String> {
-    let mut siblings: Vec<&RefBlock> = ref_state
-        .blocks
-        .values()
-        .filter(|b| b.parent_id == block.parent_id && b.position < block.position)
-        .collect();
-    siblings.sort_by_key(|b| b.position);
-    siblings.last().map(|b| b.id.clone())
+    let tasks = ref_state.blocks.iter();
+    let tasks = tasks.map(|(id, b)| (b.position, &b.parent_id, id));
+    let questions = ref_state.beside.iter().filter(|(_, b)| b.is_question);
+    let questions = questions.map(|(id, b)| (b.position, &b.parent_id, id));
+    tasks
+        .chain(questions)
+        .filter(|(position, parent, _)| **parent == block.parent_id && *position < block.position)
+        .max()
+        .map(|(.., id)| id.clone())
 }
 
 // --- Individual invariant functions ---
@@ -2125,8 +2293,14 @@ impl FollowedWaiting {
             .iter()
             .map(|block| {
                 let id = block.id.to_string();
-                let drawn = ref_state.blocks.values().find(|b| sut_id(&b.id) == id);
-                let order = drawn.map_or(0, |b| b.position);
+                let task = ref_state.blocks.values().find(|b| sut_id(&b.id) == id);
+                let mut beside = ref_state.beside.iter();
+                let order = task.map(|b| b.position).or_else(|| {
+                    beside
+                        .find(|(other, _)| sut_id(other) == id)
+                        .map(|(_, b)| b.position)
+                });
+                let order = order.unwrap_or(0);
                 (id, WaitNode::of(block, order).unwrap())
             })
             .collect();
@@ -2161,7 +2335,7 @@ impl PetriSUT {
         let mut blocks: Vec<&RefBlock> = ref_state.blocks.values().collect();
         blocks.sort_by_key(|b| b.position);
         let mut requires = parsed_requires(&blocks);
-        let mut result: Vec<Block> = blocks
+        let mut placed: Vec<(usize, Block)> = blocks
             .into_iter()
             .map(|rb| {
                 let mut block = Block::new_text(
@@ -2189,20 +2363,20 @@ impl PetriSUT {
                         block.requires.extend_from_within(..);
                     }
                 }
-                block
+                (rb.position, block)
             })
             .collect();
 
-        let beside = EntityUri::block("__beside__");
-        result.push(Block::new_text(
-            EntityUri::from_raw(NOTE),
-            beside.clone(),
-            "A note",
-        ));
-        let mut question =
-            Block::new_text(EntityUri::from_raw(OPEN_QUESTION), beside, "Which store");
-        question.set_property("task_state", HValue::String("?".to_string()));
-        result.push(question);
+        placed.extend(ref_state.beside.iter().map(|(id, beside)| {
+            let parent = EntityUri::from_raw(&beside.parent_id);
+            let mut block = Block::new_text(EntityUri::from_raw(id), parent, "Which store");
+            if beside.is_question {
+                block.set_property("task_state", HValue::String("?".to_string()));
+            }
+            (beside.position, block)
+        }));
+        placed.sort_by_key(|(position, _)| *position);
+        let mut result: Vec<Block> = placed.into_iter().map(|(_, block)| block).collect();
 
         // Add self block if present
         if let Some(ref sb) = ref_state.self_block {
@@ -3291,6 +3465,11 @@ const DOUBLED_BY_THE_VIEW: &str = "targets doubled by the view";
 const WAITS_FOR_OPEN: &str = "waits for an open task";
 const WAITS_FOR_MISSING: &str = "waits for a missing block";
 const WAITS_FOR_NOTE: &str = "waits for a block without a state";
+const WAITS_FOR_QUESTION_BEFORE: &str = "waits for the open question before it";
+const NOTE_IS_SKIPPED: &str = "a note stands before the task";
+const QUESTION_OPENS_CIRCLE: &str = "a question between opens the circle through the sibling";
+const TARGET_BEFORE_GOES: &str = "the entry before the task goes, another one is behind it";
+const QUESTION_ANSWERED: &str = "the question before the task is answered";
 const CIRCLE_OF_ONE: &str = "waits for itself";
 const CIRCLE_OF_TWO: &str = "circle of two tasks";
 const CIRCLE_OF_MORE: &str = "circle of three or more tasks";
@@ -3483,6 +3662,19 @@ fn fixed_histories() -> Vec<(Vec<&'static str>, Vec<PetriTransition>)> {
             .map(|(task, target)| (task.to_string(), target.to_string()))
             .collect(),
     };
+    let put = |id: &str, is_question, position| PetriTransition::PutBeside {
+        id: id.to_string(),
+        block: RefBeside {
+            is_question,
+            parent_id: "parent_0".to_string(),
+            position,
+        },
+    };
+    let give_state = |id: &str, state| PetriTransition::GiveState {
+        id: id.to_string(),
+        state,
+    };
+    let delete = |id: &str| PetriTransition::DeleteBlock { id: id.to_string() };
     let computed = |by_priority| Minutes::Computed {
         base: 30.0,
         by_priority,
@@ -3567,6 +3759,41 @@ fn fixed_histories() -> Vec<(Vec<&'static str>, Vec<PetriTransition>)> {
             ],
         ),
         (
+            vec![TARGET_BEFORE_GOES],
+            vec![
+                own("a"),
+                own("c"),
+                create(next(own_task("b", &[]))),
+                delete("c"),
+            ],
+        ),
+        (
+            vec![WAITS_FOR_QUESTION_BEFORE, QUESTION_ANSWERED],
+            vec![
+                put("q", true, 2),
+                create(next(own_task("b", &[]))),
+                give_state("q", DONE),
+            ],
+        ),
+        (
+            vec![NOTE_IS_SKIPPED],
+            vec![
+                own("a"),
+                put("n", false, 3),
+                create(next(own_task("b", &[]))),
+            ],
+        ),
+        (
+            vec![QUESTION_OPENS_CIRCLE],
+            vec![
+                own("a"),
+                create(next(own_task("b", &[]))),
+                circle(&[("a", "b")]),
+                put("q", true, 3),
+                delete("q"),
+            ],
+        ),
+        (
             vec![COMPUTED_DEFAULT],
             vec![own("a"), prototype(computed(0.0), None)],
         ),
@@ -3601,6 +3828,7 @@ fn kinds_of(start: &PetriRefState, operations: &[PetriTransition]) -> BTreeSet<&
         if let PetriTransition::UpdateBlock { id, .. } = operation {
             kinds.extend(after.moves_of_waiting_tasks(&vault, id));
         }
+        kinds.extend(after.moves_behind_an_entry(&vault, operation));
         vault = after;
         kinds.extend(vault.requirement_effects());
         kinds.extend(vault.wait_kinds());
