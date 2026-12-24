@@ -200,9 +200,7 @@ deny	justfile
 deny	rust-toolchain.toml
 deny	tools/Cargo.toml
 deny	workspace-hack/Cargo.toml
-# The steps below: recorded on macOS with a Python audit hook (sys.addaudithook, `open` and `subprocess.Popen`), which sees
-# no read of a shell; what their shell scripts read is added from the text of those scripts. The lines of
-# known-reds-gating-seed come from the text of its script, without a run.
+# The steps below: recorded in the same way; a module that Python loaded from __pycache__ stands as its source.
 side-by-side	justfile
 side-by-side	scripts/side-by-side.py
 side-by-side	scripts/side-by-side.sh
@@ -233,7 +231,6 @@ gate-keystone-tour	crates/holon-integration-tests/hand-authored-regressions/know
 gate-keystone-tour	crates/holon-integration-tests/hand-authored-regressions/latency-ratchet.jsonl
 gate-keystone-tour	crates/holon-integration-tests/hand-authored-regressions/latency-scale.jsonl
 gate-keystone-tour	docs/Testing/KeystoneKnownReds.md
-gate-keystone-tour	justfile
 gate-keystone-tour	scripts/check-known-red-evidence.py
 gate-keystone-tour	scripts/flow-checks/known_reds_table.py
 gate-keystone-tour	scripts/gate-failed-ids.py
@@ -243,11 +240,13 @@ gate-keystone-tour	scripts/known_reds_logs.py
 gate-keystone-tour	scripts/test-gate-keystone-tour.py
 just-record-nested	justfile
 just-record-nested	scripts/check-just-calls-once.py
+just-record-nested	scripts/python311
 just-record-nested	scripts/shims/just
 just-record-nested	scripts/side-by-side.py
 just-record-nested	scripts/side-by-side.sh
 just-record-nested	scripts/test-gate-arch-verdicts.py
 just-record-nested	scripts/test-just-record-nested.py
+target-gc	justfile
 target-gc	scripts/check-compile-shape.py
 target-gc	scripts/compile-shape-baseline.txt
 target-gc	scripts/count-hash-folders.py
