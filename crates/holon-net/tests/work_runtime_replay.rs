@@ -44,6 +44,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +83,10 @@ const MACHINE: &str = "machine";
 const NO_OWNER: &str = "-";
 /// 2026-10-16T09:46:00Z = 11:46 local, the instant the four assertions read.
 const SNAPSHOT_S: i64 = 121_560;
+/// How far apart the replay moves the clock. Every move derives each stored
+/// stall again, so the moves set the replay's run time; a minute is still fine
+/// against the 600 s stall threshold.
+const CLOCK_TICK_S: i64 = 60;
 
 /// The six stalled agents of the 11:46 table, with what the fixture measures
 /// for each: time since its last turn end, time since its first turn, the
@@ -392,32 +398,51 @@ fn events() -> Vec<serde_json::Map<String, serde_json::Value>> {
         .collect()
 }
 
-/// Drive every fixture event into the executor and step to quiescence after
-/// each, so no evidence token can be overwritten before it is consumed.
+/// Drive every fixture event into the executor. Each write runs to quiescence,
+/// so no evidence token can be overwritten before it is consumed. The clock
+/// moves at the last event of each [`CLOCK_TICK_S`].
 fn replay() -> Checked {
     let mut exec = Checked::from(Executor::new(net()).expect("the net loads"));
-    let mut last = 0;
-    for ev in events() {
-        let at_s = ev["at_s"].as_i64().expect("at_s");
-        assert!(at_s >= last, "the fixture is not time-ordered at {at_s}");
-        last = at_s;
-        apply(&mut exec, &ev);
-        write(
-            &mut exec,
-            P_CLOCK,
-            MACHINE,
-            content([("now_s", Value::Integer(at_s))]),
-            at_s,
-        );
-        let reqs = exec
-            .step(Duration::from_secs(at_s as u64))
-            .unwrap_or_else(|e| panic!("step at {at_s}: {e:?}"));
+    let events = events();
+    for (n, ev) in events.iter().enumerate() {
+        let at_s = at_of(ev);
+        apply(&mut exec, ev);
+        let next = events.get(n + 1).map(at_of);
         assert!(
-            reqs.is_empty(),
-            "the net is pure, yet it asked for an effect at {at_s}"
+            next.is_none_or(|next| next >= at_s),
+            "the fixture is not time-ordered after {at_s}"
         );
+        if next.is_none_or(|next| next / CLOCK_TICK_S > at_s / CLOCK_TICK_S) {
+            write_clock(&mut exec, at_s);
+        }
     }
     exec
+}
+
+/// The fixture's policy and the card of `lane-261`, with no agent and no job:
+/// what a threshold needs around the agents a test writes itself.
+fn small_day() -> Checked {
+    let mut exec = Checked::from(Executor::new(net()).expect("the net loads"));
+    for ev in events() {
+        if ev["kind"] == "policy" || (ev["kind"] == "card_stage" && ev["card"] == "261") {
+            apply(&mut exec, &ev);
+        }
+    }
+    exec
+}
+
+fn at_of(ev: &serde_json::Map<String, serde_json::Value>) -> i64 {
+    ev["at_s"].as_i64().expect("at_s")
+}
+
+fn write_clock(exec: &mut Checked, now_s: i64) {
+    write(
+        exec,
+        P_CLOCK,
+        MACHINE,
+        content([("now_s", Value::Integer(now_s))]),
+        now_s,
+    );
 }
 
 /// An outside commit at the fixture clock. `Executor::write` advances the
@@ -597,12 +622,50 @@ fn kind_counts() -> BTreeMap<String, usize> {
 
 // ---------------------------------------------------------------- assertions
 
+/// A name, and the check that panics when the day breaks the promise.
+type Promise = (&'static str, fn(&mut Checked));
+
+/// The promises of the recorded day, on one replay of it. Each is checked also
+/// when another is broken, and the failure names every broken one.
+#[test]
+fn the_recorded_day_keeps_its_promises() {
+    let promises: [Promise; 6] = [
+        (
+            "marks_exactly_the_six_stalled_agents_with_their_idle_durations",
+            marks_exactly_the_six_stalled_agents_with_their_idle_durations,
+        ),
+        (
+            "an_agent_ten_seconds_past_its_turn_is_not_stalled",
+            an_agent_ten_seconds_past_its_turn_is_not_stalled,
+        ),
+        ("cargo_is_one_not_four", cargo_is_one_not_four),
+        (
+            "proposes_the_per_agent_decision_of_ruling_363_a3b",
+            proposes_the_per_agent_decision_of_ruling_363_a3b,
+        ),
+        (
+            "every_auto_transition_fires_at_most_once_per_evidence_token",
+            every_auto_transition_fires_at_most_once_per_evidence_token,
+        ),
+        // Last, because it writes a job into the day.
+        (
+            "a_stalled_agent_waiting_on_a_live_job_is_revived",
+            a_stalled_agent_waiting_on_a_live_job_is_revived,
+        ),
+    ];
+    let mut day = replay();
+    let broken: Vec<&str> = promises
+        .into_iter()
+        .filter(|(_, holds)| catch_unwind(AssertUnwindSafe(|| holds(&mut day))).is_err())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(broken.is_empty(), "the recorded day breaks {broken:?}");
+}
+
 /// Assertion 1: at 11:46 the net marks exactly the six stalled agents of the
 /// steward's table, each with its idle duration.
-#[test]
-fn marks_exactly_the_six_stalled_agents_with_their_idle_durations() {
-    let exec = replay();
-    let stalled = marking(&exec, P_STALLED);
+fn marks_exactly_the_six_stalled_agents_with_their_idle_durations(exec: &mut Checked) {
+    let stalled = marking(exec, P_STALLED);
 
     let want: BTreeSet<&str> = SIX.iter().map(|(a, ..)| *a).collect();
     let got: BTreeSet<&str> = stalled.keys().map(String::as_str).collect();
@@ -625,29 +688,24 @@ fn marks_exactly_the_six_stalled_agents_with_their_idle_durations() {
 
 /// The stall threshold, shown to exclude: `lane-997` ended its turn 10 s before
 /// the snapshot, well inside the 600 s threshold.
-#[test]
-fn an_agent_ten_seconds_past_its_turn_is_not_stalled() {
-    let exec = replay();
-
+fn an_agent_ten_seconds_past_its_turn_is_not_stalled(exec: &mut Checked) {
     assert!(
-        marking(&exec, P_AGENT).contains_key("lane-997"),
+        marking(exec, P_AGENT).contains_key("lane-997"),
         "the fixture's lane-997 reaches the Agent place",
     );
     assert!(
-        !marking(&exec, P_STALLED).contains_key("lane-997"),
+        !marking(exec, P_STALLED).contains_key("lane-997"),
         "lane-997 idle 10s is under the 600s stall threshold",
     );
 }
 
 /// A stalled agent that starts a build job is waiting, not stalled: its stored
 /// stall is retracted and its proposal dropped.
-#[test]
-fn a_stalled_agent_waiting_on_a_live_job_is_revived() {
-    let mut exec = replay();
-    assert!(marking(&exec, P_STALLED).contains_key("lane-261"));
+fn a_stalled_agent_waiting_on_a_live_job_is_revived(exec: &mut Checked) {
+    assert!(marking(exec, P_STALLED).contains_key("lane-261"));
 
     write(
-        &mut exec,
+        exec,
         P_JOB,
         "lane-261#probe",
         content([
@@ -659,11 +717,11 @@ fn a_stalled_agent_waiting_on_a_live_job_is_revived() {
     );
 
     assert!(
-        !marking(&exec, P_STALLED).contains_key("lane-261"),
+        !marking(exec, P_STALLED).contains_key("lane-261"),
         "lane-261 waits on a live job",
     );
     assert!(
-        !marking(&exec, P_PROPOSAL).contains_key("lane-261"),
+        !marking(exec, P_PROPOSAL).contains_key("lane-261"),
         "a revived agent keeps no proposal",
     );
 }
@@ -671,10 +729,8 @@ fn a_stalled_agent_waiting_on_a_live_job_is_revived() {
 /// Assertion 2: the real cargo at 11:46 is 1, not the 4 the board charged.
 /// The one hold belongs to the #280 A/B driver, whose lane agent is gone —
 /// none of the four cards the board charged holds a slot.
-#[test]
-fn cargo_is_one_not_four() {
-    let exec = replay();
-    let cpu = marking(&exec, P_CPU);
+fn cargo_is_one_not_four(exec: &mut Checked) {
+    let cpu = marking(exec, P_CPU);
 
     assert_eq!(cpu.len(), 1, "real cargo at the snapshot: {cpu:?}");
     let (job, held) = cpu.iter().next().expect("one hold");
@@ -696,7 +752,7 @@ fn cargo_is_one_not_four() {
             "{agent} is charged against cargo but holds no slot",
         );
     }
-    let charged = marking(&exec, P_STALLED)
+    let charged = marking(exec, P_STALLED)
         .values()
         .filter(|c| c.get("board_holds_cargo") == Some(&Value::Boolean(true)))
         .count();
@@ -712,10 +768,8 @@ fn cargo_is_one_not_four() {
 /// 150k, `fresh` when idle is 1 h or more with context over 95k, `cold`
 /// otherwise. The expected decision of every agent is the fifth column of
 /// [`SIX`], written before the run; no age band takes part.
-#[test]
-fn proposes_the_per_agent_decision_of_ruling_363_a3b() {
-    let exec = replay();
-    let proposals = marking(&exec, P_PROPOSAL);
+fn proposes_the_per_agent_decision_of_ruling_363_a3b(exec: &mut Checked) {
+    let proposals = marking(exec, P_PROPOSAL);
 
     let want: BTreeSet<&str> = SIX.iter().map(|(a, ..)| *a).collect();
     let got: BTreeSet<&str> = proposals.keys().map(String::as_str).collect();
@@ -737,7 +791,7 @@ fn proposes_the_per_agent_decision_of_ruling_363_a3b() {
 /// `resume` and sends this red.
 #[test]
 fn the_resume_ceiling_excludes_a_hot_agent_over_150k() {
-    let mut exec = replay();
+    let mut exec = small_day();
     inject_agent(&mut exec, "lane-999", "261", 1_800, 151_000);
 
     assert_eq!(
@@ -753,7 +807,7 @@ fn the_resume_ceiling_excludes_a_hot_agent_over_150k() {
 /// not charge against cargo.
 #[test]
 fn a_cold_agent_over_95k_is_proposed_fresh() {
-    let mut exec = replay();
+    let mut exec = small_day();
     write(
         &mut exec,
         P_CARD,
@@ -788,7 +842,7 @@ fn proposed(exec: &Executor, agent: &str) -> String {
 
 #[test]
 fn the_stall_threshold_holds_at_its_boundary() {
-    let mut exec = replay();
+    let mut exec = small_day();
     let stall = budget(&exec, "stall_after_s");
     inject_agent(&mut exec, "lane-996", "261", stall, 50_000);
     inject_agent(&mut exec, "lane-995", "261", stall - 1, 50_000);
@@ -804,7 +858,7 @@ fn the_stall_threshold_holds_at_its_boundary() {
 
 #[test]
 fn the_hot_idle_threshold_holds_at_its_boundary() {
-    let mut exec = replay();
+    let mut exec = small_day();
     let hot = budget(&exec, "hot_idle_s");
     inject_agent(&mut exec, "lane-996", "261", hot, 50_000);
     inject_agent(&mut exec, "lane-995", "261", hot - 1, 50_000);
@@ -824,7 +878,7 @@ fn the_hot_idle_threshold_holds_at_its_boundary() {
 
 #[test]
 fn the_fresh_threshold_holds_at_its_boundary() {
-    let mut exec = replay();
+    let mut exec = small_day();
     let hot = budget(&exec, "hot_idle_s");
     let over = budget(&exec, "fresh_ctx_over");
     inject_agent(&mut exec, "lane-996", "261", hot, over);
@@ -845,7 +899,7 @@ fn the_fresh_threshold_holds_at_its_boundary() {
 
 #[test]
 fn the_resume_ceiling_holds_at_its_boundary() {
-    let mut exec = replay();
+    let mut exec = small_day();
     let ceiling = budget(&exec, "resume_ctx_under");
     inject_agent(&mut exec, "lane-996", "261", 1_800, ceiling);
     inject_agent(&mut exec, "lane-995", "261", 1_800, ceiling - 1);
@@ -864,7 +918,7 @@ fn the_resume_ceiling_holds_at_its_boundary() {
 }
 
 /// An agent of `card` whose last turn ended `idle_s` before the snapshot with
-/// `ctx_tokens` of context, stepped to quiescence at the snapshot.
+/// `ctx_tokens` of context, judged at the snapshot.
 fn inject_agent(exec: &mut Checked, agent: &str, card: &str, idle_s: i64, ctx_tokens: i64) {
     write(
         exec,
@@ -879,24 +933,14 @@ fn inject_agent(exec: &mut Checked, agent: &str, card: &str, idle_s: i64, ctx_to
         ]),
         SNAPSHOT_S,
     );
-    write(
-        exec,
-        P_CLOCK,
-        MACHINE,
-        content([("now_s", Value::Integer(SNAPSHOT_S))]),
-        SNAPSHOT_S,
-    );
-    exec.step(Duration::from_secs(SNAPSHOT_S as u64))
-        .expect("a step on the injected agent");
+    write_clock(exec, SNAPSHOT_S);
 }
 
 /// Assertion 4: no auto transition fires twice on the same evidence. The three
 /// evidence-consuming transitions fire exactly once per event, and a second
 /// step at the same clock adds no firing at all.
-#[test]
-fn every_auto_transition_fires_at_most_once_per_evidence_token() {
-    let mut exec = replay();
-    let fired = firings(&exec);
+fn every_auto_transition_fires_at_most_once_per_evidence_token(exec: &mut Checked) {
+    let fired = firings(exec);
     let events = kind_counts();
 
     for (transition, kind) in [
@@ -918,35 +962,5 @@ fn every_auto_transition_fires_at_most_once_per_evidence_token() {
         exec.occurrences().count(),
         before,
         "quiescence is not stable: a step on unchanged evidence fired again",
-    );
-}
-
-/// VERIFIER PROBE (not part of the lane): assertion 3 as ruling 363/a3.b
-/// amends it. Under the ruled idle clock (time since the agent's last turn
-/// ended) the check is per agent, not a band: resume when idle is under 1 h
-/// and ctx under 150k; fresh when idle is 1 h or more with ctx over 95k;
-/// cold otherwise. Expected row per agent, from the replay fixture:
-///   lane-261  idle 16029s ctx  84800 -> cold
-///   lane-278  idle  3220s ctx  58132 -> resume
-///   lane-291  idle  3462s ctx  96476 -> resume
-///   lane-341  idle  2946s ctx 123373 -> resume
-///   lane-343  idle  3412s ctx 142856 -> resume
-///   verify-322 idle 16050s ctx 71315 -> cold
-#[test]
-fn verifier_probe_a3b_per_agent_decision_under_ruled_idle_clock() {
-    let exec = replay();
-    let proposals = marking(&exec, P_PROPOSAL);
-    let got = format!(
-        "261={} 278={} 291={} 341={} 343={} 322={}",
-        text_of(&proposals["lane-261"], "action"),
-        text_of(&proposals["lane-278"], "action"),
-        text_of(&proposals["lane-291"], "action"),
-        text_of(&proposals["lane-341"], "action"),
-        text_of(&proposals["lane-343"], "action"),
-        text_of(&proposals["verify-322"], "action"),
-    );
-    assert_eq!(
-        got, "261=cold 278=resume 291=resume 341=resume 343=resume 322=cold",
-        "ruling 363/a3.b per-agent decisions under the ruled idle clock"
     );
 }
