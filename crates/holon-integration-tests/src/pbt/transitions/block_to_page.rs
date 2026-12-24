@@ -38,7 +38,7 @@ use validated::Validated;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::ExpectedSql;
 
-/// Convert `origin_id` (a non-page block with children, under a page ancestor)
+/// Convert `origin_id` (a non-page block under a page ancestor)
 /// into a page: a NEW page P is minted under the origin's nearest page ancestor
 /// and the origin's children move under P.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, holon_macros::StepVocabulary)]
@@ -83,7 +83,9 @@ fn page_path_of<R: RefBlockTree>(state: &R, page: &EntityUri) -> Option<String> 
         if !state.is_page_block(&id) {
             break;
         }
-        let title = state.block_content(&id)?.trim().to_string();
+        let title = holon_api::block::title_of(state.block_content(&id)?)
+            .trim()
+            .to_string();
         if title.is_empty() {
             return None;
         }
@@ -125,20 +127,20 @@ fn plan_new_page<R: RefBlockTree>(state: &R, origin: &EntityUri) -> Option<(Enti
     // disk — the same sanitize the backend `block_to_page_plan` performs (land
     // 866977e85e). Without mirroring it the born-equal page id disagrees.
     let leaf = sanitize_page_leaf(origin_content)?;
-    let page_id = PageId::for_page_under(&ancestor_path, &leaf)
+    let page_id = PageId::for_page_under(&ancestor_path, holon_api::block::title_of(&leaf))
         .ok()?
         .into_entity_uri();
     Some((ancestor, page_id))
 }
 
-/// Non-seed, NON-page blocks that (i) have a nearest page ancestor, (ii) have
-/// at least one child, and (iii) yield a well-formed page path.
+/// Non-seed, NON-page blocks that have a nearest page ancestor and yield a
+/// well-formed page path. A line converted before stays one: its second
+/// conversion meets the page of the first.
 fn candidates<R: RefBlockTree>(state: &R) -> Vec<EntityUri> {
     state
         .all_non_seed_block_ids()
         .into_iter()
         .filter(|id| !state.is_page_block(id))
-        .filter(|id| !state.sorted_children(id).is_empty())
         .filter(|id| plan_new_page(state, id).is_some())
         .collect()
 }
@@ -197,10 +199,6 @@ impl<R: RefLifecycle + RefBlockTree + RefBlockTreeMut + RefLayoutMutate> Transit
                 Reason::PreconditionFailed,
             ),
             check(
-                !state.sorted_children(&self.origin_id).is_empty(),
-                Reason::PreconditionFailed,
-            ),
-            check(
                 plan_new_page(state, &self.origin_id).is_some(),
                 Reason::PreconditionFailed,
             ),
@@ -214,11 +212,7 @@ impl<R: RefLifecycle + RefBlockTree + RefBlockTreeMut + RefLayoutMutate> Transit
     fn apply_to_ref(&self, state: &mut R) {
         let (ancestor, page_id) = plan_new_page(state, &self.origin_id)
             .expect("BlockToPage precondition guarantees a legal page-conversion candidate");
-        // One conversion = ONE undoable unit (the convert equivalence oracle):
-        // a single UndoLastMutation must reverse the whole transform. The SUT
-        // already assembles ONE composite UndoEntry for convert, so this must
-        // stay GREEN across the Inc1-3 refactor.
-        state.push_undo_snapshot();
+        // It takes the one undo snapshot itself, and none when it refuses.
         state.apply_block_to_page(&self.origin_id, page_id, &ancestor);
     }
 }

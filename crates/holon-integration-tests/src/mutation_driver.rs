@@ -519,7 +519,8 @@ impl SutBlockToPage for DirectUserDriver {
             // Interim identity policy (plan §5) / resolve-before-mint (ADR
             // 0029): a convert whose destination page id is already held by a
             // DIFFERENT entity (a page renamed away from that name but still
-            // holding its derived id) is REFUSED fail-loud before any
+            // holding its derived id), or by a page with content or a page
+            // that was moved away, is REFUSED fail-loud before any
             // constituent runs. That refusal is the SPECIFIED behaviour, NOT a
             // driver failure: model it as a disclosed no-op (the reference
             // mirrors it in `apply_block_to_page`). Any OTHER failure is a real
@@ -529,6 +530,7 @@ impl SutBlockToPage for DirectUserDriver {
             let msg = format!("{e:#}");
             assert!(
                 msg.contains(holon_api::IDENTITY_COLLISION_MARKER)
+                    || msg.contains(holon::core::block_to_page_plan::PAGE_STAYS)
                     || crate::pbt::shape_state::is_expected_refusal(&msg),
                 "[DirectUserDriver floor] block/convert_block_to_page failed: {msg}"
             );

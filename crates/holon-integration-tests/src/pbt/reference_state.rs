@@ -2944,6 +2944,7 @@ impl ReferenceState {
         use holon_api::inline_mark::InlineMark;
         use holon_api::inline_mark::MarkSpan;
         use holon_orgmode::models::OrgBlockExt;
+        use holon_orgmode::models::OrgDocumentExt;
 
         self.assert_write_tier_accepts(origin, "convert to a page");
         self.assert_write_tier_accepts(destination_parent, "create a page under");
@@ -2964,12 +2965,6 @@ impl ReferenceState {
             .expect("apply_block_to_page: origin block must exist (precondition)")
             .content
             .clone();
-        let holder_title = self
-            .domain
-            .block_state
-            .blocks
-            .get(&page_id)
-            .map(|b| b.content.clone());
         // SINGLE-SOURCE the requested title through `sanitize_page_title` — the
         // SAME sanitize the SUT planner applied to `plan.origin_content` (the
         // title run_convert_block_to_page recognizes with). Recognizing the RAW
@@ -2979,8 +2974,33 @@ impl ReferenceState {
         // guard).
         let requested_title = holon_api::sanitize_page_title(&origin_content_for_recognition)
             .unwrap_or_else(|| origin_content_for_recognition.clone());
-        if let holon_api::Recognition::Collision(_) =
-            holon_api::recognize_derived_id(&page_id, holder_title.as_deref(), &requested_title)
+        let page_id = self
+            .ref_page_at(
+                destination_parent,
+                holon_api::block::title_of(&requested_title),
+            )
+            .unwrap_or(page_id);
+        let holder = self.domain.block_state.blocks.get(&page_id).cloned();
+        let holder_title = holder.as_ref().map(|b| b.content.clone());
+        if let holon_api::Recognition::Collision(_) = holon_api::recognize_derived_id(
+            &page_id,
+            holder_title.as_deref(),
+            holon_api::block::title_of(&requested_title),
+        ) {
+            return;
+        }
+        let links_to_page = self.domain.block_state.blocks[origin]
+            .marks
+            .iter()
+            .flatten()
+            .any(|span| {
+                matches!(&span.mark, InlineMark::Link { target, .. }
+                    if *target == EntityRef::from_uri(&page_id))
+            });
+        if let Some(held) = &holder
+            && (held.parent_id != *destination_parent
+                || links_to_page
+                || self.page_has_content(held))
         {
             return;
         }
@@ -3016,9 +3036,27 @@ impl ReferenceState {
         let page_content =
             crate::pbt::transitions::block_to_page::sanitize_page_leaf(&origin_content)
                 .unwrap_or_else(|| origin_content.clone());
-        let mut page = Block::new_text(page_id.clone(), destination_parent.clone(), page_content);
+        let filled = holder.is_some();
+        let mut page = holder.unwrap_or_else(|| {
+            Block::new_text(page_id.clone(), destination_parent.clone(), String::new())
+        });
+        if page.content.trim().is_empty() || page_content.contains('\n') {
+            page.content = page_content.clone();
+        }
         page.set_page(true);
-        page.marks = origin_marks;
+        if page.content == page_content && page.marks.as_ref().is_none_or(Vec::is_empty) {
+            page.marks = origin_marks;
+        }
+        let ring = self
+            .domain
+            .block_state
+            .block_documents
+            .get(origin)
+            .and_then(|doc| self.domain.block_state.blocks.get(doc))
+            .and_then(|doc| doc.todo_keywords());
+        if ring.is_some() {
+            page.set_todo_keywords(ring);
+        }
         let max_seq = self
             .domain
             .block_state
@@ -3027,7 +3065,9 @@ impl ReferenceState {
             .filter(|b| b.parent_id == *destination_parent)
             .map(|b| b.sequence())
             .max();
-        page.set_sequence(max_seq.map_or(0, |s| s + 1));
+        if !filled {
+            page.set_sequence(max_seq.map_or(0, |s| s + 1));
+        }
         self.domain
             .block_state
             .block_documents
@@ -3093,6 +3133,22 @@ impl ReferenceState {
             .marks = link_marks;
 
         self.recanon_and_rebuild();
+    }
+
+    /// Whether a person put anything on `page` besides its title.
+    fn page_has_content(&self, page: &Block) -> bool {
+        use holon_pbt_core::block_compare::INTERNAL_PROPS;
+        let body = page.content.split_once('\n').map_or("", |(_, body)| body);
+        !body.trim().is_empty()
+            || page.tags.iter().any(|tag| tag != holon_api::PAGE_TAG)
+            || !page.requires.is_empty()
+            || !page.contributes_to.is_empty()
+            || !page.advice_suppressed.is_empty()
+            || page.properties.keys().any(|key| {
+                key == "todo_keywords"
+                    || !(key.starts_with('_') || INTERNAL_PROPS.contains(&key.as_str()))
+            })
+            || !self.sorted_children_of(&page.id).is_empty()
     }
 
     // ── Page identity (PageIdentityDeterminism.md 5.3) ────────────────────
