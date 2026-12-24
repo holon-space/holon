@@ -619,6 +619,13 @@ impl HolonConfig {
             .unwrap_or_else(|| config_dir.join("holon.db"))
     }
 
+    /// The typed text that the store did not take before a quit. Beside the
+    /// database, because the store has just refused it.
+    pub fn resolve_unsaved_text_file(&self, config_dir: &Path) -> PathBuf {
+        self.resolve_db_path(config_dir)
+            .with_extension("unsaved-text.jsonl")
+    }
+
     pub fn resolve_mcp_integrations_dir(&self, config_dir: &Path) -> Option<PathBuf> {
         Some(
             self.mcp_integrations_dir

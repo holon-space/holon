@@ -2,14 +2,8 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 
 use holon_frontend::typed_writes::UnsavedText;
-
-/// Beside the database: the store has just refused this text.
-pub fn unsaved_text_file(db_path: &Path) -> PathBuf {
-    db_path.with_extension("unsaved-text.jsonl")
-}
 
 /// Add `texts` to `file`, one JSON object per line. What is in the file stays:
 /// the person may not have seen the text of an earlier quit.
