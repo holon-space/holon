@@ -92,6 +92,14 @@ impl RefTaskState for ReferenceState {
             .get("task_state")
             .and_then(|v| v.as_string().map(str::to_owned))
     }
+
+    fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool {
+        let state = self.task_state_of(id);
+        let typed_through = parse_id(id)
+            .is_some_and(|uri| self.domain.block_state.typed_through_keyword.contains(&uri));
+        state.as_deref() == stored
+            || (typed_through && state.as_deref() == Some("") && stored.is_none())
+    }
 }
 
 impl holon_pbt_core::capabilities::RefTaskStateToggle for ReferenceState {

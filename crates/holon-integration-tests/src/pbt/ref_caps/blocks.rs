@@ -426,9 +426,13 @@ impl RefBlockTreeMut for ReferenceState {
             return;
         }
         let uri = parse_id_must(id);
-        let Some(block) = self.domain.block_state.blocks.get_mut(&uri) else {
+        let state = &mut self.domain.block_state;
+        let Some(block) = state.blocks.get_mut(&uri) else {
             return;
         };
+        if parsed.is_some() && !block.properties.contains_key("task_state") {
+            state.typed_through_keyword.insert(uri);
+        }
         block.properties.insert(
             "task_state".to_string(),
             holon_api::Value::String(keyword.clone()),

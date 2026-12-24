@@ -3721,6 +3721,10 @@ pub trait RefTaskState {
     /// Task state string for `id` (`"TODO"`, `"DONE"`, etc.), or `None`
     /// if the block has no task_state property.
     fn task_state_of(&self, id: &EntityUri) -> Option<String>;
+
+    /// Whether a store may hold `stored` for `id`: the state of the model, and
+    /// no state in place of an empty one where the model allows both.
+    fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool;
 }
 
 /// SQL-budget cardinality inputs: the handful of reference-state counts the
