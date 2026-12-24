@@ -143,6 +143,14 @@ frontend-side with no backend round-trip).
    picks the active one from local UI state and can switch instantly
 4. Computed fields are evaluated once per resolution, in topological order,
    with `properties` flattened into the Rhai scope
+5. When no variant matches, the row gets the same default empty `RenderProfile`
+   as in step 1, with its computed values. A profile with only conditional
+   variants is refused at load, unless the registered type has an unconditional
+   one. So this happens for a profile without variants, and when the frontend
+   does not have the widgets of the unconditional variant (logged at WARN)
+
+Computed fields that read each other in a circle have no order: the profile or
+type is refused, and the message names the circle.
 
 #### ProfileResolving Trait
 

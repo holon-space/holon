@@ -54,7 +54,7 @@ pub struct TypeRegistry {
     /// `TypeDefinition` lives in `holon-api` and shouldn't depend on
     /// profile-side types like `VirtualChildConfig`. `apply_parsed_profile`
     /// inserts here; `profile_from_type_def` callers read here.
-    virtual_children: RwLock<HashMap<String, VirtualChildConfig>>,
+    virtual_children: RwLock<HashMap<TableName, VirtualChildConfig>>,
     /// Invariants declared in bundled profile YAML, by entity key.
     invariants: Arc<RwLock<HashMap<TableName, Vec<crate::DeclaredInvariant>>>>,
     /// The vault type home's profile files, by path, as
@@ -299,7 +299,7 @@ impl TypeRegistry {
         self.virtual_children
             .read()
             .expect("TypeRegistry poisoned")
-            .get(entity_name)
+            .get(&TableName::from_scheme(entity_name))
             .cloned()
     }
 
@@ -310,16 +310,17 @@ impl TypeRegistry {
     /// `CompiledExpr` serde). This method validates the topo-sort and
     /// stores the reordered definition.
     ///
-    /// Refused with [`crate::TypedComputedFieldOverride`] when a loaded vault
-    /// profile already redeclares a typed computed field of `type_def`; the
-    /// registry stays unchanged.
+    /// Refused when computed fields of `type_def` read each other in a circle,
+    /// and with [`crate::TypedComputedFieldOverride`] when a loaded vault
+    /// profile already redeclares a typed computed field of it; the registry
+    /// stays unchanged.
     ///
     /// The key is minted through [`TableName`], never taken raw, so a
     /// hyphenated entity name cannot create a key no scheme lookup will find.
     pub fn register(&self, mut type_def: TypeDefinition) -> Result<()> {
         let mut admitted = self.admitted.write().expect("TypeRegistry poisoned");
         check_declaration(&admitted, &type_def)?;
-        topo_sort_fields(&mut type_def);
+        topo_sort_fields(&mut type_def)?;
         let key = TableName::from_scheme(&type_def.name);
         admitted.types.insert(key.as_str().to_string(), type_def);
         Ok(())
@@ -341,7 +342,7 @@ impl TypeRegistry {
     /// `+` over two TEXT columns concatenates where `+` over two numeric ones
     /// adds. A `computed_persisted` declaration that does not lower to SQL is
     /// refused here — the tier promises a planted matview column, and there is
-    /// no such column to plant.
+    /// no such column to plant. A refusal leaves the registered type as it was.
     fn add_computed_fields(
         &self,
         entity_name: &str,
@@ -349,10 +350,8 @@ impl TypeRegistry {
     ) -> Result<()> {
         let engine = RhaiEngine::new();
         let mut admitted = self.admitted.write().expect("TypeRegistry poisoned");
-        let Some(type_def) = admitted
-            .types
-            .get_mut(TableName::from_scheme(entity_name).as_str())
-        else {
+        let key = TableName::from_scheme(entity_name);
+        let Some(mut type_def) = admitted.types.get(key.as_str()).cloned() else {
             anyhow::bail!(
                 "TypeRegistry: cannot add computed fields to unknown entity '{entity_name}'"
             );
@@ -403,7 +402,8 @@ impl TypeRegistry {
         }
 
         // Re-sort fields to maintain topological order
-        topo_sort_fields(type_def);
+        topo_sort_fields(&mut type_def)?;
+        admitted.types.insert(key.as_str().to_string(), type_def);
         Ok(())
     }
 
@@ -434,7 +434,9 @@ impl TypeRegistry {
     /// Adds computed fields and profile variants. Uses the same `ParsedProfile`
     /// produced by both bundled and org-embedded YAML parsing.
     pub fn apply_parsed_profile(&self, profile: ParsedProfile) -> Result<()> {
-        crate::check_profile_scope(&profile, self.get(&profile.entity_name).as_ref())?;
+        let type_def = self.get(&profile.entity_name);
+        crate::check_profile_scope(&profile, type_def.as_ref())?;
+        crate::check_profile_renders_every_row(&profile, type_def.as_ref())?;
         crate::check_profile_write_targets(&profile)?;
         let entity_name = profile.entity_name;
         let computed: Vec<(String, ComputedFieldDecl)> = profile.computed.into_iter().collect();
@@ -448,7 +450,7 @@ impl TypeRegistry {
             self.virtual_children
                 .write()
                 .expect("TypeRegistry poisoned")
-                .insert(entity_name.clone(), vc);
+                .insert(TableName::from_scheme(&entity_name), vc);
         }
         if !profile.invariants.is_empty() {
             let mut invariants = self.invariants.write().expect("TypeRegistry poisoned");
@@ -672,6 +674,7 @@ fn check_vault_profile(
         .types
         .get(TableName::from_scheme(&profile.entity_name).as_str());
     crate::check_profile_scope(profile, type_def)?;
+    crate::check_profile_renders_every_row(profile, type_def)?;
     crate::check_profile_write_targets(profile)?;
     crate::check_profile_computed_overrides(profile_id, profile, type_def)?;
     Ok(())
@@ -777,6 +780,7 @@ fn check_declaration(admitted: &Admitted, type_def: &TypeDefinition) -> Result<(
     }
     check_computed_types_match_columns(type_def)?;
     check_formats_on_text_columns(type_def)?;
+    computed_field_order(type_def)?;
     check_against_vault_profiles(
         admitted.claims(),
         &TableName::from_scheme(&type_def.name),
@@ -895,41 +899,35 @@ fn sql_type_for(spec: &ComputedSpec) -> Result<String> {
 
 /// Reorder computed fields in a TypeDefinition so dependencies come before
 /// dependents. Non-computed fields keep their original order; computed fields
-/// are topo-sorted and placed after all non-computed fields.
-fn topo_sort_fields(type_def: &mut TypeDefinition) {
-    let computed_sources: Vec<(String, String)> = type_def
-        .fields
-        .iter()
-        .filter_map(|f| match &f.lifetime {
-            FieldLifetime::Computed { spec } => Some((f.name.clone(), spec.expr().source.clone())),
-            _ => None,
-        })
-        .collect();
-
-    if computed_sources.len() <= 1 {
-        return;
+/// are topo-sorted and placed after all non-computed fields. Refused when
+/// computed fields read each other in a circle.
+fn topo_sort_fields(type_def: &mut TypeDefinition) -> Result<()> {
+    let order = computed_field_order(type_def)?;
+    if order.len() <= 1 {
+        return Ok(());
     }
-
-    let sorted_names = crate::computed_dependency_order(
-        computed_sources
-            .iter()
-            .map(|(name, expr)| (name.as_str(), expr.as_str())),
-    );
-
-    let all_fields = std::mem::take(&mut type_def.fields);
-    let (non_computed, computed): (Vec<_>, Vec<_>) = all_fields
+    let (mut fields, computed): (Vec<_>, Vec<_>) = std::mem::take(&mut type_def.fields)
         .into_iter()
         .partition(|f| !matches!(f.lifetime, FieldLifetime::Computed { .. }));
-
-    let computed_map: HashMap<String, _> =
+    let mut computed: HashMap<String, _> =
         computed.into_iter().map(|f| (f.name.clone(), f)).collect();
+    fields.extend(order.iter().map(|name| {
+        computed
+            .remove(name)
+            .expect("the order holds exactly the computed fields")
+    }));
+    type_def.fields = fields;
+    Ok(())
+}
 
-    type_def.fields = non_computed;
-    for name in sorted_names {
-        if let Some(field) = computed_map.get(&name) {
-            type_def.fields.push(field.clone());
-        }
-    }
+fn computed_field_order(type_def: &TypeDefinition) -> Result<Vec<String>> {
+    let sources = type_def
+        .computed_specs()
+        .into_iter()
+        .map(|(name, spec)| (name, spec.expr().source.as_str()))
+        .collect();
+    crate::computed_dependency_order(&sources)
+        .map_err(|e| anyhow::anyhow!("type '{}': {e:#}", type_def.name))
 }
 
 /// Bundled entity profile YAMLs — same format as org-embedded profiles.
@@ -1017,7 +1015,7 @@ pub fn create_default_registry() -> Result<Arc<TypeRegistry>> {
 /// `virtual_children` map, so it's attached here. Single source of truth
 /// shared by the Turso DI path and the no-Turso bundled-only resolver.
 ///
-/// A type whose profile does not parse is left out and raised on `conditions`
+/// A type whose profile is refused is left out and raised on `conditions`
 /// as [`holon_conditions::ConditionKind::TypeProfileRefused`].
 pub fn type_profiles_from_registry(
     type_registry: &TypeRegistry,

@@ -2,7 +2,7 @@
 //! @c4 layer Core
 //! Pattern: Strategy
 //! @c4 uses holon-api "shared value & operation types" "Rust"
-//! @c4 uses holon-core "core datasource traits" "Rust"
+//! @c4 uses holon-expr "compiled Rhai expressions" "Rust"
 //!
 //! EntityProfile system: per-entity, per-row render + operation resolution.
 //!
@@ -349,7 +349,8 @@ impl ParsedProfile {
             .iter()
             .map(|(name, decl)| (name.clone(), decl.expr.clone()))
             .collect();
-        let computed_fields = parse_and_sort_computed_fields(&engine, &sources)?;
+        let computed_fields = parse_and_sort_computed_fields(&engine, &sources)
+            .map_err(|e| anyhow::anyhow!("profile '{}': {e:#}", self.entity_name))?;
         let variants = profile_variants_to_stored(&self.variants)
             .with_context(|| format!("profile '{}'", self.entity_name))?;
         let entity_name =
@@ -446,7 +447,7 @@ fn split_condition(source: &str) -> Result<(Option<String>, Predicate)> {
         let refs_only_ui = !conjunct.is_empty()
             && UI_STATE_VARIABLES
                 .iter()
-                .any(|var| holon_core::util::expr_references(conjunct, var))
+                .any(|var| holon_expr::expr_references(conjunct, var))
             && !has_non_ui_references(conjunct)?;
 
         if refs_only_ui {
@@ -822,7 +823,7 @@ pub fn profile_variants_to_stored(
     })
 }
 
-/// A variant that does not parse, before it is attributed to a type.
+/// A refused variant, before it is attributed to a type.
 struct VariantRefusal {
     variant: String,
     part: holon_api::VariantPart,
@@ -839,6 +840,25 @@ fn parse_variants(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     variants.sort_by_key(|v| std::cmp::Reverse(v.priority));
     Ok(variants)
+}
+
+/// Refuse variants of which a row can match none, naming the last one tried.
+fn refuse_all_conditional(
+    variants: Vec<StoredVariant>,
+) -> std::result::Result<Vec<StoredVariant>, VariantRefusal> {
+    match variants.last() {
+        Some(last) if !has_unconditional(&variants) => Err(VariantRefusal {
+            variant: last.name.clone(),
+            part: holon_api::VariantPart::Condition,
+            text: last.condition_source.clone(),
+            reason: "no variant without a condition".to_string(),
+        }),
+        _ => Ok(variants),
+    }
+}
+
+fn has_unconditional(variants: &[StoredVariant]) -> bool {
+    variants.iter().any(|v| v.condition_source.is_empty())
 }
 
 fn parse_variant(
@@ -896,7 +916,8 @@ fn parse_variant(
 }
 
 /// Build an EntityProfile from a TypeDefinition's profile_variants: `None` when
-/// it has none, a refusal when one of them does not parse.
+/// it has none, a refusal when one of them does not parse or all of them are
+/// conditional.
 // The refusal carries the four strings that name the offending variant; it is
 // built once per malformed profile at load, so boxing it would only add an
 // allocation to a cold path.
@@ -907,15 +928,14 @@ pub fn profile_from_type_def(
     if type_def.profile_variants.is_empty() {
         return Ok(None);
     }
-    let variants = parse_variants(&type_def.profile_variants).map_err(|refusal| {
-        holon_api::MalformedTypeProfile {
-            entity: type_def.name.clone(),
-            origin: type_def.source.clone(),
-            variant: refusal.variant,
-            part: refusal.part,
-            text: refusal.text,
-            reason: refusal.reason,
-        }
+    let variants = parse_variants(&type_def.profile_variants).and_then(refuse_all_conditional);
+    let variants = variants.map_err(|refusal| holon_api::MalformedTypeProfile {
+        entity: type_def.name.clone(),
+        origin: type_def.source.clone(),
+        variant: refusal.variant,
+        part: refusal.part,
+        text: refusal.text,
+        reason: refusal.reason,
     })?;
 
     let computed_fields: Vec<CompiledComputedField> = type_def
@@ -975,7 +995,8 @@ fn parse_and_sort_computed_fields(
         sources.insert(name.as_str(), source);
         compiled.insert(name.as_str(), expr);
     }
-    let order = computed_dependency_order(sources.iter().map(|(n, s)| (*n, s.as_str())));
+    let order =
+        computed_dependency_order(&sources.iter().map(|(n, s)| (*n, s.as_str())).collect())?;
     Ok(order
         .into_iter()
         .map(|name| {
@@ -987,25 +1008,34 @@ fn parse_and_sort_computed_fields(
         .collect())
 }
 
-/// The names of the computed fields `(name, source)`, ordered so that each
-/// comes after every field its source references.
-fn computed_dependency_order<'a>(
-    fields: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Vec<String> {
-    let fields: Vec<(&str, &str)> = fields.into_iter().collect();
-    let names: HashSet<&str> = fields.iter().map(|(name, _)| *name).collect();
-    let deps: HashMap<&str, Vec<&str>> = fields
-        .iter()
-        .map(|(name, source)| {
-            let referenced = names
+/// The names of the computed fields, source by name, ordered so that each comes
+/// after every field its source references.
+fn computed_dependency_order(sources: &BTreeMap<&str, &str>) -> Result<Vec<String>> {
+    holon_expr::dependency_order(&sources.keys().copied().collect(), |name, other| {
+        holon_expr::expr_references(sources[name], other)
+    })
+    .map_err(|cycle| anyhow::anyhow!("computed fields read each other in a circle: {cycle}"))
+}
+
+/// Refuse `profile` when a row of its entity can match none of its variants
+/// and `type_def`, the entity's registered type, has none for such a row.
+fn check_profile_renders_every_row(
+    profile: &ParsedProfile,
+    type_def: Option<&holon_api::TypeDefinition>,
+) -> Result<()> {
+    let registered = type_def.map_or(&[][..], |t| &t.profile_variants);
+    anyhow::ensure!(
+        profile.variants.is_empty()
+            || profile
+                .variants
                 .iter()
-                .copied()
-                .filter(|other| other != name && holon_core::util::expr_references(source, other))
-                .collect();
-            (*name, referenced)
-        })
-        .collect();
-    holon_core::util::topo_sort_kahn(&names, &deps)
+                .chain(registered)
+                .any(|v| v.condition.is_none()),
+        "profile for '{}' has no variant without a condition; add one, so that every row can be \
+         drawn",
+        profile.entity_name
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,19 +1468,23 @@ impl ProfileResolver {
                 tracing::trace!(
                     "No profile registered for entity '{entity_name_str}' — using default",
                 );
-                Err(Arc::new(RenderProfile {
-                    name: "default".to_string(),
-                    render: holon_api::RenderExpr::Literal {
-                        value: holon_api::Value::String("".to_string()),
-                    },
-                    // An entity with no render profile can still have
-                    // operations (`navigation` is dispatched, never drawn), and
-                    // `ops_of` and the action bar must see them.
-                    operations: self.lookup_operations(entity_name_str),
-                    variants: vec![],
-                }))
+                Err(self.default_profile(entity_name_str))
             }
         }
+    }
+
+    /// What a row gets when no variant draws it. It still carries the entity's
+    /// operations (`navigation` is dispatched, never drawn), because `ops_of`
+    /// and the action bar must see them.
+    fn default_profile(&self, entity_name: &str) -> Arc<RenderProfile> {
+        Arc::new(RenderProfile {
+            name: "default".to_string(),
+            render: holon_api::RenderExpr::Literal {
+                value: holon_api::Value::String("".to_string()),
+            },
+            operations: self.lookup_operations(entity_name),
+            variants: vec![],
+        })
     }
 
     /// Combine a StoredProfile with entity operations to produce a
@@ -1515,7 +1549,34 @@ impl ProfileResolver {
                 profiles.insert(name, filtered);
             }
         }
+        for profile in items.values() {
+            if !has_unconditional(&profiles[&profile.entity_name].variants) {
+                Self::warn_of_undrawable_rows(profile, ui_info);
+            }
+        }
         ProfileCache::new(profiles)
+    }
+
+    /// Name each unconditional variant of `profile` that the frontend cannot
+    /// draw: without it, a row that matches no other variant is empty.
+    fn warn_of_undrawable_rows(profile: &EntityProfile, ui_info: &holon_api::UiInfo) {
+        for variant in &profile.variants {
+            if !variant.condition_source.is_empty() {
+                continue;
+            }
+            let mut missing: Vec<String> = holon_api::extract_widget_names(&variant.profile.render)
+                .difference(&ui_info.available_widgets)
+                .cloned()
+                .collect();
+            missing.sort();
+            tracing::warn!(
+                entity = %profile.entity_name,
+                variant = %variant.name,
+                missing_widgets = %missing.join(", "),
+                "the frontend cannot draw the variant for rows that match no condition; these \
+                 rows are drawn empty"
+            );
+        }
     }
 
     /// Merge a new profile into an existing one with the same entity name.
@@ -1606,23 +1667,11 @@ impl ProfileResolving for ProfileResolver {
         let (stored, computed) = entity_profile.resolve_with_computed(row, &engine);
         self.computed_disclosure
             .report(entity_uri.as_str(), &computed.outcomes);
-        let stored = stored.unwrap_or_else(|| {
-            let variants: Vec<_> = entity_profile
-                .variants
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{}(priority={}, cond={:?})",
-                        v.name, v.priority, v.condition_source
-                    )
-                })
-                .collect();
-            panic!(
-                "No variant matched for entity '{entity_name_str}' (row id='{entity_uri}'). \
-                 Variants tried: {variants:?}"
-            )
-        });
-        (self.materialize(&stored, row), computed.values)
+        let profile = match stored {
+            Some(stored) => self.materialize(&stored, row),
+            None => self.default_profile(entity_name_str),
+        };
+        (profile, computed.values)
     }
 
     fn resolve_computed_only(
@@ -1675,20 +1724,7 @@ impl ProfileResolving for ProfileResolver {
             .report(entity_uri.as_str(), &computed.outcomes);
 
         if candidates.is_empty() {
-            let variants: Vec<_> = entity_profile
-                .variants
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{}(priority={}, data_cond={:?})",
-                        v.name, v.priority, v.data_condition
-                    )
-                })
-                .collect();
-            panic!(
-                "No variant matched for entity '{entity_name_str}' (row id='{entity_uri}'). \
-                 Variants tried: {variants:?}"
-            )
+            return (self.default_profile(entity_name_str), computed.values);
         }
         let matched: Vec<usize> = candidates
             .iter()
@@ -2390,16 +2426,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_expr_references() {
-        use holon_core::util::expr_references;
-        assert!(expr_references("is_task && priority > 0", "is_task"));
-        assert!(expr_references("is_task", "is_task"));
-        assert!(!expr_references("is_task_done", "is_task"));
-        assert!(!expr_references("my_is_task", "is_task"));
-        assert!(expr_references("a + is_task + b", "is_task"));
-    }
-
     /// `(count, reads)`: the fields `f0..f<count>` and the pairs `(i, j)` for
     /// "field `i` reads field `j`", any pair allowed.
     type DrawnFields = (usize, Vec<(usize, usize)>);
@@ -2472,9 +2498,10 @@ mod tests {
                     .unwrap()
                     .split(" -> ")
                     .map(|name| {
-                        name.strip_prefix('f')
-                            .and_then(|i| i.parse().ok())
-                            .unwrap_or_else(|| panic!("`{name}` is no field: {text}"))
+                        let index = name.strip_prefix('f').unwrap_or(name);
+                        index
+                            .parse()
+                            .unwrap_or_else(|e| panic!("`{name}` is no field ({e}): {text}"))
                     })
                     .collect();
                 assert!(cycle.len() > 2, "a cycle has two fields or more: {text}");

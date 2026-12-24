@@ -574,7 +574,7 @@ pub enum ConditionKind {
     /// All-clear: the next successful load of the same block. A deleted block's
     /// condition stands until restart.
     ProfileRefused { error: String },
-    /// A type's profile does not parse, so the type renders with the default
+    /// A type's profile is refused, so the type renders with the default
     /// profile; its schema and rows are unaffected. `subject` is the type.
     ///
     /// All-clear: none — type profiles are built once at boot, so the

@@ -52,6 +52,9 @@ profile_variants:
     priority: 5
     condition: '{condition}'
     render: '{render}'
+  - name: {name}_default
+    priority: -1
+    render: '{GOOD_RENDER}'
 "
     );
     serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{name}: {e}\n{yaml}"))

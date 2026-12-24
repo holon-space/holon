@@ -622,8 +622,9 @@ pub struct ProfileVariant {
     pub render: String,
 }
 
-/// A type's profile refused because one of its variants does not parse. The
-/// type keeps its schema and renders with the default profile.
+/// A type's profile refused because one of its variants does not parse, or
+/// because every variant is conditional. The type keeps its schema and renders
+/// with the default profile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MalformedTypeProfile {
     pub entity: String,
@@ -635,7 +636,7 @@ pub struct MalformedTypeProfile {
     pub reason: String,
 }
 
-/// The part of a [`ProfileVariant`] that does not parse.
+/// The part of a [`ProfileVariant`] that is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariantPart {
     Condition,
@@ -666,7 +667,7 @@ impl std::fmt::Display for MalformedTypeProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the {} of variant '{}' of type '{}' ({}) does not parse: `{}`: {}",
+            "the {} of variant '{}' of type '{}' ({}) is refused: `{}`: {}",
             self.part, self.variant, self.entity, self.origin, self.text, self.reason
         )
     }

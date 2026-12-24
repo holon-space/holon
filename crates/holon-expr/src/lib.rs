@@ -5,6 +5,7 @@
 //! Compiled Rhai expressions — the shared vocabulary between holon-api entity
 //! definitions and the holon-engine Petri-net guard evaluator.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use rhai::AST;
@@ -15,6 +16,87 @@ use rhai::FnCallExpr;
 use rhai::Stmt;
 use serde::Deserialize;
 use serde::Serialize;
+
+/// Check if a Rhai expression references a given variable name.
+/// Uses word-boundary matching to avoid false positives.
+pub fn expr_references(expr: &str, name: &str) -> bool {
+    let name_bytes = name.as_bytes();
+    let expr_bytes = expr.as_bytes();
+    let name_len = name_bytes.len();
+
+    for i in 0..expr_bytes.len() {
+        if expr_bytes[i..].starts_with(name_bytes) {
+            let before_ok =
+                i == 0 || !expr_bytes[i - 1].is_ascii_alphanumeric() && expr_bytes[i - 1] != b'_';
+            let after_ok = i + name_len >= expr_bytes.len()
+                || !expr_bytes[i + name_len].is_ascii_alphanumeric()
+                    && expr_bytes[i + name_len] != b'_';
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fields that read each other in a circle, in reading order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyCycle(Vec<String>);
+
+/// `a -> b -> a`: `a` reads `b`, and `b` reads `a`.
+impl std::fmt::Display for DependencyCycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for name in &self.0 {
+            write!(f, "{name} -> ")?;
+        }
+        f.write_str(&self.0[0])
+    }
+}
+
+impl std::error::Error for DependencyCycle {}
+
+/// `names`, each after every other name that it reads; names that are free to
+/// go next go in name order. A name that reads itself is no cycle.
+pub fn dependency_order(
+    names: &BTreeSet<&str>,
+    reads: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<String>, DependencyCycle> {
+    let mut waits_for: BTreeMap<&str, BTreeSet<&str>> = names
+        .iter()
+        .map(|&name| {
+            let read = names.iter().copied();
+            (
+                name,
+                read.filter(|&o| o != name && reads(name, o)).collect(),
+            )
+        })
+        .collect();
+    let mut order = Vec::with_capacity(names.len());
+    while let Some(&first) = waits_for.keys().next() {
+        let free = waits_for.iter().find(|(_, read)| read.is_empty());
+        let Some(&next) = free.map(|(name, _)| name) else {
+            // Every name left reads another one left, so this walk comes back
+            // to a name it has seen; the names before that one only lead there.
+            let mut path = vec![first];
+            loop {
+                let read = waits_for[path[path.len() - 1]]
+                    .first()
+                    .expect("no name left is free");
+                if let Some(start) = path.iter().position(|seen| seen == read) {
+                    let cycle = path[start..].iter().map(|n| n.to_string()).collect();
+                    return Err(DependencyCycle(cycle));
+                }
+                path.push(read);
+            }
+        };
+        waits_for.remove(next);
+        for read in waits_for.values_mut() {
+            read.remove(next);
+        }
+        order.push(next.to_string());
+    }
+    Ok(order)
+}
 
 /// Hard cap on Rhai VM operations per evaluation. Holon evaluators run
 /// expressions that come from VAULT DATA (computed prototype properties,
@@ -595,6 +677,15 @@ mod unguarded_columns_tests {
                 assert!(left.is_empty(), "{level} `{src}` guards x, got {left:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_expr_references() {
+        assert!(expr_references("is_task && priority > 0", "is_task"));
+        assert!(expr_references("is_task", "is_task"));
+        assert!(!expr_references("is_task_done", "is_task"));
+        assert!(!expr_references("my_is_task", "is_task"));
+        assert!(expr_references("a + is_task + b", "is_task"));
     }
 
     #[test]

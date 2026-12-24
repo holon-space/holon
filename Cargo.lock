@@ -6379,7 +6379,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "holon-api",
- "holon-core",
  "holon-engine",
  "holon-expr",
  "holon-org-format",
@@ -6423,6 +6422,7 @@ dependencies = [
  "holon-api",
  "holon-conditions",
  "holon-core",
+ "holon-expr",
  "proptest 1.11.0",
  "rhai",
  "serde",

@@ -44,7 +44,6 @@ pub mod text_format;
 pub mod traits;
 pub mod type_write_rule;
 pub mod undo;
-pub mod util;
 pub mod write_tier_gate;
 
 pub use batch_rollback::BatchId;

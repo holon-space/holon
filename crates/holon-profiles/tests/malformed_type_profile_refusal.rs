@@ -24,6 +24,9 @@ profile_variants:
   - name: {name}_card
     condition: '{condition}'
     render: '{render}'
+  - name: {name}_default
+    priority: -1
+    render: '{RENDER}'
 "
     ))
     .expect("the test type parses")
@@ -68,6 +71,33 @@ fn a_render_that_does_not_parse_is_refused_naming_it() {
         ),
         ("gizmo_card", VariantPart::Render, render)
     );
+}
+
+/// An example, not a property: which rows a drawn set of variants leaves
+/// without an answer is drawn for vault profiles; this assures that a type's
+/// own refusal names the type and its last resort.
+#[test]
+fn a_profile_with_only_conditional_variants_is_refused_naming_the_last_one() {
+    let mut type_def = type_with_variant("gauge", "id != ()", RENDER);
+    let mut first = type_def.profile_variants[0].clone();
+    type_def.profile_variants.truncate(1);
+    first.name = "gauge_alarm".to_string();
+    first.priority = 5;
+    type_def.profile_variants.push(first);
+    let refusal = profile_from_type_def(&type_def)
+        .expect_err("a row that matches no condition would have no variant");
+    assert_eq!(
+        refusal,
+        MalformedTypeProfile {
+            entity: "gauge".to_string(),
+            origin: TypeSource::UserDefined,
+            variant: "gauge_card".to_string(),
+            part: VariantPart::Condition,
+            text: "id != ()".to_string(),
+            reason: "no variant without a condition".to_string(),
+        }
+    );
+    assert!(refusal.to_string().contains("is refused"), "{refusal}");
 }
 
 #[test]

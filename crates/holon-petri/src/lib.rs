@@ -2,7 +2,6 @@
 //! @c4 layer Engine
 //! Pattern: Adapter
 //! @c4 uses holon-api "shared value & operation types" "Rust"
-//! @c4 uses holon-core "core datasource traits" "Rust"
 //! @c4 uses holon-engine "Petri-net engine" "Rust"
 //! @c4 uses holon-expr "compiled Rhai expressions" "Rust"
 //!
@@ -125,6 +124,8 @@ pub enum PetriError {
         value: String,
         detail: String,
     },
+    #[error("computed prototype properties read each other in a circle: {0}")]
+    ComputedCycle(#[from] holon_expr::DependencyCycle),
     #[error("Rhai eval error for computed property '{name}': {detail}\n  expr: {expr}")]
     ComputedEval {
         name: String,
@@ -477,7 +478,10 @@ pub fn resolve_prototype(
         literals.insert(k.clone(), *v);
     }
 
-    let sorted = topo_sort_computed(&computed);
+    let sorted = holon_expr::dependency_order(
+        &computed.keys().map(String::as_str).collect(),
+        |name, other| computation_references(computed[name], other),
+    )?;
 
     // The shared `Computation` evaluator keeps ranking and the derived-field
     // pipeline on one engine, so a field cannot score differently in each.
@@ -521,28 +525,9 @@ fn computation_source(comp: &Computation) -> String {
 /// referenced fields.
 fn computation_references(comp: &Computation, other: &str) -> bool {
     match comp {
-        Computation::Script(expr) => holon_core::util::expr_references(&expr.source, other),
+        Computation::Script(expr) => holon_expr::expr_references(&expr.source, other),
         typed => typed.referenced_fields().contains(other),
     }
-}
-
-/// Topological sort of computed properties by dependency.
-/// Scans each expression for references to other computed property names.
-fn topo_sort_computed(computed: &BTreeMap<String, &Computation>) -> Vec<String> {
-    let computed_names: HashSet<&str> = computed.keys().map(|s| s.as_str()).collect();
-    let mut deps: HashMap<&str, Vec<&str>> = HashMap::new();
-
-    for (name, comp) in computed {
-        let mut name_deps = Vec::new();
-        for other in &computed_names {
-            if *other != name.as_str() && computation_references(comp, other) {
-                name_deps.push(*other);
-            }
-        }
-        deps.insert(name.as_str(), name_deps);
-    }
-
-    holon_core::util::topo_sort_kahn(&computed_names, &deps)
 }
 
 /// Build prototype properties from a block's properties, parsed at the
