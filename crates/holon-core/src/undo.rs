@@ -488,10 +488,14 @@ impl UndoEntry {
         let field = fwd.params.get("field").and_then(Value::as_string_owned)?;
         let new_text = fwd.params.get("value").and_then(Value::as_string_owned)?;
         // The inverse of a typed text names the stored text, which can hold
-        // letters of another writer that the person did not see.
+        // letters of another writer that the person did not see. An inverse
+        // that brings the whole text back is grouped by that text: the store
+        // can have dropped a space that the person saw.
         let old_text = match fwd.params.get(BEFORE_TEXT_PARAM) {
-            Some(before) => before.as_string_owned()?,
-            None => inv.params.get("value").and_then(restored_text)?,
+            Some(before) if inv.params.contains_key(BEFORE_TEXT_PARAM) => {
+                before.as_string_owned()?
+            }
+            _ => inv.params.get("value").and_then(restored_text)?,
         };
         Some((entity_id, field, old_text, new_text))
     }
