@@ -2183,7 +2183,7 @@ pub struct UiState {
     /// op error reads as success — this is the fail-loud seam that turns it
     /// into a visible toast. Additive to `error_tracker` +
     /// `tracing::error!`, never a replacement.
-    op_failure_sink: Mutex<Option<OpFailureSink>>,
+    op_failure_sink: Arc<Mutex<Option<OpFailureSink>>>,
     /// What this engine actually dispatched, for observers that must not
     /// confuse a keymap match with an executed operation (see
     /// [`crate::dispatch_journal`]).
@@ -2216,7 +2216,7 @@ impl UiState {
             main_view_generation: Mutable::new(0),
             expanded_view: Mutex::new(HashMap::new()),
             expanded_view_observed: Mutex::new(std::collections::HashSet::new()),
-            op_failure_sink: Mutex::new(None),
+            op_failure_sink: Arc::new(Mutex::new(None)),
             dispatch_journal: Arc::new(crate::dispatch_journal::DispatchJournal::new()),
             ephemeral_newborns: Arc::new(crate::creation_slot::EphemeralNewborns::new()),
             detached_dispatch: std::sync::atomic::AtomicBool::new(false),
@@ -2769,7 +2769,49 @@ impl ReactiveEngine {
             row_notices: Arc::default(),
         };
         engine.register_memstats();
+        engine.show_typed_notices();
+        engine.leave_blocks_with_the_focus();
         engine
+    }
+
+    /// Text that a person typed and the store did not take must be seen.
+    fn show_typed_notices(&self) {
+        let tracker = self.session.error_tracker().clone();
+        let sink = Arc::clone(&self.ui_state.op_failure_sink);
+        self.session
+            .show_typed_notices(self.runtime_handle.clone(), move |notice| {
+                tracker.record_error();
+                tracing::error!("{notice}");
+                let sink = sink.lock().unwrap().clone();
+                if let Some(sink) = sink {
+                    sink(notice.to_string());
+                }
+            });
+    }
+
+    /// Focus moves in several places, so its signal says when a block is left.
+    fn leave_blocks_with_the_focus(&self) {
+        use futures::StreamExt;
+        let session = Arc::downgrade(&self.session);
+        let mut focus = self
+            .ui_state
+            .focused_block_mutable()
+            .signal_cloned()
+            .to_stream();
+        self.runtime_handle.spawn(async move {
+            let mut focused: Option<EntityUri> = None;
+            while let Some(next) = focus.next().await {
+                let left = std::mem::replace(&mut focused, next);
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if let Some(left) = left.filter(|left| Some(left) != focused.as_ref()) {
+                    let sent = session.leave_block(&left);
+                    drop(session);
+                    tokio::spawn(sent);
+                }
+            }
+        });
     }
 
     /// Register the session-scoped task that tears down every UI watch on

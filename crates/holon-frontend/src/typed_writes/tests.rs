@@ -96,8 +96,10 @@ enum OpFate {
 
 struct OpSeen {
     block: Option<usize>,
-    /// The editor's keys before the operation, per block it touches.
+    /// The changes typed before the operation, in the blocks it touches.
     letters: Vec<Change>,
+    /// How many texts were given up before the operation came.
+    lost_before: usize,
     fate: OpFate,
 }
 
@@ -133,6 +135,15 @@ fn index(block: &str) -> usize {
     BLOCKS.iter().position(|b| *b == block).unwrap()
 }
 
+/// Whether one of the lost texts shows this change.
+fn names(lost: &[UnsavedText], change: &Change) -> bool {
+    lost.iter().any(|text| {
+        index(&text.block) == change.block
+            && text.value.contains(change.letter) == change.typed
+            && text.before.contains(change.letter) != change.typed
+    })
+}
+
 impl World {
     fn letter(&mut self) -> char {
         self.next_letter += 1;
@@ -144,11 +155,7 @@ impl World {
     }
 
     fn is_given_up(&self, change: &Change) -> bool {
-        self.given_up.iter().any(|text| {
-            index(&text.block) == change.block
-                && text.value.contains(change.letter) == change.typed
-                && text.before.contains(change.letter) != change.typed
-        })
+        names(&self.given_up, change)
     }
 
     fn perform(
@@ -175,9 +182,10 @@ impl World {
                     if waits != Some(op) {
                         return Err(format!("operation {op} overtakes {waits:?}"));
                     }
+                    let known = &self.given_up[..self.ops[op].lost_before];
                     for change in &self.ops[op].letters {
-                        if !self.is_in(change) && !self.is_given_up(change) {
-                            return Err(format!("operation {op} overtakes {change:?}"));
+                        if !self.is_in(change) && !names(known, change) {
+                            return Err(format!("operation {op} runs without {change:?}"));
                         }
                     }
                     self.ops[op].fate = OpFate::Ran;
@@ -282,6 +290,7 @@ impl World {
                 self.ops.push(OpSeen {
                     block,
                     letters,
+                    lost_before: self.given_up.len(),
                     fate: OpFate::Waits,
                 });
                 self.presses += 1;
@@ -492,7 +501,7 @@ fn typed_text_reaches_the_store_once_and_in_order() {
                 Ok(())
             },
         )
-        .unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|e| panic!("{e:?}"));
     let seen = seen.into_inner();
     println!("joined, given up, op ran, op failed, compared with the editor: {seen:?}");
     assert!(
