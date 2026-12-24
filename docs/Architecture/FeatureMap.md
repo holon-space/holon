@@ -447,8 +447,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `ref-diverge-content-ref-empty`
 - `ref-diverge-content-text-drift`
 - `ref-diverge-parent-reparent`
-- `refused-file-corrected-line-lost-load`
-- `refused-file-corrected-line-lost-with-loro`
+- `refused-file-corrected-line-lost`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
 - `shadow-clock-ahead-of-fed-height`
