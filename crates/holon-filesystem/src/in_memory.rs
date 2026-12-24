@@ -147,6 +147,18 @@ impl State {
     }
 }
 
+/// The refusal of a real folder of this host, by the same error kind.
+fn refuse_too_long(path: &Path) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default();
+    match crate::fs_port::fits_in_a_name(name) {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidFilename,
+            format!("file name too long (in-memory): {}", path.display()),
+        )),
+    }
+}
+
 fn fold_name(name: &std::ffi::OsStr) -> String {
     holon_api::caseless_fold(&name.to_string_lossy())
 }
@@ -498,6 +510,7 @@ impl InMemoryFileSystem {
             let mut st = self.lock();
             let from = st.spelled(&normalize(from));
             let to = normalize(to);
+            refuse_too_long(&to)?;
             // Onto another entry, the target keeps that entry's spelling; a
             // rename of an entry onto a case variant of itself respells it.
             let to = match st.spelled(&to) {
@@ -560,6 +573,9 @@ impl InMemoryFileSystem {
             st.write_targets.push(given.clone());
             let path = st.spelled(&given);
             let temp = crate::fs_port::atomic_temp_path(&path)?;
+            for name in [&path, &temp] {
+                refuse_too_long(name)?;
+            }
             match path.parent() {
                 Some(parent) if st.dirs.contains(parent) => {}
                 Some(parent) => {
@@ -728,6 +744,7 @@ impl FileSystem for InMemoryFileSystem {
             let out = String::from_utf8(entry.bytes.clone())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             let temp = crate::fs_port::swap_temp_path(&path)?;
+            refuse_too_long(&temp)?;
             if slot == SlotBefore::Empty && st.files.contains_key(&temp) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,

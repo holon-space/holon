@@ -478,6 +478,17 @@ impl FileSystem for RealFileSystem {
     }
 }
 
+/// Whether the file systems of this host accept `name` by its length: APFS and
+/// NTFS count UTF-16 units, Linux file systems count bytes.
+pub(crate) fn fits_in_a_name(name: &std::ffi::OsStr) -> bool {
+    const LIMIT: usize = 255;
+    let units = match cfg!(any(target_vendor = "apple", windows)) {
+        true => name.to_string_lossy().encode_utf16().count(),
+        false => name.len(),
+    };
+    units <= LIMIT
+}
+
 /// Marks a name as the temp half of an in-flight atomic replacement. The ONE
 /// place the convention is written down: [`atomic_temp_path`] builds with it,
 /// [`atomic_temp_target`] reads it back.
