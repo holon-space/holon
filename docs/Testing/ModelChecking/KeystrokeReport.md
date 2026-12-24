@@ -270,8 +270,17 @@ external write comes after a key was typed and lands before it.
   - This is finding 1 with a larger window: the window lasts from the typing
     of the key to its landing, not from its admission.
   - A write that sends only its letters (`queue_delta`) keeps both texts.
-  - The spec shows the order of the SqlOnly store, which writes the whole
-    text. No run of the product is part of this finding.
+  - The product does the same without Loro: "alfa" is stored, a person types
+    two or three keys, an agent writes "alfa outside" while the first key is on
+    its way, and nobody types after that. The store ends with "alfa12" or
+    "alfa123". Without the queue it ends with "alfa outside", and the typed
+    letters are gone. A normal block and a task give the same result.
+  - In the spec the external write adds to the stored text, so the spec does
+    not show this loss of the typed letters. The agent of the product replaces
+    the whole text.
+  - With Loro and the queue the store keeps the outside text in this case,
+    because a waiting key sends its letters. The letter that was on its way
+    before the outside write is gone, as without the queue.
 - B. The external write carries a new write_seq (`queue_fresh`).
   - Its echo is newer than the waiting key, so the editor converges and the
     key leaves the editor; the echo of the key itself is then dropped as
