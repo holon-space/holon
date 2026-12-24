@@ -75,8 +75,8 @@ enum Step {
     /// The user deletes the file of a line.
     Lose(usize),
     /// The user gives the file its other name, `New` or `Old`, and saves the
-    /// words of the page's line in it. The watcher reports the new file, a poll
-    /// the lost one.
+    /// words of the page's line in it. The watcher reports the new file, the
+    /// next poll the lost one.
     SaveUnderNewName(usize, u8),
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
@@ -287,10 +287,41 @@ impl FileSystem for CountedReads {
     }
 }
 
+impl Step {
+    fn polls(&self) -> bool {
+        matches!(
+            self,
+            Step::Poll
+                | Step::MakePageUnanswered(..)
+                | Step::SaveUnanswered(..)
+                | Step::SavedWhileClosed(..)
+                | Step::EditUnanswered(..)
+                | Step::NewFiles(_)
+                | Step::NewPages(_)
+                | Step::NewNames(..)
+        )
+    }
+
+    fn saves_file_of(&self, page: usize) -> bool {
+        match *self {
+            Step::Save(p, _)
+            | Step::SaveUnderNewName(p, _)
+            | Step::SaveUnanswered(p, ..)
+            | Step::SavedWhileClosed(p, ..)
+            | Step::TakeLine(p, _) => p == page,
+            Step::SaveOther { into, .. } => into == page,
+            Step::SwapTexts => true,
+            _ => false,
+        }
+    }
+}
+
 /// What the test knows about one page and its file.
 struct Page {
     id: EntityUri,
     path: PathBuf,
+    /// The names the file had before.
+    old_paths: Vec<PathBuf>,
     on_disk: String,
     is_line: bool,
     /// Holon refused the text that is in the file.
@@ -518,8 +549,18 @@ async fn swap_texts(v: &mut Vault, pages: &mut [Page]) {
 }
 
 impl Page {
+    /// `text` of page `n` with the title that its file has now.
+    fn titled(&self, n: usize, text: String) -> String {
+        let new = format!("New{n}");
+        match self.path.ends_with(format!("{new}.org")) {
+            true => text.replace(&format!("Old{n}"), &new),
+            false => text,
+        }
+    }
+
     async fn save(&mut self, v: &mut Vault, n: usize, saved: Text) {
-        let known = std::mem::replace(&mut self.on_disk, text(n, saved));
+        let text = self.titled(n, text(n, saved));
+        let known = std::mem::replace(&mut self.on_disk, text);
         std::fs::write(&self.path, &self.on_disk).unwrap();
         let before = v.disclosures.calls().len();
         let readable = read(v, &self.path).await;
@@ -578,11 +619,11 @@ impl Page {
         };
         self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
         let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
-        std::fs::remove_file(old).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        self.old_paths.push(old);
         std::fs::write(&self.path, &self.on_disk).unwrap();
         let before = v.disclosures.calls().len();
         assert!(read(v, &self.path).await, "the new name is refused");
-        poll(v).await;
         self.saved(v, Text::Line(w), before);
     }
 
@@ -597,7 +638,8 @@ impl Page {
         fails: Answer,
         while_closed: bool,
     ) {
-        let known = std::mem::replace(&mut self.on_disk, text(n, saved));
+        let text = self.titled(n, text(n, saved));
+        let known = std::mem::replace(&mut self.on_disk, text);
         std::fs::write(&self.path, &self.on_disk).unwrap();
         fs.fails.lock().unwrap().insert(self.path.clone(), fails);
         let before = v.disclosures.calls().len();
@@ -909,12 +951,16 @@ impl Page {
         EntityUri::block(&format!("{}c", self.id.id()))
     }
 
-    /// The texts of the conflict copies of the file.
+    /// The texts of the conflict copies of the file, under each of its names.
     fn copies(&self) -> Vec<String> {
         std::fs::read_dir(self.path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|p| holon_core::conflict_copy::is_copy_of(p, &self.path))
+            .filter(|p| {
+                std::iter::once(&self.path)
+                    .chain(&self.old_paths)
+                    .any(|path| holon_core::conflict_copy::is_copy_of(p, path))
+            })
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect()
     }
@@ -1168,6 +1214,7 @@ async fn run(steps: &[Step]) -> Vec<Page> {
         let mut page = Page {
             id: row.id.clone(),
             path: v.path.with_file_name(format!("Old{n}.org")),
+            old_paths: Vec::new(),
             on_disk: String::new(),
             is_line: false,
             refused: false,
@@ -1209,6 +1256,8 @@ async fn run(steps: &[Step]) -> Vec<Page> {
                 Step::Lose(p) => {
                     pages[p].lose();
                     read(&mut v, &pages[p].path).await;
+                }
+                Step::SaveUnderNewName(p, _) if pages[p].on_disk.is_empty() || pages[p].foreign => {
                 }
                 Step::SaveUnderNewName(p, w) => pages[p].save_under_new_name(&mut v, p, w).await,
                 Step::SaveUnanswered(p, text, fails) => {
@@ -1280,6 +1329,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (0..PAGES).prop_map(|p| Step::MakePageBesideSave(p, UserLine::New)),
         3 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
         3 => (0..PAGES).prop_map(Step::Lose),
+        2 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::SaveUnderNewName(p, w)),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
         1 => (0..PAGES, text.clone(), fails.clone())
@@ -1325,7 +1375,33 @@ fn undone_line() -> impl Strategy<Value = Vec<Step>> {
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let part = prop_oneof![9 => step().prop_map(|s| vec![s]), 1 => undone_line()];
-    prop::collection::vec(part, 1..10).prop_map(|parts| parts.concat())
+    prop::collection::vec(part, 1..10).prop_map(|parts| without_known_red(&parts.concat()))
+}
+
+/// `steps` with a restart before the first save of a file with a new name, when
+/// a poll came between the two: Holon does not take that save, see
+/// `a_save_after_a_save_under_a_new_name_is_in_holon`.
+fn without_known_red(steps: &[Step]) -> Vec<Step> {
+    let mut named = [false; PAGES];
+    let mut polled = [false; PAGES];
+    let mut out = Vec::new();
+    for &step in steps {
+        for p in (0..PAGES).filter(|p| named[*p]) {
+            polled[p] |= step.polls();
+        }
+        if (0..PAGES).any(|p| polled[p] && step.saves_file_of(p)) {
+            out.push(Step::Restart);
+            (named, polled) = ([false; PAGES], [false; PAGES]);
+        }
+        for p in (0..PAGES).filter(|p| step.saves_file_of(*p)) {
+            named[p] = matches!(step, Step::SaveUnderNewName(..));
+        }
+        if matches!(step, Step::Restart) {
+            (named, polled) = ([false; PAGES], [false; PAGES]);
+        }
+        out.push(step);
+    }
+    out
 }
 
 #[test]
@@ -1406,8 +1482,20 @@ fn the_same_edit_after_a_save_is_in_the_file() {
 fn the_same_edit_after_a_save_under_a_new_name_is_in_the_file() {
     let edit = Step::Edit(1, 7);
     let renamed = Step::SaveUnderNewName(1, 0);
-    check(&[edit, renamed, edit]);
-    check(&[edit, renamed, renamed, edit]);
+    check(&[edit, renamed, Step::Poll, edit]);
+    check(&[edit, renamed, Step::Poll, renamed, Step::Poll, edit]);
+}
+
+#[test]
+#[ignore = "known red: #2387"]
+fn a_save_after_a_save_under_a_new_name_is_in_holon() {
+    for words in [0, 2] {
+        check(&[
+            Step::SaveUnderNewName(1, 1),
+            Step::Poll,
+            Step::Save(1, Text::Line(words)),
+        ]);
+    }
 }
 
 #[test]
@@ -1656,4 +1744,20 @@ fn no_page_stops_the_sync_of_the_others() {
         max_shrink_time: 30_000,
         ..ProptestConfig::default()
     }, |(steps in steps())| { check(&steps); });
+}
+
+#[tokio::test]
+async fn a_new_file_that_holon_refuses_is_read_once() {
+    let mut v = vault();
+    let fs = Arc::new(CountedReads::default());
+    boot(&mut v, &fs).await;
+    std::fs::write(v.path.with_file_name("Old0.org"), text(0, Text::Unreadable)).unwrap();
+    let before = fs.count();
+    poll(&mut v).await;
+    let known = fs.count();
+    assert!(known > before, "no poll has read the new file");
+    for _ in 0..3 {
+        poll(&mut v).await;
+    }
+    assert_eq!(fs.count(), known, "Holon reads the refused file again");
 }

@@ -5954,6 +5954,12 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
             net.read(|exec| holon_filesystem::writeback_net::converged(exec, &subject)),
             net.read(holon_filesystem::writeback_net::failed_writebacks)
         );
+        // A page that is set aside is settled too, but its file is behind.
+        let set_aside = net.read(holon_filesystem::writeback_net::set_aside_docs);
+        assert!(
+            set_aside.iter().all(|(page, _)| *page != subject),
+            "[disarm_write_churn] {doc} is set aside after the faults cleared: {set_aside:?}"
+        );
     }
 
     async fn touch_file(&self, doc: &EntityUri) {
