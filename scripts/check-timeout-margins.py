@@ -38,6 +38,8 @@ MARGINS = {
         (319, "319 s reported standalone 2026-10-17; it reds before its last scenario on 2026-10-27"),
     "cook_vault_ingest::the_default_layout_seed_does_not_wait_for_the_recipe_backlog":
         (169, "122 s at load 16-24 and 169 s at load 45-78, 2026-10-27"),
+    "every_executor_call_is_a_spec_step":
+        (101, "101 s at load 60 and 84 s at load 76, stopped at 120 s with 59 of 64 random cases done at load 115, 2026-12-16"),
 }
 
 HEADER = re.compile(r"^\[\[profile\.([\w-]+)\.overrides\]\]\s*$")

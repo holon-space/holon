@@ -38,6 +38,12 @@ slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 filter = "binary_id(holon-frontend::interpretation_cost)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# Searches the spec for a step behind each executor call of 64 random cases.
+# The cap is at least twice its standalone time (scripts/check-timeout-margins.py).
+[[profile.default.overrides]]
+filter = "binary_id(petri-workflow::conformance) & test(=every_executor_call_is_a_spec_step)"
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
+
 # The dense_patch exactness table and property seed one page per case into one
 # full_headless session and wait for each patch to read back: ~1-2s per case,
 # 40 table rows and 64 generated cases, minutes in all.
