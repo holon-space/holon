@@ -65,3 +65,19 @@ fn a_question_mark_declared_active_still_blocks_its_dependents() {
         "an open `?` is not work and its dependent waits; ranked: {ranked:?}"
     );
 }
+
+#[test]
+#[ignore = "a `>` task waits for the task before an open question, not for the question itself"]
+fn a_sequential_task_waits_for_the_open_question_directly_before_it() {
+    let blocks = parse(
+        "* DONE list the engines\n:PROPERTIES:\n:ID: listed\n:END:\n\
+         * ? pick a storage engine\n:PROPERTIES:\n:ID: question\n:END:\n\
+         * TODO > migrate the store\n:PROPERTIES:\n:ID: migration\n:END:\n",
+    );
+    let result = rank_tasks(&blocks).expect("rank_tasks must succeed");
+    let ranked: Vec<String> = result.ranked.into_iter().map(|r| r.block_id).collect();
+    assert!(
+        ranked.is_empty(),
+        "the question before the `>` task is open, so the task waits; ranked: {ranked:?}"
+    );
+}

@@ -46,3 +46,11 @@ rankable at all.
   other, and it turns a target done and open again.
 - `a_requirement_in_an_org_file_blocks_its_task_through_the_store` shows the
   edge from org text through the store to `HolonService::rank_tasks`.
+
+## Not repaired here
+
+- A `>` task directly after an open question waits for the task before the
+  question, because an open question is not in the task list of the ranking. So
+  the ranking offers it while the question is open. The ignored test
+  `a_sequential_task_waits_for_the_open_question_directly_before_it` shows it.
+  By `:REQUIRES:` a question already blocks. Card: holon-work #2218.
