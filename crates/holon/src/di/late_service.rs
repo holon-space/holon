@@ -57,6 +57,7 @@ impl<T: ?Sized> LateRef<T> {
         let filled = place.wait_for(Option::is_some);
         // The browser's main thread has no tokio timer.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        // ALLOW(physical_time): a hang guard; a test clock may stand still
         let filled = tokio::time::timeout(BUILD_LIMIT, filled)
             .await
             .with_context(|| {

@@ -41,9 +41,11 @@ impl SessionDatabase {
     pub async fn freed(&self, within: std::time::Duration) -> Result<()> {
         let gone = async {
             while self.owners() > 0 {
+                // ALLOW(physical_time): it looks for real tasks to end
                 tokio::time::sleep(LOOK_EVERY).await;
             }
         };
+        // ALLOW(physical_time): a hang guard; a test clock may stand still
         tokio::time::timeout(within, gone).await.map_err(|_| {
             anyhow::anyhow!(
                 "{} owner(s) of the database {} {within:?} after the end of its session, \

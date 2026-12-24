@@ -5,7 +5,7 @@
 # as debt-free. Ratchet DOWN: as violations are fixed, regenerate with
 #   ./archlint/archlint --update-baseline
 # See archlint/BURNDOWN.md for the category table and burn-down priority.
-# Snapshot total: 371 violation(s) across 10 rule(s).
+# Snapshot total: 367 violation(s) across 10 rule(s).
 #
 #   deleted_cell_symbol: 2
 #   entity_uri_from_raw: 9
@@ -13,8 +13,8 @@
 #   frontend-raw-sql: 2
 #   loro_doc_escape: 16
 #   no-underscore-params: 22
-#   ok: 3
-#   physical_time: 306
+#   ok: 2
+#   physical_time: 303
 #   raw_sql_in_frontend: 3
 #   sole_block_writer: 1
 
@@ -306,7 +306,6 @@ physical_time	frontends/gpui/src/lib.rs	let now = std::time::Instant::now();
 physical_time	frontends/gpui/src/lib.rs	let prewarm_start = std::time::Instant::now();
 physical_time	frontends/gpui/src/lib.rs	let timeout = bg_executor.timer(prewarm_max - elapsed);
 physical_time	frontends/gpui/src/main.rs	match tokio::time::timeout(timeout, app.bootstrap()).await {
-physical_time	frontends/gpui/src/main.rs	match tokio::time::timeout(timeout, app.shutdown()).await {
 physical_time	frontends/gpui/src/render/builders/answer_form.rs	cx.background_executor().timer(POLL_EVERY).await;
 physical_time	frontends/gpui/src/render/builders/input_box.rs	chrono::Local::now().format("%H:%M").to_string()
 physical_time	frontends/gpui/src/render/builders/tree_item.rs	let t_toggle = std::time::Instant::now();
@@ -368,7 +367,6 @@ physical_time	frontends/mcp/src/tools.rs	tokio::time::sleep(std::time::Duration:
 physical_time	frontends/mcp/src/tools.rs	tokio::time::timeout(
 physical_time	frontends/mcp/src/tools.rs	tokio::time::timeout(std::time::Duration::from_secs(30), ack_rx)
 physical_time	frontends/tui/src/app_main.rs	let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(100));
-physical_time	frontends/tui/src/main.rs	match tokio::time::timeout(timeout, app.shutdown()).await {
 physical_time	frontends/tui/src/terminal_hangup.rs	let mut tick = tokio::time::interval(POLL_PERIOD);
 physical_time	frontends/tui/src/user_driver.rs	/// `tokio::time::timeout` is silently lost (documented tokio gotcha).
 physical_time	frontends/tui/src/user_driver.rs	if Instant::now() >= deadline {
