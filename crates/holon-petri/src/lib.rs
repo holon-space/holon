@@ -139,8 +139,15 @@ pub enum PetriError {
     ComputedNonNumeric { name: String, detail: String },
     #[error("block ids {a:?} and {b:?} both sanitize to Rhai identifier fragment {frag:?}")]
     FragmentCollision { a: String, b: String, frag: String },
-    #[error("the formulas of {tasks} tasks do not end, the last of them: {last}")]
-    FormulasWithoutEnd { tasks: usize, last: Box<PetriError> },
+    #[error(
+        "no task is ranked, because the formulas of these tasks do not end: {}\n\
+         the last of them: {last}",
+        .tasks.join(", ")
+    )]
+    FormulasWithoutEnd {
+        tasks: Vec<String>,
+        last: Box<PetriError>,
+    },
     #[error(
         "stored duration {value} minutes on block {block_id} is out of range (expected 1..={max} \
          — ~10 years)"
@@ -1075,7 +1082,7 @@ pub fn materialize_at(
     let rhai_engine = RhaiEngine::new();
     let mut objective_terms = Vec::with_capacity(active.len());
     let mut refused = Vec::new();
-    let mut without_end = 0;
+    let mut without_end = Vec::new();
     let mut transitions: Vec<TaskTransition> = Vec::new();
     for task in &active {
         let next_position = open_in_list.entry(&task.parent_id).or_default();
@@ -1100,8 +1107,8 @@ pub fn materialize_at(
             }
             Err(error) => {
                 if is_operation_limit(&error) {
-                    without_end += 1;
-                    if without_end == MAX_FORMULAS_WITHOUT_END {
+                    without_end.push(format!("'{}' ({})", task.label(), task.block_id));
+                    if without_end.len() == MAX_FORMULAS_WITHOUT_END {
                         return Err(PetriError::FormulasWithoutEnd {
                             tasks: without_end,
                             last: Box::new(error),
@@ -1884,11 +1891,13 @@ mod tests {
             assert!(task.error.contains("operations"), "{}", task.error);
         }
 
-        let err = rank_tasks(&vault(MAX_FORMULAS_WITHOUT_END)).unwrap_err();
-        assert!(
-            matches!(err, PetriError::FormulasWithoutEnd { .. }),
-            "{err}"
-        );
+        let blocks = vault(MAX_FORMULAS_WITHOUT_END);
+        let err = rank_tasks(&blocks).unwrap_err().to_string();
+        assert!(err.contains("do not end"), "{err}");
+        for task in &blocks[1..] {
+            let named = format!("'Normal task' ({})", task.id);
+            assert!(err.contains(&named), "{named} is not in: {err}");
+        }
     }
 
     fn verb_dict_block(id: &EntityUri, verb_op: &str, verb_surface: &str) -> Block {

@@ -144,7 +144,8 @@ and returns `RankResult`. The mapping is:
 - **The objective** is a list of terms, one `ObjectiveTerm::Token` for each open
   task: its weight, for its completion token. A task whose weight or duration
   formula fails is in `RankResult::refused` with the error; the others keep
-  their rank.
+  their rank. When the formulas of ten tasks do not end, the whole ranking is an
+  error that names them, because each one costs all operations of the limit.
 - **Prototypal scoring**: a `prototype_for` block supplies defaults and
   `=`-computed weight fields (`priority_weight`, `position_weight`,
   `task_weight`, …). `PrototypeValue` is `Literal(f64)` or
