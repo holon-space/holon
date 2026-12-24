@@ -56,6 +56,15 @@ async fn engine_over(
     db_path: std::path::PathBuf,
     state_dir: std::path::PathBuf,
 ) -> Arc<holon::api::BackendEngine> {
+    engine_of(db_path, state_dir, true).await
+}
+
+/// A session without a vault registers no block reader.
+async fn engine_of(
+    db_path: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    has_vault: bool,
+) -> Arc<holon::api::BackendEngine> {
     let (engine, ()) = holon::di::create_backend_engine_with_extras(
         db_path,
         holon::di::DatabaseRole::DurableStore,
@@ -84,17 +93,19 @@ async fn engine_over(
             // and asks the backend-blind reader seam. `OrgModeModule` registers
             // it in the app; registering the seam alone here keeps the test off
             // the file-sync machinery it has no use for.
-            injector.provide::<dyn holon_filesystem::sync_ports::BlockReader>(
-                fluxdi::Provider::root_async(|r| async move {
-                    let cache = r
+            if has_vault {
+                injector.provide::<dyn holon_filesystem::sync_ports::BlockReader>(
+                    fluxdi::Provider::root_async(|r| async move {
+                        let cache = r
                         .resolve_async::<holon::core::queryable_cache::QueryableCache<
                             holon_api::block::Block,
                         >>()
                         .await;
-                    Arc::new(holon_app::turso_seams::CacheBlockReader::new(cache))
-                        as Arc<dyn holon_filesystem::sync_ports::BlockReader>
-                }),
-            );
+                        Arc::new(holon_app::turso_seams::CacheBlockReader::new(cache))
+                            as Arc<dyn holon_filesystem::sync_ports::BlockReader>
+                    }),
+                );
+            }
             holon_app::mcp_integrations::McpIntegrationsModule::from_dir(&state_dir, &state_dir)
                 .with_browser(Arc::new(NoBrowser))
                 .configure(injector)
@@ -249,5 +260,22 @@ fn a_default_view_naming_no_block_is_refused_by_name() {
             None,
             "a refused open must not move the main region"
         );
+    });
+}
+
+#[test]
+fn a_session_without_a_vault_refuses_the_view_by_name() {
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let (dir, state_dir) = fixture();
+        let engine = engine_of(dir.path().join("fresh.db"), state_dir, false).await;
+
+        let err = open(&engine, "claude-history")
+            .await
+            .expect_err("no vault, so no page to open")
+            .to_string();
+
+        assert!(err.contains("without a vault"), "{err}");
+        assert_eq!(focused_in_main(&engine).await, None);
     });
 }
