@@ -374,7 +374,6 @@ fn with_source(disk: &Outline, at: usize, out: &str) -> String {
     let before = disk.sources[..at]
         .iter()
         .rev()
-        .take_while(|s| s.owner == source.owner)
         .filter_map(|s| placed.source(s.id.as_ref()?))
         .find(|before| placed.sources[*before].owner == owner);
     let first = placed.sources.iter().find(|s| s.owner == owner);
@@ -816,17 +815,26 @@ mod tests {
             if parent_id(&kept, now) != wished {
                 return Err(format!("{id} belongs below {wished:?}:\n{out}"));
             }
-            let place =
-                |blocks: &[Seen], id: &str| blocks.iter().position(|b| b.id.as_deref() == Some(id));
-            let at = place(&on_disk, id).expect("a block of the disk");
-            let before = on_disk[..at]
-                .iter()
-                .rev()
-                .take_while(|b| b.source && b.above == block.above)
-                .filter_map(|b| b.id.as_ref())
-                .find(|id| find(&kept, id).is_some_and(|b| b.source && b.above == now.above));
-            if before.is_some_and(|b| place(&kept, b) > place(&kept, id)) {
-                return Err(format!("{id} belongs after {before:?}:\n{out}"));
+            let stands_at = |b: &Seen| {
+                kept.iter().position(|k| match &b.id {
+                    Some(id) => k.id.as_ref() == Some(id),
+                    None => k.same(b),
+                })
+            };
+            let beside = |at: &usize| kept[*at].source && kept[*at].above == now.above;
+            let earlier = on_disk.iter().take_while(|b| b.id.as_ref() != Some(id));
+            let wished = earlier
+                .filter(|b| b.source)
+                .filter_map(stands_at)
+                .filter(beside)
+                .last();
+            let at = stands_at(now).expect("a block of the result");
+            let before = (0..at).rev().find(beside);
+            if before != wished {
+                return Err(format!(
+                    "{id} belongs directly after {:?}:\n{out}",
+                    wished.map(|at| &kept[at].id)
+                ));
             }
         }
         Ok(())
@@ -944,6 +952,12 @@ mod tests {
                 of(&[('e', 1), ('s', 1), ('t', 1)]),
                 of(&[('e', 1), ('t', 1)]),
                 held(&["s"]),
+            ),
+            // The line above the second one is only on disk.
+            (
+                of(&[('e', 1), ('s', 1), ('h', 2), ('t', 1)]),
+                of(&[('e', 1)]),
+                held(&["s", "t"]),
             ),
             // The render holds the source block of a copy at another place.
             (
