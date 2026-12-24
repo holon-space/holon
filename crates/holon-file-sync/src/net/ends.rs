@@ -3363,12 +3363,17 @@ impl FileSync {
                 && (self.unsaved_record(path).or_else(|| self.records.get(path)))
                     .is_some_and(|r| r.only_refused())
         };
+        let gone = matches!(end.seen, Some(DiskSeen::Gone(_)));
         self.path_owner(path).filter(|by| {
             // An unread file can be the one of the other page: only then the
             // record at this path stays.
             let went = planted_faults::fault!(
                 "holon-file-sync::a-page-behind-a-file-that-went-unread-is-told-nothing",
-                matches!(end.seen, Some(DiskSeen::Gone(_))) && !self.unread.is_empty(),
+                gone && !self.unread.is_empty(),
+                false
+            ) || planted_faults::fault!(
+                "holon-file-sync::a-page-behind-a-placeholder-is-told-nothing",
+                gone && self.placeholders.contains(path),
                 false
             );
             by.as_str() != run.subject && !made_from_path(by) && (went || self.path_is_taken(end))

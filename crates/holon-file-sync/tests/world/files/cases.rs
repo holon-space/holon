@@ -893,6 +893,33 @@ fn files_a_placeholder() {
     ]);
 }
 
+/// Only the placeholder of the file of p2 is here, and a new page gets its name.
+#[test]
+fn files_a_new_page_has_the_path_of_a_placeholder() {
+    all([
+        vec![Placeholder(B, true), Rest, NewPage("b"), Rest],
+        vec![Placeholder(B, true), NewPage("b"), Rest],
+        vec![
+            Placeholder(B, true),
+            Rest,
+            NewPage("b"),
+            Rest,
+            Placeholder("", false),
+            Rest,
+        ],
+        vec![NewPage("b"), Rest, Placeholder(B, true), Rest],
+        vec![
+            NewPage("b"),
+            Rest,
+            Placeholder(B, true),
+            Rest,
+            Rename(B, D),
+            Placeholder("", false),
+            Rest,
+        ],
+    ]);
+}
+
 /// A folder that nobody can list: no page in it is gone.
 #[test]
 fn files_a_closed_folder() {

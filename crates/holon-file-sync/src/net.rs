@@ -12030,15 +12030,19 @@ mod tests {
     }
 
     // Example, not a PBT: the page that owns the path is the whole input. Its
-    // file went to a name where nobody can read it.
+    // file went to a name where nobody can read it, or only a
+    // placeholder of it is here.
     #[test]
     fn a_page_behind_a_file_that_went_unread_is_told_which_page_has_its_path() {
-        for unread in [true, false] {
+        for (unread, placeholder) in [(true, false), (false, true), (false, false)] {
             let mut hand = a_page_writes_at_the_path_of_another(&shown("A", 1));
             let by = hand.sync.records[&file()].page.clone();
             if unread {
                 let new = FileKey::parse("new.org").expect("a path");
                 hand.sync.unread.insert(new);
+            }
+            if placeholder {
+                hand.sync.placeholders.insert(file());
             }
             let gone = DiskSeen::Gone(crate::file_port::GoneProof {
                 folder: String::new(),
@@ -12055,8 +12059,16 @@ mod tests {
                 what: What::Refused(crate::record::Cause::PathTaken { by }),
                 question: None,
             };
-            let wanted = Vec::from_iter(unread.then_some(told));
-            assert_eq!(hand.sync.notices(), wanted, "unread {unread}");
+            // Two facts with two remedies (TWOFACTSTWONOTICES1987).
+            let not_here = Notice {
+                about: crate::notice::About::File(file()),
+                what: What::NotOnThisDisk,
+                question: None,
+            };
+            let wanted: Vec<_> = (placeholder.then_some(not_here).into_iter())
+                .chain((unread || placeholder).then_some(told))
+                .collect();
+            assert_eq!(hand.sync.notices(), wanted, "unread {unread}, placeholder {placeholder}");
         }
     }
 
