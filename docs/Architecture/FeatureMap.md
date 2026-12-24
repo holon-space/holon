@@ -36,7 +36,7 @@ The one-page answer to *"which features could this change impact?"*. Rows are us
 | **Ruled by** | An ADR under [`docs/adr/`](../adr/), or an invariant number from [Model.md](Model.md). |
 | **Mode axes** | Which of [Model.md](Model.md)'s four orthogonal axes the feature's behaviour varies on: **Storage** (Loro store on/off), **File adapter** (org/none), **Merge fidelity** (op-CRDT / base-3-way / LWW), **Transport** (iroh P2P on/off). `—` means the feature behaves the same everywhere. *Headless vs windowed* is a test-slice axis, not a product mode; it is called out in prose where it matters. |
 
-The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 107 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
+The composed keystone is [`general_e2e_composed_pbt.rs`](../../crates/holon-integration-tests/tests/general_e2e_composed_pbt.rs). Its alphabet is 131 transitions; the repo declares 108 invariant ids plus 17 correspondence-family ids. Open reds are registered in [KeystoneKnownReds.md](../Testing/KeystoneKnownReds.md) — a red listed there is a pass-with-note, anything else is a regression.
 
 ---
 
@@ -319,6 +319,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `inv-crash-history-matches-ref` — the records a prior crash or a task panic leave, before and after a restart moves this run's record among the unshown ones (D-crash-history.a)
 - `inv-crash-restore-copies-match-ref` — the store wins the restore, so the copy is the only place the file's version from before the save survives
 - `inv-decompiled-rows-rendered`
+- `inv-drawn-sibling-order` — the rows of every drawn collection vs the order the store gives their siblings, live queries included
 - `inv-editable-text-has-draggable` — every editable_text/rendered_text in a block-profile subtree paired with a same-id draggable
 - `inv-editor-caret-matches-ref`
 - `inv-engine-views-match-reference` — a feed the projection never posted, a feed whose rows and cover disagree, and an engine that stopped
@@ -449,6 +450,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `refused-file-corrected-line-lost-load`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
+- `right-sidebar-draws-oldest-pin-first`
 - `shadow-clock-ahead-of-fed-height`
 - `shell-effect-stubborn-member-pid-race`
 - `shell-log-paths-plant-under-a-planted-file`
@@ -490,7 +492,10 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `undo-prod-session-did-not-revert`
 - `undo-prod-session-source-block-marks`
 - `undo-prod-session-stale-dropped`
+- `undone-option-delete-predicted-at-the-end`
 - `vault-scale-main-panel-delivery`
+- `view-order-ignores-query-order-and-direction`
+- `view-without-sort-column-draws-no-notice`
 - `wb-d6-stall-resurrects-deleted-line`
 - `wb-d7-stall-splits-edited-line`
 - `wide-e2e-shrinker-list-app-item-missing`

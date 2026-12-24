@@ -2,7 +2,10 @@
 
 use holon_pbt_core::RunMode;
 use holon_pbt_core::capabilities::RefBlockTree;
+use holon_pbt_core::capabilities::RefFocus;
 use holon_pbt_core::capabilities::RefJournalFeed;
+use holon_pbt_core::capabilities::RefLayout;
+use holon_pbt_core::capabilities::RefNavHistory;
 use holon_pbt_core::capabilities::RefToggle;
 use holon_pbt_core::capabilities::SutExpandedRender;
 use holon_pbt_core::capabilities::SutRenderer;
@@ -29,7 +32,10 @@ pub fn wire() -> Box<dyn CapInvariant> {
             sut_absent: Vec::new(),
             ref_present: vec![
                 CapId::of::<dyn RefBlockTree>(),
+                CapId::of::<dyn RefFocus>(),
                 CapId::of::<dyn RefJournalFeed>(),
+                CapId::of::<dyn RefLayout>(),
+                CapId::of::<dyn RefNavHistory>(),
                 CapId::of::<dyn RefToggle>(),
             ],
         },
