@@ -1,6 +1,7 @@
 //! The one Holon session of a process. A mobile process outlives its windows:
 //! each new window joins the session that runs, or boots it when none does.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,6 +11,8 @@ use std::sync::Once;
 
 use futures::channel::oneshot;
 use gpui::App;
+use holon::di::SessionDatabase;
+use holon::di::session_database::FREE_WITHIN;
 use holon_app::BootComponent;
 use holon_app::BootError;
 use holon_app::BootStage;
@@ -190,6 +193,51 @@ fn log_join(outcome: &str) {
     tracing::info!("join_or_boot: {outcome}");
 }
 
+/// The database of the last failed boot on each path. A blocking task that
+/// outlives the boot's runtime may still have it open.
+static FAILED_BOOTS: Mutex<BTreeMap<PathBuf, SessionDatabase>> = Mutex::new(BTreeMap::new());
+
+/// Refuses a boot whose database a failed boot still owns: the open would get
+/// that boot's object and not read the file.
+fn failed_boot_is_gone(
+    rt: &tokio::runtime::Runtime,
+    database_path: &Path,
+) -> Result<(), BootError> {
+    let failed = FAILED_BOOTS
+        .lock()
+        .expect("failed boots poisoned")
+        .get(database_path)
+        .cloned();
+    let Some(database) = failed else {
+        return Ok(());
+    };
+    rt.block_on(database.freed(FREE_WITHIN)).map_err(|e| {
+        BootError::new(
+            BootComponent::Turso,
+            BootStage::EngineResolve,
+            e.context("the last start of Holon has not ended, start Holon again"),
+        )
+    })
+}
+
+/// Ends what a failed boot left. Its tasks get a limit, because a blocking
+/// task may never end.
+fn end_failed_boot(app: fluxdi::Application, rt: tokio::runtime::Runtime, database_path: PathBuf) {
+    if let Some(database) =
+        holon_core::resolve_if_bound::<SessionDatabase>(&app.injector(), "[end_failed_boot]")
+    {
+        FAILED_BOOTS
+            .lock()
+            .expect("failed boots poisoned")
+            .insert(database_path, (*database).clone());
+    }
+    {
+        let _in_runtime = rt.enter();
+        drop(app);
+    }
+    rt.shutdown_timeout(FREE_WITHIN);
+}
+
 /// Boot the session without a window: config, storage, the DI application
 /// and its MCP server.
 pub fn boot_session(
@@ -220,60 +268,63 @@ pub fn boot_session(
     })?;
     let rt_handle = rt.handle().clone();
 
-    let booted = rt.block_on(async {
-        let ui_info = holon_api::UiInfo {
-            available_widgets: crate::render_supported_widgets(),
-            screen_size: None,
-        };
-        // The persisted config, so a saved `ui.theme` applies. A malformed
-        // holon.toml stops the boot: defaults would run against the wrong
-        // vault without the stored credentials. CRDT is on: mobile shares.
-        let holon_config = HolonConfig::load_runtime_with_platform_overrides(
-            &config_dir,
-            db_path,
-            orgmode_root,
-            true,
-        )
-        .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
-        let session_config = SessionConfig::new(ui_info, Arc::new(holon_api::SystemClock));
+    let ui_info = holon_api::UiInfo {
+        available_widgets: crate::render_supported_widgets(),
+        screen_size: None,
+    };
+    // The persisted config, so a saved `ui.theme` applies. A malformed
+    // holon.toml stops the boot: defaults would run against the wrong
+    // vault without the stored credentials. CRDT is on: mobile shares.
+    let holon_config =
+        HolonConfig::load_runtime_with_platform_overrides(&config_dir, db_path, orgmode_root, true)
+            .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
+    let database_path = holon_config.resolve_db_path(&config_dir);
+    failed_boot_is_gone(&rt, &database_path)?;
+    let session_config = SessionConfig::new(ui_info, Arc::new(holon_api::SystemClock));
 
-        // `GpuiModule` starts the embedded MCP server (default `:8520`,
-        // `MCP_SERVER_PORT` overrides it).
-        let mut app = fluxdi::Application::new(crate::di::GpuiModule::new(
-            holon_config,
-            session_config,
-            config_dir,
-            std::collections::HashSet::new(),
-        ));
-        app.bootstrap()
-            .await
-            .map_err(BootError::from_bootstrap_error)?;
+    // `GpuiModule` starts the embedded MCP server (default `:8520`,
+    // `MCP_SERVER_PORT` overrides it).
+    let mut app = fluxdi::Application::new(crate::di::GpuiModule::new(
+        holon_config,
+        session_config,
+        config_dir,
+        std::collections::HashSet::new(),
+    ));
 
-        let injector = app.injector();
-        let session = injector.resolve::<FrontendSession>();
-        let engine = injector.resolve::<ReactiveEngine>();
-        let debug = injector.resolve::<holon_mcp::server::DebugServices>();
-        let degraded_bus = (*injector.resolve::<Arc<holon_conditions::ConditionBus>>()).clone();
-        let share_backend = (*injector
-            .try_resolve::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
-            .map_err(|e| {
-                BootError::new(
-                    BootComponent::Loro,
-                    BootStage::SessionResolve,
-                    anyhow::anyhow!("resolve the subtree share backend: {e}"),
-                )
-            })?)
-        .clone();
+    let booted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            app.bootstrap()
+                .await
+                .map_err(BootError::from_bootstrap_error)?;
 
-        Ok::<_, BootError>((session, engine, debug, degraded_bus, share_backend, app))
-    });
-    let (session, engine, debug, degraded_bus, share_backend, app) = match booted {
-        Ok(booted) => booted,
-        Err(e) => {
-            // The next boot opens the same database, so this one's tasks must
-            // be gone; bounded, because a blocking task may never end.
-            rt.shutdown_timeout(holon::di::session_database::FREE_WITHIN);
+            let injector = app.injector();
+            let session = injector.resolve::<FrontendSession>();
+            let engine = injector.resolve::<ReactiveEngine>();
+            let debug = injector.resolve::<holon_mcp::server::DebugServices>();
+            let degraded_bus = (*injector.resolve::<Arc<holon_conditions::ConditionBus>>()).clone();
+            let share_backend = (*injector
+                .try_resolve::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
+                .map_err(|e| {
+                    BootError::new(
+                        BootComponent::Loro,
+                        BootStage::SessionResolve,
+                        anyhow::anyhow!("resolve the subtree share backend: {e}"),
+                    )
+                })?)
+            .clone();
+
+            Ok::<_, BootError>((session, engine, debug, degraded_bus, share_backend))
+        })
+    }));
+    let (session, engine, debug, degraded_bus, share_backend) = match booted {
+        Ok(Ok(booted)) => booted,
+        Ok(Err(e)) => {
+            end_failed_boot(app, rt, database_path);
             return Err(e);
+        }
+        Err(panic) => {
+            end_failed_boot(app, rt, database_path);
+            std::panic::resume_unwind(panic);
         }
     };
 
