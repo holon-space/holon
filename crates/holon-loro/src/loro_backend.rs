@@ -1069,7 +1069,7 @@ fn diff_blocks_changed(a: &SnapshotBlock, b: &SnapshotBlock) -> bool {
 #[derive(Debug)]
 pub struct SplicedText {
     pub old: holon_api::MarkedText,
-    pub new_text: String,
+    pub new: holon_api::MarkedText,
 }
 
 fn update_text_field(
@@ -3656,14 +3656,13 @@ impl LoroBackend {
     }
 
     /// Write what a person changed when they typed `typed` over `before`, at
-    /// its place in the stored text. Letters another device put there stay.
-    /// `marks` index `typed` and replace the marks of the block.
+    /// its place in the stored text. Letters and marks another device put there
+    /// stay.
     pub async fn splice_block_text(
         &self,
         id: &str,
-        before: &str,
-        typed: &str,
-        marks: Option<&[holon_api::MarkSpan]>,
+        before: &holon_api::MarkedText,
+        typed: &holon_api::MarkedText,
     ) -> Result<SplicedText, ApiError> {
         let target = self.resolve_write_target_checked(id).await?;
         let (write_doc, tree_id) = self.target_doc(&target);
@@ -3680,25 +3679,34 @@ impl LoroBackend {
                     text: text.to_string(),
                     marks: read_marks_from_text(&text),
                 };
-                let trimmed = before != old.text
-                    && holon_api::content_canonical::canonicalize_stored_content(before, is_source)
-                        == old.text;
-                let edits = crate::typed_splice::typed_edits(before, typed, &old.text, trimmed);
+                let trimmed = before.text != old.text
+                    && holon_api::content_canonical::canonicalize_stored_content(
+                        &before.text,
+                        is_source,
+                    ) == old.text;
+                let edits =
+                    crate::typed_splice::typed_edits(&before.text, &typed.text, &old.text, trimmed);
                 crate::doc_lock::mutate_guarded(doc, "a typed text splice", || {
                     crate::typed_splice::apply(&text, &edits)
                 })?;
-                let new_text = text.to_string();
+                let mut new = holon_api::MarkedText {
+                    text: text.to_string(),
+                    marks: read_marks_from_text(&text),
+                };
                 let mut changed = !edits.is_empty();
-                if let Some(marks) = marks {
+                // The marks of a source block's text are refused by the write
+                // of the marks alone, after its letters landed.
+                if !is_source || edits.is_empty() {
+                    let marks = crate::typed_splice::typed_marks(before, typed, &old, &new)?;
                     anyhow::ensure!(
                         !is_source || marks.is_empty(),
                         "source blocks cannot carry inline marks"
                     );
-                    let marks = crate::typed_splice::carry_marks(marks, typed, &new_text)?;
-                    if marks != read_marks_from_text(&text) {
+                    if marks != new.marks {
                         crate::doc_lock::mutate_guarded(doc, "a typed mark write", || {
                             set_marks(&text, &marks)
                         })?;
+                        new.marks = marks;
                         changed = true;
                     }
                 }
@@ -3706,7 +3714,7 @@ impl LoroBackend {
                     meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
                     doc.commit();
                 }
-                Ok((SplicedText { old, new_text }, changed))
+                Ok((SplicedText { old, new }, changed))
             })
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to write the typed text of block {id}: {e:#}"),

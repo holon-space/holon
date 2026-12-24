@@ -4,7 +4,9 @@
 use std::ops::Range;
 
 use anyhow::Context as _;
+use holon_api::InlineMark;
 use holon_api::MarkSpan;
+use holon_api::MarkedText;
 use holon_core::cell::TextOp;
 use holon_core::cell::compute_text_delta;
 
@@ -103,6 +105,70 @@ pub(crate) fn apply(text: &loro::LoroText, edits: &[TextOp]) -> anyhow::Result<(
         .with_context(|| format!("typed edit {edit:?}"))?;
     }
     Ok(())
+}
+
+/// The mark of kind `key` on each char of `of`.
+fn mark_row<'a>(of: &'a MarkedText, key: &str) -> anyhow::Result<Vec<Option<&'a InlineMark>>> {
+    let mut row = vec![None; of.text.chars().count()];
+    for span in of.marks.iter().filter(|span| span.mark.loro_key() == key) {
+        row.get_mut(span.start..span.end)
+            .with_context(|| format!("{span:?} reaches past its text {:?}", of.text))?
+            .fill(Some(&span.mark));
+    }
+    Ok(row)
+}
+
+/// The marks of the stored text `new`, which was `old` before the letters of
+/// `typed` over `before` went in. A mark that the person set or took away
+/// counts; every other mark stays as it is stored.
+pub(crate) fn typed_marks(
+    before: &MarkedText,
+    typed: &MarkedText,
+    old: &MarkedText,
+    new: &MarkedText,
+) -> anyhow::Result<Vec<MarkSpan>> {
+    if old == before && new.text == typed.text {
+        let mut marks = typed.marks.clone();
+        holon_api::canonicalize_marks(&mut marks);
+        return Ok(marks);
+    }
+    if [before, typed, new].iter().all(|t| t.marks.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let from = places(&typed.text, &before.text);
+    let to = places(&typed.text, &new.text);
+    let mut marks = Vec::new();
+    for key in InlineMark::all_loro_keys() {
+        let shown = mark_row(before, key)?;
+        let wanted = mark_row(typed, key)?;
+        let mut held = mark_row(new, key)?;
+        for (i, &mark) in wanted.iter().enumerate() {
+            let Some(at) = to[i] else { continue };
+            let of_the_person = match from[i] {
+                Some(b) => shown[b] != mark,
+                // A new letter takes over the mark beside it: the person saw
+                // that one only when the text before the key had it there.
+                None => {
+                    let left = from[..i].iter().flatten().next_back().copied();
+                    let right = from[i..].iter().flatten().next().copied();
+                    let beside = left.unwrap_or(0)..right.map_or(shown.len(), |r| r + 1);
+                    mark.is_some() || shown[beside].contains(&held[at])
+                }
+            };
+            if of_the_person {
+                held[at] = mark;
+            }
+        }
+        let mut at = 0;
+        for run in held.chunk_by(|a, b| a == b) {
+            if let Some(mark) = run[0] {
+                marks.push(MarkSpan::new(at, at + run.len(), mark.clone()));
+            }
+            at += run.len();
+        }
+    }
+    holon_api::canonicalize_marks(&mut marks);
+    Ok(marks)
 }
 
 /// `marks` of the text `from` as marks of the text `to`: each spans what is

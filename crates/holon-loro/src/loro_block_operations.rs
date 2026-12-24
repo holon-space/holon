@@ -536,6 +536,16 @@ fn rich_content(obj: &HashMap<String, Value>) -> Result<(String, Vec<holon_api::
     Ok((text.to_string(), marks))
 }
 
+/// The marks that a typed text's param `key` names.
+fn marks_param(params: &StorageEntity, key: &str) -> Result<Vec<holon_api::MarkSpan>> {
+    let json = params
+        .get(key)
+        // ALLOW(jsonb_as_string): operation param, not a CDC row.
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| format!("set_field: a typed text without its '{key}'"))?;
+    Ok(holon_api::marks_from_json(json).map_err(|e| format!("set_field: '{key}': {e}"))?)
+}
+
 /// Parse an edge-field write value (`Value::Array` of strings, or `Value::Null`
 /// for the empty set) into owned strings. Fails loud on any non-string entry.
 fn edge_string_targets(value: &Value, field: &str) -> std::result::Result<Vec<String>, String> {
@@ -575,51 +585,61 @@ impl LoroBlockOperations {
         let value = params
             .get("value")
             .ok_or("set_field: missing 'value' parameter")?;
-        let (typed, marks) = match (field, value) {
-            ("content", Value::String(text)) => (text.clone(), None),
-            ("content", Value::Object(obj)) => {
-                let (text, marks) = rich_content(obj)?;
-                (text, Some(marks))
-            }
-            ("marks", Value::Null) => (before.to_string(), Some(Vec::new())),
+        let (text, marks) = match (field, value) {
+            ("content", Value::String(text)) => (
+                text.clone(),
+                marks_param(params, holon_api::TYPED_MARKS_PARAM)?,
+            ),
+            ("content", Value::Object(obj)) => rich_content(obj)?,
+            ("marks", Value::Null) => (before.to_string(), Vec::new()),
             ("marks", Value::String(json)) => (
                 before.to_string(),
-                Some(
-                    holon_api::marks_from_json(json)
-                        .map_err(|e| format!("set_field('marks'): JSON parse error: {e}"))?,
-                ),
+                holon_api::marks_from_json(json)
+                    .map_err(|e| format!("set_field('marks'): JSON parse error: {e}"))?,
             ),
             _ => return Err(format!("set_field('{field}'): {value:?} is no typed text").into()),
         };
+        let typed = holon_api::MarkedText { text, marks };
+        let before = holon_api::MarkedText {
+            text: before.to_string(),
+            marks: marks_param(params, holon_api::BEFORE_MARKS_PARAM)?,
+        };
         let block_uri = parse_block_id(id)?;
         let backend = self.find_doc_for_block(id).await?;
-        let spliced = match backend
-            .splice_block_text(id, before, &typed, marks.as_deref())
-            .await
-        {
+        let spliced = match backend.splice_block_text(id, &before, &typed).await {
             Ok(spliced) => spliced,
             Err(ApiError::BlockNotFound { .. }) => return not_held(block_uri),
             Err(e) => return Err(format!("set_field('{field}'): {e}").into()),
         };
-        let marks_before = carry_marks(&spliced.old.marks, &spliced.old.text, before)
-            .map_err(|e| format!("set_field('{field}'): the marks of {id}: {e:#}"))?;
+        // Undo takes back what this write changed, so both sides name the
+        // marks of the store, the other device's among them.
+        let carried = |stored: &holon_api::MarkedText, to: &str| {
+            carry_marks(&stored.marks, &stored.text, to)
+                .map_err(|e| format!("set_field('{field}'): the marks of {id}: {e:#}"))
+        };
+        let marks_before = carried(&spliced.old, &before.text)?;
+        let marks_after = carried(&spliced.new, &typed.text)?;
         let inverse = HashMap::from([
             ("id".to_string(), Value::String(id.to_string())),
             ("field".to_string(), Value::String("content".to_string())),
             (
                 "value".to_string(),
-                rich_content_restore_value(before, &marks_before),
+                rich_content_restore_value(&before.text, &marks_before),
             ),
             (
                 holon_api::BEFORE_TEXT_PARAM.to_string(),
-                Value::String(typed),
+                Value::String(typed.text),
+            ),
+            (
+                holon_api::BEFORE_MARKS_PARAM.to_string(),
+                Value::String(holon_api::marks_to_json(&marks_after)),
             ),
         ]);
         let changes = vec![FieldDelta::typed_text(
             id,
             "content",
             Value::String(spliced.old.text),
-            Value::String(spliced.new_text),
+            Value::String(spliced.new.text),
         )];
         Ok(OperationResult::new(
             changes,
