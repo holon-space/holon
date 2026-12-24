@@ -168,7 +168,7 @@ fn section_keyword_lines(section: Option<Section>) -> Vec<String> {
 /// the grammar: org admits a file-level drawer only as the first element of the
 /// file, and `drawer_begin_node` allows leading horizontal space, so the first
 /// line is matched after `trim_start`.
-fn split_file_drawer(content: &str) -> (Option<Vec<(String, String)>>, &str) {
+pub(crate) fn split_file_drawer(content: &str) -> (Option<Vec<(String, String)>>, &str) {
     let no_drawer = (None, content);
     let mut lines = content.lines();
     let Some(first) = lines.next() else {
@@ -1849,7 +1849,7 @@ fn drawer_raw_values(headline: &Headline) -> serde_json::Map<String, serde_json:
 /// Whether `node` is a `#+NAME:` line org reads as the name of the source
 /// block right below it. Orgize takes only an upper-case `#+NAME:` into the
 /// block; org takes any case.
-fn names_source_block(node: &orgize::SyntaxNode) -> bool {
+pub(crate) fn names_source_block(node: &orgize::SyntaxNode) -> bool {
     let text = node.to_string();
     node.kind() == SyntaxKind::KEYWORD
         && text
