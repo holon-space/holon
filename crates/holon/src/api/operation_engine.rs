@@ -311,6 +311,13 @@ fn state_in_ring(
     ))
 }
 
+/// The `task_state` keyword of a stored block, or `None` when it carries none.
+fn task_keyword_of(block: &holon_api::Block) -> Option<String> {
+    block
+        .get_property_str("task_state")
+        .filter(|keyword| !keyword.is_empty())
+}
+
 /// The id of the child that parks a merged-away block's body when BOTH sides
 /// carried content. Derived from the duplicate's id so a merge is idempotent
 /// in the id it mints and the block is greppable back to its origin.
@@ -2736,6 +2743,15 @@ impl DispatchingOperationEngine {
     /// write authority: a keystroke must see the previous keystroke's demotion,
     /// which a lagging projection does not hold yet.
     async fn stored_task_keyword(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .stored_block(id)
+            .await?
+            .as_ref()
+            .and_then(task_keyword_of))
+    }
+
+    /// The block as the write authority holds it now.
+    async fn stored_block(&self, id: &str) -> Result<Option<holon_api::Block>> {
         let authority = self.write_authority.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "reading block {id}'s task keyword needs the block write authority, which this \
@@ -2744,18 +2760,10 @@ impl DispatchingOperationEngine {
         })?;
         // ALLOW(entity_uri_from_raw): `id` is the operation's own `id` param.
         let uri = holon_api::EntityUri::from_raw(id);
-        let block = authority
+        authority
             .block(&uri)
             .await
-            .map_err(|e| anyhow::anyhow!("task-keyword convergence: reading {id}: {e}"))?;
-        Ok(block.and_then(|stored| {
-            stored
-                .properties
-                .get("task_state")
-                .and_then(|v| v.as_string())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        }))
+            .map_err(|e| anyhow::anyhow!("task-keyword convergence: reading {id}: {e}"))
     }
 
     /// The vault format's illegal-state rule: a block that carries no task
@@ -3141,6 +3149,9 @@ impl DispatchingOperationEngine {
     /// optional `write_seq` forwarded to the content write so the editor still
     /// recognises its own echo.
     ///
+    /// With the text before the edit ([`holon_api::BEFORE_TEXT_PARAM`]) the
+    /// keyword is written only when the edit changed it.
+    ///
     /// The parse is total — there is no refusal. Source that is keyword-headed
     /// yields the task it spells; source that is not yields plain content AND
     /// clears any `task_state` the block carried, which is how a user deletes
@@ -3166,15 +3177,21 @@ impl DispatchingOperationEngine {
 
         let vocabulary = self.document_vocabulary(SOURCE_TEXT_FIELD, &id).await?;
         let parsed = converge_keyword_headed(&source, &vocabulary);
-        let content_before = params
+        let stored = self.stored_block(&id).await?;
+        let prior_keyword = stored.as_ref().and_then(task_keyword_of);
+        // A keyword that stands in the stored text itself is no task state
+        // yet: the write turns it into one.
+        let keyword_in_text = prior_keyword.is_none()
+            && stored.is_some_and(|b| converge_keyword_headed(&b.content, &vocabulary).is_some());
+        let before = params
             .get(holon_api::BEFORE_TEXT_PARAM)
             .and_then(|v| v.as_string())
-            .map(
-                |before| match converge_keyword_headed(before, &vocabulary) {
-                    Some(p) => p.stripped,
-                    None => before.to_string(),
-                },
-            );
+            .map(|before| {
+                match converge_keyword_headed(before, &vocabulary).filter(|_| !keyword_in_text) {
+                    Some(p) => (p.stripped, p.keyword.keyword),
+                    None => (before.to_string(), String::new()),
+                }
+            });
         let (content, keyword) = match &parsed {
             Some(p) => (p.stripped.clone(), p.keyword.keyword.clone()),
             // Empty string is how `set_field("task_state")` clears the property
@@ -3193,7 +3210,7 @@ impl DispatchingOperationEngine {
                 if let Some(seq) = &write_seq {
                     p.insert("write_seq".into(), seq.clone());
                 }
-                if let Some(before) = &content_before {
+                if let Some((before, _)) = &before {
                     p.insert(
                         holon_api::BEFORE_TEXT_PARAM.into(),
                         Value::String(before.clone()),
@@ -3207,16 +3224,28 @@ impl DispatchingOperationEngine {
         // has nothing to clear. Writing the empty keyword anyway would ADD a
         // blank `task_state` property to every plain block whose text merely
         // has the SHAPE of a keyword — a state no other write path produces.
-        let prior_keyword = self.stored_task_keyword(&id).await?;
         let clears_nothing = parsed.is_none() && prior_keyword.is_none();
+        let prior_keyword = prior_keyword.unwrap_or_default();
+        // A person who left the keyword alone says nothing about the state,
+        // which another device can have set since. An empty question is not a
+        // question, so there the person's keyword counts.
+        let keyword_typed = before.as_ref().is_none_or(|(_, shown)| *shown != keyword)
+            || holon_org_format::asks_nothing(&prior_keyword, &content);
+        let keyword_params =
+            (keyword_typed && !clears_nothing).then(|| constituent("task_state", &keyword));
+        let keyword = if keyword_typed {
+            keyword
+        } else {
+            prior_keyword.clone()
+        };
         // A task-state change is a change even when the content constituent is
         // a no-op (`TODO ` on an empty block re-writes the same empty content).
         // The provider reports property writes without a field delta, so the
         // delta-only vacuity test would judge that gesture unundoable.
-        let keyword_changed = prior_keyword.unwrap_or_default() != keyword;
+        let keyword_changed = prior_keyword != keyword;
         Ok(SourceWrite {
             content_params: constituent("content", &content),
-            keyword_params: (!clears_nothing).then(|| constituent("task_state", &keyword)),
+            keyword_params,
             content,
             keyword,
             keyword_changed,
@@ -3236,7 +3265,6 @@ impl DispatchingOperationEngine {
             keyword_params,
             keyword_changed,
         } = self.plan_source_write(params).await?;
-        let clears_nothing = keyword_params.is_none();
 
         let write = async {
             let (c_fwd, c_inv, mut changes) = self
@@ -3250,11 +3278,11 @@ impl DispatchingOperationEngine {
             // Leaf-first: undo drops the task state before restoring the
             // text it was derived from.
             let mut inverses = vec![c_inv];
-            if !clears_nothing {
+            if let Some(keyword_params) = &keyword_params {
                 let (t_fwd, t_inv, t_changes) = self
                     .dispatch_task_keyword_constituent(
                         SOURCE_TEXT_FIELD,
-                        keyword_params.clone().expect("a keyword write is planned"),
+                        keyword_params.clone(),
                         origin,
                     )
                     .await?;
