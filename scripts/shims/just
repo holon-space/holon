@@ -12,13 +12,25 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
+MOST_NESTED = 16
+
+
 def next_just():
-    for d in os.environ["PATH"].split(os.pathsep):
+    dirs = os.environ["PATH"].split(os.pathsep)
+    own = [i for i, d in enumerate(dirs) if os.path.realpath(d) == HERE]
+    # Only what comes after this shim: with the shims of two trees on PATH, each would else find the other one again.
+    for d in dirs[own[-1] + 1 if own else 0:]:
         exe = os.path.join(d, "just")
-        if os.path.realpath(d) != HERE and os.access(exe, os.X_OK):
+        if os.access(exe, os.X_OK):
             return exe
     sys.exit("just shim: no just on PATH after %s" % HERE)
 
+
+# Counts through exec and through child processes, so a `just` on PATH that calls this shim ends too.
+nested = int(os.environ.get("HOLON_JUST_SHIM_NESTED", "0")) + 1
+if nested > MOST_NESTED:
+    sys.exit("just shim: %d calls of just inside each other; does %s call the shim?" % (nested, next_just()))
+os.environ["HOLON_JUST_SHIM_NESTED"] = str(nested)
 
 record = os.environ.get("HOLON_JUST_RECORD")
 armed = os.environ.pop("HOLON_JUST_RECORD_ARMED", None)
