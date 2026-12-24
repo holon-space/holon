@@ -571,6 +571,19 @@ fn a_target_comes_in_front_of_its_waiter() {
     });
 }
 
+/// Each file has a task that requires a task of the other one, so the first
+/// file that is imported has a target that is not there yet.
+#[test]
+fn a_target_in_a_file_that_is_imported_later_has_no_notice() {
+    run(&Case {
+        before: vec![
+            write(0, vec![put(0, State::Todo, &[3]), put(1, State::Todo, &[])]),
+            write(1, vec![put(0, State::Todo, &[]), put(1, State::Todo, &[1])]),
+        ],
+        writes: vec![],
+    });
+}
+
 fn task() -> impl Strategy<Value = Task> {
     (
         prop_oneof![
