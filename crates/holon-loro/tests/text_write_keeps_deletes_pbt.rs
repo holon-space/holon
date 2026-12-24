@@ -25,7 +25,6 @@ use holon_api::BlockEdges;
 use holon_api::EntityRef;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
-use holon_api::MarkSpan;
 use holon_api::SystemClock;
 use holon_core::cell::CellBacking;
 use holon_loro::LoroBackend;
@@ -364,8 +363,14 @@ fn check_delete(case: &Case, base: &str, merged: &str, drawn: &mut Drawn) -> Res
                 .collect()
         })
         .collect();
-    let merged = letters(merged);
     let all = matchings(&case.base, &case.new);
+    let new = join(&case.new, case.blank);
+    if all.iter().all(|m| m.iter().all(Option::is_none)) && merged != new {
+        return Err(format!(
+            "merged to {merged:?}, all of it was typed: {new:?}"
+        ));
+    }
+    let merged = letters(merged);
     let of = |matching: &Vec<Option<usize>>| -> String {
         let word = |(j, i): (usize, &Option<usize>)| match i {
             Some(i) => left[*i].as_str(),
@@ -576,16 +581,37 @@ fn a_text_write_keeps_typed_and_deleted_words() {
     );
 }
 
+/// A mark over a run of words, set before the write or by the other device at
+/// the same time.
+#[derive(Clone, Debug)]
+struct Marked {
+    link: bool,
+    other_sets_it: bool,
+    words: Range<usize>,
+}
+
+impl Marked {
+    fn mark(&self) -> InlineMark {
+        if self.link {
+            InlineMark::Link {
+                target: EntityRef::External {
+                    url: "https://a.org".into(),
+                },
+                label: "a".into(),
+            }
+        } else {
+            InlineMark::Bold
+        }
+    }
+}
+
 /// Some words of a text are rewritten in place, and new words follow the last
-/// of them; a mark lies over a run of its words, set before the write or by the
-/// other device at the same time.
+/// of them. Two marks of one kind do not touch each other.
 #[derive(Clone, Debug)]
 struct MarkCase {
     writer: Writer,
-    link: bool,
-    other_sets_it: bool,
+    marks: Vec<Marked>,
     base: Vec<String>,
-    marked: Range<usize>,
     rewritten: Vec<usize>,
     added: usize,
 }
@@ -597,16 +623,6 @@ fn covered(text: &[String], words: &Range<usize>) -> Range<usize> {
 }
 
 fn run_mark(case: &MarkCase) -> Result<(), String> {
-    let mark = if case.link {
-        InlineMark::Link {
-            target: EntityRef::External {
-                url: "https://a.org".into(),
-            },
-            label: "a".into(),
-        }
-    } else {
-        InlineMark::Bold
-    };
     let mut new = case.base.clone();
     let mut fresh = FRESH.iter().map(|word| word.to_string());
     for &i in &case.rewritten {
@@ -616,15 +632,15 @@ fn run_mark(case: &MarkCase) -> Result<(), String> {
     let last = *case.rewritten.last().unwrap();
     new.splice(last + 1..last + 1, fresh.take(case.added));
     let moved = |i: usize| if i > last { i + case.added } else { i };
-    let marked = moved(case.marked.start)..moved(case.marked.end);
-    let range = covered(&case.base, &case.marked);
     let (merged, marks) = block_on(async {
         let devices = devices(&case.base.join(" ")).await;
-        let marking = &devices[usize::from(case.other_sets_it)].backend;
-        marking
-            .apply_inline_mark(BLOCK, range, &mark)
-            .await
-            .unwrap();
+        for marked in &case.marks {
+            devices[usize::from(marked.other_sets_it)]
+                .backend
+                .apply_inline_mark(BLOCK, covered(&case.base, &marked.words), &marked.mark())
+                .await
+                .unwrap();
+        }
         devices[0].write(case.writer, &new.join(" ")).await;
         let merged = sync(&devices)?;
         Ok::<_, String>((merged, read_marks_from_text(&devices[1].loro_text())))
@@ -632,18 +648,37 @@ fn run_mark(case: &MarkCase) -> Result<(), String> {
     if merged != new.join(" ") {
         return Err(format!("merged to {merged:?}"));
     }
-    // The blank before a word is written new too, and Loro can put it inside a
-    // mark that the other device starts at that word.
-    let blank_before = |start: usize| case.other_sets_it && merged.chars().nth(start) == Some(' ');
-    let without_blank = |m: &MarkSpan| m.start + usize::from(blank_before(m.start))..m.end;
-    let found: Vec<_> = marks.iter().map(|m| (without_blank(m), &m.mark)).collect();
-    let expected = vec![(covered(&new, &marked), &mark)];
-    if found != expected {
+    for marked in &case.marks {
+        let mark = marked.mark();
+        let words = moved(marked.words.start)..moved(marked.words.end);
+        let expected = covered(&new, &words);
+        // The blank before a word is written new too, and Loro can put it
+        // inside a mark that the other device starts at that word.
+        let from_blank = expected.start.saturating_sub(1)..expected.end;
+        let fits = marks.iter().any(|m| {
+            let range = m.start..m.end;
+            m.mark == mark && (range == expected || marked.other_sets_it && range == from_blank)
+        });
+        if !fits {
+            return Err(format!(
+                "marks {marks:?} of {merged:?}, expected {mark:?} at {expected:?}"
+            ));
+        }
+    }
+    if marks.len() != case.marks.len() {
         return Err(format!(
-            "marks {found:?} of {merged:?}, expected {expected:?}"
+            "marks {marks:?} of {merged:?}: one is cut or doubled"
         ));
     }
     Ok(())
+}
+
+fn marked(len: usize) -> impl Strategy<Value = Marked> {
+    (any::<bool>(), any::<bool>(), 0..len, 0..len).prop_map(|(link, other_sets_it, a, b)| Marked {
+        link,
+        other_sets_it,
+        words: a.min(b)..a.max(b) + 1,
+    })
 }
 
 fn mark_case() -> impl Strategy<Value = MarkCase> {
@@ -654,24 +689,22 @@ fn mark_case() -> impl Strategy<Value = MarkCase> {
         let long: Vec<&str> = long.copied().collect();
         (
             prop::sample::select(&WRITERS[..]),
-            any::<bool>(),
-            any::<bool>(),
+            prop::collection::vec(marked(len), 1..3),
             prop::sample::subsequence(long, len).prop_shuffle(),
-            (0..len, 0..len).prop_map(|(a, b)| a.min(b)..a.max(b) + 1),
             prop::sample::subsequence((0..len).collect::<Vec<_>>(), 1..=len),
             0..3usize,
         )
-            .prop_map(
-                |(writer, link, other_sets_it, base, marked, rewritten, added)| MarkCase {
-                    writer,
-                    link,
-                    other_sets_it,
-                    base: base.into_iter().map(str::to_string).collect(),
-                    marked,
-                    rewritten,
-                    added,
-                },
-            )
+            .prop_map(|(writer, marks, base, rewritten, added)| MarkCase {
+                writer,
+                marks,
+                base: base.into_iter().map(str::to_string).collect(),
+                rewritten,
+                added,
+            })
+            .prop_filter("two marks of one kind touch", |case| {
+                let [a, b] = &case.marks[..] else { return true };
+                a.link != b.link || a.words.end < b.words.start || b.words.end < a.words.start
+            })
     })
 }
 
@@ -693,11 +726,34 @@ fn a_word_written_new_keeps_the_mark_of_the_old_one() {
         for bits in 0..8 {
             let case = MarkCase {
                 writer: WRITERS[bits & 1],
-                link: bits & 2 != 0,
-                other_sets_it: bits & 4 != 0,
+                marks: vec![Marked {
+                    link: bits & 2 != 0,
+                    other_sets_it: bits & 4 != 0,
+                    words: marked.clone(),
+                }],
                 base: cut("cat tea cats"),
-                marked: marked.clone(),
                 rewritten: rewritten.clone(),
+                added,
+            };
+            if let Err(found) = run_mark(&case) {
+                wrong.push(format!("{case:?}: {found}"));
+            }
+        }
+    }
+    // Two marks, each on its own rewritten word.
+    for added in [0, 1] {
+        for bits in 0..16 {
+            let on = |word: usize, link: bool, other_sets_it: bool| Marked {
+                link,
+                other_sets_it,
+                words: word..word + 1,
+            };
+            let link = bits & 2 != 0;
+            let case = MarkCase {
+                writer: WRITERS[bits & 1],
+                marks: vec![on(1, link, bits & 4 != 0), on(2, !link, bits & 8 != 0)],
+                base: cut("cat tea cats"),
+                rewritten: vec![1, 2],
                 added,
             };
             if let Err(found) = run_mark(&case) {
@@ -708,4 +764,50 @@ fn a_word_written_new_keeps_the_mark_of_the_old_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     proptest!(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(400) },
         |(case in mark_case())| run_mark(&case).map_err(TestCaseError::fail)?);
+}
+
+/// Two long runs of words are turned around, and the words between them stay.
+/// The other device deletes one of these and the first word of the text.
+/// Fixed: only the length decides if the write still finds the words between.
+#[test]
+fn a_text_with_too_many_changes_to_compare_is_written_right_but_coarser() {
+    for (run_len, found) in [(100, true), (1500, false)] {
+        for writer in WRITERS {
+            let run_of = |name: &str| -> Vec<String> {
+                (0..run_len).map(|i| format!("{name}{i}")).collect()
+            };
+            let turned = |mut run: Vec<String>| {
+                run.reverse();
+                run
+            };
+            let text = |a: Vec<String>, b: Vec<String>| {
+                [
+                    "first ",
+                    &a.join(" "),
+                    " stay gone stay ",
+                    &b.join(" "),
+                    " last",
+                ]
+                .concat()
+            };
+            let base = text(run_of("a"), run_of("b"));
+            let new = text(turned(run_of("a")), turned(run_of("b")));
+            let merged = block_on(async {
+                let devices = devices(&base).await;
+                for word in ["gone", "first"] {
+                    let at = base.find(word).unwrap();
+                    let other = &devices[1].backend;
+                    other.delete_text(BLOCK, at, word.len()).await.unwrap();
+                }
+                devices[0].write(writer, &new).await;
+                sync(&devices)
+            })
+            .unwrap();
+            let mut expected = new.replace("first", "");
+            if found {
+                expected = expected.replace("gone", "");
+            }
+            assert_eq!(letters(&merged), letters(&expected), "{run_len} {writer:?}");
+        }
+    }
 }
