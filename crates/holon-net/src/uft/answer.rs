@@ -167,12 +167,14 @@ pub fn parse_expired(content: &Content) -> Result<ExpireReason, &'static str> {
 pub trait Asks {
     /// Fires `Answer.T` with the user value; the answer id is the
     /// occurrence. Three panics stay. The first is the `unreachable!` arm; the
-    /// load rules out each of its refusals: `NotManual` by `NetDef::check`
-    /// (`Answer.T` exists and is manual), `InFlight` and `RetryPending`
-    /// because `Answer.T` is pure without retry, `AnswerOccurrence` because
-    /// the occurrence is the answer id, `FailedOnThisInput` because `Answer.T`
-    /// is not auto, and `BindsAnswerInput` because no ask's work is an
-    /// `Answer.T` (`LoadError::AskWorkIsAnswer`). The other two are a firing
+    /// load refuses an `Answer.T` that is not manual or has a retry
+    /// (`LoadError::IncompleteAsk`), which rules out `NotManual`,
+    /// `FailedOnThisInput` (auto only) and `RetryPending`, and an ask whose
+    /// work is an `Answer.T` (`LoadError::AskWorkIsAnswer`), which rules out
+    /// `BindsAnswerInput`; `AnswerOccurrence` cannot come because
+    /// [`answer_value`] holds the id that is the occurrence. An answer that
+    /// waits for an open take still runs, so a second one meanwhile is a typed
+    /// [`UftError::AnswerInFlight`]. The other two panics are a firing
     /// that puts, with no compare-and-set, a different token into an occupied
     /// single-token place (`refuse_blind_overwrite`), and a value that holds
     /// `Value::Removed`, which the token hash refuses (`encode_value`). A bind
@@ -217,6 +219,13 @@ impl Asks for Executor {
                 why: WhyNot::Guard | WhyNot::Needs { .. },
                 ..
             }) => Err(UftError::NoLongerApplies),
+            Err(FireError::NotEnabled {
+                why: WhyNot::InFlight,
+                ..
+            }) => Err(UftError::AnswerInFlight {
+                transition: call.transition,
+                subject: call.subject,
+            }),
             Err(FireError::NoQuiescence(steps)) => Err(UftError::NoQuiescence {
                 transition: call.transition,
                 subject: call.subject,
@@ -248,14 +257,13 @@ impl Asks for Executor {
                 | FireError::AnswerOccurrence { .. }
                 | FireError::NotEnabled {
                     why:
-                        WhyNot::InFlight
-                        | WhyNot::RetryPending { .. }
+                        WhyNot::RetryPending { .. }
                         | WhyNot::FailedOnThisInput(_)
                         | WhyNot::BindsAnswerInput,
                     ..
                 }),
             ) => unreachable!(
-                "the load checks that '{work}' has a manual pure Answer without retry: {e}"
+                "'{work}' has a loaded manual Answer without retry, fired with its own id: {e}"
             ),
         }
     }
