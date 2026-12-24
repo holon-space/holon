@@ -1262,8 +1262,6 @@ mod tests {
         use super::*;
 
         pub(super) const DOCS: [&str; 2] = ["doc:a", "doc:b"];
-        /// The tries of one disk read; after them it fails for good.
-        pub(super) const READ_TRIES: u32 = 3;
         /// The idle check of the slug recheck: no recheck without a new input
         /// of the slug check, and at most one per input change.
         const RECHECK_IDLE: &str = "a slug refusal is rechecked only after an input of the \
@@ -1339,7 +1337,7 @@ mod tests {
             /// The last write attempt failed retryably and no write ran since.
             write_retry_pending: bool,
             /// The failed tries of the disk read of the last reported change;
-            /// at [`READ_TRIES`] its `DiskChanged` stays and inhibits every
+            /// at [`CATCH_UP_ATTEMPTS`] its `DiskChanged` stays and inhibits every
             /// catch-up until the file changes again.
             read_failures: u32,
             /// The generation of the last reported change.
@@ -1495,7 +1493,7 @@ mod tests {
                                 | Outcome::Refused
                                 | Outcome::SlugRefused => 0,
                                 Outcome::Retryable => seen.read_failures + 1,
-                                Outcome::Definite => READ_TRIES,
+                                Outcome::Definite => CATCH_UP_ATTEMPTS,
                             };
                         }
                         let result = match (outcome, &*req.transition) {
@@ -1650,7 +1648,7 @@ mod tests {
                     let read = |place, field| token_field(&self.net, place, doc, field);
                     let write_can_land = write_running
                         || (seen.write_retry_pending
-                            && seen.read_failures < READ_TRIES
+                            && seen.read_failures < CATCH_UP_ATTEMPTS
                             && read(ON_DISK, "hash") == read(BASE, "hash")
                             && read(AUTHORITY, "hash") != read(BASE, "authority")
                             && read(BASE, "authority").as_deref() != Some(REFUSED_READ));
@@ -2162,7 +2160,6 @@ mod tests {
 
         use super::stop::DOCS;
         use super::stop::Outcome;
-        use super::stop::READ_TRIES;
         use super::stop::Step;
         use super::stop::step;
         use super::*;
@@ -2542,11 +2539,11 @@ mod tests {
                         let d = self.docs.get_mut(doc).unwrap();
                         d.read_failures = match outcome {
                             Outcome::Retryable => d.read_failures + 1,
-                            _ => READ_TRIES,
+                            _ => CATCH_UP_ATTEMPTS,
                         };
                     }
                     if matches!(outcome, Outcome::Retryable)
-                        && !(read && self.docs[doc].read_failures >= READ_TRIES)
+                        && !(read && self.docs[doc].read_failures >= CATCH_UP_ATTEMPTS)
                     {
                         self.retries
                             .insert((req.transition.to_string(), doc), self.now + self.backoff);
@@ -2640,7 +2637,7 @@ mod tests {
                 if let Some(t) = CATCH_UP.into_iter().find(|t| self.busy(t, doc)) {
                     return Err(NotConverged::CatchingUp(t));
                 }
-                if d.read_failures >= READ_TRIES {
+                if d.read_failures >= CATCH_UP_ATTEMPTS {
                     return Err(NotConverged::ReadFailed);
                 }
                 let agree = d.disk_seen == d.file
@@ -2943,6 +2940,16 @@ mod tests {
                         Step::StoreMoves(0),
                         Step::Advance(150),
                         Step::StoreMoves(0),
+                    ],
+                    // A read that fails three times is tried again.
+                    vec![
+                        Step::FileChanges(0),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
+                        Step::Complete(0, Outcome::Retryable),
+                        Step::Advance(100),
                     ],
                     // The file changes again while its read runs, and that read
                     // fails for good.
