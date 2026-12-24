@@ -64,7 +64,9 @@ writer appends `ExtChar`.
 | `clock` | `write_seq::next` (the global counter) |
 | `queue` | admitted, not yet applied writes (key, flush, ext, split, join, create, else) |
 | `hold.way` | `TypedWrites::on_the_way`: the blocks whose typed text has no answer yet |
-| `hold.turns` | `TypedWrites::turns`: typed texts and operations that wait in the session, each text with the text it was typed over |
+| `hold.turns` | `TypedWrites::turns`: typed texts and operations that wait in the session, each text with the text it was typed over, and whether it is held (refused and kept) or pressed (needed in the store now) |
+| `hold.sent`, `hold.pressed` | `OnTheWay::typed`, `OnTheWay::last_try`, `OnTheWay::pressed`; constant on a config with `Refuses = FALSE` |
+| `hold.told` | the keys that a `Step::GiveUp` notice shows |
 | `sc`, `ss` | `block_raw.content`, `block_raw.write_seq` |
 | `ech` | row changes in transit to the editor's data subscription |
 | `pch`, `pv` | the second view of the block (a backlink panel) |
@@ -90,6 +92,8 @@ looks at their text.
 | `DeliverPanel` | a second view that renders the delivered row |
 | `Submit` (in every action that writes) | `WriteQueue::execute`, `TypedWrites::key`, `TypedWrites::op` |
 | `Release` (`Answer` of one block) | `TypedWrites::accepted` |
+| `Refuse` (only with `Refuses = TRUE`) | the store writes nothing and `TypedWrites::refused` gets the answer, in one step |
+| `BlurAway`, `FollowFocus` (via `SubmitAndLeave`) | `TypedWrites::leave` |
 | `TypeElsewhere` | `WriteQueue::execute` for a text of another block |
 
 ### Facts checked at the base
@@ -126,6 +130,9 @@ looks at their text.
 - `ExternalWriteKept == <>[]stopped => <>[]Kept`: the external text is in the
   store and in the editor of its block, or it is disclosed. Nothing discloses
   a dropped external write today (`Disclosed == FALSE`).
+- `NoSilentLoss == <>[]stopped => <>[]Accounted`: with a store that refuses,
+  each typed key is in the store, or its editor still shows it, or a notice
+  named it.
 - `NoClobber`: the stamp of the stored content never goes back.
 - `MonotoneViews`: no view shows an older version than before, and no typed
   key leaves the editor while it stays on its block.
@@ -138,8 +145,8 @@ LiveData row signal and the views' loops), `FollowFocus`, `ApplyStrip` and
 `ApplyDetachedCreate` (the foreground tasks that run them). `Answer` has its
 own weak fairness for each block: whoever waits for an answer polls every
 write on its way (`WriteQueue::drive`), so typing in one block cannot hold
-back the answer of another one. The user, the external writer and
-`TypeElsewhere` get no fairness.
+back the answer of another one. The user, the external writer,
+`TypeElsewhere` and `Refuse` get no fairness.
 
 ### Witnesses and teeth
 
@@ -172,6 +179,9 @@ back the answer of another one. The user, the external writer and
   | joined keys write the later text | `queue_joinearlier` | NoLostKeystroke | `queue` |
   | an op waits for the typed text it touches | `queue_opovertakes` | NoLostKeystroke | `queue_split` |
   | text waits behind an op that touches its block | `queue_opstarves` | StructuralOpLands | `queue_join` |
+  | a refused text is sent again | `queue_refusedrops` | NoSilentLoss | `queue_refuse` |
+  | a leave sends the kept text | `queue_leavekeeps` | NoSilentLoss | `queue_refuse` |
+  | a notice names a text that is given up | `queue_losssilent` | NoSilentLoss | `queue_refuse` |
   | one typed text of a block on its way (no queue at all) | `r_unordered` | NoLostKeystroke, NoClobber, MonotoneViews | `queue_unordered` |
 
 ## Results
@@ -206,6 +216,10 @@ The configs with `Session = "queue"` (the current design of a session).
 | `queue_delta` | keystrokes send their edit, external write without a write_seq at any time | holds | holds | holds | holds | - |
 | `queue_quiet` | external write without a write_seq after the last key | holds | **violated** | **violated** | **violated** | - |
 | `queue_fresh` | external write with a new write_seq at any time | **violated** | **violated** | **violated** | **violated** | - |
+
+`queue_refuse` is `queue_split` with a store that can refuse each typed text,
+any number of times. `NoSilentLoss`, `NoClobber`, `MonotoneViews` and
+`StructuralOpLands` hold there; an op whose text is given up does not run.
 
 ## Findings on the current design
 
@@ -416,6 +430,9 @@ disposition (`target/lane-1521/s5-dispositions.tsv`):
   no Loro cell.
 - One external write, one structural op; the bounds are 3 keys (6 in the
   conformance configs) and 2 blocks.
+- A refusal is in the spec only for a store that surely wrote nothing. An
+  uncertain answer, the answer limit and the close of the session are not
+  modelled, and the conformance PBT draws no refusal.
 - The store double of the conformance PBT is not the real store; the red
   tests use the real one.
 
