@@ -61,6 +61,7 @@ mod subtree_of_bfs_cost_turso;
 mod task_keyword_under_lag;
 mod template_instantiation_under_lag;
 mod timing_assertion_scanner_pbt;
+mod turn_into_page_under_lag;
 mod two_instance_composed_pbt;
 mod undo_redo_reference_heal;
 mod vault_scale_interaction_latency;

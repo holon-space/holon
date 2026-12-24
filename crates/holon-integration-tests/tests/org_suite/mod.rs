@@ -19,4 +19,5 @@ mod outside_edit_keeps_unsaved_edit;
 mod probe_link_marks_roundtrip;
 mod reparent_clears_removed_values;
 mod settle_reaches_write_targets;
+mod turn_into_page_keeps_the_page;
 mod writeback_stale_cross_doc_prune;
