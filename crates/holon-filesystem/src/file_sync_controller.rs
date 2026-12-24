@@ -3257,12 +3257,23 @@ impl FileSyncController {
             if &block.id == doc_root {
                 continue;
             }
+            let Some(home) = self.block_home.get(&block.id).filter(|h| *h != candidate) else {
+                continue;
+            };
+            let authority = self.authority_file_of(&block.id).await?;
+            // Asked before the claimant is read, so that a claimant without a
+            // readable text stops no other file.
+            if authority
+                .as_ref()
+                .is_some_and(|file| file == home.as_path_buf() || file == candidate.as_path_buf())
+            {
+                continue;
+            }
             let Some(claimant) = self.live_block_claimant_of(&block.id, candidate).await? else {
                 continue;
             };
-            let contested = match self.authority_file_of(&block.id).await? {
+            let contested = match authority {
                 None => true,
-                Some(file) if file == claimant || &file == candidate.as_path_buf() => false,
                 Some(file) => {
                     !(self.is_on_disk(&file, &block.id).await?
                         && self.last_projection_declares(candidate, &block.id)?)
@@ -12001,19 +12012,24 @@ impl FileSyncController {
         Ok(true)
     }
 
+    /// Whether the next poll asks for a file that failed with `err`. A failure
+    /// on the text of the file waits for a new text.
+    fn is_asked_again(&self, file: &CanonicalPath, err: &anyhow::Error) -> bool {
+        !err.is::<AdapterRefusal>()
+            && (!self.quarantined.contains_key(file)
+                || err.chain().any(|cause| cause.is::<std::io::Error>()))
+    }
+
     /// `path` failed in a pass over all files, which goes on with the next one.
     fn contain_file_failure(&mut self, path: &Path, err: &anyhow::Error, pass: &str) {
         if err.is::<AdapterRefusal>() {
             return;
         }
         let canonical = CanonicalPath::new(path);
-        if self.quarantined.contains_key(&canonical) {
-            // The failed ingest raised the file's condition.
-            tracing::error!(path = %path.display(), pass, "[FileSyncController] {err:#}");
-            return;
+        let quarantined = self.quarantined.contains_key(&canonical);
+        if self.is_asked_again(&canonical, err) {
+            self.disk_signatures.remove(&canonical);
         }
-        // The next poll asks for the file again.
-        self.disk_signatures.remove(&canonical);
         if !self.first_failure_for_doc(&batch_file_key(path), NO_ANSWER_SITE) {
             tracing::debug!(path = %path.display(), pass, "[FileSyncController] again: {err:#}");
             return;
@@ -12023,6 +12039,10 @@ impl FileSyncController {
             pass,
             "[FileSyncController] this file cannot go on, the others do: {err:#}",
         );
+        if quarantined {
+            // The failed ingest raised the file's condition.
+            return;
+        }
         if let Some(disclosure) = &self.writeback_disclosure {
             let cause = format!(
                 "Holon cannot go on with {}: {err:#}; Holon tries again",
@@ -12174,10 +12194,7 @@ impl FileSyncController {
                 Ok(IngestOutcome::WaitsForScan) => {
                     unreachable!("a file waits only during the initial scan")
                 }
-                // Nothing of the file was read, so the next walk asks again.
-                Err(e)
-                    if !e.is::<AdapterRefusal>() && !self.quarantined.contains_key(&canonical) =>
-                {
+                Err(e) if self.is_asked_again(&canonical, &e) => {
                     self.contain_file_failure(&path, &e, "poll_new_files");
                 }
                 Err(e) => {
