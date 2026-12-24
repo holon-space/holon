@@ -1741,6 +1741,8 @@ impl DispatchingOperationEngine {
         use holon_api::inline_mark::marks_to_json;
 
         use crate::core::block_to_page_plan::BlockToPagePlan;
+        use crate::core::block_to_page_plan::PageWrite;
+        use crate::core::block_to_page_plan::StandingPage;
 
         // Runs under its admission fence, so no other write lands between the
         // plan's read and the composite entry's journal.
@@ -1765,34 +1767,48 @@ impl DispatchingOperationEngine {
         #[cfg(feature = "test-yield")]
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        // RECOGNITION (resolve-before-mint, ADR 0029): before materializing the
-        // destination page P, recognize whether `plan.page_id` is ALREADY held
-        // by a DIFFERENT-titled entity — the state a `RenamePage` leaves (title
-        // changed, id preserved). Minting P there would clobber the rename.
-        // Read the id's current holder from the live-state reader (the
-        // projected `block_raw` base table — mode-correct in BOTH Turso and
-        // Loro authority modes, the SAME source the journal rule's inhibitor
-        // reads) and REFUSE BEFORE dispatching any constituent, so no partial
-        // state is left. Free or same-title ids proceed (a fresh mint, or an
-        // idempotent upsert of unchanged content). The reference mirrors this
-        // refusal with the SAME `recognize_derived_id`; the SUT driver
-        // tolerates the `IdentityCollision`.
-        if let Some(reader) = &self.reader {
-            // ALLOW(entity_uri_from_raw): plan.page_id is a derived
-            // PageId::for_path id.
-            let page_uri = holon_api::EntityUri::from_raw(&plan.page_id);
-            let holder_title = reader
-                .field_value(&page_uri, "content")
-                .await?
-                .and_then(|v| v.as_string().map(str::to_string));
-            if let holon_api::Recognition::Collision(collision) = holon_api::recognize_derived_id(
-                &page_uri,
-                holder_title.as_deref(),
-                &plan.page_title,
-            ) {
-                return Err(anyhow::Error::new(collision));
+        // Read from the write authority: a projection can lag behind text typed
+        // into the page. Refused before any constituent writes.
+        // ALLOW(entity_uri_from_raw): plan.page_id is a stored or a derived
+        // page id.
+        let page = EntityUri::from_raw(&plan.page_id);
+        let authority = self.block_authority(CONVERT_BLOCK_TO_PAGE_OP)?;
+        let unread = |e| anyhow::anyhow!("convert_block_to_page: reading page {page}: {e}");
+        let holder = match authority.block(&page).await.map_err(unread)? {
+            None => None,
+            Some(held) => {
+                let moved_to = if held.parent_id.as_str() == plan.destination_parent_id {
+                    None
+                } else if held.parent_id.is_no_parent() {
+                    Some("the top level".to_string())
+                } else {
+                    let parent = authority
+                        .block(&held.parent_id)
+                        .await
+                        .map_err(unread)?
+                        .ok_or_else(|| anyhow::anyhow!("the parent of page {page} is missing"))?;
+                    Some(format!(
+                        "\"{}\"",
+                        holon_api::block::title_of(&parent.content)
+                    ))
+                };
+                Some(StandingPage {
+                    children: authority.children(&page).await.map_err(unread)?.len(),
+                    page: held,
+                    moved_to,
+                })
             }
-        }
+        };
+        // ALLOW(entity_uri_from_raw): the id the planner read the line by.
+        let line = EntityUri::from_raw(&plan.origin_id);
+        let line_marks = authority
+            .block(&line)
+            .await
+            .map_err(|e| anyhow::anyhow!("convert_block_to_page: reading line {line}: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("convert_block_to_page: line {line} is gone"))?
+            .marks
+            .unwrap_or_default();
+        let page_write = plan.page_write(holder.as_ref(), &line_marks)?;
 
         // P declares the ring of the document it leaves, so its children keep
         // their keywords' ring.
@@ -1805,9 +1821,6 @@ impl DispatchingOperationEngine {
         let declared_ring = source
             .filter(|_| ring != holon_org_format::TaskKeywordVocabulary::default())
             .and_then(|page| page.get_property(holon_org_format::org_props::TODO_KEYWORDS));
-        // ALLOW(entity_uri_from_raw): plan.page_id is a derived
-        // PageId::for_path id.
-        let page = EntityUri::from_raw(&plan.page_id);
         for child in &plan.child_ids {
             // ALLOW(entity_uri_from_raw): a child id the planner read from the
             // store.
@@ -1854,7 +1867,29 @@ impl DispatchingOperationEngine {
         {
             pc.insert("marks".into(), Value::String(marks.clone()));
         }
-        let pc = self.stamp_provenance("create", pc, origin)?;
+        let page_ops: Vec<(&str, StorageEntity)> = match page_write {
+            PageWrite::Create => vec![("create", self.stamp_provenance("create", pc, origin)?)],
+            PageWrite::Fill {
+                content,
+                tag,
+                marks,
+            } => [
+                (content, "content"),
+                (tag, "tags"),
+                (marks, "marks"),
+                (true, holon_org_format::org_props::TODO_KEYWORDS),
+            ]
+            .into_iter()
+            .filter(|(wanted, _)| *wanted)
+            .filter_map(|(_, field)| {
+                let mut p = StorageEntity::new();
+                p.insert("id".into(), Value::String(plan.page_id.clone()));
+                p.insert("field".into(), Value::String(field.into()));
+                p.insert("value".into(), pc.remove(field)?);
+                Some(("set_field", p))
+            })
+            .collect(),
+        };
 
         // 4. Re-home each child under P, preserving sibling order
         //    (after_block_id = the previous child). move_block inverse restores
@@ -1932,7 +1967,7 @@ impl DispatchingOperationEngine {
             )
         };
         let mut plan_ops: Vec<Operation> = seg_params.iter().map(|p| as_op("create", p)).collect();
-        plan_ops.push(as_op("create", &pc));
+        plan_ops.extend(page_ops.iter().map(|(name, p)| as_op(name, p)));
         plan_ops.extend(move_params.iter().map(|p| as_op("move_block", p)));
         plan_ops.push(as_op("set_field", &sf));
         plan_ops.push(as_op("rewrite_link_resolution", &rw));
@@ -1941,10 +1976,19 @@ impl DispatchingOperationEngine {
         // must reverse the STEPS while keeping the child re-homes in FORWARD
         // order (each child's move-back anchors on its original predecessor, so
         // C1 must land before C2), and delete the hierarchy leaf→root.
-        let (forwards, mut seg_invs, p_inv, child_invs, marks_inv, rewrite_inv, all_changes) = self
+        let (
+            forwards,
+            mut seg_invs,
+            mut page_invs,
+            child_invs,
+            marks_inv,
+            rewrite_inv,
+            all_changes,
+        ) = self
             .judged_run(&plan_ops, origin, async {
                 let mut forwards: Vec<Operation> = Vec::new();
                 let mut seg_invs: Vec<Operation> = Vec::new();
+                let mut page_invs: Vec<Operation> = Vec::new();
                 let mut child_invs: Vec<Operation> = Vec::new();
                 let mut all_changes: Vec<FieldDelta> = Vec::new();
                 for p in seg_params {
@@ -1953,9 +1997,12 @@ impl DispatchingOperationEngine {
                     seg_invs.push(inv);
                     all_changes.extend(ch);
                 }
-                let (fwd, p_inv, ch) = self.dispatch_constituent("create", pc, origin).await?;
-                forwards.push(fwd);
-                all_changes.extend(ch);
+                for (name, p) in page_ops {
+                    let (fwd, inv, ch) = self.dispatch_constituent(name, p, origin).await?;
+                    forwards.push(fwd);
+                    page_invs.push(inv);
+                    all_changes.extend(ch);
+                }
                 for mp in move_params {
                     let (fwd, inv, ch) =
                         self.dispatch_constituent("move_block", mp, origin).await?;
@@ -1975,7 +2022,7 @@ impl DispatchingOperationEngine {
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                     forwards,
                     seg_invs,
-                    p_inv,
+                    page_invs,
                     child_invs,
                     marks_inv,
                     rewrite_inv,
@@ -1988,14 +2035,15 @@ impl DispatchingOperationEngine {
         // Compose ONE undo entry. Redo re-executes the forward constituents in
         // order. Undo replays the STEPS in reverse: restore inbound links →
         // restore origin marks (drops the link) → re-home children to origin
-        // (in FORWARD order, so predecessors land first) → delete P → delete
-        // the minted hierarchy leaf→root.
+        // (in FORWARD order, so predecessors land first) → delete P, or restore
+        // the empty page → delete the minted hierarchy leaf→root.
         if origin.is_user() {
             let mut inverse_ops: Vec<Operation> = Vec::new();
             inverse_ops.push(rewrite_inv);
             inverse_ops.push(marks_inv);
             inverse_ops.extend(child_invs);
-            inverse_ops.push(p_inv);
+            page_invs.reverse();
+            inverse_ops.extend(page_invs);
             seg_invs.reverse();
             inverse_ops.extend(seg_invs);
             // Staleness fingerprint: guard the LITERALLY-restored fields
