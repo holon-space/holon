@@ -396,6 +396,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `half-born-node-never-settles`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
 - `holon-move-lost-at-a-rename`
+- `holon-move-lost-at-a-rename-full-app`
 - `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
 - `integration-toggle-load`
@@ -487,6 +488,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `typechars-sql-reads-budget`
 - `typed-link-in-pasted-decision-block-file-disagrees`
 - `typed-text-gone-after-focus-move-under-load`
+- `typed-word-lost-when-its-line-becomes-a-page`
 - `undo-concurrent-keystrokes-tail-lost-load`
 - `undo-create-sibling-order`
 - `undo-prod-session-did-not-revert`
