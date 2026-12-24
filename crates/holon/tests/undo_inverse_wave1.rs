@@ -681,3 +681,40 @@ async fn typing_three_chars_coalesces_into_one_undo() {
         Some("abc")
     );
 }
+
+/// An agent replaces the text between two runs of joined keys. The undo takes
+/// back the keys typed since, and the agent's text stays. Example-based: the
+/// input is two small counts, and each pair of them runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_of_joined_keys_keeps_the_text_an_agent_wrote_between_them() {
+    for (before, after) in [(1, 1), (1, 3), (3, 1), (3, 3)] {
+        let engine = block_engine().await;
+        let id = "block:type";
+        create_block(&engine, id, "sentinel:no_parent", "", OpOrigin::Sync).await;
+        for n in 1..=before {
+            set_field(&engine, id, "content", &"abc"[..n], OpOrigin::User).await;
+        }
+        let agent = OpOrigin::Agent {
+            session_id: "session".into(),
+            tool_call_id: "call".into(),
+        };
+        set_field(&engine, id, "content", "XY", agent).await;
+        for n in 1..=after {
+            let text = format!("XY{}", &"def"[..n]);
+            set_field(&engine, id, "content", &text, OpOrigin::User).await;
+        }
+
+        assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+        assert_eq!(
+            col(&engine, id, "content").await.as_deref(),
+            Some("XY"),
+            "{before} keys, the agent, {after} keys, undo"
+        );
+        let second = engine.undo().await.expect("second undo");
+        assert!(
+            matches!(second, UndoOutcome::StaleDropped { .. }),
+            "the keys before the agent's write are gone from the text: {second:?}"
+        );
+        assert_eq!(col(&engine, id, "content").await.as_deref(), Some("XY"));
+    }
+}
