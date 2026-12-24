@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def repo():
     found = os.environ.get("LANE_REPO") or (ROOT if (ROOT / ".jj").is_dir() else None)
     if found is None:
-        raise RuntimeError(f"no VCS to read: LANE_REPO is unset and {ROOT} holds no .jj")
+        sys.exit(f"{Path(sys.argv[0]).name} needs jj: LANE_REPO is unset and {ROOT} holds no .jj")
     return Path(found)
 
 
