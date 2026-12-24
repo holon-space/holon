@@ -791,6 +791,28 @@ def jj_changed(fork):
     return sorted(paths)
 
 
+def git_changed(base):
+    """The changed paths of a clone without jj: from where HEAD left `base` to the working copy, untracked files too."""
+    def git(*args):
+        done = subprocess.run(["git", *args], capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"select-tests: git {' '.join(args)} failed: {done.stderr.strip()}")
+        return done.stdout
+
+    fork = git("merge-base", "HEAD", base).strip()
+    paths = git("diff", "--name-only", "--no-renames", "-z", fork) + git("ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(set(paths.split("\0")) - {""})
+
+
+def changed_paths(base):
+    root = Path.cwd()
+    if (root / ".jj").is_dir():
+        return jj_changed(fork_point(base))
+    if (root / ".git").exists():
+        return git_changed(base)
+    sys.exit(f"select-tests: {root} holds no .jj and no .git, so its changed paths are unknown")
+
+
 def jj_header(fork):
     tree = subprocess.run(["jj", "log", "--no-graph", "-r", "@", "-T", "commit_id"],
                           stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -1242,12 +1264,13 @@ def main(argv):
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--base", help="jj revision the lane started from, e.g. main")
     mode.add_argument("--gate", choices=sorted(GATE_SCRIPTS), help="print the selection of one landing gate")
-    mode.add_argument("--changed-paths", metavar="BASE", help="print the lane's changed paths, one per line, as --base reads them")
+    mode.add_argument("--changed-paths", metavar="BASE", help="print the lane's changed paths, one per line, as --base reads them; "
+                      "works in a jj workspace and in a git clone")
     ap.add_argument("--paths-from", help="the changed paths, one per line (default: with --gate $GATE_CHANGED, with "
                                          "--base the diff from the fork point of the base to @)")
     a = ap.parse_args(argv)
     if a.changed_paths:
-        print(*jj_changed(fork_point(a.changed_paths)), sep="\n")
+        print(*changed_paths(a.changed_paths), sep="\n")
         return 0
     cwd = Path.cwd()
     meta = load_metadata()

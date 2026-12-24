@@ -8,8 +8,9 @@ second being a fix round) off `main`, and then lands drawn files on `main`. The 
 - `jj_changed` lists exactly the lane's own files (a rename-free diff, so the files drawn),
 - the step lines equal the lines selected before the landing,
 - `--base main`, the command a lane runs, prints `BASE:` (old main), `TREE:` (lane tip), then those step lines,
-- `--changed-paths main`, which `just lane-checks` reads, prints the same changed paths.
-Fixed cases first: the shape of a lane whose base moved under it, and a base that does not resolve.
+- `--changed-paths main`, which `just lane-checks` reads, prints the same changed paths; in a plain git clone it prints
+  them for the same case, with a rename's two paths, whether the lane's files are committed, staged or untracked.
+Fixed cases first: the shape of a lane whose base moved under it, a base that does not resolve, and a folder without jj or git.
 Exits non-zero when a property fails or a named input class was never drawn.
 """
 import contextlib
@@ -119,6 +120,56 @@ def run_case(case, counts):
         return found
 
 
+def changed_paths(root):
+    """What `--changed-paths main` prints in `root`, or its error."""
+    os.chdir(root)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            st.main(["--changed-paths", "main"])
+    except (SystemExit, subprocess.CalledProcessError) as e:
+        return str(e)
+    return out.getvalue().splitlines()
+
+
+def git(root, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+                   cwd=root, check=True, stdout=subprocess.DEVNULL)
+
+
+def git_clone_problems(case):
+    """The case in a clone without jj: the lane's files are committed, and those of its fix round only written."""
+    with tempfile.TemporaryDirectory() as tmp:
+        origin, root = Path(tmp).resolve() / "origin", Path(tmp).resolve() / "clone"
+        origin.mkdir()
+        git(origin, "init", "-q", "-b", "main")
+        write(origin, ["README.md"], "base\n" * 9)
+        git(origin, "add", "-A")
+        git(origin, "commit", "-q", "-m", "base")
+        git(origin, "clone", "-q", origin, root)
+        git(root, "checkout", "-q", "-b", "lane")
+        renamed = "docs/r\u00fc me.md"
+        write(root, case["lane"], "lane")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "lane")
+        write(root, [*case["fix"], "docs/untracked \u00fc.md"], "fix")
+        (root / "docs").mkdir(exist_ok=True)
+        git(root, "mv", "README.md", renamed)
+        write(origin, case["landed"], "landed")
+        git(origin, "add", "-A")
+        git(origin, "commit", "-q", "-m", "landed")
+        git(root, "fetch", "-q", "origin", "main:main")
+        want = sorted({*case["lane"], *case["fix"], "docs/untracked \u00fc.md", "README.md", renamed})
+        got = changed_paths(root)
+        return [] if got == want else [f"--changed-paths in a git clone gives {got}, not the lane's own {want}"]
+
+
+def no_repository_problems():
+    with tempfile.TemporaryDirectory() as tmp:
+        got = changed_paths(Path(tmp).resolve())
+        return [] if isinstance(got, str) and "holds no .jj and no .git" in got else [f"--changed-paths gives {got!r}"]
+
+
 def unknown_base_problems():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -143,11 +194,14 @@ def main():
     counts, failures = Counter(), 0
     cases = EXAMPLES + [draw(rng) for _ in range(int(os.environ.get("CASES", "40")))]
     for case in cases:
-        for f in run_case(case, counts):
+        for f in run_case(case, counts) + git_clone_problems(case):
             print(f"FAIL: {case}: {f}")
             failures += 1
     for f in unknown_base_problems():
         print(f"FAIL: unknown base: {f}")
+        failures += 1
+    for f in no_repository_problems():
+        print(f"FAIL: a folder without jj or git: {f}")
         failures += 1
     for cls in ("fix round", "landed disjoint from lane", "landed overlaps lane"):
         if not counts[cls]:
