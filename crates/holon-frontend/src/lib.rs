@@ -150,6 +150,7 @@ mod render_context;
 pub mod render_epoch;
 pub mod render_interpreter;
 pub mod rich_text_selection;
+pub mod row_notices;
 pub mod row_origin;
 pub mod row_pipeline;
 pub mod shadow_builders;

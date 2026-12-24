@@ -690,6 +690,9 @@ pub struct ReactiveViewModel {
     /// that resets with the tree would let one message be sent twice.
     pub compose_id: Option<Mutable<holon_api::effect_id::ComposeId>>,
 
+    /// The live words of a `row_notice()`; its badge shows them, not a prop.
+    pub notice: Option<Arc<crate::row_notices::RowNotice>>,
+
     /// Operations available at this node.
     pub operations: Vec<OperationWiring>,
 
@@ -903,6 +906,7 @@ impl ReactiveViewModel {
     /// `with_update`.
     pub fn apply_update(&mut self, fresh: &ReactiveViewModel) {
         self.patch_mutables(fresh);
+        self.notice = fresh.notice.clone();
         self.children = Self::push_down_children(&self.children, &fresh.children);
         self.collection = fresh.collection.clone();
         self.slot = Self::push_down_slot(&self.slot, &fresh.slot);
@@ -936,6 +940,7 @@ impl ReactiveViewModel {
             draft: self.draft.clone(),
             send_state: self.send_state.clone(),
             compose_id: self.compose_id.clone(),
+            notice: fresh.notice.clone(),
             operations: fresh.operations.clone(),
             triggers: fresh.triggers.clone(),
             layout_hint: fresh.layout_hint,
@@ -993,6 +998,7 @@ impl ReactiveViewModel {
                             draft: old_child.draft.clone(),
                             send_state: old_child.send_state.clone(),
                             compose_id: old_child.compose_id.clone(),
+                            notice: fresh_child.notice.clone(),
                             operations: fresh_child.operations.clone(),
                             triggers: fresh_child.triggers.clone(),
                             layout_hint: fresh_child.layout_hint,
@@ -1329,8 +1335,14 @@ impl ReactiveViewModel {
                 color: self.prop_str("color"),
                 style: self.prop_str("style"),
             },
-            "badge" => ViewKind::Badge {
-                label: self.prop_str("label").unwrap_or_default(),
+            "badge" => match &self.notice {
+                Some(notice) if notice.words.lock_ref().is_empty() => ViewKind::Empty,
+                Some(notice) => ViewKind::Badge {
+                    label: notice.words.get_cloned(),
+                },
+                None => ViewKind::Badge {
+                    label: self.prop_str("label").unwrap_or_default(),
+                },
             },
             "icon" => ViewKind::Icon {
                 name: self
@@ -1730,6 +1742,7 @@ impl Default for ReactiveViewModel {
             draft: None,
             send_state: None,
             compose_id: None,
+            notice: None,
             operations: vec![],
             triggers: vec![],
             layout_hint: LayoutHint::default(),

@@ -92,6 +92,7 @@ mod refusal_toasts_reach_the_user_windowed;
 mod reload_keeps_focus_windowed_pbt;
 mod render_spec_row_id_windowed;
 mod row_id_boundary_windowed;
+mod row_notice_windowed;
 mod running_session_slot_pbt;
 mod screenshot_readback_windowed;
 mod secrets_in_memory_banner_windowed;

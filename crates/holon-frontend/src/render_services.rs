@@ -74,6 +74,14 @@ pub fn register_render_services(injector: &Injector) {
                 &bus,
             ))
             .expect("the engine factory is the one place that declares row sources");
+        let follow = crate::reactive::BuilderServices::row_notices(&engine).follow(Arc::clone(&bus));
+        let cancelled = shutdown.cancelled();
+        shutdown.spawn("row-notices", async move {
+            tokio::select! {
+                () = cancelled => {}
+                never = follow => match never {},
+            }
+        });
         Shared::new(engine)
     }));
 }
