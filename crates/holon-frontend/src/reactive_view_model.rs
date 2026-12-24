@@ -1298,6 +1298,14 @@ impl ReactiveViewModel {
         }
     }
 
+    /// What a badge paints now, one line for each notice; `None` = no badge.
+    pub fn badge_words(&self) -> Option<String> {
+        match &self.notice {
+            Some(notice) => Some(notice.words.get_cloned()).filter(|words| !words.is_empty()),
+            None => Some(self.prop_str("label").unwrap_or_default()),
+        }
+    }
+
     /// A prop this rejects is a node whose producer skipped a typed
     /// boundary. The snapshot feeds every frontend, so such a node becomes
     /// [`ViewKind::Error`] here: one blank node, not an unwind that blanks
@@ -1335,14 +1343,9 @@ impl ReactiveViewModel {
                 color: self.prop_str("color"),
                 style: self.prop_str("style"),
             },
-            "badge" => match &self.notice {
-                Some(notice) if notice.words.lock_ref().is_empty() => ViewKind::Empty,
-                Some(notice) => ViewKind::Badge {
-                    label: notice.words.get_cloned(),
-                },
-                None => ViewKind::Badge {
-                    label: self.prop_str("label").unwrap_or_default(),
-                },
+            "badge" => match self.badge_words() {
+                Some(label) => ViewKind::Badge { label },
+                None => ViewKind::Empty,
             },
             "icon" => ViewKind::Icon {
                 name: self
