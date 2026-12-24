@@ -168,6 +168,11 @@ pub fn session_database(injector: &fluxdi::Injector) -> Option<holon::di::Sessio
     }
 }
 
+/// How long a quit waits for the last owner of the database, after everything
+/// is saved: the process ends anyway, so a user must not feel the wait.
+#[cfg(not(target_arch = "wasm32"))]
+const QUIT_FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The end of an app's process: [`shutdown_session`], then the container's
 /// teardown, whose errors are only logged. The session shutdown's error is the
 /// process's exit status, returned after the teardown has still run.
@@ -196,7 +201,7 @@ pub async fn quit_session(mut app: fluxdi::Application) -> Result<()> {
 
     // A failed shutdown leaves the database open, and its error says why.
     if let (Some(database), Ok(())) = (database, &session_shutdown) {
-        match database.freed().await {
+        match database.freed(QUIT_FREE_WITHIN).await {
             Ok(()) => tracing::info!("the session's database is free"),
             Err(e) => {
                 tracing::error!("{e:#}");

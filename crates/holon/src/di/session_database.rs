@@ -7,9 +7,9 @@ use std::sync::Weak;
 use anyhow::Result;
 use turso_core::Database;
 
-/// How long an ended session may take to let go of its database.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long an ended session may take to let go of its database when the same
+/// process opens the file again.
+pub const FREE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 /// The last owner tells nobody that it goes, so the wait looks again and again.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
@@ -38,15 +38,15 @@ impl SessionDatabase {
     /// owner is left, the next open of the file in this process gets the same
     /// object and does not read the file, so that is an error.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub async fn freed(&self) -> Result<()> {
+    pub async fn freed(&self, within: std::time::Duration) -> Result<()> {
         let gone = async {
             while self.owners() > 0 {
                 tokio::time::sleep(LOOK_EVERY).await;
             }
         };
-        tokio::time::timeout(FREE_WITHIN, gone).await.map_err(|_| {
+        tokio::time::timeout(within, gone).await.map_err(|_| {
             anyhow::anyhow!(
-                "{} owner(s) of the database {} {FREE_WITHIN:?} after the end of its session, \
+                "{} owner(s) of the database {} {within:?} after the end of its session, \
                  expected 0",
                 self.owners(),
                 self.path.display()
@@ -68,7 +68,11 @@ mod tests {
         let second_owner = database.clone();
         let session = SessionDatabase::new(path, &database);
 
-        let kept = session.freed().await.expect_err("two owners").to_string();
+        let kept = session
+            .freed(FREE_WITHIN)
+            .await
+            .expect_err("two owners")
+            .to_string();
         assert!(
             kept.starts_with("2 owner(s) of the database :memory: "),
             "{kept}"
@@ -80,7 +84,7 @@ mod tests {
             drop(second_owner);
         });
         session
-            .freed()
+            .freed(FREE_WITHIN)
             .await
             .expect("the last owner goes in the limit");
     }

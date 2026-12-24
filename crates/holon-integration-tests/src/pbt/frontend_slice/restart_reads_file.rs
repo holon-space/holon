@@ -27,6 +27,7 @@ use holon::api::BackendEngine;
 use holon::api::net_guard::NetGuard;
 use holon::api::operation_dispatcher::OperationDispatcher;
 use holon::di::DatabasePathConfig;
+use holon::di::session_database::FREE_WITHIN;
 use holon::storage::turso::ConnectOpts;
 use holon::storage::turso::DbHandle;
 use holon::storage::turso::TursoBackend;
@@ -45,8 +46,6 @@ const PAGE_FILE: &str = "restart-page.org";
 const PAGE_ID: &str = "restart-page";
 const PAGE: &str = "#+TITLE: Restart page\n#+ID: restart-page\n* First note\n";
 
-/// How long an ended session may take to let go of its database.
-const FREE_WITHIN: Duration = Duration::from_secs(10);
 const SETTLE_WITHIN: Duration = Duration::from_secs(30);
 
 thread_local! {

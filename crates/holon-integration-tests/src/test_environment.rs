@@ -1492,7 +1492,7 @@ impl TestEnvironment {
         crate::pbt::frontend_slice::restart_reads_file::between_sessions();
         if let Some(database) = database {
             database
-                .freed()
+                .freed(holon::di::session_database::FREE_WITHIN)
                 .await
                 .unwrap_or_else(|e| panic!("end_app: {e:#}"));
         }

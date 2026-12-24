@@ -1174,7 +1174,7 @@ impl HeadlessFrontendComponent {
                 panic!("[snapshot boot] the vault lock is held after the shutdown: {e:#}")
             });
         database
-            .freed()
+            .freed(holon::di::session_database::FREE_WITHIN)
             .await
             .unwrap_or_else(|e| panic!("[snapshot boot] {e:#}"));
 
@@ -1724,7 +1724,7 @@ impl HeadlessFrontendComponent {
         #[cfg(test)]
         super::restart_reads_file::between_sessions();
         database
-            .freed()
+            .freed(holon::di::session_database::FREE_WITHIN)
             .await
             .unwrap_or_else(|e| panic!("[reboot] {e:#}"));
         let backlog_held = matches!(between, RebootGap::BacklogHeld);
