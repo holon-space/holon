@@ -10,6 +10,7 @@
 //! Additionally, optional self blocks and prototype blocks verify that the
 //! materialization layer correctly reads attributes from persistent blocks.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -3035,6 +3036,68 @@ fn stored_durations_are_whole_minutes_in_range() {
     );
 }
 
+thread_local! {
+    static ORDERS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A place in a list that counts its copies: the graph copies the place of a
+/// `>` task each time it reads what the task waits for.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CountedOrder(usize);
+
+impl Clone for CountedOrder {
+    fn clone(&self) -> Self {
+        ORDERS_READ.set(ORDERS_READ.get() + 1);
+        Self(self.0)
+    }
+}
+
+/// The places read when the last task of one list of `tasks` gets done and then
+/// open again. With `chained` each task waits for the one before it, else only
+/// each second one, the last included.
+fn places_read_by_one_change(tasks: usize, chained: bool) -> usize {
+    let node = |place: usize, keyword: &str| {
+        let after = chained || (tasks - 1 - place) % 2 == 0;
+        let text = if after { "> a task" } else { "a task" };
+        let id = EntityUri::block(&format!("t{place}"));
+        let mut block = Block::new_text(id, EntityUri::block("list"), text);
+        block.set_property("task_state", HValue::String(keyword.to_string()));
+        WaitNode::of(&block, CountedOrder(place)).unwrap()
+    };
+    let mut graph = WaitGraph::default();
+    for place in 0..tasks {
+        graph.set(&format!("block:t{place}"), Some(node(place, "TODO")));
+    }
+    let last = tasks - 1;
+    let id = format!("block:t{last}");
+    let before = ORDERS_READ.get();
+    let done = graph.change(&id, Some(node(last, "DONE")));
+    assert_eq!(done, BTreeMap::from([(id.clone(), vec![])]));
+    let open = graph.change(&id, Some(node(last, "TODO")));
+    let open_target = OpenTarget {
+        block_id: format!("block:t{}", last - 1),
+        reason: WaitReason::OpenTask,
+    };
+    assert_eq!(open, BTreeMap::from([(id, vec![open_target])]));
+    ORDERS_READ.get() - before
+}
+
+/// Fixed sizes, because the claim is about growth: the drawn vaults check the
+/// answers of `change`, and none of them is large.
+#[test]
+fn a_change_reads_only_the_tasks_that_it_can_reach() {
+    let [few, more, many] = [2, 101, 10_001].map(|tasks| places_read_by_one_change(tasks, false));
+    println!("places read beside 1, 100 and 10,000 other tasks: {few}, {more}, {many}");
+    assert_eq!([more, many], [few, few]);
+
+    let [few, more, many] = [2, 101, 10_001].map(|tasks| places_read_by_one_change(tasks, true));
+    println!("places read behind 1, 100 and 10,000 tasks in one `>` list: {few}, {more}, {many}");
+    assert!(
+        many <= more * 101,
+        "more than each task a fixed number of times"
+    );
+}
+
 /// One example: it checks the wiring from the store to the ranking, the drawn
 /// vaults check the rule.
 #[cfg(feature = "test-helpers")]
@@ -3135,6 +3198,7 @@ async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
 
 /// The now-query and the ranking share one rule for "done". An example per
 /// stored state, because the states are a closed list.
+#[cfg(feature = "test-helpers")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_now_query_and_the_ranking_free_the_same_tasks() {
     use holon::api::holon_service::HolonService;
