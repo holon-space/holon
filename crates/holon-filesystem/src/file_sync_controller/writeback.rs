@@ -512,8 +512,14 @@ impl FileSyncController {
                 }
                 EffectResult::Done(outputs)
             }
-            Err(e) => EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+            Err(e) => self.gave_no_answer(doc, &home, &e),
         }
+    }
+
+    fn gave_no_answer(&mut self, doc: &EntityUri, home: &Path, e: &anyhow::Error) -> EffectResult {
+        let cause = format!("{e:#}; Holon tries again");
+        self.disclose_stall(doc, home, &cause);
+        EffectResult::Failed(Cause::retryable(cause))
     }
 
     /// An input of the slug check changed, so every file refused for a block
@@ -700,7 +706,7 @@ impl FileSyncController {
         let at_home = self.doc_home.get(doc).is_none_or(|h| *h == canonical);
         let basis = match read_basis(&self.fs, &path).await {
             Ok(b) => b,
-            Err(e) => return EffectResult::Failed(Cause::retryable(format!("{e:#}"))),
+            Err(e) => return self.gave_no_answer(doc, &path, &e),
         };
         if at_home && hash_of(basis.content.as_deref()) != disk {
             return EffectResult::Done(vec![self.disk_changed(subject, wn::HOLON)]);
@@ -1042,7 +1048,9 @@ impl FileSyncController {
             .collect();
         let failing: Vec<String> = self.net.read(|exec| {
             exec.marks()
-                .filter(|(t, _, mark)| wn::CATCH_UP.contains(t) && mark.cause.retryable)
+                .filter(|(t, _, mark)| {
+                    (wn::CATCH_UP.contains(t) || *t == wn::READ_DISK) && mark.cause.retryable
+                })
                 .map(|(_, doc, _)| doc.to_string())
                 .collect()
         });

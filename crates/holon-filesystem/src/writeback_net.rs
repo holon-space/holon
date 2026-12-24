@@ -330,7 +330,7 @@ pub fn net_with_backoff(backoff: Duration) -> NetDef {
             .fact(ON_DISK)
             .fact(SLUG_INPUT_CHANGED)
             .fact(TRIED)
-            .retry(backoff, 3),
+            .retry(backoff, CATCH_UP_ATTEMPTS),
         )
         .transition(catch_up(CATCH_UP_INGEST, disk_moved, backoff))
         .transition(catch_up(CATCH_UP_WRITE, store_moved, backoff))
