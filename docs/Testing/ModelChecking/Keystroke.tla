@@ -11,6 +11,10 @@
 (* The design constants select a shape of the code:                       *)
 (*   Dispatch     "fifo": writes land in admission order (admit at the    *)
 (*                call); "unordered": any in-flight write lands first      *)
+(*   Session      "direct": a write is admitted at the call; "queue": of   *)
+(*                each block one typed text is on its way, later keys wait *)
+(*                in the session and join, an op waits for the text of the *)
+(*                blocks it touches                                        *)
 (*   Echo         "base": evaluate_data_sync_echo; "ge": converge iff     *)
 (*                echo_seq >= last_local_seq, no AdoptBaseline             *)
 (*   EditorEcho   "delivered": the focused editor's data subscription     *)
@@ -29,19 +33,25 @@
 (*   Trim         the store trims trailing whitespace                     *)
 (* The world constants: Keys, Spaces, Struct ("none", "chord", "split",   *)
 (* "join"), External ("none", "sticky": no write_seq, "fresh": a new one), *)
-(* ExtWhen ("any", "after": only once every key is typed), Blur.          *)
-(* Disable names one teeth mutant: an action switched off, or              *)
-(* ("UnmountedSpace") a write that loses its whitespace keys unmounted.    *)
+(* ExtWhen ("any", "after": only once every key is typed), Blur,          *)
+(* Elsewhere (blocks in which someone types without an end).               *)
+(* Disable names one teeth mutant: an action switched off,                 *)
+(* ("UnmountedSpace") a write that loses its whitespace keys unmounted, or *)
+(* a rule of the session queue: "Release" (the waiting turns start when    *)
+(* the answer comes), "JoinLater" (joined keys write the later text),      *)
+(* "OpWaits" (an op waits for the text it touches), "OpHoldsBack" (text    *)
+(* waits behind an op that touches its block).                             *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS Keys, Spaces, Struct, External, ExtWhen, Blur,
-          Dispatch, Echo, EditorEcho, SeqColumn, Chord, SinkBaseline, Born,
+          Elsewhere, Dispatch, Session, Echo, EditorEcho, SeqColumn, Chord, SinkBaseline, Born,
           Strip, Write, Trim, Disable
 
 ExtChar == 9
 NoSeq == -1
 Blocks == {1, 2}
+AllBlocks == 1..4
 
 ASSUME /\ Keys \in 1..8 /\ Spaces \subseteq 1..Keys
        /\ Struct \in {"none", "chord", "split", "join"}
@@ -51,7 +61,10 @@ ASSUME /\ Keys \in 1..8 /\ Spaces \subseteq 1..Keys
        /\ SeqColumn \in BOOLEAN /\ Chord \in {"sink", "pending"}
        /\ SinkBaseline \in BOOLEAN /\ Born \in {"present", "admitted", "detached"}
        /\ Strip \in {"defer", "spawn"} /\ Write \in {"whole", "delta"} /\ Trim \in BOOLEAN
-       /\ Disable \in {"none", "Apply", "Converge", "UnmountedSpace"}
+       /\ Session \in {"direct", "queue"} /\ Elsewhere \subseteq AllBlocks \ Blocks
+       /\ Session = "direct" => Elsewhere = {}
+       /\ Disable \in {"none", "Apply", "Converge", "UnmountedSpace",
+                      "Release", "JoinLater", "OpWaits", "OpHoldsBack"}
 
 VARIABLES
     nk,        \* keys typed so far (key ids 1..nk)
@@ -64,6 +77,8 @@ VARIABLES
     last,      \* EditorViewModel::last_local_seq
     clock,     \* write_seq::COUNTER; also stamps writes that carry no seq
     queue,     \* admitted, not yet applied writes
+    hold,      \* the session: [way |-> blocks whose text has no answer yet,
+               \* turns |-> waiting [w |-> write, bf |-> the text it was typed over]]
     create,    \* a detached create is in flight
     born,      \* the first keystroke asked for the block's birth
     ex,        \* the block's row exists
@@ -80,7 +95,7 @@ VARIABLES
     moved,     \* focus followed the structural op
     snap       \* a slash command's pending strip: [on, c]
 
-vars == <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue,
+vars == <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue, hold,
           create, born, ex, sc, ss, st, ech, pch, pv, extDone, extHome, dec,
           sop, moved, snap>>
 
@@ -108,12 +123,61 @@ Init ==
     /\ sc = [b \in Blocks |-> <<>>] /\ ss = [b \in Blocks |-> 0] /\ st = [b \in Blocks |-> 0]
     /\ focus = IF Struct = "join" THEN 2 ELSE 1
     /\ mounted = TRUE /\ buf = <<>> /\ base = <<>> /\ last = 0 /\ clock = 0
-    /\ queue = <<>> /\ create = FALSE /\ born = FALSE
+    /\ queue = <<>> /\ hold = [way |-> {}, turns |-> <<>>] /\ create = FALSE /\ born = FALSE
     \* the subscription's first emission is the row as mounted
     /\ ech = IF ex[focus] /\ EditorEcho = "delivered" THEN <<[c |-> <<>>, s |-> RowSeq(0)]>> ELSE <<>>
     /\ pch = [b \in Blocks |-> <<>>] /\ pv = [b \in Blocks |-> [c |-> <<>>, t |-> 0]]
     /\ extDone = FALSE /\ extHome = focus /\ dec = "none"
     /\ sop = "none" /\ moved = FALSE /\ snap = [on |-> FALSE, c |-> <<>>]
+
+-----------------------------------------------------------------------------
+(* The session: from the call of a write to its admission *)
+
+IsText(w) == w.k \in {"key", "flush", "else"}
+\* Models: crates/holon-frontend/src/typed_writes/queue.rs:WriteQueue::execute
+\* (the blocks an op names; join_block writes a block it does not name).
+Touches(w) == IF w.k = "join" THEN AllBlocks ELSE {w.b}
+
+\* Models: crates/holon-frontend/src/typed_writes.rs:Typed::join
+Joined(old, new) ==
+    [bf |-> old.bf,
+     w |-> [new.w EXCEPT !.c = IF Disable = "JoinLater" THEN old.w.c ELSE @,
+                         !.keys = old.w.keys \o @]]
+
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::key and
+\* TypedWrites::op, before their call of advance.
+Enqueue(turns, t) ==
+    LET on == {i \in DOMAIN turns : t.w.b \in Touches(turns[i].w)}
+        at == CHOOSE i \in on : \A j \in on : j <= i
+    IN IF IsText(t.w) /\ on # {} /\ IsText(turns[at].w) /\ turns[at].w.c = t.bf
+       THEN [turns EXCEPT ![at] = Joined(@, t)]
+       ELSE Append(turns, t)
+
+\* Every turn that waits for nothing any more starts, in order.
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::advance
+RECURSIVE Advance(_, _, _, _)
+Advance(turns, kept, way, q) ==
+    IF turns = <<>> THEN [way |-> way, turns |-> kept, queue |-> q]
+    ELSE LET w == Head(turns).w
+             ahead == {i \in DOMAIN kept : \/ IsText(kept[i].w)
+                                          \/ Disable # "OpHoldsBack"}
+             waits == IF IsText(w)
+                      THEN w.b \in way \/ \E i \in ahead : w.b \in Touches(kept[i].w)
+                      ELSE /\ Disable # "OpWaits"
+                           /\ \/ \E i \in DOMAIN kept : ~IsText(kept[i].w)
+                              \/ Touches(w) \cap way # {}
+         IN IF waits THEN Advance(Tail(turns), Append(kept, Head(turns)), way, q)
+            ELSE Advance(Tail(turns), kept, IF IsText(w) THEN way \cup {w.b} ELSE way, Append(q, w))
+
+RECURSIVE Submitted(_, _)
+Submitted(s, ts) ==
+    IF ts = <<>> THEN s
+    ELSE Submitted(IF Session = "direct" THEN [s EXCEPT !.queue = Append(@, Head(ts).w)]
+                   ELSE Advance(Enqueue(s.turns, Head(ts)), <<>>, s.way, s.queue),
+                   Tail(ts))
+
+Become(s) == queue' = s.queue /\ hold' = [way |-> s.way, turns |-> s.turns]
+Submit(ts) == Become(Submitted([way |-> hold.way, turns |-> hold.turns, queue |-> queue], ts))
 
 -----------------------------------------------------------------------------
 (* The editor *)
@@ -129,13 +193,14 @@ Init ==
 LocalEdit(new, key) ==
     LET seq == clock + 1
         birth == IF ~ex[focus] /\ ~born /\ Born = "admitted"
-                 THEN <<[k |-> "create", b |-> focus, c |-> <<>>, s |-> 0, t |-> 0, key |-> 0]>>
+                 THEN <<[bf |-> <<>>, w |-> [k |-> "create", b |-> focus, c |-> <<>>, s |-> 0, t |-> 0, keys |-> <<>>]]>>
                  ELSE <<>>
     IN /\ buf' = new
        /\ clock' = seq
        /\ last' = seq
        /\ base' = IF SinkBaseline THEN new ELSE base
-       /\ queue' = queue \o birth \o <<[k |-> "key", b |-> focus, c |-> new, s |-> seq, t |-> seq, key |-> key]>>
+       /\ Submit(birth \o <<[bf |-> buf, w |-> [k |-> "key", b |-> focus, c |-> new, s |-> seq,
+                                                t |-> seq, keys |-> <<key>>]]>>)
        /\ born' = (born \/ ~ex[focus])
        \* Models: crates/holon-frontend/src/reactive.rs:birth_creation_affordance
        \* ("detached": the create of the pre-fix shape, spawned beside the key).
@@ -165,19 +230,19 @@ DeliverEcho ==
            /\ buf' = IF adopt THEN e.c ELSE buf
            /\ base' = IF adopt \/ d = "AdoptBaseline" THEN e.c ELSE base
            /\ last' = IF d \in {"InSync", "AdoptBaseline"} \/ adopt THEN Max(last, e.s) ELSE last
-           /\ UNCHANGED <<nk, home, stopped, focus, mounted, clock, queue, create, born, ex,
+           /\ UNCHANGED <<nk, home, stopped, focus, mounted, clock, queue, hold, create, born, ex,
                           sc, ss, st, pch, pv, extDone, extHome, sop, moved, snap>>
 
 \* A focus leave: the pending text goes to the store before the editor goes.
 \* Models: crates/holon-frontend/src/editor_view_model.rs:EditorViewModel::on_blur
 FlushOf(b) ==
     IF buf # base
-    THEN <<[k |-> "flush", b |-> b, c |-> buf, s |-> NoSeq, t |-> clock + 1, key |-> 0]>>
+    THEN <<[bf |-> base, w |-> [k |-> "flush", b |-> b, c |-> buf, s |-> NoSeq, t |-> clock + 1, keys |-> <<>>]]>>
     ELSE <<>>
 
 BlurAway ==
     /\ Blur /\ ~stopped /\ mounted /\ Struct \notin {"split", "join"}
-    /\ queue' = queue \o FlushOf(focus)
+    /\ Submit(FlushOf(focus))
     /\ clock' = clock + 1
     /\ mounted' = FALSE
     /\ ech' = <<>>
@@ -192,10 +257,10 @@ BlurAway ==
 Structural ==
     /\ ~stopped /\ mounted /\ sop = "none" /\ Struct # "none" /\ ex[focus]
     /\ LET flush == IF Chord = "sink" THEN <<>> ELSE FlushOf(focus)
-           op == CASE Struct = "split" -> <<[k |-> "split", b |-> 1, c |-> <<>>, s |-> Len(buf), t |-> 0, key |-> 0]>>
-                   [] Struct = "join" -> <<[k |-> "join", b |-> 2, c |-> <<>>, s |-> 0, t |-> 0, key |-> 0]>>
+           op == CASE Struct = "split" -> <<[bf |-> <<>>, w |-> [k |-> "split", b |-> 1, c |-> <<>>, s |-> Len(buf), t |-> 0, keys |-> <<>>]]>>
+                   [] Struct = "join" -> <<[bf |-> <<>>, w |-> [k |-> "join", b |-> 2, c |-> <<>>, s |-> 0, t |-> 0, keys |-> <<>>]]>>
                    [] OTHER -> <<>>
-       IN /\ queue' = queue \o flush \o op
+       IN /\ Submit(flush \o op)
           /\ sop' = IF Struct = "chord" THEN "done" ELSE "pending"
     /\ clock' = clock + 1
     /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, create, born, ex, sc,
@@ -212,7 +277,7 @@ FollowFocus ==
        IN /\ focus' = to
           /\ buf' = sc[to] /\ base' = sc[to] /\ last' = 0
           /\ ech' = IF EditorEcho = "delivered" THEN <<[c |-> sc[to], s |-> RowSeq(ss[to])]>> ELSE <<>>
-    /\ queue' = queue \o FlushOf(focus)
+    /\ Submit(FlushOf(focus))
     /\ clock' = clock + 1
     /\ moved' = TRUE
     /\ UNCHANGED <<nk, home, stopped, mounted, create, born, ex, sc, ss, st, pch, pv, extDone,
@@ -225,7 +290,7 @@ FollowFocus ==
 SlashEnter ==
     /\ Strip = "spawn" /\ ~stopped /\ mounted /\ ~snap.on /\ nk > 0
     /\ snap' = [on |-> TRUE, c |-> buf]
-    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue, create,
+    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue, hold, create,
                    born, ex, sc, ss, st, ech, pch, pv, extDone, extHome, dec, sop, moved>>
 
 ApplyStrip ==
@@ -233,14 +298,14 @@ ApplyStrip ==
     /\ snap' = [on |-> FALSE, c |-> <<>>]
     /\ IF snap.c # buf
        THEN LocalEdit(snap.c, 0)
-       ELSE UNCHANGED <<buf, clock, last, base, queue, born, create>>
+       ELSE UNCHANGED <<buf, clock, last, base, queue, hold, born, create>>
     /\ UNCHANGED <<nk, home, stopped, focus, mounted, ex, sc, ss, st, ech, pch, pv, extDone,
                    extHome, dec, sop, moved>>
 
 Stop ==
     /\ ~stopped
     /\ stopped' = TRUE
-    /\ UNCHANGED <<nk, home, focus, mounted, buf, base, last, clock, queue, create, born, ex,
+    /\ UNCHANGED <<nk, home, focus, mounted, buf, base, last, clock, queue, hold, create, born, ex,
                    sc, ss, st, ech, pch, pv, extDone, extHome, dec, sop, moved, snap>>
 
 -----------------------------------------------------------------------------
@@ -256,11 +321,30 @@ ExternalWrite ==
     /\ ExtWhen = "after" => nk = Keys
     /\ queue' = Append(queue, [k |-> "ext", b |-> focus, c |-> <<>>,
                                s |-> IF External = "fresh" THEN clock + 1 ELSE NoSeq,
-                               t |-> clock + 1, key |-> 0])
+                               t |-> clock + 1, keys |-> <<>>])
     /\ clock' = clock + 1
     /\ extDone' = TRUE /\ extHome' = focus
-    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, create, born, ex, sc,
-                   ss, st, ech, pch, pv, dec, sop, moved, snap>>
+    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, hold, create, born, ex,
+                   sc, ss, st, ech, pch, pv, dec, sop, moved, snap>>
+
+\* Modelling choice: someone types in a block that no property looks at, and
+\* never stops.
+TypeElsewhere ==
+    \E b \in Elsewhere :
+        /\ Submit(<<[bf |-> <<>>, w |-> [k |-> "else", b |-> b, c |-> <<>>, s |-> 0, t |-> 0, keys |-> <<>>]]>>)
+        /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, create, born, ex,
+                       sc, ss, st, ech, pch, pv, extDone, extHome, dec, sop, moved, snap>>
+
+\* The answer for the text on its way to block b arrives, and the turns that
+\* waited for it start.
+\* Models: crates/holon-frontend/src/typed_writes.rs:TypedWrites::accepted
+Answer(b) ==
+    /\ b \in hold.way /\ Disable # "Release"
+    /\ \A i \in DOMAIN queue : ~(IsText(queue[i]) /\ queue[i].b = b)
+    /\ Become(Advance(hold.turns, <<>>, hold.way \ {b}, queue))
+    /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, create, born, ex, sc,
+                   ss, st, ech, pch, pv, extDone, extHome, dec, sop, moved, snap>>
+Release == \E b \in AllBlocks : Answer(b)
 
 -----------------------------------------------------------------------------
 (* The store *)
@@ -284,7 +368,9 @@ LoseUnmounted(s) == IF Disable = "UnmountedSpace" /\ ~mounted THEN SelectSeq(s, 
 ApplyWrite(it) ==
     /\ ex[it.b]
     /\ CASE it.k = "key" ->
-              Change(it.b, Canon(LoseUnmounted(IF Write = "whole" THEN it.c ELSE Append(sc[it.b], it.key))), it.s, it.t)
+              Change(it.b, Canon(LoseUnmounted(IF Write = "whole" THEN it.c ELSE sc[it.b] \o it.keys)), it.s,
+                     \* a delta adds to a newer text and does not replace it
+                     IF Write = "whole" THEN it.t ELSE Max(st[it.b], it.t))
          [] it.k = "flush" -> Change(it.b, Canon(LoseUnmounted(it.c)), ss[it.b], it.t)
          [] it.k = "ext" ->
               Change(it.b, Append(sc[it.b], ExtChar), IF it.s = NoSeq THEN ss[it.b] ELSE it.s, it.t)
@@ -344,18 +430,19 @@ Apply ==
            /\ CASE it.k = "split" -> ApplySplit(it)
                 [] it.k = "join" -> ApplyJoin(it)
                 [] it.k = "create" -> ApplyCreate(it)
+                [] it.k = "else" -> UNCHANGED <<ex, sc, ss, st, pch, ech, home, extHome, sop>>
                 [] ~ex[it.b] -> UNCHANGED <<ex, sc, ss, st, pch, ech, home, extHome, sop>>
                 [] OTHER -> ApplyWrite(it)
-           /\ UNCHANGED <<nk, stopped, focus, mounted, buf, base, last, clock, create, born, pv,
-                          extDone, dec, moved, snap>>
+           /\ UNCHANGED <<nk, stopped, focus, mounted, buf, base, last, clock, hold, create, born,
+                          pv, extDone, dec, moved, snap>>
 
 \* Models: crates/holon-frontend/src/reactive.rs:birth_creation_affordance
 \* (the spawned create of the pre-fix shape).
 ApplyDetachedCreate ==
     /\ create
     /\ create' = FALSE
-    /\ ApplyCreate([k |-> "create", b |-> focus, c |-> <<>>, s |-> 0, t |-> 0, key |-> 0])
-    /\ UNCHANGED <<nk, stopped, focus, mounted, buf, base, last, clock, queue, born, pv,
+    /\ ApplyCreate([k |-> "create", b |-> focus, c |-> <<>>, s |-> 0, t |-> 0, keys |-> <<>>])
+    /\ UNCHANGED <<nk, stopped, focus, mounted, buf, base, last, clock, queue, hold, born, pv,
                    extDone, dec, moved, snap>>
 
 \* Modelling choice: a second view of the block (a backlink panel, a search
@@ -364,7 +451,7 @@ DeliverPanel ==
     \E b \in Blocks : \E i \in 1..Len(pch[b]) :
         /\ pv' = [pv EXCEPT ![b] = pch[b][i]]
         /\ pch' = [pch EXCEPT ![b] = SubSeq(@, i + 1, Len(@))]
-        /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue, create,
+        /\ UNCHANGED <<nk, home, stopped, focus, mounted, buf, base, last, clock, queue, hold, create,
                        born, ex, sc, ss, st, ech, extDone, extHome, dec, sop, moved, snap>>
 
 Next ==
@@ -377,6 +464,8 @@ Next ==
     \/ ApplyStrip
     \/ Stop
     \/ ExternalWrite
+    \/ TypeElsewhere
+    \/ Release
     \/ Apply
     \/ ApplyDetachedCreate
     \/ DeliverPanel
@@ -385,11 +474,14 @@ Next ==
 \* runtime polls every spawned dispatch task and admission releases claims in
 \* order. DeliverEcho, DeliverPanel: the LiveData row signal and the views'
 \* spawned loops. FollowFocus, ApplyStrip, ApplyDetachedCreate: the
-\* foreground tasks that run them. The user and the external writer get none.
+\* foreground tasks that run them. Answer: whoever waits for an answer polls
+\* every write on its way (typed_writes/queue.rs:WriteQueue::drive), so each
+\* block has its own fairness. The user and the external writer get none.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Apply) /\ WF_vars(DeliverEcho) /\ WF_vars(DeliverPanel)
     /\ WF_vars(FollowFocus) /\ WF_vars(ApplyStrip) /\ WF_vars(ApplyDetachedCreate)
+    /\ \A b \in AllBlocks : WF_vars(Answer(b))
 
 -----------------------------------------------------------------------------
 (* User-level properties *)
@@ -416,6 +508,8 @@ Kept == extDone => (Disclosed \/ (/\ ExtChar \in Range(sc[extHome])
 
 ExternalWriteKept == <>[]stopped => <>[]Kept
 
+StructuralOpLands == sop = "pending" ~> sop # "pending"
+
 NoClobber == [][\A b \in Blocks : st'[b] >= st[b]]_vars
 
 MonotoneViews ==
@@ -433,11 +527,17 @@ NoConverge == dec # "Converge"
 NoDropNoSeq == dec # "DropNoSeq"
 NeverRewritten == \A b \in Blocks : ss[b] <= 1
 PanelNeverMoves == \A b \in Blocks : pv[b].t = 0
+ExtLanded == extDone /\ \A i \in 1..Len(queue) : queue[i].k # "ext"
+NothingWaits == hold.turns = <<>>
+NoKeysJoin == \A i \in DOMAIN queue : Len(queue[i].keys) < 2
+NoOpWaits == \A i \in DOMAIN hold.turns : IsText(hold.turns[i].w)
+\* An external write that came after a key was typed lands before it.
+NoWriteOvertakesAWaitingKey ==
+    ~(ExtLanded /\ \E i \in DOMAIN hold.turns : hold.turns[i].w.t < st[hold.turns[i].w.b])
 ExternalNeverAdopted == ~(extDone /\ ExtChar \in Range(buf))
 
 \* The oracles of the red tests. Once the external write landed, the store
 \* keeps its text.
-ExtLanded == extDone /\ \A i \in 1..Len(queue) : queue[i].k # "ext"
 ExtStaysStored == ExtLanded => ExtChar \in Range(sc[extHome])
 \* A typed whitespace key stays in the editor of its block.
 SpaceStaysInEditor == \A k \in Spaces : (k <= nk /\ mounted /\ focus = home[k]) => k \in Range(buf)
