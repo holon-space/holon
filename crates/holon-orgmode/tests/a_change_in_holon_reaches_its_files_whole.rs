@@ -5242,19 +5242,21 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
         overrule_of_a_move(vault, block, m, now)
     });
     let mut by_rename = Vec::new();
+    let mut told = Vec::new();
     for lost in [&mut back, &mut elsewhere] {
+        told.extend(told_of(
+            lost,
+            &moved,
+            &vault.conditions.heard.lock().unwrap(),
+        ));
         by_rename.extend(lost.extract_if(.., |entry| {
             let (line, _) = entry.split_once(" moved from ").expect("a lost move");
             let m = &moved[&EntityUri::block(line)];
             let pages = [m.from_page.clone(), page_of(&at_rest, &m.to)];
-            let heard = vault.conditions.heard.lock().unwrap();
             !entry.ends_with(", the store has None")
                 && renamed
                     .iter()
                     .any(|(page, at)| *at >= m.at && pages.iter().flatten().any(|p| p == page))
-                && !heard
-                    .iter()
-                    .any(|h| h.at >= m.at && h.blocks.iter().any(|id| id == line))
         }));
     }
     let in_the_window: Vec<&EntityUri> = {
@@ -5412,6 +5414,7 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
         class_red(OLD_FILE_KEEPS, &stale),
         class_red(MOVED_BACK, &back),
         class_red(MOVE_LOST_AT_A_RENAME, &by_rename),
+        class_red(MOVE_LOST_AND_TOLD, &told),
         class_red(STALE_SAVE, &by_stale_save),
         class_red(LOST_BELOW_STALE_SAVE, &lost_below),
         class_red(COPY_MOVED_OUT, &copies_moved_out),
@@ -6846,6 +6849,55 @@ fn lost_moves(
     (back, elsewhere, by_overrule)
 }
 
+/// Takes out of `lost`, entries of [`lost_moves`], each one whose line is in
+/// the store and is named by a notice since the move.
+fn told_of(
+    lost: &mut Vec<String>,
+    moved: &HashMap<EntityUri, Moved>,
+    heard: &[Heard],
+) -> Vec<String> {
+    lost.extract_if(.., |entry| {
+        let (line, _) = entry.split_once(" moved from ").expect("a lost move");
+        let m = &moved[&EntityUri::block(line)];
+        !entry.ends_with(", the store has None")
+            && heard
+                .iter()
+                .any(|h| h.at >= m.at && h.blocks.iter().any(|id| id == line))
+    })
+    .collect()
+}
+
+/// Every combination of the inputs, so not a PBT.
+#[test]
+fn a_lost_move_is_told_only_by_a_notice_since_the_move_that_names_its_line() {
+    let start = Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let mut m = a_move(&EntityUri::block("b"), &EntityUri::block("d"));
+    m.at = at(2);
+    let moved = HashMap::from([(EntityUri::block("a"), m)]);
+    for now in ["None", r#"Some("b")"#, r#"Some("c")"#] {
+        for notice in [None, Some(("a", 1)), Some(("a", 3)), Some(("b", 3))] {
+            let entry = format!("a moved from below b to below d, the store has {now}");
+            let heard = notice.map(|(block, s)| Heard {
+                notice: "overruled",
+                files: vec![],
+                blocks: vec![block.into()],
+                detail: String::new(),
+                copies: vec![],
+                at: at(s),
+            });
+            let mut lost = vec![entry.clone()];
+            let told = told_of(&mut lost, &moved, heard.as_slice());
+            let is_told = now != "None" && notice == Some(("a", 3));
+            let (want_told, want_lost) = match is_told {
+                true => (vec![entry], vec![]),
+                false => (vec![], vec![entry]),
+            };
+            assert_eq!((told, lost), (want_told, want_lost), "{now} {notice:?}");
+        }
+    }
+}
+
 /// Whether a file edit of `block` was overruled into a conflict copy that
 /// does not hold `block` below `to`, its Holon parent.
 fn overruled_before_the_move(conditions: &Conditions, block: &EntityUri, to: &EntityUri) -> bool {
@@ -8028,6 +8080,8 @@ const MOVE_LOST_AT_A_RENAME: &str =
 const UNREADABLE_LINE: &str = ":WIDGET_ONLY: no\n";
 const UNREADABLE_UNTOLD: &str = "a file that Holon cannot read stands without a notice";
 const MOVED_BACK: &str = "Holon moves that the store undid";
+const MOVE_LOST_AND_TOLD: &str =
+    "Holon moves that the store does not hold, and a notice names the line";
 const LIFTED_2009: &str = "the only errors are the failed ingest of Notes.org that misses only c, its quarantine is lifted at rest, and c is in the store and in the file of its page";
 
 /// What [`a_lifted_2009_quarantine`] judges at rest.
@@ -9465,6 +9519,7 @@ fn a_red_of_one_class_names_no_other_class() {
         LIFTED_2009,
         STALE_SAVE_INSIDE,
         MOVED_BACK,
+        MOVE_LOST_AND_TOLD,
         LOST_AFTER_THE_READ,
         OLD_FILE_KEEPS,
         COPY_KEPT,
