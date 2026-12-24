@@ -39,7 +39,6 @@ use holon_api::computation::Computation;
 use holon_api::expr_parser::ExprParseErrorKind;
 use holon_api::types::DependsOn;
 use holon_api::types::Priority;
-use holon_api::types::TaskState;
 use holon_api::types::Timestamp;
 use holon_engine::Marking;
 use holon_engine::NetDef;
@@ -66,6 +65,15 @@ pub use parser::VerbDict;
 pub use parser::VerbOp;
 pub use parser::VerbOpParseError;
 pub use parser::ViaRoute;
+
+mod waiting;
+pub use waiting::OpenTarget;
+pub use waiting::WaitGraph;
+pub use waiting::WaitNode;
+pub use waiting::WaitReason;
+pub use waiting::WaitTask;
+pub use waiting::WaitingTask;
+use waiting::stored_task_state;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -872,50 +880,17 @@ struct TaskInfo {
     depends_on: DependsOn,
     duration_minutes: Option<DurationMinutes>,
     is_completed: bool,
-    has_sequential_dep: bool,
     executor: Executor,
     is_question: bool,
 }
 
-/// The stored `task_state_category` sidecar carries the category the block's
-/// own document vocabulary gave the keyword; rows without it use the defaults.
-fn task_state_of(block: &Block, keyword: &str) -> Result<TaskState, PetriError> {
-    use holon_api::StateCategory;
-    use holon_api::Value as HValue;
-    let category = match block.properties.get("task_state_category") {
-        None => return Ok(TaskState::from_keyword(keyword)),
-        Some(HValue::String(c)) if c == StateCategory::Active.as_str() => StateCategory::Active,
-        Some(HValue::String(c)) if c == StateCategory::Done.as_str() => StateCategory::Done,
-        Some(other) => {
-            return Err(PetriError::UnexpectedPropertyType {
-                block_id: block.id.to_string(),
-                field: "task_state_category".to_string(),
-                detail: format!("{other:?} (expected \"active\" or \"done\")"),
-            });
-        }
-    };
-    Ok(TaskState::new(keyword, category))
-}
-
 impl TaskInfo {
-    fn from_block(block: &Block) -> Result<Option<Self>, PetriError> {
+    fn from_block(block: &Block, graph: &WaitGraph<usize>) -> Result<Option<Self>, PetriError> {
         use holon_api::Value as HValue;
         let props = &block.properties;
 
-        let task_state = match props.get("task_state") {
-            Some(HValue::String(s)) => Some(task_state_of(block, s)?),
-            Some(other) => {
-                return Err(PetriError::UnexpectedPropertyType {
-                    block_id: block.id.to_string(),
-                    field: "task_state".to_string(),
-                    detail: format!("{other:?}"),
-                });
-            }
-            None => None,
-        };
-
         // Not a task (no task_state) — not an error, just skipped.
-        let Some(task_state) = task_state else {
+        let Some(task_state) = stored_task_state(block)? else {
             return Ok(None);
         };
         // Left out of the net, an open question also keeps every task that
@@ -958,9 +933,7 @@ impl TaskInfo {
             None => None,
         };
 
-        // Two arcs of a transition never bind one token, so a target that is
-        // named twice counts once.
-        let depends_on = DependsOn::from(distinct(block.requires.iter().map(|id| id.to_string())));
+        let depends_on = DependsOn::from(graph.targets(block.id.as_str()));
 
         let duration_minutes = match props.get("duration") {
             Some(v) => {
@@ -978,8 +951,7 @@ impl TaskInfo {
 
         let is_completed = task_state.is_done();
 
-        let (content, has_sequential_dep, executor, is_question) =
-            parse_content_prefixes(&block.content);
+        let (content, _, executor, is_question) = parse_content_prefixes(&block.content);
 
         Ok(Some(TaskInfo {
             block_id: block.id.to_string(),
@@ -990,7 +962,6 @@ impl TaskInfo {
             depends_on,
             duration_minutes,
             is_completed,
-            has_sequential_dep,
             executor,
             is_question,
         }))
@@ -1029,32 +1000,13 @@ pub struct RankedTask {
     pub duration_minutes: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaitingTask {
-    pub block_id: String,
-    pub label: String,
-    /// Never empty.
-    pub open_targets: Vec<OpenTarget>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenTarget {
-    pub block_id: String,
-    pub reason: WaitReason,
-}
-
-/// Why a target keeps a task waiting. Only `OpenTask` ends when somebody does
-/// a task; the others need a change of the requirement or of its target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WaitReason {
-    OpenTask,
-    TargetMissing,
-    TargetWithoutState,
-    /// The target also waits for this task. `members` are all tasks that wait
-    /// for each other here, sorted by id.
-    Circle {
-        members: Vec<String>,
-    },
+/// `blocks` are in block order.
+fn wait_graph(blocks: &[Block]) -> Result<WaitGraph<usize>, PetriError> {
+    let mut graph = WaitGraph::default();
+    for (order, block) in blocks.iter().enumerate() {
+        graph.set(block.id.as_str(), Some(WaitNode::of(block, order)?));
+    }
+    Ok(graph)
 }
 
 /// Materialize a list of blocks into a Petri Net and initial marking.
@@ -1080,14 +1032,13 @@ pub fn materialize_at(
 ) -> Result<(TaskNet, TaskMarking), PetriError> {
     let rhai_engine = holon_expr::bounded_engine();
 
+    let graph = wait_graph(blocks)?;
     let mut tasks: Vec<TaskInfo> = Vec::new();
     for b in blocks {
-        if let Some(t) = TaskInfo::from_block(b)? {
+        if let Some(t) = TaskInfo::from_block(b, &graph)? {
             tasks.push(t);
         }
     }
-
-    resolve_sequential_deps(&mut tasks);
 
     let mut frag_to_id: BTreeMap<String, &str> = BTreeMap::new();
     for task in &tasks {
@@ -1171,31 +1122,6 @@ fn task_to_instance_props_from_info(task: &TaskInfo) -> BTreeMap<String, Prototy
         props.insert("duration".to_string(), PrototypeValue::Literal(dur.into()));
     }
     props
-}
-
-/// Resolve `>` sequential dependencies: within each sibling group (same
-/// parent_id), a task with `has_sequential_dep` gets a dependency on the
-/// previous sibling. `tasks` are in block order.
-fn resolve_sequential_deps(tasks: &mut [TaskInfo]) {
-    let mut sibling_groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, task) in tasks.iter().enumerate() {
-        sibling_groups
-            .entry(task.parent_id.clone())
-            .or_default()
-            .push(idx);
-    }
-    for group in sibling_groups.values() {
-        let mut prev_sibling_id: Option<String> = None;
-        for &idx in group {
-            if tasks[idx].has_sequential_dep
-                && let Some(ref prev_id) = prev_sibling_id
-                && !tasks[idx].depends_on.contains(prev_id)
-            {
-                tasks[idx].depends_on.push(prev_id.clone());
-            }
-            prev_sibling_id = Some(tasks[idx].block_id.clone());
-        }
-    }
 }
 
 // ALLOW(unused_param): self-token attributes are fixed today
@@ -1581,19 +1507,29 @@ pub fn rank_tasks(blocks: &[Block]) -> Result<RankResult, PetriError> {
         })
         .collect();
 
+    let mut open_targets = wait_graph(blocks)?.waiting();
+    let mut waiting = Vec::new();
     let mut occupied = 0;
     for block in blocks {
-        if let Some(holon_api::Value::String(keyword)) = block.properties.get("task_state") {
-            let state = task_state_of(block, keyword)?;
-            if state.is_doing() && state.is_active() {
-                occupied += 1;
-            }
+        if let Some(state) = stored_task_state(block)?
+            && state.is_doing()
+            && state.is_active()
+        {
+            occupied += 1;
+        }
+        if let Some(open_targets) = open_targets.remove(block.id.as_str()) {
+            let (content, ..) = parse_content_prefixes(&block.content);
+            waiting.push(WaitingTask {
+                block_id: block.id.to_string(),
+                label: content.lines().next().unwrap_or_default().to_string(),
+                open_targets,
+            });
         }
     }
 
     Ok(RankResult {
         ranked: ranked_tasks,
-        waiting: Vec::new(),
+        waiting,
         mental_slots: MentalSlotsInfo {
             occupied,
             capacity: self_desc.mental_slots_capacity as usize,

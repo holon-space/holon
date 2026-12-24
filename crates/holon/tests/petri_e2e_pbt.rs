@@ -30,6 +30,8 @@ use holon::petri::RankResult;
 use holon::petri::SelfDescriptor;
 use holon::petri::TaskMarking;
 use holon::petri::TaskNet;
+use holon::petri::WaitGraph;
+use holon::petri::WaitNode;
 use holon::petri::WaitReason;
 use holon::petri::WaitingTask;
 use holon::petri::block_to_prototype_props;
@@ -2079,6 +2081,53 @@ fn check_canary_ordering(net: &TaskNet, marking: &TaskMarking) {
 
 struct PetriSUT {
     blocks: Vec<Block>,
+    followed: FollowedWaiting,
+}
+
+/// The waiting tasks as a session sees them that hears of one changed block
+/// after the other.
+#[derive(Default)]
+struct FollowedWaiting {
+    graph: WaitGraph<usize>,
+    ids: BTreeSet<String>,
+    waiting: BTreeMap<String, Vec<OpenTarget>>,
+}
+
+impl FollowedWaiting {
+    fn follow(&mut self, ref_state: &PetriRefState, blocks: &[Block]) {
+        let nodes: BTreeMap<String, WaitNode<usize>> = blocks
+            .iter()
+            .map(|block| {
+                let id = block.id.to_string();
+                let drawn = ref_state.blocks.values().find(|b| sut_id(&b.id) == id);
+                let order = drawn.map_or(0, |b| b.position);
+                (id, WaitNode::of(block, order).unwrap())
+            })
+            .collect();
+        let ids: BTreeSet<String> = nodes.keys().cloned().collect();
+        for id in self.ids.difference(&ids).cloned().collect::<Vec<_>>() {
+            self.change(&id, None);
+        }
+        let mut fresh = WaitGraph::default();
+        for (id, node) in nodes {
+            fresh.set(&id, Some(node.clone()));
+            self.change(&id, Some(node));
+        }
+        self.ids = ids;
+        assert_eq!(self.waiting, fresh.waiting(), "followed (left), fresh");
+    }
+
+    fn change(&mut self, id: &str, node: Option<WaitNode<usize>>) {
+        let what = format!("{id} is now {node:?}");
+        for (task, open_targets) in self.graph.change(id, node) {
+            if open_targets.is_empty() {
+                self.waiting.remove(&task);
+            } else {
+                self.waiting.insert(task, open_targets);
+            }
+        }
+        assert_eq!(self.waiting, self.graph.waiting(), "{what}");
+    }
 }
 
 impl PetriSUT {
@@ -2155,9 +2204,10 @@ impl StateMachineTest for PetriSUT {
     type Reference = PetriRefState;
 
     fn init_test(ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self {
-        Self {
-            blocks: Self::rebuild_blocks(ref_state),
-        }
+        let blocks = Self::rebuild_blocks(ref_state);
+        let mut followed = FollowedWaiting::default();
+        followed.follow(ref_state, &blocks);
+        Self { blocks, followed }
     }
 
     fn apply(
@@ -2166,6 +2216,7 @@ impl StateMachineTest for PetriSUT {
         transition: <Self::Reference as ReferenceStateMachine>::Transition,
     ) -> Self {
         state.blocks = Self::rebuild_blocks(ref_state);
+        state.followed.follow(ref_state, &state.blocks);
 
         let (net, marking) = check_vault(ref_state);
 
@@ -3009,7 +3060,10 @@ async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
          * CANCELLED dropped\n:PROPERTIES:\n:ID: dropped\n:END:\n\
          * DONE done\n:PROPERTIES:\n:ID: done\n:END:\n\
          * TODO waits\n:PROPERTIES:\n:ID: waits\n:REQUIRES: done open\n:END:\n\
-         * TODO free\n:PROPERTIES:\n:ID: free\n:REQUIRES: done dropped\n:END:\n",
+         * TODO free\n:PROPERTIES:\n:ID: free\n:REQUIRES: done dropped\n:END:\n\
+         * note\n:PROPERTIES:\n:ID: note\n:END:\n\
+         * TODO noted\n:PROPERTIES:\n:ID: noted\n:REQUIRES: note\n:END:\n\
+         * TODO lost\n:PROPERTIES:\n:ID: lost\n:REQUIRES: nowhere\n:END:\n",
         &EntityUri::no_parent(),
         Path::new("/vault"),
     )
@@ -3058,5 +3112,81 @@ async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
         let result = service.rank_tasks().await.unwrap();
         let ranked: BTreeSet<&str> = result.ranked.iter().map(|t| &*t.block_id).collect();
         assert_eq!(&ranked, demanded, "{step}");
+
+        let mut waiting: Vec<(&str, &str, &WaitReason)> = result
+            .waiting
+            .iter()
+            .flat_map(|task| {
+                let targets = task.open_targets.iter();
+                targets.map(|target| (&*task.block_id, &*target.block_id, &target.reason))
+            })
+            .collect();
+        waiting.sort_by_key(|(task, ..)| *task);
+        let mut demanded_waiting = vec![
+            ("block:lost", "block:nowhere", &WaitReason::TargetMissing),
+            ("block:noted", "block:note", &WaitReason::TargetWithoutState),
+        ];
+        if !demanded.contains("block:waits") {
+            demanded_waiting.push(("block:waits", "block:open", &WaitReason::OpenTask));
+        }
+        assert_eq!(waiting, demanded_waiting, "{step}");
     }
+}
+
+/// The now-query and the ranking share one rule for "done". An example per
+/// stored state, because the states are a closed list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_now_query_and_the_ranking_free_the_same_tasks() {
+    use holon::api::holon_service::HolonService;
+    use holon::di::test_helpers::create_test_engine;
+    use holon::storage::BLOCK_WRITE_TABLE;
+    use holon_api::requires_sql::REQUIRES_DONE_JOINS_SQL;
+    use holon_api::requires_sql::requires_done_having_sql;
+
+    let engine = create_test_engine().await.unwrap();
+    let db = engine.db_handle().clone();
+    let insert = async |id: String, (keyword, category): StoredState| {
+        let mut properties = format!("{{\"task_state\":\"{keyword}\"");
+        if let Some(category) = category {
+            properties.push_str(&format!(",\"task_state_category\":\"{category}\""));
+        }
+        let insert = format!(
+            "INSERT INTO {BLOCK_WRITE_TABLE} (id, parent_id, content, content_type, properties) \
+             VALUES ('{id}', 'sentinel:no_parent', '{id}', 'text', '{properties}}}')"
+        );
+        db.execute(&insert, vec![]).await.unwrap();
+    };
+    let mut freed = BTreeSet::new();
+    for (i, state) in TASK_STATES.into_iter().enumerate() {
+        let waits = format!("block:waits-{i}");
+        insert(format!("block:target-{i}"), state).await;
+        insert(waits.clone(), TODO).await;
+        let requires = format!(
+            "INSERT INTO block_requires (block_id, required_id) VALUES ('{waits}', \
+             'block:target-{i}')"
+        );
+        db.execute(&requires, vec![]).await.unwrap();
+        if in_state(state, own_task("target", &[])).is_completed() {
+            freed.insert(waits);
+        }
+    }
+
+    let now_query = format!(
+        "SELECT b.id FROM block b {REQUIRES_DONE_JOINS_SQL} WHERE b.id LIKE 'block:waits-%' {}",
+        requires_done_having_sql()
+    );
+    let rows = engine
+        .execute_query(now_query, Default::default(), None)
+        .await;
+    let now: BTreeSet<String> = rows
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_string().unwrap().to_string())
+        .collect();
+    assert_eq!(now, freed, "now-query");
+
+    let ranking = HolonService::new(engine).rank_tasks().await.unwrap();
+    let ranked = ranking.ranked.into_iter().map(|task| task.block_id);
+    let ranked: BTreeSet<String> = ranked.filter(|id| id.contains("waits")).collect();
+    assert_eq!(ranked, freed, "ranking");
 }
