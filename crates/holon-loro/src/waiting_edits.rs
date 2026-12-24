@@ -8,10 +8,15 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use holon_conditions::Condition;
+use holon_conditions::ConditionBus;
+use holon_conditions::ConditionKey;
+use holon_conditions::ConditionKind;
 use loro::LoroDoc;
 use loro::VersionRange;
 use loro::VersionVector;
 use parking_lot::Mutex;
+use tracing::warn;
 
 use crate::doc_lock;
 
@@ -28,15 +33,31 @@ struct Part {
     kept: Option<usize>,
 }
 
+/// Where the user is told that edits wait.
+struct Notice {
+    bus: Arc<ConditionBus>,
+    subject: String,
+}
+
 /// The edits one document received and cannot show.
 #[derive(Default)]
 pub(crate) struct WaitingEdits {
     parts: Vec<Part>,
+    notice: Option<Notice>,
 }
 
 impl WaitingEdits {
+    /// Drops what `version` shows, and the notice with the last of it.
     fn drop_visible(&mut self, version: &VersionVector) {
         self.parts.retain(|part| !visible(&part.range, version));
+        if self.parts.is_empty()
+            && let Some(notice) = &self.notice
+        {
+            notice.bus.clear(&ConditionKey {
+                subject: notice.subject.clone(),
+                kind: ConditionKind::PEER_EDITS_WAITING,
+            });
+        }
     }
 
     fn keeps(&self, range: &VersionRange) -> bool {
@@ -119,7 +140,45 @@ pub(crate) fn state_of(doc: &LoroDoc, slot: &WaitingSlot, range: &VersionRange) 
     }
 }
 
-pub(crate) fn any_waits(doc: &LoroDoc, slot: &WaitingSlot) -> bool {
+/// Name the place where the user is told of the edits that wait in `doc`, whose
+/// guard the caller holds. A notice left there by an earlier doc ends.
+pub(crate) fn tell_on(doc: &LoroDoc, bus: Arc<ConditionBus>, subject: &str) {
+    let slot = doc_lock::waiting_edits_of(doc);
+    let mut waiting = slot.lock();
+    waiting.notice = Some(Notice {
+        bus,
+        subject: subject.to_string(),
+    });
+    waiting.drop_visible(&doc.oplog_vv());
+}
+
+/// Tell the user that edits `left` of `peer` wait in `doc`, whose write guard
+/// the caller holds since their import.
+pub(crate) fn tell(doc: &LoroDoc, peer: &str, left: &WaitingRange) {
+    let slot = doc_lock::waiting_edits_of(doc);
+    let waiting = slot.lock();
+    let Some(Notice { bus, subject }) = &waiting.notice else {
+        warn!("[sync] edits of peer {peer} wait for missing history, and no bus tells the user");
+        return;
+    };
+    // A peer that repeats its round does not raise the same notice again.
+    let stands = bus.current().iter().any(|c| {
+        c.subject == *subject
+            && matches!(&c.reason, ConditionKind::PeerEditsWaiting { peer: p, over_limit: o }
+                if p == peer && *o == left.over_limit)
+    });
+    if !stands {
+        bus.emit(Condition {
+            subject: subject.clone(),
+            reason: ConditionKind::PeerEditsWaiting {
+                peer: peer.to_string(),
+                over_limit: left.over_limit,
+            },
+        });
+    }
+}
+
+fn any_waits(doc: &LoroDoc, slot: &WaitingSlot) -> bool {
     let mut waiting = slot.lock();
     waiting.drop_visible(&doc.oplog_vv());
     !waiting.parts.is_empty()

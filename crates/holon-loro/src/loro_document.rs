@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+use holon_conditions::ConditionBus;
 use loro::LoroDoc;
 use loro::PeerID;
 use tracing::debug;
@@ -82,6 +83,17 @@ impl<'a> WriteTxn<'a> {
     pub fn import(&self, update: &[u8]) -> Result<ImportOutcome> {
         let outcome = waiting_edits::import(self.doc, &self.origin.as_origin(), update)?;
         self.doc.set_next_commit_origin(&self.origin.as_origin());
+        Ok(outcome)
+    }
+
+    /// [`Self::import`] an update that `peer` sent, and tell the user when
+    /// edits of it wait. Told here because the end of a sync round can be
+    /// skipped: the connection breaks, or a time limit drops the round.
+    pub fn import_from(&self, peer: &str, update: &[u8]) -> Result<ImportOutcome> {
+        let outcome = self.import(update)?;
+        if let Some(left) = &outcome.waiting {
+            waiting_edits::tell(self.doc, peer, left);
+        }
         Ok(outcome)
     }
 }
@@ -232,11 +244,12 @@ impl LoroDocument {
         })
     }
 
-    /// Whether this doc received edits that cannot be seen yet.
-    pub fn edits_wait(&self) -> Result<bool> {
+    /// From now on, tell the user on `bus` when edits a peer sent wait in this
+    /// doc, under `subject`, and take it back once they can be seen.
+    pub fn tell_waiting_edits(&self, bus: &Arc<ConditionBus>, subject: &str) -> Result<()> {
         self.lock.read(&self.doc_id, || {
-            let slot = crate::doc_lock::waiting_edits_of(&self.doc);
-            Ok(waiting_edits::any_waits(&self.doc, &slot))
+            waiting_edits::tell_on(&self.doc, bus.clone(), subject);
+            Ok(())
         })
     }
 

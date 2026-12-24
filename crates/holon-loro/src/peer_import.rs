@@ -194,7 +194,9 @@ pub fn import_peer_delta(
             .into());
     }
     LoroDocument::from_existing(doc.clone(), admitted.container.clone())
-        .apply_update_with_origin(WriteOrigin::SyncImport, delta)
+        .with_write(WriteOrigin::SyncImport, |txn| {
+            txn.import_from(&format!("{:?}", admitted.peer), delta)
+        })
         .map_err(|e| {
             PeerUpdateRefused {
                 peer: admitted.peer,

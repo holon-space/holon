@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -29,7 +30,6 @@ use holon_loro::iroh_advertiser::Endpoint;
 use holon_loro::iroh_advertiser::EndpointAddr;
 use holon_loro::iroh_advertiser::IrohAdvertiser;
 use holon_loro::iroh_advertiser::SharedRoster;
-use holon_loro::iroh_sync_adapter::clear_waiting_notice;
 use holon_loro::iroh_sync_adapter::create_endpoint;
 use holon_loro::iroh_sync_adapter::disclose_sync_refusal;
 use holon_loro::iroh_sync_adapter::make_alpn;
@@ -62,6 +62,21 @@ const HELLO_MAGIC: &[u8] = b"holon-sync/2\n";
 struct Round {
     peer_dials: bool,
     sent: Range<usize>,
+    end: End,
+}
+
+/// How the peer ends a round after the device imported its edits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Clean,
+    /// It closes the connection without the end of its stream, as a clean end
+    /// looks when the close overtakes it.
+    Cut,
+    /// A second connection brings all its edits before this one ends.
+    AfterAll,
+    /// It holds the connection open for ever; a device that dialed gives up,
+    /// as at its connect timeout.
+    Stall,
 }
 
 async fn write_frame(stream: &mut iroh::endpoint::SendStream, body: &[u8]) -> Result<()> {
@@ -83,6 +98,7 @@ struct HandPeer {
     endpoint: Endpoint,
     doc: LoroDoc,
     cap: CapabilitySecret,
+    stalled: Mutex<Vec<iroh::endpoint::Connection>>,
 }
 
 impl HandPeer {
@@ -97,6 +113,7 @@ impl HandPeer {
             endpoint: create_endpoint(vec![make_alpn(ALPN_PREFIX, ROOT_CONTAINER_ID)]).await?,
             doc,
             cap,
+            stalled: Mutex::default(),
         })
     }
 
@@ -132,10 +149,10 @@ impl HandPeer {
             )]))?)
     }
 
-    async fn dial(&self, addr: EndpointAddr, sent: &Range<usize>) -> Result<Vec<u8>> {
+    async fn dial(&self, addr: EndpointAddr, sent: &Range<usize>, end: End) -> Result<Vec<u8>> {
         let conn = self
             .endpoint
-            .connect(addr, &make_alpn(ALPN_PREFIX, ROOT_CONTAINER_ID))
+            .connect(addr.clone(), &make_alpn(ALPN_PREFIX, ROOT_CONTAINER_ID))
             .await?;
         initiator_enroll(&conn, &self.cap, ROOT_CONTAINER_ID).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -143,13 +160,27 @@ impl HandPeer {
         let theirs = read_frame(&mut recv).await?;
         read_frame(&mut recv).await?;
         write_frame(&mut send, &self.delta(sent)?).await?;
-        send.finish()?;
+        if end != End::Cut {
+            send.finish()?;
+        }
         recv.read_to_end(0).await.context("the acceptor's end")?;
+        if end == End::AfterAll {
+            self.send_all(addr).await?;
+        }
+        if end == End::Stall {
+            self.stalled.lock().unwrap().push(conn);
+            return Ok(theirs);
+        }
         conn.close(0u32.into(), b"sync complete");
         Ok(theirs)
     }
 
-    async fn accept(&self, sent: &Range<usize>) -> Result<Vec<u8>> {
+    async fn send_all(&self, addr: EndpointAddr) -> Result<()> {
+        Box::pin(self.dial(addr, &(0..PEER_EDITS), End::Clean)).await?;
+        Ok(())
+    }
+
+    async fn accept(&self, device: EndpointAddr, sent: &Range<usize>, end: End) -> Result<Vec<u8>> {
         let conn = self
             .endpoint
             .accept()
@@ -163,6 +194,17 @@ impl HandPeer {
         write_frame(&mut send, &self.delta(sent)?).await?;
         write_frame(&mut send, &Self::hello(sent)?).await?;
         let theirs = read_frame(&mut recv).await?;
+        if end == End::Cut {
+            conn.close(0u32.into(), b"cut");
+            return Ok(theirs);
+        }
+        if end == End::Stall {
+            self.stalled.lock().unwrap().push(conn);
+            return Ok(theirs);
+        }
+        if end == End::AfterAll {
+            self.send_all(device).await?;
+        }
         send.finish()?;
         recv.read_to_end(0).await.context("the dialer's end")?;
         conn.closed().await;
@@ -222,9 +264,10 @@ impl Device {
 
     /// Dial the peer and tell the user what came of it, as the production
     /// dialers do.
-    async fn dial(&self, peer: &HandPeer) -> Result<()> {
+    async fn dial(&self, peer: &HandPeer, end: End) -> Result<()> {
         let doc = self.doc.doc();
         let versions = self.store.peer_versions()?;
+        self.doc.tell_waiting_edits(&self.bus, ROOT_CONTAINER_ID)?;
         let dialed = sync_doc_initiate_enrolled(
             &self.dialer,
             &doc,
@@ -236,14 +279,11 @@ impl Device {
             Some(&versions),
         )
         .await;
-        match dialed {
-            Ok(_) => clear_waiting_notice(&self.bus, ROOT_CONTAINER_ID, &doc)?,
-            Err(e) => {
-                anyhow::ensure!(
-                    disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e),
-                    "the dial failed: {e:#}"
-                );
-            }
+        if let Err(e) = dialed {
+            anyhow::ensure!(
+                disclose_sync_refusal(&self.bus, ROOT_CONTAINER_ID, &e) || end == End::Cut,
+                "the dial failed: {e:#}"
+            );
         }
         Ok(())
     }
@@ -278,25 +318,6 @@ impl Device {
             })
             .collect()
     }
-
-    /// The notices once they equal `expected`, or the ones that stand when the
-    /// budget ends. The acceptor tells the user after the peer closed.
-    async fn settled_notices(
-        &self,
-        expected: &[(String, String, bool)],
-    ) -> Vec<(String, String, bool)> {
-        let wait = async {
-            loop {
-                let mut subscription = self.bus.subscribe();
-                if self.notices() == expected {
-                    return;
-                }
-                let _ = subscription.changes.recv().await;
-            }
-        };
-        let _ = tokio::time::timeout(BUDGET, wait).await;
-        self.notices()
-    }
 }
 
 #[derive(Default)]
@@ -319,16 +340,37 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
     let mut arrived = BTreeSet::new();
     let mut waited = false;
     let mut recorded: Option<usize> = None;
+    let first_missing = |arrived: &BTreeSet<usize>| {
+        (0..PEER_EDITS)
+            .find(|n| !arrived.contains(n))
+            .unwrap_or(PEER_EDITS)
+    };
+    let any_waits = |arrived: &BTreeSet<usize>| {
+        arrived
+            .last()
+            .is_some_and(|last| *last >= first_missing(arrived))
+    };
     let last = Round {
         peer_dials: true,
         sent: 0..PEER_EDITS,
+        end: End::Clean,
     };
     for (n, round) in rounds.iter().chain([&last]).enumerate() {
         let theirs = tokio::time::timeout(BUDGET, async {
             if round.peer_dials {
-                peer.dial(device.addr.clone(), &round.sent).await
+                peer.dial(device.addr.clone(), &round.sent, round.end).await
+            } else if round.end == End::Stall {
+                tokio::select! {
+                    dialed = device.dial(&peer, round.end) => {
+                        anyhow::bail!("the dial ended while the peer stalls: {dialed:?}")
+                    }
+                    theirs = peer.accept(device.addr.clone(), &round.sent, round.end) => theirs,
+                }
             } else {
-                let (dialed, theirs) = tokio::join!(device.dial(&peer), peer.accept(&round.sent));
+                let (dialed, theirs) = tokio::join!(
+                    device.dial(&peer, round.end),
+                    peer.accept(device.addr.clone(), &round.sent, round.end)
+                );
                 dialed?;
                 theirs
             }
@@ -338,17 +380,20 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
         .map_err(broken)?;
 
         arrived.extend(round.sent.clone());
-        let prefix = (0..PEER_EDITS)
-            .find(|n| !arrived.contains(n))
-            .unwrap_or(PEER_EDITS);
+        // Counted at the import: the history can come before the round ends.
+        if any_waits(&arrived) && !waited {
+            expected_raises += 1;
+        }
+        if round.end == End::AfterAll {
+            arrived.extend(0..PEER_EDITS);
+            recorded = Some(PEER_EDITS);
+        }
+        let prefix = first_missing(&arrived);
         let round_waits = round.sent.end > prefix;
         if !round_waits {
             recorded = Some(recorded.map_or(round.sent.end, |old| old.max(round.sent.end)));
         }
-        let waits = arrived.last().is_some_and(|last| *last >= prefix);
-        if waits && !waited {
-            expected_raises += 1;
-        }
+        let waits = any_waits(&arrived);
         if round_waits {
             let side = if round.peer_dials {
                 &witness.waits_as_acceptor
@@ -372,12 +417,8 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
             .then(|| (ROOT_CONTAINER_ID.to_string(), peer.fingerprint(), false))
             .into_iter()
             .collect();
-        prop_assert_eq!(
-            device.settled_notices(&expected).await,
-            expected,
-            "the notices after round {}",
-            n
-        );
+        // Read at once: the import tells, not the end of the round.
+        prop_assert_eq!(device.notices(), expected, "the notices after round {}", n);
         let version = recorded.map(|end| {
             let mut vv = VersionVector::new();
             vv.insert(PEER, end as i32);
@@ -420,8 +461,14 @@ async fn check(rounds: &[Round], witness: &Witness) -> Result<(), TestCaseError>
 }
 
 fn fixed_cases() -> Vec<Vec<Round>> {
-    let round = |peer_dials, sent| Round { peer_dials, sent };
+    let ends = |peer_dials, sent, end| Round {
+        peer_dials,
+        sent,
+        end,
+    };
+    let round = |peer_dials, sent| ends(peer_dials, sent, End::Clean);
     vec![
+        vec![round(true, 1..2)],
         vec![round(true, 2..4)],
         vec![round(false, 2..4)],
         // The peer repeats its fault, from either side.
@@ -430,15 +477,43 @@ fn fixed_cases() -> Vec<Vec<Round>> {
         vec![round(true, 2..4), round(false, 0..1), round(false, 1..2)],
         // An honest round before the fault: its version stays recorded.
         vec![round(false, 0..1), round(false, 2..4)],
+        // The connection breaks after the import of edits that wait.
+        vec![ends(true, 2..4, End::Cut)],
+        vec![ends(false, 2..4, End::Cut)],
+        // It breaks after the import of the missing history.
+        vec![round(true, 2..4), ends(true, 0..2, End::Cut)],
+        vec![round(true, 2..4), ends(false, 0..2, End::Cut)],
+        // The history arrives while the round whose edits wait still ends.
+        vec![ends(false, 2..4, End::AfterAll)],
+        vec![ends(true, 2..4, End::AfterAll)],
+        // The time limit of the device ends the round after the import.
+        vec![ends(false, 2..4, End::Stall)],
+        vec![ends(true, 2..4, End::Stall)],
+        vec![round(true, 2..4), ends(false, 0..2, End::Stall)],
+        vec![round(true, 2..4), ends(true, 0..2, End::Stall)],
     ]
 }
 
 fn rounds() -> impl Strategy<Value = Vec<Round>> {
-    let round = (any::<bool>(), 0..PEER_EDITS)
-        .prop_flat_map(|(peer_dials, from)| (Just(peer_dials), Just(from), from + 1..=PEER_EDITS))
-        .prop_map(|(peer_dials, from, to)| Round {
+    let end = prop_oneof![
+        3 => Just(End::Clean),
+        1 => Just(End::Cut),
+        1 => Just(End::AfterAll),
+        1 => Just(End::Stall),
+    ];
+    let round = (any::<bool>(), 0..PEER_EDITS, end)
+        .prop_flat_map(|(peer_dials, from, end)| {
+            (
+                Just(peer_dials),
+                Just(from),
+                from + 1..=PEER_EDITS,
+                Just(end),
+            )
+        })
+        .prop_map(|(peer_dials, from, to, end)| Round {
             peer_dials,
             sent: from..to,
+            end,
         });
     prop::collection::vec(round, 1..5)
 }

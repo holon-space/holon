@@ -46,7 +46,6 @@ mod adapter {
     use holon_api::sharing::Capabilities;
     use holon_conditions::condition_bus::Condition;
     use holon_conditions::condition_bus::ConditionBus;
-    use holon_conditions::condition_bus::ConditionKey;
     use holon_conditions::condition_bus::ConditionKind;
     use iroh::Endpoint;
     use iroh::EndpointAddr;
@@ -59,7 +58,6 @@ mod adapter {
     use tracing::info;
     use tracing::warn;
 
-    use crate::loro_document::LoroDocument;
     use crate::peer_import::AdmittedPeer;
     use crate::peer_import::PeerEditsWait;
     use crate::peer_import::PeerReadAccess;
@@ -114,8 +112,8 @@ mod adapter {
     }
 
     /// Raise on `bus` the condition a failed sync stands for, when it is a
-    /// refused peer update, a protocol mismatch or a round whose edits wait for
-    /// missing history. Returns whether it was one.
+    /// refused peer update or a protocol mismatch. Returns whether the user is
+    /// told; edits that wait are told at their import.
     pub fn disclose_sync_refusal(bus: &ConditionBus, subject: &str, err: &anyhow::Error) -> bool {
         let reason = if let Some(refused) = err.downcast_ref::<PeerUpdateRefused>() {
             ConditionKind::PeerUpdateRefused {
@@ -126,45 +124,15 @@ mod adapter {
             ConditionKind::SyncProtocolMismatch {
                 peer: format!("{:?}", mismatch.peer),
             }
-        } else if let Some(left) = err.downcast_ref::<PeerEditsWait>() {
-            ConditionKind::PeerEditsWaiting {
-                peer: format!("{:?}", left.peer),
-                over_limit: left.over_limit,
-            }
         } else {
-            return false;
+            return err.is::<PeerEditsWait>();
         };
         warn!("[sync] {subject}: {err:#}");
-        // A peer that repeats its round does not raise the same notice again.
-        let stands = matches!(&reason, ConditionKind::PeerEditsWaiting { peer, over_limit }
-        if bus.current().iter().any(|c| {
-            c.subject == subject
-                && matches!(&c.reason, ConditionKind::PeerEditsWaiting { peer: p, over_limit: o }
-                    if p == peer && o == over_limit)
-        }));
-        if !stands {
-            bus.emit(Condition {
-                subject: subject.to_string(),
-                reason,
-            });
-        }
+        bus.emit(Condition {
+            subject: subject.to_string(),
+            reason,
+        });
         true
-    }
-
-    /// End the notice that edits of `subject` wait, once none does. For the
-    /// success of a sync round.
-    pub fn clear_waiting_notice(
-        bus: &ConditionBus,
-        subject: &str,
-        doc: &Arc<LoroDoc>,
-    ) -> Result<()> {
-        if !LoroDocument::from_existing(doc.clone(), subject).edits_wait()? {
-            bus.clear(&ConditionKey {
-                subject: subject.to_string(),
-                kind: ConditionKind::PEER_EDITS_WAITING,
-            });
-        }
-        Ok(())
     }
 
     /// A version recorded while edits of its round wait would count as history
@@ -1311,7 +1279,6 @@ pub use adapter::SyncBackend;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SyncProtocolMismatch;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub use adapter::clear_waiting_notice;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::connection_remote_addr;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
