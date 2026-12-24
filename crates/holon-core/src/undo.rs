@@ -473,30 +473,6 @@ fn restored_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Make `inverses` take back the typed step of `next` too. When `next` was
-/// typed in the text the newest inverse is measured against, that inverse now
-/// starts from the text after `next`; when the editor took over other letters
-/// in between, `next` stays a step of its own, replayed first. An inverse
-/// without that text restores a whole value and covers the run as it is.
-fn join_typed_inverse(inverses: &mut Vec<Operation>, next: &Operation) {
-    let Some(after_next) = next.params.get(BEFORE_TEXT_PARAM) else {
-        return;
-    };
-    let newest = &mut inverses[0];
-    let typed_in = next
-        .params
-        .get("value")
-        .and_then(restored_text)
-        .map(Value::String);
-    if newest.params.get(BEFORE_TEXT_PARAM) == typed_in.as_ref() {
-        newest
-            .params
-            .insert(BEFORE_TEXT_PARAM.to_string(), after_next.clone());
-    } else {
-        inverses.insert(0, next.clone());
-    }
-}
-
 /// The mode of an open coalescing group.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum GroupMode {
@@ -652,8 +628,14 @@ impl UndoStack {
         if let Some((entity_id, field, old_text, new_text)) = entry.coalescible_edit() {
             let key = (entity_id, field);
             let delta = classify_delta(&old_text, &new_text);
+            // Another writer's text between two keys closes the group: the
+            // group's inverse would replace that text too.
+            let continues = self
+                .undo
+                .last()
+                .is_some_and(|top| top.precondition == entry.redo_precondition);
             if let Some(open) = &self.open {
-                if open.key == key {
+                if open.key == key && continues {
                     match (open.mode, delta) {
                         (GroupMode::Typing, EditDelta::InsertAlnum) => {
                             return self.coalesce(entry, false);
@@ -738,9 +720,8 @@ impl UndoStack {
     }
 
     /// Fold `entry` into the open (top) group: extend ops, advance the forward
-    /// precondition; keep the original inverse + redo precondition. An inverse
-    /// of typed text is measured against the text it takes back, so it advances
-    /// too: see [`join_typed_inverse`]. `close` marks the group closed
+    /// precondition; keep the original redo precondition, and the original
+    /// inverse when it restores a whole value. `close` marks the group closed
     /// afterwards (non-alnum boundary).
     fn coalesce(&mut self, entry: UndoEntry, close: bool) {
         let top = self
@@ -751,7 +732,11 @@ impl UndoStack {
             .ops_mut()
             .expect("only a coalescible edit opens a group, and a marker is never one");
         top_ops.extend(entry.ops().iter().cloned());
-        join_typed_inverse(top_inverses, &entry.inverse_ops()[0]);
+        // An inverse of typed text takes back the letters of its own key only.
+        let inverse = &entry.inverse_ops()[0];
+        if inverse.params.contains_key(BEFORE_TEXT_PARAM) {
+            top_inverses.insert(0, inverse.clone());
+        }
         top.precondition = entry.precondition;
         if close {
             self.open = None;
