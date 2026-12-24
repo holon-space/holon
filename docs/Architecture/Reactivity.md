@@ -41,8 +41,8 @@ Three refinements that make this precise:
    from the dispatch until the apply. `UiWatermark::owed()` names every such
    entry by key.
 2. **Applies to every derived holder, not just SQL matviews.** Turso matviews,
-   `LiveData` mirrors, stream combinators, per-doc render caches
-   (`render_with_cache`'s `doc_blocks`), UI row snapshots
+   `LiveData` mirrors, stream combinators, the per-document
+   membership of `FileSyncController`, UI row snapshots
    (`ReactiveRenderedRows`) — anything that caches a function of upstream
    state owes the same equation.
 3. **A violation is an architecture bug, not a call-site bug.** When a holder
@@ -70,7 +70,10 @@ The abstraction is `LiveData::group_by`
 emitting `GroupedDiff::Remove { group: old }` **strictly before**
 `Upsert { group: new }` on a key change, and routing feed-level `Remove`s via
 the accumulator (the value is gone; retained state is the only truth).
-Consumed by the org-sync doc router (`crates/holon-orgmode/src/di.rs`).
+The org write-back (`crates/holon-orgmode/src/di.rs`) consumes its successor
+`LiveData::home_by` (`crates/holon-api/src/live_data/home_by.rs`), which keeps
+the owning document **and** the previous sibling of each block in its
+accumulator.
 
 ### 2. Retraction before assertion
 
@@ -85,14 +88,10 @@ A resync/reseed that is logically "replace everything" must be **delivered**
 atomically: a new-generation snapshot swap, never a same-generation
 delete-all followed by re-inserts. An observer between the delete and the
 re-insert sees an empty projection that recomputation would not produce — a
-contract violation even though the end state converges. (Known violation as
-of 2026-07-24: the block-projection reseed emits a phantom all-delete at the
-same UI generation, blanking the Main panel >3s; fix lane running. The
-creation-slot panic is that violation's loud witness — do not silence the
-witness, fix the delivery.)
+contract violation even though the end state converges.
 
-The mechanism on the UI read model is
-`LiveData::replace_all` (`crates/holon-api/src/live_data.rs`), which goes
+The mechanism on the block read model (`BlockReadModel`) is
+`AuthoredLiveData::replace_all` (`crates/holon-api/src/live_data.rs`), which goes
 through `MutableBTreeMap::replace_cloned` and so emits ONE `MapDiff::Replace`.
 The Loro projection's reseed calls it immediately before it swaps its own diff
 base (`crates/holon-loro/src/loro_sync_controller.rs`, the `may_seed_live`
@@ -104,8 +103,10 @@ producer that re-derives its whole set must use `replace_all`.
 D172.a. In CRDT mode Loro is the authority and SQL is a derived index, so the
 UI's read model is published when the Loro commit is projected — **before**
 the SQL sink write — and the projection's `live` map stays a private diff base
-that advances only after that write commits. Three rules make this a second
-*consumer* of one diff rather than a second *source of truth*:
+that advances only after that write commits. Today the projection publishes
+this model (`BlockReadModel`), but no frontend reads it: UI rows still come
+from the CDC of the SQL queries. Three rules make this a second *consumer* of
+one diff rather than a second *source of truth*:
 
 - **Deduplicate at the source.** Publish the projection's `staging` (already
   stripped of no-ops by `blocks_differ`), never the raw `changed` set.
@@ -146,9 +147,10 @@ invariant, rather than reporting agreement against an empty comparison.
 A combinator's `Err` item ends the stream permanently — correct for corrupt
 internal state (continuing would fold on garbage), far too fatal for
 transient upstream faults. The pattern: **encode recoverable fallbacks in the
-key/value domain** (`DocGroup::{Resolved, Unresolved}` — `Unresolved` routes
-to a disclosed full re-render) and `tracing::error!` loudly, reserving
-stream-`Err` for genuinely unrecoverable states. Never a silent skip: that is
+key/value domain** and `tracing::error!` loudly, reserving
+stream-`Err` for genuinely unrecoverable states. `home_by` ends its stream on
+an authority error; the org write-back runs it under `spawn_supervised`, which
+starts a fresh subscription and discloses when it gives up. Never a silent skip: that is
 the swallowed-error anti-pattern with extra steps.
 
 ### 5. Enforcement is differential, not anecdotal
@@ -158,12 +160,12 @@ Two mechanical patterns keep the contract honest:
 - **Differential invariants**: derived holder vs direct recomputation,
   sorted-multiset diff, bounded-wait — `inv-matview-consistent-with-recompute`
   (every matview vs its defining SELECT), `inv-org-render-fixed-point`
-  (rendered file vs re-render from SQL). Each has a fault-injection seam
+  (rendered file vs re-render from SQL). The first has a fault-injection seam
   (`HOLON_PBT_MATVIEW_STALE`) proving the red end-to-end.
 - **Per-event fold-equality PBTs** for combinators: after every input diff,
   the fold of emitted output diffs must equal the naive recomputation over
-  the reference model (`prop_convergence` in `group_by.rs`), with a
-  **stateless strawman red** proving the property catches the real defect
+  the reference model (`prop_convergence` in the tests of `group_by` and `home_by`), with a
+  **strawman red** (`home_diffs_strawman`) proving the property catches the real defect
   class before the implementation exists.
 
 When an oracle cannot go red deterministically (a race needs an injection
