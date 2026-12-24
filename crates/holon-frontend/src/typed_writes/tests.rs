@@ -34,6 +34,11 @@ enum Event {
     Refuse {
         block: usize,
     },
+    /// The store fails, and nobody knows if it wrote.
+    Fail {
+        block: usize,
+        wrote: bool,
+    },
     Overdue {
         block: usize,
     },
@@ -60,6 +65,7 @@ fn event() -> impl Strategy<Value = Event> {
         2 => prop::option::weighted(0.7, block()).prop_map(|block| Event::Op { block }),
         5 => block().prop_map(|block| Event::Accept { block }),
         3 => block().prop_map(|block| Event::Refuse { block }),
+        1 => (block(), any::<bool>()).prop_map(|(block, wrote)| Event::Fail { block, wrote }),
         1 => block().prop_map(|block| Event::Overdue { block }),
         1 => block().prop_map(|block| Event::Leave { block }),
         1 => (block(), 0..6usize).prop_map(|(block, at)| Event::Remote { block, at }),
@@ -203,7 +209,7 @@ impl World {
                         self.keys[key].2.push(ok);
                     }
                 }
-                Step::GiveUp(text) => self.given_up.push(text),
+                Step::GiveUp(text) | Step::Doubt(text) => self.given_up.push(text),
             }
         }
         Ok(())
@@ -299,6 +305,22 @@ impl World {
             }
             Event::Accept { block } => self.answer(block, true),
             Event::Refuse { block } => self.answer(block, false),
+            Event::Fail { block, wrote } => {
+                let Some(write) = self.on_the_way.remove(&block) else {
+                    return Ok(());
+                };
+                self.shown.remove(&block);
+                if wrote {
+                    self.stored[block] = splice(&self.stored[block], &write.before, &write.value);
+                }
+                let told = self.given_up.len();
+                let steps = self.writes.uncertain(BLOCKS[block]);
+                self.perform(steps, Some(false))?;
+                if self.given_up.len() == told {
+                    return Err(format!("nobody is told about {:?}", write.value));
+                }
+                Ok(())
+            }
             Event::Overdue { block } => {
                 let first = self.on_the_way.contains_key(&block) && self.shown.insert(block);
                 let shown = self.writes.overdue(BLOCKS[block]).is_some();
@@ -309,7 +331,7 @@ impl World {
             }
             Event::Leave { block } => {
                 self.presses += 1;
-                let steps = self.writes.leave(BLOCKS[block]);
+                let steps = self.writes.leave(Some(BLOCKS[1 - block]));
                 self.perform(steps, None)
             }
             Event::Remote { block, at } => {
@@ -452,6 +474,32 @@ fn fixed_cases() -> Vec<(&'static str, Vec<Event>, usize)> {
         (
             "a store text replaces letters on the way",
             vec![key, Adopt { block: 0 }, key, no],
+            0,
+        ),
+        (
+            "the store fails after it wrote",
+            vec![
+                key,
+                op,
+                key,
+                Fail {
+                    block: 0,
+                    wrote: true,
+                },
+            ],
+            0,
+        ),
+        (
+            "the store fails before it wrote",
+            vec![
+                key,
+                op,
+                key,
+                Fail {
+                    block: 0,
+                    wrote: false,
+                },
+            ],
             0,
         ),
         (

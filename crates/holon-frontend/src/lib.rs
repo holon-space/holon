@@ -1060,10 +1060,11 @@ impl<T> FrontendSession<T> {
         }
     }
 
-    /// The person left `block`: text that the store refused is sent again.
-    pub(crate) fn leave_block(&self, block: &EntityUri) -> BoxFuture<'static, ()> {
+    /// The person left every block but `focused`: text that the store refused
+    /// is sent again.
+    pub(crate) fn leave_blocks(&self, focused: Option<&EntityUri>) -> BoxFuture<'static, ()> {
         match &self.writes {
-            Some(writes) => writes.leave(block.as_str()),
+            Some(writes) => writes.leave(focused.map(|block| block.as_str())),
             None => Box::pin(std::future::ready(())),
         }
     }
@@ -1106,18 +1107,14 @@ impl<T> FrontendSession<T> {
     /// skipped.
     pub async fn undo(&self) -> Result<holon_api::UndoOutcome> {
         self.write_queue()?
-            .op(typed_writes::Touches::All, |engine| {
-                Box::pin(async move { engine.undo().await })
-            })
+            .step_through_history(|engine| Box::pin(async move { engine.undo().await }))
             .await
     }
 
     /// Redo the last undone operation. See [`holon_api::UndoOutcome`].
     pub async fn redo(&self) -> Result<holon_api::UndoOutcome> {
         self.write_queue()?
-            .op(typed_writes::Touches::All, |engine| {
-                Box::pin(async move { engine.redo().await })
-            })
+            .step_through_history(|engine| Box::pin(async move { engine.redo().await }))
             .await
     }
 
