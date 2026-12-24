@@ -11,6 +11,7 @@
 //! sibling orders the store had
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -3059,7 +3060,8 @@ impl Vault {
                 let saved = self.saves.seq.load(Ordering::SeqCst);
                 let done = self.idle.processed_change_seq() >= saved
                     && self.idle.writeback_feed().applied() >= sent
-                    && self.idle.writeback_unsettled().is_empty();
+                    && self.idle.writeback_unsettled().is_empty()
+                    && self.set_aside_unsaid().is_none();
                 quiet = if done { quiet + 1 } else { 0 };
                 self.tick().await;
             }
@@ -3071,12 +3073,21 @@ impl Vault {
             self.store.fail_on_faults();
             let errors = self.errors.0.lock().unwrap().clone();
             panic!(
-                "the write-back does not settle: sent {:?}, applied {}, {:?}, {errors:#?}",
+                "the write-back does not settle: sent {:?}, applied {}, {:?}, {:?}, {errors:#?}",
                 self.store.sent,
                 self.idle.writeback_feed().applied(),
                 self.idle.writeback_unsettled(),
+                self.set_aside_unsaid(),
             );
         }
+    }
+
+    /// The pages that are set aside, when fewer standing notices than pages
+    /// say so.
+    fn set_aside_unsaid(&self) -> Option<String> {
+        let pages = self.idle.writeback_set_aside();
+        let said = self.conditions.set_aside_files();
+        (said.len() < pages.len()).then(|| format!("{pages:?} set aside, notices for {said:?}"))
     }
 
     /// One wait step of the test: fails at once on a rig fault.
@@ -5456,6 +5467,29 @@ struct Overrule {
 }
 
 impl Conditions {
+    /// The files whose standing notice says that their page is set aside.
+    fn set_aside_files(&self) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        for heard in self.heard.lock().unwrap().iter() {
+            for file in &heard.files {
+                match heard.notice {
+                    "writeback_stalled"
+                        if heard
+                            .detail
+                            .starts_with(holon_filesystem::writeback_net::SET_ASIDE_NOTICE) =>
+                    {
+                        files.insert(file.clone());
+                    }
+                    "writeback_stalled" | "writeback_resumed" => {
+                        files.remove(file);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        files
+    }
+
     fn hear(&self, notice: &'static str, files: &[&Path], blocks: &[&EntityUri], detail: &str) {
         self.hear_copies(notice, files, blocks, detail, &[]);
     }

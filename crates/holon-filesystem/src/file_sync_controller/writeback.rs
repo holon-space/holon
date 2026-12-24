@@ -83,8 +83,8 @@ fn set_aside_cause(path: &Path, why: wn::SetAside) -> String {
     assert!(!waits.is_empty(), "{}: nothing waits", path.display());
     let waits = waits.join(", and ");
     format!(
-        "Holon cannot finish {}: {waits}; Holon tries again when you save the file or change \
-         the page",
+        "{}{}: {waits}; Holon tries again when you save the file or change the page",
+        wn::SET_ASIDE_NOTICE,
         path.display()
     )
 }

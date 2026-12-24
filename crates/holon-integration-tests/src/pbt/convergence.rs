@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use holon::api::BackendEngine;
 use holon_api::delivery_ledger::DeliveryLedger;
+use holon_conditions::ConditionBus;
+use holon_conditions::ConditionKind;
 use holon_filesystem::InMemoryFileSystem;
 use holon_filesystem::change_source::FileChange;
 use holon_filesystem::change_source::FileChangeSource;
@@ -133,6 +135,8 @@ pub(crate) struct OrgProgress {
     /// watcher event was lost is ingested only by that pass.
     pub(crate) polled: u64,
     pub(crate) writeback_unsettled: Vec<String>,
+    /// What [`set_aside_unsaid`] says of the pages that wait at rest.
+    pub(crate) set_aside_unsaid: Option<String>,
 }
 
 /// The stages of `progress` short of their targets; empty = settled.
@@ -187,6 +191,13 @@ pub(crate) fn owed(progress: &Progress) -> Vec<Owed> {
                 stage: "org-writeback",
                 target: "nothing unsettled".into(),
                 value: org.writeback_unsettled.join(", "),
+            });
+        }
+        if let Some(unsaid) = &org.set_aside_unsaid {
+            owed.push(Owed::Stage {
+                stage: "org-set-aside",
+                target: "a notice for each page that is set aside".into(),
+                value: unsaid.clone(),
             });
         }
     }
@@ -274,6 +285,27 @@ fn writeback_owed(idle: &OrgSyncIdleSignal) -> Vec<String> {
     owed
 }
 
+/// The pages that are set aside, when fewer notices than pages say so. A page
+/// that is set aside is settled, so without this a settle takes a page that
+/// waits in silence for one that is done.
+fn set_aside_unsaid(idle: &OrgSyncIdleSignal, conditions: Option<&ConditionBus>) -> Option<String> {
+    let pages: Vec<String> = idle
+        .writeback_set_aside()
+        .into_iter()
+        .map(|(doc, why)| format!("{doc} {why:?}"))
+        .collect();
+    let said = conditions.map_or(0, |bus| {
+        bus.current()
+            .iter()
+            .filter(|c| {
+                matches!(&c.reason, ConditionKind::WritebackDegraded(detail)
+                    if detail.starts_with(writeback_net::SET_ASIDE_NOTICE))
+            })
+            .count()
+    });
+    (said < pages.len()).then(|| format!("{said} notices for {}", pages.join(", ")))
+}
+
 /// The signals a settle reads. An absent one is a stage this draw does not
 /// wire, so there is nothing to wait for.
 pub(crate) struct Signals<'a> {
@@ -283,6 +315,7 @@ pub(crate) struct Signals<'a> {
     pub(crate) org_idle: Option<Arc<OrgSyncIdleSignal>>,
     pub(crate) org_files: Option<OrgFiles<'a>>,
     pub(crate) block_feed: Option<Arc<holon_api::live_data::LiveData<holon_api::Block>>>,
+    pub(crate) conditions: Option<Arc<ConditionBus>>,
 }
 
 impl Signals<'_> {
@@ -330,6 +363,7 @@ impl Signals<'_> {
                 processed: idle.processed_change_seq().max(files.scanned_through),
                 polled: idle.polled_change_seq().max(files.scanned_through),
                 writeback_unsettled: writeback_owed(idle),
+                set_aside_unsaid: set_aside_unsaid(idle, self.conditions.as_deref()),
             }
         });
         Progress {
@@ -447,7 +481,7 @@ mod tests {
 
     use super::*;
 
-    const STAGES: [&str; 12] = [
+    const STAGES: [&str; 13] = [
         "loro",
         "share-projection",
         "cdc-routed",
@@ -460,6 +494,7 @@ mod tests {
         "org-ingest",
         "org-poll",
         "org-writeback",
+        "org-set-aside",
     ];
 
     fn view(name: &str) -> ViewKey {
@@ -501,6 +536,7 @@ mod tests {
                         processed: changed,
                         polled: changed,
                         writeback_unsettled: vec![],
+                        set_aside_unsaid: None,
                     }),
                 }
             })
@@ -534,6 +570,7 @@ mod tests {
                 org.processed += by;
             }
             "org-writeback" => org.writeback_unsettled.push("pending render".into()),
+            "org-set-aside" => org.set_aside_unsaid = Some("0 notices for doc:a".into()),
             other => unreachable!("unknown stage {other}"),
         }
         p
@@ -575,6 +612,7 @@ mod tests {
             org_idle: None,
             org_files: None,
             block_feed: None,
+            conditions: None,
         }
     }
 
@@ -763,6 +801,7 @@ mod tests {
                 scanned_through,
             }),
             block_feed: None,
+            conditions: None,
         }
     }
 
