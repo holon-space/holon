@@ -1076,6 +1076,13 @@ impl<T> FrontendSession<T> {
         self.writes.as_ref().map_or(0, |writes| writes.held_back())
     }
 
+    /// Typed text that the store has not confirmed, oldest first in each block.
+    pub fn unconfirmed_typed_text(&self) -> Vec<typed_writes::UnsavedText> {
+        self.writes
+            .as_ref()
+            .map_or_else(Vec::new, |writes| writes.unconfirmed())
+    }
+
     /// Send all waiting typed text before the store closes. Returns the text
     /// that did not get in within `budget`.
     pub async fn close_typed_writes(
