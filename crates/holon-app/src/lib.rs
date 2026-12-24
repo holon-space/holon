@@ -58,6 +58,7 @@ pub mod type_admission;
 pub mod type_table_remedy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vault_lock;
+mod waiting_notices;
 pub mod wiring;
 pub mod writeback_remedy;
 
