@@ -32,11 +32,13 @@ Cell mode (Loro) is a follow-up card (draft at the end).
 - Replays: 8 of the 15 keystroke bugs are design variants of the spec; each
   violates a user-level property. 7 are not expressible; each names why and
   the test that covers it.
-- Conformance: a PBT drives the real `EditorViewModel` and
-  `evaluate_data_sync_echo` and tla-checker replays every run against the
-  spec. Fixed cases first: 26 fixed runs reach all 22 reachable cells of
-  decision x intent kind x external write; 23 cells are unreachable, each
-  with its reason. A planted mutant of the echo rule is red.
+- Conformance: a PBT drives the real `EditorViewModel`,
+  `evaluate_data_sync_echo` and `TypedWrites`, and tla-checker replays every
+  run against the spec. It runs without and with the queue of the session;
+  with the queue the store also refuses typed texts. In both, the fixed cases
+  reach all 22 reachable cells of decision x intent kind x external write; 23
+  cells are unreachable, each with its reason. A planted mutant of the echo
+  rule and two planted faults of the queue are red.
 
 ## What is where
 
@@ -46,7 +48,8 @@ Cell mode (Loro) is a follow-up card (draft at the end).
 - Row tests: `test_keystroke_rows.py` (every liveness row that must hold
   runs its witness on its config; no TLC).
 - Conformance PBT: `crates/holon-frontend/tests/keystroke_conformance.rs`,
-  configs `Keystroke_trace_sticky.cfg` and `Keystroke_trace_fresh.cfg`.
+  configs `Keystroke_trace_sticky.cfg` and `Keystroke_trace_fresh.cfg`, with
+  the queue `Keystroke_trace_queue_sticky.cfg` and `Keystroke_trace_queue_fresh.cfg`.
 - Run: `python3 docs/Testing/ModelChecking/run.py`.
 
 ## The spec
@@ -309,17 +312,23 @@ covering tests exist at the tree).
 
 - A run drives a real `EditorViewModel` (SqlOnly, block `block:k1`) with
   the spec's actions `Type`, `DeliverEcho`, `BlurAway`, `Structural`
-  (chord), `ExternalWrite`, `Apply`, `Stop`. The decision of each echo is read
+  (chord), `ExternalWrite`, `Apply`, `Stop`, and with the queue also `Answer`
+  and `Refuse`. The decision of each echo is read
   from `evaluate_data_sync_echo`; a Converge directive is applied as the GPUI
   adapter applies it.
 - A store double does what the `set_field` arm of `SqlOperationProvider::execute_operation_with_origin` does to one
   text block (the real `canonicalize_stored_content`; write_seq updated only
   when the write carries one).
+- With the queue, each write of the editor goes through a real `TypedWrites`
+  to the store double. The test gives it the answers (`accepted`, `refused`)
+  and the blur (`leave`).
 - Each step records the spec state the code gives (`buf`, `last`, `clock`,
-  `queue`, `sc`, `ss`, `ech`, `dec`, ...), with write_seq values renamed to
+  `queue`, `sc`, `ss`, `ech`, `dec`, ...; of the queue the text on its way, the
+  waiting texts and the keys that a notice names), with write_seq values renamed to
   the spec's clock; tla-checker replays the recording against `Keystroke.tla`.
-- Fixed cases first: 26 fixed runs. The test asserts that they reach exactly
-  the 22 reachable cells of decision x last intent kind x external write.
+- Fixed cases first: 26 fixed runs without the queue, 49 with it. The test
+  asserts that each of the two sets reaches exactly the 22 reachable cells of
+  decision x last intent kind x external write.
   Unreachable (23), asserted never reached by the random runs:
   - flush x every decision x every external (15): a blur unmounts the editor
     and drops its subscription;
@@ -327,10 +336,23 @@ covering tests exist at the tree).
     write_seq (`NOT NULL DEFAULT 0`, projected by every block source);
   - Converge x keystroke/structural x no external (2): the editor's own
     writes echo with a seq at or below `last_local_seq` and the trimmed text.
-- Random cases: 256 drawn runs (1 to 39 steps) per external class, 768
-  in all, from a new seed on each run. The test asserts that no random run
-  reaches an unreachable cell. How many reachable cells they reach depends
-  on the seed; the log line `RANDOM_RUNS 768 cells reached: N` gives N.
+- The fixed cases with a refusal, for each external class: the next key
+  carries the refused text; the refused text joins the key that waits; the blur
+  sends it again; the text is given up when the store refuses it after the blur.
+  One more case: the editor takes the external text while the refused text is
+  kept.
+- Random cases (1 to 39 steps, a new seed on each run): 256 drawn runs per
+  external class without the queue (768), 64 with it (192), because
+  tla-checker needs much longer for a run with the queue.
+  `KEYSTROKE_RANDOM_CASES` sets another number for both. The test asserts that
+  no random run reaches an unreachable cell. How many reachable cells they
+  reach depends on the seed; the log line `RANDOM_RUNS` gives it, with the
+  number of runs that had a refusal and that gave a text up.
+- One run with 256 drawn runs per external class with the queue: 768 runs,
+  207 with a refusal, 17 with a text given up, all are behaviours of the spec.
+- Planted faults of the queue: a waiting key that starts before the answer is
+  refused by the spec at step 3 (`Answer`); a text given up without a notice is
+  refused at step 4 (`Refuse`).
 - Mutant: `evaluate_data_sync_echo` with `seq <= last_local_seq` as stale
   (converge iff `echo_seq > last_local_seq`) is refused by the spec: fixed
   case 2 (`Type, Type, Type, Apply, Apply, Apply, Deliver(3)`) converges at
@@ -432,7 +454,11 @@ disposition (`target/lane-1521/s5-dispositions.tsv`):
   conformance configs) and 2 blocks.
 - A refusal is in the spec only for a store that surely wrote nothing. An
   uncertain answer, the answer limit and the close of the session are not
-  modelled, and the conformance PBT draws no refusal.
+  modelled.
+- The conformance PBT puts no operation into the queue: its structural op is a
+  chord without one. That an op waits for the typed text, and fails with it, is
+  covered by the spec and by the PBT of the queue
+  (`crates/holon-frontend/src/typed_writes/tests.rs`), not by a replay.
 - The store double of the conformance PBT is not the real store; the red
   tests use the real one.
 
