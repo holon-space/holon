@@ -3,7 +3,8 @@
 
 Run: `scripts/python311 scripts/test-cargo-free-checks.py` (CASES=<n> draws n rows, default 2).
 It works in a copy of this tree, a git repository without jj, whose `cargo` is a stub that records each call. The first
-run holds every check; the other ones skip the checks that their one changed thing does not reach, as `just lane-checks` does:
+run holds every check but the trigger tests, which take most of its time: the gate runs them itself, and the second
+row below shows that the recipe calls them. The other runs skip the checks that their one changed thing does not reach, as `just lane-checks` does:
 - the unchanged tree passes the recipe, which prints one PASS line per script and calls no cargo
   subcommand but `fmt` (it reads the tree and builds nothing), and the known-reds property check's
   output names its seed and its classifier draw count;
@@ -165,18 +166,16 @@ def main():
             if got != [f"cargo {sub}".strip() for sub in subs if sub != ALLOWED_CARGO]:
                 failures.append(f"forbidden_cargo of subcommands {subs} is {got}")
 
-        rc, out, called = run(tree, env, calls)
+        rc, out, called = run(tree, env, calls, [TRIGGER_TESTS])
         passed, failed = verdicts(out)
         print(f"unchanged tree: exit {rc}, cargo calls {called}, {len(passed)} scripts passed")
-        scripts = passed
+        scripts = [*passed, TRIGGER_TESTS]
         if rc != 0 or failed or not passed:
             failures.append(f"the unchanged tree fails the recipe:\n{tail(out)}")
         if forbidden_cargo(called):
             failures.append(f"the recipe calls cargo: {called}")
         if "model-checking" not in passed or "SKIP: no modelled file touched" not in out:
             failures.append(f"the recipe does not pass model-checking with its skip reason named:\n{tail(out)}")
-        if TRIGGER_TESTS not in passed:
-            failures.append(f"the recipe does not pass {TRIGGER_TESTS}:\n{tail(out)}")
         drawn_line = re.search(rf"drawn with seed \d+ \({property_checks.CLASSIFIER_CASES} classifier cases", out)
         if PROPERTY_CHECK not in passed or not drawn_line:
             failures.append(f"the recipe does not pass {PROPERTY_CHECK} with its seed and draw count named:\n{tail(out)}")
