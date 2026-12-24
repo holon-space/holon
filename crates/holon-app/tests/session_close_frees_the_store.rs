@@ -8,11 +8,13 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use holon::api::BackendEngine;
 use holon::di::SessionDatabase;
 use holon::di::session_database::FREE_WITHIN;
@@ -182,7 +184,7 @@ async fn a_session_stopped_with_work_running_frees_its_database() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_stop_is_an_error_and_the_database_is_free() {
+async fn a_second_stop_is_refused_and_the_database_is_free() {
     let vault = vault_with_page();
     let state = tempfile::tempdir().expect("state dir");
     let session = boot(vault.path(), state.path()).await;
@@ -190,9 +192,14 @@ async fn a_second_stop_is_an_error_and_the_database_is_free() {
     holon_app::shutdown_session(&session.injector)
         .await
         .expect("the first stop");
-    let second = holon_app::shutdown_session(&session.injector).await;
-    let error = format!("{:#}", second.expect_err("the store is closed already"));
-    assert!(error.contains("Turso actor shutdown failed"), "{error}");
+    let second = AssertUnwindSafe(holon_app::shutdown_session(&session.injector))
+        .catch_unwind()
+        .await;
+    let refusal = second.expect_err("a session stops once");
+    assert_eq!(
+        refusal.downcast_ref::<String>().map(String::as_str),
+        Some("the share workers stop once")
+    );
     drop(session);
     freed(&database).await;
 }

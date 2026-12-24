@@ -313,7 +313,8 @@ async fn an_unseen_block_is_confirmed_without_turso() {
 /// clock passes the limit at once.
 #[tokio::test(start_paused = true)]
 async fn a_guard_without_an_engine_names_the_service_it_waited_for() {
-    let guard = guard_over(Arc::new(LateService::new())).await;
+    let unfilled = Arc::new(LateService::new());
+    let guard = guard_over(unfilled.clone()).await;
     let Err(error) = check(&guard, "block:trigger", "block:page-b", None).await else {
         panic!("the guard reached a verdict without profiles");
     };

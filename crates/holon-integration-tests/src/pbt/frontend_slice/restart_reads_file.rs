@@ -33,7 +33,6 @@ use holon::storage::turso::DbHandle;
 use holon::storage::turso::TursoBackend;
 use holon_api::EntityUri;
 use holon_api::Value;
-use holon_core::OperationProvider;
 use holon_core::file_format::TypedRowSink;
 use holon_orgmode::OrgSyncIdleSignal;
 use tokio::runtime::Runtime;

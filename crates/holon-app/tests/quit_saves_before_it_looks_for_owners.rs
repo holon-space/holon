@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fluxdi::Injector;
@@ -114,9 +116,12 @@ async fn quit_with_unwritten_edits(kept: bool) -> Vec<String> {
     }
     let shutdown = injector.resolve::<SessionShutdown>();
     let stopped = shutdown.token();
+    let slow_stop = Arc::new(AtomicBool::new(false));
+    let ended = slow_stop.clone();
     shutdown.spawn("slow-stop", async move {
         stopped.cancelled().await;
         tokio::time::sleep(SLOW_STOP).await;
+        ended.store(true, Ordering::SeqCst);
     });
     let engine = injector.resolve_async::<BackendEngine>().await;
     for edit in 0..EDITS {
@@ -144,6 +149,10 @@ async fn quit_with_unwritten_edits(kept: bool) -> Vec<String> {
         .expect("the quit ends")
         .expect("a kept database does not fail the quit");
     drop(listening);
+    assert!(
+        slow_stop.load(Ordering::SeqCst),
+        "the quit ended before a task of its session"
+    );
 
     let page = std::fs::read_to_string(vault.join("page.org")).expect("read the page");
     let lost: Vec<usize> = (0..EDITS)
