@@ -32,9 +32,11 @@ enum Page {
     Child,
     /// The page with a text, under another page now.
     MovedAway,
+    /// Only its place tells it from a page to fill.
+    EmptyMovedAway,
 }
 
-const PAGES: [Page; 7] = [
+const PAGES: [Page; 8] = [
     Page::Absent,
     Page::Empty,
     Page::Text,
@@ -42,6 +44,7 @@ const PAGES: [Page; 7] = [
     Page::Property,
     Page::Child,
     Page::MovedAway,
+    Page::EmptyMovedAway,
 ];
 
 const OTHER_TITLE: &str = "Other plan";
@@ -158,7 +161,7 @@ impl Scenario {
         )];
         let body = match self.page {
             Page::Absent => return files,
-            Page::Empty | Page::Tag | Page::Property => String::new(),
+            Page::Empty | Page::Tag | Page::Property | Page::EmptyMovedAway => String::new(),
             Page::Text | Page::MovedAway => "\nA sentence of the person.\n".to_string(),
             Page::Child => format!("* Own note\n:PROPERTIES:\n:ID: note-{n}\n:END:\n"),
         };
@@ -184,7 +187,9 @@ impl Scenario {
                 "set_field",
                 vec![("field", text("effort")), ("value", text("3"))],
             ),
-            Page::MovedAway => ("move_block", vec![("parent_id", text("block:elsewhere"))]),
+            Page::MovedAway | Page::EmptyMovedAway => {
+                ("move_block", vec![("parent_id", text("block:elsewhere"))])
+            }
             Page::Absent | Page::Empty | Page::Text | Page::Child => return,
         };
         let id = text(&format!("block:{}", self.page_id(n)));
@@ -204,7 +209,7 @@ impl Scenario {
             Page::Absent | Page::Empty => false,
             Page::Text | Page::Tag | Page::Property | Page::Child => true,
             // Only the id its old path derives still points to it.
-            Page::MovedAway => self.derived_id,
+            Page::MovedAway | Page::EmptyMovedAway => self.derived_id,
         };
         there && self.line != OTHER_TITLE
     }
@@ -343,7 +348,7 @@ async fn command_and_back(
                 "{what}: the notice names the page, got: {notice}"
             );
             let place = match scenario.page {
-                Page::MovedAway if scenario.refused() => "Elsewhere",
+                Page::MovedAway | Page::EmptyMovedAway if scenario.refused() => "Elsewhere",
                 _ => "exists already",
             };
             assert!(
