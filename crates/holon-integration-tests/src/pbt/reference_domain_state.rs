@@ -73,6 +73,7 @@ impl ReferenceDomainState {
                 blocks: BTreeMap::new(),
                 block_documents: BTreeMap::new(),
                 native_homed: Default::default(),
+                typed_through_keyword: Default::default(),
                 next_id: 0,
             },
             layout_blocks: LayoutBlockInfo::default(),

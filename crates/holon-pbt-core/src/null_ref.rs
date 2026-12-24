@@ -493,6 +493,9 @@ impl RefTaskState for NullRef {
     fn task_state_of(&self, id: &EntityUri) -> Option<String> {
         panic!("class-2: invariant read RefTaskState::task_state_of")
     }
+    fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool {
+        panic!("class-2: invariant read RefTaskState::accepts_task_state")
+    }
 }
 
 #[allow(unused_variables)]

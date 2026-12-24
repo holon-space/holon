@@ -6,6 +6,9 @@
 //! stage of its path a descendant in that trace, and it ends in exactly one
 //! e2e close on a block mirror, as one superseded entry of a later close on
 //! its block, or as one retire of a pass that changed nothing visible.
+//!
+//! Keys typed while a write of their block is on the way go to the store in
+//! one write. It stands under the last of them and links the others.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -41,10 +44,12 @@ use proptest::test_runner::Config as ProptestConfig;
 use proptest::test_runner::TestRunner;
 
 use super::interaction_trace_connectivity::descendants_of;
+use super::interaction_trace_connectivity::reachable_with_links;
 use super::key_event_trace::attr;
 use super::key_event_trace::descends;
 use super::key_event_trace::is_block_apply;
 use super::key_event_trace::is_op;
+use super::key_event_trace::served;
 use super::key_event_trace::trace_id;
 
 const KEY: &str = "interaction.key";
@@ -56,6 +61,7 @@ const PASS: &str = "loro.projection_pass";
 const VISIBLE: &str = "interaction.visible";
 const FOCUS: &str = "interaction.focus_new_block";
 const RETIRED: &str = "interaction.retired";
+const WRITE: &str = "backend.execute_operation";
 const DEADLINE: Duration = Duration::from_secs(20);
 
 /// Seed contents with multi-byte chars, so a char boundary is not a byte step.
@@ -133,6 +139,8 @@ static CASE: AtomicUsize = AtomicUsize::new(0);
 /// Roots delivered only under a pass that links them, and roots retired.
 static LINKED: AtomicUsize = AtomicUsize::new(0);
 static RETIRED_ROOTS: AtomicUsize = AtomicUsize::new(0);
+/// Keystrokes whose text went in with the write of a later one.
+static JOINED: AtomicUsize = AtomicUsize::new(0);
 /// Focus moves whose dispatch task was checked to hold its mark.
 static FOCUS_MOVES_CHECKED: AtomicUsize = AtomicUsize::new(0);
 
@@ -463,7 +471,23 @@ async fn check(collector: &SpanCollector, wiring: Wiring, issued: &[Issued]) {
         match kind {
             Root::Text => {
                 descends(collector, root, &label, is_op("set_field")).await;
-                descends(collector, root, &label, |s| s.name == "commit_internal").await;
+                served(collector, root, &label, |s| s.name == "commit_internal").await;
+                let spans = collector.finished_spans();
+                let reached = reachable_with_links(&spans, root);
+                let writes: Vec<&SpanData> = spans
+                    .iter()
+                    .filter(|s| {
+                        s.name == WRITE
+                            && attr(s, "operation.name").as_deref() == Some("set_field")
+                            && reached.contains(&s.span_context.span_id())
+                    })
+                    .collect();
+                let [write] = writes[..] else {
+                    panic!("{label}: the key reaches {} writes, not one", writes.len());
+                };
+                if trace_id(write) != trace_id(root) {
+                    JOINED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Root::CellEdit => {
                 descends(collector, root, &label, |s| s.name == CELL_APPLY).await;
@@ -683,6 +707,12 @@ fn property(wiring: Wiring) {
             "no dispatch task moved focus"
         );
     }
+    if wiring == Wiring::SetField {
+        assert!(
+            JOINED.load(Ordering::Relaxed) > 0,
+            "no keystroke joined the write of a later one"
+        );
+    }
     let mut runner = TestRunner::new(ProptestConfig {
         cases: GENERATED_CASES,
         failure_persistence: None,
@@ -702,10 +732,11 @@ fn property(wiring: Wiring) {
         .unwrap_or_else(|failure| panic!("{wiring:?}: {failure}"));
     println!(
         "{wiring:?}: {} fixed and {GENERATED_CASES} generated cases passed; {} roots retired, {} \
-         delivered only under a linking pass",
+         delivered only under a linking pass, {} keystrokes joined a later write",
         fixed.len() + 1,
         RETIRED_ROOTS.load(Ordering::Relaxed),
-        LINKED.load(Ordering::Relaxed)
+        LINKED.load(Ordering::Relaxed),
+        JOINED.load(Ordering::Relaxed)
     );
 }
 

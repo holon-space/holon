@@ -99,11 +99,29 @@ pub struct BlockState {
     ///                                           nothing (pre-existing)
     pub native_homed: std::collections::BTreeSet<EntityUri>,
 
+    /// Blocks without a task state whose typed text passed through a keyword
+    /// (`TODO` on the way to `TODOLIST`). The store writes per key or for
+    /// several keys at once, so it holds an empty task state there or none.
+    pub typed_through_keyword: std::collections::BTreeSet<EntityUri>,
+
     /// ID counter for generating unique block IDs
     pub next_id: usize,
 }
 
 impl BlockState {
+    /// A block that ends a transition as a task is one the user can see, so
+    /// from here on the loss of its state is compared exactly.
+    pub fn settle_typed_through_keyword(&mut self) {
+        let blocks = &self.blocks;
+        self.typed_through_keyword.retain(|id| {
+            blocks
+                .get(id)
+                .and_then(|b| b.properties.get("task_state"))
+                .and_then(|v| v.as_string())
+                == Some("")
+        });
+    }
+
     /// Whether no org file carries this block.
     ///
     /// DERIVED ANCESTRALLY, because that is how production decides it: a block
@@ -176,6 +194,7 @@ impl BlockState {
             blocks,
             block_documents,
             native_homed: self.native_homed.iter().map(&resolve).collect(),
+            typed_through_keyword: self.typed_through_keyword.iter().map(&resolve).collect(),
             next_id: self.next_id,
         }
     }

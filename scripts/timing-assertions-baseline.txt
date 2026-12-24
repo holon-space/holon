@@ -25,6 +25,7 @@ crates/holon-api/src/latency_drain.rs	harness	window as f64 > floor_per_sec * sl
 crates/holon-api/src/latency_drain.rs	harness	offer_every.as_secs_f64() < 1.0 / floor_per_sec,
 crates/holon-api/src/latency_slo/tests.rs	lower-bound	raw_p95 > SERVICE_TIME_SLO_MS,
 crates/holon-api/src/latency_slo.rs	lower-bound	drain.elapsed > Duration::ZERO,
+crates/holon-app/tests/close_keeps_typed_text.rs	virtual-clock	quit.elapsed() <= QUIT_WITHIN,
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/src/pbt/composed/invariants/settle_budget.rs	harness	assert!(SLO < Duration::from_secs(9));
@@ -237,6 +238,7 @@ crates/holon-integration-tests/tests/store_suite/matview_reboot_duplicate_repro.
 crates/holon-integration-tests/tests/store_suite/watch_recovers_when_table_appears.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/store_suite/watch_refusal_is_final.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/vault_scale_interaction_latency.rs	liveness	t0.elapsed() < Duration::from_secs(60),
+crates/holon-integration-tests/tests/editing_suite/outside_write_while_keys_wait.rs	liveness	assert!(started.elapsed() < LIMIT, "{what} not within {LIMIT:?}");
 crates/holon-kitchen/tests/shopping_mapping_cost.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-kitchen/tests/shopping_mapping_cost.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-loro/tests/stable_id_index_create_cost.rs	timing	holon_api::duration_budget::DurationBudget::small(

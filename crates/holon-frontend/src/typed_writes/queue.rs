@@ -25,6 +25,8 @@ use holon_api::SOURCE_TEXT_FIELD;
 use holon_api::SourceKeystroke;
 use holon_api::Value;
 use tokio::sync::oneshot;
+use tracing::Instrument;
+use tracing::Span;
 
 use super::Step;
 use super::Steps;
@@ -36,7 +38,13 @@ use super::UnsavedText;
 /// After this time without an answer the person is told.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
-type Key = oneshot::Sender<Result<OpOutcome>>;
+/// A typed key that waits for its text to be in the store.
+struct Key {
+    answer: oneshot::Sender<Result<OpOutcome>>,
+    /// The interaction of the key.
+    span: Span,
+}
+
 type Op = Box<dyn FnOnce(Result<(), UnsavedText>) + Send>;
 type Flight = Shared<BoxFuture<'static, ()>>;
 type OnNotice = Box<dyn Fn(&TypedNotice) + Send + Sync>;
@@ -165,7 +173,10 @@ impl WriteQueue {
     fn key(&self, typed: Typed<(), Params>) -> BoxFuture<'static, Result<OpOutcome>> {
         let (answer, answered) = oneshot::channel();
         let typed = Typed {
-            keys: vec![answer],
+            keys: vec![Key {
+                answer,
+                span: Span::current(),
+            }],
             block: typed.block,
             before: typed.before,
             value: typed.value,
@@ -200,12 +211,16 @@ impl WriteQueue {
     ) -> BoxFuture<'static, Result<T>> {
         let (go, gone) = oneshot::channel();
         let engine = Arc::clone(&self.engine);
+        let span = Span::current();
         let op: Op = Box::new(move |turn| {
             // The caller dropped the operation while it waited.
             if go.is_closed() {
                 return;
             }
-            let _ = go.send(turn.map(|()| start(engine)));
+            let run = turn.map(|()| span.in_scope(|| start(engine)));
+            // The caller must be the last to hold its interaction.
+            drop(span);
+            let _ = go.send(run);
         });
         self.apply(None, |writes| writes.op(touches, op));
         let started = self.drive(gone);
@@ -319,7 +334,8 @@ impl WriteQueue {
                 match step {
                     Step::Send(typed) => {
                         let block = typed.block.clone();
-                        let flight = self.launch(typed);
+                        let span = write_span(state.writes.keys_on_the_way(&block));
+                        let flight = self.launch(typed, span);
                         state.flights.insert(block, flight);
                     }
                     Step::Run(op) => op(Ok(())),
@@ -331,8 +347,11 @@ impl WriteQueue {
                                 Ok(outcome) => Ok(outcome.clone()),
                                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
                             };
+                            // The caller must be the last to hold its
+                            // interaction.
+                            drop(key.span);
                             // The caller may have dropped its future.
-                            let _ = key.send(std::mem::replace(&mut answer, copy));
+                            let _ = key.answer.send(std::mem::replace(&mut answer, copy));
                         }
                     }
                     Step::GiveUp(text) => {
@@ -354,9 +373,10 @@ impl WriteQueue {
         }
     }
 
-    fn launch(&self, typed: Typed<(), Params>) -> Flight {
+    fn launch(&self, typed: Typed<(), Params>, span: Span) -> Flight {
         let block = typed.block.clone();
-        let run = AssertUnwindSafe(self.write(typed)).catch_unwind();
+        let write = span.in_scope(|| self.write(typed));
+        let run = AssertUnwindSafe(write.instrument(span)).catch_unwind();
         let limit = self.notices.get().map(|notices| {
             let _runtime = notices.runtime.enter();
             tokio::time::sleep(ANSWER_LIMIT)
@@ -423,6 +443,26 @@ impl WriteQueue {
         match self.notices.get() {
             Some(notices) => (notices.show)(&notice),
             None => tracing::error!("{notice}"),
+        }
+    }
+}
+
+/// The span of one write for `keys`: it stands under the last key, whose text
+/// it writes, and links the earlier ones.
+fn write_span(keys: &[Key]) -> Span {
+    match keys {
+        [] => Span::current(),
+        [key] => key.span.clone(),
+        [earlier @ .., last] => {
+            let span = tracing::info_span!(
+                parent: &last.span,
+                "interaction.joined_write",
+                keys = keys.len()
+            );
+            for key in earlier {
+                span.follows_from(&key.span);
+            }
+            span
         }
     }
 }

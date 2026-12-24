@@ -242,6 +242,12 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
         (!std::mem::replace(&mut write.overdue, true)).then(|| write.typed.unsaved())
     }
 
+    /// The keys whose text the write on the way for `block` carries, oldest
+    /// first. Empty when a refusal has answered them.
+    pub fn keys_on_the_way(&self, block: &str) -> &[K] {
+        &self.on_the_way[block].typed.keys
+    }
+
     /// All text that the store has not confirmed, oldest first in each block.
     pub fn unconfirmed(&self) -> Vec<UnsavedText> {
         let waiting = self.turns.iter().filter_map(|turn| match turn {
