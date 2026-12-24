@@ -13,6 +13,7 @@
 //! back no other page, also over a restart
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
@@ -72,6 +73,15 @@ enum Step {
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
     SaveUnanswered(usize, Text, Answer),
+    /// Holon changes the line of the page and one of another page, and only the
+    /// pass over all files writes them. The file of the page does not answer.
+    EditUnanswered(usize, Answer),
+    /// The user makes three files that no watcher reports; the second does not
+    /// answer at first.
+    NewFiles(Answer),
+    /// Holon has three pages without a file; the path of the second does not
+    /// answer at first.
+    NewPages(Answer),
     /// The user copies a line from the file `Other` into the file of the page,
     /// in this form of [`COPIES`], and then cuts it from `Other`.
     TakeLine(usize, usize),
@@ -107,6 +117,9 @@ enum Answer {
     NoRead,
     NoStat,
 }
+
+/// More polls than the write-back tries again by itself.
+const POLLS: usize = 6;
 
 /// The reads one step may take; a pass that repeats itself takes more.
 const MOST_READS: usize = 500;
@@ -479,12 +492,17 @@ impl Page {
         let before = v.disclosures.calls().len();
         let words = format!("unreported {before}");
         write_other(v, &words);
-        poll(v).await;
+        for _ in 0..POLLS {
+            poll(v).await;
+        }
         assert_eq!(
             other_in_holon(v),
             words,
             "the poll stops at the file of another page"
         );
+        if fails == Answer::NoRead {
+            open_stall(v, &self.path).expect("no notice for a file that gives no answer");
+        }
         fs.fails.lock().unwrap().clear();
         poll(v).await;
         if known != self.on_disk {
@@ -516,6 +534,40 @@ impl Page {
 
     fn is_named_in(&self, notice: &str) -> bool {
         notice.contains(self.path.to_str().unwrap()) || notice.contains(self.id.id())
+    }
+
+    /// The pass over all files writes a change of another page while this file
+    /// gives no answer, and the change of this page when it does.
+    async fn edit_unanswered(&mut self, v: &mut Vault, fs: &CountedReads, n: usize, fails: Answer) {
+        self.words = format!("in all files {n}");
+        let notes = format!("of the pass {n}");
+        for (line, words) in [
+            (self.child(), &self.words),
+            (EntityUri::block(WITNESS_LINE), &notes),
+        ] {
+            v.store.lock().unwrap().get_mut(&line).unwrap().content = words.clone();
+        }
+        fs.fails.lock().unwrap().insert(self.path.clone(), fails);
+        v.controller
+            .re_render_all_tracked(&HashSet::new())
+            .await
+            .unwrap();
+        let file = std::fs::read_to_string(&v.path).unwrap();
+        assert!(
+            file.contains(&notes),
+            "the pass stops at the file of another page: {file}"
+        );
+        for _ in 0..POLLS {
+            poll(v).await;
+        }
+        if fails == Answer::NoRead {
+            open_stall(v, &self.path).expect("no notice for a file that gives no answer");
+        }
+        fs.fails.lock().unwrap().clear();
+        poll(v).await;
+        self.on_disk = std::fs::read_to_string(&self.path).unwrap();
+        assert!(self.on_disk.contains(&self.words), "{}", self.on_disk);
+        self.base = self.words.clone();
     }
 
     /// Holon has nothing to write while both files hold the line. After the cut
@@ -716,6 +768,75 @@ async fn poll(v: &mut Vault) {
     v.controller.poll_external_changes().await.unwrap();
 }
 
+/// The ids and paths of three new pages.
+fn three(v: &Vault, kind: &str, n: usize) -> [(EntityUri, PathBuf); 3] {
+    ["a", "b", "c"].map(|k| {
+        let title = format!("{kind}{n}{k}");
+        (
+            EntityUri::block(&title),
+            v.path.with_file_name(format!("{title}.org")),
+        )
+    })
+}
+
+async fn new_files(v: &mut Vault, fs: &CountedReads, n: usize, fails: Answer) {
+    let files = three(v, "File", n);
+    for (id, path) in &files {
+        let id = id.id();
+        let text = format!(
+            ":PROPERTIES:\n:ID: {id}\n:END:\n#+TITLE: {id}\n* new\n:PROPERTIES:\n:ID: \
+             {id}l\n:END:\n"
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    let in_holon = |v: &Vault| {
+        let store = v.store.lock().unwrap();
+        files.each_ref().map(|(id, _)| store.contains_key(id))
+    };
+    fs.fails.lock().unwrap().insert(files[1].1.clone(), fails);
+    for _ in 0..POLLS {
+        poll(v).await;
+    }
+    let read = in_holon(v);
+    assert!(read[0] && read[2], "the walk stops at a file: {read:?}");
+    if !read[1] {
+        open_stall(v, &files[1].1).expect("no notice for a new file that gives no answer");
+    }
+    fs.fails.lock().unwrap().clear();
+    poll(v).await;
+    assert_eq!(in_holon(v), [true; 3], "a file that answers again");
+    assert_eq!(open_stall(v, &files[1].1), None);
+}
+
+async fn new_pages(v: &mut Vault, fs: &CountedReads, n: usize, fails: Answer) {
+    let pages = three(v, "Page", n);
+    for (id, _) in &pages {
+        let mut row = Block::new_text(id.clone(), EntityUri::no_parent(), id.id());
+        row.set_page(true);
+        v.put(row);
+        let line = EntityUri::block(&format!("{}l", id.id()));
+        v.put(Block::new_text(line, id.clone(), "new"));
+    }
+    let on_disk = || pages.each_ref().map(|(_, path)| path.exists());
+    fs.fails.lock().unwrap().insert(pages[1].1.clone(), fails);
+    v.controller.materialize_missing_page_files().await.unwrap();
+    let written = on_disk();
+    assert!(
+        written[0] && written[2],
+        "the pass stops at a page: {written:?}"
+    );
+    for _ in 0..POLLS {
+        poll(v).await;
+    }
+    if !on_disk()[1] {
+        open_stall(v, &pages[1].1).expect("no notice for a page without its file");
+    }
+    fs.fails.lock().unwrap().clear();
+    poll(v).await;
+    assert_eq!(on_disk(), [true; 3], "a path that answers again");
+    assert_eq!(open_stall(v, &pages[1].1), None);
+}
+
 fn page_row(n: usize) -> Block {
     let id = EntityUri::block(&page_id(n));
     let mut row = Block::new_text(id, EntityUri::no_parent(), format!("Old{n}"));
@@ -783,6 +904,13 @@ async fn run(steps: &[Step]) {
                 Step::SaveUnanswered(p, text, fails) => {
                     pages[p].save_unanswered(&mut v, &fs, p, text, fails).await
                 }
+                Step::EditUnanswered(p, _)
+                    if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
+                Step::EditUnanswered(p, fails) => {
+                    pages[p].edit_unanswered(&mut v, &fs, n, fails).await
+                }
+                Step::NewFiles(fails) => new_files(&mut v, &fs, n, fails).await,
+                Step::NewPages(fails) => new_pages(&mut v, &fs, n, fails).await,
                 Step::TakeLine(p, _)
                     if pages[p].is_line || pages[p].refused || pages[p].foreign => {}
                 Step::TakeLine(p, form) => pages[p].take_line(&mut v, n, COPIES[form]).await,
@@ -830,6 +958,10 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0..PAGES).prop_map(Step::Lose),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
+        1 => (0..PAGES, text, fails.clone()).prop_map(|(p, t, f)| Step::SaveUnanswered(p, t, f)),
+        1 => (0..PAGES, fails.clone()).prop_map(|(p, f)| Step::EditUnanswered(p, f)),
+        1 => fails.clone().prop_map(Step::NewFiles),
+        1 => fails.prop_map(Step::NewPages),
         2 => (0..PAGES, 0..COPIES.len()).prop_map(|(p, form)| Step::TakeLine(p, form)),
         1 => Just(Step::TakeName),
         1 => Just(Step::Poll),
@@ -987,6 +1119,28 @@ fn a_file_that_gives_no_answer_stops_no_other_page() {
             check(&[Step::SaveUnanswered(0, Text::Line(1), fails)]);
         }
     }
+}
+
+#[test]
+fn the_pass_over_all_files_goes_past_a_file_that_gives_no_answer() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        // The pass takes the files in the order of a hash map.
+        for _ in 0..8 {
+            check(&[Step::EditUnanswered(0, fails)]);
+        }
+    }
+}
+
+#[test]
+fn a_new_file_that_gives_no_answer_stops_no_other_file() {
+    check(&[Step::NewFiles(Answer::NoRead)]);
+    check(&[Step::NewFiles(Answer::NoStat)]);
+}
+
+#[test]
+fn a_new_page_whose_path_gives_no_answer_stops_no_other_page() {
+    check(&[Step::NewPages(Answer::NoRead)]);
+    check(&[Step::NewPages(Answer::NoStat)]);
 }
 
 #[test]
