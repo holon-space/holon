@@ -10,7 +10,8 @@ from pathlib import Path
 
 RUN = Path(__file__).resolve().parent / "run.py"
 # liveness property -> the invariant whose violation shows that its subject occurs
-WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted"}
+WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted",
+           "StructuralOpLands": "NoOpWaits"}
 # liveness property -> the config constant line that rules its subject out
 NO_SUBJECT = {"ExternalWriteKept": 'External = "none"'}
 
