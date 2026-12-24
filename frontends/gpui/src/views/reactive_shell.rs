@@ -610,6 +610,24 @@ impl ReactiveShell {
                 }
             });
             self.collection_subs.push(task);
+
+            // This shell draws the notice of the view, above the inner shell.
+            let mut notices = {
+                use futures_signals::signal::SignalExt;
+                hand_off(
+                    self.services.ui_watermark(),
+                    "nested collection notice",
+                    view.notice.signal_cloned().to_stream(),
+                )
+            };
+            self.collection_subs.push(cx.spawn(async move |this, cx| {
+                use futures::StreamExt;
+                while notices.next().await.is_some() {
+                    if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
     }
 
@@ -788,7 +806,11 @@ impl Render for ReactiveShell {
                     return builders::eager_collection_div(view, &gpui_ctx).into_any_element();
                 }
                 let gap_px = px(layout.map_or(2.0, |l| l.gap));
-                let mut container = div().flex().flex_col().w_full();
+                let mut container = div().flex().flex_col().w_full().children(
+                    view.notice
+                        .get_cloned()
+                        .map(|notice| builders::render(&notice, &gpui_ctx)),
+                );
                 for item in &items {
                     container = container
                         .child(div().w_full().pb(gap_px).child(render_row(item, &gpui_ctx)));

@@ -16,6 +16,7 @@ use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive_view_model::ReactiveViewModel;
 
 use super::prelude::*;
+use crate::geometry::TransparentTracker;
 
 const LANE_WIDTH_PX: f32 = 240.0;
 const LANE_GAP_PX: f32 = 16.0;
@@ -440,11 +441,17 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     //   - Static path: `node.children` (gallery / inline rows).
     //   - Streaming path: `node.collection.items` (the `Grouped` driver atomically
     //     replaces the lane list on every upstream event).
-    let lanes: Vec<std::sync::Arc<ReactiveViewModel>> = if let Some(ref view) = node.collection {
+    let mut lanes: Vec<std::sync::Arc<ReactiveViewModel>> = if let Some(ref view) = node.collection
+    {
         view.items.lock_ref().iter().cloned().collect()
     } else {
         node.children.to_vec()
     };
+    // A static board has no view to hold its notice: it is the first child.
+    let static_notice = lanes
+        .first()
+        .is_some_and(|lane| lane.widget_name().as_deref() == Some("error"))
+        .then(|| lanes.remove(0));
     tracing::info!(
         "[BOARD_RENDER] enter lane_count={} lane_field={:?} streaming={}",
         lanes.len(),
@@ -553,6 +560,26 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         };
 
         let lane_id_str = format!("board-lane-{lane_index}");
+        let draw_card = {
+            let bounds = ctx.bounds_registry.clone();
+            let board = board_key_seed.to_string();
+            move |item: &BoardCard, ix: usize, window: &gpui::Window, cx: &gpui::App| {
+                let text = item
+                    .lines
+                    .iter()
+                    .map(|line| line.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                TransparentTracker::new(
+                    format!("{board}:card-{}", item.id),
+                    "board_card",
+                    bounds.clone(),
+                    render_card(item, ix, window, cx),
+                )
+                .with_displayed_text(text)
+                .into_any_element()
+            }
+        };
         let sortable = {
             // Capture per-lane drag-target context. Both callbacks see the
             // post-update state via the cloned Entity handle.
@@ -568,7 +595,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
                 ElementId::Name(lane_id_str.into()),
                 state,
                 item_id,
-                render_card,
+                draw_card,
             )
             .axis(Axis::Vertical)
             .gap(px(CARD_GAP_PX))
@@ -646,5 +673,5 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         row = row.child(lane_view);
     }
 
-    row.into_any_element()
+    super::below_notice(static_notice, row.into_any_element(), false, ctx)
 }

@@ -141,7 +141,15 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
         }
         list_div = list_div.child(super::render(item.as_ref(), ctx));
     }
-    list_div
+    match view.notice.get_cloned() {
+        None => list_div,
+        notice => div().min_w(px(0.0)).child(super::below_notice(
+            notice,
+            list_div.into_any_element(),
+            false,
+            ctx,
+        )),
+    }
 }
 
 /// Append one column child to `container`, routing it to the correct

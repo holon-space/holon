@@ -191,6 +191,24 @@ pub fn render_view_model(
     start_col: usize,
     max_width: usize,
 ) -> usize {
+    let notice = node
+        .collection
+        .as_ref()
+        .and_then(|view| view.notice.get_cloned());
+    let above = notice.map_or(0, |notice| {
+        render_widget(&notice, ctx, ops, start_row, start_col, max_width)
+    });
+    above + render_widget(node, ctx, ops, start_row + above, start_col, max_width)
+}
+
+fn render_widget(
+    node: &ReactiveViewModel,
+    ctx: &mut RenderCtx<'_>,
+    ops: &mut RenderOpIRVec,
+    start_row: usize,
+    start_col: usize,
+    max_width: usize,
+) -> usize {
     let name = node.widget_name().unwrap_or_default();
     match name.as_str() {
         "text" => render_text(node, ops, start_row, start_col, max_width),
@@ -720,17 +738,37 @@ fn render_error(
     max_width: usize,
 ) -> usize {
     let message = node.prop_str("message").unwrap_or_default();
-    let display = format!("⚠ {}", message);
-    let clipped = clip_to_width(&display, max_width);
-    *ops += RenderOpCommon::MoveCursorPositionAbs(Pos::from((col(start_col), row(start_row))));
-    let texts = tui_styled_texts! {
-        tui_styled_text! {
-            @style: new_style!(color_fg: {tui_color!(hex "#FF6666")} bold),
-            @text: clipped.as_str()
-        },
-    };
-    render_tui_styled_texts_into(&texts, ops);
-    1
+    let lines = wrap_to_width(&format!("⚠ {message}"), max_width);
+    for (i, line) in lines.iter().enumerate() {
+        *ops +=
+            RenderOpCommon::MoveCursorPositionAbs(Pos::from((col(start_col), row(start_row + i))));
+        let texts = tui_styled_texts! {
+            tui_styled_text! {
+                @style: new_style!(color_fg: {tui_color!(hex "#FF6666")} bold),
+                @text: line.as_str()
+            },
+        };
+        render_tui_styled_texts_into(&texts, ops);
+    }
+    lines.len()
+}
+
+/// Breaks `text` between words into lines of at most `max_width` cells. A word
+/// that is wider than a line is cut.
+fn wrap_to_width(text: &str, max_width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("starts with one line");
+        if line.is_empty() {
+            *line = clip_to_width(word, max_width);
+        } else if display_width(line) + 1 + display_width(word) <= max_width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(clip_to_width(word, max_width));
+        }
+    }
+    lines
 }
 
 fn render_state_toggle(

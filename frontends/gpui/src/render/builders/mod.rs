@@ -319,7 +319,12 @@ pub fn render(
     if let Some(ref view) = node.collection {
         if let Some(layout) = view.layout() {
             if let Some(renderer) = crate::render::layout_renderer::lookup_renderer(layout.name()) {
-                return renderer.render(node, ctx);
+                // `columns` takes its height from the panel; a board and a
+                // columnar table are as tall as their content.
+                let fills_panel = layout.name() == "columns"
+                    && ctx.placement == crate::views::ShellPlacement::Panel;
+                let lines = renderer.render(node, ctx);
+                return below_notice(view.notice.get_cloned(), lines, fills_panel, ctx);
             }
         }
 
@@ -352,13 +357,43 @@ pub fn render(
         // it as "nothing rendered" — indistinguishable from a real
         // broken-render regression.
         let shell_key = format!("reactive-shell-{:p}", std::sync::Arc::as_ptr(view));
-        return tag(
+        let lines = tag(
             ctx,
             "reactive_shell",
             scrollable_list_wrapper(gpui::AnyView::from(entity), prelude::hashed_id(&shell_key)),
         );
+        return below_notice(view.notice.get_cloned(), lines, true, ctx);
     }
     render_node(node, ctx)
+}
+
+/// `lines` with the notice of their view above them. `fills_panel`: the lines
+/// take their height from the parent, so they get what the notice leaves.
+///
+/// The wrappers carry no element id: an id would give the lines below another
+/// identity, and they would lose their scroll position.
+pub(crate) fn below_notice(
+    notice: Option<std::sync::Arc<holon_frontend::reactive_view_model::ReactiveViewModel>>,
+    lines: AnyElement,
+    fills_panel: bool,
+    ctx: &GpuiRenderContext,
+) -> AnyElement {
+    let Some(notice) = notice else {
+        return lines;
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .when(fills_panel, |d| d.h_full())
+        .child(div().flex_shrink_0().w_full().child(render(&notice, ctx)))
+        .child(
+            div()
+                .w_full()
+                .when(fills_panel, |d| d.flex_1().min_h_0())
+                .child(lines),
+        )
+        .into_any_element()
 }
 
 /// Look up or create a `ReactiveShell` entity for a ReactiveView.

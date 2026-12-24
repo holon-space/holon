@@ -365,6 +365,23 @@ pub fn render_view_model<C: Gfx>(
     node: &ReactiveViewModel,
     ctx: &mut RenderCtx<'_, C>,
 ) {
+    let notice = node
+        .collection
+        .as_ref()
+        .and_then(|view| view.notice.get_cloned());
+    let Some(notice) = notice else {
+        return render_widget(ui, node, ctx);
+    };
+    let mut col = ui.layout(flex::column().align(Align::Stretch));
+    col.child()
+        .item(flex::item())
+        .build(|ui: Ui<'_, C>| render_widget(ui, &notice, ctx));
+    col.child()
+        .item(flex::item().grow())
+        .build(|ui: Ui<'_, C>| render_widget(ui, node, ctx));
+}
+
+fn render_widget<C: Gfx>(ui: Ui<'_, C>, node: &ReactiveViewModel, ctx: &mut RenderCtx<'_, C>) {
     let name = node.widget_name().unwrap_or_default();
     match name.as_str() {
         "text" | "rendered_text" => render_text(ui, node),
