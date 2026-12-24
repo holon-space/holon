@@ -1093,8 +1093,8 @@ impl EditorView {
                     .char_index_to_offset(new_codepoint + anchor_prefix_chars),
                 None => caret_after_converge(prior_cursor, &current, &target),
             };
-            let pos = state.text().offset_to_position(byte_offset);
-            state.set_cursor_position(pos, window, cx);
+            // `set_cursor_position` would also take the window focus.
+            state.set_cursor_offset(byte_offset, cx);
         });
         // The VM buffer was already synced to `target` above, so the deferred
         // re-entrant Change sees `new_text == buffer` → `apply_local_edit`
