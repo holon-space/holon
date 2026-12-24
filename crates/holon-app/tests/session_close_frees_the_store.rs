@@ -3,14 +3,23 @@
 //! @pbt kind harness
 //! @pbt covers session-close-frees-store — the database actor of a session
 //! that is shut down holds the store no longer, the next session boots on the
-//! same file, and a close that fails is an error of the shutdown
+//! same file, and a close that fails is an error of the shutdown; an ended
+//! session frees its database however it ends
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon::api::BackendEngine;
+use holon::di::SessionDatabase;
+use holon::di::session_database::FREE_WITHIN;
 use holon::storage::turso::TursoBackend;
+use holon_api::EntityName;
+use holon_api::OpOrigin;
+use holon_api::Value;
 use holon_frontend::FrontendSession;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
@@ -33,10 +42,52 @@ struct Booted {
     _session: Arc<FrontendSession>,
 }
 
+impl Booted {
+    fn database(&self) -> SessionDatabase {
+        holon_app::session_database(&self.injector).expect("a session on Turso")
+    }
+
+    async fn write(&self, edit: usize) {
+        let params = HashMap::from([
+            ("id".into(), Value::String(format!("block:edit-{edit}"))),
+            (
+                "parent_id".into(),
+                Value::String("block:store-close-page".into()),
+            ),
+            ("content".into(), Value::String(format!("edit {edit}"))),
+        ]);
+        self.injector
+            .resolve::<BackendEngine>()
+            .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::User)
+            .await
+            .unwrap_or_else(|e| panic!("create edit {edit}: {e}"));
+    }
+
+    async fn stop(self) {
+        let database = self.database();
+        holon_app::shutdown_session(&self.injector)
+            .await
+            .expect("shut the session down");
+        drop(self);
+        freed(&database).await;
+    }
+}
+
+async fn freed(database: &SessionDatabase) {
+    database
+        .freed(FREE_WITHIN)
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+}
+
 async fn boot(vault: &Path, state: &Path) -> Booted {
+    boot_on(vault, state, state.join(DB_FILE)).await
+}
+
+async fn boot_on(vault: &Path, state: &Path, database: PathBuf) -> Booted {
     let (session, _engine, injector) = crate::isolated_boot::new_from_config_with_di(
         HolonConfig {
-            db_path: Some(state.join(DB_FILE)),
+            db_path: Some(database),
             vault: VaultConfig {
                 root: Some(vault.to_path_buf()),
             },
@@ -115,4 +166,70 @@ fn a_store_that_does_not_close_ends_the_session_with_an_error() {
         let error = format!("{:#}", answer.expect_err("the store did not close"));
         assert!(error.contains("Turso actor shutdown failed"), "{error}");
     });
+}
+
+// The ends below are a closed list, so each has a test of its own.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_stopped_with_work_running_frees_its_database() {
+    let vault = vault_with_page();
+    let state = tempfile::tempdir().expect("state dir");
+    let session = boot(vault.path(), state.path()).await;
+    for edit in 0..20 {
+        session.write(edit).await;
+    }
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stop_is_an_error_and_the_database_is_free() {
+    let vault = vault_with_page();
+    let state = tempfile::tempdir().expect("state dir");
+    let session = boot(vault.path(), state.path()).await;
+    let database = session.database();
+    holon_app::shutdown_session(&session.injector)
+        .await
+        .expect("the first stop");
+    let second = holon_app::shutdown_session(&session.injector).await;
+    let error = format!("{:#}", second.expect_err("the store is closed already"));
+    assert!(error.contains("Turso actor shutdown failed"), "{error}");
+    drop(session);
+    freed(&database).await;
+}
+
+/// Its tasks run on without a stop, so the runtime ends them.
+#[test]
+fn a_session_dropped_without_a_stop_frees_its_database_with_its_runtime() {
+    let vault = vault_with_page();
+    let state = tempfile::tempdir().expect("state dir");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let session = runtime.block_on(boot(vault.path(), state.path()));
+    let database = session.database();
+    drop(session);
+    drop(runtime);
+    assert_eq!(database.owners(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_leaves_the_database_of_another_open() {
+    let vaults = [vault_with_page(), vault_with_page()];
+    let states = [(); 2].map(|()| tempfile::tempdir().expect("state dir"));
+    let ends = boot(vaults[0].path(), states[0].path()).await;
+    let stays = boot(vaults[1].path(), states[1].path()).await;
+    ends.stop().await;
+    assert!(stays.database().owners() > 0);
+    stays.write(0).await;
+    stays.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_on_memory_frees_its_database() {
+    let vault = vault_with_page();
+    let state = tempfile::tempdir().expect("state dir");
+    for _ in 0..2 {
+        boot_on(vault.path(), state.path(), PathBuf::from(":memory:"))
+            .await
+            .stop()
+            .await;
+    }
 }
