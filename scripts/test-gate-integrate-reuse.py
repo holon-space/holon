@@ -59,6 +59,7 @@ READER_MODULES = {
     f"{INTEGRATION} boot_suite::share_mount_boot_writeback::": {LIST},
     f"{INTEGRATION} keystone_tour::": {LIST},
     f"{INTEGRATION} catalog_suite::invariant_doc_links::": REGISTER,
+    f"{INTEGRATION} catalog_suite::no_tracked_proptest_regressions::": {EVIDENCE},
 }
 FAILED = {
     "hand-authored": ["case-one", "case-two"],
@@ -112,9 +113,12 @@ BASE = {LIST: "rows 0", EVIDENCE + "a/run.log.zst": "e0", MAP: "map 0", "crates/
         "crates/x/tests/t.rs": "test 0", "Cargo.lock": "lock 0", "scripts/tool.sh": "tool 0",
         "docs/Testing/Other.md": "other 0", "docs/Testing/known-red-evidence-notes.md": "notes 0"}
 GREEN, KNOWN, RED, BARE = "green", "green with known reds", "red with ids", "red without ids"
+# windowed-gate names only its novel reds as failed: a unit that the old list excused is in no id.
+RED_BESIDE_KNOWN = "red with ids beside a known red"
+WITH_IDS = (RED, RED_BESIDE_KNOWN)
 SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART = "skipped", "narrowed", "log missing", "record missing", "log part missing"
 NO_FIELD = {f"without the field {f}": f for f in ("gate", "tip", "job", "full", "exit")}
-STATES = [GREEN, KNOWN, RED, BARE, SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART, *NO_FIELD]
+STATES = [GREEN, KNOWN, RED, RED_BESIDE_KNOWN, BARE, SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART, *NO_FIELD]
 
 
 def edit(path, content):
@@ -150,9 +154,9 @@ def expected(step, rows, contents):
     if state in (BARE, NO_RECORD, NO_LOG) or NO_FIELD.get(state) in ("job", "exit"):
         return "run"
     seen = ({register_class(p) for p in differ} | ({COMMIT} if at != last else set())) & READS[step]
-    ids = FAILED[step] if state == RED else []
+    ids = FAILED[step] if state in WITH_IDS else []
     if seen:
-        if step not in JUDGES_BY_LIST or state in (KNOWN, NO_PART):
+        if step not in JUDGES_BY_LIST or state in (KNOWN, NO_PART) or (step == "windowed-gate" and state == RED_BESIDE_KNOWN):
             return "run"
         if step == "extra-nextest":
             ids = ids + [m for m, files in READER_MODULES.items() if files & seen]
@@ -163,7 +167,7 @@ def job_log(step, state):
     ts = "2026-12-24T05:01:34Z "
     known = {"hand-authored": "hand-authored: pass-with-note (known reds only)",
              "extra-nextest": "extra nextest: pass-with-note (known reds only)"}
-    body = [f"windowed-gate: wall=475.5s serial-sum=858.0s PASS=129 KNOWN-RED={4 if state == KNOWN else 0} FLAKY=0 RED=0 HUNG=0"
+    body = [f"windowed-gate: wall=475.5s serial-sum=858.0s PASS=129 KNOWN-RED={4 if state in (KNOWN, RED_BESIDE_KNOWN) else 0} FLAKY=0 RED=0 HUNG=0"
             if step == "windowed-gate" else known.get(step, "ok") if state == KNOWN else "ok"]
     part = [] if state == NO_PART else [f"== landing [1]: {step} ==", *body]
     return "".join(ts + line + "\n" for line in
@@ -179,8 +183,8 @@ def seed(home, step, k, row, tip):
     if state == SKIPPED:
         line.update(skipped=True, reason="reused", reused_from="x", log="x")
     else:
-        line.update(exit=12 if state in (RED, BARE) else 0, full=True, reason="full run", cont=True)
-        if state == RED:
+        line.update(exit=12 if state in (*WITH_IDS, BARE) else 0, full=True, reason="full run", cont=True)
+        if state in WITH_IDS:
             line["failed"] = FAILED[step]
         if state == NARROWED:
             line["only"] = ["some id"]
@@ -269,7 +273,7 @@ def check_decision(home, repo, line, case):
         else:
             k, at, ids = want
             job = f"old-{step}-{k}"
-            red = rows[step][k]["state"] == RED
+            red = rows[step][k]["state"] in WITH_IDS
             modules = sorted(set(ids) - set(FAILED[step] if red else []))
             old = [tips[at]] if tips[at] != tips[-1] else []
             want_text = f"{'narrow' if ids else 'reused'} {[job, '-' if ids else str(home / 'jobs' / f'{job}.log'), *old]} {modules}"
@@ -347,7 +351,7 @@ def row(at, state=GREEN, gate="same"):
 
 
 def every(*rows):
-    return {step: [r if r["state"] != RED or step in FAILED else {**r, "state": BARE} for r in rows] for step in READS}
+    return {step: [r if r["state"] not in WITH_IDS or step in FAILED else {**r, "state": BARE} for r in rows] for step in READS}
 
 
 ROWS_CHANGE = [edit(LIST, "rows 1"), edit(EVIDENCE + "b/run.log.zst", "e1"), edit(MAP, "map 1")]
@@ -380,7 +384,7 @@ PAIRS = {
 def fixed_cases():
     cases = [{"name": f"green row at commit {at}", "commits": LINE, "rows": every(row(at)), "gate": at == AFTER_CODE} for at in range(TIP + 1)]
     cases += [{"name": f"{state} row before the register change", "commits": LINE, "rows": every(row(AFTER_CODE, state)),
-               "gate": state == RED} for state in STATES[1:]]
+               "gate": state in WITH_IDS} for state in STATES[1:]]
     cases += [{"name": f"{state} row on the tip", "commits": LINE, "rows": every(row(TIP, state))}
               for state in (KNOWN, RED, NO_LOG)]
     # Whether a tip counts is the same question for each step, so one gate asks it of all these tips.
@@ -434,16 +438,16 @@ def drawn_case(rng, n):
     for step in READS:
         for _ in range(rng.randint(0, 3)):
             at = rng.choice([*range(len(commits) + 1), *range(len(commits) + 1), "sibling", "unknown"])
-            state = rng.choice([s for s in STATES if s != RED or step in FAILED])
+            state = rng.choice([s for s in STATES if s not in WITH_IDS or step in FAILED])
             rows[step].append(row(at, state, rng.choice(["same", "same", "same", "other"])))
     return {"name": f"drawn {n}", "commits": commits, "rows": rows}
 
 
 def reader_modules_in_the_sources():
-    """The test modules that load the list or name a register file, without those extra-nextest never runs."""
+    """The test modules that load the list, name a register file or walk the whole repository, without those extra-nextest never runs."""
     profile = tomllib.loads((REPO / ".config/nextest.toml").read_text())["profile"]["load-tolerant"]["default-filter"]
     left_out = set(re.findall(rf"binary_id\({INTEGRATION}\) & test\(/\^(\w+)::/\)", profile.rsplit("& not (", 1)[1]))
-    names = re.compile(r"\bKnownReds\b|KeystoneKnownReds|known-red-evidence|FeatureMap\.md|join\(\"docs\"\)")
+    names = re.compile(r"\bKnownReds\b|KeystoneKnownReds|known-red-evidence|FeatureMap\.md|join\(\"docs\"\)|\bwalk\(&root,")
     found = set()
     for path in sorted([*REPO.glob("crates/**/*.rs"), *REPO.glob("frontends/**/*.rs")]):
         parts = path.relative_to(REPO).parts
@@ -461,6 +465,18 @@ def reader_modules_in_the_sources():
             continue
         found.add(f"{'/'.join(parts[1:i])}{'::integration' if folder == 'tests' else ''} {module}::")
     return found
+
+
+def check_red_rows_without_log(home, repo, line):
+    """A red row whose log is gone cannot show what the old list excused, so its step runs in full."""
+    tips = line[0]
+    lay_out(home, line, every(row(AFTER_CODE, RED)))
+    for log in (home / "jobs").iterdir():
+        log.unlink()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FLOW_", "GATE_", "HOLON_BUILD_"))}
+    out = subprocess.run(["bash", str(harness.INTEGRATE), "--decide", "gate-new", tips[-1], str(home / "jobs")], cwd=repo,
+                         env={**env, "HOME": str(home)}, stdout=subprocess.PIPE, text=True, check=True).stdout
+    return [f"red row without its log: {step}: expected run, got {out}" for step in JUDGES_BY_LIST if f"{step}: run\n" not in out]
 
 
 def main():
@@ -485,6 +501,8 @@ def main():
         built = dict(zip(lines, pool.map(build, repos.values(), lines.values())))
         runs = [pool.submit(what, SCRATCH / f"{what.__name__}{n}", repos[id(cases[n]["commits"])], built[id(cases[n]["commits"])], cases[n])
                 for what, numbers in ((check_gate, whole), (check_decision, range(len(cases)))) for n in numbers]
+        if id(LINE) in repos:
+            runs.append(pool.submit(check_red_rows_without_log, SCRATCH / "no_log", repos[id(LINE)], built[id(LINE)]))
         bad = [b for r in runs for b in r.result()]
     print("\n".join(bad))
     print(f"[gate-integrate-reuse] {'FAIL' if bad else 'PASS'}: {len(cases)} cases, {len(whole)} of them through the whole gate, {len(bad)} wrong, seed {seed_}")
