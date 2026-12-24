@@ -155,7 +155,7 @@ async fn eventually_on_disk(env: &TestEnvironment, name: &str, needle: &str) {
 }
 
 /// Every conflict copy in the vault, with its text.
-async fn conflict_copies(env: &TestEnvironment) -> Vec<(std::path::PathBuf, String)> {
+pub(crate) async fn conflict_copies(env: &TestEnvironment) -> Vec<(std::path::PathBuf, String)> {
     let scanned = holon_filesystem::FileSystem::scan_directory(env.org_fs.as_ref(), env.org_root())
         .await
         .expect("scan the vault");
@@ -171,7 +171,7 @@ async fn conflict_copies(env: &TestEnvironment) -> Vec<(std::path::PathBuf, Stri
 }
 
 /// The `Debug` text of every current condition.
-fn conditions(env: &TestEnvironment) -> Vec<String> {
+pub(crate) fn conditions(env: &TestEnvironment) -> Vec<String> {
     env.injector()
         .expect("injector")
         .resolve::<Arc<holon_conditions::ConditionBus>>()

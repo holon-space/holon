@@ -7,6 +7,7 @@ mod convert_block_to_page_materializes_child_file;
 mod copied_heading_children_keep_their_rows;
 mod doc_id_writeback_stability;
 mod idless_external_reedit_dup;
+mod indented_source_block_keeps_its_first_line;
 mod journals_folder_is_the_seeded_page;
 mod journals_seed_file_collision;
 mod local_vault_fidelity;

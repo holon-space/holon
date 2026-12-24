@@ -387,20 +387,13 @@ pub fn projection_degraded_key() -> holon_conditions::condition_bus::ConditionKe
 }
 
 /// Whether the SQL sink writes nothing for a content-only update to
-/// `new_content` of a block whose previous content was `old_content`. Such an
-/// op carries no `content_type`, so the sink canonicalizes it as text. A text
-/// block was always stored as text; a source block may have been stored as
-/// either kind, so for it only a content both kinds store alike counts.
-pub fn content_update_unwritten(
-    old_content: &str,
-    old_type: ContentType,
-    new_content: &str,
-) -> bool {
+/// `new_content` of a block of kind `kind` whose previous content was
+/// `old_content`: the sink stores both in the form of that kind.
+pub fn content_update_unwritten(old_content: &str, kind: ContentType, new_content: &str) -> bool {
     use holon_api::content_canonical::canonicalize_stored_content;
-    let stored = canonicalize_stored_content(old_content, false);
-    let one_kind =
-        old_type != ContentType::Source || stored == canonicalize_stored_content(old_content, true);
-    one_kind && canonicalize_stored_content(new_content, false) == stored
+    let is_source = kind == ContentType::Source;
+    canonicalize_stored_content(new_content, is_source)
+        == canonicalize_stored_content(old_content, is_source)
 }
 
 /// The blocks `ops` name.
@@ -3174,7 +3167,9 @@ fn block_diff_params(old: &SnapshotBlock, new: &SnapshotBlock) -> holon_api::Sto
     if old.parent_id != new.parent_id {
         params.insert("parent_id".into(), Value::String(new.parent_id.to_string()));
     }
-    if old.content != new.content {
+    // The sink's stored form of the text depends on the kind, so a new kind
+    // carries the text with it.
+    if old.content != new.content || old.content_type != new.content_type {
         params.insert("content".into(), Value::String(new.content.clone()));
     }
     if old.content_type != new.content_type {
