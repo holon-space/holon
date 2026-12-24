@@ -5489,6 +5489,7 @@ dependencies = [
  "futures-signals",
  "holon-api",
  "holon-app",
+ "holon-conditions",
  "holon-frontend",
  "holon-integration-tests",
  "holon-mcp",
