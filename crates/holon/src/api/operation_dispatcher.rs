@@ -36,6 +36,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::api::guard_world::GuardQuery;
+use crate::di::LateService;
 
 /// The param keys an operation names its subject in, and so the keys every
 /// subject-bound gate binds to: the ADR 0028 boundary seam and the write tier
@@ -2768,6 +2769,9 @@ pub struct OperationModule;
 impl Module for OperationModule {
     // arch-gap: PN-DI-READS
     fn configure(&self, injector: &Injector) -> std::result::Result<(), fluxdi::Error> {
+        injector.provide::<LateService<OperationDispatcher>>(Provider::root(|_| {
+            Shared::new(LateService::new())
+        }));
         injector.provide::<OperationDispatcher>(Provider::root_async(|r| async move {
             let providers = r
                 .try_resolve_all_async::<dyn OperationProvider>()
@@ -2961,7 +2965,10 @@ impl Module for OperationModule {
                 .assert_declared_arcs_match_schema(&BuiltinSchemas)
                 .expect("[OperationModule] arc-schema startup check failed");
 
-            Shared::new(dispatcher)
+            let dispatcher = Shared::new(dispatcher);
+            r.resolve::<LateService<OperationDispatcher>>()
+                .fill(&dispatcher);
+            dispatcher
         }));
 
         // The door vault ingest uses for the declared-type rows a file format

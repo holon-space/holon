@@ -1351,9 +1351,8 @@ impl Module for OrgModeModule {
                     holon_capability::registry::shipped_profiles()
                         .expect("the shipped capability profiles must parse"),
                 );
-                Arc::new(crate::rehome_entity::RehomeEntityProvider::new(
-                    resolver, registry,
-                )) as Arc<dyn OperationProvider>
+                Arc::new(crate::rehome_entity::RehomeEntityProvider::new(&resolver, registry).await)
+                    as Arc<dyn OperationProvider>
             },
         ));
 
@@ -1386,9 +1385,9 @@ impl Module for OrgModeModule {
                     holon_capability::registry::shipped_profiles()
                         .expect("the shipped capability profiles must parse"),
                 );
-                Arc::new(crate::type_admission::TypeAdmissionProvider::new(
-                    resolver, registry,
-                )) as Arc<dyn OperationProvider>
+                Arc::new(
+                    crate::type_admission::TypeAdmissionProvider::new(&resolver, registry).await,
+                ) as Arc<dyn OperationProvider>
             },
         ));
 

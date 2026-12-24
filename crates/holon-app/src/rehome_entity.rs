@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fluxdi::Injector;
+use holon::api::operation_dispatcher::OperationDispatcher;
 use holon::core::queryable_cache::QueryableCache;
+use holon::di::LateRef;
+use holon::di::LateService;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OperationDescriptor;
@@ -65,22 +68,27 @@ impl RehomeTarget {
 }
 
 pub struct RehomeEntityProvider {
-    /// Resolved lazily, never at construction: this provider is itself a member
-    /// of the set the dispatcher is built from, so resolving either at wiring
-    /// time would be a cycle. Resolving the SHARED `BlockOrdering` and router
-    /// also keeps this operation off any write path of its own — a second
-    /// `SqlBlockOperations` built here would be a Loro-blind writer.
-    injector: Injector,
+    /// The SHARED ordering: a second `SqlBlockOperations` built here would be a
+    /// Loro-blind writer.
+    ordering: Arc<dyn BlockOrdering>,
+    blocks: Arc<QueryableCache<holon_api::block::Block>>,
+    /// Late: this provider is a part of the dispatcher.
+    dispatcher: LateRef<OperationDispatcher>,
     registry: Arc<ProfileRegistry>,
 }
 
 impl RehomeEntityProvider {
-    pub fn new(injector: Injector, registry: Arc<ProfileRegistry>) -> Self {
-        Self { injector, registry }
-    }
-
-    async fn ordering(&self) -> Arc<dyn BlockOrdering> {
-        self.injector.resolve_async::<dyn BlockOrdering>().await
+    pub async fn new(injector: &Injector, registry: Arc<ProfileRegistry>) -> Self {
+        Self {
+            ordering: injector.resolve_async::<dyn BlockOrdering>().await,
+            blocks: injector
+                .resolve_async::<QueryableCache<holon_api::block::Block>>()
+                .await,
+            dispatcher: injector
+                .resolve::<LateService<OperationDispatcher>>()
+                .reference(),
+            registry,
+        }
     }
 
     /// The authority that answers which document holds a block, built over the
@@ -95,14 +103,12 @@ impl RehomeEntityProvider {
     /// operation reports is measured rather than guaranteed fresh — nothing
     /// refuses on it. A caller needing an authoritative post-move home must
     /// re-read after settle.
-    async fn authority(&self) -> BlockHomeAuthority {
-        let cache = self
-            .injector
-            .resolve_async::<QueryableCache<holon_api::block::Block>>()
-            .await;
+    fn authority(&self) -> BlockHomeAuthority {
         BlockHomeAuthority::new(
-            Arc::new(crate::turso_seams::CacheBlockReader::new(cache)),
-            self.ordering().await,
+            Arc::new(crate::turso_seams::CacheBlockReader::new(
+                self.blocks.clone(),
+            )),
+            self.ordering.clone(),
         )
     }
 
@@ -128,7 +134,7 @@ impl RehomeEntityProvider {
     /// for what that costs and why nothing refuses on the post-move read.
     async fn placement_now(&self, id: &EntityUri) -> Result<(Option<DurableFormat>, bool)> {
         let mut memo = HomeBurstMemo::default();
-        let authority = self.authority().await;
+        let authority = self.authority();
         let placement = authority
             .locate(id.as_str(), &mut memo)
             .await
@@ -256,8 +262,7 @@ impl OperationProvider for RehomeEntityProvider {
         let RehomeTarget::HolonNative = RehomeTarget::parse(target)?;
 
         let children = self
-            .ordering()
-            .await
+            .ordering
             .children(&id)
             .await
             .map_err(|e| format!("{REHOME_ENTITY_OP}: reading `{id}`'s children: {e}"))?;
@@ -308,10 +313,7 @@ impl OperationProvider for RehomeEntityProvider {
                 confirm.clone(),
             );
         }
-        let dispatcher = self
-            .injector
-            .resolve_async::<holon::api::operation_dispatcher::OperationDispatcher>()
-            .await;
+        let dispatcher = self.dispatcher.get(REHOME_ENTITY_OP).await?;
         let mut result = dispatcher
             .execute_operation(entity_name, "move_block", move_params)
             .await?;

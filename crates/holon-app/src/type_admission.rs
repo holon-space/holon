@@ -29,6 +29,10 @@
 use std::sync::Arc;
 
 use fluxdi::Injector;
+use holon::api::operation_dispatcher::OperationDispatcher;
+use holon::di::DbHandleProvider;
+use holon::di::LateRef;
+use holon::di::LateService;
 use holon_api::EntityName;
 use holon_api::OperationDescriptor;
 use holon_api::OperationParam;
@@ -41,6 +45,7 @@ use holon_capability::check_declared_homes_exist;
 use holon_core::OperationProvider;
 use holon_core::OperationResult;
 use holon_core::Result;
+use holon_core::TypeWriteAuthority;
 use holon_core::storage::types::StorageEntity;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoArtifacts;
@@ -291,18 +296,26 @@ pub fn declare_type_descriptor() -> OperationDescriptor {
 }
 
 /// Serves [`declare_type_descriptor`] through the dispatcher.
-///
-/// Resolves its collaborators lazily for the same reason [`crate::move_guard`]
-/// does: this provider is a member of the set the dispatcher is built from, so
-/// resolving at construction would be a cycle.
 pub struct TypeAdmissionProvider {
-    injector: Injector,
+    db: Arc<dyn DbHandleProvider>,
+    types: Arc<TypeRegistry>,
+    authority: Arc<dyn TypeWriteAuthority>,
+    /// Late: this provider is a part of the dispatcher.
+    dispatcher: LateRef<OperationDispatcher>,
     profiles: Arc<ProfileRegistry>,
 }
 
 impl TypeAdmissionProvider {
-    pub fn new(injector: Injector, profiles: Arc<ProfileRegistry>) -> Self {
-        Self { injector, profiles }
+    pub async fn new(injector: &Injector, profiles: Arc<ProfileRegistry>) -> Self {
+        Self {
+            db: injector.resolve_async::<dyn DbHandleProvider>().await,
+            types: injector.resolve_async::<TypeRegistry>().await,
+            authority: injector.resolve_async::<dyn TypeWriteAuthority>().await,
+            dispatcher: injector
+                .resolve::<LateService<OperationDispatcher>>()
+                .reference(),
+            profiles,
+        }
     }
 }
 
@@ -333,27 +346,14 @@ impl OperationProvider for TypeAdmissionProvider {
         let type_def: TypeDefinition = serde_json::from_str(definition)
             .map_err(|e| format!("{DECLARE_TYPE_OP}: 'definition' is not a TypeDefinition: {e}"))?;
 
-        let db = self
-            .injector
-            .resolve_async::<dyn holon::di::DbHandleProvider>()
-            .await
-            .handle();
-        let registry = self.injector.resolve_async::<TypeRegistry>().await;
-        let dispatcher = self
-            .injector
-            .resolve_async::<holon::api::operation_dispatcher::OperationDispatcher>()
-            .await;
-        let authority = self
-            .injector
-            .resolve_async::<dyn holon_core::TypeWriteAuthority>()
-            .await;
+        let dispatcher = self.dispatcher.get(DECLARE_TYPE_OP).await?;
 
         declare_type_admitted(
             &self.profiles,
             &type_def,
-            authority.as_ref(),
-            &db,
-            &registry,
+            self.authority.as_ref(),
+            &self.db.handle(),
+            &self.types,
             &dispatcher,
         )
         .await?;

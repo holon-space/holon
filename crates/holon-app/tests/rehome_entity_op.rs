@@ -62,9 +62,10 @@ async fn engine(db_path: std::path::PathBuf) -> Arc<holon::api::BackendEngine> {
                     let registry = Arc::new(
                         holon_capability::registry::shipped_profiles().expect("profiles parse"),
                     );
-                    Arc::new(holon_app::rehome_entity::RehomeEntityProvider::new(
-                        resolver, registry,
-                    )) as Arc<dyn holon_core::OperationProvider>
+                    Arc::new(
+                        holon_app::rehome_entity::RehomeEntityProvider::new(&resolver, registry)
+                            .await,
+                    ) as Arc<dyn holon_core::OperationProvider>
                 },
             ));
             Ok(())

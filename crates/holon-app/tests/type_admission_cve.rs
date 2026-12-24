@@ -79,9 +79,10 @@ async fn boot_fresh_db(
                     let profiles = Arc::new(
                         holon_capability::registry::shipped_profiles().expect("profiles parse"),
                     );
-                    Arc::new(holon_app::type_admission::TypeAdmissionProvider::new(
-                        resolver, profiles,
-                    )) as Arc<dyn holon_core::OperationProvider>
+                    Arc::new(
+                        holon_app::type_admission::TypeAdmissionProvider::new(&resolver, profiles)
+                            .await,
+                    ) as Arc<dyn holon_core::OperationProvider>
                 },
             ));
             Ok(())
