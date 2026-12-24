@@ -59,6 +59,9 @@ use proptest_state_machine::StateMachineTest;
 /// declares the keyword itself.
 type StoredState = (&'static str, Option<&'static str>);
 
+/// Each task with a target that it requires.
+type Edges = Vec<(String, String)>;
+
 const TODO: StoredState = ("TODO", None);
 const DONE: StoredState = ("DONE", None);
 const CANCELLED: StoredState = ("CANCELLED", None);
@@ -808,31 +811,29 @@ impl PetriRefState {
     /// requires the one that waits for it as its next sibling.
     fn gen_close_circle(&self) -> Option<BoxedStrategy<PetriTransition>> {
         let open = self.open_drawn_ids();
-        let mut circles: Vec<BoxedStrategy<Vec<(String, String)>>> = vec![];
+        let mut circles: Vec<(u32, BoxedStrategy<Edges>)> = vec![];
         for size in [2, 3] {
             if open.len() >= size {
-                circles.push(
-                    prop::sample::subsequence(open.clone(), size)
-                        .prop_shuffle()
-                        .prop_map(|tasks| {
-                            let targets = tasks.iter().cycle().skip(1);
-                            tasks.iter().cloned().zip(targets.cloned()).collect()
-                        })
-                        .boxed(),
-                );
+                let circle = prop::sample::subsequence(open.clone(), size)
+                    .prop_shuffle()
+                    .prop_map(|tasks| {
+                        let targets = tasks.iter().cycle().skip(1);
+                        tasks.iter().cloned().zip(targets.cloned()).collect()
+                    });
+                circles.push((1, circle.boxed()));
             }
         }
-        let next_siblings: Vec<Vec<(String, String)>> = open
+        let next_siblings: Vec<Edges> = open
             .iter()
             .filter_map(|id| Some((self.awaited_sibling(&self.blocks[id])?, id.clone())))
             .filter(|(sibling, _)| open.contains(sibling))
             .map(|edge| vec![edge])
             .collect();
         if !next_siblings.is_empty() {
-            circles.push(prop::sample::select(next_siblings).boxed());
+            circles.push((3, prop::sample::select(next_siblings).boxed()));
         }
         (!circles.is_empty()).then(|| {
-            prop::strategy::Union::new(circles)
+            prop::strategy::Union::new_weighted(circles)
                 .prop_map(|edges| PetriTransition::CloseCircle { edges })
                 .boxed()
         })
@@ -977,7 +978,7 @@ impl ReferenceStateMachine for PetriRefState {
         ];
         strategies.extend(state.gen_update_block().map(|s| (1, s)));
         strategies.extend(state.gen_switch_target().map(|s| (2, s)));
-        strategies.extend(state.gen_close_circle().map(|s| (1, s)));
+        strategies.extend(state.gen_close_circle().map(|s| (2, s)));
         strategies.extend(state.gen_delete_block().map(|s| (1, s)));
         strategies.extend(state.gen_fire_transition().map(|s| (1, s)));
 
@@ -2867,59 +2868,213 @@ fn petri_e2e_pbt_second_half() {
     check_half_of_the_drawn_vaults();
 }
 
-/// Half of the cases with fresh random input, so that two tests run them side
-/// by side. Fewer than 128 cases can miss a kind that is demanded below.
+fn create(task: RefBlock) -> PetriTransition {
+    PetriTransition::CreateBlock {
+        id: task.id,
+        parent_id: task.parent_id,
+        content: task.content,
+        base_text: task.base_text,
+        has_sequential_dep: task.has_sequential_dep,
+        executor: task.executor,
+        is_question: task.is_question,
+        wiki_links: task.wiki_links,
+        task_state: task.task_state,
+        priority: task.priority,
+        deadline: task.deadline,
+        duration: task.duration_minutes,
+        requires: task.requires,
+    }
+}
+
+/// `(kinds, operations that bring them into a vault)`: each kind of input that
+/// `kinds_of` knows is in at least one case.
+fn fixed_histories() -> Vec<(Vec<&'static str>, Vec<PetriTransition>)> {
+    let own = |id| create(own_task(id, &[]));
+    let requires = |ids: &[&str]| create(after(ids, own_task("b", &[])));
+    let linked = |kinds: &[&'static str]| {
+        let links: Vec<Link> = kinds
+            .iter()
+            .map(|kind| Link {
+                kind,
+                ..link(&link_target(kind, 0, "a"))
+            })
+            .collect();
+        create(own_task("a", &links))
+    };
+    let set_state = |state| PetriTransition::UpdateBlock {
+        id: "a".to_string(),
+        new_priority: None,
+        new_deadline: None,
+        new_state: Some(state),
+    };
+    let circle = |edges: &[(&str, &str)]| PetriTransition::CloseCircle {
+        edges: edges
+            .iter()
+            .map(|(task, target)| (task.to_string(), target.to_string()))
+            .collect(),
+    };
+    let computed = |by_priority| Minutes::Computed {
+        base: 30.0,
+        by_priority,
+    };
+    let prototype = |default_duration, delegate_duration| {
+        PetriTransition::SetPrototype(RefPrototypeBlock {
+            default_duration,
+            delegate_duration,
+            ..BUILT_IN_PROTOTYPE
+        })
+    };
+    let mut doubled = after(&["a"], own_task("b", &[]));
+    doubled.requires.doubled_by_the_view = true;
+
+    let mut histories = vec![
+        (vec![SAME_LINK], vec![linked(&["report", "report"])]),
+        (vec![TWO_SPELLINGS], vec![linked(&["Doc A", "Doc/A"])]),
+        (
+            vec![NOW_TASK],
+            vec![create(in_state(("NOW", None), own_task("a", &[])))],
+        ),
+        (vec![TARGET_ITSELF, CIRCLE_OF_ONE], vec![requires(&["b"])]),
+        (vec![TARGET_NOTE, WAITS_FOR_NOTE], vec![requires(&[NOTE])]),
+        (vec![TARGET_QUESTION], vec![requires(&[OPEN_QUESTION])]),
+        (
+            vec![TARGET_MISSING, WAITS_FOR_MISSING],
+            vec![requires(&[NOWHERE])],
+        ),
+        (
+            vec![TARGET_OPEN, WAITS_FOR_OPEN, BLOCKED_BY_REQUIREMENT_ONLY],
+            vec![own("a"), requires(&["a"])],
+        ),
+        (
+            vec![TARGET_DONE, FREED_BY_REQUIREMENTS],
+            vec![create(done(own_task("a", &[]))), requires(&["a"])],
+        ),
+        (
+            vec![TARGET_DONE_BY_ANOTHER_KEYWORD],
+            vec![
+                create(in_state(CANCELLED, own_task("a", &[]))),
+                requires(&["a"]),
+            ],
+        ),
+        (vec![SAME_TARGET], vec![own("a"), requires(&["a", "a"])]),
+        (vec![TWO_TARGETS], vec![own("a"), requires(&["a", NOTE])]),
+        (
+            vec![THREE_TARGETS],
+            vec![own("a"), requires(&["a", NOTE, NOWHERE])],
+        ),
+        (vec![DOUBLED_BY_THE_VIEW], vec![own("a"), create(doubled)]),
+        (
+            vec![COMES_IN],
+            vec![own("a"), requires(&["a"]), set_state(DONE)],
+        ),
+        (
+            vec![GOES_OUT],
+            vec![
+                create(done(own_task("a", &[]))),
+                requires(&["a"]),
+                set_state(TODO),
+            ],
+        ),
+        (
+            vec![CIRCLE_OF_TWO],
+            vec![own("a"), own("b"), circle(&[("a", "b"), ("b", "a")])],
+        ),
+        (
+            vec![CIRCLE_OF_MORE],
+            vec![
+                own("a"),
+                own("b"),
+                own("c"),
+                circle(&[("a", "b"), ("b", "c"), ("c", "a")]),
+            ],
+        ),
+        (
+            vec![CIRCLE_THROUGH_SIBLING],
+            vec![
+                own("a"),
+                create(next(own_task("b", &[]))),
+                circle(&[("a", "b")]),
+            ],
+        ),
+        (
+            vec![COMPUTED_DEFAULT],
+            vec![own("a"), prototype(computed(0.0), None)],
+        ),
+        (
+            vec![DEFAULT_BY_PRIORITY],
+            vec![own("a"), prototype(computed(7.0), None)],
+        ),
+        (
+            vec![COMPUTED_DELEGATE],
+            vec![
+                create(delegated_task("a", "Kat", &[])),
+                prototype(Minutes::Literal(60.0), Some(computed(7.0))),
+            ],
+        ),
+    ];
+    histories.extend(LINK_KINDS.map(|kind| (vec![kind], vec![linked(&[kind])])));
+    histories.extend(REQUIRES_KEYS.map(|key| {
+        let mut task = after(&["a"], own_task("b", &[]));
+        task.requires.key = key;
+        (vec![key], vec![own("a"), create(task)])
+    }));
+    histories
+}
+
+/// The kinds of input that the operations bring into the vault `start`.
+fn kinds_of(start: &PetriRefState, operations: &[PetriTransition]) -> BTreeSet<&'static str> {
+    let mut vault = start.clone();
+    let mut kinds = BTreeSet::new();
+    for operation in operations {
+        kinds.extend(drawn_kinds(&vault, operation));
+        let after = PetriRefState::apply(vault.clone(), operation);
+        if let PetriTransition::UpdateBlock { id, .. } = operation {
+            kinds.extend(after.moves_of_waiting_tasks(&vault, id));
+        }
+        vault = after;
+        kinds.extend(vault.requirement_effects());
+        kinds.extend(vault.wait_kinds());
+    }
+    kinds
+}
+
+/// The fixed histories, then half of the cases with fresh random input, so that
+/// two tests run them side by side.
 fn check_half_of_the_drawn_vaults() {
     let config = ProptestConfig {
         failure_persistence: None,
         cases: ProptestConfig::default().cases.div_ceil(2).max(128),
         ..ProptestConfig::default()
     };
+    let mut fixed: BTreeSet<&str> = BTreeSet::new();
+    for (kinds, operations) in fixed_histories() {
+        println!("fixed history: {kinds:?}");
+        let start = PetriRefState::with_canaries();
+        let brought = kinds_of(&start, &operations);
+        for kind in kinds {
+            assert!(brought.contains(kind), "{kind:?} is not in {brought:?}");
+            fixed.insert(kind);
+        }
+        PetriSUT::test_sequential(config.clone(), start, operations, None);
+    }
     let drawn: RefCell<BTreeMap<&str, usize>> = RefCell::default();
     TestRunner::new(config.clone())
         .run(
             &PetriRefState::sequential_strategy(5..20),
             |(state, operations, seen)| {
-                let mut vault = state.clone();
-                for operation in &operations {
-                    let mut kinds = drawn_kinds(&vault, operation);
-                    let after = PetriRefState::apply(vault.clone(), operation);
-                    if let PetriTransition::UpdateBlock { id, .. } = operation {
-                        kinds.extend(after.moves_of_waiting_tasks(&vault, id));
-                    }
-                    vault = after;
-                    kinds.extend(vault.requirement_effects());
-                    kinds.extend(vault.wait_kinds());
-                    for kind in kinds {
-                        *drawn.borrow_mut().entry(kind).or_default() += 1;
-                    }
+                for kind in kinds_of(&state, &operations) {
+                    assert!(fixed.contains(kind), "no fixed history for {kind:?}");
+                    *drawn.borrow_mut().entry(kind).or_default() += 1;
                 }
                 PetriSUT::test_sequential(config.clone(), state, operations, seen);
                 Ok(())
             },
         )
         .unwrap();
-    let drawn = drawn.into_inner();
-    println!("drawn blocks of each kind: {drawn:?}");
-    let demanded: BTreeSet<&str> = LINK_KINDS
-        .into_iter()
-        .chain([SAME_LINK, TWO_SPELLINGS])
-        .chain(REQUIRES_KEYS)
-        .chain([TARGET_ITSELF, TARGET_NOTE, TARGET_QUESTION])
-        .chain([TARGET_MISSING, TARGET_DONE, TARGET_OPEN])
-        .chain([TARGET_DONE_BY_ANOTHER_KEYWORD, COMES_IN, GOES_OUT])
-        .chain([WAITS_FOR_OPEN, WAITS_FOR_MISSING, WAITS_FOR_NOTE])
-        .chain([CIRCLE_OF_ONE, CIRCLE_OF_TWO, CIRCLE_OF_MORE])
-        .chain([CIRCLE_THROUGH_SIBLING])
-        .chain([SAME_TARGET, TWO_TARGETS, THREE_TARGETS, DOUBLED_BY_THE_VIEW])
-        .chain([BLOCKED_BY_REQUIREMENT_ONLY, FREED_BY_REQUIREMENTS])
-        .chain([COMPUTED_DEFAULT, DEFAULT_BY_PRIORITY])
-        .chain([COMPUTED_DELEGATE, NOW_TASK])
-        .collect();
-    assert_eq!(
-        drawn.keys().copied().collect::<BTreeSet<_>>(),
-        demanded,
-        "the generator never drew a kind"
+    println!(
+        "of {} drawn cases, those with each kind: {:?}",
+        config.cases,
+        drawn.into_inner()
     );
 }
 
