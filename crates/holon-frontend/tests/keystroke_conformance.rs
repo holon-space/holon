@@ -139,11 +139,16 @@ enum Drawn {
     Apply,
     /// The session gets the answer for the text on its way.
     Release,
+    /// The store refuses the text on its way.
+    Refuse,
     Stop,
 }
 
 fn drawn_strategy(session: Session, external: External) -> BoxedStrategy<Drawn> {
-    let release_weight = if session == Session::Queue { 4 } else { 0 };
+    let (release_weight, refuse_weight) = match session {
+        Session::Direct => (0, 0),
+        Session::Queue => (4, 2),
+    };
     let ext_weight = if external == External::None { 0 } else { 1 };
     prop_oneof![
         4 => Just(Drawn::Type),
@@ -153,6 +158,7 @@ fn drawn_strategy(session: Session, external: External) -> BoxedStrategy<Drawn> 
         ext_weight => Just(Drawn::External),
         4 => Just(Drawn::Apply),
         release_weight => Just(Drawn::Release),
+        refuse_weight => Just(Drawn::Refuse),
         1 => Just(Drawn::Stop),
     ]
     .boxed()
@@ -195,6 +201,8 @@ struct Abs {
     on_the_way: bool,
     /// (before, value) of each text that waits in the session.
     waiting: Vec<(String, String)>,
+    /// The keys that a notice named as lost.
+    told: BTreeSet<u8>,
     sc: String,
     ss: i64,
     ech: Vec<(String, i64)>,
@@ -236,6 +244,8 @@ impl Abs {
             parts.push(format!("hold'.turns[{i}].bf = {}", tla_text(before)));
             parts.push(format!("hold'.turns[{i}].w.c = {}", tla_text(value)));
         }
+        let told: Vec<String> = self.told.iter().map(u8::to_string).collect();
+        parts.push(format!("hold'.told = {{{}}}", told.join(", ")));
         let ech: Vec<String> = self
             .ech
             .iter()
@@ -294,6 +304,7 @@ struct World {
     session: Option<TypedWrites<(), (WriteKind, Option<i64>), ()>>,
     /// A write that the session sent has no answer yet.
     on_the_way: bool,
+    told: BTreeSet<u8>,
     queue: Vec<Write>,
     sc: String,
     ss: i64,
@@ -327,6 +338,7 @@ impl World {
             seqs: HashMap::from([(0, 0)]),
             session: (session == Session::Queue).then(TypedWrites::default),
             on_the_way: false,
+            told: BTreeSet::new(),
             queue: Vec::new(),
             sc: String::new(),
             ss: 0,
@@ -406,7 +418,10 @@ impl World {
                     self.on_the_way = true;
                 }
                 QueueStep::Answer(_) => {}
-                other => panic!("no write is refused here, but the session wants {other:?}"),
+                QueueStep::GiveUp(lost) => self.told.extend(lost.value.chars().map(key_of)),
+                other => panic!(
+                    "no operation waits and every answer comes, but the session wants {other:?}"
+                ),
             }
         }
     }
@@ -447,6 +462,7 @@ impl World {
                 .skip(usize::from(self.on_the_way))
                 .map(|text| (text.before, text.value))
                 .collect(),
+            told: self.told.clone(),
             sc: self.sc.clone(),
             ss: self.spec_seq(self.ss),
             ech: self.ech.iter().map(|(c, s)| (c.clone(), seq(*s))).collect(),
@@ -508,6 +524,10 @@ impl World {
                     }
                     EditorAction::None => {}
                     other => panic!("blur returned {other:?}"),
+                }
+                if let Some(session) = &mut self.session {
+                    let steps = session.leave(None);
+                    self.perform(steps);
                 }
                 self.tick(None);
                 self.mounted = false;
@@ -572,7 +592,18 @@ impl World {
                     return None;
                 }
                 self.answer();
-                "Release"
+                "Answer"
+            }
+            Drawn::Refuse => {
+                let session = self.session.as_mut()?;
+                if self.queue.first().is_none_or(|w| w.kind == WriteKind::Ext) {
+                    return None;
+                }
+                self.queue.remove(0);
+                self.on_the_way = false;
+                let steps = session.refused(BLOCK);
+                self.perform(steps);
+                "Refuse"
             }
             Drawn::Stop => {
                 if self.stopped {
@@ -646,6 +677,7 @@ use Drawn::Blur as B;
 use Drawn::Chord as C;
 use Drawn::Deliver as D;
 use Drawn::External as X;
+use Drawn::Refuse as F;
 use Drawn::Release as R;
 use Drawn::Type as T;
 
@@ -674,14 +706,30 @@ fn queue_cases() -> Vec<(External, Vec<Drawn>)> {
         cases.push((external, vec![T, T, T, A, R, A, D(2), B, R, A, R]));
         // the editor goes while a key waits
         cases.push((external, vec![T, T, B, A, R, A, R]));
+        // the next key carries the refused text
+        cases.push((external, vec![T, F, T, A, R]));
+        // the refused text joins the key that waits
+        cases.push((external, vec![T, T, F, A, R]));
+        // the blur sends the refused text again
+        cases.push((external, vec![T, F, B, A, R]));
+        // the text is given up when the store refuses it after the blur
+        cases.push((external, vec![T, F, B, F]));
+        cases.push((external, vec![T, B, F, F]));
     }
     for external in [External::WithSeq, External::WithoutSeq] {
         cases.push((external, vec![T, A, D(1), X, A, D(0), R]));
         cases.push((external, vec![T, A, R, D(1), C, X, A, D(0)]));
         // the external write comes after a key was typed and lands before it
         cases.push((external, vec![T, T, X, A, R, A, A, D(0), D(0), D(0), R]));
-        // its echo arrives while the key waits, and the next key builds on it
-        cases.push((external, vec![T, T, X, A, A, D(2), T, R, A, R, A, R]));
+        // its echo arrives while the key waits: the next key joins that key, or
+        // it builds on the external text and is a write of its own
+        let mut echo_meets_waiting_key = vec![T, T, X, A, A, D(2), T, R, A, R];
+        if external == External::WithSeq {
+            echo_meets_waiting_key.extend([A, R]);
+        }
+        cases.push((external, echo_meets_waiting_key));
+        // the editor takes the external text while the refused text is kept
+        cases.push((external, vec![T, F, X, A, D(1), T, A, R]));
     }
     cases
 }
@@ -754,9 +802,13 @@ fn run(
 }
 
 /// `KEYSTROKE_RANDOM_CASES` sets the number of drawn runs per external class.
-fn random_cases() -> u32 {
+/// tla-checker needs about ten times longer for a run with the queue.
+fn random_cases(session: Session) -> u32 {
     match std::env::var("KEYSTROKE_RANDOM_CASES") {
-        Err(std::env::VarError::NotPresent) => 256,
+        Err(std::env::VarError::NotPresent) => match session {
+            Session::Direct => 256,
+            Session::Queue => 64,
+        },
         Ok(v) => v
             .parse()
             .unwrap_or_else(|e| panic!("KEYSTROKE_RANDOM_CASES={v}: {e}")),
@@ -778,6 +830,7 @@ fn check_session(session: Session) {
         .map(|e| (e.cfg(session), SpecModel::load(e.cfg(session))))
         .collect();
     let mut fixed_cells = BTreeSet::new();
+    let mut fixed_told = 0;
     let fixed = fixed_cases(session);
     for (i, (external, drawn)) in fixed.iter().enumerate() {
         let world = run(
@@ -789,6 +842,7 @@ fn check_session(session: Session) {
         )
         .unwrap_or_else(|e| panic!("fixed case {i} {session:?} {external:?} {drawn:?}:\n{e}"));
         fixed_cells.extend(world.decided.iter().map(|(d, k)| (*d, *k, *external)));
+        fixed_told += usize::from(!world.told.is_empty());
     }
     let unreachable = unreachable_cells();
     let mut all = BTreeSet::new();
@@ -805,7 +859,7 @@ fn check_session(session: Session) {
         .copied()
         .collect();
     eprintln!(
-        "{session:?} FIXED_CASES {} cells: {} of {} reachable, {} unreachable",
+        "{session:?} FIXED_CASES {} cells: {} of {} reachable, {} unreachable; a text given up: {fixed_told}",
         fixed.len(),
         fixed_cells.len(),
         reachable.len(),
@@ -818,10 +872,12 @@ fn check_session(session: Session) {
 
     let random_cells = std::cell::RefCell::new(BTreeSet::new());
     let runs = std::cell::Cell::new(0u64);
+    let refusals = std::cell::Cell::new(0u64);
+    let told = std::cell::Cell::new(0u64);
     for external in External::ALL {
         let spec = &specs[external.cfg(session)];
         let mut runner = TestRunner::new(Config {
-            cases: random_cases(),
+            cases: random_cases(session),
             failure_persistence: None,
             ..Config::default()
         });
@@ -831,6 +887,9 @@ fn check_session(session: Session) {
                 runs.set(runs.get() + 1);
                 let world =
                     run(spec, session, external, &drawn, false).map_err(TestCaseError::fail)?;
+                let refused = world.steps.iter().any(|step| step.action == "Refuse");
+                refusals.set(refusals.get() + u64::from(refused));
+                told.set(told.get() + u64::from(!world.told.is_empty()));
                 random_cells
                     .borrow_mut()
                     .extend(world.decided.iter().map(|(d, k)| (*d, *k, external)));
@@ -843,9 +902,11 @@ fn check_session(session: Session) {
     }
     let random_cells = random_cells.into_inner();
     eprintln!(
-        "{session:?} RANDOM_RUNS {} cells reached: {}",
+        "{session:?} RANDOM_RUNS {} cells reached: {}; with a refusal: {}; a text given up: {}",
         runs.get(),
-        random_cells.len()
+        random_cells.len(),
+        refusals.get(),
+        told.get()
     );
     let beyond: Vec<_> = random_cells.difference(&reachable).collect();
     assert!(
@@ -860,14 +921,33 @@ fn check_session(session: Session) {
 #[test]
 fn a_waiting_key_that_starts_out_of_order_is_no_behaviour_of_the_spec() {
     let external = External::None;
+    let spec = SpecModel::load(external.cfg(Session::Queue));
+    run(&spec, Session::Queue, external, &[T, T, A, R], true)
+        .expect("the waiting key can start after the answer");
     let mut world = World::new(Session::Queue, external);
     for drawn in [T, T] {
         world.act(drawn).expect("a key can be typed");
     }
     world.answer();
-    world.record("Release");
-    let refused = SpecModel::load(external.cfg(Session::Queue))
+    world.record("Answer");
+    let refused = spec
         .conforms(&world.steps)
         .expect_err("the spec allows a key to start before its turn");
-    assert!(refused.starts_with("step 3 (Release)"), "{refused}");
+    assert!(refused.starts_with("step 3 (Answer)"), "{refused}");
+}
+
+/// Example-based: a planted fault, which shows that the replay sees a text
+/// that is given up without a notice.
+#[test]
+fn a_lost_text_without_a_notice_is_no_behaviour_of_the_spec() {
+    let external = External::None;
+    let spec = SpecModel::load(external.cfg(Session::Queue));
+    let mut world =
+        run(&spec, Session::Queue, external, &[T, F, B, F], true).unwrap_or_else(|e| panic!("{e}"));
+    let last = world.steps.last_mut().expect("the run has steps");
+    assert_eq!(std::mem::take(&mut last.state.told), BTreeSet::from([1]));
+    let refused = spec
+        .conforms(&world.steps)
+        .expect_err("the spec allows a loss without a notice");
+    assert!(refused.starts_with("step 4 (Refuse)"), "{refused}");
 }
