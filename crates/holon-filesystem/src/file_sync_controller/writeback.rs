@@ -95,6 +95,13 @@ fn stops_the_page(outputs: &[Output]) -> bool {
     })
 }
 
+/// The read left the `Base` of a page the store has not rendered.
+fn rests_unrendered(outputs: &[Output]) -> bool {
+    outputs
+        .iter()
+        .any(|o| &*o.place == wn::BASE && field(&o.content, "authority") == wn::SEED)
+}
+
 /// The write did not settle its page: it found another text in the file.
 fn asks_for_a_read(outputs: &[Output]) -> bool {
     outputs.iter().any(|o| &*o.place == wn::DISK_CHANGED)
@@ -464,10 +471,11 @@ impl FileSyncController {
             wn::PUBLISH_HERE => self.publish_here_effect(&request.subject, &doc).await,
             other => panic!("the write-back net has no effect for {other}"),
         };
-        // A read for a line took nothing for the page, which may come back
-        // with the same two texts. Without a render no write asks for a read.
-        let rests_as_a_line =
-            self.net_token(wn::AUTHORITY, &doc, "hash").as_deref() == Some(wn::SEED);
+        // The page of a line may come back with the same two texts. Both marks
+        // at `SEED` owe no write, so no write asks for this read again.
+        let rests_as_a_line = self.net_token(wn::AUTHORITY, &doc, "hash").as_deref()
+            == Some(wn::SEED)
+            && matches!(&result, EffectResult::Done(outputs) if rests_unrendered(outputs));
         if let EffectResult::Done(outputs) = &mut result {
             let subject = &request.subject;
             if wn::USER_ANSWERS.contains(&transition) {
