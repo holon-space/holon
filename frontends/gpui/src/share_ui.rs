@@ -48,6 +48,7 @@ use holon_conditions::ConditionChange;
 use holon_conditions::ConditionKey;
 use holon_conditions::ConditionKind;
 use holon_conditions::IngestRefusals;
+use holon_conditions::condition_follower::ConditionFollower;
 use holon_conditions::condition_profile::ConditionPlacement;
 use holon_conditions::condition_profile::ConditionProfile;
 use holon_conditions::condition_profile::ConditionSeverity;
@@ -246,9 +247,6 @@ pub enum LocalToastKind {
     /// (post-dispatch failure / lost ack). Fail-loud: it is NOT auto-retried;
     /// the human must verify on the remote before resending.
     ConnectorWriteOutcomeUnknown,
-    /// The condition bridge fell behind the bus and lost changes, so the shown
-    /// conditions may be stale.
-    ConditionChangesLost,
     /// The pending-write bridge fell behind its bus and lost events, among
     /// them possibly an outcome-unknown notice.
     ConnectorWriteEventsLost,
@@ -287,11 +285,6 @@ impl LocalToastKind {
                 ConditionSeverity::Error,
                 icons::BLOCKED,
                 "Connector write outcome unknown",
-            ),
-            Self::ConditionChangesLost => (
-                ConditionSeverity::Error,
-                icons::BLOCKED,
-                "Condition changes lost",
             ),
             Self::ConnectorWriteEventsLost => (
                 ConditionSeverity::Error,
@@ -671,14 +664,6 @@ impl gpui::Global for DegradedToastSink {}
 
 // ─── Degraded bus bridge ────────────────────────────────────────────────────
 
-/// What the condition bridge applies: a change, or how many changes the bus
-/// dropped because the bridge fell behind.
-#[derive(Clone)]
-enum BusItem {
-    Change(ConditionChange),
-    Lost(u64),
-}
-
 /// Spawn the condition-bus → GPUI-entity bridge.
 ///
 /// A task on GPUI's executor reads the bus receiver itself and calls
@@ -700,32 +685,13 @@ pub fn spawn_degraded_bus_bridge(
     // Subscribe SYNCHRONOUSLY, before the pump task is scheduled: a condition
     // raised between this call and the task's first poll would otherwise be
     // lost, and "is anyone listening?" must be true the moment wiring returns.
-    let subscription = bus.subscribe();
+    let follower = ConditionFollower::new(bus.clone());
 
-    // Replay the conditions already in effect (they may have been raised during
-    // boot DI, long before this window existed), then the live changes.
-    let changes = futures::stream::iter(
-        subscription
-            .current
-            .into_iter()
-            .map(|event| BusItem::Change(ConditionChange::Raised(event))),
-    )
-    .chain(futures::stream::unfold(
-        subscription.changes,
-        |mut bus_rx| async move {
-            match bus_rx.recv().await {
-                Ok(change) => Some((BusItem::Change(change), bus_rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("[share-ui] degraded bus lagged by {n} events");
-                    Some((BusItem::Lost(n), bus_rx))
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    tracing::info!("[share-ui] degraded bus closed; bridge exiting");
-                    None
-                }
-            }
-        },
-    ));
+    // Gives the conditions already in effect first (they may have been raised
+    // during boot DI, long before this window existed), then the live changes.
+    let changes = futures::stream::unfold(follower, |mut follower| async move {
+        Some((follower.next().await, follower))
+    });
     let mut rx =
         holon_frontend::render_epoch::hand_off(Some(watermark), "condition bus", Box::pin(changes));
 
@@ -735,7 +701,7 @@ pub fn spawn_degraded_bus_bridge(
                 let _ = cx.update_window(window_handle, |_, _window, cx| {
                     share_state.update(cx, |s, cx| {
                         match change.clone() {
-                            BusItem::Change(ConditionChange::Raised(event)) => {
+                            ConditionChange::Raised(event) => {
                                 if event.reason.condition_kind()
                                     == ConditionKind::PREVIOUS_RUN_PANICKED
                                 {
@@ -743,19 +709,7 @@ pub fn spawn_degraded_bus_bridge(
                                 }
                                 s.apply_degraded(event)
                             }
-                            BusItem::Change(ConditionChange::Cleared(key)) => {
-                                s.apply_degraded_cleared(&key)
-                            }
-                            BusItem::Lost(n) => s.push_toast(DegradedToast {
-                                kind: ToastKind::Local(LocalToastKind::ConditionChangesLost),
-                                subject: "condition bus".to_string(),
-                                detail: format!(
-                                    "{n} condition changes were lost; the shown conditions may be stale"
-                                )
-                                .into(),
-                                condition: None,
-                                refusals: None,
-                            }),
+                            ConditionChange::Cleared(key) => s.apply_degraded_cleared(&key),
                         }
                         cx.emit(NotifyShareUi);
                         cx.notify();
