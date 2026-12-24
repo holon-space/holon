@@ -8,8 +8,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKind;
-use holon_core::DownstreamProjection;
-use holon_core::block_ordering::BlockOrdering;
 use holon_loro::DocScope;
 use holon_loro::LoroDocumentStore;
 use holon_loro::WriteOrigin;
@@ -21,26 +19,20 @@ use holon_loro::share_identity::IdentitySlot;
 use holon_loro::share_identity::ShareIdentity;
 use tempfile::TempDir;
 
+use crate::unreached_pairing_parts::UnreachedParts;
+
 const EDITS: &str = "edits";
 const JOINER_EDIT: &str = "joiner-before-pairing";
 
-/// A pairing whose adoption steps must never run: each resolver panics, so a
+/// A pairing whose adoption steps must never run: each part panics, so a
 /// pair that gets past the refusal fails the test loudly.
 fn pairing(store: LoroDocumentStore, bus: Arc<ConditionBus>) -> DevicePairing {
     DevicePairing::new(
         store,
         IdentitySlot::with_identity(ShareIdentity::new(iroh::SecretKey::generate(), bus.clone())),
-        Arc::new(
-            || -> futures::future::BoxFuture<'static, Arc<dyn BlockOrdering>> {
-                panic!("the refused pair reached the re-import")
-            },
-        ),
-        Arc::new(
-            || -> futures::future::BoxFuture<'static, Arc<dyn DownstreamProjection>> {
-                panic!("the refused pair reached the projection")
-            },
-        ),
-        Arc::new(|| Box::pin(async { None })),
+        Arc::new(UnreachedParts),
+        Arc::new(UnreachedParts),
+        None,
         bus,
     )
 }

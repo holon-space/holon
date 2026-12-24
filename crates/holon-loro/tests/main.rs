@@ -31,6 +31,7 @@ mod typed_entity_scale;
 mod typed_entity_shape;
 mod typed_reads_register_no_root;
 mod undo_history_trim_probe;
+mod unreached_pairing_parts;
 mod update_log_cost;
 mod update_log_recovery;
 mod with_write_is_isolation_not_rollback;

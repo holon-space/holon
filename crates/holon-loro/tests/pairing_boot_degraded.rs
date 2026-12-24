@@ -210,24 +210,16 @@ async fn interrupted_pair(also_archived: Vec<NewBlockWithProperties>) -> Result<
     holon_loro::pairing_swap::write_marker(&store_dir, &marker)?;
 
     let bus = Arc::new(ConditionBus::new());
-    let ordering_store = store.clone();
     let pairing = DevicePairing::new(
         store.clone(),
         IdentitySlot::with_identity(ShareIdentity::new(iroh::SecretKey::generate(), bus.clone())),
-        Arc::new(move || {
-            let store = ordering_store.clone();
-            Box::pin(async move { Arc::new(LiveOrdering(store)) as Arc<dyn BlockOrdering> })
-        }),
-        Arc::new(|| {
-            Box::pin(async {
-                Arc::new(CountingProjection(Mutex::new(0))) as Arc<dyn DownstreamProjection>
-            })
-        }),
+        Arc::new(LiveOrdering(store.clone())),
+        Arc::new(CountingProjection(Mutex::new(0))),
         // No vault, so no read-only-format document to inherit a home from.
         // The seam itself is pinned by
         // `holon-integration-tests/tests/pairing_reimport_read_only_home.rs`,
         // which boots a real vault holding one.
-        Arc::new(|| Box::pin(async { None })),
+        None,
         bus.clone(),
     );
 

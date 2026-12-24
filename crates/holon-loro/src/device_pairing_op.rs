@@ -518,48 +518,18 @@ struct LiveOffer {
     rosters: Vec<SharedRoster>,
 }
 
-/// Resolves the SHARED block-ordering authority the re-import writes through.
-///
-/// Lazy, and a closure rather than the value: this provider is a member of the
-/// set the operation dispatcher is built from, so resolving the ordering at
-/// wiring time would be a cycle. Building one here instead would be a second,
-/// Loro-blind writer.
-pub type OrderingResolver = std::sync::Arc<
-    dyn Fn() -> futures::future::BoxFuture<'static, std::sync::Arc<dyn BlockOrdering>>
-        + Send
-        + Sync,
->;
-
-/// Resolves the write-tier authority the re-import must consult, lazily and
-/// for the same reason as [`OrderingResolver`]. `None` where the composition
-/// registered none — a session with no vault root, which therefore holds no
-/// read-only-format document either.
-pub type WriteTierResolver = std::sync::Arc<
-    dyn Fn() -> futures::future::BoxFuture<
-            'static,
-            Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
-        > + Send
-        + Sync,
->;
-
-/// Resolves the downstream SQL projection, lazily and for the same reason as
-/// [`OrderingResolver`].
-pub type ProjectionResolver = std::sync::Arc<
-    dyn Fn() -> futures::future::BoxFuture<
-            'static,
-            std::sync::Arc<dyn holon_core::DownstreamProjection>,
-        > + Send
-        + Sync,
->;
-
 /// The pairing operations' production home.
 pub struct DevicePairing {
     store: LoroDocumentStore,
     identity: std::sync::Arc<IdentitySlot>,
     offer: tokio::sync::Mutex<Option<LiveOffer>>,
-    ordering: OrderingResolver,
-    projection: ProjectionResolver,
-    write_tier: WriteTierResolver,
+    /// The session's one block ordering. A second one would be a writer that
+    /// does not see the Loro document.
+    ordering: std::sync::Arc<dyn BlockOrdering>,
+    projection: std::sync::Arc<dyn holon_core::DownstreamProjection>,
+    /// `None` where the composition registered none — a session with no vault
+    /// root, which therefore holds no read-only-format document either.
+    write_tier: Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
     bus: std::sync::Arc<ConditionBus>,
 }
 
@@ -567,9 +537,9 @@ impl DevicePairing {
     pub fn new(
         store: LoroDocumentStore,
         identity: std::sync::Arc<IdentitySlot>,
-        ordering: OrderingResolver,
-        projection: ProjectionResolver,
-        write_tier: WriteTierResolver,
+        ordering: std::sync::Arc<dyn BlockOrdering>,
+        projection: std::sync::Arc<dyn holon_core::DownstreamProjection>,
+        write_tier: Option<std::sync::Arc<dyn holon_core::WriteTierAuthority>>,
         bus: std::sync::Arc<ConditionBus>,
     ) -> Self {
         Self {
@@ -596,9 +566,8 @@ impl DevicePairing {
         // only another pass can pay. Bounded, so a projection that can never
         // ground its ops reports that instead of spinning.
         const PASSES: usize = 8;
-        let projection = (self.projection)().await;
         for _ in 0..PASSES {
-            let pass = projection.flush().await.map_err(|e| {
+            let pass = self.projection.flush().await.map_err(|e| {
                 anyhow::anyhow!("projecting the {stage} of this pair into SQL: {e}")
             })?;
             if pass.withheld() == 0 {
@@ -932,8 +901,7 @@ impl DevicePairing {
         let plan = plan_reimport(own, &self.live_blocks().await?);
         if !plan.requests.is_empty() {
             self.adopt_into_read_only_homes(&plan.requests).await?;
-            (self.ordering)()
-                .await
+            self.ordering
                 .create_in_tree_batch(&plan.requests)
                 .await
                 .map_err(|e| {
@@ -965,7 +933,7 @@ impl DevicePairing {
         &self,
         requests: &[BlockCreateRequest],
     ) -> anyhow::Result<()> {
-        let Some(authority) = (self.write_tier)().await else {
+        let Some(authority) = &self.write_tier else {
             return Ok(());
         };
         if !authority.any_read_only_documents() {
@@ -1503,7 +1471,12 @@ pub(crate) fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/unreached_pairing_parts.rs"]
+mod unreached_pairing_parts;
+
+#[cfg(test)]
 mod tests {
+    use super::unreached_pairing_parts::UnreachedParts;
     use super::*;
 
     fn snap(id: &str, parent: &str, content: &str) -> (String, holon_api::SnapshotBlock) {
@@ -1924,13 +1897,9 @@ mod tests {
                 iroh::SecretKey::generate(),
                 bus.clone(),
             )),
-            std::sync::Arc::new(|| -> futures::future::BoxFuture<'static, _> {
-                panic!("a refused invite reached the re-import")
-            }),
-            std::sync::Arc::new(|| -> futures::future::BoxFuture<'static, _> {
-                panic!("a refused invite reached the projection")
-            }),
-            std::sync::Arc::new(|| Box::pin(async { None })),
+            std::sync::Arc::new(UnreachedParts),
+            std::sync::Arc::new(UnreachedParts),
+            None,
             bus,
         );
         let err = pairing

@@ -803,67 +803,44 @@ fn register_subtree_share(injector: &Injector) {
     // Whole-store pairing. Shares the identity with the subtree shares above:
     // one endpoint per device, so a paired peer and a share peer are the same
     // QUIC identity to every acceptor roster.
-    // The re-import leg (D78.d) writes through the SHARED `BlockOrdering`,
-    // resolved lazily: this provider is a member of the set the operation
-    // dispatcher is built from, so resolving it here would be a cycle — and a
+    // The re-import leg (D78.d) writes through the SHARED `BlockOrdering`: a
     // second ordering built here would be a Loro-blind writer.
-    let ordering_injector = injector.clone();
-    let projection_injector = injector.clone();
-    let write_tier_injector = injector.clone();
-    injector.provide::<Arc<holon_loro::device_pairing_op::DevicePairing>>(Provider::root(
-        move |resolver| {
+    injector.provide::<Arc<holon_loro::device_pairing_op::DevicePairing>>(Provider::root_async(
+        |resolver| async move {
             let doc_store = resolver.resolve::<LoroDocumentStore>();
             let identity = resolver.resolve::<Arc<IdentitySlot>>();
             let bus = resolver.resolve::<Arc<holon_conditions::condition_bus::ConditionBus>>();
-            let ordering_injector = ordering_injector.clone();
-            let ordering: holon_loro::device_pairing_op::OrderingResolver = Arc::new(move || {
-                let injector = ordering_injector.clone();
-                Box::pin(async move { injector.resolve_async::<dyn BlockOrdering>().await })
-            });
-            let projection_injector = projection_injector.clone();
-            let projection: holon_loro::device_pairing_op::ProjectionResolver =
-                Arc::new(move || {
-                    let injector = projection_injector.clone();
-                    Box::pin(async move {
-                        injector
-                            .resolve_async::<dyn holon_core::DownstreamProjection>()
-                            .await
-                    })
-                });
+            let ordering = resolver.resolve_async::<dyn BlockOrdering>().await;
+            let projection = resolver
+                .resolve_async::<dyn holon_core::DownstreamProjection>()
+                .await;
             // The third import seam's write-tier authority. The re-import
             // writes through `BlockOrdering`, bypassing the dispatcher's gate,
-            // so it asks the same authority itself. Lazy for the same reason
-            // as `ordering`, and required for the same reason as the share
-            // backend's: every container binds one, the explicit no-op
-            // included (SEC-bound.a).
-            let write_tier_injector = write_tier_injector.clone();
-            let write_tier: holon_loro::device_pairing_op::WriteTierResolver =
-                Arc::new(move || {
-                    let injector = write_tier_injector.clone();
-                    Box::pin(async move {
-                        Some(
-                            holon_core::resolve_bound_async::<dyn holon_core::WriteTierAuthority>(
-                                &injector,
-                                "[LoroModule] device-pairing write-tier gate",
-                            )
-                            .await,
-                        )
-                    })
-                });
+            // so it asks the same authority itself. Every container binds one,
+            // the explicit no-op included (SEC-bound.a).
+            let write_tier = holon_core::resolve_bound_async::<dyn holon_core::WriteTierAuthority>(
+                &resolver,
+                "[LoroModule] device-pairing write-tier gate",
+            )
+            .await;
             Shared::new(Arc::new(holon_loro::device_pairing_op::DevicePairing::new(
                 (*doc_store).clone(),
                 (*identity).clone(),
                 ordering,
                 projection,
-                write_tier,
+                Some(write_tier),
                 (*bus).clone(),
             )))
         },
     ));
-    injector.provide_into_set::<dyn OperationProvider>(Provider::root(|resolver| {
-        let pairing = resolver.resolve::<Arc<holon_loro::device_pairing_op::DevicePairing>>();
-        (*pairing).clone() as Arc<dyn OperationProvider>
-    }));
+    injector.provide_into_set::<dyn OperationProvider>(Provider::root_async(
+        |resolver| async move {
+            let pairing = resolver
+                .resolve_async::<Arc<holon_loro::device_pairing_op::DevicePairing>>()
+                .await;
+            (*pairing).clone() as Arc<dyn OperationProvider>
+        },
+    ));
 }
 
 #[cfg(test)]
