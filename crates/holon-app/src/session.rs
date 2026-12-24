@@ -139,6 +139,9 @@ where
 /// [`DEFAULT_SHUTDOWN_TIMEOUT`](holon_api::lifecycle::DEFAULT_SHUTDOWN_TIMEOUT)
 /// is an `Err` naming it — never a silent detach.
 pub async fn shutdown_session(injector: &fluxdi::Injector) -> Result<()> {
+    // Before the write-back settles, so that text landing now reaches its file.
+    let typed = and_step(Ok(()), close_typed_writes(injector).await);
+
     // Before anything stops: the write-back loop lets shutdown win over its
     // backlog, so an edit still on its way to disk would stay only in the
     // store, and the next boot with another DB reads the stale file as a user
@@ -154,7 +157,42 @@ pub async fn shutdown_session(injector: &fluxdi::Injector) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     let settled: Result<()> = Ok(());
 
-    first_then(settled, stop_session(injector, Teardown::Quit).await)
+    let stopped = stop_session(injector, Teardown::Quit).await;
+    first_then(typed, first_then(settled, stopped))
+}
+
+/// How long a quit waits for the store to take the typed text.
+const TYPED_TEXT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send the typed text that still waits. What the store does not take goes
+/// into a file beside the database.
+async fn close_typed_writes(injector: &fluxdi::Injector) -> Result<()> {
+    let Some(session) = built::<FrontendSession>(injector, "session")? else {
+        return Ok(());
+    };
+    let unsaved = session.close_typed_writes(TYPED_TEXT_BUDGET).await;
+    if unsaved.is_empty() {
+        return Ok(());
+    }
+    let file = crate::unsaved_text::unsaved_text_file(
+        &injector
+            .resolve::<HolonConfig>()
+            .resolve_db_path(&injector.resolve::<crate::ConfigDir>().0),
+    );
+    if let Err(e) = crate::unsaved_text::keep(&file, &unsaved) {
+        let texts: Vec<&str> = unsaved.iter().map(|text| text.value.as_str()).collect();
+        anyhow::bail!(
+            "shutdown: typed text was not saved, and {} cannot be written: {e}. The text: {}",
+            file.display(),
+            texts.join("\n")
+        );
+    }
+    tracing::error!(
+        "shutdown: the store did not take the typed text of {} block(s); it is in {}",
+        unsaved.len(),
+        file.display()
+    );
+    Ok(())
 }
 
 /// The database this container opened, to look at after the container is gone.
@@ -242,13 +280,13 @@ fn session_vault(
         })
 }
 
-/// The share backend, when this session built one. It is provided only with
-/// the CRDT layer, and built on first use.
-fn built_share_backend(
+/// The service `T`, when this container provides it and has built it.
+fn built<T: Send + Sync + 'static>(
     injector: &fluxdi::Injector,
-) -> Result<Option<Arc<holon_loro::loro_share_backend::LoroShareBackend>>> {
-    match injector.try_resolve::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>() {
-        Ok(backend) => Ok(Some((*backend).clone())),
+    what: &str,
+) -> Result<Option<fluxdi::Shared<T>>> {
+    match injector.try_resolve::<T>() {
+        Ok(service) => Ok(Some(service)),
         Err(e)
             if matches!(
                 e.kind,
@@ -259,7 +297,7 @@ fn built_share_backend(
             Ok(None)
         }
         Err(e) => Err(anyhow::anyhow!(
-            "shutdown: the share backend failed to resolve: {e}"
+            "shutdown: the {what} failed to resolve: {e}"
         )),
     }
 }
@@ -305,7 +343,9 @@ fn and_step(stopped: Result<()>, step: Result<()>) -> Result<()> {
 }
 
 async fn stop_share_workers(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
-    let Some(shares) = built_share_backend(injector)? else {
+    let Some(shares) =
+        built::<Arc<holon_loro::loro_share_backend::LoroShareBackend>>(injector, "share backend")?
+    else {
         return Ok(());
     };
     match teardown {
