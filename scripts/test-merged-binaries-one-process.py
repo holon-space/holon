@@ -13,6 +13,7 @@ from {1, 2, 8}: concurrent tests share the process too. Seed and thread count ar
 replayed with `--seed <S> --draws 1 --target <name>`.
 Static examples keep their order as an explicit list of test-name prefixes: the script draws seeds until the
 binary ran those tests in that order, and fails if no drawn seed produces it.
+Fixed draws are (shuffle seed, threads) pairs that run before the drawn ones.
 
 The test binaries come from one `cargo test --no-run` of the canonical compile shape; they run with the
 working directory and CARGO_MANIFEST_DIR of their package, as cargo runs them.
@@ -51,6 +52,8 @@ TARGETS = {
     "holon": ("holon", "test", None, [], {}, []),
     "holon-app": ("holon-app", "test", None, [], {}, []),
 }
+# target name -> (shuffle seed, threads) pairs that every run repeats.
+FIXED_DRAWS = {"turso-main": [(3289948109, 8), (11, 1), (11, 2), (11, 8)]}
 # Targets of the default run: the binaries the lane keeps green. `holon` and `holon-app` are report-only.
 DEFAULT = ["turso-main", "turso-main-boots", "turso-lib", "frontend-main", "hand-authored-shard0", "hand-authored-refusals"]
 
@@ -120,8 +123,8 @@ def main():
             failures.append("%s: no test binary %s %s %s" % (name, pkg, kind, tname))
             continue
         for exe in found:
-            for seed in [rng.randrange(2**32) for _ in range(args.draws)]:
-                threads = rng.choice([1, 2, 8])
+            drawn = [(rng.randrange(2**32), rng.choice([1, 2, 8])) for _ in range(args.draws)]
+            for seed, threads in FIXED_DRAWS.get(name, []) + drawn:
                 code, out = run(exe, pkgdir, filters, env, seed, threads)
                 print("%s %s shuffle-seed=%d threads=%d exit=%d" % (name, os.path.basename(exe), seed, threads, code), flush=True)
                 if code != 0:

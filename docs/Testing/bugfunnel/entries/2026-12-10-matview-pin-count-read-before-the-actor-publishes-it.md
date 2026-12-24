@@ -4,7 +4,7 @@ date: 2026-12-10
 gap: ENVIRONMENT
 secondary: null
 model: none
-status: OPEN
+status: FIXED
 summary: >-
   The matview lease actor test `a_pin_outlives_a_whole_lease_cycle` read a pin
   count of 0 right after `ensure_pinned_view` returned, once, in a full
@@ -21,26 +21,20 @@ returned. The lane's diff does not touch holon-turso. The same test alone on
 the same tree and profile passed 30 of 30 runs. Found by the landing gate's
 step classifier as a cross-family match (the bare `assert_eq!` wording of
 `span-probe-budget-count-off-by-one-load` at another site), not by a person.
-Evidence: `docs/Testing/known-red-evidence/matview-pin-not-counted-under-load/gate-and-alone.log.zst`:3-7, :12.
 
 ## Root cause
-Not measured. Likely, from reading the code: the actor answers a pin waiter
-(`crates/holon-turso/src/turso.rs:4274`) before it inserts the live view
-(`crates/holon-turso/src/turso.rs:4278`) and publishes the counters
-(`crates/holon-turso/src/turso.rs:4285`). The caller wakes on the answer and
-reads the counters; when the actor thread is preempted between the answer and
-the publish, the caller sees the old count. Load makes that preemption likely.
+The actor answered the caller before it published the counters: a grant
+or a pin on a live view, every caller behind a finished or failed `CREATE`, and
+every caller that a reset ended. A caller that ran between the two read the old
+numbers. The property below shows it without load.
 
 ## Missing piece
-- Litmus ENVIRONMENT: the failing path runs in the test, but only the load of
-  a full workspace step stretches the gap between the answer and the publish.
-- Not FALSE-ALARM: the cause is not proven, and a counter that lags the answer
-  may be a product defect (any caller that reads the counters after a pin).
-- No test draws the scheduling between the actor's answer and its publish.
+- Litmus ENVIRONMENT: the failing path runs in the test, but only load
+  stretches the gap between the answer and the publish.
+- No test read the counters in the moment of the answer.
 
 ## Remedy
-Open, owned by #1306 (the matview lease actor test card, extended for this
-test). Registered as known red `matview-pin-not-counted-under-load` in
-docs/Testing/KeystoneKnownReds.md until the fix: publish the counters before
-the answer, or make the test wait for the counter instead of reading it once,
-whichever the owner rules after measuring the order.
+The actor publishes the counters, then answers. `the_counters_show_a_command_as_soon_as_it_is_answered`
+(`crates/holon-turso/tests/matview_lease_actor.rs`)
+reads the counters inside the wake-up of each answer, so it needs no load. See
+2026-08-23-matview-lease-actor-stats-read-races-the-actor.
