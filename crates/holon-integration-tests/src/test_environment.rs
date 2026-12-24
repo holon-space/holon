@@ -1434,7 +1434,25 @@ impl TestEnvironment {
     /// Both halves run through the production `holon_app::shutdown_session`, so
     /// the harness cannot drift from the ordering the frontends use.
     pub async fn stop_app(&mut self) -> Result<()> {
-        assert!(self.session.get().is_some(), "stop_app: app not started");
+        self.end_app(false).await
+    }
+
+    /// End the application as a killed process ends, through the production
+    /// `holon_app::kill_session`: nothing is waited for and nothing is saved.
+    /// [`Self::start_app`] then boots on what is left.
+    pub async fn kill_app(&mut self) -> Result<()> {
+        holon_filesystem::crash_injection::arm("skip_written_hash_stamp");
+        self.end_app(true).await?;
+        assert_eq!(
+            holon_filesystem::crash_injection::armed(),
+            None,
+            "kill_app: the killed file sync never reached its hash stamp"
+        );
+        Ok(())
+    }
+
+    async fn end_app(&mut self, killed: bool) -> Result<()> {
+        assert!(self.session.get().is_some(), "end_app: app not started");
         // Drop CDC consumers before the actor goes away.
         self.active_watches.borrow_mut().clear();
         self.watch_queries.borrow_mut().clear();
@@ -1447,6 +1465,9 @@ impl TestEnvironment {
         // `shutdown_session` runs every step before it returns an error, so the
         // session is down either way and the fields below reset either way.
         let shut_down = match self.injector.get() {
+            Some(injector) if killed => holon_app::kill_session(injector)
+                .await
+                .map_err(|e| anyhow::anyhow!("kill_app: {e:#}")),
             Some(injector) => holon_app::shutdown_session(injector)
                 .await
                 .map_err(|e| anyhow::anyhow!("stop_app: {e:#}")),
