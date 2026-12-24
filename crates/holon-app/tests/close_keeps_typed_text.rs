@@ -38,6 +38,10 @@ use holon_frontend::FrontendSession;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
+use holon_frontend::reactive::BuilderServicesSlot;
+use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::reactive::RenderInterpreterInjectorExt;
+use holon_frontend::reactive::make_interpret_fn;
 use holon_frontend::typed_writes::UnsavedText;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -435,6 +439,10 @@ async fn boot(vault: &Path, state: &Path) -> (fluxdi::Injector, Arc<FrontendSess
         Arc::new(holon_conditions::ConditionBus::new()),
         |injector| {
             holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+            // The `ReactiveEngine` needs the interpreter that a frontend
+            // installs.
+            let slot = injector.resolve::<BuilderServicesSlot>();
+            injector.set_render_interpreter(make_interpret_fn(slot.0.clone()));
             Ok(())
         },
         |injector| injector.clone(),
@@ -444,9 +452,21 @@ async fn boot(vault: &Path, state: &Path) -> (fluxdi::Injector, Arc<FrontendSess
     (injector, session)
 }
 
+/// What a frontend shows as failed when it starts to show failures.
+fn first_failures(injector: &fluxdi::Injector) -> Vec<String> {
+    let shown: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&shown);
+    injector
+        .resolve::<ReactiveEngine>()
+        .set_op_failure_sink(Arc::new(move |text| sink.lock().unwrap().push(text)));
+    let shown = shown.lock().unwrap().clone();
+    shown
+}
+
 /// Not a PBT: the property above draws the answers of the store; this shows
-/// that the shipped wiring gives the quit its session and its folder, and that
-/// text on the way still reaches the page file.
+/// that the shipped wiring gives the quit its session and its folder, that text
+/// on the way still reaches the page file, and that the next start names the
+/// file.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
     let vault = tempfile::tempdir().expect("a vault dir");
@@ -456,6 +476,7 @@ async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
     std::fs::write(&page, VAULT_ORG).expect("write the page");
 
     let (injector, session) = boot(vault.path(), state.path()).await;
+    assert_eq!(first_failures(&injector), Vec::<String>::new());
     let on_the_way = type_text(&session, "block:close-child", "Before", "Before the quit");
     let refused = type_text(&session, "block:never-made", "", "No place for this");
     holon_app::shutdown_session(&injector)
@@ -470,6 +491,11 @@ async fn the_shipped_app_keeps_text_typed_just_before_the_quit() {
     assert_eq!(kept[0].value, "No place for this");
 
     let (injector, _session) = boot(vault.path(), state.path()).await;
+    let shown = first_failures(&injector);
+    assert!(
+        shown.len() == 1 && shown[0].contains(&file.display().to_string()),
+        "the start does not name the file: {shown:?}"
+    );
     holon_app::shutdown_session(&injector)
         .await
         .expect("the second quit succeeds");

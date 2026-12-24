@@ -2763,6 +2763,19 @@ impl ReactiveEngine {
         engine
     }
 
+    /// Show failures of operations through `sink`, first of all that an
+    /// earlier session left typed text outside the store.
+    pub fn set_op_failure_sink(&self, sink: OpFailureSink) {
+        let file = self.session.unsaved_text_file();
+        if file.exists() {
+            sink(format!(
+                "Text of an earlier session was not saved. It is in {}",
+                file.display()
+            ));
+        }
+        self.ui_state.set_op_failure_sink(sink);
+    }
+
     /// Text that a person typed and the store did not take must be seen.
     fn show_typed_notices(&self) {
         let tracker = self.session.error_tracker().clone();

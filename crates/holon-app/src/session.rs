@@ -173,11 +173,9 @@ async fn close_typed_writes(injector: &fluxdi::Injector) -> Result<()> {
     if unsaved.is_empty() {
         return Ok(());
     }
-    let file = crate::unsaved_text::unsaved_text_file(
-        &injector
-            .resolve::<HolonConfig>()
-            .resolve_db_path(&injector.resolve::<crate::ConfigDir>().0),
-    );
+    let file = injector
+        .resolve::<HolonConfig>()
+        .resolve_unsaved_text_file(&injector.resolve::<crate::ConfigDir>().0);
     if let Err(e) = crate::unsaved_text::keep(&file, &unsaved) {
         let texts: Vec<&str> = unsaved.iter().map(|text| text.value.as_str()).collect();
         anyhow::bail!(
@@ -186,9 +184,10 @@ async fn close_typed_writes(injector: &fluxdi::Injector) -> Result<()> {
             texts.join("\n")
         );
     }
+    let blocks: Vec<&str> = unsaved.iter().map(|text| text.block.as_str()).collect();
     tracing::error!(
-        "shutdown: the store did not take the typed text of {} block(s); it is in {}",
-        unsaved.len(),
+        "shutdown: the store did not take the typed text of {}; it is in {}",
+        blocks.join(", "),
         file.display()
     );
     Ok(())

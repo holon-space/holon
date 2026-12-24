@@ -549,6 +549,14 @@ impl<T> FrontendSession<T> {
         &self.config_dir
     }
 
+    /// See [`config::HolonConfig::resolve_unsaved_text_file`].
+    pub(crate) fn unsaved_text_file(&self) -> PathBuf {
+        self.holon_config
+            .lock()
+            .unwrap()
+            .resolve_unsaved_text_file(&self.config_dir)
+    }
+
     /// Mutate UI config and persist to disk.
     ///
     /// The in-memory mutation always applies; a persistence failure (e.g. a
