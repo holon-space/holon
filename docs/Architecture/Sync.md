@@ -4,11 +4,11 @@
 
 
 
-The `crates/holon/src/sync/` module provides synchronization primitives for both internal (CRDT-based) and external (API-based) data.
+The Loro CRDT and device sync live in `crates/holon-loro`, their wiring in `crates/holon-loro-wiring`, file sync in `crates/holon-filesystem` and `crates/holon-orgmode`, and the sync of external systems in `crates/holon-mcp-client`.
 
-The core architectural pattern is **Authority + Projection**: each entity type has exactly one *authority* (the system that can refuse a write); Turso is uniformly downstream as a query-shaped projection of that authority. For blocks the authority is **Loro** (post the 2026-05 authority-flip — see the Cells plan); for external systems (Todoist, JIRA) the authority is the third-party API; for org-only data the authority is the file on disk.
+The core architectural pattern is **Authority + Projection**: each entity type has exactly one *authority* (the system that can refuse a write); Turso is uniformly downstream as a query-shaped projection of that authority. For blocks the authority is **Loro** (post the 2026-05 authority-flip — see the Cells plan); for external systems (Todoist, JIRA) the authority is the third-party API; for a file of a read-only format the authority is the file on disk.
 
-Reads flow `authority → event log → Turso projection → Cell → UI`. Writes flow `chord op / UI → Cell → typed CrudOperations method → authority → event emission → LoroProjection/BlockConsolidator → Turso`. The UI never queries an authority directly; it reads cells, which read the projection.
+Reads flow `authority → LoroProjection/BlockConsolidator → Turso → CDC → UI`. Writes flow `UI / MCP → OperationDispatcher → authority → LoroProjection/BlockConsolidator → Turso`. The one exception is an editor that uses a content cell (`Cell<String>`): the cell reads and writes the block's `LoroText` itself. The TUI and the blit frontend install the cell registry when Loro is on (`install_block_cell_registry` in `crates/holon-app/src/loro_seams.rs`). The GPUI app does not: its editor dispatches a `set_field` operation for each text change.
 
 When Loro is disabled (SqlOnly mode), `LwwTextCellBacking` (implemented, `crates/holon-core/src/cell.rs`) substitutes the Loro-backed text cell with last-write-wins semantics — same cell interface, different protocol. `LwwScalarBacking` (scalar fields, `crates/holon-core/src/cell.rs`) is implemented and wired: `SqlOnlyCellRegistry` (`crates/holon-core/src/sql_cell_registry.rs`) resolves scalar SqlOnly cells to a live `LwwScalarBacking`.
 
@@ -29,37 +29,37 @@ Holon uses Loro for **user-owned content** (notes, blocks, internal tasks) becau
 3. **Peer-to-Peer Sync**: No central server required—devices can sync directly via Iroh P2P
 4. **Strong Eventual Consistency**: All replicas converge to the same state regardless of operation order
 5. **Performance**: Loro is optimized for large documents with efficient delta sync
-6. **Write Amplification Prevention**: Loro only publishes back to Turso when the CRDT resolution differs from the incoming event; non-conflicting writes are silent
+6. **Small projection writes**: a Loro commit writes only the changed blocks to Turso, and a commit that changes no projected field writes no row
 
 **How Loro Fits into Holon's Architecture (post-Phase-2)**
 
-Holon uses a **hybrid data model** where different storage technologies are used for different types of data. The core architectural insight is **Authority + Projection**: Loro is the *authority* for blocks (the system that can refuse a write); Turso is the *projection* of authoritative state into a queryable SQL surface; cells are the in-memory reactive read primitive consumers see.
+Holon uses a **hybrid data model** where different storage technologies are used for different types of data. The core architectural insight is **Authority + Projection**: Loro is the *authority* for blocks (the system that can refuse a write); Turso is the *projection* of authoritative state into a queryable SQL surface; a cell is the in-memory read and write handle of one block field.
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
 │                       UNIFIED VIEW LAYER                        │
-│         (UI reads through cells; never queries authorities)     │
+│         (UI reads the projection; an editor cell reads Loro)    │
 └───────────────┬──────────────────────────────┬─────────────────┘
                 │                              │
 ┌───────────────▼──────────────────┐  ┌───────▼──────────────────┐
 │     OWNED DATA                   │  │  EXTERNAL DATA           │
 │                                  │  │  (QueryableCache + APIs) │
-│  Cells (reactive read)           │  ├──────────────────────────┤
+│  Reactive rows (CDC)             │  ├──────────────────────────┤
 │         ▲                        │  │ • Todoist tasks          │
 │         │ project from           │  │ • JIRA issues (future)   │
 │  ┌──────┴──────────────────────┐ │  │ • Gmail emails (future)  │
 │  │  Turso (projection only)    │ │  │                          │
 │  │  - matviews, IVM, query     │ │  │ ✓ Server-authoritative   │
-│  │  - written by               │ │  │ ✓ Operation queue        │
+│  │  - written by               │ │  │ ✓ Writes by MCP tool call│
 │  │    BlockConsolidator        │ │  │ ✓ Turso projection       │
 │  └──────┬──────────────────────┘ │  └──────────────────────────┘
 │         ▲ projects from           │
-│         │ FieldsChanged events    │
+│         │ changed nodes           │
 │  ┌──────┴──────────────────────┐ │
 │  │  Loro CRDT (authority)      │ │
 │  │  - all block writes commit  │ │
-│  │  - on_loro_changed emits    │ │
-│  │    events to projector      │ │
+│  │  - on_loro_changed drives   │ │
+│  │    the projection           │ │
 │  └──────┬──────────────────────┘ │
 │         ▲                        │
 │  Sync Adapters (transport only): │
@@ -70,30 +70,30 @@ Holon uses a **hybrid data model** where different storage technologies are used
 │  Data Sources/Sinks:             │
 │  ┌──────────┐  ┌──────────────┐ │
 │  │ OrgMode  │  │  UI / chord  │ │
-│  │ (seeds   │  │  ops (write  │ │
-│  │  Loro on │  │  via cells   │ │
-│  │  startup)│  │  → Loro)     │ │
+│  │ (ingest  │  │  ops (write  │ │
+│  │  → Loro) │  │  → Loro)     │ │
+│  │          │  │              │ │
 │  └──────────┘  └──────────────┘ │
 └──────────────────────────────────┘
 ```
 
 **Key Distinctions**:
 
-- **Loro = the authoritative block adapter under the default wiring** (post-2026-05 authority-flip; the block *domain* remains canonical per [ADR 0004](../adr/0004-domain-adapter-actor-split.md) — authority is a DI choice, not a permanent property of Loro). The vast majority of block writes — from chord ops, MCP, OrgMode runtime updates — flows through `LoroBlockOperations`, lands in the LoroDoc, fires `on_loro_changed`, gets projected to Turso by `LoroProjection` / `BlockConsolidator`. **Exceptions handled in `BlockCellRegistry::write_field`** (`crates/holon-loro/src/block_cell_registry.rs`): the fields `id`, `depth`, `content_type`, and `source_name` are routed to the SQL path (no clean Loro encoding today); `_expected_*` watermark control fields pass through to SQL; and a `content` write for a block whose tree node is absent in the LoroDoc (unseeded vault) falls back to SQL with a disclosed `tracing::warn!`. These carve-outs are documented and visible — Turso may hold these fields' values without a Loro write.
-- **Turso = projection only** for blocks (with above carve-outs). The `block` table is downstream of Loro; matviews built on top of `block` (focus_roots, blocks_with_paths, etc.) project from there. Direct SQL writes to the `block` table outside `BlockConsolidator` and the startup-seed path are forbidden (archlint-enforced via the `sole_block_writer` smell — see [Archlint.md](Archlint.md)).
+- **Loro = the authoritative block adapter under the default wiring** (post-2026-05 authority-flip; the block *domain* remains canonical per [ADR 0004](../adr/0004-domain-adapter-actor-split.md) — authority is a DI choice, not a permanent property of Loro). Block writes land in the LoroDoc, fire `on_loro_changed`, and are projected to Turso by `LoroProjection` / `BlockConsolidator`. `LoroBlockOperations` serves the CRUD operations; `SqlBlockOperations` serves the structural operations and org ingest, and writes to Loro through `BlockCellRegistry`. **Exceptions in `BlockCellRegistry::write_field`** (`crates/holon-loro/src/block_cell_registry.rs`): it does not handle the fields `id`, `depth`, `content_type` and `source_name` or the `_expected_*` control fields, and `SqlBlockOperations::set_field` then writes them to SQL. Turso may hold the values of these fields without a Loro write. A write to a block that the Loro tree does not hold is refused with `BlockNotInWriteAuthority`; it does not fall back to SQL.
+- **Turso = projection only** for blocks (with above carve-outs). The `block` table is downstream of Loro; matviews built on top of `block` (focus_roots, blocks_with_paths, etc.) project from there. Raw SQL writes to the `block` table outside `BlockConsolidator`, `SqlOperationProvider` and (in SqlOnly mode) `SqlBlockOperations` are forbidden (archlint-enforced via the `sole_block_writer` smell — see [Archlint.md](Archlint.md)).
 - **Sync Adapters (Iroh, local file persist)**: Transport-only. Iroh syncs Loro CRDT documents between devices via P2P. Local persistence serializes Loro state to disk. These are independently optional.
-- **OrgMode runtime updates** go through the cell layer, not direct SQL writes — same path as UI. The org-startup-seeding code path (parse files at boot, populate Loro) is the only OrgMode-to-storage write that bypasses cells.
-- **External Systems (right)**: Third-party data where the external API is authoritative. Changes are queued and synced via API calls, which may be rejected. Their cell registries (Phase F5 follow-up) will give consumers the same uniform read interface.
+- **Org ingest** writes to Loro, at boot and at runtime: it creates, places, updates and deletes blocks through `BlockOrdering` (`SqlBlockOperations`), which writes to Loro through `BlockCellRegistry`. Only the fields that `write_field` does not handle go to SQL.
+- **External Systems (right)**: Third-party data where the external API is authoritative. A change is sent as an MCP tool call, which the external system may reject. Their cell registries (Phase F5 follow-up) will give consumers the same uniform read interface.
 
 **Component Decomposition and Independence**
 
-Loro, OrgMode, and Iroh are independently toggleable via environment variables:
+Loro and OrgMode are independently toggleable via environment variables. Iroh is a cargo feature:
 
 | Component | Env Var | Default |
 |-----------|---------|---------|
 | OrgMode | `HOLON_VAULT_ROOT` (path) | OFF |
 | Loro | `HOLON_CRDT_ENABLED` (truthy) | ON (`HolonConfig::crdt_enabled` in `crates/holon-frontend/src/config.rs`, ruling D69.a) |
-| Iroh | (bundled with Loro, future: separate) | OFF |
+| Iroh | none (cargo feature `iroh-sync`) | compiled in on native builds; it opens an endpoint only for a share or a pairing |
 
 > **Vault contract (Model.md invariant 11):** the `HOLON_VAULT_ROOT` directory
 > must not be under a byte-level file syncer (Syncthing/iCloud/Dropbox) while
@@ -108,11 +108,11 @@ All 4 combinations of OrgMode × Loro are valid:
 | OFF | OFF | Core app, Turso-direct writes via SqlOperationProvider, LWW (degraded mode for tests/SqlOnly) |
 | ON | OFF | Org file sync, Turso-direct writes, LWW |
 | OFF | ON | Loro authority, no org file watching, full cell layer |
-| ON | ON | Full pipeline: the file adapter (org here) seeds Loro at startup → cell-routed writes → Loro → projector → Turso → CDC → UI |
+| ON | ON | Full pipeline: org ingest and UI writes → Loro → projector → Turso → CDC → UI |
 
 **Lost Update Prevention**
 
-When Loro is enabled (the production configuration), all writes — from OrgMode runtime updates, UI, MCP, or P2P — flow through cells, which dispatch to `LoroBlockOperations`. This is critical because:
+When Loro is enabled (the production configuration), block writes — from org ingest, UI, MCP, or P2P — land in Loro first, except the few fields that `BlockCellRegistry::write_field` leaves to SQL (see Key Distinctions). This is critical because:
 
 1. Org file changes are coarse-grained ("block content is now X"), not character-level diffs
 2. If org writes bypassed Loro and went directly to Turso, concurrent P2P changes could be silently overwritten
@@ -123,30 +123,34 @@ When Loro is disabled (SqlOnly mode), `LwwTextCellBacking` substitutes the Loro-
 
 ### An outside edit of a file against a change in Holon
 
-One rule holds with and without Loro. The ingest of an org file compares the file with its Base (the content both sides last agreed on, held in the `BaseStore`), never with the store, and merges per field:
+One rule holds with and without Loro. The ingest of an org file compares the file with its Base (the content both sides last agreed on, held in the `BaseStore` and, across a restart, in `.holon/bases`), never with the store, and merges per field:
 
 - A field only one side changed takes that side's value. A field the file removed is a change.
-- Text without formatting that both sides changed is merged base-3-way through a transient `LoroText` (the merge *function* only; nothing of it is stored). With Loro, the current text is read, merged and written under one hold of the document's write lock, and only the difference from the current text becomes ops.
+- Text without formatting that both sides changed is merged base-3-way through a transient `LoroText` (the merge *function* only; nothing of it is stored). With Loro, the current text is read, merged and written under one hold of the document's write lock, and only the difference from the current text becomes ops. Two edits of one word, and edits too large to merge, are a conflict as below.
 - Tags and other fields without an order take the adds and removes of both sides.
-- Where both sides changed one field apart (a task state, a property, formatted text, the place), Holon's value stays, the `FileEditOverruled` condition names the field and the file's value, and a conflict copy keeps the whole file. A move that the other side's move makes impossible is such a conflict.
-- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names it. A block the file deleted from a copy also comes back when Holon then moves the copied block to the file's page, and the same condition names it. Holon keeps in memory only which blocks a copy had, so after a restart between the deletion and the move the block comes back without the condition.
+- Where both sides changed one field apart (a task state, a property, formatted text, the place), Holon's value stays, the `FileEditOverruled` condition names the field and the file's value, and a conflict copy keeps the whole file. A move in the file that Holon's move or deletion makes impossible is such a conflict.
+- A block that Holon deleted or moved out of the page stays deleted or moved. If the file edited it, or added a block below a deleted one, the `FileEditOverruled` condition and a conflict copy keep the file's version. If the file held only a copy of a block that another page owned and Holon deleted, the block comes back as a block of that file, and `DeletedBlockKeptInFile` names it.
+- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names the deleted block closest to the change. If another file holds a copy of the block, the deletion does not remove it. The block moves to that file. If only a block below the copied heading was deleted, that block comes back, and `DeletionUndoneBlockInOtherFile` names it until no copy holds it; then the deletion takes effect. If the copy and Holon's version were edited apart, both stay, and `BlockEditedInTwoFiles` names the block. A page whose heading the file removed is not deleted. A block the file deleted from a copy also comes back when Holon then moves the copied block to the file's page, and `DeletedBlockChangedInHolon` names it. Holon keeps in memory only which blocks a copy had, so after a restart between the deletion and the move the block comes back without that condition.
 
-Without Loro, a block that the store lacks after a restart comes back from the file: SqlOnly keeps no record of a delete.
+A file without a Base, which Holon neither read nor wrote before, is read over the store's version of the page: the file's values win, and a block that the file lacks is deleted. If the store has a text that the file lacks, a conflict copy keeps the store's version and the `HolonEditOverruled` condition names the page. Text that Holon ships in a bundled asset does not count.
+
+If the Base that the `file` row records is missing or does not match it, the file is also read over the store's version. `WritebackDegraded` says so, and no conflict copy is made. The file of a shared page is held instead ([ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md)).
+
+Without Loro, SqlOnly keeps no record of a delete. At the first read of a file after a restart, a block that the store lacks comes back from the file, unless the `file` row says that the file was behind the store (an empty `content_hash`) and the Base holds the block. Then the delete stands.
 
 **Loro Data Model in Holon**
 
-Loro stores hierarchical block data using a single `LoroTree` named `"blocks"` (constant `TREE_NAME` in `crates/holon-loro/src/loro_backend.rs`). Each tree node carries a meta map for block fields. The old adjacency-list model (`blocks_by_id` / `children_by_parent` maps) was replaced with the tree structure.
+Loro stores hierarchical block data in a `LoroTree` named `"blocks"` (constant `TREE_NAME` in `crates/holon-loro/src/loro_backend.rs`). The replicated global document and the device-local layout document (`DocScope` in `loro_document_store.rs`) each hold one such tree, and so does each shared subtree document. Each tree node carries a meta map for block fields. The old adjacency-list model (`blocks_by_id` / `children_by_parent` maps) was replaced with the tree structure.
 
 | Container | Type | Purpose |
 |-----------|------|---------|
-| `"blocks"` tree | `LoroTree` | Single tree; each node = one block; parent/child structure is native to the tree |
+| `"blocks"` tree | `LoroTree` | One tree per document; each node = one block; parent/child structure is native to the tree |
 
 Each block contains:
 - `content_type`, `content_raw` (or `source_*` for code blocks)
-- `parent_id` – reference to parent block
+- `id` – the stable block id; the parent is the parent node in the tree, not a field
 - `created_at`, `updated_at` – timestamps
-- `deleted_at` – soft-delete tombstone (null if active)
-- `properties` – JSON-serialized custom properties
+- `properties_map` – a nested `LoroMap` with one JSON-encoded value per custom property
 
 **Implementation Components**
 
@@ -154,23 +158,23 @@ Each block contains:
 |-----------|----------|---------|
 | `LoroModule` | `crates/holon-loro-wiring/src/loro_module.rs` | Standalone DI module for Loro services (registers `LoroBlockOperations`, cell backings) |
 | `LoroBlockOperations` | `crates/holon-loro/src/loro_block_operations.rs` | `OperationProvider` for `entity_name="block"` — primary writer; translates set_field/create/delete to Loro mutations |
-| `BlockCellRegistry` | `crates/holon-loro/src/block_cell_registry.rs` | Per-entity cell registry; picks `LoroTextCellBacking` (Full mode, `content` field) or `LwwTextCellBacking` (SqlOnly) per field |
+| `BlockCellRegistry` | `crates/holon-loro/src/block_cell_registry.rs` | Cell registry of the Loro mode: `LoroTextCellBacking` for `content`, `LoroMetaCellBacking` for the other fields. SqlOnly mode uses `SqlOnlyCellRegistry` |
 | `LoroTextCellBacking` | `crates/holon-loro/src/loro_text_cell_backing.rs` | Wraps `LoroText` for `content`; produces TextOps + commit |
 | `LoroSyncController` / `LoroProjection` | `crates/holon-loro/src/loro_sync_controller.rs` | Observes Loro doc commits (`subscribe_root`), drains the commit's dirty facts and re-reads only the changed nodes (event-driven, `O(changed)`), diffing against the in-memory `live` snapshot and projecting the delta into SQL. A full-document walk runs only to (re)seed `live`: cold boot, reseed-on-unsettled, and unarmed/oversized-batch bootstrap. `live`/watermark advance only after the sink write succeeds (atomic base advance) |
-| `BlockConsolidator` | `crates/holon-loro/src/consolidator.rs` | The single writer that applies projected ops to Turso `block_raw` (raw INSERT/UPDATE/DELETE) |
+| `BlockConsolidator` | `crates/holon-loro/src/consolidator.rs` | The single writer that applies projected ops to Turso `block_raw`, through `SqlOperationProvider` |
 | `LoroDocumentStore` | `crates/holon-loro/src/loro_document_store.rs` | Manages Loro CRDT documents on disk |
-| `SqlOperationProvider` | `crates/holon/src/core/sql_operation_provider.rs` | Used for non-block entities; SqlOnly mode fallback for blocks |
+| `SqlOperationProvider` | `crates/holon/src/core/sql_operation_provider.rs` | Writes non-block entities, the SQL rows that `BlockConsolidator` projects, and blocks in SqlOnly mode |
 
 **Data Flow: Authority + Projection (Loro enabled)**
 
 ```
   Chord op / UI / MCP
         │
-        ▼ (typed CrudOperations call, no OperationDispatcher re-entry from cells)
-  Cell<T>.set / Cell<String>.apply_text_op
+        ▼
+  OperationDispatcher (the TUI and blit editors: Cell<String>.apply_text_op, straight to LoroText)
         │
         ▼
-  LoroBlockOperations → Loro mutation + commit ←── Iroh P2P
+  LoroBlockOperations / BlockCellRegistry → Loro mutation + commit ←── Iroh P2P
         │
         ▼ (on_loro_changed observes commit, diffs vs base)
   LoroProjection + BlockConsolidator (single writer)
@@ -181,37 +185,33 @@ Each block contains:
         ▼
   Turso CDC → matviews update incrementally
         │
-        ├──▶ LiveData<Block> (BlockFeed) → OrgMode re-render, block_link indexer
+        ├──▶ LiveData<Block> (BlockFeed) → OrgMode re-render
         ▼
-  Cell.signal() fires → UI re-renders
+  UI re-renders
 ```
 
 **Data Flow: SqlOnly mode (degraded, tests / no-Loro builds)**
 
 ```
-  Chord op / UI ──→ Cell<String>.set (content: LwwTextCellBacking)
-                    scalar fields: BlockCellRegistry resolves LwwScalarBacking
-                                   (wired SqlOnly; `SqlOnlyCellRegistry`)
-                        ↓
-                   CrudOperations::set_field
-                        ↓
-                   SqlOperationProvider → Turso (LWW) → CDC → UI
+  UI edit / split / join (split and join read the text through a cell)
+        ↓
+  set_field
+        ↓
+  SqlOperationProvider → Turso (LWW) → CDC → UI
 ```
 
-**Inbound runtime SQL→Loro path is removed in Phase 2 of the Cells plan.** The only surviving SQL→Loro flow is the *startup seed* — at boot, the configured **file adapter** seeds the LoroDoc from its files. The file-sync controller is **format-agnostic** (it speaks only to a `FileFormatAdapter` through the `FormatRegistry`) — the vault registry holds org plus the bundled wasm format plugins (`.cook`), and only org is written back (see the `FileFormatAdapter` section below). After boot, Loro is upstream of SQL; there is no path for SQL changes to flow back into Loro at runtime.
+**There is no SQL→Loro path.** At boot, the file-sync controller ingests the vault files into the LoroDoc. The file-sync controller is **format-agnostic** (it speaks only to a `FileFormatAdapter` through the `FormatRegistry`) — the vault registry holds org plus the bundled wasm format plugins (`.cook`), and only org is written back (see the `FileFormatAdapter` section below).
 
 **P2P Sync Flow (Iroh)**
 
 ```
-Device A (offline edit)              Device B
+Device A (initiator)                 Device B (acceptor)
        │                                  │
-       │──── insert_text("Hello") ───────>│ (queued)
+       │──── hello: version vector ──────>│
        │                                  │
-       │<──────── connect_and_sync ───────│
+       │<─── updates A lacks + hello ─────│
        │                                  │
-       │────── export_snapshot() ────────>│
-       │                                  │
-       │<────── apply_update() ───────────│
+       │──── updates B lacks ────────────>│
        │                                  │
        ▼                                  ▼
 Loro CRDTs converge → materialize to Turso → CDC → UI
@@ -225,11 +225,11 @@ See [ADR 0001: Hybrid Sync Architecture](../adr/0001-hybrid-sync-architecture.md
 
 | Component | Location | Purpose |
 |-----------|----------|---------|
-| `SharedTreeSyncManager` / `sync_doc_*` | `crates/holon-loro/src/iroh_sync_adapter.rs` | Transport-only Iroh primitives: export snapshots, apply updates, manage `iroh::Endpoint` and its ALPNs |
+| `SharedTreeSyncManager` / `sync_doc_*` | `crates/holon-loro/src/iroh_sync_adapter.rs` | `SharedTreeSyncManager` is the registry of the loaded shared documents. The `sync_doc_*` functions exchange version vectors and updates over an `iroh` connection |
 | `LoroShareBackend` | `crates/holon-loro/src/loro_share_backend.rs` | Coordinates document sharing over P2P; produces / consumes Loro export bytes |
-| `multi_peer` (module) | `crates/holon-loro/src/multi_peer.rs` | Multi-peer session management (`DirectSync`, `PeerState`, `GroupState`) |
+| `multi_peer` (module) | `crates/holon-loro/src/multi_peer.rs` | Multi-peer sync infrastructure for property-based tests (`DirectSync`, `PeerState`, `GroupState`); no product code uses it |
 
-Iroh P2P is independently optional (bundled with Loro; future: separate env var). On WASM, Iroh is unavailable and documents operate in local-only mode.
+Iroh P2P is optional at compile time (cargo feature `iroh-sync`). On WASM, Iroh is unavailable and documents operate in local-only mode.
 
 **History trim rule.** Each sync handshake (`holon-sync/2`) carries the sender's version vector and its map `device -> last known version vector` (`crates/holon-loro/src/peer_versions.rs`); the receiver merges it, per device the larger vector, after it imported the sender's delta, and persists it beside the store. The global document's compacting snapshot trims only below the meet of that map and its own version, so no paired device can send an update that depends on trimmed history. A device with no recorded peer does not trim. A peer the store would still refuse (one that joined after a trim without adopting the history, or one that speaks an older protocol) raises a `PeerUpdateRefused` or `SyncProtocolMismatch` condition on the refusing device.
 
@@ -244,9 +244,13 @@ The high-level repository implementation that provides the primary API for block
 ```rust
 pub struct LoroBackend {
     collab_doc: Arc<LoroDocument>,   // thin wrapper around loro::LoroDoc
+    layout_doc: Option<Arc<LoroDocument>>,   // the device-local layout document
     subscribers: ChangeSubscribers<Block>,
     event_log: Arc<Mutex<EventRing<Change<Block>>>>,
     shared_trees: Option<Arc<dyn SharedTreeStore>>,
+    mount_cache: MountCache,
+    condition_bus: Option<Arc<ConditionBus>>,
+    clock: Arc<dyn Clock>,
 }
 ```
 
@@ -263,7 +267,7 @@ of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
 |-------|---------|
 | `CoreOperations` | CRUD operations: `get_block`, `create_block`, `update_block`, `delete_block`, `move_block` |
 | `Lifecycle` | Document lifecycle: `create_new`, `open_existing`, `dispose` |
-| `P2POperations` | Peer-to-peer sync: `get_node_id`, `connect_to_peer`, `accept_connections` |
+| `P2POperations` | Stubs: `connect_to_peer` and `accept_connections` return an error |
 | `ChangeNotifications<Block>` | Reactive updates: `watch_changes_since`, `get_current_version` |
 
 **Responsibilities:**
@@ -271,9 +275,10 @@ of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
 1. **Block Operations**: Creates, updates, moves, and deletes blocks in the Loro document
 2. **Tree Management**: Maintains parent-child relationships via the `LoroTree`
 3. **Change Notification**: Emits changes to subscribers for reactive UI updates
-4. **Cycle Detection**: Prevents moving a block under its own descendant via `is_ancestor()` check
+4. **Cycle Detection**: Prevents moving a block under its own descendant with `BlockMutation::validate`
 5. **Batch Operations**: Supports `get_blocks`, `create_blocks`, `delete_blocks` for efficiency
-6. **P2P Coordination**: Delegates P2P operations to `IrohAdvertiser` / `LoroShareBackend`
+
+`LoroBackend` does no P2P work: `LoroShareBackend` and `IrohAdvertiser` do.
 
 **Component Interaction (Authority + Projection):**
 
@@ -286,10 +291,10 @@ of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
             ▼                      ▼                      ▼
 ┌────────────────────┐  ┌───────────────────┐  ┌──────────────────┐
 │ OrgMode Adapter    │  │ UI / Chord ops    │  │ Iroh P2P Sync    │
-│ (file watcher/     │  │ via Cell<T>.set   │  │ (future: separate│
-│  writer; runtime   │  │ → typed CrudOps   │  │  SyncAdapter)    │
-│  cells, startup    │  │ → LoroOpProvider  │  │                  │
-│  seed)             │  │                   │  │                  │
+│ (file watcher/     │  │ via Operation-    │  │ (sync_doc_*)     │
+│  writer; ingest    │  │ Dispatcher        │  │                  │
+│  at boot and at    │  │                   │  │                  │
+│  runtime)          │  │                   │  │                  │
 └────────┬───────────┘  └────────┬──────────┘  └────────┬─────────┘
          │                       │                       │
          └───────────────────────┼───────────────────────┘
@@ -301,12 +306,12 @@ of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
 │  │ • LoroBlockOperations: set_field/create/delete → Loro mutations        │  │
 │  │ • LoroBackend underneath: tree, text, meta containers                  │  │
 │  │ • CRDT merge: concurrent edits resolved automatically                  │  │
-│  │ • on_loro_changed observes commits → emits FieldsChanged events        │  │
+│  │ • on_loro_changed observes commits → drives the projection             │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │ LoroProjection / BlockConsolidator (when Loro enabled)                 │  │
-│  │ • Subscribes to FieldsChanged/Created/Deleted events (origin=Loro)     │  │
+│  │ • Reads the changed nodes and diffs them against its `live` snapshot   │  │
 │  │ • Applies to Turso via raw INSERT/UPDATE/DELETE                        │  │
-│  │ • The ONLY runtime writer to the `block` table                         │  │
+│  │ • The ONLY runtime writer to `block`, but for the fields left to SQL   │  │
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │ SqlOperationProvider (SqlOnly mode — Loro disabled, tests / dev)       │  │
 │  │ • Direct SQL writes to Turso (last-write-wins)                         │  │
@@ -314,7 +319,7 @@ of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
 │  ├────────────────────────────────────────────────────────────────────────┤  │
 │  │ Turso (always present — SQL projection + matview + CDC)                │  │
 │  │ • Projection of resolved authority state                               │  │
-│  │ • CDC fires on every projector write → streams to cell signals → UI    │  │
+│  │ • CDC fires on every projector write → reactive rows → UI              │  │
 │  └────────────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -340,18 +345,17 @@ stream.for_each(|batch| {
 }).await;
 ```
 
-**Helper Traits:**
+**Helper Trait:**
 
-LoroBackend uses internal helper traits for cleaner Loro container access:
+LoroBackend uses one helper trait for cleaner Loro container access:
 
 | Trait | Purpose |
 |-------|---------|
-| `LoroListExt` | `collect_map()` and `find_index()` for LoroList iteration |
 | `LoroMapExt` | `get_typed()` for type-safe value extraction from LoroMap |
 
 **Content Serialization:**
 
-Block content supports two variants via `BlockContent` enum:
+Block content is a `BlockContent` enum:
 
 ```rust
 // crates/holon-api/src/block.rs
@@ -359,14 +363,14 @@ pub enum BlockContent {
     Text { raw: String },
     RichText { text: String, marks: ... },
     Source(SourceBlock),
+    Image { path: String },
 }
 
 pub struct SourceBlock {
-    language: String,
+    language: Option<String>,
     source: String,
     name: Option<String>,
     header_args: HashMap<String, Value>,
-    results: Option<BlockResult>,
 }
 ```
 
@@ -384,18 +388,17 @@ Property writes have no symmetric helper — they go through `update_block_field
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `content_type` | String | "text" or "source" |
-| `content_raw` | String | Raw text (for text blocks) |
-| `source_language` | String | Language (for source blocks) |
-| `source_code` | String | Code content (for source blocks) |
+| `content_type` | String | "text", "source" or "image" |
+| `content_raw` | LoroText | Raw text (for text blocks), or the path (for image blocks) |
+| `source_language` | String? | Language (for source blocks) |
+| `source_code` | LoroText | Code content (for source blocks) |
 | `source_name` | String? | Optional name (for source blocks) |
-| `source_header_args` | JSON | Header arguments (for source blocks) |
-| `source_results` | JSON | Execution results (for source blocks) |
-| `parent_id` | String | Parent block ID (or `NO_PARENT_ID` for root) |
-| `properties` | JSON | User-defined custom properties |
+| `source_header_args` | JSON? | Header arguments (for source blocks) |
+| `properties_map` | LoroMap | User-defined custom properties, one JSON-encoded value per key |
 | `created_at` | i64 | Unix timestamp (ms) |
 | `updated_at` | i64 | Unix timestamp (ms) |
-| `deleted_at` | i64? | Tombstone timestamp (null = active) |
+
+The parent and the sibling order are the node's place in the `LoroTree`. A delete removes the node from the tree and empties its content containers. The execution results of a source block are not stored in Loro.
 
 **Cycle Detection in `move_block`:**
 
@@ -447,10 +450,11 @@ impl<T> DocumentRepository for T where
 **Backend Implementation Examples:**
 
 ```rust
-// Minimal backend (no networking, no change notifications)
+// Backend without networking
 struct MemoryBackend { /* ... */ }
 impl CoreOperations for MemoryBackend { /* ... */ }
 impl Lifecycle for MemoryBackend { /* ... */ }
+impl ChangeNotifications<Block> for MemoryBackend { /* ... */ }
 
 // Full-featured backend (LoroBackend)
 struct LoroBackend { /* ... */ }
@@ -470,7 +474,7 @@ impl P2POperations for LoroBackend { /* ... */ }
 | `list_children(parent_id)` | Get ordered child IDs |
 | `create_block(parent_id, content, id?)` | Create new block |
 | `update_block(id, content)` | Update block content |
-| `delete_block(id)` | Soft-delete (tombstone) |
+| `delete_block(id)` | Delete the block and its subtree |
 | `move_block(id, new_parent, after?)` | Reparent block with position |
 | `get_blocks(ids)` | Batch get |
 | `create_blocks(blocks)` | Batch create (atomic) |
@@ -486,15 +490,16 @@ pub trait FileFormatAdapter: Send + Sync {
     fn write_tier(&self) -> WriteTier;
     fn parse(&self, path: &Path, content: &str, parent_dir_id: &EntityUri, root: &Path)
         -> Result<FileFormatParseResult>;
-    fn render_document(&self, doc: &Block, blocks: &[Block], file_path: &Path, file_id: &EntityUri) -> String;
-    fn render_blocks(&self, blocks: &[Block], file_path: &Path, file_id: &EntityUri) -> String;
-    fn doc_id_from_content(&self, content: &str) -> Option<String>;
+    fn render_document(&self, doc: &Block, blocks: &[Block], file_path: &Path, file_id: &EntityUri)
+        -> Result<Rendered>;
+    fn render_blocks(&self, blocks: &[Block], file_path: &Path, file_id: &EntityUri) -> Result<Rendered>;
+    fn doc_id_from_content(&self, content: &str) -> Result<Option<EntityUri>>;
 }
 ```
 
 `write_tier` has no default: an adapter that says nothing about its write half would inherit "writable" by silence, and be found out only by overwriting a user's file.
 
-There are four impls. `FileSyncController` holds `formats: Arc<FormatRegistry>` (`crates/holon-filesystem/src/file_sync_controller.rs`) and routes parse + render through the trait; the watcher, the change-origin filter, and `_change_origin`-based echo suppression stay generic, so no new sync controller is needed per format.
+`FileSyncController` holds `formats: Arc<FormatRegistry>` (`crates/holon-filesystem/src/file_sync_controller.rs`) and routes parse + render through the trait; the watcher and the echo suppression (the per-file write-back net) stay generic, so no new sync controller is needed per format.
 
 | Impl | Crate | Extensions | Write tier | In the vault registry |
 |---|---|---|---|---|
@@ -503,19 +508,19 @@ There are four impls. `FileSyncController` holds `formats: Arc<FormatRegistry>` 
 | `LogseqMarkdownAdapter` | `holon-markdown/src/logseq.rs` | `md`, `markdown` | read-only | no |
 | `ObsidianMarkdownAdapter` | `holon-markdown/src/obsidian.rs` | `md`, `markdown` | read-only | no |
 
-`crates/holon-markdown` is a workspace member and compiles, but the vault `FormatRegistry` is built from `OrgFormatAdapter` and the bundled `PluginFormatAdapter`s alone (`crates/holon-app/src/wiring.rs`). The two markdown adapters are held out deliberately: both claim `md`, and the registry refuses a duplicate extension at construction until a vault-flavor discriminator picks between them (ruling D56.a, comment at the registry construction in `wiring.rs`).
+The app has one vault `FormatRegistry`, built from `OrgFormatAdapter` and the bundled `PluginFormatAdapter`s (`crates/holon-app/src/wiring.rs`). A container that binds no registry gets an org-only one (`resolve_format_registry` in `crates/holon-orgmode/src/di.rs`). Holon therefore reads no markdown vault today: only tests construct the two adapters of `crates/holon-markdown`, and the vault scan does not ingest a `.md` file. The two markdown adapters are held out deliberately: both claim `md`, and the registry refuses a duplicate extension at construction until a vault-flavor discriminator picks between them (ruling D56.a, comment at the registry construction in `wiring.rs`).
 
-**Cooklang front matter.** Each front-matter key except `title` becomes one document property whose value is one text. A scalar keeps its own text and a list of scalars joins with `", "`. A nested value (a map, or a list holding a map or list) is stored as canonical JSON: source key order, integers and floats kept apart. A value JSON cannot hold losslessly (a non-string map key, a YAML tag, NaN or infinity) inside a nested value refuses the whole recipe by name with the path to the value. At top level a YAML tag and a non-string key are refused the same way, while a scalar or scalar list that holds NaN or infinity is kept as its YAML text. The unclosed-component-brace guard scans the body only, because a wrapped flow map in the front matter legitimately leaves a `{` open at a line end. No `.cook` writer exists. A future writer emits a nested value as block YAML (a small leaf map may use flow style), never as the embedded JSON string, and builds it from `yaml_from_property_text` in `guests/cooklang/src/metadata.rs`. `crates/holon-plugin-host/tests/cook_metadata_pbt.rs` pins the round trip.
+**Cooklang front matter.** Each front-matter key except `title` becomes one document property whose value is one text. A scalar keeps its own text and a list of scalars joins with `", "`. A nested value (a map, or a list holding a map or list) is stored as canonical JSON: source key order, integers and floats kept apart. A value JSON cannot hold losslessly (a non-string map key, a YAML tag, NaN or infinity) inside a nested value refuses the whole recipe by name with the path to the value. At top level a YAML tag, a non-string key and an empty (null) value, also inside a scalar list, are refused the same way, while a scalar or scalar list that holds NaN or infinity is kept as its YAML text. The unclosed-component-brace guard scans the body only, because a wrapped flow map in the front matter legitimately leaves a `{` open at a line end. No `.cook` writer exists. A future writer emits a nested value as block YAML (a small leaf map may use flow style), never as the embedded JSON string, and builds it from `yaml_from_property_text` in `guests/cooklang/src/metadata.rs`. `crates/holon-plugin-host/tests/cook_metadata_pbt.rs` pins the round trip.
 
-**Foreign markdown vaults are never written.** Both adapters report `WriteTier::ReadOnly`, and three layers enforce it: the controller-level `ReadOnlyWriteGuard`, the adapter's `writeback_drops` refusal, and a render panic. Pinned by `crates/holon-markdown/tests/write_guard.rs`; ingest is pinned by `logseq_ingest.rs` and `obsidian_ingest.rs`.
+**Foreign markdown vaults are never written.** Both adapters report `WriteTier::ReadOnly`, and three layers enforce it: `FileSyncController` checks the write tier before it writes (`refuses_projection_change`), the adapter's `writeback_drops` refuses, and its render functions return an error. Pinned by `crates/holon-markdown/tests/write_guard.rs`; ingest is pinned by `logseq_ingest.rs` and `obsidian_ingest.rs`.
 
-**A write-back never overwrites a change it did not read (ruling D70.d).** Every write-back of a vault file is compare-and-rename: `FileSystem::read_stamped` returns the text with a `FileStamp` (inode, size, mtime, or "absent") taken from the open handle, and `FileSystem::write_if_unchanged` stages the new bytes in a temp file, re-checks the target against that stamp, and renames only on a match (`crates/holon-filesystem/src/fs_port.rs`). Only an adapter can mint a stamp, so a write-back path cannot exist without the read it is based on. A stamp is not content: a touch, a no-op save or a sync client's rewrite gives the file a new stamp over the same bytes. The write-back of each document is the per-file write-back net (ADR 0032 §9.5, `crates/holon-filesystem/src/writeback_net.rs`, effects in `crates/holon-filesystem/src/file_sync_controller/writeback.rs`): a write the stamp check rejects puts `DiskChanged`, `ReadDisk` re-reads the file, and the catch-up fires again on the new `OnDisk` (`CatchUpIngest` when the bytes changed, `CatchUpWrite` when they did not). A write the disk does not take is a `CatchUpWrite` failure mark with a retry timer (100 ms, bounded) — the construction net revision 2 retires in favour of `tries` on the token (planned, not in the code; ADR 0032 §9.1, §9.5): the file stays Behind, `WritebackDisclosure::writeback_stalled` names it, and the retry or the next input clears it, and an external edit meanwhile is ingested at once because the ingest has its own retry; a rename moves the disclosure to the new path. A file whose stamp Holon owes (an id-less file the ingest normalized) stays Behind until the stamp lands, and a file whose hash did not change is not parsed again, so its blocks keep their ids. An ingest is the 3-way merge of the base, the store and the file, so a disk edit after a stalled write keeps the store's edit. Only a real byte change or a delete drops the write: the controller keeps the path tracked at the bytes it read (`schedule_reingest`), so the watcher, the poll backstop or the next block-driven write-back re-ingests the user's change or cascades the delete. That tracking can put a path Holon never projected into `last_projection`, with `""` for a path read as absent; `poll_new_files` then skips it and `poll_tracked_files` picks it up. A block-driven write-back or re-render whose pending-external-change ingest wrote the file re-reads it before it writes. The remaining window is the interval between the re-check and the rename. One delete is not stamp-guarded: when a page's home moves, `materialize_page_identity_file` removes the old home file if it still carries the page's `#+ID:`, even when its bytes differ from Holon's last projection (store-wins), so a user edit made to the old home in that window is lost. Pinned by `crates/holon-orgmode/tests/writeback_compare_and_rename.rs` (one test per write-back path). A page the store no longer holds (a delete, or the undo of convert-to-page) leaves no file: its catch-up write removes the file instead of writing 0 bytes, under the same ownership proof (the bytes are Holon's last projection or still carry the page's `#+ID:`), and forgets the path's alias, home and last projection, so an undo writes the file anew. It refuses a file where another page has its home and a read-only file, and a path outside the vault never resolves. Pinned by `crates/holon-orgmode/tests/a_deleted_page_leaves_no_file.rs`.
+**A write-back never overwrites a change it did not read (ruling D70.d).** A write-back of a share mount file exchanges the two texts in one atomic step (`FileSystem::write_swapping`) and puts the user's text back when it is not the one that Holon read. Every other write-back is compare-and-rename: `FileSystem::read_stamped` returns the text with a `FileStamp` (inode, size, mtime, or "absent") taken from the open handle, and `FileSystem::write_if_unchanged` stages the new bytes in a temp file, re-checks the target against that stamp, and renames only on a match (`crates/holon-filesystem/src/fs_port.rs`). Only `holon-filesystem` can make a stamp, and there only the file-system adapters do, so a write-back takes the stamp of the read it is based on. A stamp is not content: a touch, a no-op save or a sync client's rewrite gives the file a new stamp over the same bytes. The write-back of each document is the per-file write-back net (ADR 0032 §9.5, `crates/holon-filesystem/src/writeback_net.rs`, effects in `crates/holon-filesystem/src/file_sync_controller/writeback.rs`): after a write that the stamp check rejects, or that another save replaced, the controller reads the file again. A new text puts `DiskChanged`, `ReadDisk` reads it, and `CatchUpIngest` fires on the new `OnDisk`. The same text as before the write is a disclosed `CatchUpWrite` failure with a retry. A write the disk does not take is a `CatchUpWrite` failure mark with a retry timer (100 ms, bounded) — the construction net revision 2 retires in favour of `tries` on the token (planned, not in the code; ADR 0032 §9.1, §9.5): the file stays Behind, `WritebackDisclosure::writeback_stalled` names it, and the retry or the next input clears it, and an external edit meanwhile is ingested at once because the ingest has its own retry; a rename moves the disclosure to the new path. A file whose stamp Holon owes (an id-less file the ingest normalized) stays Behind until the stamp lands, and a file whose hash did not change is not parsed again, so its blocks keep their ids. An ingest is the 3-way merge of the base, the store and the file, so a disk edit after a stalled write keeps the store's edit. The controller keeps the path tracked (`schedule_reingest`), at the last projection or, without one, at the text it read, so the watcher, the poll backstop or the next block-driven write-back re-ingests the user's change or cascades the delete. That tracking can put a path Holon never projected into `last_projection`, with `""` for a path read as absent; `poll_new_files` then skips it and `poll_tracked_files` picks it up. A block-driven write-back or re-render whose pending-external-change ingest wrote the file re-reads it before it writes. The remaining window is the interval between the re-check and the rename. A delete is not stamp-guarded. When a page's home moves, `materialize_page_identity_file` removes the old home file if it still carries the page's `#+ID:`, even when its bytes differ from Holon's last projection (store-wins), so a user edit made to the old home in that window is lost. Pinned by `crates/holon-orgmode/tests/writeback_compare_and_rename.rs`. A page the store no longer holds (a delete, or the undo of convert-to-page) leaves no file: its catch-up write removes the file instead of writing 0 bytes, under the same ownership proof (the bytes are Holon's last projection or still carry the page's `#+ID:`), and forgets the path's alias, home and last projection, so an undo writes the file anew. It refuses a file where another page has its home and a read-only file, and a path outside the vault never resolves. Pinned by `crates/holon-orgmode/tests/a_deleted_page_leaves_no_file.rs`.
 
 #### Deferred adapter responsibilities (informed by the second impl)
 
 Phase 1 of `docs/Plans/0006-pre-velocity-refactors.md` deferred two responsibilities to "decide once a markdown adapter exists." Now that it does, the verdict:
 
-- **Image handling** (`materialize_images` + `ingest_images` in `FileSyncController`): stays in the controller. Both org and markdown carry image children as `ContentType::Image` blocks with a relative file path on `block.content`; the disk-side materialize/ingest is identical and format-agnostic. The format-specific bit is only the *syntax* (org's `[[file:path.png]]` vs markdown's `![[path.png]]`), which already lives in each adapter's parser/renderer. No optional adapter method is needed.
+- **Image handling** (`materialize_images` + `ingest_images` in `FileSyncController`): stays in the controller. An image child is a `ContentType::Image` block with a relative file path on `block.content`; the disk-side materialize/ingest is format-agnostic. The format-specific bit is only the *syntax* (org's `[[file:path.png]]`), which lives in the adapter's parser/renderer. The markdown adapters produce no image blocks. No optional adapter method is needed.
 - **`post_write_hook`** (renamed from `post_org_write_hook`): kept on the controller. Same shape applies to a vault (e.g. trigger an Obsidian plugin reload). The user-facing config key stays `hooks.post_org_write`.
 
 ### Sync Wiring (no EventBus)
@@ -545,11 +550,12 @@ keeps only shared vocabulary (re-exports of `EventOrigin`, `PublishErrorTracker`
 │                              Block Sync Flow                                   │
 └──────────────────────────────────────────────────────────────────────────────┘
 
-  OrgMode runtime update                Iroh P2P receives change
-  (writes via cell layer)                       │
+  Org ingest / UI operation             Iroh P2P receives change
+        │                                         │
         │                                         │
         ▼                                         ▼
-  LoroBlockOperations                     sync_doc_* / Iroh apply
+  LoroBlockOperations /                   sync_doc_* / Iroh apply
+  BlockCellRegistry
   (Loro mutation + commit)                (CRDT merge into LoroDoc)
         │                                         │
         └──────────────────┬──────────────────────┘
@@ -564,19 +570,23 @@ keeps only shared vocabulary (re-exports of `EventOrigin`, `PublishErrorTracker`
                            ▼
                   Turso CDC → block matview
                            │
-            ┌──────────────┼──────────────────┐
-            ▼              ▼                   ▼
-   LiveData<Block>   OrgMode re-render    Cell.signal()
-   (BlockFeed)       (FileSyncController,  fires for active
-                      base-diff suppresses consumers
-                      its own echoes)
+            ┌──────────────┴──────────────────┐
+            ▼                                 ▼
+   LiveData<Block> (BlockFeed)         reactive UI rows
+            │
+            ▼
+   OrgMode re-render (FileSyncController,
+   base-diff suppresses its own echoes)
 ```
+
+A Loro-backed cell does not wait for this stream: `Cell.signal()` fires from the commits of the LoroDoc.
 
 `block_links` is not fed from this stream: `SqlOperationProvider::block_link_statements` derives its rows from the block's `marks` at the write boundary.
 
-**Loop Prevention:** every write is tagged with an `EventOrigin` (`Loro`, `Org`,
-`Ui`, …) carried on the `_change_origin` CDC column, so provenance is available to
-any consumer. `FileSyncController` skips no ingest because the bytes equal its
+**Loop Prevention:** the `_change_origin` CDC column carries the trace context of
+the writing span (`ChangeOrigin` in `crates/holon-api/src/streaming.rs`). It does
+not carry the `EventOrigin` of a batch: `SqlOperationProvider` ignores that
+argument. `FileSyncController` skips no ingest because the bytes equal its
 `last_projection` map; that map holds the text of `Base`, the merge base. Holon's own write
 puts `Base` and `OnDisk` at the written hash, so its watcher event reads an
 unchanged `OnDisk` and enables nothing, and its own row writes render to the
@@ -587,9 +597,10 @@ convergence makes re-applied writes no-ops.
 Known limit: a user restore of the exact pre-edit bytes, made after a crash
 between Holon's write and the stamp of its hash, is overwritten at the next boot.
 
-**External caches (directory/file, Todoist)** bypass blocks entirely: their sync
-providers expose a `tokio::broadcast` and the target `QueryableCache` ingests it
-directly via `QueryableCache::ingest_stream_with_metadata`. There is no reactive
+**External caches (files, MCP integrations such as Todoist)** bypass blocks entirely:
+they write their rows with `QueryableCache::apply_batch`. A task feeds the file cache
+from the broadcast of `OrgModeSyncProvider` (`crates/holon-app/src/turso_seams.rs`),
+and `McpSyncEngine` feeds the integration caches. There is no reactive
 read mirror for them — nothing in the UI reacts to those rows beyond ordinary
 queries.
 
@@ -600,12 +611,12 @@ prevents lost updates:
 
 1. Turso loads from disk (instant, local)
 2. Loro loads CRDT state from disk (includes offline P2P changes)
-3. Loro diffs against its persisted base → projects deltas into `block_raw` [origin=loro]
-4. OrgMode scanner detects file changes → writes to store [origin=org]
-5. The org→block path applies org changes to Loro → CRDT merges → re-projects
-6. OrgMode writer receives any Loro resolutions → updates .org files
+3. The initial scan compares each vault file with its Base and writes the file's changes to Loro
+4. The scan flushes the projection. Its first pass diffs Loro against the SQL rows (`SinkReader`) and writes the difference to `block_raw`
+5. After the scan, or after a time limit with an error in the log, `LoroSyncController` starts its reconcile loop (`wait_for_boot_gate`)
+6. The file writer updates the .org files that are behind the store
 
-Step 3 before step 4 ensures Loro's P2P state is "known" before org file diffs arrive.
+Step 2 before step 3 ensures that Loro's P2P state is known before the file changes arrive.
 
 External systems remain server-authoritative via the QueryableCache pattern above.
 
@@ -620,14 +631,15 @@ of them answers cmd-z.
 (`crates/holon/src/api/operation_engine.rs`). Every dispatched operation whose
 `OpOrigin` is `User` journals the ops that reverse it, under the entity write
 guard that produced it, so the journal's order is the write order
-(`journal_step`, ~line 711). `undo()` pops the top entry, checks a precondition
+(`journal_step`). `undo()` pops the top entry, checks a precondition
 against current state, and replays the inverse ops; a stale entry is dropped
 with an error rather than approximated.
 
-The stack survives a restart: `OperationEngine::new_persistent` (~line 596)
-loads a JSON snapshot through the `UndoStore` trait and writes one back on
-every journaled step. The scope is the whole replica, and nothing about it is
-synced.
+The stack does not survive a restart. Every journaled step writes a JSON
+snapshot through the `UndoStore` trait. At boot,
+`DispatchingOperationEngine::new_persistent` reads the snapshot only to count its
+entries, starts with an empty stack, and the `UndoHistoryClearedAtBoot` condition
+tells the user. The scope is the whole replica, and nothing about it is synced.
 
 #### What also exists: the `operation` audit table
 
@@ -638,7 +650,7 @@ executed operation, with its inverse, a status and denormalised display
 columns. This table is real and is written in production.
 
 It is **not** what undo reads. Nothing outside that module's own tests calls
-`mark_undone`, `mark_redone` or `clear_redo_stack`, so the status lifecycle
+`mark_undone` or `mark_redone`, so the status lifecycle
 (`PendingSync` → `Synced` → `Undone` → `Cancelled`) never advances past the
 initial state and the redo semantics the columns describe are unexercised.
 Treat the table as an audit log and a reactive-UI source, not as the undo
@@ -663,7 +675,10 @@ journal — and delegates one entry kind to Loro:
   cleared at boot with a disclosed banner, which removes the
   marker-without-manager state by construction.
 
-This is **target, not yet built**. The increments:
+Today steps 0 to 4 are built (`crates/holon-loro/src/text_undo.rs`,
+`UndoEntry::text_epoch`). Text undo through Loro works where the editor uses a
+content cell: the TUI and blit. The GPUI app does not use the cell leg (step 5):
+its undo of text replays the inverse `set_field`. The increments:
 
 | # | Step |
 |---|---|

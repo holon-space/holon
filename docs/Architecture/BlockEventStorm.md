@@ -37,12 +37,12 @@ boundaries, each with its own vocabulary and its own translation rules.
 | **Read projection / Query** | `holon-turso` | SQL read model + CDC | **row** in `block` matview / `block_raw` | `id` column (not SQLite ROWID!) |
 | **Interaction / Render** | `holon-frontend`, `frontends/gpui`,`/tui` | Block → ViewModel; gesture → intent | **row** → ViewModel → widget | `EntityUri` carried by the intent |
 | **Shared kernel** | `holon-api`, `holon-core` | the `Block` struct, `Change`, `EntityUri`, `ChangeOp` | `Block` | `EntityUri` (`block:` scheme) |
-| **Orchestration** | `holon` | command bus, controllers, `EventOrigin` routing | — | — |
+| **Orchestration** | `holon` | command bus (`OperationDispatcher`), `BackendEngine`, UI watcher | — | — |
 
 The **direction of authority** is the spine of the whole system:
 
 ```
-Org / Markdown ──parse──▶ command bus ──▶ ordering authority (consolidator) ──▶ LORO  (write-of-record)
+Org / plugins  ──parse──────────────────▶ ordering authority (consolidator) ──▶ LORO  (write-of-record)
                                                                                   │
                                               LoroProjection.project()  ──────────┤
                                                                                   ▼
@@ -54,7 +54,9 @@ Org / Markdown ──parse──▶ command bus ──▶ ordering authority (co
    user gesture ──▶ OperationIntent ──▶ command bus ──────────────────────────────┘  (loop closes)
 ```
 
-Loro is the **write-of-record**; Turso is a **projection**. There are two parallel
+Loro is the **write-of-record**; Turso is a **projection**. In SqlOnly mode
+(`crdt.enabled = false`) `SqlBlockOperations` writes `block_raw` directly and owns
+the order. There are two parallel
 `*_block_query_source.rs` (Loro and Turso) and *which one reads a block depends on
 the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 
@@ -65,15 +67,14 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 ### Lane A — a user types in an `.org`/`.md` file on disk
 ```
 🔵 FileSyncStarted (DI marker resolved)        🟡 FileSyncController
-   🟣 whenever a non-gitignored .org/.md changes on disk…
-🟠 OrgFileChanged / MarkdownFileChanged         🟡 OrgFileWatcher (FileChangeSource port, ADR 0011)
-🔵 ParseFile(path, content)                      🟡 FileFormatAdapter  (LIVE: org only; markdown impls the trait but is not yet wired — zero prod dependents)
-🟠 FileParsedIntoBlocks                          🟡 parser  (adds block:/doc: schemes to bare ids)
+   🟣 whenever a non-gitignored file of a registered format changes on disk…
+🟠 OrgFileChanged / MarkdownFileChanged         🟡 VaultFileWatcher (FileChangeSource port, ADR 0011)
+🔵 ParseFile(path, content)                      🟡 FileFormatAdapter  (LIVE: org and the bundled plugin formats; markdown impls the trait but is not wired)
+🟠 FileParsedIntoBlocks                          🟡 parser  (adds block:/file: schemes to bare ids)
    🟢 old_blocks snapshot (read model for the diff)
-🔵 DiffBlocks(old, new)                           🟡 block_diff
-🟠 BlockCreated/ContentChanged/Moved/Deleted (tagged EventOrigin::Org)
-   🟣 EventOrigin::Org makes the inbound gate APPLY instead of dropping as echo
-🔵 create_in_tree / execute_operation_with_origin 🟡 command bus → ordering authority
+🔵 DiffBlocks(old, new)                           🟡 FileSyncController (by block id)
+🟠 BlockCreated/ContentChanged/Moved/Deleted
+🔵 create_in_tree_batch / apply_ingest_batch / delete_in_tree  🟡 BlockOrdering (SqlBlockOperations: to Loro through the cell registry, or to block_raw in SqlOnly mode)
 ```
 
 ### Lane B — the write lands in the CRDT of record
@@ -82,7 +83,7 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 🟠 BlockCreated / BlockUpdated / BlockFieldsChanged  (Change<Block>, origin=Local)
    ↳ children order = the ordered child list (ADR 0005); LoroTree fractional index is its Loro materialization — NOT a Block field
 🟠 LoroDocChanged                                 🟡 LoroDoc
-🔵 CommitDebounced                                🟡 DebouncedCommitWorker
+🔵 CommitDebounced (shares: save, sync, project)  🟡 DebouncedCommitWorker
 ```
 
 ### Lane C — a peer syncs over Iroh
@@ -91,7 +92,7 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 🟠 DeltaExported (ExportMode::updates(peer_vv))    🟣 fall back to full Snapshot if peer behind compacted log (disclosed warn!)
 🔵 apply_update(bytes)
 🟠 PeerUpdateImported
-🟠 BlocksDiffedAfterImport → BlockCreated/Updated/Deleted (origin=Remote)  🟡 diff_and_emit_after_import
+🟣 the import fires the doc subscription → Lane D for the global doc, `ShareProjection` for a share
 ```
 
 ### Lane D — the projection rebuilds the read model
@@ -101,7 +102,7 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 🟠 BlocksProjectedToSql  (diff_snapshots_to_ops → INSERT/UPDATE block_raw + junction DELETE+INSERT)
 🟠 FrontiersPersisted    (sidecar)
    ── block_raw is a BASE TABLE → emits NO CDC ──
-🟠 MatviewRecomputed     (block matview LEFT-JOINs block_tags/block_requires, json_group_array hydrates edge fields)
+🟠 MatviewRecomputed     (block matview LEFT-JOINs one `<junction>_agg` matview per edge field; json_group_array builds the lists there)
 🟠 CdcBatchEmitted       (RowChange{relation_name = matview, change}, origin travels in _change_origin col)
    🟣 coalesce: DELETE+INSERT(same id) → Updated;  INSERT+DELETE → dropped (anti-flicker)
 ```
@@ -114,10 +115,11 @@ the wired DI graph* — see ✅ H10 (the two arms are now pinned equivalent).
 🟢 ReactiveRenderedRows (loading() placeholder until first Structure)  🟡 ReactiveViewModel tree
 🟠 WidgetMounted                                   🟡 GPUI RenderEntityView / TUI / MCP snapshot
    — user acts —
-🔵 click / Cmd+Enter / Tab / drag …                🟡 UserDriver ladder (Gpui ⊐ ReactiveEngine ⊐ Direct)
+🔵 click / Cmd+Enter / Tab / drag …                🟡 frontend input handlers (MCP, the web worker and tests act through a UserDriver)
 🟠 BlockClicked / TaskStateToggled / BlockExpanded / BlockIndented / TextEdited / EntityDropped
 🔵 OperationIntent{entity_name, op_name, params}   🟡 dispatch_intent  → back to the command bus (Lane B)
-   🟣 expand/collapse + scroll + cursor are Tier-1 LOCAL (Cell/Mutable) — never round-trip
+   🟣 scroll + cursor are Tier-1 LOCAL — never round-trip
+   🟣 expand/collapse writes the local view store AND dispatches set_field("collapsed")
 ```
 
 **Pivotal events** (the ones that flip the system between contexts, worth a big
@@ -139,7 +141,7 @@ graduates to CONTEXT.md §4 and is deleted here.
 
 | One concept | Names in the wild | Risk |
 |---|---|---|
-| **a block mutation** | `Operation` (descriptor) · op-name string · `OperationIntent` · `ChangeOp` (the only typed enum, parent refs now `EntityUri`) · `BlockDiff` | H2 fixed ✅; the non-`ChangeOp` forms remain boundary dialects |
+| **a block mutation** | `Operation` (descriptor) · op-name string · `OperationIntent` · `ChangeOp` (the only typed enum, parent refs now `EntityUri`) | H2 fixed ✅; the non-`ChangeOp` forms remain boundary dialects |
 | **edge fields** | `tags`/`requires` as `Block` fields · `block_tags`/`block_requires` junction rows · Loro meta keys · `EdgeField` enum (closed, iterated at all projection sites) | H1/H12 fixed ✅; `Block` is now serde-free — edge fields carried explicitly by `BlockWire` on every wire path |
 
 ---
@@ -168,7 +170,7 @@ fields**. On every cold boot the projection diffed a tagged block against an emp
 disk base and re-emitted a spurious tags/requires UPDATE → junction DELETE+INSERT
 → matview CDC → first-paint churn proportional to page count (every page carries
 the `"Page"` tag). Self-healing and non-corrupting, but real write-amplification;
-confirmed firing 2026-06-28.
+confirmed firing 2026-06-28. Today `FileSyncController` keeps that store in memory only.
 
 **First fix (pre-dated this milestone):** `SnapshotBlock` (in `block.rs`, moved
 out of `loro_backend.rs`) routed through an explicit `SnapshotBlockWire` DTO that
@@ -223,13 +225,14 @@ on the next write (untouched keys copied into the nested map, then the blob dele
 
 **H4 — RichText marks were a Phase-1 stub in Loro. ✅ FIXED (verified 2026-07-01).**
 Marks now live in Loro Peritext on the `CONTENT_RAW` `LoroText`: writes go through
-`text.mark`/`text.unmark` (wholesale replace in `update_block_text`'s re-apply, plus
+`text.mark`/`text.unmark` (wholesale replace in `update_block_marked`, plus
 incremental `apply_inline_mark`/`remove_inline_mark`), reads through
 `read_marks_from_text`, and `blocks_differ` compares `marks` so changes project to
 SQL ("Phase 2 authority flip"; `_expected_marks` compare-and-set guards dropped —
 single SQL writer per field). Rich-text formatting **is** replicated by the CRDT of
 record; the SQL `marks` column is a projection. Covered by `marks_outbound_tests`
-and `loro_backend::tests::marks_round_trip_through_loro`. Anchor:
+and, between peers, by `subtree_share_round_trip_pbt`
+(`crates/holon/tests/sync_suite/sync_pbt.rs`). Anchor:
 `apply_inline_mark` in `holon-loro/src/loro_backend.rs`.
 
 **H5 — Sharing security is documented but unimplemented. 🟡 VALIDATED (2026-07-02) —
@@ -310,14 +313,15 @@ column (absent-key / present-Null / wrong-type): all 8 `.expect()/.unwrap()`
 panics became `Err`s naming the column + block id; the silent defaults
 (`unwrap_or("")` content, `unwrap_or("text")` content_type, `unwrap_or(0)`
 timestamps, `filter_map`-swallowed array elements, `_ =>` catch-alls) are gone.
-`tags`/`requires` are **required columns** — every reader must COALESCE them to
+The edge fields (`tags`, `requires`, `advice_suppressed`, `contributes_to`) are
+**required columns** — every reader must COALESCE them to
 `'[]'`; Null or an absent key now hard-errors instead of hydrating an empty vec.
 Nullable-by-schema columns (`marks`, `properties`, `source_language`,
 `source_name`) map Null→None; a Null `parent_id` maps to the `no_parent`
 sentinel, but an *absent* `parent_id` key is a reader bug and errors.
 Closing the strictness gap surfaced a **latent prod bug**: two readers omitted
 `requires` from their SELECTs, so blocks hydrated with empty `requires` —
-`CacheBlockReader::load_all_blocks_with_hydration` (`holon-orgmode/src/di.rs`)
+`CacheBlockReader::load_all_blocks_with_hydration` (`holon-app/src/turso_seams.rs`)
 and `TursoSinkReader::read_blocks` (`holon/src/storage/turso_sink_reader.rs`).
 The latter even *documented* the omission as deliberate ("requires is not part
 of `blocks_differ`") — that rationale went stale the day H12's fix made
@@ -372,7 +376,7 @@ front-to-back ADR read now yields the right mental model.
 A block whose only in-session change was `requires` never satisfied the projection
 gate, so depends-on/blocked-by edits were silently not projected to SQL. **Fix
 shipped, and type-driven:** the gate now iterates `EdgeField::ALL` (a closed enum
-covering `tags` + `requires`, the same enum all four projection sites iterate), so
+covering every edge field, the same enum all four projection sites iterate), so
 adding a future edge field cannot silently miss the gate again. Fixed in the right
 order (after the H1 sidecar round-trip), so closing the gate did not reintroduce
 cold-boot churn. Caught via the composed `SetEdgeField` PBT transition +
@@ -384,13 +388,14 @@ cold-boot churn. Caught via the composed `SetEdgeField` PBT transition +
 ## 5. What the storm says about the architecture
 
 **Strengths the wall makes visible.** The format ACL is genuinely clean — the
-`FileFormatAdapter` trait is a real seam: org is the live implementation, and
-markdown implements the *same* trait ready to drop in (though it is not yet wired
-into file-sync — zero prod dependents today; `holon-core/src/file_format.rs` still
-speaks of it in the subjunctive). The bare-id↔scheme
-translation is consistently applied at exactly one boundary. The
-command/event/origin model (`EventOrigin::Org`, `ChangeOrigin::{Local,Remote}`) is a
-real, working echo-suppression policy. The driver ladder is a principled write path.
+`FileFormatAdapter` trait is a real seam: org and the bundled plugin formats are
+the live implementations, and markdown implements the *same* trait but is not wired
+into file-sync. The bare-id↔scheme
+translation is consistently applied at exactly one boundary. Echo
+suppression is local to each seam: an editor cell skips commits that carry its own
+`editor_echo_origin`, the file sync skips a file whose content is what it last
+projected, and a share's sync worker wakes only on local commits. No code decides on
+`EventOrigin`. `GpuiUserDriver` gives MCP the real input path of the window.
 This is an event-sourced reactive system that mostly already obeys DDD strategic
 design without having named it.
 
@@ -398,17 +403,17 @@ design without having named it.
 "Loro is the write-of-record" used to leak: marks lived only in SQL (H4) and
 `properties` wasn't really CRDT-merged (H3). Both are now in Loro (Peritext marks;
 nested per-key-LWW `PROPERTIES_MAP`). The remaining, *deliberate* exception is
-UI-local state (`collapsed`, scroll, cursor — Tier-1 LOCAL by design). The honest
+UI-local state (scroll, cursor — Tier-1 LOCAL by design). `collapsed` is a stored
+block field and lives in the Loro properties. The honest
 phrasing of the principle today: **"Loro owns everything collaborative; UI-local
 presentation state intentionally never enters the CRDT."** Keep new fields honest
 against that line — the failure mode is a field that is collaborative in intent
 but SQL-only in implementation, which is exactly what H4 was.
 
-**The cheap, high-value cleanups still open** (language, not architecture):
-a type-level marker for
-"intentionally not round-tripped" columns (`depth`, `sort_key`, `collapsed`, …);
-the `StoredBlock` newtype so a serde-path `Block` can't impersonate a
-matview-hydrated one (H1 residue). Done since first writing: BLOCK_LORODOC
+**The cheap, high-value cleanups** (language, not architecture). `ColumnSource` and
+`FieldStorage` (`holon-pattern/src/schema.rs`) mark the fields that the `Block` value
+does not carry (`sort_key` is `Order`, `depth` is `Unstored`). `Block` has no serde form
+of its own; `BlockWire` is the wire type (H1). Done since first writing: BLOCK_LORODOC
 marked superseded (H11); `TryFrom<StorageEntity>` fails loud on
 missing/malformed columns (H8); `ChangeOp` parent refs typed `EntityUri` (H2);
 `doc:`-scheme eliminated and `set_is_document` retired (H7, 2026-07-02).
@@ -421,12 +426,11 @@ composed catalog if/when a dual-backend component makes hosting it cheap),
 share/merge-back behaviour (H5 —
 now pinned by `shared_tree::tests::{none_retention_reintegration_fails_loudly,
 share_subtree_payload_is_plaintext_not_encrypted}`, 2026-07-02),
-markdown round-trip identity (H6 — now pinned by an in-crate PBT; graduates into the
-composed catalog when markdown is wired into file-sync), edge-field
+edge-field
 projection (H12 was *caught* by the composed `SetEdgeField` transition — the
 pattern works), concurrent-property convergence (`h3_property_convergence_tests`;
 still a candidate to lift into the composed catalog), mark replication
-(`marks_round_trip_through_loro`).
+(`subtree_share_round_trip_pbt`).
 
 **What this storm still doesn't cover** (gaps found in the 2026-07-01 review):
 the **deletion lane** (BlockDeleted → junction cleanup → CDC coalesce → widget

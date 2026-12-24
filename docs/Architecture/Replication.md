@@ -27,8 +27,9 @@ component holds all of it, and the components are wildly heterogeneous:
   explicitly enabled per-vault. Nothing exercises its sync, write-back, or
   undo — see `FeatureMap.md` §Unpinned. Todoist stands in here for any
   external, partial, server-authoritative component.)*
-- **Turso** holds a queryable SQL cache of everything; ephemeral (deleted on
-  most app starts).
+- **Turso** holds a queryable SQL copy of everything. For blocks it is a
+  projection when Loro is enabled and the durable store when it is not
+  (`DatabaseRole` in `crates/holon/src/di/lifecycle.rs`).
 - **The UI** holds the rendered subset and originates user edits.
 
 The bugs that motivated this model (sibling-order scramble, "sort_key stays
@@ -58,11 +59,20 @@ component declares a capability profile:
 
 | Axis | Values | org file | Loro (full) | Todoist | Turso | UI |
 |---|---|---|---|---|---|---|
-| **ID policy** | Mint / AcceptForeign / OwnForeign(map) | AcceptForeign (+mint on a brand-new on-disk block) | Mint | **OwnForeign** (needs id-map) | AcceptForeign | — |
+| **ID policy** | Mint / AcceptForeign / OwnForeign(map) | AcceptForeign (+mint on a brand-new on-disk block) | AcceptForeign (+mint when a create carries no id) | **OwnForeign** (needs id-map) | AcceptForeign | — |
 | **Merge caps** | FullCRDT / TextCRDT-on-demand / LWW | LWW (or borrow TextCRDT) | FullCRDT | LWW per field | LWW (or borrow TextCRDT) | — |
 | **Order rep** | Sequence / SortKey / FractionalIndex | Sequence (line order) | FractionalIndex | Sequence | SortKey | — |
 | **Domain** | all / one-doc / tasks-only / rendered-subset | one doc | all | tasks only | **union (all)** | rendered subset |
-| **Durability** | durable / ephemeral | **durable** | durable-if-present | external | **ephemeral** | ephemeral |
+| **Durability** | durable / ephemeral | **durable** | durable-if-present | external | blocks: durable without Loro, else a projection of Loro | ephemeral |
+
+The code does not have this open table. The consolidator follows from one of two
+profiles, pinned for the session: `CapabilityProfile` in
+`crates/holon-api/src/capability.rs` is `Projected` (Loro consolidates) or
+`Direct` (the SQL store consolidates, only without Loro). Target
+([ADR 0036](../adr/0036-loro-is-the-only-block-write-authority.md)): Loro
+consolidates in both modes, and without a Loro store its in-memory document is
+rebuilt from SQL at boot. What a file format can carry is a separate profile
+(`crates/holon-capability`).
 
 **Roles are assigned dynamically from capabilities — never hardcoded:**
 
@@ -125,19 +135,20 @@ resurrection/scramble bug class. This answers, in one move:
 - **"How do we tell old vs. new edits in an org/markdown file?"** → the 3-way
   diff above. A field that differs disk-vs-base is a real on-disk edit; a field
   that differs mine-vs-base but disk==base means the file is merely behind.
-- **"What is `last_synced_hash` a special case of?"** → a content-addressed
+- **"What is a hash of the last synced content?"** → a content-addressed
   identity of the base snapshot.
 - **"Where does *intent* come from?"** → this same diff. For components whose
   writes we cannot funnel (files edited out of band), `diff(base, theirs)` *is*
   the intent extraction; §4 converts it into explicit intent ops.
 
-> **Current state (2026-07):** (a) and (b) are done — the base is formalized
-> behind the `BaseStore` trait seam (`crates/holon-filesystem/src/sync_base_store.rs`)
-> and both the org diff and `LoroProjection::project` read their "before" through
-> it. (c) is partial: `FileSyncController` no longer diffs against the cache, but
-> still reads it (`block_reader.get_blocks`) for cold-boot base re-seeding and
-> count/render checks. **Diff against the base, never against Turso** — Turso is
-> the consolidated *current* state, the wrong ancestor.
+> **Current state:** for files the base is formalized behind the `BaseStore`
+> trait seam (`crates/holon-filesystem/src/sync_base_store.rs`), and the org diff
+> reads its "before" through it. `FileSyncController` reads the store
+> (`block_reader.get_blocks`) as the "mine" side, and as the diff base only for a
+> file without a usable merge base. `LoroProjection::project` does not use
+> `BaseStore`: it diffs against its in-memory `live` snapshot, and in a full walk
+> (cold boot, recovery) against the SQL rows. **Diff against the base, never
+> against Turso** — Turso is the consolidated *current* state, the wrong ancestor.
 
 ### The base store is a KV interface, Loro is one impl
 
@@ -146,8 +157,9 @@ version (`crates/holon-filesystem/src/sync_base_store.rs`) is narrower: the trai
 is `BaseStore` (sync, not async), keyed by `BaseKey { peer, file }` rather than a
 `ComponentId` type (which doesn't exist yet), and it stores whole-document
 snapshots (`HashMap<block-id, SnapshotBlock>`) rather than per-entity bases —
-`SyncBaseStore` is the concrete in-memory impl, which today ignores the key
-("one global doc"):
+`SyncBaseStore` is the concrete in-memory impl, with one snapshot per key. The
+merge base that survives a restart is the file's text as Holon last read or wrote
+it, kept by `BaseSidecars` in `<vault>/.holon/bases/`:
 
 ```rust
 pub trait BaseStore: Send + Sync {
@@ -252,7 +264,7 @@ Consequences (all desirable, all free once the rule holds):
   (incremental), the owner is never handed a full order to "bless," so the
   "input Vec differs from Loro's" inconsistency *cannot arise*.
 - **Same fi in Turso and Loro**, automatically — Turso stores Loro's value
-  verbatim (`read_block_from_tree` already reads `tree.fractional_index(node)`).
+  verbatim (the snapshot reads `tree.fractional_index(node)`).
   Great for debugging.
 - **O(1) reorder.** Inserting between neighbors A and B mints a key strictly
   between their fis; A and B are untouched. One row UPDATE in Turso, one CDC
@@ -290,12 +302,11 @@ second writer inserted NULL rows. "Single owner + verbatim *total* projection"
 makes the column always equal Loro's fi — the fix and the architecture are the
 same change.
 
-> **Status (2026-07):** the projection is verbatim-from-Loro-fi with a
-> totality guard (R-1 `debug_assert` in `loro_sync_controller.rs` + a PBT
-> invariant counting `sort_key IS NULL` rows), but not yet strictly total: the
-> snapshot loop falls back to `default_sort_key()` (`"A0"`) when Loro returns
-> no fi for a node. Spec 0007 Phase 1 still lists "total, verbatim fi
-> projection" as open.
+> **Status:** the projection takes the key from the Loro fi with a
+> totality guard (R-1 `debug_assert` in `loro_sync_controller.rs`: the key is
+> not empty). Siblings that share one fi get distinct keys in Loro's child order
+> (`effective_sibling_sort_keys`). A node without a fi gets no default key: the
+> snapshot withholds the node and marks itself unsettled.
 
 ---
 
@@ -337,7 +348,7 @@ user edits are just more uncommitted change picked up next round.
 
 ## 7. Two transports, not one
 
-The data-transfer layer (today: the event bus; its acking is the pain point) has
+The data-transfer layer (today there is no event bus; see [Sync](Sync.md)) has
 **two distinct needs** that should use two channels:
 
 | Direction | Needs | Transport |
@@ -353,8 +364,8 @@ exactly right for the *downstream* side, which has nearly all the consumers
 merge bus**:
 
 > *(The per-parent `SignalVec` shape is aspirational — today's block downstream
-> is `BlockFeed`/`LiveData<Block>`; `SignalVec` is only used in the
-> command-palette popup.)*
+> is `BlockFeed`/`LiveData<Block>`; the frontend uses `SignalVec` for its reactive
+> collections and popups.)*
 
 1. **It ships whole values.** `UpdateAt{value}` carries the entire `Block`; if
    `Block` includes `sort_key`, order keys cross the wire via the value —
@@ -401,9 +412,9 @@ account for offline; previously a standalone sketch in
   batch sync under one idempotency key.
 
 The operation log's (`OperationLogStore`) `PendingSync`/`Synced`/`Cancelled` statuses
-([Sync](Sync.md)) are the implemented today-side of this: undo bookkeeping now,
-sync bookkeeping later. There is deliberately **one** future offline design —
-this section — not three.
+([Sync](Sync.md)) are the today-side of this, kept for the sync bookkeeping: every
+row stays `PendingSync`, and undo does not read them. There is deliberately
+**one** future offline design — this section — not three.
 
 ---
 
@@ -479,14 +490,15 @@ every variant of this model — so it doubles as the foundation's first step:
 
 See [Sync.md](Sync.md) for the current implementation surface this evolves.
 
-> **Implementation status (verified 2026-07-01).** Steps 1–2 have **landed**:
+> **Implementation status.** Steps 1–2 have **landed**:
 > the `BaseStore` trait + `SyncBaseStore` impl exist
 > (`crates/holon-filesystem/src/sync_base_store.rs`, see §3 for how the landed
-> shape differs from the sketch) and `LoroProjection::project` diffs against the
-> base; children read the Loro tree for single-owner order
+> shape differs from the sketch) and the org diff uses them; `LoroProjection::project`
+> diffs against its `live` snapshot; children read the Loro tree for single-owner order
 > (`loro_block_operations.rs::children_ordered`). Step 3 is partial: the
 > `sole_block_writer` archlint gate exists, but it sanctions two mode-dependent
-> writers (Loro projection in Full mode, `SqlBlockOperations` in SqlOnly), and
+> writers (Loro projection in Full mode, `SqlBlockOperations` in SqlOnly; the
+> SQL writers that remain are in [Model](Model.md), invariant 4), and
 > `docs/Plans/0007-architecture-improvement-plan.md` — the tracking spec for
 > the sole-writer / authority-first-delete / intent-vocabulary work — still has
 > those Phase 1 items open (spec header: Phase 0 in progress).

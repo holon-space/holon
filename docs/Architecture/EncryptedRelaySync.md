@@ -2,7 +2,7 @@
 
 Status: design discussion captured 2026-07-20 (Martin + orchestrator session).
 Not scheduled. Resurface when ADR 0028's crossing log + lease machinery land.
-Still parked (OFFLINE1672 = a, Martin 2026-12-03): devices that are online at the same time reach each other through the iroh relay setting (RELAY1672, RELAYGATE1672) of [DeviceSyncReach.md](DeviceSyncReach.md), which stores nothing.
+Still parked (OFFLINE1672 = a, Martin 2026-12-03): devices that are online at the same time will reach each other through the iroh relay setting (RELAY1672, RELAYGATE1672) of [DeviceSyncReach.md](DeviceSyncReach.md), which stores nothing. That setting is not built.
 Vault pointer: `holon-pkm/Projects/Holon/Encrypted Sync Relay.org`
 (slug `encrypted-relay-resurface`).
 
@@ -109,6 +109,9 @@ for Holon; fully-blind with client-side compaction is the chosen point.
 
 ## Groundwork already banked
 
+- `SyncTransport` (`crates/holon-loro/src/sync_transport.rs`): the seam for an
+  append log per container with cursors and opaque payloads. Its one backend,
+  `InMemoryRelay`, runs in process. The relay is not built.
 - `relay-seam-inventory` scout report (session 2026-07-20, job 00b6f50c):
   inventory of every Loro byte-boundary site + the narrowest encrypt/decrypt
   seam(s), plus the full-reseed fallback-trigger classification that governs
