@@ -158,12 +158,6 @@ impl FileSyncController {
     pub(super) fn record_base(&mut self, doc: &EntityUri, canonical: &CanonicalPath) {
         let hash = hash_of(self.last_projection.get(canonical).map(String::as_str));
         let held = self.net_token(wn::BASE, doc, "authority");
-        let authority = if self.write_owed.remove(doc) {
-            wn::INGESTED.to_string()
-        } else {
-            self.mark_once_readable(held.as_deref().unwrap_or(wn::SEED), doc, canonical)
-                .to_string()
-        };
         let subject = doc.as_str();
         // Each write quiesces the net, so `OnDisk` leaves first: a `Base`
         // that moved past the old `OnDisk` would fire an ingest of a stale
@@ -173,6 +167,16 @@ impl FileSyncController {
                 .apply(|exec, now| exec.retract(wn::ON_DISK, subject, now).map(|q| q.requests))
                 .expect("the OnDisk token was just read");
         }
+        let authority = if self.write_owed.remove(doc) {
+            wn::INGESTED.to_string()
+        } else if let (Some(held), Some(base)) = (&held, self.net_token(wn::BASE, doc, "hash")) {
+            let store = self.net_token(wn::AUTHORITY, doc, "hash");
+            let store = store.as_deref().unwrap_or(wn::SEED);
+            self.mark_of_a_read(doc, canonical, &hash, &base, held, store)
+        } else {
+            self.mark_once_readable(wn::SEED, doc, canonical)
+                .to_string()
+        };
         if self.net_token(wn::AUTHORITY, doc, "hash").is_none() {
             self.net
                 .write(wn::AUTHORITY, subject, wn::content([("hash", wn::SEED)]));
@@ -188,6 +192,28 @@ impl FileSyncController {
             let change = self.ask_for_read(subject, wn::HOLON);
             self.net.write(wn::DISK_CHANGED, subject, change);
         }
+    }
+
+    /// The mark of the store after a read took the text `hash` for `doc`. The
+    /// mark of the render that this text replaced would hide the same edit made
+    /// again.
+    fn mark_of_a_read(
+        &mut self,
+        doc: &EntityUri,
+        home: &CanonicalPath,
+        hash: &str,
+        base: &str,
+        base_authority: &str,
+        authority: &str,
+    ) -> String {
+        let mark = self.mark_once_readable(base_authority, doc, home);
+        let replaced = hash != base && hash != wn::ABSENT;
+        if !replaced || mark != authority || authority == wn::SEED {
+            return mark.to_string();
+        }
+        self.net
+            .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", hash)]));
+        hash.to_string()
     }
 
     /// [`wn::REFUSED_READ`] stops every write, so it ends with the refusal of
@@ -608,15 +634,17 @@ impl FileSyncController {
                     Ok((_, false)) => {
                         // A deleted file cascades its document away: nothing is
                         // owed.
+                        let [was, held, store] =
+                            ["base", "base_authority", "authority"].map(|f| field(input, f));
                         let authority = if self.write_owed.remove(doc) {
-                            wn::INGESTED
+                            wn::INGESTED.to_string()
                         } else if hash == wn::ABSENT {
-                            field(input, "authority")
+                            store.to_string()
                         } else {
-                            self.mark_once_readable(field(input, "base_authority"), doc, &home)
+                            self.mark_of_a_read(doc, &home, &hash, was, held, store)
                         };
                         EffectResult::Done(vec![
-                            base(subject, &hash, authority),
+                            base(subject, &hash, &authority),
                             on_disk(subject, &hash),
                         ])
                     }
@@ -733,6 +761,14 @@ impl FileSyncController {
                 Err(e) => return EffectResult::Failed(Cause::definite(format!("{e:#}"))),
             },
         };
+        // A read may have changed the store since its last render.
+        let mark = BaseSidecars::hash(&rendered);
+        if mark != authority {
+            self.net
+                .write(wn::AUTHORITY, doc.as_str(), wn::content([("hash", &mark)]));
+        }
+        let authority = &*mark;
+        let unchanged = || EffectResult::Done(vec![base(subject, base_hash, authority)]);
         let rendered = match self.keep_copies(&path, &canonical, &rendered, &disk_text) {
             Ok(r) => r,
             Err(e) => {

@@ -1199,6 +1199,18 @@ fn an_edit_that_waited_is_in_the_file_when_the_line_is_a_page_again() {
     check(&[&waits[..], &[Step::Restart, undo]].concat());
 }
 
+/// The user makes the edit again that the text of the file replaced, before
+/// Holon has rendered that text.
+#[test]
+fn the_same_edit_after_a_save_is_in_the_file() {
+    let edit = Step::Edit(1, 7);
+    let save = Step::Save(1, Text::Line(0));
+    check(&[edit, save, edit]);
+    check(&[Step::Save(1, Text::Unreadable), edit, save, edit]);
+    let line = [edit, Step::MakeLine(1), save, Step::MakePage(1)];
+    check(&[line, line].concat());
+}
+
 #[test]
 fn a_save_after_an_edit_is_in_holon_when_the_line_is_a_page_again() {
     check(&[
