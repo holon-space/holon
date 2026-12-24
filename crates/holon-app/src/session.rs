@@ -198,7 +198,9 @@ pub async fn quit_session(mut app: fluxdi::Application) -> Result<()> {
     }
     drop(app);
 
-    // A failed shutdown can leave the database open, and its error says why.
+    // A failed shutdown can leave the database open. Its error names each step
+    // that failed, which tells the reason only when that step closes or holds
+    // the database.
     if let (Some(database), Ok(())) = (database, &session_shutdown) {
         match database.freed(QUIT_FREE_WITHIN).await {
             Ok(()) => tracing::info!("the session's database is free"),

@@ -3,8 +3,9 @@
 //!
 //! The input space is small and listed, so nothing is drawn at random: each
 //! failure of a background task (a panic in a task of a share, a watcher that
-//! never ends) with and without the other, each later step that can fail (the
-//! checkpoint, the close of the database), all failures at once, and a kill.
+//! never ends) with and without the other, a failed checkpoint, a failed close
+//! of the database, all of these at once, and a kill. The release of the vault
+//! lock can fail too; no test makes it fail.
 //! Each has its own test because the quit waits its whole write-back budget for
 //! the edit that no projection pass reads.
 //!
