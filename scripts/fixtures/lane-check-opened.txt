@@ -201,7 +201,8 @@ deny	rust-toolchain.toml
 deny	tools/Cargo.toml
 deny	workspace-hack/Cargo.toml
 # The steps below: recorded on macOS with a Python audit hook (sys.addaudithook, `open` and `subprocess.Popen`), which sees
-# no read of a shell; what their shell scripts read is added from the text of those scripts.
+# no read of a shell; what their shell scripts read is added from the text of those scripts. The lines of
+# known-reds-gating-seed come from the text of its script, without a run.
 side-by-side	justfile
 side-by-side	scripts/side-by-side.py
 side-by-side	scripts/side-by-side.sh
