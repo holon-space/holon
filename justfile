@@ -1781,15 +1781,16 @@ gate-arch:
     check script gate-integrate-attestations target/gate-logs/gate-arch-gate-integrate-attestations.log '[gate-integrate-attestations] PASS: *' ./scripts/test-gate-integrate-attestations.py
     # nextest gives each test its own process, so only this check sees a test that leaves state behind.
     check tree merged-binaries-one-process target/gate-logs/gate-arch-merged-binaries-one-process.log 'GREEN' ./scripts/test-merged-binaries-one-process.py --draws 1
-    # Too slow for every gate: runs only when the diff touches a path that starts with the pattern `paths`.
+    # Runs for every diff: it tests the recipe that tests the program behind the list of changed paths.
+    check tree cargo-free-checks-recipe target/gate-logs/gate-arch-cargo-free-checks-recipe.log 'test-cargo-free-checks: 0 failure(s)' ./scripts/python311 scripts/test-cargo-free-checks.py
+    # Too slow for every gate: left out when the list of changed paths names only others than those that start with the
+    # pattern `paths`. An empty list proves nothing, so it leaves out no check.
     if_changed() {
         local paths=$1 changed
         shift
         changed=$(python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}") || return
-        if grep -qE "^($paths)" <<<"$changed"; then "$@"; else echo "SKIP: the diff touches no path of $paths"; fi
+        if [ -z "$changed" ] || grep -qE "^($paths)" <<<"$changed"; then "$@"; else echo "SKIP: the diff touches no path of $paths"; fi
     }
-    check tree cargo-free-checks-recipe target/gate-logs/gate-arch-cargo-free-checks-recipe.log 'test-cargo-free-checks: 0 failure(s)|SKIP: *' \
-        if_changed 'justfile|scripts/|docs/Testing/ModelChecking/' ./scripts/python311 scripts/test-cargo-free-checks.py
     check tree known-reds-mutants target/gate-logs/gate-arch-known-reds-mutants.log '[known-reds-mutants] PASS: *|SKIP: *' \
         if_changed 'scripts/(keystone-known-reds|known[-_]reds|test-known-reds)' ./scripts/test-known-reds-mutants.py
     check tree known-reds-draw-floor target/gate-logs/gate-arch-known-reds-draw-floor.log '[draw-floor] PASS: *|SKIP: *' \

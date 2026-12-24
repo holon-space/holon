@@ -7,7 +7,8 @@ exits with the example's code, and asserts:
 - one `PASS <check>` or `FAIL <check> (exit N)` line per check, in recipe order, N the stub's own exit;
 - the recipe exits non-zero iff a check failed;
 - each check's log holds the check's output;
-- a check of CONDITIONAL runs only for a diff that touches its path: the first example runs again with another diff.
+- a check of CONDITIONAL is left out only for a list of changed paths that names others; it runs for an empty list and is
+  red with the list program's exit when that fails. No list decides whether another check runs.
 An example list, not drawn cases: the input is which checks are red, and the list holds one example per class
 (none, the first, two, the last, one in between).
 """
@@ -53,8 +54,9 @@ CHECKS = [
     ("architecture_rules", "cargo architecture_rules", "gate-arch.log"),
 ]
 # check that runs only for some diffs -> a changed path that makes it run
-CONDITIONAL = {"cargo-free-checks-recipe": "justfile", "known-reds-mutants": "scripts/known_reds_logs.py",
+CONDITIONAL = {"known-reds-mutants": "scripts/known_reds_logs.py",
                "known-reds-draw-floor": "scripts/known_reds_logs.py", "test-input-key": "scripts/test-input-key.py"}
+LIST_FAILS = 9
 HELPERS = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
 NAMES = [name for name, _, _ in CHECKS]
 EXAMPLES = [
@@ -90,6 +92,7 @@ def cargo_stub(exits, last):
 
 
 def run(scratch, recipe, red, changed):
+    """`changed` is the list of changed paths; None stands for a list program that fails."""
     exits = {name: 3 + i if name in red else 0 for i, name in enumerate(NAMES)}
     last = last_lines(recipe)
     (scratch / "stubs").mkdir(exist_ok=True)
@@ -104,8 +107,8 @@ def run(scratch, recipe, red, changed):
         path.chmod(0o755)
     # The recipe reads the changed paths from the script that select-tests-self-check runs too.
     selector = scratch / "scripts/select-tests.py"
-    selector.write_text(f"#!/usr/bin/env python3\nimport sys\nif sys.argv[1] == '--changed-paths':\n    print({chr(10).join(changed)!r})\n"
-                        "    raise SystemExit\n" + selector.read_text())
+    selector.write_text(f"#!/usr/bin/env python3\nimport sys\nif sys.argv[1] == '--changed-paths':\n    print({chr(10).join(changed or [])!r})\n"
+                        f"    raise SystemExit({LIST_FAILS if changed is None else 0})\n" + selector.read_text())
     (scratch / "stubs/uv").write_text('#!/bin/sh\nwhile [ "$1" != python ]; do shift; done\nshift\nexec python3 "$@"\n')
     (scratch / "stubs/uv").chmod(0o755)
     shutil.copy2(REPO / "scripts/python311", scratch / "scripts/python311")
@@ -116,7 +119,7 @@ def run(scratch, recipe, red, changed):
     env = {**os.environ, "PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}"}
     r = subprocess.run(["just", "gate-arch"], cwd=scratch, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True)
-    return r.returncode, r.stdout, exits
+    return r.returncode, r.stdout, exits | (dict.fromkeys(CONDITIONAL, LIST_FAILS) if changed is None else {})
 
 
 def problems(rc, out, exits, scratch, changed):
@@ -129,7 +132,7 @@ def problems(rc, out, exits, scratch, changed):
         bad.append(f"exit {rc} with red checks {[n for n in NAMES if exits[n]]}")
     for name, _, log in CHECKS:
         path = scratch / "target/gate-logs" / log if log else None
-        runs = CONDITIONAL.get(name) in (None, *changed)
+        runs = name not in CONDITIONAL or changed == [] or CONDITIONAL[name] in (changed or [])
         if path and (f"stub {name} ran" in (path.read_text() if path.exists() else "")) != runs:
             bad.append(f"log {log} {'lacks' if runs else 'holds'} the output of {name}")
     return bad
@@ -142,7 +145,8 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
         touched = sorted(set(CONDITIONAL.values()))
-        for red, changed in [(red, touched) for red in EXAMPLES] + [(set(), ["docs/a.md"]), (set(), ["justfile"])]:
+        for red, changed in [(red, touched) for red in EXAMPLES] + [
+                (set(), ["docs/a.md"]), (set(), ["justfile"]), (set(), []), (set(), None)]:
             rc, out, exits = run(scratch, recipe, red, changed)
             bad = problems(rc, out, exits, scratch, changed)
             print(f"red {sorted(red)}, changed {changed}: exit {rc}, {'PASS' if not bad else 'FAIL'}")
