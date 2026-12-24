@@ -6,12 +6,13 @@ Each example runs the real recipe text in a scratch folder where every check is 
 exits with the example's code, and asserts:
 - one `PASS <check>` or `FAIL <check> (exit N)` line per check, in recipe order, N the stub's own exit;
 - the recipe exits non-zero iff a check failed;
-- each piped check's log holds the check's output.
+- each check's log holds the check's output.
 An example list, not drawn cases: the input is which checks are red, and the list holds one example per class
 (none, the first, two, the last, one in between).
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ CHECKS = [
     ("lane-nextest", "scripts/test-lane-nextest.py", "gate-arch-lane-nextest.log"),
     ("architecture_rules", "cargo architecture_rules", "gate-arch.log"),
 ]
+HELPERS = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
 NAMES = [name for name, _, _ in CHECKS]
 EXAMPLES = [
     set(),
@@ -46,30 +48,40 @@ EXAMPLES = [
     {"gate-integrate-tmpdir"},
     {"planted-faults-off"},
 ]
-VERDICT = re.compile(r"(PASS|FAIL) .*")
+VERDICT = re.compile(r"PASS [\w-]+|FAIL [\w-]+ \(exit \d+\)")
 
 
-def stub(name, code):
+def last_lines(recipe):
+    """check name -> a last line that the recipe takes for green."""
+    found = re.findall(r"^ *check \w+ ([\w-]+) \S+ '([^']+)' ", recipe, re.M)
+    return {name: last.split("|")[0].replace("*", "0") for name, last in found}
+
+
+def stub(name, code, last):
     # Python, so the stub also runs when the recipe calls it as `python3 <script>`.
-    return f'#!/usr/bin/env python3\nprint("stub {name} ran")\nraise SystemExit({code})\n'
+    return f'#!/usr/bin/env python3\nprint("stub {name} ran")\nprint({last!r})\nraise SystemExit({code})\n'
 
 
-def cargo_stub(exits):
-    cases = [(replaces.split()[1], name, exits[name]) for name, replaces, _ in CHECKS if replaces.startswith("cargo ")]
+def cargo_stub(exits, last):
+    cases = [(replaces.split()[1], name, exits[name], last[name]) for name, replaces, _ in CHECKS if replaces.startswith("cargo ")]
     return ("#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
-            f"for word, name, code in {cases!r}:\n"
-            "    if word in args:\n        print(f'stub {name} ran')\n        raise SystemExit(code)\n"
+            f"for word, name, code, last in {cases!r}:\n"
+            "    if word in args:\n        print(f'stub {name} ran')\n        print(last)\n        raise SystemExit(code)\n"
             "raise SystemExit(f'cargo stub: no check matches {args}')\n")
 
 
 def run(scratch, recipe, red):
     exits = {name: 3 + i if name in red else 0 for i, name in enumerate(NAMES)}
+    last = last_lines(recipe)
     (scratch / "stubs").mkdir(exist_ok=True)
+    (scratch / "scripts").mkdir(exist_ok=True)
+    for helper in HELPERS:
+        shutil.copy2(REPO / helper, scratch / helper)
     for name, replaces, _ in CHECKS:
         cargo = replaces.startswith("cargo ")
         path = scratch / ("stubs/cargo" if cargo else replaces)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(cargo_stub(exits) if cargo else stub(name, exits[name]))
+        path.write_text(cargo_stub(exits, last) if cargo else stub(name, exits[name], last[name]))
         path.chmod(0o755)
     (scratch / "justfile").write_text(f'CANON := "--stubbed"\n\n{recipe}')
     logs = scratch / "target/gate-logs"

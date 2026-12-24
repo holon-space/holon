@@ -8,7 +8,7 @@ limit 1 and with a limit from 2 to 4. For each run:
 - a check is red when its exit is not 0, when a signal ends it, when it passes its time limit, or when it exits 0 and its
   last line is not its verdict line;
 - each log, and its place in the recipe's output, holds that check's whole output and no other's;
-- at most `limit` checks run at the same time.
+- at most `limit` checks run at the same time, and never two of one row.
 EXAMPLES holds one case per behaviour, two checks that need each other to run, and the check lines that bash can lose.
 A recipe that gets INT or TERM ends, and no process of its checks is left.
 """
@@ -43,11 +43,16 @@ BEHAVIOURS = {
     "no output": ("exit 0", "", 0),
     "verdict line missing": ("echo '@ began'", "@ began\n", 0),
     "verdict line not last": ("echo '@ all good'; echo '@ began again'", "@ all good\n@ began again\n", 0),
+    "verdict line inside another": ("echo 'not @ all good'", "not @ all good\n", 0),
     "hangs": ("sleep 600 & echo $! >>pids; wait", "", 124),
 }
 SILENT = {"no output"}
 # How a check line can stand in a recipe so that bash does not see its red or does not run it.
 LOST = ["( {} ) || true", "if false; then {}; fi"]
+
+# Each stop lasts until the checks that ignore signals are killed, so the pairs are not crossed.
+STOPS = [("cargo-free-checks", "INT to the group", 1), ("cargo-free-checks", "TERM to just", 3),
+         ("gate-arch", "TERM to just", 1), ("gate-arch", "INT to the group", 3)]
 
 
 def stand_in(name, behaviour, pause):
@@ -77,17 +82,18 @@ def recipe_text(recipe, lines):
     text = subprocess.run(["just", "--show", recipe], cwd=REPO, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
     rows = text.splitlines()
     first = next(i for i, row in enumerate(rows) if re.match(r" *check (tree|scoped|script) ", row))
-    tail = next(i for i, row in enumerate(rows) if row.strip() == 'if [ -n "$failed" ]; then')
+    tail = next(i for i, row in enumerate(rows) if row.strip().startswith("run_checks "))
     assert first < tail, f"{recipe}: no check line before its end"
-    return "\n".join(rows[:first] + ["    " + line for line in lines] + rows[tail:]) + "\n"
+    head = [row for row in rows[:first] if not row.strip().startswith("row ")]
+    return "\n".join(head + ["    " + line for line in lines] + rows[tail:]) + "\n"
 
 
 def check_line(name):
-    return f"check script {name} target/gate-logs/{name}.log ./{name}"
+    return f"check script {name} target/gate-logs/{name}.log '{name} * good' ./{name}"
 
 
 class Run:
-    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS):
+    def __init__(self, scratch, recipe, checks, limit, form="{}", seconds=CHECK_SECONDS, extra=()):
         self.dir = Path(tempfile.mkdtemp(dir=scratch))
         for name, behaviour, pause in checks:
             path = self.dir / name
@@ -95,7 +101,7 @@ class Run:
             path.chmod(0o755)
         (self.dir / "scripts").symlink_to(REPO / "scripts")
         (self.dir / "justfile").write_text(
-            recipe_text(recipe, [form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]]))
+            recipe_text(recipe, [*extra, form.format(check_line(checks[0][0]))] + [check_line(c[0]) for c in checks[1:]]))
         env = {**os.environ, "HOLON_CHECKS_AT_ONCE": str(limit), "HOLON_CHECK_SECONDS": str(seconds)}
         self.out = self.dir / "out"
         with open(self.out, "wb") as out:
@@ -134,16 +140,17 @@ def alive(pid):
     return bool(state) and not state.startswith("Z")
 
 
-def most_at_once(events):
+def most_at_once(events, names):
     now = most = 0
-    for event in events.splitlines():
-        now += 1 if event.startswith("start ") else -1
+    for what, name in (event.split() for event in events.splitlines()):
+        now += 0 if name not in names else 1 if what == "start" else -1
         most = max(most, now)
     return most
 
 
-def problems(scratch, recipe, checks, limit):
-    run = Run(scratch, recipe, checks, limit)
+def problems(scratch, recipe, checks, limit, row=()):
+    """`row` names checks that must not run at the same time."""
+    run = Run(scratch, recipe, checks, limit, extra=["row " + " ".join(row)] if row else [])
     rc = run.wait(RUN_SECONDS)
     left = run.left()
     run.sweep()
@@ -160,7 +167,7 @@ def problems(scratch, recipe, checks, limit):
         bad.append(f"verdict lines {got}, want {verdicts}")
     if (rc != 0) != any(v.startswith("FAIL") for v in verdicts):
         bad.append(f"exit {rc} with the verdicts {verdicts}")
-    printed = [line for line in lines if line.split(" ")[0] in want]
+    printed = [line for line in lines if re.match(rf"(not )?({'|'.join(want)}) ", line)]
     whole = [line for out, _ in want.values() for line in out.splitlines() if line.strip()]
     if printed != whole:
         bad.append(f"the recipe's output holds {len(printed)} lines of its checks, want {len(whole)} in list order")
@@ -170,8 +177,10 @@ def problems(scratch, recipe, checks, limit):
         others = [n for n in want if n != name and f"{n} " in run.text(f"target/gate-logs/{name}.log")]
         if others:
             bad.append(f"the log of {name} holds lines of {others}")
-    if most_at_once(run.text("events")) > limit:
-        bad.append(f"{most_at_once(run.text('events'))} checks at once")
+    if most_at_once(run.text("events"), want) > limit:
+        bad.append(f"{most_at_once(run.text('events'), want)} checks at once")
+    if row and most_at_once(run.text("events"), row) > 1:
+        bad.append(f"checks of the row {row} ran at the same time")
     return bad
 
 
@@ -215,7 +224,8 @@ def draw(rng):
     kinds = [b for b in BEHAVIOURS if b != "hangs"]
     count = rng.randrange(1, 7)
     checks = [(name, rng.choice(kinds), round(rng.random() / 5, 2)) for name in rng.sample(NAMES, count)]
-    return rng.choice(RECIPES), checks, rng.randrange(2, 5)
+    row = rng.sample([name for name, _, _ in checks], rng.randrange(count + 1))
+    return rng.choice(RECIPES), checks, rng.randrange(2, 5), row
 
 
 def main():
@@ -237,13 +247,12 @@ def main():
                    problems(scratch, recipe, [("ash", "meets birch", 0), ("birch", "meets ash", 0)], 2))
             for form in LOST:
                 report(f"{recipe}, `{form.format('check ...')}`", lost_problems(scratch, recipe, form))
-            for how in ("INT to the group", "TERM to just"):
-                for limit in (1, 3):
-                    report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
+        for recipe, how, limit in STOPS:
+            report(f"{recipe}, {how}, limit {limit}", stop_problems(scratch, recipe, how, limit))
         for _ in range(int(os.environ.get("CASES", "12"))):
-            recipe, checks, limit = draw(rng)
+            recipe, checks, limit, row = draw(rng)
             for at_once in (1, limit):
-                report(f"{recipe}, {checks}, limit {at_once}", problems(scratch, recipe, checks, at_once))
+                report(f"{recipe}, {checks}, row {row}, limit {at_once}", problems(scratch, recipe, checks, at_once, row))
     print(f"test-side-by-side: {len(failures)} failure(s) (SEED={seed})")
     return 1 if failures else 0
 

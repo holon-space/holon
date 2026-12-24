@@ -81,6 +81,7 @@ def main(argv):
         if wrong:
             print(f"[adr-net-names] SELF-CHECK FAILED: {', '.join(wrong)}", file=sys.stderr)
             return 1
+        print("[adr-net-names] self-check PASS")
         return 0
     root = Path(argv[0]) if argv else REPO
     consts = net_names(root)

@@ -357,9 +357,10 @@ def test_a_long_word_in_a_models_comment_is_read_in_linear_time():
         specs = Path(tmp)
         for word in long_words():
             (specs / "A.tla").write_text(f"---- MODULE A ----\n\\* Models: {SPEC_ANCHOR} {word}\nAct == TRUE\n")
-            start = time.monotonic()
+            # Processor time: the checks that run beside this one do not lengthen it.
+            start = time.process_time()
             run.modelled_files(specs)
-            took = time.monotonic() - start
+            took = time.process_time() - start
             assert took < 0.3, (word[:6], len(word), took)
 
 
