@@ -4555,6 +4555,11 @@ impl DispatchingOperationEngine {
             let retry = outcome.is_err() && run.refused && !run.ran;
             if !retry {
                 drop(claim);
+                let types = request.params.contains_key(holon_api::BEFORE_TEXT_PARAM);
+                let outcome = outcome.map_err(|e| match types && run.ran {
+                    true => e.context(holon_api::MayBeWritten),
+                    false => e,
+                });
                 #[cfg(feature = "dispatch-hold")]
                 if outcome.is_ok() {
                     self.dispatch_hold
@@ -4959,12 +4964,19 @@ impl OperationEngine for DispatchingOperationEngine {
         Box::pin(async move {
             claim.released().await;
             let params = engine.stamp_provenance("set_field", params, &OpOrigin::User)?;
-            let outcome = engine
-                .run_set_source_text(&params, &OpOrigin::User, SourceChannel::Keystroke)
-                .await
-                .map(OpOutcome::proven);
+            let (outcome, run) = engine
+                .running_write(&claim)
+                .run(Box::pin(engine.run_set_source_text(
+                    &params,
+                    &OpOrigin::User,
+                    SourceChannel::Keystroke,
+                )))
+                .await;
             drop(claim);
-            outcome
+            match outcome {
+                Err(e) if run.ran => Err(e.context(holon_api::MayBeWritten)),
+                outcome => outcome.map(OpOutcome::proven),
+            }
         })
     }
 
