@@ -128,16 +128,17 @@ descriptors all reference `block_requires` now.
 
 ### Row → `Block` at the boundary
 
-Code that needs a block gets a typed `Block`, never a raw row. The rows of a
-live query are the exception: their columns are free, so they stay `DataRow`
-maps (`crates/holon-api/src/widget_spec.rs`). `impl TryFrom<StorageEntity>
+SQL rows never flow into the app as untyped maps. The code differs today for
+the rows of a live query: their columns are free, so they stay `DataRow` maps
+(`crates/holon-api/src/widget_spec.rs`). `impl TryFrom<StorageEntity>
 for Block` (`crates/holon-api/src/block.rs`) parses each column explicitly —
 an absent `parent_id` key is a reader bug (hard error naming the column and
 block id), a `NULL` `parent_id` is the legal root case
 (`EntityUri::no_parent()`), and a malformed `content_type`/`source_language`
 fails loud with the offending value in the message. The wire DTO,
 `BlockWire`, converts `Block ↔ BlockWire` at the process boundary (MCP,
-serialization).
+serialization) — internal code passes `Block`, never a raw row, past the
+`TryFrom` boundary.
 
 ## Hierarchy: `block_with_path`
 

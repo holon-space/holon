@@ -503,10 +503,10 @@ command fires them.
 The existing undo engine (`crates/holon-core/src/undo.rs`) remains the
 mechanism, re-founded on declared deltas rather than on field fingerprints
 captured at write time. Migration concern, recorded rather than resolved: its
-history is a per-replica snapshot persisted through `UndoStore` — durable
-across restarts, but replica-scoped and unsynced, and its grouping cursors are
-explicitly transient. That scope has to become container-scoped for
-cross-device undo to be reachable.
+history is a per-replica snapshot written through `UndoStore`. The boot counts
+and clears it, so the history does not survive a restart. It is replica-scoped
+and unsynced, and its grouping cursors are explicitly transient. That scope has
+to become container-scoped for cross-device undo to be reachable.
 
 ### 8. Terminology: two vocabularies, one bridge
 
@@ -1134,10 +1134,12 @@ surfaced, not resolved.
 
 3. **Undo's current storage is not what the design assumed.** The migration
    concern was framed as "history in process-local state". Measured: `UndoStack`
-   is persisted per replica database through the `UndoStore` trait
-   (`crates/holon-core/src/undo.rs`), so it survives restarts. The real
-   gap is *scope* — replica-wide and unsynced, versus the container-scoped,
-   optionally-shared journal §7 requires.
+   writes a snapshot per replica database through the `UndoStore` trait
+   (`crates/holon-core/src/undo.rs`), but it does not survive a restart: the
+   boot reads the snapshot only to count its entries and starts with an empty
+   stack. The gaps are lifetime and *scope* — lost at a restart, replica-wide
+   and unsynced, versus the durable, container-scoped, optionally-shared
+   journal §7 requires.
 
 4. **`hosted_kinds` is a neighbouring axis, not the needed one.**
    `FidelityAxes::hosted_kinds` carries `Hierarchical` / `FreeStanding` — the

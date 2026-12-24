@@ -84,7 +84,7 @@ get_meta() LoroMap:
 - Cross-file moves = native LoroTree.mov() with history preserved
 - Subtree sharing via fork-and-prune (content history preserved)
 - Native CRDT cycle detection, cascading delete, fractional indexing
-- Unified undo across structure + content (today through one undo stack, `crates/holon-core/src/undo.rs`, not through one Loro `UndoManager`: the stack replays inverse operations and hands typed text to Loro's undo manager, `crates/holon-loro/src/text_undo.rs`)
+- Unified undo across structure + content (today through one undo stack, `crates/holon-core/src/undo.rs`, not through one Loro `UndoManager`: the stack replays inverse operations and hands text typed into an editor with a content cell (TUI and blit) to Loro's undo manager, `crates/holon-loro/src/text_undo.rs`)
 - Single URI scheme for blocks and pages
 
 ### Implementation findings

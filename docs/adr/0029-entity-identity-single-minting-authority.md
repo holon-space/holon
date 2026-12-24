@@ -82,7 +82,7 @@ authorities can decide the same page's id**: the companion `#+ID` adoption
 (`sql_operation_provider.rs:1054`), the leaf-suffix `LIKE '%/name'` re-resolution
 (`sql_operation_provider.rs:1432-1450`), the id-substituting
 `LiveDocumentManager::create` (`crates/holon-app/src/turso_seams.rs:552-566`),
-and `PageId::from_segments` reached directly from `classify_link`
+and `PageId::from_segments` reached directly from `LinkTargetClassifier::classify`
 (`link_parser.rs:268`), which bypasses `for_path`'s empty-segment guard.
 
 Two of those are the "replacement that never removed what it replaced" hazard.
@@ -197,7 +197,7 @@ construction-witness note below.)
 
 | Derivation class | Owning constructor | Current users | Notes |
 |---|---|---|---|
-| **(a) convergent-by-path** | `PageId::for_path`, `PageId::for_page_under` (`crates/holon-api/src/link_parser.rs`) | pages, journals | Same inputs → same id on every peer. Both funnel through the single canonicalization `segments` → `from_segments`. `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `classify_link`'s direct call is a violation to burn down (see OQ2). |
+| **(a) convergent-by-path** | `PageId::for_path`, `PageId::for_page_under` (`crates/holon-api/src/link_parser.rs`) | pages, journals | Same inputs → same id on every peer. Both funnel through the single canonicalization `segments` → `from_segments`. `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `LinkTargetClassifier::classify`'s direct call is a violation to burn down (see OQ2). |
 | **(b) unique-random** | `EntityUri::block_random()` (`crates/holon-api/src/entity_uri.rs`) | non-page blocks | Uniqueness by construction, no convergence. Hand-formatted `format!("block:{…}")` / `format!("{}:{}", entity_name, uuid)` are forbidden — go through the primitive. Which *component* is the minting boundary is settled by D1c (mode-selected executor, OQ1 resolved). |
 | **(c) deterministic-by-typed-inputs** | `crates/holon-api/src/effect_id.rs` (the four functions) | rule effect, template instance, trust proposal, connector intent key | Already exemplary; unchanged. Cited as the pattern for the whole ADR. |
 | **(d) positional** | — (no sanctioned owner) | `emit_section_children` in `crates/holon-org-format/src/parser.rs` (`::src::`, `::img::`), `crates/holon-markdown/src/logseq.rs` / `obsidian.rs` (`::b::`) | **Reclassified as a DEFECT CLASS to burn down, not a family.** Deriving identity from ordinal position means reordering re-assigns identity. No sanctioned constructor exists or will; every site is debt (burn-down sequencing in OQ4). |
@@ -468,7 +468,7 @@ no ruling for them and this ADR will not manufacture one.
   mints, delegating its `NeedsMint` arm to the active minter. The mode selects
   the mint *executor*, never the id *value* — ids must agree across modes and
   peers; a consolidator handover is identity-preserving.
-- **OQ2 — the `from_segments` bypass in `classify_link`** (`link_parser.rs`)
+- **OQ2 — the `from_segments` bypass in `LinkTargetClassifier::classify`** (`link_parser.rs`)
   produces an optimistic link-target id for input that `for_path` would reject
   (`[[a//b]]`). The write is refused downstream, but the link *mark* still
   carries the ghost id. Fail-loud at parse, or keep the optimistic id and accept

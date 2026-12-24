@@ -52,7 +52,8 @@ the whole vault (ADR 0028 §7):
 
 - **Within-container undo is unchanged** — still native Loro undo, and it is the
   **90% case** (ADR 0028 §7). Today one undo stack replays inverse
-  operations and hands only typed text to Loro's undo manager.
+  operations and hands only text typed into an editor with a content cell (TUI
+  and blit) to Loro's undo manager.
 - **Cross-container undo becomes our stitched abstraction.** Undoing a crossing
   is the **inverse crossing routed back through the same H2 log** (see the ADR
   0028 core-machinery plan, Increment 4). It is "best feasible," not free: the

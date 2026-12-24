@@ -33,7 +33,7 @@ The diagram shows Full mode. In SqlOnly mode there is no Loro document: the cell
 
 Block is the only entity type with a cell registry: `BlockCellRegistry` in Full mode (`crates/holon-loro/src/block_cell_registry.rs`), `SqlOnlyCellRegistry` in SqlOnly mode (`crates/holon-core/src/sql_cell_registry.rs`). A `QueryableCache` has more users: `Block` (`crates/holon-loro-wiring/src/event_infra_module.rs`), `File` (`crates/holon-app/src/turso_seams.rs`), the sync tokens (`crates/holon/src/storage/sync_token_store.rs`) and the entities of MCP integrations (`DbHandleCacheFactory` in `crates/holon/src/di/runtime.rs`). A second entity type with cells would add a sibling registry.
 
-The **Cell Registry** layer gives the editor and chord ops one reactive read primitive over storage. In Full mode a cell reads and writes the Loro document directly, not the SQL projection. In SqlOnly mode a cell reads the `LiveData<Block>` entity cache and writes through `SqlOperationProvider`'s `set_field`.
+The **Cell Registry** layer gives the editor of the TUI and blit, and the chord ops, one reactive read primitive over storage. In Full mode a cell reads and writes the Loro document directly, not the SQL projection. In SqlOnly mode a cell reads the `LiveData<Block>` entity cache and writes through `SqlOperationProvider`'s `set_field`.
 
 ### Cell Registry — reactive read primitive
 

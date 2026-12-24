@@ -298,13 +298,13 @@ by `crates/holon-markdown/tests/write_guard.rs`; ingest by `logseq_ingest.rs` an
 The canonical (and now only) representation is `PAGE_TAG = "Page"` via
 `Block::is_page()`/`set_page()`. Deleted: `Block::is_document()` (2026-06-28),
 and — 2026-07-02 — the entire `doc:` URI scheme (`as_document_id`, the `from_raw`
-`doc` acceptance, `classify_link`'s `doc:` arm; `link_parser` mints `block:` for
+`doc` acceptance, `LinkTargetClassifier::classify`'s `doc:` arm; `link_parser` mints `block:` for
 creation intents, name-hash unchanged since the scheme was never a hash input),
 the `set_is_document` op (`holon-core/src/traits.rs`, zero callers), and the
 silently-empty `roots` PRQL stdlib relation that filtered on `doc:` parents.
 `doc:` survives only in frozen turso repros (`crates/holon/examples/turso_ivm_*`,
 `tests/turso_storage_repros/`) and in `link_parser`'s negative tooth
-(`test_doc_scheme_no_longer_resolved`). Anchors: `PAGE_TAG`, `classify_link`,
+(`test_doc_scheme_no_longer_resolved`). Anchors: `PAGE_TAG`, `LinkTargetClassifier::classify`,
 ADR: `docs/adr/0014-doc-scheme-retirement.md`.
 
 **H8 — `block_raw` columns silently dropped on read. ✅ FIXED (2026-07-02).**

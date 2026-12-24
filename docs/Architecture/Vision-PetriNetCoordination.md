@@ -460,8 +460,9 @@ from its marking. The share credential net derives a condition already
     0031 guard 1 now states this direction.
 
 11. How does undo fit the net? Today two mechanisms act, split by content
-    type: text edits undo through the Loro undo manager (`holon-loro`
-    `text_undo`), and structural operations undo through the inverse
+    type: text edits in an editor with a content cell (TUI and blit) undo
+    through the Loro undo manager (`holon-loro` `text_undo`), and structural
+    operations and the `set_field` text writes of the GPUI app undo through the inverse
     operations of the `UndoStack` ([Operations.md](Operations.md)). L1 has
     `Executor::undo`, which reverses the work of one answer and which only
     tests call. L1 plans `UndoRow` tokens with compiled inverse transitions

@@ -44,9 +44,9 @@ query results this anchor has dismissed. The drawer holds that set.
 
 **Rejected alternatives:**
 - **(a) Inline suffix grammar** (`id2[suppressed]`). `EntityUri::from_raw`
-  (`crates/holon-api/src/entity_uri.rs`) is **infallible** and silently coerces garbage into `block:`
-  URIs — a malformed suffix becomes a silent corrupt URI rather than a loud parse
-  error. Compounded by the documented org-mangling history around `[` and `_`
+  (`crates/holon-api/src/entity_uri.rs`) returns no `Result`: it files a string without a scheme as
+  `block:<string>` and panics when that forms no URI, so a malformed suffix is a wrong id or a panic,
+  never a parse error. Compounded by the documented org-mangling history around `[` and `_`
   (subscript/link mangling). Fails "parse, don't validate."
 - **(c) Edge-as-block** (reify each dismissal as a block). Reifies exactly the edge
   the reframe just deleted. Every dismissal block would ride the full
