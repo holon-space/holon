@@ -63,6 +63,7 @@ Library + binary crates under `crates/` (C4 components of the Holon system).
 | `holon-views` | — | — | — | The incremental view engine: derived views over the authority data, kept by differential dataflow and versioned by the commit clock. The only crate that names `differential_dataflow` or `timely`. |
 | `petri-net` | component | Core | Interpreter | A coloured Petri-net kernel. Tokens live in rows addressed by (place, key); each place has a discipline. Transitions declare their arcs, and one bind function per transition is guard, binding and fire in one. The net fires with level semantics: one enabled (transition, key) pair at a time, then check again from scratch. |
 | `petri-workflow` | component | Engine | Interpreter | Workflow nets over a token value `V`: the executor of runtime nets with effects, retry, timers, failure ports, undo and asks, the net file format, its loader and probes. The host passes the functions that meet `V` in a [`exec::Host`], so `V` needs no trait beyond `Clone + PartialEq + Debug`. |
+| `planted-faults` | component | Testing | — | Planted faults: mutation probes compiled into the test build. |
 
 ## Frontends
 
@@ -70,6 +71,7 @@ Deployable apps under `frontends/` (C4 containers). Prototype/excluded frontends
 
 | Name | C4 | Layer | Pattern | Purpose |
 |------|----|-------|---------|---------|
+| `blit` | container | UI | MVVM View | blit terminal and desktop frontend — the MVVM **View** layer; its render functions build blit widgets from holon-frontend's `ReactiveViewModel`. It runs beside the holon-tui terminal frontend and reuses that crate's renderer-free modules (DI, geometry, keybindings, hang-up, stderr). |
 | `gpui` | container | UI | MVVM View | GPUI desktop frontend (primary; mobile via gpui-mobile feature) — the MVVM **View** layer; its render functions build native GPUI widgets from holon-frontend's `ReactiveViewModel`. |
 | `holon-worker` | container | Services | Worker | Holon worker — Phase 1 spike. |
 | `mcp` | container | Services | MCP Server | MCP server frontend (stdio + HTTP). |

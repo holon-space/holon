@@ -9,6 +9,7 @@ System_Boundary(sys, "System") {
         Container(mcp, "Mcp", "MCP Server", "MCP server frontend (stdio + HTTP).")
     }
     Container_Boundary(UI_layer, "UI") {
+        Container(blit, "Blit", "MVVM View", "blit terminal and desktop frontend — the MVVM **View** layer; its render functions build blit widgets from holon-frontend's `ReactiveViewModel`. It runs beside the holon-tui terminal frontend and reuses that crate's renderer-free modules (DI, geometry, keybindings, hang-up, stderr).")
         Container(gpui, "Gpui", "MVVM View", "GPUI desktop frontend (primary; mobile via gpui-mobile feature) — the MVVM **View** layer; its render functions build native GPUI widgets from holon-frontend's `ReactiveViewModel`.")
         Container(tui, "Tui", "MVVM View", "Terminal UI frontend — the MVVM **View** layer; its render functions build ratatui widgets from holon-frontend's `ReactiveViewModel`.")
     }
