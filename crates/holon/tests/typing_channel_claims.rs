@@ -11,6 +11,7 @@ use holon::core::sql_block_operations::SqlBlockOperations;
 use holon::core::sql_operation_provider::SqlOperationProvider;
 use holon::di::test_helpers::create_test_engine_with_providers;
 use holon::storage::BLOCK_WRITE_TABLE;
+use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Operation;
@@ -23,6 +24,8 @@ use holon_core::OperationProvider;
 use holon_core::storage::types::StorageEntity;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 const PAGE: &str = "block:page";
 const HELD: &str = "block:held";
@@ -556,4 +559,79 @@ async fn an_unrelated_keystroke_during_a_held_40_row_patch_finishes() {
         .expect("the patch's task")
         .expect("the patch lands");
     assert_eq!(content(&engine, "block:row-36").await, "patched");
+}
+
+/// Type one letter per pause on [`TYPED`], each key admitted after its pause,
+/// then let the last key run first.
+async fn type_keys(engine: &BackendEngine, source_line: bool, pauses: &[u64]) {
+    engine.dispatch_hold().delay_next_admissions(
+        "block",
+        "set_field",
+        pauses.iter().copied().map(Duration::from_millis).collect(),
+    );
+    let mut text = content(engine, TYPED).await;
+    let mut keys = Vec::new();
+    for letter in ('a'..='z').take(pauses.len()) {
+        let before = text.clone();
+        text.push(letter);
+        keys.push(if source_line {
+            engine.commit_keystroke(SourceKeystroke {
+                id: TYPED.into(),
+                source: text.clone(),
+                before,
+                write_seq: None,
+            })
+        } else {
+            engine.execute_operation(
+                &EntityName::new("block"),
+                "set_field",
+                params(&[
+                    ("id", TYPED),
+                    ("field", "content"),
+                    ("value", &text),
+                    (BEFORE_TEXT_PARAM, &before),
+                ]),
+                OpOrigin::User,
+            )
+        });
+    }
+    assert_eq!(
+        engine.admission().census(),
+        AdmissionCensus {
+            released: 1,
+            waiting: pauses.len() - 1
+        },
+        "every key has its place before the first one runs"
+    );
+    let runs: Vec<_> = keys.into_iter().rev().map(tokio::spawn).collect();
+    for run in runs {
+        run.await.expect("a key's task").expect("a key lands");
+    }
+    assert_eq!(content(engine, TYPED).await, text);
+}
+
+#[test]
+fn keys_of_one_block_land_in_the_order_of_their_calls() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let engine = runtime.block_on(async {
+        let engine = block_engine().await;
+        seed(&engine).await;
+        engine
+    });
+    for source_line in [false, true] {
+        runtime.block_on(type_keys(&engine, source_line, &[60, 40, 20]));
+    }
+    TestRunner::new(ProptestConfig {
+        cases: 48,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(
+        &(any::<bool>(), prop::collection::vec(0u64..20, 2..7)),
+        |(source_line, pauses)| {
+            runtime.block_on(type_keys(&engine, source_line, &pauses));
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
 }

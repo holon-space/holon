@@ -260,6 +260,10 @@ impl WriteQueue {
         self.lock().writes.held_back()
     }
 
+    pub(crate) fn unconfirmed(&self) -> Vec<UnsavedText> {
+        self.lock().writes.unconfirmed()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

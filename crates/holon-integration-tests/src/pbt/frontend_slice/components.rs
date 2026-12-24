@@ -6339,6 +6339,11 @@ impl SutDispatchHold for HeadlessFrontendComponent {
         );
     }
 
+    fn unconfirmed_typed_texts(&self) -> Vec<String> {
+        let unconfirmed = self.reactive().session().unconfirmed_typed_text();
+        unconfirmed.into_iter().map(|text| text.value).collect()
+    }
+
     fn parked_dispatches(&self, entity: &str, op: &str) -> usize {
         self.engine().dispatch_hold().parked_runs(entity, op)
     }

@@ -4172,6 +4172,8 @@ pub trait SutDispatchHold {
     /// Panics unless exactly `expect_parked` runs are parked and every
     /// admission delay was spent.
     async fn release_held_dispatches(&self, expect_parked: usize);
+    /// Typed texts that the store has not confirmed, oldest first.
+    fn unconfirmed_typed_texts(&self) -> Vec<String>;
     /// Runs of `entity.op` parked at the hold right now.
     fn parked_dispatches(&self, entity: &str, op: &str) -> usize;
     /// The `entity.op` of every run parked at the hold right now.
