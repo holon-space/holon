@@ -133,14 +133,15 @@ fn plan_new_page<R: RefBlockTree>(state: &R, origin: &EntityUri) -> Option<(Enti
     Some((ancestor, page_id))
 }
 
-/// Non-seed, NON-page blocks that have a nearest page ancestor and yield a
-/// well-formed page path. A line converted before stays one: its second
+/// Non-seed, NON-page text blocks that have a nearest page ancestor and yield a
+/// well-formed page path. A source block cannot hold the link that the command
+/// leaves behind. A line converted before stays a candidate: its second
 /// conversion meets the page of the first.
 fn candidates<R: RefBlockTree>(state: &R) -> Vec<EntityUri> {
     state
         .all_non_seed_block_ids()
         .into_iter()
-        .filter(|id| !state.is_page_block(id))
+        .filter(|id| state.is_text_block(id) && !state.is_page_block(id))
         .filter(|id| plan_new_page(state, id).is_some())
         .collect()
 }
@@ -195,7 +196,7 @@ impl<R: RefLifecycle + RefBlockTree + RefBlockTreeMut + RefLayoutMutate> Transit
                 Reason::PreconditionFailed,
             ),
             check(
-                !state.is_page_block(&self.origin_id),
+                state.is_text_block(&self.origin_id) && !state.is_page_block(&self.origin_id),
                 Reason::PreconditionFailed,
             ),
             check(
