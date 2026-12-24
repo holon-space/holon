@@ -110,7 +110,7 @@ fn sources(text: &str, all: &[Headline]) -> Vec<Source> {
         let index = out.iter().filter(|s| s.owner == owner).count();
         let authored = block
             .parameters()
-            .and_then(|args| parse_header_args_from_str(&args.to_string()).remove("id"));
+            .and_then(|args| parse_header_args_from_str(args.as_ref()).remove("id"));
         let owner_id = owner.map_or(page.as_ref(), |at| all[at].id.as_ref());
         out.push(Source {
             range: start..body_start + usize::from(node.text_range().end()),
