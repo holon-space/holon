@@ -89,3 +89,6 @@ docs/Testing/bugfunnel/INDEX.md
 # Playwright run artifacts (frontends/dioxus-web)
 test-results/
 playwright-report/
+
+# Python bytecode: scripts/check-nextest-no-tests.py reads each tracked file
+__pycache__/
