@@ -12,7 +12,8 @@ the oracle:
 - every other class (data without the registry, any non-data path): the lines equal the selection with the rule
   switched off (P2) and, with SELECT_TESTS_BASE, the selection of that revision; for data without the registry,
   adding a data path keeps both equalities (P3);
-- the result (lines or error, and stderr) is the same for the drawn order of the changed paths, its reverse and a third order;
+- the result (lines or error, and stderr) is the same for the drawn order of the changed paths, its reverse and a third order,
+  and of the command in two processes;
 - the error names each changed file without a rule, sorted by path, one per line: it is the errors of the paths
   selected alone, joined;
 - the integrate gate keeps the tour and the hand-authored cases for registry data;
@@ -60,6 +61,7 @@ NEAR_MISS = ["docs/Testing/WindowedKnownReds.md", "docs/Architecture/featuremap.
 ROWS_ONLY_DIFF = [REGISTRY, FEATUREMAP,
                   "docs/Testing/known-red-evidence/typechars-no-focused-block/keystone-smoke-gate.log.zst",
                   "docs/Testing/known-red-evidence/splitblock-caret-past-dense-projection-content/keystone-smoke-gate.log.zst"]
+CRATE_SOURCES = [f"crates/{crate}/src/lib.rs" for crate in ("holon-api", "holon-core", "holon-frontend", "holon-org-format")]
 # The crate whose `target_arch = "arm"` SIMD paths only an armv7 run reaches.
 ARM_PREFIX = "frontends/blit/linuxfb/"
 INERT, FULL, UNDER_ARM, ARM_SIBLING = ("registry + one inert non-data path", "mixed",
@@ -282,6 +284,21 @@ def integrate_problems():
     return found
 
 
+def command_problems():
+    """The command prints the same for one change in two processes, whose string sets iterate in different orders."""
+    results = []
+    for hash_seed, changed in (("4", CRATE_SOURCES), ("6", CRATE_SOURCES[::-1])):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as paths:
+            paths.write("\n".join(changed))
+            paths.flush()
+            done = subprocess.run([sys.executable, st.__file__, "--gate", "integrate", "--paths-from", paths.name],
+                                  cwd=REPO, capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": hash_seed})
+        results.append((done.returncode, done.stdout, done.stderr))
+    if results[0] == results[1] and results[0][0] == 0:
+        return []
+    return [f"the command, {CRATE_SOURCES} in two orders: {results[0]} / {results[1]}"]
+
+
 def base_selector(rev):
     if not rev:
         return None
@@ -308,7 +325,7 @@ def main():
     drawn += [draw_case(rng, pools_, MIXED, NO_RULE) for _ in range(max(1, cases // 10))]
     print(f"drawn with seed {seed}; pool sizes {({k: len(v) for k, v in pools_.items()})}")
     print(f"base selector: {os.environ.get('SELECT_TESTS_BASE') or 'none (SELECT_TESTS_BASE unset)'}")
-    failures = integrate_problems() + arm_row_problems()
+    failures = integrate_problems() + arm_row_problems() + command_problems()
     for cls, changed in EXAMPLES + [(cls, changed) for cls, _, changed in drawn]:
         for f in problems(rng, cls, changed, pools_):
             failures.append(f"({cls!r}, {changed}): {f}")

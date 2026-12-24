@@ -113,7 +113,7 @@ def compute(meta, changed, has_manifest=lambda rel_dir: False, asset_readers=lam
     """
     dirs, rdeps = workspace_graph(meta)
     paths = []
-    for c in changed:
+    for c in sorted(set(changed)):
         p = PurePosixPath(c)
         if not c or p.is_absolute() or ".." in p.parts:
             raise ValueError(f"changed path must be repo-relative, got {c!r}")
@@ -123,6 +123,7 @@ def compute(meta, changed, has_manifest=lambda rel_dir: False, asset_readers=lam
             return None, {"*": f"{p} changed: all crates"}, {}
     reasons = {}
     outside_tests = set()
+    no_rule = []
     for p in paths:
         o = owner(p, dirs)
         if o:
@@ -138,8 +139,11 @@ def compute(meta, changed, has_manifest=lambda rel_dir: False, asset_readers=lam
             continue
         for d in p.parents:
             if d != PurePosixPath(".") and has_manifest(d):
-                raise ValueError(f"{p} is under {d}/Cargo.toml, a crate outside the workspace: its tests are not covered"
-                                 f" by this list; a {PATH_TABLE} row in {OWNER_TABLE_FILE} states the check for it")
+                no_rule.append(f"{p} is under {d}/Cargo.toml, a crate outside the workspace: its tests are not covered"
+                               f" by this list; a {PATH_TABLE} row in {OWNER_TABLE_FILE} states the check for it")
+                break
+    if no_rule:
+        raise ValueError("\n".join(no_rule))
     for name in list(reasons):
         if name not in outside_tests:
             reasons[name] += " (only tests/ changed: no reverse deps)"
@@ -147,7 +151,7 @@ def compute(meta, changed, has_manifest=lambda rel_dir: False, asset_readers=lam
     # changed manifest can move features of any build, so then every edge carries on.
     manifest_changed = any(p.name == "Cargo.toml" for p in paths)
     expanded = set(outside_tests)
-    frontier = list(expanded)
+    frontier = sorted(expanded)
     while frontier:
         cur = frontier.pop()
         for r, dev_only in rdeps[cur].items():
