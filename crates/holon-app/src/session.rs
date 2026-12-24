@@ -153,8 +153,7 @@ pub async fn shutdown_session(injector: &fluxdi::Injector) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     let settled: Result<()> = Ok(());
 
-    stop_session(injector, Teardown::Quit).await?;
-    settled
+    first_then(settled, stop_session(injector, Teardown::Quit).await)
 }
 
 /// The database this container opened, to look at after the container is gone.
@@ -262,51 +261,86 @@ fn built_share_backend(
     }
 }
 
-/// The tasks stop, then the store closes, then the vault is released.
+/// The tasks stop, then the store closes, then the vault is released. Each
+/// step runs whatever the ones before it returned, because only the
+/// checkpoint saves an edit that no projection pass has read; the error names
+/// every step that failed.
 async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let vault = session_vault(injector)?;
 
-    injector
+    let watchers = injector
         .resolve::<holon_api::lifecycle::SessionShutdown>()
         .shutdown(holon_api::lifecycle::DEFAULT_SHUTDOWN_TIMEOUT)
-        .await?;
-
+        .await;
+    let stopped = and_step(Ok(()), watchers.map_err(anyhow::Error::from));
     // Before the store closes: a share worker writes the share snapshot and
     // projects into the store.
-    if let Some(shares) = built_share_backend(injector)? {
-        match teardown {
-            Teardown::Quit => shares.stop_workers().await,
-            #[cfg(all(feature = "crash-injection", not(target_arch = "wasm32")))]
-            Teardown::Kill => shares.kill_workers().await,
-        }
-        .map_err(|e| anyhow::anyhow!("shutdown: {e}"))?;
+    let stopped = and_step(stopped, stop_share_workers(injector, teardown).await);
+    let stopped = and_step(stopped, checkpoint_document(injector, teardown).await);
+    let stopped = and_step(stopped, close_storage_actor(injector).await);
+    // Last: nothing of this session writes the vault any more, so the next
+    // writer may take it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let stopped = match &*vault {
+        crate::vault_lock::SessionVault::Held(lock) => and_step(stopped, lock.release()),
+        crate::vault_lock::SessionVault::Absent => stopped,
+    };
+    if stopped.is_ok() {
+        tracing::info!("session shut down");
     }
+    stopped
+}
 
+/// `stopped` and then `step`. A failure is in the log at once, because a later
+/// step can hang.
+fn and_step(stopped: Result<()>, step: Result<()>) -> Result<()> {
+    if let Err(e) = &step {
+        tracing::error!("a step of the shutdown failed: {e:#}");
+    }
+    first_then(stopped, step)
+}
+
+async fn stop_share_workers(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
+    let Some(shares) = built_share_backend(injector)? else {
+        return Ok(());
+    };
+    match teardown {
+        Teardown::Quit => shares.stop_workers().await,
+        #[cfg(all(feature = "crash-injection", not(target_arch = "wasm32")))]
+        Teardown::Kill => shares.kill_workers().await,
+    }
+    .map_err(|e| anyhow::anyhow!("shutdown: {e}"))
+}
+
+async fn checkpoint_document(injector: &fluxdi::Injector, teardown: Teardown) -> Result<()> {
     // `LoroConfig` is registered exactly when the CRDT layer is on.
-    if teardown == Teardown::Quit
-        && injector
+    if teardown != Teardown::Quit
+        || injector
             .try_resolve::<holon_loro_wiring::LoroConfig>()
-            .is_ok()
+            .is_err()
     {
-        let store = injector
-            .try_resolve::<holon_loro::LoroDocumentStore>()
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "shutdown: a CRDT session must resolve its LoroDocumentStore to save it, but \
-                     resolution failed: {e}"
-                )
-            })?;
-        store
-            .checkpoint()
-            .await
-            .map_err(|e| anyhow::anyhow!("shutdown: checkpointing the Loro store failed: {e:#}"))?;
+        return Ok(());
     }
+    let store = injector
+        .try_resolve::<holon_loro::LoroDocumentStore>()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "shutdown: a CRDT session must resolve its LoroDocumentStore to save it, but \
+                 resolution failed: {e}"
+            )
+        })?;
+    store
+        .checkpoint()
+        .await
+        .map_err(|e| anyhow::anyhow!("shutdown: checkpointing the Loro store failed: {e:#}"))
+}
 
+async fn close_storage_actor(injector: &fluxdi::Injector) -> Result<()> {
     // Which substrate this container holds is a registered value, so a Turso
     // wiring whose engine will not resolve is a failure, not "no actor here".
     match *injector.resolve::<holon::di::StorageSelector>() {
-        holon::di::StorageSelector::LoroMemory => {}
+        holon::di::StorageSelector::LoroMemory => Ok(()),
         holon::di::StorageSelector::Turso => {
             let engine = injector.try_resolve::<BackendEngine>().map_err(|e| {
                 anyhow::anyhow!(
@@ -318,18 +352,9 @@ async fn stop_session(injector: &fluxdi::Injector, teardown: Teardown) -> Result
                 .db_handle()
                 .shutdown()
                 .await
-                .map_err(|e| anyhow::anyhow!("Turso actor shutdown failed: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("Turso actor shutdown failed: {e}"))
         }
     }
-
-    // Last: nothing of this session writes the vault any more, so the next
-    // writer may take it.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let crate::vault_lock::SessionVault::Held(lock) = &*vault {
-        lock.release()?;
-    }
-    tracing::info!("session shut down");
-    Ok(())
 }
 
 /// The exit status of a step followed by another that runs whatever the first

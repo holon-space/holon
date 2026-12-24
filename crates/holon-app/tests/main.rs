@@ -53,6 +53,7 @@ mod page_slot_completes_a_placeholder;
 mod param_entry_catalog;
 mod platform_capabilities_disclosure;
 mod quick_open_search_at_vault_scale;
+mod quit_after_a_failed_task;
 mod quit_saves_before_it_looks_for_owners;
 mod real_db_shape_dryrun;
 #[cfg(all(unix, feature = "crash-injection"))]

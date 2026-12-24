@@ -159,6 +159,10 @@ async fn a_refused_write_back_fails_the_shutdown_by_name() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
         .expect("make the page's dir read-only");
     create_block_under(&a.engine, "locked-page", "refused-edit").await;
+    // A later step of the shutdown fails too, and must not hide the refusal.
+    a.injector
+        .resolve::<holon_api::lifecycle::SessionShutdown>()
+        .spawn("watcher-that-never-ends", std::future::pending());
     let shut_down = holon_app::shutdown_session(&a.injector).await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
         .expect("make the page's dir writable again");
@@ -178,5 +182,9 @@ async fn a_refused_write_back_fails_the_shutdown_by_name() {
     assert!(
         err.contains("locked.org") && err.contains("Permission denied"),
         "the shutdown error must name the document not written and why: {err}"
+    );
+    assert!(
+        err.contains("watcher-that-never-ends"),
+        "the shutdown error must also name the watcher that did not stop: {err}"
     );
 }
