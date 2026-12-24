@@ -21,7 +21,7 @@ Holon needs to answer "what should I do next?" over the user's own task blocks.
 The obvious implementation is a scoring function: read each task, compute a
 number, sort descending. That is in fact the *output* we want — the shipped
 engine ranks by **WSJF = Δobjective / duration**
-(`crates/holon-engine/src/engine.rs:229-271`; documented in
+(`Engine::rank` in `crates/holon-engine/src/engine.rs`; documented in
 `wiki/concepts/petri-net-wsjf.md`). But a flat scoring function cannot express
 the constraints that make personal ranking correct:
 
@@ -58,7 +58,7 @@ scenarios), so it had to be a general net executor, not a task-specific scorer.
 ### 1. A generic Petri-net engine (`holon-engine`) over domain-blind traits
 
 `holon-engine` knows nothing about tasks. It is written entirely against four
-traits (`crates/holon-engine/src/lib.rs:23-57`):
+traits (`crates/holon-engine/src/lib.rs`):
 
 - `TokenState` — an identified token with typed attributes (`Value`).
 - `TransitionDef` — inputs (`InputArc`), outputs (`OutputArc`), creates
@@ -67,7 +67,7 @@ traits (`crates/holon-engine/src/lib.rs:23-57`):
   a discount rate.
 - `Marking: Clone` — the token population plus a clock; cloneable because
   ranking simulates each candidate firing on a throwaway copy
-  (`engine.rs:242`).
+  (`Engine::rank`).
 
 `Value` (`crates/holon-engine/src/value.rs`) is a small closed enum
 (`Bool/Int/Float/String/Null`) — attributes are typed data, deliberately **not**
@@ -75,85 +75,84 @@ traits (`crates/holon-engine/src/lib.rs:23-57`):
 the expression engine.
 
 The engine's responsibilities:
-- **Enabling + binding** (`engine.rs:42-111`): find, per transition, a token
+- **Enabling + binding** (`Engine::enabled`): find, per transition, a token
   assignment satisfying every input arc's preconditions. Binding uses
   **backtracking**, not greedy first-match, because a greedy pass starves later
   arcs of the same token type when an earlier arc grabs the only satisfying
-  token (`bind_arcs`, `engine.rs:84-111`).
-- **Firing** (`fire`, `engine.rs:114-226`): apply postconditions, create/consume
+  token (`bind_arcs`).
+- **Firing** (`Engine::fire`): apply postconditions, create/consume
   tokens, advance the clock by the transition's duration.
-- **Ranking** (`rank`, `engine.rs:229-271`): for each enabled binding, clone the
+- **Ranking** (`Engine::rank`): for each enabled binding, clone the
   marking, fire on the clone, evaluate the objective before/after, and sort by
-  `Δobj / duration.max(0.001)`, tie-broken by lexicographic transition id for
+  `Δobj / duration` (`DurationMinutes`, one minute or more), tie-broken by lexicographic transition id for
   determinism.
 
 ### 2. Arcs carry *specs*, guards are *compiled Rhai* (`arc.rs` + `holon-expr`)
 
-Input arcs hold a `PrecondSpec` per attribute (`crates/holon-engine/src/arc.rs:53-63`):
+Input arcs hold a `PrecondSpec` per attribute (`crates/holon-engine/src/arc.rs`):
 `Placeholder("$who")` binds a value, `Comparison{op, rhs}` compares against a
 compiled Rhai expression, `Exact(s)` is a literal equality. The comparison
 operators are a closed `CmpOp` enum and the spec is **parsed once at net load**
-(`PrecondSpec::from_str`, `arc.rs:68-108`) — malformed operators fail loudly
+(`PrecondSpec::from_str`) — malformed operators fail loudly
 there (`arc.rs` tests `malformed_operators_fail_loudly`), never at fire time.
 
 The objective, constraints, and any `=`-prefixed user expression are
 `CompiledExpr` (`crates/holon-expr/src/lib.rs`). This is the load-bearing
 **parse-don't-validate boundary**:
 
-- A `CompiledExpr` holds `{ source: String, ast: rhai::AST }`
-  (`holon-expr/src/lib.rs:15-18`). It **serialises as the source string** and
+- A `CompiledExpr` holds the `source`, the `rhai::AST` and the `required_columns` that it reads. It **serialises as the source string** and
   **deserialises by compiling** — `Deserialize` calls `Self::compile` and
-  `map_err(serde::de::Error::custom)` (`lib.rs:46-51`), so an objective that
+  `map_err(serde::de::Error::custom)`, so an objective that
   doesn't compile is rejected the moment a net is loaded from YAML, not the
   moment it is first evaluated. `compile` also strips a leading `=`
-  (org-file convention) so stored expressions and inline ones share one type
-  (`lib.rs:54-65`).
+  (org-file convention) so stored expressions and inline ones share one type.
 
 `holon-expr` exists as its own crate precisely so this compiled-expression type
 is the *shared vocabulary* between `holon-api` entity definitions and the
-engine's guard evaluator (module doc, `holon-expr/src/lib.rs:1-5`) without either
+engine's guard evaluator (module doc of `crates/holon-expr/src/lib.rs`) without either
 side depending on the other.
 
-The `RhaiEvaluator` (`crates/holon-engine/src/guard.rs`) is the only place Rhai
-runs: `check_precond` (`guard.rs:92-156`) matches a token against an arc,
-`eval_postcond` (`guard.rs:180-206`) computes new attribute values, and the
+The `RhaiEvaluator` (`crates/holon-engine/src/guard.rs`) is the only place where
+`holon-engine` runs Rhai: `check_precond` matches a token against an arc,
+`eval_postcond` computes new attribute values, and the
 objective/constraint evaluation lives in `objective::evaluate`
 (`crates/holon-engine/src/objective.rs`).
 
 ### 3. The task domain lives in `holon-petri`, which *materialises* blocks into a net
 
 `holon-petri` (`crates/holon-petri/src/lib.rs`) is the domain adapter. Its job is
-`materialize`/`materialize_at` (`lib.rs:828-920`): turn a `&[Block]` into a
-`(TaskNet, TaskMarking)`, then `rank_tasks` (`lib.rs:1300-1361`) runs the engine
+`materialize`/`materialize_at`: turn a `&[Block]` into a
+`(TaskNet, TaskMarking)`, then `rank_tasks` runs the engine
 and returns `RankResult`. The mapping is:
 
 - **Tokens** = the self-person, referenced entities (`[[wiki links]]`),
-  completion markers, delegation "waiting" obligations, knowledge from questions
-  (`build_*_tokens`, `lib.rs:962-1086`). Token types are strings like `person`,
+  delegates and completion markers in the initial marking (`build_*_tokens`);
+  delegation "waiting" obligations, completions and knowledge from questions
+  as tokens that a firing creates. Token types are strings like `person`,
   `document`, `completion`, `waiting`, `knowledge`.
-- **Transitions** = tasks. `build_task_transitions` (`lib.rs:1090-1268`) emits
+- **Transitions** = tasks. `build_task_transitions` emits
   **one** transition for a self-executed task and **two** for a delegated one:
   a `{id}_delegate` sub-transition that *creates* a `waiting` token, plus the
   main transition that requires (and `consume`s) that `waiting` token — the
   Petri encoding of "you can't mark it done until the delegate reports back."
   Sequential deps and `:REQUIRES:` targets become input arcs on `completion` tokens,
   for both transitions of a delegated task
-  (`lib.rs:1195-1212`), so a blocked task is simply *not enabled* until its
+  (`dependency_arcs`), so a blocked task is simply *not enabled* until its
   blocker's completion token exists.
 - **The objective** is generated Rhai summing per-task weights over completion
-  tokens (`build_objective_expr`, `lib.rs:1270-1288`), compiled through
+  tokens (`build_objective_expr`), compiled through
   `CompiledExpr`.
 - **Prototypal scoring**: a `prototype_for` block supplies defaults and
   `=`-computed weight fields (`priority_weight`, `position_weight`,
-  `task_weight`, …). `PrototypeValue` (`lib.rs:278-315`) is `Literal(f64)` or
-  `Computed(CompiledExpr)`, parsed at the boundary; `resolve_prototype`
-  (`lib.rs:376-436`) merges instance-over-prototype, topo-sorts computed fields
+  `task_weight`, …). `PrototypeValue` is `Literal(f64)` or
+  `Computed(Computation)`, parsed at the boundary; `resolve_prototype`
+  merges instance-over-prototype, topo-sorts computed fields
   by dependency, and evaluates them.
 
 Because these are *external, stored* inputs (org-drawer strings, block content),
-`holon-petri` parses them fail-loud: `PetriError` (`lib.rs:47-96`) is returned —
+`holon-petri` parses them fail-loud: `PetriError` is returned —
 never `panic!` — so the live `rank_tasks` MCP tool surfaces bad data instead of
-aborting the process. `numeric_prop`/`integer_prop` (`lib.rs:543-572`) reject
+aborting the process. `numeric_prop`/`integer_prop` reject
 non-numeric drawer values rather than defaulting them.
 
 ### 4. Amendment: `AttrInit::{Expr, Literal}` — injection-safety for created tokens
@@ -166,28 +165,26 @@ containing `"` or `\` into a generated Rhai string literal produced invalid Rhai
 (e.g. `"Al"ice\Bob"`) that only failed at fire time, so `rank_tasks` returned
 `Err` on perfectly legal names (regression captured by the test
 `rank_tasks_tolerates_quotes_and_backslashes_in_names`,
-`holon-petri/src/lib.rs:1439-1449`).
+`crates/holon-petri/src/lib.rs`).
 
 The fix makes the create-arc attribute a two-variant enum
-(`AttrInit`, `crates/holon-engine/src/arc.rs:187-192`):
+(`AttrInit`, `crates/holon-engine/src/arc.rs`):
 
-- `AttrInit::Expr(String)` — a Rhai expression, evaluated against the bound-token
-  scope (the historical behaviour; the untagged serde form YAML nets still
-  deserialise to).
+- `AttrInit::Expr(PostcondExpr)` — a Rhai expression, compiled at net load and
+  evaluated against the bound-token scope, or a `$name` placeholder. Every string in a YAML net
+  deserialises to it.
 - `AttrInit::Literal(Value)` — a **pre-typed value passed straight through as
-  data**, never assembled into or parsed as Rhai source (`fire`,
-  `engine.rs:182-190`).
+  data**, never assembled into or parsed as Rhai source (`Engine::fire`).
 
-The contract (documented at `arc.rs:178-186`): *programmatic net builders MUST
+The contract (documented on `AttrInit`): *programmatic net builders MUST
 use `Literal` for any user-derived text.* `holon-petri` now carries delegate
 names and source-task ids as `AttrInit::Literal(Value::String(...))`
-(`lib.rs:1128-1142`, `1216-1231`). This is parse-don't-validate applied to code
+(`build_task_transitions`). This is parse-don't-validate applied to code
 generation: user text becomes typed token *data* and can never re-enter the Rhai
 parser, so it cannot break out of a literal or inject an expression. Where a
 value genuinely must live inside a compiled expression (the objective), it goes
-through `rhai_string_literal` (`lib.rs:1008-1023`) which quotes and escapes; and
-token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`
-(`lib.rs:997-1001`), with `materialize_at` asserting the mapping stays injective.
+through `rhai_string_literal` which quotes and escapes; and
+token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`, with `materialize_at` asserting the mapping stays injective.
 
 ## Consequences
 
@@ -208,15 +205,14 @@ token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`
   scale; a smell if nets grow large.
 - **Cost: Rhai is a real dependency and a real footgun.** The scoring language
   is dynamically typed; `int` vs `float` literal mismatches and undefined-var
-  access are live hazards (documented, `wiki/concepts/petri-net-wsjf.md:114-121`).
+  access are live hazards (documented, `wiki/concepts/petri-net-wsjf.md`).
   Generated Rhai must force float formatting and guard `is_def_var`. Compiling
   per expression also costs; `CompiledExpr` keeps the AST to avoid recompiling
   on every evaluation.
-- **`materialize` is a wide, sequential pipeline** (`lib.rs:828-920`, ~90 lines
-  of ordered steps). It is the natural seam for future bugs — token-id collision
+- **`materialize` is a wide, sequential pipeline** (`materialize_at`). It is the natural seam for future bugs — token-id collision
   (`FragmentCollision`), prototype resolution order, sequential-dep grouping —
   and is where new task semantics land. Kept honest by fail-loud `PetriError`s
-  and the entity-URI round-trip test (`lib.rs:1377-1403`).
+  and the test `rank_tasks_with_real_entity_uri_ids`.
 
 ## Alternatives considered
 
@@ -225,8 +221,8 @@ token ids derived from `EntityUri`s are pushed through `rhai_ident_fragment`
   bookkeeping as ad-hoc special cases — i.e. re-inventing a worse Petri net.
 - **`rhai::Dynamic` as the token attribute type.** Rejected: couples token state
   to the expression engine and loses clean serialisation. `Value` is a small
-  typed enum with an explicit `to_rhai_dynamic`/`from` bridge
-  (`value.rs:36-74`) used only at the guard boundary.
+  typed enum with an explicit `to_rhai_dynamic`/`try_from_dynamic` bridge
+  used only at the guard boundary.
 - **Storing expressions as raw strings, compiling on use.** Rejected: pushes
   compile failures to evaluation time and re-compiles repeatedly. `CompiledExpr`
   compiles once at the deserialize boundary and keeps the AST.

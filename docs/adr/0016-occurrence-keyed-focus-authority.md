@@ -16,9 +16,9 @@ identity-owner), the Phase 1b spike (`docs/Proposals/display-placement-implement
 
 **Focus is a render-slot property, keyed today by bare entity id.** It lives in a
 single global `UiState.focused_block: Mutable<Option<EntityUri>>`
-(`reactive.rs:953`); every frontend mounts an editor / swaps the `text` variant
-for `editable_text` **iff `focused_block == its row`** (`render_entity_view.rs:124`,
-GPUI `editor_view.rs:477`; the same predicate in dioxus-web, tui, worker).
+(`reactive.rs`); every frontend mounts an editor / swaps the `text` variant
+for `editable_text` **iff `focused_block == its row`** (`render_entity_view.rs`,
+GPUI `editor_view.rs`; the same predicate in dioxus-web, tui, worker).
 
 This is a concrete instance of the **entity-identity vs element-identity**
 conflation named in ADR 0015 §1a: focus is an *element* (render-slot) concern that
@@ -32,18 +32,18 @@ the node.
 
 **So focus must key on element identity — but element identity must stay
 entity-projectable, not opaque.** The reason is a census of who sets or reads
-focus: of the seven writers/consumers, **six are entity-first by nature** and only
-one knows a render slot:
+focus: of the seven writers/consumers below, **six are entity-first by nature**
+and only one knows a render slot:
 
 | Writer / consumer | Names an | Source |
 |---|---|---|
-| click-to-focus (`shadow_builders/prelude.rs:38-51`) | **element** | the clicked row's `el_id` is in scope (discarded today) |
-| `apply_structural_focus` (`reactive.rs:2036/2142`) | entity | backend op response (`split_block` returns a new **block id** — a backend cannot name a slot) |
-| `maybe_mirror_navigation_focus` (`reactive.rs:2464`) | entity | `block_id` from intent params |
-| delete-clear (`reactive.rs:2523`) | entity | entity event |
-| MCP `InputAction::Focus{block_id, placement}` (`mcp/tools.rs:1850/1933`) | entity | agents address entities |
-| `focus_chain` (`value_fns/focus_chain.rs:114`) | entity | joins query rows **from** the focused entity |
-| worker `WatchEnvelope` (`holon-worker/lib.rs:420-426`) | entity | serializes the focused entity to the web page |
+| click-to-focus (`click_to_focus` in `frontends/gpui/src/render/builders/prelude.rs`) | **element** | the clicked row's `el_id` is in scope (discarded today) |
+| `apply_structural_focus` (`reactive.rs`) | entity | backend op response (`split_block` returns a new **block id** — a backend cannot name a slot) |
+| `seat_caret_for_navigation`, then `spawn_caret_seat` (`reactive.rs`) | entity | the first editable row under the `block_id` from intent params |
+| delete-clear (`clear_focus_after_delete` in `reactive.rs`) | entity | entity event |
+| MCP `InputAction::Focus{block_id, placement}` (`send_navigation` in `frontends/mcp/src/tools.rs`) | entity | agents address entities |
+| `focus_chain` (`value_fns/focus_chain.rs`) | entity | joins query rows **from** the focused entity |
+| worker `WatchEnvelope` (`holon-worker/src/lib.rs`) | entity | serializes the focused entity to the web page |
 
 An **opaque** element id would force an element→entity lookup at the six
 entity-needing sites and an entity→element resolution *policy* at the four+ writers
@@ -60,7 +60,7 @@ ADR 0010 reserved this graduation but anticipated the **region** axis
 (`MutableBTreeMap<Region, Option<EntityUri>>`). Display placement needs the
 **occurrence** axis; the full element key is `(region, block, occurrence)` (§6).
 The PBT ref model already region-keys focus (`focused_entity_id: HashMap<Region,
-EntityUri>`, `ui_actor_state.rs:42-46`), so the test-side cost is largely paid.
+EntityUri>`, `ui_actor_state.rs`), so the test-side cost is largely paid.
 
 ## Decision
 
@@ -74,11 +74,10 @@ focused_block: Mutable<Option<(EntityUri, Occurrence)>>
 `focused_occurrence` parallel `Mutable` is rejected (§Alternatives) — it buys
 nothing (every reader's predicate changes anyway, §4), and two independent
 signals desync: they have no joint lock, multiple async writers set focus
-(`apply_structural_focus` `reactive.rs:2046/2142`, `maybe_mirror_navigation_focus`
-`:2464`, delete-clear `:2523`), and synchronous readers snapshot bare
-(`editor_view.rs:477`, `render_entity_view.rs:124`). Decisively:
+(`apply_structural_focus`, `spawn_caret_seat`, delete-clear), and synchronous
+readers snapshot bare (`editor_view.rs`, `render_entity_view.rs`). Decisively:
 `watch_snapshot_stream` refires the worker/dioxus snapshot off the
-`focused_block` signal (`reactive.rs:1347`) — with a parallel signal an
+`focused_block` signal (`reactive.rs`) — with a parallel signal an
 occurrence-only focus move never refires, so the web page never re-renders the
 variant. The tuple makes the signal change on every occurrence move, for free.
 
@@ -88,8 +87,8 @@ only care about the block unwrap `.map(|(b, _)| b)`.
 ### 2. What an `Occurrence` IS is deferred to P2 — this ADR decides only the SHAPE
 
 The first draft defined `Occurrence = Placed(DisplayPlacementEdgeId)`. That type
-has **zero code hits** (`DisplayPlacement`, `RowOrigin::DisplayPlaced` do not
-exist) and is minted by P2, which is gated on this ADR — circular. So:
+has **zero code hits** and is minted by P2, which is gated on this ADR —
+circular. So:
 
 - This ADR fixes only that focus carries a second coordinate, that edits ignore
   it (§5), and that caret/undo key on it.
@@ -99,47 +98,51 @@ exist) and is minted by P2, which is gated on this ADR — circular. So:
   two visual occurrences, one edge id (so identity is at least
   `(region, edge, …)`, not `edge` alone — see §6); (c) *computed, edge-less*
   placements (backlinks, related-notes) that have no single durable edge. Until
-  P2 answers these, `Occurrence`'s inner payload is `TBD-by-P2`; the spike used a
+  P2 answers these, `Occurrence`'s inner payload is `TBD-by-P2`. Today
+  `Occurrence::Placed` (`crates/holon-api/src/interp_value.rs`) carries an
+  `OccurrenceId`, a hash of the canonical id and the anchor id; it does not
+  separate the cases (a) and (b). `focused_occurrence` still has the spike's
   throwaway `u32`.
 - Do **not** name it `placement` — `InputAction::Focus { block_id, placement:
-  CursorPlacement }` (`input.rs:55`) already uses that word for *caret* position.
+  CursorPlacement }` (`input.rs`) already uses that word for *caret* position.
 
 ### 3. Surface 2 is a PREREQUISITE of this ADR, not a sibling
 
-In GPUI two occurrences of one block **cannot be represented or independently
-edited** today, so this ADR's own validation is impossible until Surface 2 is
-solved. Concretely, all keyed by bare id:
+This ADR's own validation needs two occurrences of one block that GPUI can
+represent and edit independently. So every per-row key must become
+occurrence-aware as part of this work. Today these keys are:
 
-- collection-driver row diffing (`reactive_view.rs:945/1306/1646`) — duplicate
-  `EntityUri` keys collide on move/remove;
-- the editor entity cache `editable-text-{row_id}-{field}`
-  (`render/builders/editable_text.rs:12`) — two occurrences resolve to **one**
-  cached `EditorView`/`InputState`, so independent carets are structurally
-  impossible;
-- element id `render-entity-{id}` and its eviction sweep
-  (`render_entity_view.rs:159/140-142`).
+- the collection-driver row key `RowKey = (EntityUri, Occurrence)`
+  (`crates/holon-api/src/interp_value.rs`, `reactive_view.rs`);
+- the editor entity cache key `editable-text-{row_id}-{field}` plus the
+  occurrence suffix (`render/builders/editable_text.rs`);
+- the element id `render-entity-{id}` plus the occurrence suffix
+  (`render_entity_view.rs`).
 
-These must become occurrence-aware (row key, editor-cache key, element id) as
-part of this work. The §Riskiest GPUI test cannot exist otherwise.
+The cache key of the row view, `CacheKey::RenderEntity(row_id)`
+(`views/reactive_shell.rs`, `render/builders/render_entity.rs`), is still the bare
+id: two `render_entity` rows of one block in one collection share one
+`RenderEntityView`. The product stamps `Placed` only on read-only advice rows,
+which do not use that view.
 
 ### 4. There is NO universal predicate — the rollout is per-frontend, structurally distinct
 
 Each frontend decides focus differently; "swap one predicate N times" is false:
 
 - **GPUI** — five mechanisms: the `is_focused` variant switch (editor mounts at
-  all), the async signal binding `spawn_focus_binding` (`editor_view.rs:584`),
-  the synchronous first-mount grab (`editor_view.rs:477`), the eviction latch
-  (`render_entity_view.rs:125-157`), and the entity-cache identity (§3).
+  all), the async signal binding `spawn_focus_binding` (`editor_view.rs`),
+  the synchronous first-mount grab (`editor_view.rs`), the eviction latch
+  (`render_entity_view.rs`), and the entity-cache identity (§3).
 - **dioxus-web** — no signal: consumes a **serialized `WatchEnvelope`** and
-  applies DOM focus (`worker_focus::apply`, `live_block.rs:102`), with a reverse
-  DOM→worker `onfocusin` bridge (`editor.rs:95`).
+  applies DOM focus (`worker_focus::apply`, `live_block.rs`), with a reverse
+  DOM→worker `onfocusin` bridge (`editor.rs`).
 - **worker** — reads focus after interpretation and refires whole snapshots on
-  focus change (`lib.rs:420-426`), fed by `watch_snapshot_stream` (§1).
-- **tui** — focus lives in `app_main.rs` (not `input_pump.rs`/`render/mod.rs`/
-  `user_driver.rs`; the first draft mis-enumerated these).
+  focus change (`lib.rs`), fed by `watch_snapshot_stream` (§1).
+- **tui** — `enter_pressed` (`app_main.rs`) and `dispatch_interaction`
+  (`input_pump.rs`) set the focus.
 - **shared holon-frontend readers** the rollout must also cover:
-  `value_fns/focus_chain.rs:114`, `reactive_view.rs:814/1429`, `view_model.rs`,
-  `editor_view_model.rs`, and `watch_snapshot_stream` (`reactive.rs:1347`).
+  `value_fns/focus_chain.rs`, `reactive_view.rs`, `view_model.rs`,
+  `value_fns/chain_ops.rs`, and `watch_snapshot_stream` (`reactive.rs`).
 
 Each site gets its own no-multiple-cursor test.
 
@@ -166,11 +169,11 @@ further reason for §1's tuple.
 Occurrence must round-trip across versioned serialized boundaries with an
 **external consumer (agents)**:
 
-- the `WatchEnvelope` (worker `lib.rs:424-428`) serialized JSON→NAPI→JS, and its
+- the `WatchEnvelope` (worker `lib.rs`) serialized JSON→NAPI→JS, and its
   page-side consumer + the reverse `note_local_focus` bridge;
 - `InputAction::Focus` (a new occurrence field, **distinct** from the existing
   `placement: CursorPlacement`) and its serialization in `send_navigation`
-  (`mcp/tools.rs:1933`);
+  (`frontends/mcp/src/tools.rs`);
 - the `describe_navigation` focus-path schema.
 
 Treat as a protocol revision (agents observe/drive it), not an additive struct
@@ -185,7 +188,7 @@ field.
 - **What the spike did NOT do, and where it MISLEADS:** it ran **headless only**
   (single-threaded, zero signal subscribers) — no evidence about GPUI's
   signal-driven multi-writer focus. It landed the **independent**
-  `set_focus_occurrence(occ)` setter (`reactive.rs:996`, "no effect on
+  `set_focus_occurrence(occ)` setter (`reactive.rs`, "no effect on
   focused_block") — i.e. the exact parallel-signal shape §1 now rejects; the
   unified tuple setter does **not** exist yet. No rendered second occurrence
   exists (occurrence was set via a test accessor), so it is end-to-*middle*.
@@ -204,9 +207,9 @@ superseded and should be rewritten to the tuple, not extended.
 GPUI at all** — i.e. Surface 2 (§3) is solvable without a deep rework of the
 collection driver + entity cache. Validate with a GPUI window-slice test that
 renders a canonical and a placed occurrence of one block and moves focus between
-them under real signal propagation. This test is **blocked on §3** — build the
-occurrence-aware row/editor-cache keys first, or this ADR is unvalidatable in
-GPUI. (The spike's headless green does not touch any of this.)
+them under real signal propagation. This test is **blocked on §3** — make the row
+view's cache key occurrence-aware first, or this ADR is unvalidatable in GPUI.
+(The spike's headless green does not touch any of this.)
 
 ## Alternatives rejected
 
@@ -234,7 +237,7 @@ GPUI. (The spike's headless green does not touch any of this.)
   the tuple is that id, normalized. Element identity is correct; opaque encoding is not.
 - **"Cursors in all instances" (keep entity-keyed focus; every occurrence shows a
   caret).** Not representable: GPUI window focus is singular (one focus handle owns
-  keyboard input), and the blur-commit path (`editor_view.rs:595-640`) assumes exactly
+  keyboard input), and the blur-commit path (`editor_view.rs`) assumes exactly
   one live editing buffer — two live `InputState`s means IME double-composition and an
   ambiguous commit-on-blur (the converge problem squared). What this option actually
   wants — *the other occurrence updates live while you type* — is delivered by the

@@ -62,7 +62,9 @@ AdviceRule {
 **Refused at parse:** unknown fields (`deny_unknown_fields`), `K` over the cap
 (`BoundedK` newtype, not a bare `usize`), any anchor predicate that is not
 SQL-lowerable, and any use of the reserved raw-query field (sub-decision 3 — an
-explicit "reserved, not yet supported" error, never a silent ignore). `AnchorSelector` is a **typed predicate that lowers to a SQL `WHERE`
+explicit "reserved, not yet supported" error, never a silent ignore). Today an empty
+`and` and a key or value with unsafe characters pass the parse; the lowering of an
+active rule refuses them, and the rule block shows that error. `AnchorSelector` is a **typed predicate that lowers to a SQL `WHERE`
 clause**, deliberately *not* a scripting expression — this is what keeps the anchor set
 IVM-computable rather than a per-commit full scan.
 
@@ -73,9 +75,10 @@ configurable**. A rule cannot opt out of honoring the user's dismissals.
 ### Engine owns DDL synthesis
 
 The engine compiles each active rule into **exactly one anchor-denormalized
-materialized view** — `advice_rule_{slug}` — carrying an `anchor_id` output column, read
-at render time with `WHERE anchor_id = ?`, ordered by column ordinal (Spike-2's DDL
-rules: matview `ORDER BY` needs ordinals; anti-join is `LEFT JOIN … IS NULL`).
+materialized view** — `advice_rule_{slug}` — carrying an `anchor_id` output column. The
+view holds each (anchor, lesson) pair with its shared-tag count, without order or limit.
+The weaver (`crates/holon-frontend/src/advice_weaver.rs`) reads all anchors of the view in
+one query, which applies the suppression anti-join (`LEFT JOIN … IS NULL`) and the order.
 
 Synthesis goes through `matview_manager`'s `reconcile_named_view` — the **named + diffed
 + torn-down** path (unchanged view skipped; changed view recreated; view dropped on rule
@@ -87,11 +90,12 @@ the whole point — never one per anchor.
 
 ### Renderer owns the weave
 
-The renderer reads `advice_rule_{slug}` filtered to the current anchor and weaves the
-rows in under each matching anchor (ADR 0021 read-only-v1 gate). Mechanically this is the
-**third suffix source** on `AppendedRowsProvider` (alongside the existing two). Advice
-rows are marked **non-anchor** via `RowOrigin` (Increment A) so a rule's own output can
-never satisfy another rule's `AnchorSelector` — **no recursion, no advice-of-advice** by
+The renderer weaves the rows in under each matching anchor (ADR 0021 read-only-v1 gate).
+The weaver keeps the rows in a session-level sidecar, keyed by anchor, and
+`weave_advice_into_items` in the static collection builders appends them to the anchor's
+item. Each advice row carries `Occurrence::Placed`. The rule's view reads stored blocks and
+tags, never woven rows, and the weave
+does not visit the rows that it adds — **no recursion, no advice-of-advice** by
 construction.
 
 > **Amendment (2026-07-07, Increment F step 6):** v1 weaves advice **expanded by
@@ -112,7 +116,8 @@ This upholds the fail-loud-visibly priority order (works > visibly-degraded > cl
 
 ## Ratified sub-decisions (Martin, 2026-07-07)
 
-1. **Edit policy = explicit `ACTIVE: t` flag.** Editing an *inactive* rule is free (no
+1. **Edit policy = explicit `ACTIVE: t` flag** (the field `active: true` in the rule's
+   YAML). Editing an *inactive* rule is free (no
    DDL churn). Flipping `ACTIVE` on triggers the single `reconcile_named_view` DDL
    reconcile. There is **no live-on-edit debounce** — the author controls exactly when
    the (relatively expensive) matview synthesis fires by toggling the flag.
@@ -140,8 +145,8 @@ This upholds the fail-loud-visibly priority order (works > visibly-degraded > cl
    > **Pointer (ADR 0023):** `ScoringTemplate` is the *retrieval* contract
    > (recall-oriented, top-N candidates); the **final ordering** may be refined by an
    > app-layer async **reranker** — see
-   > [ADR 0023](0023-two-stage-relevance-app-layer-reranker.md). Retrieval reads
-   > `LIMIT N`; the reranker picks the final top-K.
+   > [ADR 0023](0023-two-stage-relevance-app-layer-reranker.md). Target:
+   > retrieval reads `LIMIT N` and the reranker picks the final top-K.
 
 ## Rejected alternatives
 
@@ -188,19 +193,10 @@ with **no rules engine** and no second rule required to prove the mechanism.
 
 ## Prerequisite (parallel change)
 
-`matview_manager.rs:504` currently swallows a parse failure on **this exact boundary**:
-
-```
-let requires = parse_sql(&sql_for_view)
-    .map(|stmts| extract_table_refs(&stmts))
-    .unwrap_or_default();   // ← silent-swallow: unparseable DDL → empty deps
-```
-
-A synthesized rule whose SQL fails to parse would silently produce **no table
-dependencies** (and thus a mis-scheduled / broken matview) with no error. This
-`.unwrap_or_default()` is being fixed to fail loud as a **prerequisite / parallel
-change** to Increment F — the rule-status surface above depends on this boundary
-reporting failure rather than defaulting.
+The rule-status surface above depends on a matview boundary that reports a failure rather
+than defaulting. `MatviewManager::ensure_view` (`crates/holon-turso/src/matview_manager.rs`)
+returns an error when the SQL of a view does not parse. Empty table dependencies would give
+a mis-scheduled matview with no error.
 
 ## Consequences
 
@@ -216,7 +212,7 @@ reporting failure rather than defaulting.
 - Edit ergonomics are explicit: `ACTIVE: t` gates DDL reconcile; over-cap truncates with
   a disclosed banner (with a future per-section `Expand`).
 - Broken rules **fail loud in place** (parse errors and async DDL failures both surface
-  on the rule block), backed by the `matview_manager.rs:504` swallow fix.
+  on the rule block).
 - Increment F is re-scoped around this design (see the implementation plan); the plan's
   "one matview + CDC per task" scaling note is reframed as one matview per *rule*,
   denormalized over anchors.

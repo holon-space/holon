@@ -22,7 +22,7 @@ The previous data-flow was three cooperating pieces:
 
 1. A **`CdcAccumulator`** that folded Turso IVM change events into a row map
    (still present as a pure reducer in `holon-api`,
-   `crates/holon-api/src/reactive.rs:343`, but no longer the frontend spine).
+   `crates/holon-api/src/reactive.rs`, but no longer the frontend spine).
 2. An **`AppState`** the accumulator wrote into, plus a `spawn_ui_listener` /
    `CdcState` pump.
 3. A **`BlockWatchRegistry`** that views registered with to receive change
@@ -49,7 +49,7 @@ view mode) survives data updates.
 
 Adopt `futures-signals` and collapse the four objects into one engine plus an
 observable node tree. The module header states the intent directly
-(`crates/holon-frontend/src/reactive.rs:1-10`):
+(`crates/holon-frontend/src/reactive.rs`):
 
 > Replaces CdcAccumulator + BlockWatchRegistry + AppState with a single
 > reactive cache. Each watched block or live query gets a `ReactiveRenderedRows`
@@ -58,9 +58,9 @@ observable node tree. The module header states the intent directly
 
 ### 1. `ReactiveRenderedRows` — one object that is cache, fold, and signal
 
-`ReactiveRenderedRows` (`reactive.rs:621-633`) holds a `Mutable<RenderExpr>` (how
+`ReactiveRenderedRows` (`reactive.rs`) holds a `Mutable<RenderExpr>` (how
 to render) composed with a `ReactiveRowSet` (the data), plus a `data_generation`
-atomic. `apply_event` (`reactive.rs:681-...`) is the **single entry point for all
+atomic. `ReactiveRenderedRows::apply_event` is the **single entry point for all
 CDC events**: a `UiEvent::Structure` sets the render expression and bumps the
 generation; a `UiEvent::Data` batch diffs rows into the row set, discarding
 stale generations. There is no separate accumulator and no separate notify step —
@@ -70,13 +70,12 @@ derived from them.
 Generation tracking solves the ghost-row problem: the first data batch of a new
 generation is the authoritative snapshot, applied then key-retained so rows the
 new query no longer returns are dropped — while surviving rows **keep their
-`Mutable` cell identity** and the set is never momentarily empty
-(`reactive.rs:625-632, 698-707`).
+`Mutable` cell identity** and the set is never momentarily empty.
 
 ### 2. `ReactiveViewModel` — a persistent, observable node tree (the one-writer rule)
 
 Interpreting a `RenderExpr` against rows produces a `ReactiveViewModel`
-(`crates/holon-frontend/src/reactive_view_model.rs:304-367`) — the node the
+(`crates/holon-frontend/src/reactive_view_model.rs`) — the node the
 frontend actually renders. The persistent-node shape is the crux of the rewrite:
 
 - A node's **data is a `ReadOnlyMutable<Arc<DataRow>>`** (`reactive_view_model.rs`
@@ -89,9 +88,10 @@ frontend actually renders. The persistent-node shape is the crux of the rewrite:
 - **UI-local state is separate and freely mutable**: `expanded: Option<Mutable<bool>>`,
   `props: Mutable<HashMap<String, Value>>`, plus captured `render_ctx` and an
   `interpret_fn` closure so a node can recompute its own props from new data
-  without re-running the full interpret pipeline (`reactive_view_model.rs:304-367`).
+  without re-running the full interpret pipeline. Today no code calls the node's
+  `interpret_fn`: the collection driver interprets a changed row again.
 - **Reactive collections** hang off `collection: Option<Arc<ReactiveView>>`.
-  `ReactiveView` (`crates/holon-frontend/src/reactive_view.rs:78-89`) owns a
+  `ReactiveView` (`crates/holon-frontend/src/reactive_view.rs`) owns a
   `MutableVec<Arc<ReactiveViewModel>>` the frontend subscribes to via
   `children_signal_vec()`; its driver pushes new children into the vec, so
   incremental list changes never rebuild the parent.
@@ -101,44 +101,46 @@ node identity (hence editor/caret/scroll state) is preserved across data edits.
 
 ### 3. `ReactiveEngine` — the owner and the `BuilderServices` implementer
 
-`ReactiveEngine` (`reactive.rs:1187-1214`) owns the watcher table
-(`watchers: Mutex<HashMap<EntityUri, WatcherState>>`), the shared shadow
+`ReactiveEngine` (`reactive.rs`) owns the watcher table
+(`watchers: Arc<Mutex<HashMap<EntityUri, WatcherState>>>`), the shared shadow
 interpreter, the row-provider cache, the keybinding registry, the `UiState`, and
 the session/runtime handles. Frontends never see it directly — they interpret
-through the narrow `BuilderServices` trait (`reactive.rs:54-...`), of which
+through the narrow `BuilderServices` trait (`reactive.rs`), of which
 `ReactiveEngine` is the real implementation. `watch_signal` /
-`watch_data_signal` (`reactive.rs:1294-...`) hand a frontend a
+`watch_data_signal` hand a frontend a
 `Pin<Box<dyn Signal<Item = ReactiveViewModel>>>` it polls directly from a GPUI
 `cx.spawn` — CDC writes from the tokio side wake the signal cross-thread, with no
 intermediate channel. The same engine backs the headless PBT harness (which runs
-windowless but drives the *real* engine, so test fidelity is intact —
-`reactive.rs:43-52`), which is why the whole surface is expressed as observable
-signals rather than GPUI-specific callbacks.
+windowless but drives the *real* engine, so test fidelity is intact), which is
+why the whole surface is expressed as observable signals rather than
+GPUI-specific callbacks.
 
 ### 4. `UiState` — window-global singletons for pure UI state (focus)
 
 Some state is neither per-row data nor per-node: what block is focused, the
 viewport, the pending caret seed. These live in one `UiState`
-(`reactive.rs:951-981`) owned by the engine — a set of window-global `Mutable`
+(`reactive.rs`) owned by the engine — a set of window-global `Mutable`
 singletons. Focus is the load-bearing one: `focused_block: Mutable<Option<EntityUri>>`
-(`reactive.rs:953`) is the single source of truth for `is_focused` in predicate
+is the single source of truth for `is_focused` in predicate
 evaluation. Two deliberate design choices are recorded in-code:
 
-- **Focus does not bump the viewport/ui generation** (`set_focus`,
-  `reactive.rs:1014-1042`). Focus is pure UI state GPUI handles via
-  `window.focus()`; bumping a generation would make live-query shells replace
+- **Focus does not bump the viewport/ui generation** (`UiState::set_focus`).
+  Focus is pure UI state GPUI handles via `window.focus()`; bumping a generation would make live-query shells replace
   their entire tree — re-creating editors for every row and spawning multiple
   cursors. So focus mutates its own signal and *only* that.
-- **`set_focus` is crate-private** — external callers must go through the
-  `navigation.focus` intent so `maybe_mirror_navigation_focus`
-  (`reactive.rs:2464-...`) keeps the SQL nav-history table in sync. The
-  visibility narrowing was an explicit door-closing so test/frontend code can't
-  reopen the direct-mutation path.
+- **`UiState::set_focus` is crate-private.** The visibility narrowing was an
+  explicit door-closing so test/frontend code can't reopen the direct-mutation
+  path. To change the page, external callers must go through the
+  `navigation.focus` intent: `NavigationProvider` writes the SQL nav-history
+  table, and `seat_caret_for_navigation` (`reactive.rs`) names the page in which
+  the engine then seats the caret. To move the caret inside a page, frontends
+  call `BuilderServices::set_focus`, which also marks the caret as placed by the
+  user.
 - A `pending_caret_seed` `Mutable` carries the initial caret offset to the next
-  editor that mounts for a block (`reactive.rs:965-972`), replacing the old
+  editor that mounts for a block, replacing the old
   `editor_cursor` round-trip — the in-process way a focus move positions a caret.
 
-`focused_occurrence` (`reactive.rs:973-980`) is an *additive spike* for
+`focused_occurrence` is an *additive spike* for
 display-placement (relates to ADR 0010 / ADR 0016 occurrence-keyed focus): it
 proves the focus authority can carry `(id, occurrence)` without widening
 `focused_block`'s type across its ~10 readers and all four frontends.
@@ -148,9 +150,8 @@ proves the focus authority can carry `(id, occurrence)` without widening
 - **One reactive spine.** A watched block or live query is one
   `ReactiveRenderedRows` that is simultaneously the cache, the CDC fold, and the
   `Signal` source. New reactive surfaces subscribe to a signal instead of
-  registering with a bus and re-pulling `AppState`. `cdc.rs` is now a four-line
-  tombstone pointing at the replacement (`crates/holon-frontend/src/cdc.rs:1-4`;
-  `crates/holon-frontend/src/lib.rs:102`).
+  registering with a bus and re-pulling `AppState`. `cdc.rs` is now a
+  tombstone pointing at the replacement (`crates/holon-frontend/src/cdc.rs`).
 - **Node identity survives updates.** The `ReadOnlyMutable<Arc<DataRow>>`
   one-writer rule + generation-retention mean data edits refresh cells in place;
   editor, caret, and scroll state persist, and GPUI does not get duplicate
@@ -160,10 +161,9 @@ proves the focus authority can carry `(id, occurrence)` without widening
   code-level signal the next agent reads.
 - **Disclosed debt: `ReactiveEngine` is a god-class.** This is admitted in-tree
   with `// TODO: This looks like a god-class heavily violating SRP`
-  (`reactive.rs:1186`). It owns watchers, the interpreter, the provider cache,
-  keybindings, `UiState`, dispatch, and the entire `BuilderServices` surface
-  (`reactive.rs` is ~3,150 lines, ~186 methods). The `BuilderServices` trait is
-  itself very wide (focus, drawers, query watching, operation dispatch, viewport,
+  (`reactive.rs`). It owns watchers, the interpreter, the provider cache,
+  keybindings, `UiState`, dispatch, and the entire `BuilderServices` surface.
+  The `BuilderServices` trait is itself very wide (focus, drawers, query watching, operation dispatch, viewport,
   keybindings, profiles) — a natural next split, not yet done.
 - **Window-global focus is a singleton, with a reserved graduation.**
   `focused_block` being a single `Mutable<Option<EntityUri>>` is simple and

@@ -44,7 +44,7 @@ query results this anchor has dismissed. The drawer holds that set.
 
 **Rejected alternatives:**
 - **(a) Inline suffix grammar** (`id2[suppressed]`). `EntityUri::from_raw`
-  (`entity_uri.rs:190`) is **infallible** and silently coerces garbage into `block:`
+  (`crates/holon-api/src/entity_uri.rs`) is **infallible** and silently coerces garbage into `block:`
   URIs — a malformed suffix becomes a silent corrupt URI rather than a loud parse
   error. Compounded by the documented org-mangling history around `[` and `_`
   (subscript/link mangling). Fails "parse, don't validate."
@@ -61,11 +61,12 @@ query results this anchor has dismissed. The drawer holds that set.
   about the **parse boundary and storage** (own table, own `EdgeField` variant), not
   new grammar.
 
-**Backfill gate (open, storage-invariant).** Whether the suppression filter runs as
-`NOT EXISTS advice_suppressed` **inside the IVM matview** (incremental backfill of
-the top-K window) or as a **read-time anti-join** with disclosed over-fetch
-(`LIMIT K+m`) is still being probed (Spike-2 stage 5). **Storage is identical in both
-branches** — this is a query-shape decision, not a schema one.
+**Backfill gate (storage-invariant).** The suppression filter runs as a **read-time
+anti-join** over the rule's matview (`advice_read_all_sql` in
+`crates/holon-frontend/src/advice_weaver.rs`). The read has no limit and the weaver cuts to
+K after it, so a dismissal backfills the top-K window. The alternative is the filter
+**inside the IVM matview**. **Storage is identical in both branches** — this is a
+query-shape decision, not a schema one.
 
 ---
 
@@ -78,15 +79,16 @@ block" policy does **not** avoid it: visibility is UI state and cannot be filter
 the DB.
 
 **The feared GPUI collision was checked and REFUTED.** `EntityCache` is
-**parent-owned** (`entity_view_registry.rs:77-123`); two anchors' `LiveQuery` shells
+**parent-owned** (`frontends/gpui/src/entity_view_registry.rs`); two anchors' `LiveQuery` shells
 have **disjoint caches**, so two advice occurrences of one lesson do not collide there.
 Increment B's GPUI-identity-key work is therefore **off the advice critical path**
 (it remains correct for the separable general-transclusion track).
 
 **The REAL window-global hazard is the entity-keyed `focused_block` signal.** Two
 mounted editors with the same URI both grab window focus
-(`editor_view.rs:577-590`, `:465-477`) → nondeterministic focus ping-pong, and the
-**loser's Blur commits its buffer** (`:161-165`). This is the ADR 0016 "multiple
+(`spawn_focus_binding` and `EditorView::new` in
+`frontends/gpui/src/views/editor_view.rs`) → nondeterministic focus ping-pong, and the
+**loser's Blur commits its buffer**. This is the ADR 0016 "multiple
 cursors" hazard, reached via advice rather than transclusion.
 
 **Decision:** advice v1 children mount **NO editor** — read-only rendering plus a
@@ -95,7 +97,7 @@ removes **Increment C** (occurrence-keyed focus) from the **advice critical path
 C stays gated by the transclusion track, where editable second occurrences are the
 whole point.
 
-**Residue:** the id-based lookup in GPUI `user_driver.rs:149-165` needs
+**Residue:** the id-based lookup in GPUI (`GpuiUserDriver::element_center`) needs
 disambiguation for the PBT once a second occurrence is producible.
 
 **Forward constraint:** if in-place editing of advice children is later wanted,
@@ -111,5 +113,4 @@ that wiring.
   `suppressed` bool to the exclusion-set store.
 - Increment C is **de-risked off the advice critical path**; advice v1 ships without
   occurrence-keyed focus.
-- The suppression matview-vs-read-time anti-join branch (Spike-2 stage 5) is the only
-  remaining open query-shape fork; storage is fixed regardless.
+- The suppression filter is a read-time anti-join; storage does not depend on that choice.

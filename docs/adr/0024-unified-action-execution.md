@@ -14,7 +14,7 @@ synthesized matviews, suppression anti-join — the closest existing relative of
 the unified rule engine),
 [ADR 0023](0023-two-stage-relevance-app-layer-reranker.md) (retrieval/rerank
 split the deliberative layer mirrors), `docs/Architecture/Model.md` (five
-layers, invariants 1–12 — this ADR adds no new authoritative store and routes
+layers and their invariants — this ADR adds no new authoritative store and routes
 every effect through the intent boundary).
 Vault altitude view: `holon-pkm/Projects/Holon/Engine Foundations.org`, headline
 `:ID: deliberative-layer-vision`. UX companion:
@@ -30,9 +30,10 @@ Holon has **three** independent "when a condition holds, run an effect" systems,
 built on different substrates and unaware of each other:
 
 1. **Query-actions** (`crates/holon/src/api/action_watcher.rs`): a trigger query
-   block + an `action` DSL block in the vault; fired reactively via matview CDC,
-   or as a boot-time one-shot for tableless triggers (`date('now')`). Dedup is
-   nothing but `INSERT OR IGNORE`; temporal triggers never re-fire.
+   block + an action DSL block (language `holon_rule`) in the vault; fired
+   reactively via matview CDC. A temporal trigger reads the `clock` relation and
+   fires again at day rollover. A create gets a deterministic id
+   (`holon_api::effect_id`), so a second firing for the same row converges.
 2. **Advice rules** (ADR 0022): vault-block-defined rules compiled to one
    synthesized matview each, with a suppression anti-join; effect = display
    placement.
@@ -41,7 +42,8 @@ built on different substrates and unaware of each other:
    (WSJF ranking) and the `/petri` skill as a standalone digital-twin
    simulator. Its `state.yaml`/`history.yaml` files are **simulation scenario
    artifacts** (initial state + replay for what-if runs), not app state; the
-   engine cannot execute holon operations and is not wired into the app.
+   engine cannot execute holon operations; the app uses it only to rank tasks
+   (`rank_tasks`).
 
 Three worked-example bugs from the journal auto-create rule (2026-07-09 dogfood)
 exposed the missing semantics: action-rule blocks confused for renderable query
@@ -357,11 +359,13 @@ input arc per free entity reference, `not <exists-pattern>` → an inhibitor arc
 (`absent: true`), a single output arc.
 
 The related-lessons rule (today's `AdviceRule` with `anchor: has_tag` +
-`tag_overlap_recency`, re-expressed; canonical form):
+`tag_overlap_recency`, re-expressed; canonical form). This is a target: today
+`parse_holon_rule` refuses `all_of:` and `display(...)`, and an advice rule is a
+`holon_advice_rule_yaml` block:
 
 ```yaml
 #+begin_src holon_rule
-name: related-lessons
+name: related_lessons
 input:
 - bind: x
   type: block            # person/book/... are subtypes via a type attribute
@@ -377,24 +381,24 @@ The journal rule (canonical form, then its sugar):
 
 ```yaml
 #+begin_src holon_rule
-name: daily-journal
+name: daily_journal
 input:
 - bind: day
   type: clock            # read arc on the environment relation
   consume: false
 - absent: true           # inhibitor arc: no journal for today yet
   type: block
-  when: parent_is("journals") and name == day.today
+  when: block_exists("Journals/{today}")
 output:
 - emit:
     place: page(journals)          # canonical → ratcheted; own page-file
-    name: "{day.today}"
+    name: "{today}"
 #+end_src
 ```
 
 ```yaml
 #+begin_src holon_rule
-name: daily-journal
+name: daily_journal
 when: not block_exists("Journals/{today}")
 emit:
   place: page(journals)
@@ -403,7 +407,7 @@ emit:
 ```
 
 **Emission placement grammar (§7.2).** The `place:` value carries the placement
-*kind*, the same axis on which `display(under: x)` sits — three canonical
+*kind*, the same axis on which `display(under: x)` sits — the canonical
 (ratcheted) forms plus the maintained one:
 
 - `place: <root>` (e.g. `journals`) — an **inline child** of `block:<root>`; the
@@ -416,14 +420,12 @@ emit:
   page's name-chain is `[Journals, {today}]` — exactly what the guard's
   `block_exists("Journals/{today}")` matches, keeping guard ⇔ emission
   correspondence intact. Colon-free (not `page(under: journals)`) so it stays a
-  plain unquoted YAML scalar. **Grammar + watcher landed** (`Place::is_page` /
-  `holon_rule_watcher::fire_emit` tags the block `Page`); the **default journal
-  seed flip to `page(journals)` is deferred to Fork B B1** (companion de-inline):
-  a rule-created child page is currently INLINED into the `Journals.org` companion
-  by the block-driven writeback — the de-inline is vetoed as apparent block-loss
-  until B1's `SurvivingProjection` union lands (`inv-companion-has-no-child-page-headings`
-  / `inv-sidebar-page-tag-preserved` are red-first pending it). Flip the one seed
-  line once B1 is in.
+  plain unquoted YAML scalar. `holon_rule_watcher::fire_emit` tags the block
+  `Page` and gives it the canonical page id (`PageId::for_path`), so a
+  `[[Journals/…]]` link resolves to it. The default journal rule
+  (`assets/default/Journals.org`) uses this form.
+- `place: $context_page_id` or `page($context_page_id)` — the same two forms
+  under the page that holds the rule block.
 - `place: display(under: x)` — the maintained/advice side (ADR 0022), not lowered
   by the operate front-end.
 
@@ -447,9 +449,10 @@ How the one-language claim holds up:
   deliberate, since silently deduping a canonical emission would hide firing
   semantics the author must own.
 - **Migration note:** advice rules' `source_language` is
-  `'holon_advice_rule_yaml'` (`holon-advice/src/discovery.rs:11`); actions used
-  `'action'` (now `holon_rule`, with `LegacyAction` deprecation). Both converge
-  on `holon_rule` in Phase 3; until then the two formats coexist.
+  `'holon_advice_rule_yaml'` (`holon-advice/src/discovery.rs`); actions use
+  `holon_rule`, and a block in the retired `action` language does not run and
+  shows a deprecation status. Both converge on `holon_rule` in Phase 3; until
+  then the two formats coexist.
 
 ## What this rejects
 
@@ -491,6 +494,12 @@ How the one-language claim holds up:
 
 Detailed Phases 1–2 plan (work packages, tests, rulings):
 `docs/Proposals/action-unification-implementation-plan.md`.
+
+Today: Phase 1 is built. Of Phase 2, the `Pattern` AST and its agreement property
+are built; `holon_api::Predicate` is still a separate type. Of Phase 3, the `holon_rule` format, the
+provenance stamp and the journal query are built; advice keeps its own format.
+A `holon_rule` block with its own `emit:` runs only when its guard reads the
+clock; a rule whose guard iterates blocks shows a compile error and does not run.
 
 **Phase 1 — decision-invariant fixes (valid under every outcome above):**
 1. *Time-as-data:* clock relation + scheduler; delete the `is_tableless`

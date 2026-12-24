@@ -23,11 +23,11 @@ The `block:` scheme is the only entity-id scheme for blocks **and** pages.
 `doc:` is removed from mint, read, and acceptance paths in one cut — no
 compatibility read arm remains:
 
-- **Mint stopped** (`crates/holon-api/src/link_parser.rs`): `classify_link`
-  creation intents mint `block:` (was `doc:`); the `doc:`-prefix
+- **Mint stopped** (`crates/holon-api/src/link_parser.rs`): a page link's
+  creation intent mints `block:` (was `doc:`); the `doc:`-prefix
   Resolved-acceptance arm is deleted. Name-linkage UUIDs are **unchanged**:
-  `deterministic_entity_id` hashes `normalize_for_hash(target)` only — the
-  scheme was never a hash input.
+  `deterministic_entity_id` hashes the normalized page path only — the scheme
+  was never a hash input.
 - **Read arms deleted** (`crates/holon-api/src/entity_uri.rs`):
   `as_document_id()` (deprecated) removed; `from_raw` no longer accepts a
   `doc` scheme for colon-leading ids; `new()`'s double-scheme guard no longer
@@ -39,7 +39,7 @@ compatibility read arm remains:
   — verified empty against the live DB and unmatched forever once the mint
   stops. It had no consumers; deleted rather than redefined.
 - A negative tooth stays: `link_parser::tests::test_doc_scheme_no_longer_resolved`
-  asserts a `doc:`-prefixed target is a creation intent, not a Resolved link.
+  asserts a `doc:`-prefixed target is an unknown-scheme link, not a Resolved link.
 
 ## Data migration
 
@@ -56,12 +56,14 @@ None needed. Verified before the cut:
 ## Consequences
 
 - `EntityUri` schemes in the tree: `block:`, `file:` (transient, parse-time
-  only), `sentinel:no_parent`, plus external URL schemes. Exactly one way to
+  only), `sentinel:no_parent`, schemes of other entity types (such as `person:`
+  and `integration:`), plus external URL schemes. Exactly one way to
   encode page-ness: the `Page` tag.
-- `grep -rn '"doc:' crates/` matches only the frozen turso repros
-  (`crates/holon/examples/turso_ivm_*`, `tests/turso_storage_repros/` — kept
-  byte-exact as upstream bug reproductions) and the negative tooth above.
-- Any future `doc:` string entering via an old org file resolves through
-  `from_raw`'s non-entity-scheme path or classifies as a creation intent —
-  it will *visibly* mint a new page rather than silently aliasing an old id
-  (fail loud, never fake).
+- `doc:` ids stand only in tests and in the turso repros under
+  `crates/holon/examples/` and `crates/holon/tests/turso_storage_repros/` (kept
+  byte-exact as upstream bug reproductions). The one production mention is the
+  prefix list in
+  `frontends/mcp/src/describe_ui_geometry.rs`, which shortens ids for a lookup.
+- An org file whose `:ID:` or `#+ID:` starts with `doc:` is refused by name,
+  and a `[[doc:…]]` link classifies as `LinkTarget::UnknownScheme`. Neither
+  silently aliases an old id (fail loud, never fake).

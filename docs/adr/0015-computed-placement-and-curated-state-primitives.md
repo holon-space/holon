@@ -1,6 +1,9 @@
 # ADR 0015: Canonical vs display placement — the display-placement contract (dissolving "advice")
 
-**Status:** Proposed (2026-07-06; not implemented). **What is ratified here: the
+**Status:** Proposed (2026-07-06). Implementation: read-only advice rows are
+display-placed under their anchor (ADR 0021, ADR 0022,
+`crates/holon-frontend/src/advice_weaver.rs`); an editable display-placed block is
+not built. **What is ratified here: the
 canonical/display *distinction* (§1) and the display-placement *contract* (§3).**
 **P2 *implementation* is GATED**, not ratified — conditional on (1) the plan's
 Phase 1b proving per-occurrence focus feasible against the real focus authority,
@@ -35,8 +38,8 @@ a bespoke type (`VirtualOrigin::Advice`). It is the wrong shape:
    "not-in-the-obvious-place" mechanisms: the **ephemeral creation placeholder**
    (`:__virtual:` synthetic row; materialized into a real block on first edit)
    and the **source/`live_query` block** (a stored query whose result rows are
-   real blocks — verified: `render_interpreter.rs:475-526` renders real blocks,
-   `view_event_handler.rs:183-224` routes their edits to the real block). Advice
+   real blocks — `render_interpreter.rs` renders real blocks,
+   `view_event_handler.rs` routes their edits to the real block). Advice
    is neither a not-yet-real block nor domain-specific — it is a **real** lesson
    block **rendered in a computed position** under a task.
 
@@ -101,9 +104,10 @@ deferred to a separate ADR and its projection-inertness is still unverified
 "P2 is greenlit."
 
 `live_query` (P1) already renders real blocks with edits routed to the real
-block. What does **not** exist: placing such a computed view as a display-only
-child of an **arbitrary anchor**. Today the only anchoring is `virtual_parent`
-hardwired to the query block's own context (`render_interpreter.rs:640-667`).
+block. A computed view can also be a display-only child of another block, but only
+for advice: a woven advice row carries `Occurrence::Placed` and renders read-only
+under its anchor. Placing an **editable** view under an **arbitrary anchor** does
+**not** exist; a `live_query` anchors to its own context through `virtual_parent`.
 
 Arbitrary-anchor display placement is **the expensive part of this ADR**, not a
 cheap enabler. Its cost is: the contract (§3), the focus/caret re-keying (§3),
@@ -122,18 +126,18 @@ A display-placed child is **display-only in its host**:
 4. carries a **display-origin marker** so ref-aware consumers can distinguish a
    *canonical* occurrence of `L` from a *display-placed* one. This marker
    **must not be an id-infix** like `:__virtual:` — encoding origin in the id
-   string (`view_event_handler.rs:252` `split_once(":__virtual:")`,
-   `viewmodel_tree_virtual_slots.rs:60` `contains(":__virtual:")`) is the
-   `match str.as_str()` sin; the marker is typed metadata on the rendered node.
+   string is the `match str.as_str()` sin; the marker is typed metadata on the
+   rendered node. Today it is `Occurrence` on the ViewModel node; the creation
+   slot still carries its infix, which `RowOrigin::from_id` parses.
 5. **disambiguates focus, caret, edit-target, and undo grouping by
    `(id, occurrence)`, not by bare id** — i.e. keys these on **element identity**,
    restoring the §1a cut (edit-target still resolves to the entity's canonical
    home per rule 3; only the render-slot concerns move). This is the leak the
-   earlier draft missed. Focus and caret are keyed today by bare `EntityUri`
-   (`reactive.rs:953` `focused_block: Mutable<Option<EntityUri>>`;
-   `set_focus_with_caret(block, offset)` `reactive.rs:274`;
-   `headless_editor_mirror.rs:132/209` seeds caret by block URI alone). A
-   display-placed **editable real** block (per rule 3) creates a *second*
+   earlier draft missed. Focus and caret are keyed today by bare
+   `EntityUri` (`UiState::focused_block: Mutable<Option<EntityUri>>`,
+   `set_focus_with_caret(block, offset)`). `UiState::focused_occurrence` exists
+   beside it, but only the headless editor mirror uses it and no frontend sets
+   it. A display-placed **editable real** block (per rule 3) creates a *second*
    editable occurrence of the same id; under id-keying, focusing one focuses
    "the block" and the editor mirror targets whichever the engine resolves. The
    current app tolerates a duplicate id only because the second occurrence
@@ -154,7 +158,7 @@ For the advice use case, dismissal/curation lives on the **reference edge**
 `B → L`, not on task-state (overloading task-state corrupts task rollups). The
 edge must be **first-class and bidirectionally indexed** (backlinks need "who
 points at me"). Its curation status follows the **`TaskState` pattern**
-(`holon-api/src/types.rs:467`): an open user-configurable label + a **closed
+(`holon-api/src/types.rs`): an open user-configurable label + a **closed
 role parsed at the boundary**, so logic branches on the role, never the label
 string.
 
@@ -200,12 +204,15 @@ truth* — was checked against the composed keystone PBT catalog (ADR 0012):
   **non-editable** row and says nothing about the focus/caret collision (rule 5).
   The true feasibility gate is an **editable, focusable** display-placed
   occurrence proving per-occurrence focus/caret (the plan's Phase 1b).
+  `inv-display-placement-canonical-inert` exists; it runs with an injected
+  read-only row when `HOLON_PBT_DISPLAY_PLACED` is set.
 - **The two exposed invariants** that would flag a display-placed ref-known row
   and therefore need origin-awareness: `inv-main-panel-rows-match-focus`
-  (`main_panel_rows_match_focus.rs:117-121`, `ref_known && !allowed` → hard
+  (`main_panel_rows_match_focus.rs`, `ref_known && !allowed` → hard
   fail) and `inv-viewmodel-decompiled-rows-match-query` (content/order, trips on
-  ghost rows). Note `inv-viewmodel-entity-ids-subset-of-data` is **not** exposed
-  — it admits ref-known ids (`viewmodel_entity_ids_subset_of_data.rs:71-74`).
+  ghost rows). Today `inv-main-panel-rows-match-focus` skips a display-placed
+  node. Note `inv-viewmodel-entity-ids-subset-of-data` is **not** exposed — it
+  admits ref-known ids and leaves out display-placed occurrences.
 - **Working precedent:** the `:__virtual:` creation slot is a display-only row
   living in the widget snapshot today, checked only by
   `inv-viewmodel-tree-virtual-slots`, while canonical invariants stay green —
@@ -235,7 +242,7 @@ shared caret) corrupts canonical truth or the editor broadly.
   source that does not exist yet** — do not mistake existing streaming plumbing
   for it. Specifically, code-checked:
   - `ChangeNotifications<T>::watch_changes_since` (`holon-api/src/streaming.rs`,
-    Loro impl `loro_backend.rs:2612`) is **not** durable history: it decodes the
+    Loro impl `loro_backend.rs`) is **not** durable history: it decodes the
     position as a `u64` watermark into a **bounded in-memory `EventRing`**
     (`event_ring.rs`, cap 4096; eviction → `ReplayWindowExpired` → forced full
     resync). It is **forward-live from a watermark, not a past-range query**, so
@@ -250,7 +257,9 @@ shared caret) corrupts canonical truth or the editor broadly.
     position type (enum or associated type), **not** `Vec<u8>` — a git commit
     hash cannot round-trip today.
   So P4's only honest durable backing is the **planned Phase-5 intent log**
-  (referenced in `change_set.rs`, **unbuilt** — no `intent_log` in the tree), and
+  (referenced in `change_set.rs`, **unbuilt** — no `intent_log` in the tree;
+  the `block_history` table behind `TursoHistoryStore` is range-queryable, but it
+  is a cache whose rebuild recovers only block creations), and
   **SqlOnly P4 is blocked until it exists**. Keep the sound parts: CDC is
   rejected because it is convergent-state, not an event log (Model.md layer 4);
   the goal is a **replica-agnostic** history source. Beware the recurring trap —

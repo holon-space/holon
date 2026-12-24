@@ -25,7 +25,7 @@ resolution as an internal pull.
 
 ## Problem
 
-ADR 0012 established the *contract surface*: ~39 `Sut*`/`Ref*` capability traits
+ADR 0012 established the *contract surface*: `Sut*`/`Ref*` capability traits
 that transitions and invariants declare against. ADR 0007 established *which
 adapters a run wires*; ADR 0009 established *how subsets form a bisection
 lattice*. None of them answered the mechanical question underneath all three:
@@ -61,18 +61,17 @@ Three forces constrain the answer:
 
 ### 1. `CapMap` is a `TypeId`-keyed typemap of `Arc<dyn Cap>` providers
 
-`CapMap` (`crates/holon-pbt-core/src/composition.rs:107`) stores
+`CapMap` (`crates/holon-pbt-core/src/composition.rs`) stores
 `HashMap<TypeId, Box<dyn Any>>` where each value erases an `Arc<dyn Cap>`, plus a
-parallel `names: HashMap<TypeId, &'static str>` used *only* for fail-loud
-diagnostics. The key is `TypeId::of::<dyn SutBackend>()` — the capability's
+parallel `names: HashMap<TypeId, &'static str>` that answers the presence check
+of `insert` and `replace` and names the caps in fail-loud diagnostics. The key is `TypeId::of::<dyn SutBackend>()` — the capability's
 trait-object type, not a string, not a concrete implementor. One
 `Arc<Concrete>` can back several caps: a single component's `Arc` is cast to
-`Arc<dyn C>` once per capability it provides (`CapProvider::register`,
-`composition.rs:289`).
+`Arc<dyn C>` once per capability it provides (`CapProvider::register`).
 
 Capability identity is minted by the `capability!` / `#[capmap_adapter]` macros
-(`composition.rs:91`, `crates/holon-macros/src/capmap.rs`), which emit
-`impl CapName for dyn Foo` (`CapName`, `composition.rs:63`) and — critically —
+(`composition.rs`, `crates/holon-macros/src/capmap.rs`). Both emit
+`impl CapName for dyn Foo`; `#[capmap_adapter]` also emits — critically —
 `impl Foo for CapMap`, forwarding every `&self` method to
 `self.expect::<dyn Foo>().method(..)`. **A composed `CapMap` that holds an
 `Arc<dyn Foo>` is itself a `Foo`.** That is what lets one invariant body read its
@@ -80,15 +79,15 @@ declared caps straight off the map with no per-shape plumbing.
 
 ### 2. Registration is insert-only and fail-loud on duplicate
 
-`CapMap::insert::<C>` (`composition.rs:130`) panics if a provider for `C` is
-already present, naming the capability and listing the three sanctioned remedies.
+`CapMap::insert::<C>` panics if a provider for `C` is
+already present, naming the capability and listing the sanctioned remedies.
 The invariant: **exactly one provider per capability `TypeId` per composed map.**
 The panic message is not decoration — it is the enforcement mechanism for force
 (3): a second registration cannot silently shadow the first.
 
 Two escape hatches exist, each deliberately narrower than a re-`insert`:
 
-- `CapMap::replace::<C>` (`composition.rs:164`) overwrites a provider that is
+- `CapMap::replace::<C>` overwrites a provider that is
   **already present** — and `assert!`s presence, so replacing a cap that was
   never inserted panics. This is "second wins, on purpose": a builder registers a
   component's default provider, then intentionally swaps in a specialised one
@@ -96,29 +95,30 @@ Two escape hatches exist, each deliberately narrower than a re-`insert`:
   `SqlProjectionComponent`'s fresh-resolver block-tree writer with the
   shared-resolver dispatch-floor writer). `insert` first, `replace` second — the
   ordering is load-bearing and asserted.
-- `CapMap::merge_missing` (`composition.rs:244`) folds two overlapping cap sets
+- `CapMap::merge_missing` folds two overlapping cap sets
   with **first-registered wins**, and *returns the names of the shadowed caps* so
   the caller can disclose the precedence collision (log/assert) rather than hide
   it. An empty return means the maps were disjoint.
 
-Resolution mirrors registration's fail-loud stance: `get::<C>`
-(`composition.rs:180`) returns `Option` for genuine "is this wired?" queries;
-`expect::<C>` (`composition.rs:192`) and `expect_ref::<C>` (`composition.rs:209`)
+Resolution mirrors registration's fail-loud stance: `get::<C>` returns `Option` for genuine "is this wired?" queries;
+`expect::<C>` and `expect_ref::<C>`
 panic on absence, because a miss there means *selection said the cap was present
 and the map disagrees* — an internal harness bug, never a user-facing missing
 feature. Missing-cap access is a selection-guarded assertion, never an
-`unimplemented!()` stand-in (ADR 0012 §5, restated in `composition.rs:17`).
+`unimplemented!()` stand-in (ADR 0012 §5, restated in `composition.rs`).
 
 ### 3. A config is *just a list of components*
 
-`Config` (`composition.rs:296`) wraps a `CapMap` and exposes only `.with(component)`
+`Config` wraps a `CapMap` and exposes only `.with(component)`
 / `.with_arc(component)` / `.build()`. The entire per-slice surface is a sequence
 of `.with(...)` calls; `Config::with` calls `Arc::new(component).register(&mut caps)`
-(`composition.rs:304`). "GPUI + memory" is two `.with` calls; the wide E2E SUT is a
-longer list of the *same shape*. Because assembly is a flat, order-sensitive
+(`composition.rs`). "GPUI + memory" is two `.with` calls. The wide E2E SUT
+is a longer list of the *same shape*, but `compose_sut` (`pbt/composed/builder.rs`)
+registers its components on a `CapMap` directly, because it also needs `replace` and
+`merge_missing`. Because assembly is a flat, order-sensitive
 component list feeding one insert-only map, the bisection lattice (ADR 0009) is
 mechanical: dropping a component drops exactly its caps, and selection
-(`Needs::selected_against`, `composition.rs:334`) recomputes which invariants
+(`Needs::selected_against`) recomputes which invariants
 still run.
 
 ### 4. Why not the alternatives
@@ -133,7 +133,7 @@ still run.
 - **Constructor injection everywhere (thread every dependency as a typed
   parameter).** This is the type-safe ideal, but it collapses under ADR 0012's
   many-to-many reality: an invariant body reads an open, run-dependent *subset* of
-  ~39 caps, and a hub cap (`RefBlockTree`, `RefBackend`) answers several questions
+  the caps, and a hub cap (`RefBlockTree`, `RefBackend`) answers several questions
   for several consumers. Encoding each run's exact cap subset as a distinct
   constructor signature yields a combinatorial explosion of SUT types — the
   god-object problem inverted. `CapMap` recovers the safety at the *use* site
@@ -163,7 +163,7 @@ registers a live GPUI window and the real frontend engine
 (`crates/holon-integration-tests/src/pbt/window_slice/components.rs`); the wide
 E2E SUT registers real Turso, Loro, and org projections. So the *same assembly
 mechanism and the same SUT shape* carry a slice from a pure in-memory editor all
-the way up to a real window, differing only in which components are `.with`'d.
+the way up to a real window, differing only in which components are registered.
 The reference model and invariants never learn which shape they are running
 against — they read caps off a `CapMap` that is structurally identical in every
 run.
@@ -176,7 +176,7 @@ run.
   a new SUT type. The bisection lattice (ADR 0009) and the wiring manifest (ADR
   0007) both stand on this flat, insert-only assembly.
 - **Silent shadowing is unrepresentable.** The single-provider-per-cap invariant
-  is enforced at composition time with a message that names the cap and the three
+  is enforced at composition time with a message that names the cap and the
   remedies. A whole class of "the invariant was reading the wrong provider" bugs
   cannot occur.
 - **Reads are cap-typed, not shape-typed.** `impl Cap for CapMap` plus
@@ -191,16 +191,16 @@ run.
 
 - **`Any`/`TypeId` erasure is a genuine unsafety-adjacent seam.** The typemap
   stores `Box<dyn Any>` erasing `Arc<dyn C>`; the `downcast_ref::<Arc<C>>` in
-  `get` (`composition.rs:183`) is correct only because the key is minted from the
+  `get` is correct only because the key is minted from the
   same `TypeId`. The `.expect("CapMap type key invariant")` documents that the map
   trusts its own key discipline. This is the "mechanically-risky part" the module
-  doc calls out (`composition.rs:11`) — de-risked by the round-trip tests, but it
+  doc calls out — de-risked by the round-trip tests, but it
   is machinery, not language-level safety.
 - **`&mut self` caps can't be forwarded through a shared `Arc`.** The
   `#[capmap_adapter]` macro emits a fail-loud `unimplemented!` for `&mut self`
   methods (`crates/holon-macros/src/capmap.rs`), so drains/apply-phase side
   effects route around the map. Write caps compose in only via interior
-  mutability (`composition.rs:35`). A slice that wrongly routes a drain through the
+  mutability. A slice that wrongly routes a drain through the
   map panics clearly — but that it *can* be mis-wired is a sharp edge.
 - **Two DI systems in the tree.** `CapMap` (PBT) and `fluxdi` (prod app) coexist.
   A reader must know which layer they are in. This ADR and the module docs are the
@@ -213,9 +213,9 @@ run.
 
 ## Known weaknesses / open questions
 
-- The `names` table duplicates the `TypeId` keyspace purely for diagnostics
-  (`composition.rs:111`); it must be kept in lock-step with `providers` on every
-  mutation (see the `replace` note at `composition.rs:172` on the "asymmetry
+- The `names` table duplicates the `TypeId` keyspace;
+  it must be kept in lock-step with `providers` on every
+  mutation (see the note in `replace` on the "asymmetry
   trap"). A future rename under an existing `TypeId` is the scenario the lock-step
   guards.
 - There is no compile-time proof that a component's `register` inserts exactly the
@@ -226,10 +226,9 @@ run.
 
 ## References
 
-- `crates/holon-pbt-core/src/composition.rs` — `CapMap` (`:107`), `insert`
-  (`:130`), `replace` (`:164`), `get` (`:180`), `expect` (`:192`), `expect_ref`
-  (`:209`), `merge_missing` (`:244`), `CapProvider` (`:289`), `Config` (`:296`),
-  `Needs::selected_against` (`:334`).
+- `crates/holon-pbt-core/src/composition.rs` — `CapMap`, `insert`, `replace`,
+  `get`, `expect`, `expect_ref`, `merge_missing`, `CapProvider`, `Config`,
+  `Needs::selected_against`.
 - `crates/holon-macros/src/capmap.rs` — `#[capmap_adapter]` (typemap key +
   `impl Cap for CapMap` forwarding).
 - `crates/holon-app/src/wiring.rs` — production DI via `fluxdi` (the *other*

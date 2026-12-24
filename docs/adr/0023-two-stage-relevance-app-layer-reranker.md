@@ -21,10 +21,9 @@ read-only v1; the disclosed-degradation surface this ADR reuses),
 ## Context
 
 Under ADR 0022, advice relevance is a single stage: the engine compiles each rule's
-`ScoringTemplate` into one anchor-denormalized materialized view, and the renderer reads
-the top-K rows for an anchor with `WHERE anchor_id = ?`. That scoring is **symbolic and
-IVM-lowerable by construction** (tag overlap + recency, computed incrementally in the
-DBSP graph). It is cheap and always-fresh — but it is also *shallow*: it cannot read the
+`ScoringTemplate` into one anchor-denormalized materialized view, and the advice weaver
+keeps the top-K rows of each anchor. That scoring is **symbolic**: tag overlap is computed
+incrementally in the DBSP graph, and recency breaks ties at read time. It is cheap and always-fresh — but it is also *shallow*: it cannot read the
 actual content of an anchor and a candidate together and judge "is this lesson genuinely
 relevant to this task right now?" the way a context-aware model can.
 
@@ -47,7 +46,8 @@ anchor-denormalized matview stands exactly as ADR 0022 specifies. It was already
 un-capped per anchor (the whole point of anchor-denormalization). The only change is at
 the *read*: retrieval reads **`LIMIT N`** candidates for an anchor rather than the final
 `LIMIT K`. `ScoringTemplate` is henceforth the **retrieval contract** — recall-oriented,
-producing the top-N candidate set (N ~20–50), not the final display order.
+producing the top-N candidate set (N ~20–50), not the final display order. Today `n`
+has no effect on the read: the read has no limit and the weaver cuts to K.
 
 A new **`BoundedN`** newtype mirrors `BoundedK` (ADR 0022): the retrieval width. Parse
 **refuses `K > N`** — you cannot ask to display more rows than were retrieved. `BoundedK`
@@ -74,7 +74,7 @@ key must include the model + rubric version, which cannot live inside the IVM gr
 
 ### Model seam
 
-`Reranker` is a domain trait:
+`Reranker` is a domain trait (target; no reranker is built today):
 
 ```
 trait Reranker {
@@ -126,7 +126,7 @@ trait Reranker {
    it carries no endpoint, no key, no consent. The **endpoint + API key + the "vault
    content may leave this machine" consent** live in **device-local preferences**
    (`PrefType::Secret` + env override — the `todoist.api_key` precedent,
-   `crates/holon-frontend/src/preferences.rs:153-160`), **never in vault blocks or synced
+   `crates/holon-frontend/src/preferences.rs`), **never in vault blocks or synced
    rules.** This is a hard boundary: enabling rerank on device A must **not** silently
    exfiltrate vault content from device B. An unconfigured profile / offline / timeout /
    API failure → the section renders **retrieval order** with a per-section
