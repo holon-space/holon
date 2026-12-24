@@ -576,6 +576,7 @@ fn stamp_params(
 /// Build the history events for one completed op — one per field delta, with
 /// provenance ids derived from `origin` via [`ProvenanceStamp`] so the stream
 /// and the block stamp never disagree. Pure and clock-free (unit-testable).
+/// A change of a block property gives no event.
 fn history_events_for(
     entity_name: &str,
     op_name: &str,
@@ -584,8 +585,15 @@ fn history_events_for(
     now_millis: i64,
 ) -> Vec<HistoryEvent> {
     let stamp = ProvenanceStamp::from_origin(origin, now_millis);
+    let columns = holon_api::schema::BLOCK.columns();
+    let is_property = |delta: &holon_core::FieldDelta| {
+        entity_name == holon_api::schema::block::RELATION
+            && delta.fingerprint == holon_core::DeltaFingerprint::Readable
+            && !columns.contains(&delta.field.as_str())
+    };
     changes
         .iter()
+        .filter(|delta| !is_property(delta))
         .map(|delta| HistoryEvent {
             entity_name: entity_name.to_string(),
             block_id: delta.entity_id.clone(),
@@ -6561,21 +6569,26 @@ mod provenance_stamp_tests {
     #[test]
     fn history_events_carry_origin_and_deltas() {
         let changes = vec![
-            delta("A", "status", Value::String("postponed".into())),
-            delta("A", "count", Value::Integer(7)),
+            delta("A", "content", Value::String("postponed".into())),
+            delta("A", "task_state", Value::String("DONE".into())),
+            delta("A", "updated_at", Value::Integer(7)),
         ];
         let origin = OpOrigin::Rule {
             transition_id: "rule:postpone".into(),
         };
         let events = history_events_for("block", "set_field", &origin, &changes, 999);
 
-        assert_eq!(events.len(), 2, "one event per field delta");
+        assert_eq!(
+            events.len(),
+            2,
+            "one event per column delta, none for a property"
+        );
         assert_eq!(events[0].entity_name, "block");
         assert_eq!(events[0].block_id, "A");
         assert_eq!(events[0].op_name, "set_field");
         assert_eq!(events[0].origin, "rule");
         assert_eq!(events[0].transition_id.as_deref(), Some("rule:postpone"));
-        assert_eq!(events[0].field.as_deref(), Some("status"));
+        assert_eq!(events[0].field.as_deref(), Some("content"));
         assert_eq!(events[0].old_value.as_deref(), Some("null"));
         assert_eq!(events[0].new_value.as_deref(), Some("postponed"));
         assert_eq!(events[0].at_millis, 999);
