@@ -98,10 +98,19 @@ name!(Subject);
 /// The one row of a pool place: every subject takes from it and returns to it.
 pub const POOL_SUBJECT: &str = "pool";
 
+const RUNNING: &str = ".Running";
+const UNDO_PENDING: &str = ".UndoPending";
+
 impl Place {
     /// `<T>.Running`: where a take moves the inputs of a firing of `T`.
     pub fn running(transition: &str) -> Self {
-        Self::new(&format!("{transition}.Running"))
+        Self::new(&format!("{transition}{RUNNING}"))
+    }
+
+    /// The `T` of a `<T>.Running` place. A net may declare such a name only
+    /// where it has no transition `T`.
+    fn running_of(&self) -> Option<&str> {
+        self.strip_suffix(RUNNING)
     }
 
     /// `<T>.RetryPending`: a token while a retry backoff of `T` is pending;
@@ -121,7 +130,13 @@ impl Place {
     /// that answer still owes rows a later firing held. Its `held`
     /// field lists them, each with the holder to name if that holder used it.
     pub fn undo_pending(transition: &str) -> Self {
-        Self::new(&format!("{transition}.UndoPending"))
+        Self::new(&format!("{transition}{UNDO_PENDING}"))
+    }
+
+    /// The `T` of a `<T>.UndoPending` place, as
+    /// [`running_of`](Self::running_of).
+    fn undo_pending_of(&self) -> Option<&str> {
+        self.strip_suffix(UNDO_PENDING)
     }
 
     /// `<T>.Mark`: the failure mark of `T` on the subject, while it stands.
@@ -1276,6 +1291,10 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         let pool_subject = Subject::new(POOL_SUBJECT);
         for (place, d) in places {
             let Some(size) = d.pool else { continue };
+            assert!(
+                tokens.fifo.contains(place),
+                "the pool {place} is no FIFO, so a write of it would supersede takes"
+            );
             let unit = Token {
                 id: tokens.next_id,
                 envelope: Envelope::default(),
@@ -1301,6 +1320,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
         let Some(place) = self.places.get(place) else {
             return Vec::new().into_iter();
         };
+        #[cfg(test)]
+        tokens_facade_pbt::count_row_read();
         let row = match self.store.row(place, &self.subject_at(place, subject)) {
             RowView::Tokens(tokens) => tokens,
             RowView::Count(n) => vec![&self.pools[place].1; n as usize],
@@ -1734,26 +1755,23 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Tokens<V> {
     }
 
     /// A content change of row (`place`, `subject`): every open take that
-    /// holds a token from it, unless the row is a FIFO, records in its marker
-    /// that the token is superseded. The holding row keeps every other stamp.
+    /// holds a token from it, unless the row is a FIFO, as every pool is,
+    /// records in its marker that the token is superseded. The holding row
+    /// keeps every other stamp.
     fn supersede(&mut self, place: &Place, subject: &Subject) {
         if self.fifo.contains(place) {
             return;
         }
-        let all_keys = |h: &Place| {
-            let h = h.clone();
-            self.store.keys(&h).into_iter().map(move |k| (h.clone(), k))
-        };
         // A Running row holds the spans of its key's subject; a Parked marker
         // sits in a row keyed by its occurrence and names its subject.
-        let rows: BTreeSet<(Place, Subject)> = if self.pools.contains_key(place) {
-            self.owned.iter().flat_map(all_keys).collect()
-        } else {
-            let in_rows = self.owned.iter().map(|h| (h.clone(), subject.clone()));
-            in_rows
-                .chain(all_keys(&Place::new(OUTCOME_UNKNOWN)))
-                .collect()
-        };
+        let unknown = Place::new(OUTCOME_UNKNOWN);
+        let parked = self.store.keys(&unknown).into_iter();
+        let running = self.store.held_places();
+        let rows: BTreeSet<(Place, Subject)> = running
+            .filter(|h| h.running_of().is_some() && self.owned.contains(*h))
+            .map(|h| (h.clone(), subject.clone()))
+            .chain(parked.map(|k| (unknown.clone(), k)))
+            .collect();
         for (h, k) in rows {
             let mut row: Vec<Token<V>> = self.row(&h, &k).cloned().collect();
             let mut changed = BTreeSet::new();
@@ -1874,6 +1892,8 @@ trait Rows<V: Clone + fmt::Debug + 'static> {
     /// subject.
     fn row(&self, place: &str, subject: &str) -> Vec<&Token<V>>;
     fn subjects(&self, place: &str) -> Vec<Subject>;
+    /// Places outside this list hold no token.
+    fn may_hold(&self) -> Vec<&Place>;
     /// The L1 row version a trace records; a bind keeps no trace.
     fn version(&self, place: &str, subject: &str) -> u64;
 }
@@ -1885,6 +1905,10 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Rows<V> for Tokens<V> {
 
     fn subjects(&self, place: &str) -> Vec<Subject> {
         Tokens::subjects(self, place)
+    }
+
+    fn may_hold(&self) -> Vec<&Place> {
+        self.store.held_places().collect()
     }
 
     fn version(&self, place: &str, subject: &str) -> u64 {
@@ -1912,6 +1936,8 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Rows<V> for ViewRows<'_, '_, V
         } else {
             subject
         });
+        #[cfg(test)]
+        tokens_facade_pbt::count_row_read();
         let row = self.view.borrow_mut().row(&place, &subject);
         match row.expect("a bind reads every stored place") {
             RowView::Tokens(tokens) => tokens,
@@ -1926,6 +1952,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Rows<V> for ViewRows<'_, '_, V
         }
         let keys = self.view.borrow_mut().keys(&place);
         keys.expect("a bind reads every stored place")
+    }
+
+    /// The view cannot tell which places hold a token, so a look for
+    /// open takes here reads the running row of every transition.
+    fn may_hold(&self) -> Vec<&Place> {
+        self.stored.iter().collect()
     }
 
     fn version(&self, _: &str, _: &str) -> u64 {
@@ -2150,10 +2182,14 @@ impl<'a, V: Clone + PartialEq + fmt::Debug + 'static> Marking<'a, V> {
     /// of `<T>.Running` for each transition in net order, then the parked
     /// spans by occurrence.
     fn spans(&self, subject: &Subject) -> Vec<Span<'a, V>> {
+        let may_run: BTreeSet<&str> = (self.rows.may_hold().into_iter())
+            .filter_map(Place::running_of)
+            .collect();
         let running = self
             .net
             .transitions
             .iter()
+            .filter(|t| may_run.contains(&*t.name))
             .map(|t| (Some(&t.name), Place::running(&t.name), subject.clone()));
         let parked = self.rows.subjects(OUTCOME_UNKNOWN).into_iter();
         let parked = parked.map(|k| (None, Place::new(OUTCOME_UNKNOWN), k));
@@ -4100,8 +4136,12 @@ impl<V: Clone + PartialEq + fmt::Debug + 'static> Executor<V> {
     /// [`Condition::UndoRewritten`], and the row stays as that writer left
     /// it (D191-rewritten.a).
     fn apply_pending_undos(&mut self) {
-        for i in 0..self.net.transitions.len() {
-            let work = self.net.transitions[i].name.clone();
+        let owing: BTreeSet<&str> = (self.tokens.store.held_places())
+            .filter_map(Place::undo_pending_of)
+            .collect();
+        let works = self.net.transitions.iter().map(|t| &t.name);
+        let works: Vec<_> = works.filter(|t| owing.contains(&***t)).cloned().collect();
+        for work in works {
             let pending = Place::undo_pending(&work);
             for answer in self.tokens.subjects(&pending) {
                 let Payload::UndoPending { held, .. } = &self

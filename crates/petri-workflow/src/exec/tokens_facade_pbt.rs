@@ -21,8 +21,9 @@ const P: &str = "P";
 const O: &str = "T.Running";
 const U: &str = OUTCOME_UNKNOWN;
 const Q: &str = "T.RetryPending";
+const D: &str = "T.UndoPending";
 const POOL_SIZE: u32 = 2;
-const PLACES: [&str; 7] = [S, R, F, P, O, U, Q];
+const PLACES: [&str; 8] = [S, R, F, P, O, U, Q, D];
 const SUBJECTS: [&str; 2] = ["a", "b"];
 
 fn places() -> BTreeMap<Place, PlaceDef<i32>> {
@@ -40,11 +41,12 @@ fn places() -> BTreeMap<Place, PlaceDef<i32>> {
         (Place::new(O), def(Capacity::Single, None)),
         (Place::new(U), def(Capacity::Single, None)),
         (Place::new(Q), def(Capacity::Single, None)),
+        (Place::new(D), def(Capacity::Single, None)),
     ])
 }
 
 fn owned() -> BTreeSet<Place> {
-    [O, U, Q].into_iter().map(Place::new).collect()
+    [O, U, Q, D].into_iter().map(Place::new).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +74,11 @@ enum Op {
         subject: usize,
         on: bool,
     },
+    /// An undo starts or stops to wait for a row of `subject`.
+    Owe {
+        subject: usize,
+        on: bool,
+    },
 }
 
 fn arb_op() -> impl Strategy<Value = Op> {
@@ -85,7 +92,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => any::<usize>().prop_map(Op::Commit),
         1 => any::<usize>().prop_map(Op::Park),
         1 => (place, subject.clone()).prop_map(|(place, subject)| Op::Remove { place, subject }),
-        1 => (subject, any::<bool>()).prop_map(|(subject, on)| Op::Mark { subject, on }),
+        1 => (subject.clone(), any::<bool>()).prop_map(|(subject, on)| Op::Mark { subject, on }),
+        1 => (subject, any::<bool>()).prop_map(|(subject, on)| Op::Owe { subject, on }),
     ]
 }
 
@@ -679,6 +687,21 @@ fn run(ops: &[Op], hidden: bool) -> Result<(), TestCaseError> {
                 sut.mark_slot(&p, &s, pending());
                 reference.mark_slot(&p, &s, pending());
             }
+            Op::Owe { subject, on } => {
+                let (p, answer) = (Place::new(D), Subject::new(&format!("answer {subject}")));
+                let owed = || {
+                    on.then(|| Payload::UndoPending {
+                        answer: Arc::from(answer.as_str()),
+                        held: vec![(
+                            Place::new(S),
+                            Subject::new(SUBJECTS[subject]),
+                            Holder::Running(net.clone()),
+                        )],
+                    })
+                };
+                sut.mark_slot(&p, &answer, owed());
+                reference.mark_slot(&p, &answer, owed());
+            }
         }
         agree(&sut, &reference, &what)?;
     }
@@ -762,6 +785,14 @@ fn agree(sut: &Tokens<i32>, reference: &Reference, what: &str) -> Result<(), Tes
         "{} free",
         what
     );
+    let held = reference.rows.iter().filter(|(_, r)| !r.tokens.is_empty());
+    let held: BTreeSet<&Place> = held.map(|((p, _), _)| p).collect();
+    prop_assert_eq!(
+        sut.store.held_places().collect::<Vec<_>>(),
+        held.into_iter().collect::<Vec<_>>(),
+        "{} places that hold a token",
+        what
+    );
     prop_assert_eq!(&sut.lent, &reference.lent, "{} lent", what);
     prop_assert_eq!(sut.next_id, reference.next_id, "{} next id", what);
     Ok(())
@@ -817,6 +848,43 @@ fn cells() -> Vec<Vec<Op>> {
                 },
                 Op::Commit(0),
             ],
+            // Two parked markers; the write supersedes one of them.
+            vec![
+                put(0, 1),
+                Op::Put {
+                    place: 0,
+                    subject: 1,
+                    value: 1,
+                    by_net: false,
+                },
+                take(0),
+                Op::Take {
+                    place: 0,
+                    subject: 1,
+                },
+                Op::Park(0),
+                Op::Park(1),
+                put(0, 2),
+                Op::Restore(1),
+                Op::Restore(0),
+            ],
+            // A row emptied and filled again, and an undo of the other subject.
+            vec![
+                Op::Owe {
+                    subject: 1,
+                    on: true,
+                },
+                put(0, 1),
+                Op::Remove {
+                    place: 0,
+                    subject: 0,
+                },
+                put(0, 1),
+                Op::Owe {
+                    subject: 1,
+                    on: false,
+                },
+            ],
         ])
         .collect()
 }
@@ -835,4 +903,423 @@ proptest! {
         }
         run(&ops, hidden)?;
     }
+}
+
+/// No draw: the loop is over every capacity that is no FIFO.
+#[test]
+fn a_pool_that_is_no_fifo_does_not_load() {
+    for capacity in [Capacity::Single, Capacity::Register] {
+        let mut places = places();
+        let pool = places.get_mut(P).expect("the pool");
+        pool.capacity = capacity;
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Tokens::new(&places, &owned())
+        }));
+        let refusal = loaded.expect_err("a pool that is no FIFO loaded");
+        let text = refusal.downcast_ref::<String>().expect("a text");
+        assert!(text.contains("is no FIFO"), "{capacity:?}: {text}");
+    }
+}
+
+thread_local! {
+    static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every row a decision, a take or a commit reads through the facade counts,
+/// an empty one too.
+pub(super) fn count_row_read() {
+    ROWS_READ.set(ROWS_READ.get() + 1);
+}
+
+const HOST: Host<i32> = Host {
+    encode: |v| v.to_le_bytes().to_vec(),
+    text: |s| s.len() as i32,
+    as_text: |_| None,
+    fact: |_, _| Err("this net has no probe".to_string()),
+    answer: AnswerCodec {
+        keys: AnswerKeys {
+            id: "id",
+            input: "input",
+        },
+        parse: |_| Err("this net has no ask"),
+        check_expired: |_| Err("this net has no ask"),
+        expired_cause: || unreachable!("this net has no ask"),
+    },
+};
+
+/// What each transition looks at beside its input. `Kept` is empty for the
+/// subject of the step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Start {
+    /// Nothing.
+    Plain,
+    /// The committed state of its input, in its guard.
+    Committed,
+    /// A token in `Kept`, by a read arc, so it never starts.
+    Blocked,
+}
+
+/// How an idle transition looks at `In0`, the place of the step. Its guard
+/// says no, and it is asked before `T0`.
+#[derive(Clone, Copy, Debug)]
+enum Watcher {
+    Reads,
+    Consumes,
+}
+
+fn input(transition: usize) -> String {
+    format!("In{transition}")
+}
+
+/// `transitions` effects, each on its own input place, declared from the last
+/// name to the first, so net order is not name order. Before them stand the
+/// `watchers`.
+fn effects(transitions: usize, start: Start, watchers: &[Watcher]) -> Executor<i32> {
+    let mut net = NetDef::new(HOST)
+        .place("Kept", Class::Process)
+        .place("Out", Class::Process);
+    for (i, watcher) in watchers.iter().enumerate() {
+        let t = TransitionDef::new(
+            &format!("W{i}"),
+            Trigger::Auto,
+            Arc::new(|r: &mut Reader<'_, i32>, s: &Subject| {
+                r.present(&input(0), s.as_str());
+                None
+            }),
+            Body::Effectful(Receiver::None),
+        )
+        .fact("Out")
+        .priority(1);
+        net = net.transition(match watcher {
+            Watcher::Reads => t.reads(&input(0)),
+            Watcher::Consumes => t.consumes(&input(0)),
+        });
+    }
+    for i in (0..transitions).rev() {
+        let place = input(i);
+        let t = TransitionDef::new(
+            &format!("T{i}"),
+            Trigger::Auto,
+            Arc::new({
+                let place = place.clone();
+                move |r: &mut Reader<'_, i32>, s: &Subject| {
+                    let present = if start == Start::Committed {
+                        r.committed(|r| r.present(&place, s.as_str()))
+                    } else {
+                        r.present(&place, s.as_str())
+                    };
+                    present.then(Record::new)
+                }
+            }),
+            Body::Effectful(Receiver::None),
+        )
+        .consumes(&place)
+        .fact("Out");
+        let t = match start {
+            Start::Blocked => t.reads("Kept"),
+            Start::Plain | Start::Committed => t,
+        };
+        net = net.place(&place, Class::Process).transition(t);
+    }
+    Executor::new(net).expect("the net loads")
+}
+
+fn write(exec: &mut Executor<i32>, place: &str, subject: &str, value: i32) -> Vec<AttemptId> {
+    let content = Record::from([("v".to_string(), value)]);
+    let done = exec.write(place, subject, content, Duration::ZERO);
+    let requests = done.expect("a write of a declared place").requests;
+    requests.into_iter().map(|r| r.attempt).collect()
+}
+
+/// What another subject has beside a step: a token that waits, a running take
+/// of `T0`, or a parked one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    Waits,
+    Runs,
+    Parked,
+}
+
+/// The rows read by a take of `T0`, a write that supersedes it and its
+/// result, all for one subject, beside `others`.
+fn rows_read_for_one_subject(others: &[Other], transitions: usize, watchers: &[Watcher]) -> usize {
+    let mut exec = effects(transitions, Start::Plain, watchers);
+    for (i, other) in others.iter().enumerate() {
+        let place = if *other == Other::Waits {
+            "Kept"
+        } else {
+            "In0"
+        };
+        let attempts = write(&mut exec, place, &format!("other{i}"), 0);
+        if *other == Other::Parked {
+            let unknown = EffectResult::Unknown(Cause::definite("unknown"));
+            let parked = exec.complete(attempts[0], unknown, Duration::ZERO);
+            let requests = parked.expect("an open attempt parks").requests;
+            assert!(requests.is_empty(), "a park starts no take");
+        }
+    }
+    ROWS_READ.set(0);
+    let attempts = write(&mut exec, "In0", "s", 1);
+    assert_eq!(attempts.len(), 1, "one take");
+    write(&mut exec, "In0", "s", 2);
+    let out = Output::new("Out", &Subject::new("s"), Record::new());
+    let landed = exec.complete(attempts[0], EffectResult::Done(vec![out]), Duration::ZERO);
+    assert_eq!(landed.expect("a result").value, Completion::Recorded);
+    ROWS_READ.get()
+}
+
+/// The rows the two writes read for each [`Watcher`]: the first takes the
+/// token, the second finds the take of `T0` open. The first also names the
+/// holder of the token, which reads every parked take.
+const WATCHER_ROWS: usize = 11 + 12;
+
+#[test]
+fn a_plain_take_reads_no_row_of_a_transition_that_waits_elsewhere_and_three_of_each_parked_take() {
+    let check = |others: &[Other], transitions: usize, watchers: &[Watcher]| {
+        // `T0` runs for another subject in both, or in none.
+        let runs = others.contains(&Other::Runs);
+        let least: &[Other] = if runs { &[Other::Runs] } else { &[] };
+        let parked = others.iter().filter(|o| **o == Other::Parked).count();
+        prop_assert_eq!(
+            rows_read_for_one_subject(others, transitions, watchers),
+            rows_read_for_one_subject(least, 1, &[])
+                + 3 * parked
+                + (WATCHER_ROWS + parked) * watchers.len(),
+            "{} other subjects, {} of them parked, {} transitions, watchers {:?}",
+            others.len(),
+            parked,
+            transitions,
+            watchers
+        );
+        Ok(())
+    };
+    let fixed = [1, 100, 10_000].map(|subjects| (vec![Other::Waits; subjects], 1, vec![]));
+    let fixed = fixed.into_iter().chain([
+        (vec![Other::Runs; 100], 1, vec![]),
+        (vec![Other::Parked; 100], 1, vec![]),
+        (vec![], 50, vec![]),
+        (vec![], 1, vec![Watcher::Reads; 50]),
+        (vec![], 1, vec![Watcher::Consumes; 50]),
+        (vec![Other::Parked; 10], 1, vec![Watcher::Reads; 10]),
+    ]);
+    for (others, transitions, watchers) in fixed {
+        check(&others, transitions, &watchers).unwrap();
+    }
+    let other = prop::sample::select(vec![Other::Waits, Other::Runs, Other::Parked]);
+    let watcher = prop::sample::select(vec![Watcher::Reads, Watcher::Consumes]);
+    let drawn = (
+        prop::collection::vec(other, 0..20),
+        1..12usize,
+        prop::collection::vec(watcher, 0..5),
+    );
+    proptest::test_runner::TestRunner::default()
+        .run(&drawn, |(others, transitions, watchers)| {
+            check(&others, transitions, &watchers)
+        })
+        .unwrap();
+}
+
+/// The rows read by one write into the input of `T0`, and by the result of
+/// its take where it starts.
+fn rows_read_by_one_write(start: Start, transitions: usize) -> usize {
+    let mut exec = effects(transitions, start, &[]);
+    ROWS_READ.set(0);
+    let attempts = write(&mut exec, "In0", "s", 1);
+    assert_eq!(attempts.is_empty(), start == Start::Blocked, "{start:?}");
+    for attempt in attempts {
+        let done = exec.complete(attempt, EffectResult::Done(vec![]), Duration::ZERO);
+        assert_eq!(done.expect("a result").value, Completion::Recorded);
+    }
+    ROWS_READ.get()
+}
+
+/// A known limit, not a goal: a bind cannot tell which places hold a token,
+/// so a look for open takes there reads the running row of every transition.
+#[test]
+fn a_look_for_open_takes_in_a_bind_reads_a_row_of_each_idle_transition() {
+    // The step makes this look twice for a committed guard, once for a blocked
+    // start.
+    let looks = [(Start::Committed, 2), (Start::Blocked, 1)];
+    let check = |(start, times): (Start, usize), transitions: usize| {
+        let measured = rows_read_by_one_write(start, transitions);
+        let limit = rows_read_by_one_write(start, 1) + times * (transitions - 1);
+        prop_assert_eq!(
+            measured,
+            limit,
+            "{:?}, {} transitions: measured {} rows, the known limit is {}. Fewer rows are \
+             better: then lower the number in this test. More rows are a fault of the engine.",
+            start,
+            transitions,
+            measured,
+            limit
+        );
+        Ok(())
+    };
+    for look in looks {
+        check(look, 50).unwrap();
+    }
+    let drawn = (prop::sample::select(looks.to_vec()), 1..12usize);
+    proptest::test_runner::TestRunner::default()
+        .run(&drawn, |(look, transitions)| check(look, transitions))
+        .unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Effect {
+    Write { transition: usize, subject: usize },
+    Done(usize),
+    Unknown(usize),
+}
+
+const EFFECTS: usize = 4;
+
+fn arb_effect() -> impl Strategy<Value = Effect> {
+    prop_oneof![
+        3 => (0..EFFECTS, 0..SUBJECTS.len())
+            .prop_map(|(transition, subject)| Effect::Write { transition, subject }),
+        1 => any::<usize>().prop_map(Effect::Done),
+        1 => any::<usize>().prop_map(Effect::Unknown),
+    ]
+}
+
+/// The takes `spans` finds are those of a look at every transition.
+fn check_spans(calls: &[Effect]) -> Result<(), TestCaseError> {
+    let mut exec = effects(EFFECTS, Start::Plain, &[]);
+    let mut open = Vec::new();
+    for (i, call) in calls.iter().enumerate() {
+        let (k, result) = match *call {
+            Effect::Write {
+                transition,
+                subject,
+            } => {
+                let place = input(transition);
+                open.extend(write(&mut exec, &place, SUBJECTS[subject], i as i32));
+                (None, None)
+            }
+            Effect::Done(k) => (Some(k), Some(EffectResult::Done(vec![]))),
+            Effect::Unknown(k) => (
+                Some(k),
+                Some(EffectResult::Unknown(Cause::definite("unknown"))),
+            ),
+        };
+        if let (Some(k), Some(result)) = (k, result)
+            && !open.is_empty()
+        {
+            let attempt = open.swap_remove(k % open.len());
+            let done = exec.complete(attempt, result, Duration::ZERO);
+            let requests = done.expect("an open attempt completes").requests;
+            open.extend(requests.into_iter().map(|r| r.attempt));
+        }
+        for subject in SUBJECTS.map(Subject::new) {
+            let mut expected = Vec::new();
+            for t in &exec.net.transitions {
+                for token in exec.tokens.row(&Place::running(&t.name), &subject) {
+                    if let Payload::Running { occurrence, .. } = &token.payload {
+                        expected.push((t.name.clone(), occurrence, false));
+                    }
+                }
+            }
+            let mut parked = Vec::new();
+            for key in exec.tokens.subjects(U) {
+                if let Payload::Parked {
+                    transition,
+                    occurrence,
+                    subject: of,
+                    ..
+                } = &exec.tokens.token(U, &key).expect("a listed row").payload
+                    && *of == subject
+                {
+                    parked.push((transition.clone(), occurrence, true));
+                }
+            }
+            parked.sort_by_key(|(_, occurrence, _)| (*occurrence).clone());
+            expected.extend(parked);
+            let spans = exec.marking().spans(&subject).into_iter();
+            prop_assert_eq!(
+                spans
+                    .map(|sp| (sp.transition, sp.occurrence, sp.parked))
+                    .collect::<Vec<_>>(),
+                expected,
+                "open takes of {} after call {} {:?}",
+                subject,
+                i,
+                call
+            );
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn the_open_takes_of_a_subject_are_those_of_every_transition_in_net_order(
+        calls in prop::collection::vec(arb_effect(), 0..30),
+    ) {
+        let every = (0..EFFECTS).flat_map(|transition| {
+            (0..SUBJECTS.len()).map(move |subject| Effect::Write { transition, subject })
+        });
+        let fixed: Vec<Effect> = every
+            .chain([Effect::Unknown(0), Effect::Done(1), Effect::Unknown(2)])
+            .collect();
+        check_spans(&fixed)?;
+        check_spans(&calls)?;
+    }
+}
+
+fn arb_places_named_like_a_running_row() -> impl Strategy<Value = usize> {
+    1..12usize
+}
+
+/// The rows read by a take of `T0` and its result, beside `named` places
+/// `<X>.Running` of the net that have no transition `X` and hold a token of
+/// another subject.
+fn rows_read_beside_named_places(named: usize) -> usize {
+    let place = input(0);
+    let read = place.clone();
+    let mut net = NetDef::new(HOST)
+        .place("Out", Class::Process)
+        .place(&place, Class::Process)
+        .transition(
+            TransitionDef::new(
+                "T0",
+                Trigger::Auto,
+                Arc::new(move |r: &mut Reader<'_, i32>, s: &Subject| {
+                    r.present(&read, s.as_str()).then(Record::new)
+                }),
+                Body::Effectful(Receiver::None),
+            )
+            .consumes(&place)
+            .fact("Out"),
+        );
+    for i in 0..named {
+        net = net.place(&format!("Job{i}.Running"), Class::Process);
+    }
+    let mut exec = Executor::new(net).expect("the net loads");
+    for i in 0..named {
+        write(
+            &mut exec,
+            &format!("Job{i}.Running"),
+            &format!("other{i}"),
+            0,
+        );
+    }
+    ROWS_READ.set(0);
+    let attempts = write(&mut exec, "In0", "s", 1);
+    let done = exec.complete(attempts[0], EffectResult::Done(vec![]), Duration::ZERO);
+    assert_eq!(done.expect("a result").value, Completion::Recorded);
+    ROWS_READ.get()
+}
+
+#[test]
+fn a_plain_take_reads_no_row_of_a_place_only_named_like_a_running_row() {
+    let none = rows_read_beside_named_places(0);
+    let check = |named: usize| {
+        let read = rows_read_beside_named_places(named);
+        prop_assert_eq!(read, none, "{} such places", named);
+        Ok(())
+    };
+    check(50).unwrap();
+    proptest::test_runner::TestRunner::default()
+        .run(&arb_places_named_like_a_running_row(), check)
+        .unwrap();
 }

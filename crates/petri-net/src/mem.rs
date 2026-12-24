@@ -72,6 +72,13 @@ impl<K: Kinds> MemStore<K> {
         }
     }
 
+    /// The places that hold a token or a unit, ascending.
+    pub fn held_places(&self) -> impl Iterator<Item = &K::Place> {
+        let held = |rows: &PlaceRows<K>| !rows.tokens.is_empty() || !rows.counts.is_empty();
+        let places = self.places.iter();
+        places.filter(move |(_, rows)| held(rows)).map(|(p, _)| p)
+    }
+
     fn at(&self, place: &K::Place) -> &PlaceRows<K> {
         self.places
             .get(place)
