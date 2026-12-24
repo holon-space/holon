@@ -176,6 +176,11 @@ pub const SOURCE_TEXT_FIELD: &str = "source_text";
 /// its place in the stored text, which can hold letters of another device.
 pub const BEFORE_TEXT_PARAM: &str = "before_text";
 
+/// The marks of the [`BEFORE_TEXT_PARAM`] text and of the typed text, each as
+/// the JSON of its spans. A CRDT store writes only the marks that differ.
+pub const BEFORE_MARKS_PARAM: &str = "before_marks";
+pub const TYPED_MARKS_PARAM: &str = "typed_marks";
+
 /// Fixed root layout block ID — must match `:ID:` property on the root heading
 /// in index.org. Stored with the `block:` EntityUri scheme prefix.
 pub const ROOT_LAYOUT_BLOCK_ID: &str = "block:root-layout";
