@@ -170,44 +170,31 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
             // reintroduce the retired SQL `content` backstop. It is idempotent
             // — a no-op when the cell already delivered.
             let cell_attached = entity.read(cx).has_cell();
-            // An undo/redo restored the store under a FOCUSED editor, which
-            // every other convergence channel skips. Applied here and cleared
-            // only once the restored text has actually arrived in `content`,
-            // so a render that beats the projection leaves it armed for the
-            // next one.
-            let reseed = reseed_services.authority_reseed_armed(&reseed_row);
-            let reseed_pending = reseed && input.read(cx).value() != content;
-            if converge_on_render(cell_attached, is_focused, just_focused) || reseed_pending {
-                let source = if reseed_pending {
-                    "undo_reseed"
+            // The text of an undo or redo can come back in several pieces, so
+            // the line follows the store until the person changes the text
+            // (`EditorView` ends the permission then). Letters that an input
+            // method still composes are not in the store: no redraw over them.
+            let reseed = reseed_services.authority_reseed_armed(&reseed_row)
+                && input.read(cx).ime_marked_range().is_none();
+            if converge_on_render(cell_attached, is_focused, just_focused) || reseed {
+                let source = if reseed {
+                    crate::views::UNDO_RESEED
                 } else if cell_attached {
                     "focus_reload"
                 } else {
                     "render_backstop"
                 };
+                let before = input.read(cx).value();
                 entity.update(cx, |this, cx| {
                     this.converge_input(source, &content, window, cx);
                 });
-            }
-            // Disclose BOTH halves of an armed re-seed. "Applied" is the end of
-            // the chain the undo gesture started, and "still armed" is the
-            // state a live session could otherwise never distinguish from
-            // "never armed at all" — which is exactly the ambiguity that made
-            // dogfood finding F1 undiagnosable from its logs.
-            if reseed_pending {
-                tracing::info!(
-                    target: "editor.undo_reseed",
-                    row = %reseed_row,
-                    "armed re-seed APPLIED: editor converged to the restored store text"
-                );
-                reseed_services.consume_authority_reseed(&reseed_row);
-            } else if reseed {
-                tracing::info!(
-                    target: "editor.undo_reseed",
-                    row = %reseed_row,
-                    "armed re-seed still PENDING: this render's content already equals the \
-                     editor buffer, so it stays armed for the next one"
-                );
+                if reseed && input.read(cx).value() != before {
+                    tracing::info!(
+                        target: "editor.undo_reseed",
+                        row = %reseed_row,
+                        "armed re-seed APPLIED: editor converged to the restored store text"
+                    );
+                }
             }
             // Snapshot the post-convergence value for the PBT staleness
             // invariants.
