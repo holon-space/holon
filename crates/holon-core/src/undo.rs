@@ -135,10 +135,12 @@ impl Precondition {
     /// before an undo replays the inverse.
     pub fn forward(changes: &[FieldDelta]) -> Self {
         Self {
-            fields: changes
-                .iter()
-                .filter_map(|d| FieldFingerprint::of(d, &d.new_value))
-                .collect(),
+            fields: last_per_field(
+                changes
+                    .iter()
+                    .filter_map(|d| FieldFingerprint::of(d, &d.new_value))
+                    .collect(),
+            ),
         }
     }
 
@@ -146,16 +148,34 @@ impl Precondition {
     /// before a redo replays the forward ops.
     pub fn inverse(changes: &[FieldDelta]) -> Self {
         Self {
-            fields: changes
-                .iter()
-                .filter_map(|d| FieldFingerprint::of(d, &d.old_value))
-                .collect(),
+            fields: first_per_field(
+                changes
+                    .iter()
+                    .filter_map(|d| FieldFingerprint::of(d, &d.old_value))
+                    .collect(),
+            ),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
+}
+
+/// The first fingerprint of each `(entity, field)`: what a step found that
+/// writes a field several times.
+fn first_per_field(mut fields: Vec<FieldFingerprint>) -> Vec<FieldFingerprint> {
+    let mut seen = std::collections::HashSet::new();
+    fields.retain(|fp| seen.insert((fp.entity_id.clone(), fp.field.clone())));
+    fields
+}
+
+/// The last fingerprint of each `(entity, field)`: what such a step left.
+fn last_per_field(mut fields: Vec<FieldFingerprint>) -> Vec<FieldFingerprint> {
+    fields.reverse();
+    let mut fields = first_per_field(fields);
+    fields.reverse();
+    fields
 }
 
 /// Merge per-`(entity, field)` fingerprints across a composite group's buffered
