@@ -5,8 +5,13 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::task::Context;
+use std::task::Wake;
 
 use futures::FutureExt;
+use futures::Stream;
+use futures_signals::signal::SignalExt;
 use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKey;
@@ -170,5 +175,39 @@ fn rows_that_come_and_go_beside_the_feed_leave_no_listener() {
             assert!(follow.as_mut().now_or_never().is_none());
         }
     });
+    assert_eq!(notices.listeners(), 0);
+}
+
+/// A row that goes as soon as its words change.
+struct GoesOnWake(Mutex<Option<Arc<RowNotice>>>);
+
+impl Wake for GoesOnWake {
+    fn wake(self: Arc<Self>) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+/// The holder writes the words and then has the last reference itself. Not
+/// drawn: it is one order of events, which the threads above seldom meet. A
+/// holder that drops it under its own lock never returns.
+#[test]
+fn a_row_that_goes_while_the_holder_writes_its_words_leaves_no_listener() {
+    let bus = Arc::new(ConditionBus::new());
+    let notices = Arc::new(RowNotices::default());
+    let mut follow = pin!(Arc::clone(&notices).follow(Arc::clone(&bus)));
+    let row = notices.listen("0");
+    let mut words = pin!(row.words.signal_cloned().to_stream());
+    let goes = Arc::new(GoesOnWake(Mutex::new(Some(row))));
+    let waker = Arc::clone(&goes).into();
+    let mut cx = Context::from_waker(&waker);
+    assert!(words.as_mut().poll_next(&mut cx).is_ready());
+    assert!(words.as_mut().poll_next(&mut cx).is_pending());
+
+    bus.emit(Condition {
+        subject: "0".to_string(),
+        reason: reason(0),
+    });
+    assert!(follow.as_mut().now_or_never().is_none());
+    assert!(goes.0.lock().unwrap().is_none());
     assert_eq!(notices.listeners(), 0);
 }
