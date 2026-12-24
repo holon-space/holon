@@ -399,7 +399,7 @@ def verdicts_check():
           for words in ("this block's edit is NOT written to disk", "page identity-file pre-flight failed",
                         "until it can be read, the claim it holds cannot be released",
                         "write-back guard: parsing sibling projection of Notes/d.org failed")
-          for beside, code in ((WHOLE_AT_REST, None), ('beside it, at rest: [] ["d has no file"] classes: []', 1))),
+          for beside, code in ((WHOLE_AT_REST, None), ("beside it, at rest: [] [] classes: []", 1))),
     ]:
         with tempfile.TemporaryDirectory() as folder:
             sides = [pathlib.Path(folder, side) for side in ("lane", "base")]
