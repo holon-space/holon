@@ -4502,10 +4502,19 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 // silently mint phantom hierarchy). Only the `destination_path`
                 // is a real `/`-path, validated fail-loud inside
                 // `for_page_under`.
-                let page_id =
-                    holon_api::link_parser::PageId::for_page_under(&destination_path, &page_title)?
+                let title = holon_api::block::title_of(&page_title);
+                let derived_id =
+                    holon_api::link_parser::PageId::for_page_under(&destination_path, title)?
                         .as_str()
                         .to_string();
+                // A page keeps its id when its title or place changes, so the
+                // page at this position can hold another id than the derived.
+                let destination = EntityUri::parse(&destination_parent_id)
+                    .map_err(|e| format!("block_to_page_plan: destination: {e:#}"))?;
+                let page_id = self
+                    .page_at(&destination, title)
+                    .await?
+                    .unwrap_or(derived_id);
 
                 let child_ids = self.read_ordered_children(&origin_id).await?;
 

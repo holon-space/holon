@@ -8,7 +8,10 @@
 //! assembles ONE composite `UndoEntry`. No re-reading, no string re-validation
 //! across the boundary: the plan carries the proof of every id it names.
 
+use holon_api::Block;
 use holon_api::Value;
+use holon_api::inline_mark::InlineMark;
+use holon_api::inline_mark::MarkSpan;
 
 /// One page that must be CREATED to materialize the destination path (a
 /// `"Projects/FooBar"` input where `FooBar` does not yet exist). Ordered
@@ -37,7 +40,8 @@ pub struct BlockToPagePlan {
     /// The origin's `marks` column value (JSON string or `Null`) — carried onto
     /// the new page so the moved content is byte-identical.
     pub origin_marks: Value,
-    /// Deterministic id of the new page = `PageId::for_path(full path)`.
+    /// The page of this title at the destination, or, when there is none, the
+    /// deterministic id `PageId::for_path(full path)`.
     pub page_id: String,
     /// Existing (or to-be-created) page the new page lands under; the vault
     /// root sentinel when the destination path is empty.
@@ -86,6 +90,66 @@ impl PlanSegment {
     }
 }
 
+/// Ends every refusal of [`BlockToPagePlan::page_write`], so a test driver can
+/// tell it from a defect.
+pub const PAGE_STAYS: &str = "The page stays as it is.";
+
+/// The block that holds the page id of a plan now.
+#[derive(Debug, Clone)]
+pub struct StandingPage {
+    pub page: Block,
+    pub children: usize,
+    /// Where the page stands, when that is not the plan's destination.
+    pub moved_to: Option<String>,
+}
+
+/// How the page of a plan comes to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageWrite {
+    Create,
+    /// An empty page stands there: complete it, field by field, so that undo
+    /// keeps it.
+    Fill {
+        content: bool,
+        tag: bool,
+        marks: bool,
+    },
+}
+
+/// Property keys Holon keeps on a page by itself; `_`-prefixed ones too.
+const SYSTEM_PROPERTIES: [&str; 8] = [
+    "id",
+    "ID",
+    "level",
+    "sequence",
+    "document_id",
+    "created_at",
+    "updated_at",
+    holon_api::share_props::SHARED_TREE_ID_PROPERTY,
+];
+
+/// What a person put on `page` besides its title.
+fn content_kinds(page: &Block, children: usize) -> Vec<&'static str> {
+    let has_text = page.content.lines().skip(1).any(|l| !l.trim().is_empty());
+    let has_tags = page.tags.iter().any(|t| t != holon_api::PAGE_TAG);
+    let has_links = holon_api::EdgeField::ALL
+        .into_iter()
+        .any(|field| field != holon_api::EdgeField::Tags && !field.is_empty(page));
+    let has_properties = page
+        .properties
+        .keys()
+        .any(|k| !k.starts_with('_') && !SYSTEM_PROPERTIES.contains(&k.as_str()));
+    [
+        (has_text, "text"),
+        (has_tags, "tags"),
+        (has_properties || has_links, "properties"),
+        (children > 0, "blocks"),
+    ]
+    .into_iter()
+    .filter_map(|(has, kind)| has.then_some(kind))
+    .collect()
+}
+
 pub(crate) fn get_str(
     obj: &std::collections::HashMap<String, Value>,
     key: &str,
@@ -99,6 +163,75 @@ pub(crate) fn get_str(
 }
 
 impl BlockToPagePlan {
+    /// Decide what to write at `page_id`, which `holder` holds now, for a line
+    /// with `line_marks`. A page that has content, that stands elsewhere, or
+    /// that the line links to already, is refused.
+    pub fn page_write(
+        &self,
+        holder: Option<&StandingPage>,
+        line_marks: &[MarkSpan],
+    ) -> anyhow::Result<PageWrite> {
+        let Some(StandingPage {
+            page,
+            children,
+            moved_to,
+        }) = holder
+        else {
+            return Ok(PageWrite::Create);
+        };
+        let untitled = match holon_api::recognize_derived_id(
+            &page.id,
+            Some(&page.content),
+            holon_api::block::title_of(&self.page_title),
+        ) {
+            holon_api::Recognition::Collision(collision) => {
+                return Err(anyhow::Error::new(collision));
+            }
+            holon_api::Recognition::UnnamedPlaceholder => true,
+            holon_api::Recognition::AlreadySatisfied => false,
+            holon_api::Recognition::Free => unreachable!("a held id is not free"),
+        };
+        let requested = holon_api::block::title_of(&self.page_title);
+        let title = match untitled {
+            true => requested,
+            false => holon_api::block::title_of(&page.content),
+        };
+        if let Some(parent) = moved_to {
+            anyhow::bail!(
+                "Turn into page: the page \"{title}\" of this place was moved to {parent}. \
+                 {PAGE_STAYS}"
+            );
+        }
+        let kinds = content_kinds(page, *children);
+        if !kinds.is_empty() {
+            anyhow::bail!(
+                "Turn into page: the page \"{title}\" exists already and has content ({}). \
+                 {PAGE_STAYS}",
+                kinds.join(", ")
+            );
+        }
+        let linked = line_marks.iter().any(|span| match &span.mark {
+            InlineMark::Link { target, .. } => target.entity_uri().as_ref() == Some(&page.id),
+            _ => false,
+        });
+        if linked {
+            anyhow::bail!(
+                "Turn into page: the page \"{title}\" exists already, and this line links to it. \
+                 {PAGE_STAYS}"
+            );
+        }
+        // The line's own text goes along; a bare title keeps the page's
+        // spelling.
+        let content = untitled || self.page_title != requested;
+        Ok(PageWrite::Fill {
+            content,
+            tag: !page.is_page(),
+            // Mark offsets hold only over the same characters.
+            marks: (content || page.content == self.page_title)
+                && page.marks.as_ref().is_none_or(Vec::is_empty),
+        })
+    }
+
     pub fn to_value(&self) -> Value {
         let mut obj = std::collections::HashMap::new();
         obj.insert(
