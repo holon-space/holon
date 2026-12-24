@@ -4,14 +4,16 @@
 //! The input space is small and listed, so nothing is drawn at random: each
 //! failure of a background task (a panic in a task of a share, a watcher that
 //! never ends) with and without the other, a failed checkpoint, a failed close
-//! of the database, all of these at once, and a kill. The release of the vault
+//! of the database, typed text that neither the store nor a file takes, all of
+//! these at once, and a kill. The release of the vault
 //! lock can fail too; no test makes it fail.
 //! Each has its own test because the quit waits its whole write-back budget for
 //! the edit that no projection pass reads.
 //!
 //! @pbt kind harness
 //! @pbt covers quit-after-a-failed-task — an edit that only the quit's
-//! checkpoint saves is there after a restart, and the vault is free
+//! checkpoint saves is there after a restart, the vault is free, and typed
+//! text that the store refuses is in its file or in the error
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -41,6 +43,10 @@ use holon_loro::loro_share_backend::LoroShareBackend;
 use holon_loro::share_credentials::ShareCredentials;
 use holon_orgmode::OrgSyncIdleSignal;
 
+use crate::close_keeps_typed_text::UNSAVED_FILE;
+use crate::close_keeps_typed_text::type_text;
+use crate::close_keeps_typed_text::unsaved_texts;
+
 const VAULT_ORG: &str = "\
 * Quit page
 :PROPERTIES:
@@ -51,11 +57,12 @@ const PAGE: &str = "block:quit-page";
 const SHARED: &str = "block:shared-by-quit";
 const EDIT: &str = "block:unread-edit";
 const STUCK: &str = "watcher-that-never-ends";
+const REFUSED: &str = "typed into a block that is not there";
 
 struct Booted {
     engine: Arc<holon::api::BackendEngine>,
     injector: fluxdi::Injector,
-    _session: Arc<holon_frontend::FrontendSession>,
+    session: Arc<holon_frontend::FrontendSession>,
 }
 
 async fn boot(vault: &Path, state: &Path) -> anyhow::Result<Booted> {
@@ -88,7 +95,7 @@ async fn boot(vault: &Path, state: &Path) -> anyhow::Result<Booted> {
     Ok(Booted {
         engine,
         injector,
-        _session: session,
+        session,
     })
 }
 
@@ -311,6 +318,8 @@ struct Failing {
     watcher: bool,
     checkpoint: bool,
     close: bool,
+    /// The place of the file for typed text is taken.
+    typed_text_file: bool,
 }
 
 #[derive(PartialEq)]
@@ -321,7 +330,9 @@ enum End {
 }
 
 /// Every step after a failed one still runs, and the error names exactly the
-/// failed steps. A kill does the same without the checkpoint.
+/// failed steps. A kill does the same without the checkpoint. Typed text that
+/// the store refuses is in its file after the quit, or in the error when the
+/// file cannot be written.
 async fn later_steps_run(failing: Failing, end: End) {
     let vault = tempfile::tempdir().expect("create the vault dir");
     std::fs::write(vault.path().join("page.org"), VAULT_ORG).expect("write the vault page");
@@ -353,6 +364,12 @@ async fn later_steps_run(failing: Failing, end: End) {
             .await
             .expect("close the database before the quit");
     }
+    let unsaved = state.path().join(UNSAVED_FILE);
+    if failing.typed_text_file {
+        std::fs::create_dir(&unsaved).expect("take the place of the file");
+    }
+    let _refused =
+        (end == End::Quit).then(|| type_text(&first.session, "block:never-made", "", REFUSED));
     let ending = async {
         match end {
             End::Quit => holon_app::shutdown_session(&first.injector).await,
@@ -375,6 +392,21 @@ async fn later_steps_run(failing: Failing, end: End) {
         std::fs::remove_file(&dir).expect("free the document folder");
         std::fs::rename(&aside, &dir).expect("move the document folder back");
     }
+    if failing.typed_text_file {
+        std::fs::remove_dir(&unsaved).expect("nothing is in the place of the file");
+    }
+    let texts: Vec<String> = unsaved_texts(&unsaved)
+        .into_iter()
+        .map(|text| text.value)
+        .collect();
+    let in_file: &[&str] = if end == End::Quit && !failing.typed_text_file {
+        &[REFUSED]
+    } else {
+        &[]
+    };
+    if texts != in_file {
+        violations.push(format!("the file has the typed texts {texts:?}"));
+    }
     let kept = saved(&first.injector).await;
     if kept != (end == End::Quit && !failing.checkpoint) {
         violations.push(format!("the edit is saved: {kept}"));
@@ -390,6 +422,7 @@ async fn later_steps_run(failing: Failing, end: End) {
         (STUCK, failing.watcher),
         ("checkpointing the Loro store failed", failing.checkpoint),
         ("Turso actor shutdown failed", failing.close),
+        (REFUSED, failing.typed_text_file),
     ] {
         if error.contains(name) != wanted {
             violations.push(format!("the error names {name:?}: {}", !wanted));
@@ -417,11 +450,21 @@ async fn a_failed_database_close_stops_no_later_step_of_the_quit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn typed_text_that_no_file_takes_stops_no_later_step_of_the_quit() {
+    let failing = Failing {
+        typed_text_file: true,
+        ..Default::default()
+    };
+    later_steps_run(failing, End::Quit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_quit_names_every_failure_when_all_steps_fail() {
     let failing = Failing {
         watcher: true,
         checkpoint: true,
         close: true,
+        typed_text_file: true,
     };
     later_steps_run(failing, End::Quit).await;
 }

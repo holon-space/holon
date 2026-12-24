@@ -47,7 +47,7 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
 
-const UNSAVED_FILE: &str = "holon.unsaved-text.jsonl";
+pub const UNSAVED_FILE: &str = "holon.unsaved-text.jsonl";
 /// The person feels the quit; the store of this test has nothing to save.
 const QUIT_WITHIN: Duration = Duration::from_secs(6);
 const BLOCKS: [&str; 2] = ["block:a", "block:b"];
@@ -258,7 +258,7 @@ fn session_over(dir: &Path, store: Store) -> (fluxdi::Injector, Arc<FrontendSess
     (injector, session)
 }
 
-fn type_text(
+pub fn type_text(
     session: &FrontendSession,
     block: &str,
     before: &str,
@@ -277,7 +277,7 @@ fn type_text(
     )
 }
 
-fn unsaved_texts(file: &Path) -> Vec<UnsavedText> {
+pub fn unsaved_texts(file: &Path) -> Vec<UnsavedText> {
     if !file.exists() {
         return Vec::new();
     }
