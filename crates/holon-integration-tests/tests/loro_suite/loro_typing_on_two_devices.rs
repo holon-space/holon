@@ -548,9 +548,8 @@ fn source(block: &SnapshotBlock) -> String {
     )
 }
 
-async fn play(kind: Kind, content: &str, steps: &[Step]) -> Result<(), String> {
+async fn play(devices: &mut [Device; 2], steps: &[Step]) -> Result<(), String> {
     use Step::*;
-    let mut devices = two_devices(kind, content).await;
     for (n, step) in steps.iter().enumerate() {
         let mine = &mut devices[0];
         match step {
@@ -580,7 +579,7 @@ async fn play(kind: Kind, content: &str, steps: &[Step]) -> Result<(), String> {
                 )
                 .await;
             }
-            Sync => sync(&devices),
+            Sync => sync(devices),
             Shows => mine.show_stored(),
             Undo(expected) | Redo(expected) => {
                 let outcome = match step {
@@ -1116,7 +1115,10 @@ fn undo_scenes_beside_another_writer() {
     let mut failed = Vec::new();
     for (name, kinds, content, steps) in scenes() {
         for &kind in kinds {
-            let result = block_on(play(kind, content, &steps));
+            let result = block_on(async {
+                let mut devices = two_devices(kind, content).await;
+                play(&mut devices, &steps).await
+            });
             let verdict = if result.is_ok() { "green" } else { "red" };
             println!("[scene] {verdict} {kind:?}: {name}");
             if let Err(e) = result {
@@ -1125,6 +1127,124 @@ fn undo_scenes_beside_another_writer() {
         }
     }
     assert!(failed.is_empty(), "scenes:\n{}", failed.join("\n"));
+}
+
+/// The person types `key` in front of the text or behind it.
+struct LastKey {
+    key: &'static str,
+    in_front: bool,
+}
+
+/// A text, what both devices do, the key after the undo, and the right text.
+type EqualScene = (&'static str, Vec<Step>, Option<LastKey>, &'static str);
+
+/// The person's letter has an equal one beside it that they did not type, and
+/// the other device erases one of the two.
+fn equal_letter_scenes() -> Vec<EqualScene> {
+    use Step::*;
+    let front = |key| {
+        Some(LastKey {
+            key,
+            in_front: true,
+        })
+    };
+    let end = |key| {
+        Some(LastKey {
+            key,
+            in_front: false,
+        })
+    };
+    vec![
+        (
+            "abb",
+            vec![Types("abbb"), Sync, PeerTypes("abb"), PeerTypes("bb"), Sync],
+            front("a"),
+            "abb",
+        ),
+        (
+            "helo",
+            vec![
+                Types("heolo"),
+                Sync,
+                PeerTypes("helo"),
+                Sync,
+                PeerTypes("heo"),
+                Sync,
+            ],
+            front("j"),
+            "jheo",
+        ),
+        (
+            "a",
+            vec![Types("aa"), Sync, PeerTypes("a"), PeerTypes("ba"), Sync],
+            end("b"),
+            "bab",
+        ),
+        (
+            "a",
+            vec![Types("aa"), Sync, PeerTypes("a"), PeerTypes("aa"), Sync],
+            end("b"),
+            "aab",
+        ),
+        (
+            "abb",
+            vec![
+                Types("aabb"),
+                PeerTypes("aabb"),
+                Sync,
+                PeerTypes("aabb"),
+                Shows,
+                Types("aaabbb"),
+                Sync,
+            ],
+            None,
+            "aabb",
+        ),
+    ]
+}
+
+/// Example-based and known red: an undo step finds its letters by their text,
+/// so it can take an equal letter that the person did not type. The drawn tests
+/// type each letter one time and cannot show it.
+#[test]
+fn undo_leaves_equal_letters_that_the_person_did_not_type() {
+    let mut wrong = Vec::new();
+    let mut played = 0;
+    for kind in [Kind::Task, Kind::Plain] {
+        for (content, steps, last, right) in equal_letter_scenes() {
+            let held = block_on(async {
+                let mut devices = two_devices(kind, content).await;
+                play(&mut devices, &steps)
+                    .await
+                    .expect("no step expects an outcome");
+                let mine = &mut devices[0];
+                mine.engine.undo().await.expect("undo");
+                mine.show_stored();
+                if let Some(LastKey { key, in_front }) = &last {
+                    let body = mine.body();
+                    let typed = if *in_front {
+                        format!("{key}{body}")
+                    } else {
+                        format!("{body}{key}")
+                    };
+                    mine.types(&typed).await;
+                }
+                held(mine)
+            });
+            played += 1;
+            if held != right {
+                wrong.push(format!(
+                    "{kind:?} {content:?} {steps:?}: {held:?}, not {right:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "equal letters, wrong after an undo in {} of {played} scenes:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// One drawn step; a place counts letters of the text the writer sees, and

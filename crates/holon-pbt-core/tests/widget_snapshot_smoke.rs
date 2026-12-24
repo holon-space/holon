@@ -121,6 +121,9 @@ impl RefTaskState for ToyRef {
     fn task_state_of(&self, id: &EntityUri) -> Option<String> {
         self.task_states.get(id).cloned()
     }
+    fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool {
+        self.task_state_of(id).as_deref() == stored
+    }
 }
 
 struct ToySut {

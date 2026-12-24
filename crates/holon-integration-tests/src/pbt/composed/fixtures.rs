@@ -383,6 +383,10 @@ impl holon_pbt_core::capabilities::RefTaskState for FixtureRefTaskState {
     fn task_state_of(&self, id: &EntityUri) -> Option<String> {
         self.task_state.get(id).cloned()
     }
+
+    fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool {
+        self.task_state_of(id).as_deref() == stored
+    }
 }
 
 impl CapProvider for FixtureRefTaskState {

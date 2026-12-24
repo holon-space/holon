@@ -121,6 +121,78 @@ mod tests {
             "a SQL↔Loro task_state divergence must be caught; failures={failures:?}",
         );
     }
+
+    /// "TODOLIST" typed into a plain block, split into two typing steps at each
+    /// place. The stores may hold an empty state or none, but the same one, and
+    /// none only when no step ended on the keyword: there the block was a task
+    /// that the user saw. Every split is tried, so nothing is drawn.
+    #[test]
+    fn a_missing_state_is_accepted_only_where_no_step_ended_on_a_keyword() {
+        use std::marker::PhantomData;
+
+        use holon_pbt_core::TransitionRef;
+        use holon_pbt_core::capabilities::RefBlockTreeMut;
+        use holon_pbt_core::capabilities::RefFocusMut;
+        use holon_pbt_core::composition::Config;
+        use holon_pbt_core::invariant::Invariant;
+        use holon_pbt_core::invariant::InvariantResult;
+
+        use crate::pbt::composed::seed_primitives::fixed_ids;
+        use crate::pbt::composed::wide_e2e::wide_e2e_ref;
+        use crate::pbt::invariants::bodies::task_state_storage_coherence::InvTaskStateStorageCoherence;
+        use crate::pbt::transitions::E2ETransition;
+        use crate::pbt::transitions::TypeChars;
+
+        const WORD: &str = "TODOLIST";
+        let c1 = fixed_ids().c1;
+        let plain = wide_e2e_ref();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+
+        for split in 0..=WORD.len() {
+            let mut model = plain.clone();
+            model.set_block_content(&c1, "");
+            model.open_active_editor(c1.clone(), String::new(), 0);
+            for text in [&WORD[..split], &WORD[split..]] {
+                E2ETransition::TypeChars(TypeChars {
+                    text: text.to_string(),
+                })
+                .apply_to_ref(&mut model);
+            }
+
+            let accepts = |sql: Option<&str>, loro: Option<&str>| {
+                let states = |state: Option<&str>| {
+                    state
+                        .map(|s| (c1.clone(), s.to_string()))
+                        .into_iter()
+                        .collect()
+                };
+                let sut = Config::new()
+                    .with(FixtureSqlProjection {
+                        content: [(c1.clone(), WORD.to_string())].into(),
+                        task_state: states(sql),
+                    })
+                    .with(FixtureLoroTaskState {
+                        task_state: states(loro),
+                    })
+                    .build();
+                let verdict =
+                    rt.block_on(InvTaskStateStorageCoherence(PhantomData).check(&model, &sut));
+                matches!(verdict, InvariantResult::Ok)
+            };
+            let was_a_task = split == "TODO".len();
+            assert_eq!(
+                accepts(None, None),
+                !was_a_task,
+                "no state, split at {split}"
+            );
+            assert!(accepts(Some(""), Some("")), "empty state, split at {split}");
+            assert!(!accepts(None, Some("")), "stores differ, split at {split}");
+            assert!(
+                !accepts(Some("TODO"), Some("TODO")),
+                "still a task, split at {split}"
+            );
+        }
+    }
 }
 
 /// Real-SUT non-vacuity teeth (relocated from the deleted

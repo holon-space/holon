@@ -45,7 +45,7 @@ where
         for id in &sut.all_block_ids().await {
             let sut_state = sut.block_task_state(id).await;
             let ref_state = ref_.task_state_of(id);
-            if sut_state != ref_state {
+            if !ref_.accepts_task_state(id, sut_state.as_deref()) {
                 mismatches.push(format!(
                     "  {id}: expected task_state={ref_state:?} (reference), actual \
                      task_state={sut_state:?} (SUT)"

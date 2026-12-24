@@ -211,6 +211,7 @@ macro_rules! declare_e2e_transitions {
                         $crate::pbt::reference_state::ReferenceState,
                     >>::apply_to_ref(v, state), )*
                 }
+                state.domain.block_state.settle_typed_through_keyword();
                 $crate::pbt::shape_state::after_step(snapshot, state);
                 state.follow_copies(copies_before);
                 state.record_removed_blocks(before);

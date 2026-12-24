@@ -178,7 +178,7 @@ pub(super) async fn descends(
 /// As [`descends`], but a consolidated pass parented to a newer interaction
 /// also counts when it links back to `root`: a pass that serves several
 /// interactions has one of them as parent and links the others.
-async fn served(
+pub(super) async fn served(
     collector: &SpanCollector,
     root: &SpanData,
     label: &str,
@@ -398,6 +398,17 @@ async fn typed_content(env: &TestEnvironment, block: &str, texts: &[&str]) -> St
         .expect("start_app must resolve a ReactiveEngine")
         .clone();
     let mut vm = editor(block);
+    let stored = env
+        .session_arc()
+        .block_query()
+        .snapshot()
+        .await
+        .expect("block snapshot")
+        .iter_blocks()
+        .find(|b| b.id.as_str() == block)
+        .map(|b| b.content.to_string())
+        .expect("the block to type in exists");
+    vm.set_buffer_from_authority(&stored, 0);
     for text in texts {
         type_text(&engine, &mut vm, text);
     }

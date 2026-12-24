@@ -71,11 +71,11 @@ where
             let sql_state = sut.block_task_state(id).await;
             let loro_state = loro_states.get(id.as_str()).cloned().flatten();
             // Anchor on the reference (correspondence): both SUT stores must
-            // match the ref's task_state. Coherence between the two stores is
-            // then implied — the SUT↔SUT comparison was a shadow of this.
+            // match the ref's task_state. They must also match each other: for
+            // some blocks the ref accepts two values.
             let ref_state = ref_.task_state_of(id);
 
-            if sql_state != ref_state || loro_state != ref_state {
+            if sql_state != loro_state || !ref_.accepts_task_state(id, sql_state.as_deref()) {
                 mismatches.push(format!(
                     "  {id}: ref={:?} sql={:?} loro={:?}",
                     ref_state, sql_state, loro_state
