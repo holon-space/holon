@@ -510,6 +510,12 @@ pub enum ConditionKind {
     /// All-clear: never automatic — the refused edits stay on the peer until
     /// it pairs again.
     PeerUpdateRefused { peer: String, error: String },
+    /// Edits a peer sent cannot be seen yet: they build on history that did
+    /// not arrive. `over_limit` says that they are too large to keep, so the
+    /// peer has to send them again. `peer` is the peer's node key.
+    ///
+    /// All-clear: a sync round after which no edit of the container waits.
+    PeerEditsWaiting { peer: String, over_limit: bool },
     /// A peer spoke a sync protocol this device does not speak, so the sync
     /// was refused before any data was exchanged. `peer` is its node key.
     ///
@@ -983,6 +989,7 @@ impl ConditionKind {
     pub const LOCAL_EDIT_NOT_APPLIED: &'static str = "local-edit-not-applied";
     pub const BEARER_TICKET_ENROLLMENT: &'static str = "bearer-ticket-enrollment";
     pub const PEER_UPDATE_REFUSED: &'static str = "peer-update-refused";
+    pub const PEER_EDITS_WAITING: &'static str = "peer-edits-waiting";
     pub const SYNC_PROTOCOL_MISMATCH: &'static str = "sync-protocol-mismatch";
     pub const OWNER_RECOVERY_CODE_NOT_SHOWN: &'static str = "owner-recovery-code-not-shown";
     pub const SHARE_WAITING_ON_KEYCHAIN: &'static str = "share-waiting-on-keychain";
@@ -1094,6 +1101,7 @@ impl ConditionKind {
             Self::LocalEditNotApplied { .. } => Self::LOCAL_EDIT_NOT_APPLIED,
             Self::BearerTicketEnrollment { .. } => Self::BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => Self::PEER_UPDATE_REFUSED,
+            Self::PeerEditsWaiting { .. } => Self::PEER_EDITS_WAITING,
             Self::SyncProtocolMismatch { .. } => Self::SYNC_PROTOCOL_MISMATCH,
             Self::OwnerRecoveryCodeNotShown => Self::OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => Self::SHARE_WAITING_ON_KEYCHAIN,

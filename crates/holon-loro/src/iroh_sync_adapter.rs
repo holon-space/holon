@@ -132,6 +132,9 @@ mod adapter {
         true
     }
 
+    /// End the notice that edits of `subject` wait, once none does.
+    pub fn clear_waiting_notice(_bus: &ConditionBus, _subject: &str, _doc: &Arc<LoroDoc>) {}
+
     /// Upper bound on any single acceptor-side network await. The initiator is
     /// already bounded by `CONNECT_TIMEOUT` at its call sites; this stops a
     /// stalled/malicious peer from pinning an accept task forever (slowloris).
@@ -1248,6 +1251,8 @@ pub use adapter::SharedTreeSyncManager;
 pub use adapter::SyncBackend;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::SyncProtocolMismatch;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use adapter::clear_waiting_notice;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use adapter::connection_remote_addr;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

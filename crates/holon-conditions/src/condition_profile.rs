@@ -146,6 +146,7 @@ pub enum ClearingEvent {
     RewriteFromStore,
     GoHome,
     MountFileSwap,
+    PeerHistory,
 }
 
 /// The named moment that clears a condition.
@@ -774,6 +775,15 @@ const PEER_UPDATE_REFUSED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const PEER_EDITS_WAITING: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "A peer's edits wait for missing history",
+    icons::WARN,
+    ConditionPlacement::Toast,
+    AllClear::NextSuccessOf(ClearingEvent::PeerHistory),
+    &[],
+);
+
 const SYNC_PROTOCOL_MISMATCH: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "A peer runs another sync protocol",
@@ -1268,6 +1278,7 @@ impl ConditionKind {
             Self::PairingReimportDeferred { .. } => PAIRING_REIMPORT_DEFERRED,
             Self::BearerTicketEnrollment { .. } => BEARER_TICKET_ENROLLMENT,
             Self::PeerUpdateRefused { .. } => PEER_UPDATE_REFUSED,
+            Self::PeerEditsWaiting { .. } => PEER_EDITS_WAITING,
             Self::SyncProtocolMismatch { .. } => SYNC_PROTOCOL_MISMATCH,
             Self::OwnerRecoveryCodeNotShown => OWNER_RECOVERY_CODE_NOT_SHOWN,
             Self::ShareWaitingOnKeychain => SHARE_WAITING_ON_KEYCHAIN,

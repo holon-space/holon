@@ -108,6 +108,20 @@ pub struct SyncReport {
     /// to attach. A typed, reported skip — the relay is untrusted, so state
     /// must never leave this device under an unproven claim.
     pub unauthorized: Vec<ContainerLogId>,
+    /// Containers holding edits that cannot be seen yet because they build on
+    /// history that did not arrive. Listed in every round while they wait.
+    pub waiting: Vec<WaitingEdits>,
+}
+
+/// Edits of one container that wait for missing history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingEdits {
+    pub container: ContainerLogId,
+    /// Who sent the first envelope that waits.
+    pub sender: StablePeerId,
+    /// The edits are too large to keep in memory, so they are read again from
+    /// the log once other history arrived.
+    pub over_limit: bool,
 }
 
 impl SyncReport {
@@ -119,6 +133,7 @@ impl SyncReport {
         self.refusals.extend(other.refusals);
         self.unmounted.extend(other.unmounted);
         self.unauthorized.extend(other.unauthorized);
+        self.waiting.extend(other.waiting);
     }
 }
 
