@@ -15,10 +15,12 @@
 
 use async_trait::async_trait;
 use holon_api::BEFORE_TEXT_PARAM;
+use holon_api::ContentType;
 use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::Operation;
 use holon_api::Value;
+use holon_api::content_canonical::canonicalize_stored_content;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -60,9 +62,12 @@ pub async fn verify_precondition(
 ) -> anyhow::Result<Option<String>> {
     for fp in &precondition.fields {
         let current = reader.field_value(&fp.entity_id, &fp.field).await?;
-        let matches = match &current {
-            Some(v) => v == &fp.expected,
-            None => matches!(fp.expected, Value::Null),
+        let matches = match (&current, &fp.expected) {
+            (Some(Value::String(found)), Value::String(expected)) if found != expected => {
+                fp.is_block_text() && same_stored_text(reader, fp, found, expected).await?
+            }
+            (Some(found), expected) => found == expected,
+            (None, expected) => matches!(expected, Value::Null),
         };
         if !matches {
             return Ok(Some(format!(
@@ -72,6 +77,26 @@ pub async fn verify_precondition(
         }
     }
     Ok(None)
+}
+
+/// Whether the store keeps `found` and `expected` as the same block text. The
+/// fingerprint holds the text as typed; the projection holds its stored form,
+/// which depends on the kind of the block.
+async fn same_stored_text(
+    reader: &dyn UndoStateReader,
+    fp: &FieldFingerprint,
+    found: &str,
+    expected: &str,
+) -> anyhow::Result<bool> {
+    // No row any more: the block went away since its text was read.
+    let Some(kind) = reader.field_value(&fp.entity_id, "content_type").await? else {
+        return Ok(false);
+    };
+    let is_source = ContentType::try_from(kind)
+        .map_err(|e| anyhow::anyhow!("content_type of {}: {e}", fp.entity_id))?
+        == ContentType::Source;
+    Ok(canonicalize_stored_content(found, is_source)
+        == canonicalize_stored_content(expected, is_source))
 }
 
 /// The expected current value of one (entity, field) — one component of a
@@ -108,6 +133,10 @@ impl FieldFingerprint {
             field,
             expected,
         })
+    }
+
+    fn is_block_text(&self) -> bool {
+        self.entity_id.is_block() && self.field == "content"
     }
 }
 
@@ -1374,5 +1403,72 @@ mod tests_original {
         // No open group after restore: the next push is its own normal entry.
         restored.push(create_entry("block:b"));
         assert_eq!(restored.undo_len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod stored_text_comparison {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Answers with one text for the fingerprinted field and with the kind.
+    struct OneRow {
+        text: String,
+        kind: &'static str,
+    }
+
+    #[async_trait]
+    impl UndoStateReader for OneRow {
+        async fn field_value(&self, _: &EntityUri, field: &str) -> anyhow::Result<Option<Value>> {
+            Ok(Some(Value::String(match field {
+                "content_type" => self.kind.to_string(),
+                _ => self.text.clone(),
+            })))
+        }
+    }
+
+    fn is_stale(id: &str, field: &str, kind: &'static str, found: &str, expected: &str) -> bool {
+        let precondition = Precondition {
+            fields: vec![FieldFingerprint {
+                entity_id: EntityUri::parse(id).unwrap(),
+                field: field.to_string(),
+                expected: Value::String(expected.to_string()),
+            }],
+        };
+        let reader = OneRow {
+            text: found.to_string(),
+            kind,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(verify_precondition(&reader, &precondition))
+            .unwrap()
+            .is_some()
+    }
+
+    proptest! {
+        /// Spaces around a word are a change of every field but block text,
+        /// and there only where the store keeps them.
+        #[test]
+        fn only_block_text_ignores_the_spaces_that_the_store_removes(
+            word in "[a-z]{1,4}",
+            before in " {0,2}",
+            after in " {0,2}",
+        ) {
+            let typed = format!("{before}{word}{after}");
+            let differs = typed != word;
+            for (id, field) in [("block:a", "name"), ("block:a", "parent_id"), ("person:a", "content")] {
+                prop_assert_eq!(is_stale(id, field, "text", &word, &typed), differs, "{} {}", id, field);
+            }
+            prop_assert!(!is_stale("block:a", "content", "text", &word, &typed));
+            prop_assert_eq!(
+                is_stale("block:a", "content", "source", &word, &typed),
+                !before.is_empty()
+            );
+            let other = format!("{typed}z");
+            prop_assert!(is_stale("block:a", "content", "text", &word, &other));
+        }
     }
 }
