@@ -12,7 +12,9 @@ the oracle:
 - every other class (data without the registry, any non-data path): the lines equal the selection with the rule
   switched off (P2) and, with SELECT_TESTS_BASE, the selection of that revision; for data without the registry,
   adding a data path keeps both equalities (P3);
-- the lines do not depend on the order of the changed paths;
+- the result (lines or error, and stderr) is the same for the drawn order of the changed paths, its reverse and a third order;
+- the error names each changed file without a rule, sorted by path, one per line: it is the errors of the paths
+  selected alone, joined;
 - the integrate gate keeps the tour and the hand-authored cases for registry data;
 - a `PATH_RECIPES` row's line is printed when a changed path starts with its prefix and, for a recipe no
   `OWNER_RECIPES` row names, only then (P4); a row for ARM_PREFIX names a justfile recipe. Mixed change sets also
@@ -20,9 +22,11 @@ the oracle:
 Fixed cases run first. Each failing case is printed as its explicit path list.
 """
 import contextlib
+import functools
 import importlib.util
 import inspect
 import io
+import itertools
 import os
 import random
 import subprocess
@@ -61,6 +65,7 @@ ARM_PREFIX = "frontends/blit/linuxfb/"
 INERT, FULL, UNDER_ARM, ARM_SIBLING = ("registry + one inert non-data path", "mixed",
                                        "a path under ARM_PREFIX beside others", "a path that only shares ARM_PREFIX's text")
 MIXED_SHAPES = (INERT, FULL, UNDER_ARM, ARM_SIBLING)
+NO_RULE = "two or three files without a rule"
 REGISTRY_ONLY, REGISTRY_AND_DATA, DATA_NO_REGISTRY, MIXED = ("registry only", "registry + other data",
                                                             "data without registry", "mixed")
 CLASSES = (REGISTRY_ONLY, REGISTRY_AND_DATA, DATA_NO_REGISTRY, MIXED)
@@ -78,6 +83,8 @@ EXAMPLES = [
     (MIXED, [f"{ARM_PREFIX}src/simd_arm.rs", "docs/Testing/Testing.md"]),
     (MIXED, [f"{ARM_PREFIX}kindle/cargo-armv7.sh"]),
     (MIXED, ["frontends/blit/linuxfb-sibling/src/lib.rs", "frontends/blit/src/lib.rs"]),
+    (MIXED, ["scripts/fixtures/test-input-key/crates/e/Cargo.toml",
+             "scripts/fixtures/test-input-key/crates/c/tests/runtime_env.rs"]),
 ]
 
 
@@ -116,6 +123,8 @@ def pools(meta):
         # Directory prefixes with a sibling name: the same text before the slash.
         "prefix siblings": [f"{prefix[:-1]}-sibling/src/lib.rs" for prefix in PATH_ROWS if prefix.endswith("/")],
     }
+    outside = {PurePosixPath(p).parent for p in files if p.endswith("/Cargo.toml")} - set(dirs.values())
+    found["outside crates"] = [p for p in files if not outside.isdisjoint(PurePosixPath(p).parents)]
     empty = [k for k, v in found.items() if not v]
     assert not empty, f"pools {empty} are empty"
     return found
@@ -144,12 +153,16 @@ def draw_case(rng, pools_, cls, shape):
         changed = [REGISTRY, rng.choice(pools_[rng.choice(["docs", "scripts", "near miss"])])]
     elif shape == UNDER_ARM:
         changed = [rng.choice(pools_["arm"])] + others(rng, pools_, lambda p: True)
+    elif shape == NO_RULE:
+        shuffled = rng.sample(pools_["outside crates"], len(pools_["outside crates"]))
+        no_rule = itertools.islice((p for p in shuffled if isinstance(alone(p), str)), rng.randint(2, 3))
+        changed = [*no_rule, *draw(rng, pools_["docs"]), *draw(rng, pools_["crate src"])]
     elif shape == ARM_SIBLING:
         sibling = [p for p in pools_["prefix siblings"] if p.startswith(ARM_PREFIX[:-1])]
         changed = sibling + others(rng, pools_, lambda p: not p.startswith(ARM_PREFIX))
     else:
         changed = ([REGISTRY] if rng.random() < 0.5 else []) + draw(rng, pools_["data"])
-        for k in (k for k in pools_ if k != "data"):
+        for k in (k for k in pools_ if k not in ("data", "outside crates")):
             # A root build file selects every crate; drawn as often as the others it would mask the narrower lines.
             changed += draw(rng, pools_[k]) if k != "root" or rng.random() < 0.15 else []
         if all(is_data(p) for p in changed):
@@ -168,6 +181,26 @@ def run(sut, changed, **rule):
         except ValueError as e:
             lines = f"ValueError: {e}"
     return lines, err.getvalue()
+
+
+@functools.cache
+def alone(path):
+    return run(st, [path])[0]
+
+
+def order_problems(rng, changed, result):
+    orders = (changed[::-1], rng.sample(changed, len(changed)))
+    return [f"the result changes with the order of the changed paths: {result} / in the order {order}: {other}"
+            for order in orders if (other := run(st, order)) != result]
+
+
+def error_problems(changed, lines):
+    if any(st.is_all_trigger(PurePosixPath(p)) for p in changed):
+        want = []
+    else:
+        want = [e.removeprefix("ValueError: ") for e in map(alone, sorted(set(changed))) if isinstance(e, str)]
+    got = lines.removeprefix("ValueError: ").split("\n") if isinstance(lines, str) else []
+    return [] if got == want else [f"the error lines are {got}, expected {want}"]
 
 
 def expected_registry_lines():
@@ -217,8 +250,7 @@ def problems(rng, cls, changed, pools_):
     assert classify(changed) == cls, (cls, changed)
     found = []
     lines, err = run(st, changed)
-    if lines != run(st, list(reversed(changed)))[0]:
-        found.append("the lines change with the order of the changed paths")
+    found += order_problems(rng, changed, (lines, err)) + error_problems(changed, lines)
     if isinstance(lines, list):
         found += path_row_problems(changed, lines)
     if cls in (REGISTRY_ONLY, REGISTRY_AND_DATA):
@@ -268,10 +300,12 @@ def main():
     seed = int(os.environ.get("SEED", random.randrange(2**32)))
     rng = random.Random(seed)
     pools_ = pools(META)
-    # Classes cycle so each holds a quarter of the draws; only the paths are random.
+    # Classes cycle so each holds a quarter of these draws; only the paths are random.
     # Mixed sets cycle through their sub-shapes the same way.
+    cases = int(os.environ.get("CASES", "40"))
     drawn = [draw_case(rng, pools_, CLASSES[i % len(CLASSES)], MIXED_SHAPES[i // len(CLASSES) % len(MIXED_SHAPES)])
-             for i in range(int(os.environ.get("CASES", "40")))]
+             for i in range(cases)]
+    drawn += [draw_case(rng, pools_, MIXED, NO_RULE) for _ in range(max(1, cases // 10))]
     print(f"drawn with seed {seed}; pool sizes {({k: len(v) for k, v in pools_.items()})}")
     print(f"base selector: {os.environ.get('SELECT_TESTS_BASE') or 'none (SELECT_TESTS_BASE unset)'}")
     failures = integrate_problems() + arm_row_problems()
