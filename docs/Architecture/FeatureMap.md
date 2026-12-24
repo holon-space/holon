@@ -450,7 +450,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `refused-file-corrected-line-lost-load`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
-- `right-sidebar-draws-oldest-pin-first`
 - `shadow-clock-ahead-of-fed-height`
 - `shell-effect-stubborn-member-pid-race`
 - `shell-log-paths-plant-under-a-planted-file`
@@ -495,7 +494,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `undone-option-delete-predicted-at-the-end`
 - `vault-scale-main-panel-delivery`
 - `view-order-ignores-query-order-and-direction`
-- `view-without-sort-column-draws-no-notice`
 - `wb-d6-stall-resurrects-deleted-line`
 - `wb-d7-stall-splits-edited-line`
 - `wide-e2e-shrinker-list-app-item-missing`
@@ -515,6 +513,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `windowed-quick-open-typing-slot-pre-warm-timeout`
 - `windowed-reboot-misses-observability-caps`
 - `windowed-seeded-secret-pre-warm-timeout`
+- `windowed-selectable-block-of-height-zero`
 - `windowed-setfield-popup-pre-warm-timeout`
 - `windowed-shape-gate-split-anchor-not-simulated`
 - `windowed-splitblock-no-editable-surface`

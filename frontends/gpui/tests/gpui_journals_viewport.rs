@@ -91,6 +91,9 @@ fn settle_frame(
 ///
 /// The on-screen assertion is the attribution control: it must PASS in the same
 /// run, so the failure belongs to the off-screen arm alone.
+///
+/// `inv-drawn-sibling-order` counts every day of the feed as open (`unjudged`),
+/// so that rule changes together with the viewport gate.
 #[test]
 #[ignore = "red-first evidence for increment A2 (viewport-driven expansion): fails on the current tree BY DESIGN — 40 of 70 feed day pages expand off-screen. Red log: lane-logs/a1-RED-inv-journal-feed-viewport-lazy.log. A2's first step is removing this ignore."]
 fn journals_feed_expands_only_the_day_pages_on_screen() {
