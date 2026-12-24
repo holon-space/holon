@@ -507,7 +507,7 @@ areas:
         transitions: [AddPeer, PeerEdit, PeerCharEdit, SyncWithPeer, MergeFromPeer, SyncNow]
         ruled_by: "[0001](../adr/0001-hybrid-sync-architecture.md); Model.md inv 11"
         mode_axes: Transport
-        entry: "`crates/holon-loro/src/iroh_sync_adapter.rs`"
+        entry: "`crates/holon-loro/src/iroh_sync_adapter.rs`, `crates/holon-loro/src/iroh_advertiser.rs`"
       - feature: Git / jj vault init
         what: Initializing version control over the vault directory
         transitions: [GitInit, JjGitInit]
