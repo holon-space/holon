@@ -647,7 +647,7 @@ fn a_real_boot_after_a_boot_that_failed_holding_the_vault_lock() {
 /// window hears of it, so that the next boot opens the file itself.
 fn a_failed_boot_frees_its_database(plant: impl FnOnce(&RealBootPaths) -> PathBuf, cause: &str) {
     let p = real_boot_paths();
-    let slot = Box::leak(Box::new(SessionSlot::new()));
+    let slot: &'static SessionSlot<_> = Box::leak(Box::new(SessionSlot::new()));
     std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
     let in_the_way = plant(&p);
     let boot = || {
@@ -708,6 +708,68 @@ fn a_boot_that_panics_frees_its_database() {
         },
         "reading the sync watermark sidecar",
     );
+}
+
+/// A task of the failed boot still has the database open after the limit. The
+/// next boot refuses to start on that object; the boot after the task succeeds.
+#[test]
+fn a_boot_beside_a_task_of_the_failed_one_is_refused() {
+    let p = real_boot_paths();
+    let slot: &'static SessionSlot<_> = Box::leak(Box::new(SessionSlot::new()));
+    std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
+    let loro_dir = p.vault.join(".loro");
+    std::fs::create_dir_all(&loro_dir).expect("loro dir");
+    // The boot reads this pipe after it opened its database, and waits there.
+    let pipe = loro_dir.join(holon_loro::loro_sync_controller::SIDECAR_FILENAME);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo: {made}");
+    let boot = || {
+        real_boot(
+            slot,
+            p.db_path.clone(),
+            p.vault.clone(),
+            p.config_dir.clone(),
+        )
+    };
+
+    let (failed, kept) = std::thread::scope(|scope| {
+        let failed = scope.spawn(|| boot().err().expect("the watermark fails the boot"));
+        let mut watermark = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pipe)
+            .expect("the boot reads the pipe");
+        let kept = TursoBackend::open_database(&p.db_path).expect("open the database");
+        assert!(
+            Arc::strong_count(&kept) > 1,
+            "the boot waits without its database"
+        );
+        std::io::Write::write_all(&mut watermark, &[0xff; 16]).expect("write no watermark");
+        drop(watermark);
+        (failed.join().expect("the first window"), kept)
+    });
+    let report = failed.structured_report();
+    assert!(report.contains("does not decode"), "{report}");
+    std::fs::remove_file(&pipe).expect("repair");
+
+    let refused = boot()
+        .err()
+        .expect("a boot on the database object of the failed one");
+    let report = refused.structured_report();
+    assert!(
+        report.contains("the last start of Holon has not ended"),
+        "{report}"
+    );
+    assert_eq!(
+        Arc::strong_count(&kept),
+        1,
+        "the refused boot opened the database: {report}"
+    );
+
+    drop(kept);
+    boot().unwrap_or_else(|e| panic!("the boot after the task ended: {e}"));
 }
 
 impl Drop for RealBootPaths {
