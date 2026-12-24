@@ -3889,9 +3889,15 @@ impl LoroBackend {
                     .parse()
                     .expect("Invalid content_type");
                 if content_type == ContentType::Source {
-                    return Err(anyhow::anyhow!(
-                        "update_block_marked: source blocks cannot carry inline marks"
-                    ));
+                    if !marks_owned.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "update_block_marked: source blocks cannot carry inline marks"
+                        ));
+                    }
+                    update_text_field(doc, &meta, SOURCE_CODE, new_text)?;
+                    meta.insert("updated_at", loro::LoroValue::from(self.now_millis()))?;
+                    doc.commit();
+                    return Ok(());
                 }
 
                 update_text_field(doc, &meta, CONTENT_RAW, new_text)?;
