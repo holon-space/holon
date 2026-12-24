@@ -5099,7 +5099,9 @@ impl OperationEngine for DispatchingOperationEngine {
             return Ok(UndoOutcome::StaleDropped { reason });
         }
 
-        let mut changes = Vec::new();
+        // An op that reports no delta (a property write) can have changed
+        // something, whatever the other ops of its step report.
+        let mut vacuous = true;
         // Partial-failure discipline (Inc1): a composite entry replays N
         // inverses in order. On the FIRST failure, stop and fail loud naming
         // the failing inverse index — never silently swallow a half-applied
@@ -5117,7 +5119,7 @@ impl OperationEngine for DispatchingOperationEngine {
                         op.entity_name
                     )
                 })?;
-                changes.extend(replayed);
+                vacuous &= Self::changes_are_vacuous(&replayed);
             }
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         };
@@ -5145,7 +5147,7 @@ impl OperationEngine for DispatchingOperationEngine {
         // claims "undone" for a no-op press (BugFunnel 2026-07-13 undo row).
         self.undo_stack.write().await.commit_undo();
         self.persist().await?;
-        if Self::changes_are_vacuous(&changes) {
+        if vacuous {
             tracing::warn!("undo: inverse replay produced no observable change (no-op entry)");
             return Ok(UndoOutcome::NoChange);
         }
@@ -5176,7 +5178,7 @@ impl OperationEngine for DispatchingOperationEngine {
             return Ok(UndoOutcome::StaleDropped { reason });
         }
 
-        let mut changes = Vec::new();
+        let mut vacuous = true;
         // Symmetric partial-failure discipline (Inc1): a composite redo replays
         // N forwards in order; the first failure stops and names its index.
         let forward_count = entry.ops().len();
@@ -5190,7 +5192,7 @@ impl OperationEngine for DispatchingOperationEngine {
                         op.entity_name
                     )
                 })?;
-                changes.extend(replayed);
+                vacuous &= Self::changes_are_vacuous(&replayed);
             }
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         };
@@ -5214,7 +5216,7 @@ impl OperationEngine for DispatchingOperationEngine {
         }
         self.undo_stack.write().await.commit_redo();
         self.persist().await?;
-        if Self::changes_are_vacuous(&changes) {
+        if vacuous {
             tracing::warn!("redo: forward replay produced no observable change (no-op entry)");
             return Ok(UndoOutcome::NoChange);
         }
