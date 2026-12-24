@@ -87,6 +87,8 @@ mod returned_lines;
 /// One sibling group: its parent and its lines from first to last. A page
 /// below another page is a file of its own, so it is no line.
 type Group = (EntityUri, Vec<EntityUri>);
+/// A line whose text or kind Holon changed, with the word Holon typed.
+type TypedLine = (EntityUri, Option<String>);
 
 /// What happens at one read that the write-back's stream makes from the store.
 #[derive(Debug, Clone)]
@@ -257,7 +259,7 @@ struct FedStore {
     /// The last save of the user that deleted each line.
     user_cuts: Arc<Mutex<HashMap<EntityUri, UserCut>>>,
     /// Each line whose text or kind Holon changed, with the word Holon typed.
-    edited: Arc<Mutex<Vec<(EntityUri, Option<String>)>>>,
+    edited: Arc<Mutex<Vec<TypedLine>>>,
     /// Each block a written user save took out of a file since rest, with the
     /// number of Holon's change of it that the text the user read showed, none
     /// when Holon had not changed it since rest ([`taken_out`]).
@@ -6987,7 +6989,8 @@ fn a_lost_move_is_told_only_by_a_standing_notice_since_the_move_that_names_its_l
     let moved = HashMap::from([(EntityUri::block("a"), m)]);
     for now in ["None", r#"Some("b")"#, r#"Some("c")"#] {
         let (raised, end) = ("block_in_two_files", "block_in_one_file_again");
-        let cases: [(&[(&'static str, &str, u64)], bool); 9] = [
+        type Notices<'a> = &'a [(&'static str, &'a str, u64)];
+        let cases: [(Notices, bool); 9] = [
             (&[], false),
             (&[(raised, "a", 1)], false),
             (&[(raised, "a", 3)], true),
@@ -7006,7 +7009,7 @@ fn a_lost_move_is_told_only_by_a_standing_notice_since_the_move_that_names_its_l
             let heard: Vec<Heard> = notices
                 .iter()
                 .map(|(notice, block, s)| Heard {
-                    notice: *notice,
+                    notice,
                     files: vec![],
                     blocks: vec![block.to_string()],
                     detail: String::new(),
