@@ -2976,7 +2976,7 @@ impl Module for OperationModule {
         // those tables keep exactly one writer.
         injector.provide::<dyn holon_core::file_format::TypedRowSink>(Provider::root_async(
             |r| async move {
-                Arc::new(crate::core::typed_row_sink::DispatchingTypedRowSink::new(r))
+                Arc::new(crate::core::typed_row_sink::DispatchingTypedRowSink::new(&r).await)
                     as Arc<dyn holon_core::file_format::TypedRowSink>
             },
         ));

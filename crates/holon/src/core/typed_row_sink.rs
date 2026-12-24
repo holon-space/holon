@@ -8,9 +8,9 @@
 //! second writer of these tables and a reader sees a scope's whole old row set
 //! or its whole new one.
 //!
-//! The dispatcher is resolved per call rather than held: it aggregates every
-//! `OperationProvider`, one of which builds the file-sync controller this sink
-//! is wired into, so eager resolution would close a DI cycle.
+//! The dispatcher is late: it aggregates every `OperationProvider`, one of
+//! which builds the file-sync controller this sink is wired into. A scan that
+//! starts before the dispatcher is built waits for it here.
 
 use std::sync::Arc;
 
@@ -31,28 +31,28 @@ use holon_profiles::TypeRegistry;
 
 use crate::api::operation_dispatcher::AuthoredInput;
 use crate::api::operation_dispatcher::OperationDispatcher;
+use crate::di::LateRef;
+use crate::di::LateService;
 
 pub struct DispatchingTypedRowSink {
-    injector: Injector,
+    dispatcher: LateRef<OperationDispatcher>,
+    types: Arc<TypeRegistry>,
 }
 
 impl DispatchingTypedRowSink {
-    pub fn new(injector: Injector) -> Self {
-        Self { injector }
-    }
-
-    async fn dispatcher(&self) -> Arc<OperationDispatcher> {
-        self.injector.resolve_async::<OperationDispatcher>().await
-    }
-
-    async fn types(&self) -> Arc<TypeRegistry> {
-        self.injector.resolve_async::<TypeRegistry>().await
+    pub async fn new(injector: &Injector) -> Self {
+        Self {
+            dispatcher: injector
+                .resolve::<LateService<OperationDispatcher>>()
+                .reference(),
+            types: injector.resolve_async::<TypeRegistry>().await,
+        }
     }
 
     /// Refuse a row set whose type or owner column the registry does not
     /// declare: an unknown one is a wiring bug rather than input to interpret.
-    async fn checked_type(&self, owned: &TypedRowSet) -> Result<TypeDefinition> {
-        let type_def = self.types().await.get(&owned.type_name).ok_or_else(|| {
+    fn checked_type(&self, owned: &TypedRowSet) -> Result<TypeDefinition> {
+        let type_def = self.types.get(&owned.type_name).ok_or_else(|| {
             anyhow::anyhow!(
                 "no type named {:?} is registered, so its rows have nowhere to land",
                 owned.type_name
@@ -73,8 +73,9 @@ impl DispatchingTypedRowSink {
     async fn run(&self, entity: &EntityName, op: &str, params: StorageEntity) -> Result<()> {
         // `Ingest`, not `User`: the file stays authoritative and re-derives
         // these rows, so they carry no undo entry.
-        self.dispatcher()
-            .await
+        self.dispatcher
+            .get(op)
+            .await?
             .execute_operation_with_provenance(
                 entity,
                 op,
@@ -92,7 +93,7 @@ impl DispatchingTypedRowSink {
 impl TypedRowSink for DispatchingTypedRowSink {
     async fn replace_typed_rows(&self, sets: &[TypedRowSet]) -> Result<()> {
         for owned in sets {
-            let type_def = self.checked_type(owned).await?;
+            let type_def = self.checked_type(owned)?;
             let entity = EntityName::new(type_def.name.clone());
 
             // Every row must carry the id the replacement below keys on, and
@@ -121,7 +122,7 @@ impl TypedRowSink for DispatchingTypedRowSink {
             // The dispatcher parses a param's references by its descriptor, and
             // `rows` nests them, so each row is parsed as the create it amounts
             // to.
-            let dispatcher = self.dispatcher().await;
+            let dispatcher = self.dispatcher.get(ScopeReplacement::OP).await?;
             for row in &owned.rows {
                 dispatcher
                     .parse_entity_references_of(&entity, "create", row, &[])
