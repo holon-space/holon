@@ -21,11 +21,14 @@ use turso_core::foreign::KeyColumn;
 
 use crate::actor_end::ActorEnd;
 
-/// A close that panics is not a stop: the caller gets an error.
+/// A close that panics is not a stop: the caller gets an error. The planted
+/// panic comes also when an actor without a subscriber ends first.
 #[test]
 fn a_close_that_panics_is_an_error_of_shutdown() {
     let dir = tempfile::tempdir().expect("tempdir");
-    ActorEnd::Panics.runtime().block_on(async {
+    let runtime = ActorEnd::Panics.runtime();
+    shut_down_before(&[]);
+    runtime.block_on(async {
         let db = TursoBackend::open_database(dir.path().join("panics.db")).expect("open");
         let (_backend, handle) = TursoBackend::new(db, broadcast::channel(64).0).expect("backend");
         let answer = tokio::time::timeout(Duration::from_secs(60), handle.shutdown())

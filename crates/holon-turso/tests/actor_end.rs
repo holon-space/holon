@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tracing::field::Field;
 use tracing::field::Visit;
+use tracing::subscriber::NoSubscriber;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::SubscriberExt;
@@ -33,6 +34,10 @@ impl ActorEnd {
     /// A runtime whose worker threads, and so the actors spawned on it, end as
     /// `self` says. The thread that calls `block_on` is not one of them.
     pub fn runtime(&self) -> tokio::runtime::Runtime {
+        // While a process has one subscriber, tracing asks only the thread that
+        // reaches a log line first and keeps its answer for all threads. This
+        // one stays as the second one and takes no event.
+        std::mem::forget(tracing::Dispatch::new(NoSubscriber::default()));
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(self.clone()));
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
