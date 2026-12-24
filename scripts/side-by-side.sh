@@ -10,10 +10,9 @@
 # two forms. A command that exits 0 without it is red.
 side_by_side_names=" " side_by_side_rows="" side_by_side_checks=()
 
-# A check in a subshell must end the recipe too, also when the caller drops the subshell's exit code.
+# In a subshell whose exit code the caller drops, this ends only the subshell: run_checks then names the check as lost.
 side_by_side_refuse() {
     echo "${0##*/}: $1"
-    [ "$BASH_SUBSHELL" -eq 0 ] || kill -TERM $$
     exit 1
 }
 
