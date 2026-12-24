@@ -223,6 +223,9 @@ The configs with `Session = "queue"` (the current design of a session).
 `queue_refuse` is `queue_split` with a store that can refuse each typed text,
 any number of times. `NoSilentLoss`, `NoClobber`, `MonotoneViews` and
 `StructuralOpLands` hold there; an op whose text is given up does not run.
+`queue_refuseext` has an external write without a write_seq in place of the op:
+`NoSilentLoss` holds. `queue_refusefresh` has one with a new write_seq:
+`NoSilentLoss` is **violated** (see "Waiting key", B).
 
 ## Findings on the current design
 
@@ -273,6 +276,9 @@ external write comes after a key was typed and lands before it.
   - Its echo is newer than the waiting key, so the editor converges and the
     key leaves the editor; the echo of the key itself is then dropped as
     stale.
+  - When the store refuses the key (`queue_refusefresh`), the queue keeps it,
+    but no editor shows it and no notice names it until the next key or until
+    the person leaves the block.
   - No code path does this today: `EditorViewModel::apply_local_edit` is the
     only caller of `write_seq::next` outside tests. A second writer that
     stamps its writes would open it.

@@ -620,6 +620,11 @@ KEYSTROKE = {
         "NoSilentLoss": ("PROPERTY", False, "property"), "NoClobber": ("PROPERTY", False, "property"),
         "MonotoneViews": ("PROPERTY", False, "property"), **OP_LANDS,
         "NothingHeld": ("INVARIANT", True, "witness of NoSilentLoss")},
+    "Keystroke_queue_refuseext": {
+        "NoSilentLoss": ("PROPERTY", False, "property, with an external write that carries no write_seq"),
+        "NothingTold": ("INVARIANT", True, "witness of NoSilentLoss"),
+    },
+    "Keystroke_queue_refusefresh": {"NoSilentLoss": ("PROPERTY", True, WAITING_KEY)},
     "Keystroke_queue_refusedrops": {"NoSilentLoss": ("PROPERTY", True, "teeth: a refused text is dropped")},
     "Keystroke_queue_leavekeeps": {"NoSilentLoss": ("PROPERTY", True, "teeth: a leave does not send the kept text")},
     "Keystroke_queue_losssilent": {"NoSilentLoss": ("PROPERTY", True, "teeth: no notice names a text that is given up")},
