@@ -11,7 +11,7 @@ from pathlib import Path
 RUN = Path(__file__).resolve().parent / "run.py"
 # liveness property -> the invariant whose violation shows that its subject occurs
 WITNESS = {"NoLostKeystroke": "NotTypedAndStopped", "ExternalWriteKept": "ExternalNeverAdopted",
-           "StructuralOpLands": "NoOpWaits"}
+           "StructuralOpLands": "NoOpWaits", "NoSilentLoss": "NothingTold"}
 # liveness property -> the config constant line that rules its subject out
 NO_SUBJECT = {"ExternalWriteKept": 'External = "none"'}
 
@@ -25,7 +25,7 @@ def load_run():
 
 def liveness_properties(run):
     text = (run.HERE / "Keystroke.tla").read_text()
-    return {m.group(1) for m in re.finditer(r"^(\w+) == (.*)$", text, re.M) if "<>" in m.group(2) or "~>" in m.group(2)}
+    return {m.group(1) for m in re.finditer(r"^(\w+) == (.*)$", text, re.M) if "<>" in m.group(2).replace("<<>>", "") or "~>" in m.group(2)}
 
 
 def rows_run(run):
