@@ -31,7 +31,6 @@ EXAMPLES = [
     ("# scripts/test-a.py\nr:\n    # ./scripts/test-a.py\n", ["scripts/test-a.py"], {}, ["scripts/test-a.py: no recipe runs it"]),
     ("r:\n    ./scripts/test-ab.py\n", ["scripts/test-b.py"], {}, ["scripts/test-b.py: no recipe runs it"]),
     ("r:\n    ./scripts/c.py\n", ["scripts/c.py --self-check"], {}, ["scripts/c.py --self-check: no recipe runs it"]),
-    ("r:\n    with_self_check ./scripts/c.py x\n", ["scripts/c.py --self-check"], {}, []),
     ("r:\n    ./scripts/c.py --self-check\n", ["scripts/c.py --self-check"], {}, []),
     ("", ["scripts/test-a.py"], {"scripts/test-a.py": (RUNNER, "EXAMPLES", "always")}, []),
     ("", ["scripts/x/test_a.py", "scripts/x/test_b.py"], {"scripts/x/": (RUNNER, "EXAMPLES", "always")}, []),
@@ -62,10 +61,7 @@ def tests():
 
 def in_recipe(justfile, test):
     lines = [line for line in justfile.splitlines() if not line.lstrip().startswith("#")]
-    script, _, self_check = test.partition(" ")
-    named = re.compile(rf"(?<![\w-]){re.escape(script)}(?![\w-])")
-    if self_check:
-        named = re.compile(rf"with_self_check \./{re.escape(script)}(?![\w-])|{named.pattern} --self-check")
+    named = re.compile(rf"(?<![\w-]){re.escape(test)}(?![\w-])")
     return any(named.search(line) for line in lines)
 
 

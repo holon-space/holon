@@ -1595,13 +1595,6 @@ cargo-free-checks *skip:
         grep -qE "^ *check (scoped|script) $step target/" <<<"$steps" \
             || { echo "cargo-free-checks: $step is no step that a caller may skip"; exit 1; }
     done
-    with_self_check() { "$@" && "$1" --self-check; }
-    known_reds_property_checks() {
-        ./scripts/known-reds-property-checks.py && ./scripts/test-known-reds-property-checks.py
-    }
-    nextest_no_tests() {
-        ./scripts/check-nextest-no-tests.py && ./scripts/test-no-tests-check-reach.py
-    }
     fmt_check() { cargo fmt --all -- --check && echo "fmt-check: PASS"; }
     # Runs the TLA+ configs that the diff reaches (run.py `select`), else logs the skip.
     # MODEL_CHECK_CHANGED names a file of changed paths; without it they are the diff from the fork point of
@@ -1628,12 +1621,16 @@ cargo-free-checks *skip:
     check tree timing-assertions target/gate-logs/gate-arch-timing-assertions.log 'timing-split: assertions PASS*' ./scripts/check-timing-assertions.sh
     check tree timing-split target/gate-logs/gate-arch-timing-split.log 'test-timing-split: OK' ./scripts/test-timing-split.py
     check script timing-gate-verdict target/gate-logs/gate-arch-timing-gate-verdict.log 'check-timing-gate-verdict: PASS' ./scripts/check-timing-gate-verdict.sh
-    check tree timeout-margins target/gate-logs/gate-arch-timeout-margins.log '[timeout-margins] self-check passed' with_self_check ./scripts/check-timeout-margins.py
+    check tree timeout-margins target/gate-logs/gate-arch-timeout-margins.log '[timeout-margins] * listed test(s), 0 failure(s)' ./scripts/check-timeout-margins.py
+    check tree timeout-margins-self-check target/gate-logs/gate-arch-timeout-margins-self-check.log '[timeout-margins] self-check passed' ./scripts/check-timeout-margins.py --self-check
     check script windowed-gate-proof target/gate-logs/gate-arch-windowed-gate-proof.log '[windowed-gate proof] * planted faults caught: PASS' ./scripts/python311 scripts/test-windowed-gate-proof.py
-    check tree known-red-evidence target/gate-logs/gate-arch-known-red-evidence.log '[known-red-evidence] self-check PASS' with_self_check ./scripts/check-known-red-evidence.py
+    check tree known-red-evidence target/gate-logs/gate-arch-known-red-evidence.log '[known-red-evidence] PASS: *' ./scripts/check-known-red-evidence.py
+    check tree known-red-evidence-self-check target/gate-logs/gate-arch-known-red-evidence-self-check.log '[known-red-evidence] self-check PASS' ./scripts/check-known-red-evidence.py --self-check
     check scoped known-reds-fixture target/gate-logs/gate-arch-known-reds-fixture.log '[fixture] PASS*' ./scripts/keystone-known-reds-fixture.sh
-    check script known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log '[known-reds-property-checks] PASS*' known_reds_property_checks
-    check tree adr-net-names target/gate-logs/gate-arch-adr-net-names.log '[adr-net-names] self-check PASS' with_self_check ./scripts/check-adr-net-names.py
+    check script known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log 'PASS *' ./scripts/known-reds-property-checks.py
+    check script known-reds-gating-seed target/gate-logs/gate-arch-known-reds-gating-seed.log '[known-reds-property-checks] PASS: *' ./scripts/test-known-reds-property-checks.py
+    check tree adr-net-names target/gate-logs/gate-arch-adr-net-names.log '[adr-net-names] PASS: *' ./scripts/check-adr-net-names.py
+    check tree adr-net-names-self-check target/gate-logs/gate-arch-adr-net-names-self-check.log '[adr-net-names] self-check PASS' ./scripts/check-adr-net-names.py --self-check
     # A changed doc must not state the share rule that ADR 0037 replaced; tr joins a phrase that wraps.
     share_sink_docs() {
         local f changed text hit=0
@@ -1648,9 +1645,11 @@ cargo-free-checks *skip:
         [ "$hit" -eq 0 ] && echo "share-sink-docs: PASS"
     }
     check tree share-sink-docs target/gate-logs/gate-arch-share-sink-docs.log 'share-sink-docs: PASS' share_sink_docs
-    check tree red-logs target/gate-logs/gate-arch-red-logs.log '[red-logs] self-check PASS' with_self_check ./scripts/check-red-logs.py
+    check tree red-logs target/gate-logs/gate-arch-red-logs.log '[red-logs] PASS: *' ./scripts/check-red-logs.py
+    check tree red-logs-self-check target/gate-logs/gate-arch-red-logs-self-check.log '[red-logs] self-check PASS' ./scripts/check-red-logs.py --self-check
     check script compile-shape target/gate-logs/gate-arch-compile-shape.log 'ok' ./scripts/test-check-compile-shape.py
-    check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log 'ok' nextest_no_tests
+    check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log 'check-nextest-no-tests: *, 0 failure(s)' ./scripts/check-nextest-no-tests.py
+    check tree nextest-no-tests-reach target/gate-logs/gate-arch-nextest-no-tests-reach.log 'ok' ./scripts/test-no-tests-check-reach.py
     check script nextest-no-tests-cases target/gate-logs/gate-arch-nextest-no-tests-cases.log 'ok: *' ./scripts/test-check-nextest-no-tests.py
     check tree org-sync-series target/gate-logs/gate-arch-org-sync-series.log 'org-sync-series: self-check ok' ./scripts/org-sync-series.py --self-check
     check script count-hash-folders target/gate-logs/gate-arch-count-hash-folders.log 'test-count-hash-folders: * ok' ./scripts/test-count-hash-folders.py
@@ -1671,8 +1670,8 @@ cargo-free-checks *skip:
     # Tests the program that lists the changed paths, so that list must not decide whether it runs.
     check tree select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log 'seed *; PASS' ./scripts/test-select-tests-fork-point.py
     # Keeps the deny.toml ignore of RUSTSEC-2026-0514 true.
-    check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log '[hickory-dnssec] self-check: * lock files, 0 wrong' \
-        with_self_check ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
+    check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log '[hickory-dnssec] PASS: *' ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
+    check tree hickory-dnssec-off-self-check target/gate-logs/gate-arch-hickory-dnssec-off-self-check.log '[hickory-dnssec] self-check: * lock files, 0 wrong' ./scripts/check-hickory-dnssec-off.py --self-check
     check tree every-test-has-a-recipe target/gate-logs/gate-arch-every-test-has-a-recipe.log 'test-every-test-has-a-recipe: 0 failure(s) *' ./scripts/test-every-test-has-a-recipe.py
     check script side-by-side target/gate-logs/gate-arch-side-by-side.log 'test-side-by-side: 0 failure(s) *' ./scripts/test-side-by-side.py
     check script android target/gate-logs/gate-arch-android.log '* passed*' ./scripts/test-android.sh
@@ -1745,6 +1744,7 @@ lane-checks base:
 # even a hand-picked subset, should include THIS recipe — omitting it is how a
 # red architecture rule escapes a landing. It leaves out the cargo-free checks:
 # a gate list runs `just cargo-free-checks` beside it.
+# The checks run side by side (scripts/side-by-side.sh), those of a `row` one after the other.
 gate-arch:
     #!/usr/bin/env bash
     set -euo pipefail
