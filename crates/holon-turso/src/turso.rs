@@ -354,6 +354,8 @@ impl ActorState {
         id
     }
 
+    /// Runs before the answer to the caller whose command changed the views:
+    /// the caller reads the counters as soon as it has the answer.
     fn publish_matview_stats(&self) {
         self.matview_stats.publish(&self.views);
     }
@@ -939,6 +941,24 @@ impl CdcSeq {
     }
 }
 
+/// The reply to one `AcquireViewLease`. Its caller can go away after the actor
+/// granted the lease and before it read the grant; the drop gives that lease
+/// back.
+struct LeaseReply<'a> {
+    db: &'a DbHandle,
+    view_name: &'a str,
+    response_rx: oneshot::Receiver<Result<LeaseGrant>>,
+}
+
+impl Drop for LeaseReply<'_> {
+    fn drop(&mut self) {
+        self.response_rx.close();
+        if let Ok(Ok(grant)) = self.response_rx.try_recv() {
+            self.db.release_view_lease(self.view_name, grant);
+        }
+    }
+}
+
 /// Handle for sending commands to the database actor
 ///
 /// This is the public API for database operations. Clone freely - all clones
@@ -1488,7 +1508,12 @@ impl DbHandle {
             })
             .await
             .map_err(|_| StorageError::ActorGone)?;
-        Self::await_view_response(response_rx, "acquire_view_lease", view_name).await
+        let mut reply = LeaseReply {
+            db: self,
+            view_name,
+            response_rx,
+        };
+        Self::await_view_response(&mut reply.response_rx, "acquire_view_lease", view_name).await
     }
 
     /// Create the view if absent and hold it open for the life of the process.
@@ -1589,7 +1614,9 @@ impl DbHandle {
             })?
     }
 
-    /// Current matview lease counters.
+    /// Current matview lease counters. They hold every lease, pin and reset
+    /// whose answer the caller has; a release, which has no answer, shows with
+    /// the answer to the next command.
     pub fn matview_stats(&self) -> crate::matview_lease::MatviewStatsSnapshot {
         self.matview_stats.snapshot()
     }
@@ -1614,7 +1641,7 @@ impl DbHandle {
     /// Await an actor reply that may be parked behind a `CREATE MATERIALIZED
     /// VIEW` waiting for its base tables — same bound as `execute_ddl_*`.
     async fn await_view_response<T>(
-        response_rx: oneshot::Receiver<Result<T>>,
+        response_rx: impl Future<Output = std::result::Result<Result<T>, oneshot::error::RecvError>>,
         op: &str,
         view_name: &str,
     ) -> Result<T> {
@@ -4019,7 +4046,7 @@ impl TursoBackend {
                 let _ = response.send(Err(err));
             }
             DdlCompletion::ViewCreate { view_name } => {
-                Self::finish_view_creation(state, &view_name, Err(err));
+                Self::fail_view_creation(state, &view_name, err);
             }
         }
     }
@@ -4107,9 +4134,10 @@ impl TursoBackend {
             DdlCompletion::Caller(response) => {
                 let _ = response.send(result);
             }
-            DdlCompletion::ViewCreate { view_name } => {
-                Self::finish_view_creation(state, &view_name, result);
-            }
+            DdlCompletion::ViewCreate { view_name } => match result {
+                Ok(()) => Self::finish_view_creation(conn, state, &view_name).await,
+                Err(e) => Self::fail_view_creation(state, &view_name, e),
+            },
         }
     }
 
@@ -4163,50 +4191,22 @@ impl TursoBackend {
         requires: Vec<Resource>,
         waiter: ViewWaiter,
     ) {
-        let generation = state.generation;
-        let lease_id = state.next_lease_id();
-
-        // Taken by whichever branch below serves the waiter; what is left over
-        // is what the create path must park.
-        let mut unserved = Some(waiter);
         match state.views.get_mut(&view_name) {
-            Some(ViewState::Creating {
-                waiters,
-                pin_requested,
-            }) => {
-                let waiter = unserved.take().expect("waiter is served exactly once");
-                *pin_requested |= waiter.is_pin();
+            Some(ViewState::Creating { waiters }) => {
                 waiters.push(waiter);
+                return;
             }
-            Some(ViewState::Live { leases, pinned }) => {
-                match unserved.take().expect("waiter is served exactly once") {
-                    ViewWaiter::Lease(response) => {
-                        *leases += 1;
-                        let _ = response.send(Ok(LeaseGrant {
-                            lease_id,
-                            generation,
-                        }));
-                    }
-                    ViewWaiter::Pin(response) => {
-                        *pinned = true;
-                        let _ = response.send(Ok(()));
-                    }
-                }
+            Some(ViewState::Live { .. }) => {
+                Self::serve_waiters(conn, state, &view_name, vec![waiter]).await;
+                return;
             }
             None => {}
         }
 
-        let Some(waiter) = unserved else {
-            state.publish_matview_stats();
-            return;
-        };
-
-        let pin_requested = waiter.is_pin();
         state.views.insert(
             view_name.clone(),
             ViewState::Creating {
                 waiters: vec![waiter],
-                pin_requested,
             },
         );
         state.publish_matview_stats();
@@ -4214,13 +4214,13 @@ impl TursoBackend {
         if let Err(e) =
             crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, &view_name).await
         {
-            Self::finish_view_creation(
+            Self::fail_view_creation(
                 state,
                 &view_name,
-                Err(StorageError::DatabaseError(format!(
+                StorageError::DatabaseError(format!(
                     "matview '{view_name}': could not inspect residual DBSP state before its \
                      CREATE: {e}"
-                ))),
+                )),
             );
             return;
         }
@@ -4240,58 +4240,87 @@ impl TursoBackend {
         .await;
     }
 
-    /// Answer everyone parked on a view whose `CREATE` just finished.
-    fn finish_view_creation(state: &mut ActorState, view_name: &str, result: Result<()>) {
-        let Some(ViewState::Creating {
-            waiters,
-            pin_requested,
-        }) = state.views.remove(view_name)
-        else {
+    /// The callers parked on a view whose `CREATE` just ended.
+    fn take_creating(state: &mut ActorState, view_name: &str) -> Option<Vec<ViewWaiter>> {
+        let Some(ViewState::Creating { waiters }) = state.views.remove(view_name) else {
             tracing::error!(
                 view = %view_name,
                 "[TursoBackend::Actor] matview CREATE completed for a view that is not in the \
                  Creating state — lease bookkeeping bug; its waiters will never be answered"
             );
+            return None;
+        };
+        Some(waiters)
+    }
+
+    /// Answer everyone parked on a view whose `CREATE` succeeded.
+    async fn finish_view_creation(
+        conn: &turso::Connection,
+        state: &mut ActorState,
+        view_name: &str,
+    ) {
+        let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
         };
+        state.views.insert(
+            view_name.to_string(),
+            ViewState::Live {
+                leases: 0,
+                pinned: false,
+            },
+        );
+        Self::serve_waiters(conn, state, view_name, waiters).await;
+    }
 
-        let error = match result {
-            Ok(()) => None,
-            Err(e) => Some(format!("matview '{view_name}' could not be created: {e}")),
-        };
-        if let Some(message) = error {
-            tracing::error!("[TursoBackend::Actor] {message}");
-            for waiter in waiters {
-                waiter.fail(message.clone());
-            }
-            state.publish_matview_stats();
+    /// Answer everyone parked on a view whose `CREATE` failed or never ran.
+    fn fail_view_creation(state: &mut ActorState, view_name: &str, error: StorageError) {
+        let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
-        }
-
-        let generation = state.generation;
-        let mut leases = 0u32;
+        };
+        let message = format!("matview '{view_name}' could not be created: {error}");
+        tracing::error!("[TursoBackend::Actor] {message}");
+        state.publish_matview_stats();
         for waiter in waiters {
+            waiter.fail(message.clone());
+        }
+    }
+
+    /// Count each waiter on a `Live` view, then answer it. The lease of a
+    /// caller that is gone has no other holder, so it ends here.
+    async fn serve_waiters(
+        conn: &turso::Connection,
+        state: &mut ActorState,
+        view_name: &str,
+        waiters: Vec<ViewWaiter>,
+    ) {
+        for waiter in waiters {
+            let grant = LeaseGrant {
+                lease_id: state.next_lease_id(),
+                generation: state.generation,
+            };
+            let Some(ViewState::Live { leases, pinned }) = state.views.get_mut(view_name) else {
+                unreachable!("matview '{view_name}' is Live while its waiters are served");
+            };
             match waiter {
                 ViewWaiter::Lease(response) => {
-                    leases += 1;
-                    let lease_id = state.next_lease_id();
-                    let _ = response.send(Ok(LeaseGrant {
-                        lease_id,
-                        generation,
-                    }));
+                    *leases += 1;
+                    state.publish_matview_stats();
+                    if response.send(Ok(grant)).is_err()
+                        && let Some(ViewState::Live { leases, .. }) = state.views.get_mut(view_name)
+                    {
+                        *leases -= 1;
+                    }
                 }
                 ViewWaiter::Pin(response) => {
+                    *pinned = true;
+                    state.publish_matview_stats();
                     let _ = response.send(Ok(()));
                 }
             }
         }
-        state.views.insert(
-            view_name.to_string(),
-            ViewState::Live {
-                leases,
-                pinned: pin_requested,
-            },
-        );
+        if !state.is_held(view_name) {
+            Self::reap_view(conn, state, view_name).await;
+        }
         state.publish_matview_stats();
     }
 
@@ -4350,11 +4379,10 @@ impl TursoBackend {
             }
         };
 
-        if !reap {
-            state.publish_matview_stats();
-            return;
+        if reap {
+            Self::reap_view(conn, state, view_name).await;
         }
-        Self::reap_view(conn, state, view_name).await;
+        state.publish_matview_stats();
     }
 
     /// Note the view `sql` drops, with every view depending on it, before the
@@ -4435,7 +4463,6 @@ impl TursoBackend {
                 .available_resources
                 .remove(&Resource::schema(name.clone()));
         }
-        state.publish_matview_stats();
         tracing::debug!(view = %view_name, "[TursoBackend::Actor] reaped unleased matview");
     }
 
@@ -4604,7 +4631,10 @@ impl TursoBackend {
 
         // Everything parked belongs to the epoch we are ending; a waiter left
         // hanging would block its caller for the full dependency timeout.
-        for (name, view_state) in state.views.drain() {
+        let ended = std::mem::take(&mut state.views);
+        state.generation += 1;
+        state.publish_matview_stats();
+        for (name, view_state) in ended {
             if let ViewState::Creating { waiters, .. } = view_state {
                 for waiter in waiters {
                     waiter.fail(format!(
@@ -4613,8 +4643,6 @@ impl TursoBackend {
                 }
             }
         }
-        state.generation += 1;
-        state.publish_matview_stats();
 
         if dropped > 0 {
             tracing::info!(

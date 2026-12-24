@@ -111,10 +111,6 @@ pub(crate) enum ViewWaiter {
 }
 
 impl ViewWaiter {
-    pub(crate) fn is_pin(&self) -> bool {
-        matches!(self, Self::Pin(_))
-    }
-
     /// Answer this waiter with a failure. The receiver may already be gone
     /// (caller timed out or was cancelled); that is not itself an error.
     pub(crate) fn fail(self, message: String) {
@@ -133,10 +129,7 @@ pub(crate) enum ViewState {
     /// The `CREATE MATERIALIZED VIEW` is in flight — possibly parked on the
     /// deferred-DDL queue waiting for a base table. Every waiter is answered
     /// when it completes.
-    Creating {
-        waiters: Vec<ViewWaiter>,
-        pin_requested: bool,
-    },
+    Creating { waiters: Vec<ViewWaiter> },
     /// The view exists. It is reaped when `leases` reaches zero, unless
     /// `pinned` — a pin outlives any number of later lease cycles.
     Live { leases: u32, pinned: bool },
