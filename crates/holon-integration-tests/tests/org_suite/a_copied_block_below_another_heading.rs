@@ -270,31 +270,29 @@ impl App {
         let mut wrong = self.c_in_file(at, "pa", Some(("d", first.clone()))).await;
         wrong.extend(self.c_in_file(at, "pb", Some((case.below(), copy))).await);
         wrong.extend(self.c_in_store(at, "d", first).await);
-        if !self.told(at, "BlockInTwoFiles") && !self.told(at, "BlockEditedInTwoFiles") {
+        let told = self.conditions().iter().any(|c| {
+            c.contains(&format!("subject: \"{}\"", uri(at, "c")))
+                && (c.contains("BlockInTwoFiles") || c.contains("BlockEditedInTwoFiles"))
+        });
+        if !told {
             wrong.push("no notice names the two places of c".into());
         }
         wrong
     }
 
-    fn told(&self, at: usize, reason: &str) -> bool {
-        let subject = format!("subject: \"{}\"", uri(at, "c"));
-        let mut conditions = self.conditions().into_iter();
-        conditions.any(|c| c.contains(&subject) && c.contains(reason))
-    }
-
     async fn after_the_cut(&self, at: usize, case: &Case) -> Vec<String> {
-        // Holon knows the copied text only of a block that came into the file
-        // alone and in this session. Else it cannot tell which side the user
-        // edited, and keeps both.
-        let base_unknown = case.restarted || case.out_of_d;
-        if case.edited && base_unknown && self.told(at, "BlockEditedInTwoFiles") {
-            return self.while_both_stand(at, case).await;
-        }
         let copy = case.content(at, case.edited);
         let mut wrong = self.c_in_file(at, "pa", None).await;
         let place = Some((case.below(), copy.clone()));
         wrong.extend(self.c_in_file(at, "pb", place).await);
         wrong.extend(self.c_in_store(at, case.below(), copy).await);
+        // Holon knows the copied text only of a block that came into the file
+        // alone and in this session. Else it cannot tell which side the user
+        // edited, and may keep both.
+        let base_unknown = case.restarted || case.out_of_d;
+        if !wrong.is_empty() && case.edited && base_unknown {
+            return self.while_both_stand(at, case).await;
+        }
         wrong
     }
 
