@@ -8,7 +8,6 @@ it; a check without words is a skipped one, whose log holds its skip line. A che
 passes the time limit (exit 124), or when the last line of its output is not <last line>,
 where `*` stands for any text and `|` divides two forms.
 HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
-HOLON_CHECK_SECONDS: the time limit of each check, instead of <seconds>.
 INT, TERM and HUP end every check with all processes below it.
 """
 import os
@@ -43,10 +42,11 @@ def parse(args):
     return checks
 
 
-def positive(variable, default):
-    value = os.environ.get(variable, str(default))
+def checks_at_once():
+    # Half of the cores: a gate runs two recipes at the same time.
+    value = os.environ.get("HOLON_CHECKS_AT_ONCE", str(max(1, os.cpu_count() // 2)))
     if not value.isdigit() or int(value) < 1:
-        sys.exit(f"{variable} must be a whole number from 1, got {value!r}")
+        sys.exit(f"HOLON_CHECKS_AT_ONCE must be a whole number from 1, got {value!r}")
     return int(value)
 
 
@@ -177,9 +177,7 @@ def main():
         sys.exit(f"{recipe}: a row names no check: {' '.join(unknown)}")
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda got, _: stopped_by.append(got))
-    # Half of the cores: a gate runs two recipes at the same time.
-    run(recipe, checks, rows, positive("HOLON_CHECKS_AT_ONCE", max(1, os.cpu_count() // 2)),
-        positive("HOLON_CHECK_SECONDS", seconds))
+    run(recipe, checks, rows, checks_at_once(), int(seconds))
     red = [check.name for check in checks if check.verdict.startswith("FAIL")]
     if red:
         print(f"{recipe}: {red_words}: {' '.join(red)}")
