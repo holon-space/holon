@@ -19,6 +19,7 @@ use holon_api::types::Priority;
 use holon_api::types::Tags;
 use holon_api::types::TaskState;
 use holon_api::types::Timestamp;
+use orgize::rowan::ast::AstNode;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -2387,7 +2388,7 @@ fn in_body(keyword_lines: &[KeywordLine], body: Option<&str>) -> Vec<KeywordLine
 /// Deliberately generous: emitting a blank line that org did not strictly need
 /// costs one byte of render-vs-disk churn, while omitting a needed one loses a
 /// block. Ambiguous shapes therefore resolve to `true`.
-fn body_needs_list_terminator(body: &str) -> bool {
+pub(crate) fn body_needs_list_terminator(body: &str) -> bool {
     let Some(last) = body.lines().rev().find(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -2545,6 +2546,54 @@ fn source_block_to_org(
     result.push('\n');
     result.push_str(&end);
     Ok(result)
+}
+
+/// `source`, the lines of a source block, as they are written after `before`.
+/// Where org would read them as part of a list item, the block's own lines lose
+/// their indent, which ends the list; its text keeps every byte.
+pub(crate) fn source_lines_after(before: &str, source: String) -> String {
+    if !source.starts_with([' ', '\t']) || reads_as_block_after(before, &source) {
+        return source;
+    }
+    let end_line = source.trim_end().rfind('\n').map_or(0, |at| at + 1);
+    let mut in_head = true;
+    let mut offset = 0;
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let own = line.trim_start_matches([' ', '\t']);
+        out.push_str(if in_head || offset == end_line {
+            own
+        } else {
+            line
+        });
+        in_head &= !own
+            .get(.."#+begin_src".len())
+            .is_some_and(|key| key.eq_ignore_ascii_case("#+begin_src"));
+        offset += line.len();
+    }
+    out
+}
+
+/// Whether org reads a source block of the section itself in `source`, which
+/// stands after `before`.
+fn reads_as_block_after(before: &str, source: &str) -> bool {
+    let section = before
+        .rmatch_indices('\n')
+        .map(|(at, _)| at + 1)
+        .chain([0])
+        .find(|at| crate::is_headline(before[*at..].lines().next().unwrap_or("")))
+        .unwrap_or(0);
+    let before = &before[section..];
+    orgize::Org::parse(format!("{before}{source}"))
+        .document()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == orgize::SyntaxKind::SECTION)
+        .flat_map(|section| section.children())
+        .any(|node| {
+            node.kind() == orgize::SyntaxKind::SOURCE_BLOCK
+                && usize::from(node.text_range().start()) >= before.len()
+        })
 }
 
 // Note: We re-export SourceBlock from holon_api to use it directly

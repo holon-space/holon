@@ -513,10 +513,11 @@ impl OrgRenderer {
         // Render via the caller-supplied per-block renderer (canonical
         // `Block::to_org` or the dense token form). Both guarantee a trailing
         // newline.
-        result.push_str(&render_block(
-            &prepared_block,
-            place.minted_here.as_deref(),
-        )?);
+        let mut text = render_block(&prepared_block, place.minted_here.as_deref())?;
+        if block.content_type == ContentType::Source {
+            text = crate::models::source_lines_after(result, text);
+        }
+        result.push_str(&text);
 
         // render_headline_block records the loss for an unreadable carrier.
         let blank_lines_after = prepared_block.blank_lines().unwrap_or_default().after;
