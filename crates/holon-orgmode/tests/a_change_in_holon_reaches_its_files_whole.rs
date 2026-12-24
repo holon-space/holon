@@ -2705,6 +2705,12 @@ enum Step {
         block: &'static str,
         to: &'static str,
     },
+    /// An ingest deletes the block, which stands below the line, for no reason.
+    /// For rig self-tests.
+    IngestDeletes {
+        block: &'static str,
+        below: &'static str,
+    },
     /// Holon moves the block below the parent right before the next ingest
     /// delete of the block is applied.
     MoveBeforeIngestDelete {
@@ -3503,7 +3509,7 @@ impl Vault {
                 // does not make the user's read older.
                 let save_is_last = std::fs::read_to_string(&path).unwrap() == left;
                 let older_read = writes_at_save > writes_at_read
-                    && holon_text.is_some_and(|holon| holon != text)
+                    && holon_text.as_ref().is_some_and(|holon| *holon != text)
                     && save_is_last;
                 let in_read = groups_in(&text)
                     .iter()
@@ -3515,6 +3521,11 @@ impl Vault {
                     });
                 self.saved(&path, &left, started);
                 let others = self.other_histories(&path, &line);
+                let mut replaced = match stale_save {
+                    Some(StaleSave::AfterReadBack) => ids_in(&holon_text.expect("an older read")),
+                    _ => Vec::new(),
+                };
+                replaced.retain(|id| !ids_in(&left).contains(id));
                 let saved = Saved {
                     path,
                     line,
@@ -3523,6 +3534,8 @@ impl Vault {
                     copies,
                 };
                 let mut d = self.deletion(&files, saved, &blocks, unsaved, since, stale_save);
+                replaced.retain(|id| d.below.contains(id));
+                d.replaced_below = replaced.into_iter().collect();
                 if d.copy && took_its_last_place(&others) {
                     drew(LAST_PLACE);
                     d.copy = false;
@@ -3685,6 +3698,7 @@ impl Vault {
                 .difference(&shown_below(&text, &line))
                 .cloned()
                 .collect(),
+            replaced_below: HashSet::new(),
             below,
             held_elsewhere: self.held_in_other_files(&line, &path),
             home: page_of(blocks, &line).filter(|page| files.get(page) == Some(&path)),
@@ -4536,6 +4550,15 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
                 *vault.store.move_before_delete.lock().unwrap() =
                     Some((EntityUri::block(block), EntityUri::block(to)));
             }
+            Step::IngestDeletes { block, below } => {
+                vault.settle().await;
+                let lost = EntityUri::block(block);
+                let stands = vault.store.world.block(&lost).map(|b| b.parent_id);
+                assert_eq!(stands, Some(EntityUri::block(below)), "RIG: {block}");
+                let params = StorageEntity::from([("id".into(), Value::String(lost.to_string()))]);
+                vault.store.delete_in_tree(params).await.unwrap();
+                vault.settle().await;
+            }
             Step::PanicHoldingErrors => {
                 let _held = errors.0.lock().unwrap();
                 // No panic hook: the text of a wanted red is not in the log.
@@ -4978,6 +5001,9 @@ struct Deletion {
     /// The blocks of `below` that the file text the user read did not show
     /// below the line.
     unseen_below: HashSet<EntityUri>,
+    /// The blocks of `below` that the save took out unseen: they stood in the
+    /// write of Holon that it replaced, and Holon had read that write back.
+    replaced_below: HashSet<EntityUri>,
     /// The line with its siblings and their parent in the text the user read.
     read: Option<Group>,
     /// The save landed in this store state or a later one.
@@ -5921,7 +5947,8 @@ const PUT_BY_THE_USER: &str = "a user save put a block that Holon moved below an
 const DELETED_BY_NO_SAVE: &str = "an ingest deleted a line that no user save took out";
 
 /// The lines that an ingest deleted, and that are not in the store at rest,
-/// though neither Holon nor a save of the user took them out.
+/// though neither Holon nor a save of the user took them out. The deletion of a
+/// line takes out no line below it that the user did not see.
 fn deleted_by_no_save(
     by_ingest: &HashSet<EntityUri>,
     at_rest: &[Block],
@@ -5935,7 +5962,7 @@ fn deleted_by_no_save(
         .filter(|id| {
             deleted
                 .iter()
-                .all(|d| d.line != **id && !d.below.contains(*id))
+                .all(|d| d.line != **id && !d.replaced_below.contains(*id))
         })
         .filter(|id| user_moved.iter().all(|(line, _)| line != *id))
         .collect();
@@ -8223,31 +8250,69 @@ fn a_paste_beside_a_notice_is_judged_again_after_a_restart() {
 }
 
 /// A line that an ingest deleted is red unless it is in the store at rest, or
-/// Holon deleted it, or the user deleted it, deleted a line above it or cut it.
-/// Every input of the choice, so not a PBT.
+/// Holon deleted it, or the user deleted or cut it, or replaced the write that
+/// held it below a deleted line. A line or a copy that the user deleted above
+/// it is no excuse. Every input of the choice, so not a PBT.
 #[test]
 fn a_line_an_ingest_deleted_without_a_user_save_is_red() {
     let (line, above) = (EntityUri::block("new18"), EntityUri::block("e"));
     let by_ingest = HashSet::from([line.clone()]);
-    for mask in 0..32usize {
+    for mask in 0..128usize {
         let on = |bit: usize| mask & (1 << bit) != 0;
         let at_rest = Block::new_text(line.clone(), above.clone(), "new18");
         let at_rest: Vec<Block> = on(0).then_some(at_rest).into_iter().collect();
         let gone: HashSet<EntityUri> = on(1).then(|| line.clone()).into_iter().collect();
-        let mut deleted = vec![a_plain_deletion("a", "Notes.org".into(), "")];
+        let below = |on: bool| HashSet::from_iter(on.then(|| line.clone()));
+        let mut deleted = vec![Deletion {
+            below: below(on(5)),
+            unseen_below: below(on(5)),
+            copy: on(6),
+            replaced_below: below(on(3)),
+            ..a_plain_deletion("e", "Notes.org".into(), "")
+        }];
         if on(2) {
             deleted.push(a_plain_deletion("new18", "Notes.org".into(), ""));
-        }
-        if on(3) {
-            let mut d = a_plain_deletion("e", "Notes.org".into(), "");
-            d.below.insert(line.clone());
-            deleted.push(d);
         }
         let user_moved = vec![(if on(4) { &line } else { &above }.clone(), 0)];
         let wrong = deleted_by_no_save(&by_ingest, &at_rest, &deleted, &user_moved, &gone);
         let red = vec![format!("{DELETED_BY_NO_SAVE}: new18")];
-        assert_eq!(wrong, if mask == 0 { red } else { vec![] }, "{mask:05b}");
+        let excused = (0..5).any(on);
+        assert_eq!(wrong, if excused { vec![] } else { red }, "{mask:07b}");
     }
+}
+
+/// Holon adds a line below b, the user deletes b from a file that does not show
+/// it, and an ingest takes the new line too: red. Without that loss Holon keeps
+/// the line. The rig self-test, fixed cases: the step runs
+/// [`deleted_by_no_save`] on a deletion that the rig records.
+#[test]
+fn a_line_lost_below_a_line_the_user_deletes_is_red() {
+    let steps = |lost: Option<Step>| {
+        let mut steps = vec![
+            Step::HolonUnfed(vec![Edit::Add { parent: 1, at: 0 }]),
+            Step::DiskOf {
+                block: "b",
+                waits: false,
+                start: Start::Leaf,
+            },
+            Step::Holon {
+                before: 0,
+                edits: vec![],
+                split: false,
+                fault: None,
+            },
+        ];
+        steps.extend(lost);
+        steps
+    };
+    on_a_fresh_rig(&steps(None)).unwrap();
+    let lost = Step::IngestDeletes {
+        block: "new10",
+        below: "b",
+    };
+    let red = on_a_fresh_rig(&steps(Some(lost))).unwrap_err().to_string();
+    let named = format!("{DELETED_BY_NO_SAVE}: new10");
+    assert!(red.contains(&named), "{red}");
 }
 
 /// A file may differ from the store only while its own refusal stands with a
@@ -9604,6 +9669,7 @@ fn a_deleted_owner_line_is_no_copy() {
             left: String::new(),
             saved_at: Instant::now(),
             unseen_below: HashSet::new(),
+            replaced_below: HashSet::new(),
             read: None,
             since: 0,
             touched: false,
@@ -9904,6 +9970,7 @@ fn a_plain_deletion(line: &str, path: PathBuf, left: &str) -> Deletion {
         left: left.to_string(),
         saved_at: Instant::now(),
         unseen_below: HashSet::new(),
+        replaced_below: HashSet::new(),
         read: None,
         since: 0,
         touched: false,
@@ -10860,6 +10927,7 @@ fn only_a_block_moved_unseen_before_a_stale_save_is_lost_to_it() {
                 .difference(&shown_below(read, &line))
                 .cloned()
                 .collect(),
+            replaced_below: HashSet::new(),
             below,
             page: None,
             stale: None,
