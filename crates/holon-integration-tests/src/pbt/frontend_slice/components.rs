@@ -1156,6 +1156,8 @@ impl HeadlessFrontendComponent {
             .expect("boot cell poisoned")
             .take()
             .expect("[snapshot boot] the template has no boot to shut down");
+        let database = holon_app::session_database(&booted.injector)
+            .expect("[snapshot boot] a Turso session has a database");
         holon_app::shutdown_session(&booted.injector)
             .await
             .unwrap_or_else(|e| panic!("[snapshot boot] the template's shutdown failed: {e:#}"));
@@ -1171,12 +1173,10 @@ impl HeadlessFrontendComponent {
             .unwrap_or_else(|e| {
                 panic!("[snapshot boot] the vault lock is held after the shutdown: {e:#}")
             });
-        let db_held = holon_turso::db_open::is_held(&store.db_path())
-            .unwrap_or_else(|e| panic!("[snapshot boot] probe the database lock: {e}"));
-        assert!(
-            !db_held,
-            "[snapshot boot] the database is held after the shutdown"
-        );
+        database
+            .freed()
+            .await
+            .unwrap_or_else(|e| panic!("[snapshot boot] {e:#}"));
 
         let dir = TempDir::new().expect("snapshot temp dir");
         clone_dir(store.temp.path(), dir.path());
@@ -1657,6 +1657,8 @@ impl HeadlessFrontendComponent {
             .expect("boot cell poisoned")
             .take()
             .expect("[reboot] no boot installed — reboot is only reachable from a booted session");
+        let database = holon_app::session_database(&old.injector)
+            .expect("[reboot] a Turso session has a database");
         // The production teardown: the session's watchers stop, THEN the store
         // closes. Calling it here is what makes this transition a reboot rather
         // than a store yanked out from under a live session.
@@ -1721,6 +1723,10 @@ impl HeadlessFrontendComponent {
         );
         #[cfg(test)]
         super::restart_reads_file::between_sessions();
+        database
+            .freed()
+            .await
+            .unwrap_or_else(|e| panic!("[reboot] {e:#}"));
         let backlog_held = matches!(between, RebootGap::BacklogHeld);
         match between {
             RebootGap::Nothing | RebootGap::DatabaseReleased => {}
