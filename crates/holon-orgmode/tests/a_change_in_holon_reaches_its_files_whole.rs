@@ -3555,11 +3555,13 @@ impl Vault {
     /// The typed words that are lost at rest, and the lines whose text differs
     /// between the store and the file of their page. A word may go with its
     /// line when the store had read it, a user's save deleted the line after
-    /// it, or a notice names it.
+    /// it, or a notice names it. When the line stands elsewhere, only a user's
+    /// save that took the line out of a text with the word explains the loss.
     fn wrong_texts(
         &self,
         refused: &HashSet<PathBuf>,
         deleted: &[(EntityUri, Instant)],
+        taken_out: &[(EntityUri, Instant)],
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let blocks = self.store.blocks();
         let files: Vec<(PathBuf, String)> = all_files_in(self.root.path())
@@ -3578,7 +3580,24 @@ impl Vault {
             let stands = stored || files.iter().any(|(_, t)| t.lines().any(|l| l == id));
             let kept =
                 blocks.iter().any(|b| holds(&b.content)) || files.iter().any(|(_, t)| holds(t));
-            if stands && !kept {
+            let cut_with_its_line = || {
+                taken_out.iter().any(|(line, at)| {
+                    *line == typed.line
+                        && *at >= typed.at
+                        && self.fs.texts.lock().unwrap().values().any(|texts| {
+                            texts.windows(2).any(|pair| {
+                                pair[1].by == By::User
+                                    && pair[1].started == *at
+                                    && pair[0].holds(line)
+                                    && holds(&pair[0].text)
+                                    && !pair[1].holds(line)
+                            })
+                        })
+                })
+            };
+            if stands && !kept && cut_with_its_line() {
+                drew("typed words the user deleted with their line, which stands elsewhere");
+            } else if stands && !kept {
                 lost.push(format!("{} in {}", typed.word, typed.line.id()));
             } else if !kept {
                 let told = !typed.word.starts_with(USER_WORD)
@@ -4925,6 +4944,10 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
                 let by_no_save = deleted_by_no_save(&by_ingest, &now, &deleted, &user_moved, &gone);
                 wrong.extend(by_no_save);
                 rested = Instant::now();
+                let taken_out: Vec<_> = deleted
+                    .iter()
+                    .map(|d| (d.line.clone(), d.saved_at))
+                    .collect();
                 let by_the_user: Vec<_> = deleted
                     .iter()
                     .filter(|d| !d.copy)
@@ -4946,7 +4969,8 @@ async fn run_on(vault: &Vault, steps: &[Step], errors: &Errors) -> Result<(), Te
                 failed_read_orphaned.extend(after_failed_read);
                 let (files, left_behind, differ) = vault.wrong_files(&kept);
                 refused = differ;
-                let (lost, with_line, other_texts) = vault.wrong_texts(&refused, &by_the_user);
+                let (lost, with_line, other_texts) =
+                    vault.wrong_texts(&refused, &by_the_user, &taken_out);
                 words_untold.extend(with_line);
                 words_lost.extend(lost);
                 texts_differ.extend(other_texts);
@@ -8665,13 +8689,83 @@ fn a_word_of_the_user_goes_with_its_line_only_when_read_deleted_or_told() {
                 vault.conditions.hear("overruled", &[], &[], detail);
             }
             let (lost, with_its_line, differ) =
-                vault.wrong_texts(&HashSet::new(), deletions[n].as_slice());
+                vault.wrong_texts(&HashSet::new(), deletions[n].as_slice(), &[]);
             let excused = read || n == 2 || notice == Some(notices[2].unwrap());
             let want = Vec::from_iter((!excused).then(|| "user1 in gone".to_string()));
             assert_eq!(
                 (lost, with_its_line, differ),
                 (vec![], want, vec![]),
                 "read {read} deletion {n} notice {notice:?}"
+            );
+        }
+    });
+}
+
+/// The user types in f, Holon moves f to the other page, and the user deletes f
+/// with the word from its old file.
+#[test]
+fn a_word_the_user_deletes_with_its_line_is_no_loss() {
+    let line = |line| Step::Type {
+        line,
+        waits: false,
+        holon: HolonTypes::Not,
+    };
+    let moved = Step::Holon {
+        before: 0,
+        edits: vec![Edit::Move {
+            block: 5,
+            to: 7,
+            at: 7,
+        }],
+        split: true,
+        fault: None,
+    };
+    let cut = Step::Disk {
+        line: 11,
+        waits: true,
+    };
+    on_a_fresh_rig(&[line(5), moved, cut]).unwrap();
+}
+
+/// A lost word whose line stands is red unless the user's save took the line
+/// out of a text that held the word, after the word was typed. Every
+/// combination, so not a PBT.
+#[test]
+fn a_lost_word_of_a_standing_line_is_explained_only_by_the_deletion_of_the_word() {
+    on_a_fresh_rig_running(|errors| async move {
+        let vault = Vault::boot(&errors).await;
+        vault.settle().await;
+        let (f, path) = (EntityUri::block("f"), vault.at("Other.org"));
+        let without_word = std::fs::read_to_string(&path).unwrap();
+        let with_word = without_word.replacen("* f\n", "* f user1\n", 1);
+        assert_ne!(with_word, without_word, "RIG: {without_word}");
+        let without_line = with_word[..with_word.find("* f").unwrap()].to_string();
+        let start = Instant::now();
+        let typed_at = start + Duration::from_secs(5);
+        for mask in 0..16u64 {
+            let [held_word, line_goes, later, by_user] = [0, 1, 2, 3].map(|n| mask & (1 << n) != 0);
+            let saved_at = start + Duration::from_secs(if later { 6 } else { 4 });
+            vault.fs.texts.lock().unwrap().remove(&canonical(&path));
+            let old = if held_word { &with_word } else { &without_word };
+            let new = if line_goes {
+                &without_line
+            } else {
+                &without_word
+            };
+            let by = if by_user { By::User } else { By::HolonReplace };
+            vault.fs.seen(&path, By::HolonRead, old, 0, start);
+            vault.fs.seen(&path, by, new, 0, saved_at);
+            *vault.store.typed.lock().unwrap() = vec![Typed {
+                word: format!("{USER_WORD}1"),
+                line: f.clone(),
+                at: typed_at,
+            }];
+            let taken_out = [(f.clone(), saved_at)];
+            let (lost, _, _) = vault.wrong_texts(&HashSet::new(), &[], &taken_out);
+            let want = Vec::from_iter((mask != 15).then(|| "user1 in f".to_string()));
+            assert_eq!(
+                lost, want,
+                "held the word {held_word}, line goes {line_goes}, later {later}, by the user {by_user}"
             );
         }
     });
