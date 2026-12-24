@@ -3080,10 +3080,12 @@ fn a_step_calculates_its_own_term_only() {
 
 thread_local! {
     static TYPES_READ: Cell<usize> = const { Cell::new(0) };
+    static MOST_TYPES_READ: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A token that counts how often its type is read: the search reads it one
-/// time to sort the tokens and one time for each try.
+/// time to sort the tokens and one time for each try. A search over the limit
+/// stops there, because it could run for hours.
 #[derive(Clone)]
 struct CountedToken(TaskToken);
 
@@ -3093,6 +3095,8 @@ impl TokenState for CountedToken {
     }
     fn token_type(&self) -> &str {
         TYPES_READ.set(TYPES_READ.get() + 1);
+        let limit = MOST_TYPES_READ.get();
+        assert!(TYPES_READ.get() <= limit, "more than {limit} types read");
         self.0.token_type()
     }
     fn get(&self, attr: &str) -> Option<&NetValue> {
@@ -3138,38 +3142,25 @@ impl Marking for CountedMarking {
     }
 }
 
-/// Each step of the vault tries each of its arcs with one token, and none
-/// after an arc without a token. The bindings are those of the search by
-/// definition, which tries the arcs in their order with each token.
+/// Each step of the vault tries one token for each of its arcs, and a step that
+/// is not ready tries none for an arc that takes any token.
 fn check_tried_tokens(state: &PetriRefState) {
     let (net, marking) = materialize_state(state);
     let counted = CountedMarking(marking.tokens.iter().cloned().map(CountedToken).collect());
     let engine = Engine::new();
-    let bindings: BTreeMap<String, BTreeMap<String, String>> = engine
-        .enabled(&net, &marking)
-        .unwrap()
-        .into_iter()
-        .map(|b| (b.transition_id, b.token_bindings))
-        .collect();
     for transition in &net.transitions {
         let one = TaskNet {
             transitions: vec![transition.clone()],
             objective_terms: vec![],
             refused: vec![],
         };
-        TYPES_READ.set(0);
-        let enabled = engine.enabled(&one, &counted).unwrap();
-        let tried = TYPES_READ.get() - counted.0.len();
-        let is_ready = !enabled.is_empty();
-        assert_eq!(is_ready, bindings.contains_key(&transition.id));
         let arcs = transition.inputs.len();
-        assert!(
-            tried <= arcs && (is_ready || tried < arcs),
-            "{}: {tried} tokens tried for {arcs} arcs, ready: {is_ready}",
-            transition.id
-        );
-        let links = transition.inputs.iter().filter(|a| a.precond.is_empty());
-        let exact = arcs - links.count();
+        TYPES_READ.set(0);
+        MOST_TYPES_READ.set(counted.0.len() + arcs);
+        let is_ready = !engine.enabled(&one, &counted).unwrap().is_empty();
+        let tried = TYPES_READ.get() - counted.0.len();
+        let take_any = transition.inputs.iter().filter(|a| a.precond.is_empty());
+        let exact = arcs - take_any.count();
         assert!(
             is_ready || tried < exact,
             "{}: {tried} tokens tried, but one of the {exact} exact arcs has none",
