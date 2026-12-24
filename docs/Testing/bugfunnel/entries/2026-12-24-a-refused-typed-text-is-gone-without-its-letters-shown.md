@@ -36,7 +36,10 @@ cases. The case was not run on a tree that sends the whole text.
   silent at a typed key. Not generatable, so the primary gap.
 - Litmus ORACLE: once the case is drawn, "each typed letter is stored one time
   or the person is told" goes red.
-- Model: `Keystroke.tla` has no refused write, so it cannot reach the state.
+- Model: SPEC-COVERAGE. At the time of the find `Keystroke.tla` had no refused
+  write and no text that waits in the session, so it could not reach the state.
+  Now it has the action `Refuse` and the property `NoSilentLoss`: each typed key
+  is in the store, or its editor still shows it, or a notice named it.
 
 ## Remedy
 - `crates/holon-frontend/src/typed_writes.rs`: a queue in the session keeps one
@@ -45,5 +48,18 @@ cases. The case was not run on a tree that sends the whole text.
 - `crates/holon-frontend/tests/typed_writes_session.rs` drives real editors
   against a store that accepts, refuses, fails before or after the write, panics
   before or after it, or stays silent.
-- Open: `Keystroke.tla` still has no refused write. The property tests of the
-  queue cover it.
+- The spec finds it: `NoSilentLoss` holds in `Keystroke_queue_refuse.cfg` and
+  is violated when one rule of the queue is off: `Keystroke_queue_refusedrops.cfg`
+  (a refused text is dropped), `Keystroke_queue_leavekeeps.cfg` (a leave does not
+  send the kept text), `Keystroke_queue_losssilent.cfg` (no notice names a text
+  that is given up).
+- The code is compared with the spec by
+  `every_editor_run_is_a_behaviour_of_the_keystroke_spec` in
+  `crates/holon-frontend/tests/keystroke_conformance.rs`, which draws refusals
+  and has fixed cases for them.
+- Not modelled: an uncertain answer (an error after the write may have
+  happened), the limit for a late answer, and the close of the app. The first
+  two are covered by `typed_letters_reach_the_store_once_or_the_person_is_told`.
+- Known limit: with an outside write that carries a new write_seq,
+  `NoSilentLoss` is violated (`Keystroke_queue_refusefresh.cfg`). By reading, no
+  code path makes such a write today.
