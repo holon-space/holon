@@ -148,8 +148,6 @@ pub(crate) fn typed_marks(
             let Some(at) = to[i] else { continue };
             let of_the_person = match from[i] {
                 Some(b) => shown[b] != mark,
-                // A new letter takes over the mark beside it: the person saw
-                // that one only when the text before the key had it there.
                 None => {
                     let left = from[..i].iter().flatten().next_back().copied();
                     let right = from[i..].iter().flatten().next().copied();
@@ -158,7 +156,7 @@ pub(crate) fn typed_marks(
                     let near = (0..i).rev().find(kept).or((i..to.len()).find(kept));
                     if let Some(near) = near
                         && wanted[near] == mark
-                        && shown[beside.clone()].iter().all(|m| *m == mark)
+                        && shown[beside].iter().all(|m| *m == mark)
                     {
                         // Typed with the mark around it: with the one stored
                         // there.
@@ -166,7 +164,7 @@ pub(crate) fn typed_marks(
                         written[at] = Some(false);
                         continue;
                     }
-                    mark.is_some() || shown[beside].contains(&held[at])
+                    true
                 }
             };
             if of_the_person {
