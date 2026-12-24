@@ -67,6 +67,15 @@ Two contracts follow:
 
 1. **Structural ops are commit points.** Any pending editor state flushes through the normal merge path *before* the op executes, in one ordered dispatch (a single task awaiting commit then op — two fire-and-forget dispatches can reorder). The op then always computes against the authority's current state. Canonical failure from violating this: `Split position 8 exceeds content length 3` (2026-06-11) — `split_block` computed against backend content (`"797"`) using the editor's cursor byte into its pending text (`"ßñ😀中797"`); a commit only on blur leaves the two divergent until a blur fires.
 
+   `FrontendSession` keeps this order for all frontends that write through operations (`crates/holon-frontend/src/typed_writes.rs`):
+   - Of each block at most one typed write is on the way. Keys typed meanwhile join into one waiting write, whose `before` is the last text the store was sent.
+   - An operation starts after the typed text of the blocks that it names. Undo, redo and `join_block` wait for the typed text of all blocks.
+   - A refused text goes again with the next key, and at once when the caret leaves the block or an operation needs it. After a second refusal the person sees a notice with the whole text, and the waiting operations on that block fail.
+   - A text whose write failed after the writer had started (`MayBeWritten`) is not sent again. The person sees a notice, because the text can be in the store already.
+   - A write without an answer is shown after `ANSWER_LIMIT`. It is neither cut off nor sent again.
+
+   The MCP server and the browser worker do not go through the session, so their undo does not wait for typed text. The TUI and blit editors write into the cell and have no answer to wait for.
+
 2. **Sync-boundary batching lives in connectors, not widgets.** Batching keystrokes inside the editor until blur implements a sync-boundary transaction inside a UI widget — the cursor then indexes a revision the authority has never seen. The transaction belongs at the authority↔external boundary (a connector batches toward its API; Loro batches via the CRDT), while UI→local-authority stays per-keystroke (debounce is a write-path detail, not an ownership change). Blur becomes a flush *hint*, not the commit mechanism.
 
 Intents that reference positions should carry an **anchor** (the revision the position was measured against, or a CRDT cursor via `anchor_cursor`), so the authority can transform the position if a merge landed in between — a bare byte offset is the same stale-pointer bug in miniature.
