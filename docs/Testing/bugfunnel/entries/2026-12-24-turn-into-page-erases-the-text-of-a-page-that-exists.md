@@ -45,8 +45,8 @@ authority, which has text that the SQL projection does not have yet.
 `BlockToPagePlan::page_write` then decides:
 
 - No page: create it. Its id comes from the first line of the text, its title.
-- A page with content (text, tags, properties or blocks): refuse. The notice
-  names the page.
+- The page of the line's title has content (text, tags, properties or blocks):
+  refuse. The notice names the page.
 - A page that was moved away: refuse. The notice names the page and its place.
 - A page that the line links to already: refuse. The notice names the page.
 - An empty page: complete it in place, with an inverse for each write.
@@ -58,6 +58,8 @@ keystone draws lines without children now, and the reference model has the same
 rule.
 
 ## Known limits
+- With a destination path, the pages on that path are not checked; main has the
+  same gap.
 - After a page was moved away, its old place cannot get a new page of the same
   title with this command, as after a rename (PageIdentityDeterminism.md §5.3).
 - A page that the command made in a document with an own `#+TODO:` ring holds
