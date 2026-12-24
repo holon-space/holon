@@ -10440,16 +10440,21 @@ mod tests {
     /// that ended as drawn, inside the sync worker's debounce window after
     /// the save worker went idle, inside the first dial of the kick-sync of a
     /// restarted share that knows two peers, or inside a dial of the loaded
-    /// share while nobody serves it.
+    /// share while nobody serves it: connected, or waiting for the close of
+    /// the endpoint, which a task of another share holds.
     #[derive(Clone, Copy, Debug)]
     enum StopInside {
         SaveDebounce,
         SaveWrite(HeldWrite),
         AfterSave(HeldWrite),
         SyncDebounce,
-        KickDial,
+        KickDial { panics: bool },
         UnservedDial,
+        DialWaitsForClose { other_panics: bool },
     }
+
+    const PLANTED_IN_KICK: &str = "planted panic of a kick-sync";
+    const PLANTED_IN_OTHER: &str = "planted panic of another share";
 
     /// How the share's workers end: the session stops, or the share is
     /// unshared or deleted.
@@ -10459,6 +10464,8 @@ mod tests {
         Unshare,
         Delete,
     }
+
+    const OTHER_SHARE: &str = "another-share";
 
     /// Only detects a hang of an event wait.
     const STOP_HANG: Duration = Duration::from_secs(60);
@@ -10493,7 +10500,7 @@ mod tests {
             let id: SharedTreeId = serde_json::from_value(json["shared_tree_id"].clone()).unwrap();
             // Peers that take a connection and never answer on it.
             let mut silent = Vec::new();
-            if let StopInside::KickDial = at {
+            if let StopInside::KickDial { .. } = at {
                 for _ in 0..2 {
                     let peer =
                         create_endpoint(vec![make_alpn(crate::iroh_advertiser::ALPN_PREFIX, &id)])
@@ -10525,7 +10532,7 @@ mod tests {
                 |kicks: &[tokio::task::AbortHandle]| kicks.iter().any(|kick| !kick.is_finished());
             let mut kick_dial = None;
             let mut blocked_kick = None;
-            if let StopInside::KickDial = at {
+            if let StopInside::KickDial { panics } = at {
                 backend
                     .stop_workers()
                     .await
@@ -10556,7 +10563,7 @@ mod tests {
                     .kicks
                     .lock()
                     .unwrap()
-                    .push((sid("another-share"), other_share));
+                    .push((sid(OTHER_SHARE), other_share));
                 if !matches!(end, End::Stop) {
                     let drop_waits = backend
                         .advertiser_for_test()
@@ -10569,11 +10576,20 @@ mod tests {
                         started.send(()).expect("the case waits for the start");
                         // Err: the case dropped its sender.
                         let _ = blocked.recv();
+                        if panics {
+                            panic!("{PLANTED_IN_KICK}");
+                        }
                     });
                     starts.await.expect("the blocked kick-sync starts");
                     kicks.push(kick.abort_handle());
                     backend.kicks.lock().unwrap().push((id.clone(), kick));
                     blocked_kick = Some((drop_waits, blocker, kicks.clone()));
+                } else if panics {
+                    let kick = tokio::spawn(async { panic!("{PLANTED_IN_KICK}") });
+                    while !kick.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                    backend.kicks.lock().unwrap().push((id.clone(), kick));
                 }
                 kick_dial = Some((kicks, conn, other, other_kick));
             }
@@ -10600,7 +10616,66 @@ mod tests {
                 let conn = tokio::time::timeout(STOP_HANG, accept(peer.clone()))
                     .await
                     .map_err(|_| "the unserved dial never connected: hung".to_string())?;
-                unserved_dial = Some((running, dial, conn, peer));
+                unserved_dial = Some((running, dial, Some(conn), peer));
+            }
+            let mut other_in_close = None;
+            if let StopInside::DialWaitsForClose { other_panics } = at {
+                let adv = backend.advertiser_for_test().clone();
+                let peer = create_endpoint(vec![make_alpn(
+                    crate::iroh_advertiser::ALPN_PREFIX,
+                    OTHER_SHARE,
+                )])
+                .await
+                .map_err(|e| format!("bind a silent peer: {e:#}"))?;
+                let (release, released) = tokio::sync::oneshot::channel::<()>();
+                let (importing, imports) = tokio::sync::oneshot::channel::<()>();
+                let (dialling, to) = (adv.clone(), peer.addr());
+                let other = tokio::spawn(async move {
+                    dialling
+                        .dial(OTHER_SHARE, to, None, move |_conn| async move {
+                            importing.send(()).expect("the case waits for the import");
+                            // Err: the case dropped its sender.
+                            let _ = released.await;
+                            if other_panics {
+                                panic!("{PLANTED_IN_OTHER}");
+                            }
+                            Ok(())
+                        })
+                        .await
+                });
+                let conn = tokio::time::timeout(STOP_HANG, accept(peer.clone()))
+                    .await
+                    .map_err(|_| "the dial of another share never connected: hung".to_string())?;
+                // An abort before the import would end the dial at once.
+                tokio::time::timeout(STOP_HANG, imports)
+                    .await
+                    .map_err(|_| {
+                        "the dial of another share never ran its import: hung".to_string()
+                    })?
+                    .map_err(|_| "the dial of another share ended before its import".to_string())?;
+                other.abort();
+                assert!(other.await.is_err_and(|e| e.is_cancelled()));
+                let (closer, last) = (adv.clone(), id.clone());
+                let closing = tokio::spawn(async move { closer.drop_share(&last).await });
+                tokio::time::timeout(STOP_HANG, async {
+                    while adv.endpoint_addr().is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "the last drop never began the close: hung".to_string())?;
+                let alive = Arc::new(());
+                let running = Arc::downgrade(&alive);
+                let (dialled, to) = (id.clone(), peer.addr());
+                let dial = tokio::spawn(async move {
+                    adv.dial(&dialled, to, None, move |conn| async move {
+                        let _alive = alive;
+                        Ok(conn.closed().await)
+                    })
+                    .await
+                });
+                unserved_dial = Some((running, dial, None, peer));
+                other_in_close = Some((release, closing, conn));
             }
             let doc = backend.manager.get_doc(&id).unwrap();
             let held = match at {
@@ -10669,12 +10744,54 @@ mod tests {
                     .chain(sync.values().map(|w| Box::pin(w.handle.finished())))
                     .collect()
             };
+            let mut waited_for_other = false;
             let ending = async {
-                match end {
-                    End::Stop => backend.stop_workers().await,
-                    End::Unshare => backend.unshare(&mount).await.map(|_| ()),
-                    End::Delete => backend.exit_share(id.as_str(), ExitRoot::WithSubtree).await,
-                }
+                let adv = backend.advertiser_for_test().clone();
+                let ending = async {
+                    match end {
+                        End::Stop => backend.stop_workers().await,
+                        End::Unshare => backend.unshare(&mount).await.map(|_| ()),
+                        End::Delete => backend.exit_share(id.as_str(), ExitRoot::WithSubtree).await,
+                    }
+                };
+                tokio::pin!(ending);
+                let Some((release, closing, _conn)) = other_in_close else {
+                    return ending.await;
+                };
+                // Only a stop of the session waits for the other share. A stop
+                // that comes after the close has no failure to report.
+                let early = match end {
+                    End::Stop => {
+                        let stopped = async {
+                            while !adv.is_stopped() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        };
+                        tokio::select! {
+                            ended = &mut ending => Some(ended),
+                            stopped = tokio::time::timeout(STOP_HANG, stopped) => {
+                                stopped.expect("the stop never reached the endpoint: hung");
+                                None
+                            }
+                        }
+                    }
+                    End::Unshare | End::Delete => {
+                        let limit = Duration::from_secs(10);
+                        let early = tokio::time::timeout(limit, &mut ending).await.ok(); // ALLOW(ok): a timeout is the finding
+                        waited_for_other = early.is_none();
+                        early
+                    }
+                };
+                release.send(()).expect("the task of the other share runs");
+                let ended = match early {
+                    Some(ended) => ended,
+                    None => ending.await,
+                };
+                closing
+                    .await
+                    .expect("drop task")
+                    .expect("the last drop fails only for its own share");
+                ended
             };
             // The first failure of the order "the kicks end, then the drop".
             let kick_order = async {
@@ -10730,13 +10847,33 @@ mod tests {
             }
             finished.retain_mut(|task| task.as_mut().now_or_never().is_none());
             let mut failures = Vec::new();
+            if waited_for_other {
+                failures.push(format!("the {end:?} waited for the task of another share"));
+            }
             failures.extend(kick_order.map(|failure| format!("the {end:?} {failure}")));
-            if dial_ran {
+            // A stop of the session refuses a dial that waits for the close,
+            // but does not wait for its end.
+            let refused = matches!((end, at), (End::Stop, StopInside::DialWaitsForClose { .. }));
+            if dial_ran && !refused {
                 failures.push(format!(
                     "a dial of the share still ran when the {end:?} returned"
                 ));
             }
-            if let Some((_, dial, ..)) = unserved_dial {
+            if let Some((_, mut dial, _conn, peer)) = unserved_dial {
+                if refused {
+                    tokio::select! {
+                        biased;
+                        _ = peer.accept() => failures.push(
+                            "the waiting dial reached the peer after the stop".to_string(),
+                        ),
+                        ended = tokio::time::timeout(STOP_HANG, &mut dial) => match ended {
+                            Ok(Ok(Err(e))) if e.downcast_ref::<EndpointStopped>().is_some() => {}
+                            other => failures.push(format!(
+                                "the waiting dial: expected the refusal of the stop, got {other:?}"
+                            )),
+                        },
+                    }
+                }
                 dial.abort();
             }
             if let Some((kicks, _held, other, other_kick)) = kick_dial {
@@ -10786,12 +10923,29 @@ mod tests {
                     End::Stop,
                     StopInside::SaveWrite(HeldWrite::FailsLasting)
                         | StopInside::AfterSave(HeldWrite::FailsLasting)
-                ) | (_, StopInside::SaveWrite(HeldWrite::Panics))
+                ) | (
+                    End::Stop,
+                    StopInside::DialWaitsForClose { other_panics: true }
+                ) | (
+                    _,
+                    StopInside::SaveWrite(HeldWrite::Panics)
+                        | StopInside::KickDial { panics: true }
+                )
             );
+            let planted = match at {
+                StopInside::KickDial { panics: true } => PLANTED_IN_KICK,
+                StopInside::DialWaitsForClose { other_panics: true } => PLANTED_IN_OTHER,
+                _ => "",
+            };
+            // A stop names the share whose task failed.
+            let named = match at {
+                StopInside::DialWaitsForClose { .. } => OTHER_SHARE,
+                _ => id.as_str(),
+            };
             let expected = match (fails, end) {
                 (false, _) => "Ok".to_string(),
-                (true, End::Stop) => format!("an Err naming share {id}"),
-                (true, _) => format!("an Err naming share {id} and the {end:?}"),
+                (true, End::Stop) => format!("an Err naming share {named}, {planted:?}"),
+                (true, _) => format!("an Err naming share {named} and the {end:?}, {planted:?}"),
             };
             match (&ended, fails) {
                 (Ok(()), false) => {}
@@ -10799,7 +10953,8 @@ mod tests {
                     "the failed worker's {end:?}: expected {expected}, got Ok"
                 )),
                 (Err(e), true)
-                    if format!("{e:#}").contains(id.as_str())
+                    if format!("{e:#}").contains(named)
+                        && format!("{e:#}").contains(planted)
                         && (matches!(end, End::Stop)
                             || format!("{e:#}").contains(&format!("{end:?}"))) => {}
                 (Err(e), _) => {
@@ -10850,6 +11005,19 @@ mod tests {
                     if backend.snapshot_store().exists(&id) {
                         failures.push(format!("the {end:?}d share's snapshot is on disk"));
                     }
+                    let global = backend
+                        .global_doc()
+                        .await
+                        .map_err(|e| format!("open the global doc: {e:#}"))?;
+                    let mounted = global
+                        .with_read(|doc| {
+                            let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
+                            Ok(shared_tree::find_mount_node(&tree, &id).is_some())
+                        })
+                        .map_err(|e| format!("read the mounts: {e:#}"))?;
+                    if mounted {
+                        failures.push(format!("the {end:?}d share's mount is still there"));
+                    }
                 }
             }
             if failures.is_empty() {
@@ -10896,14 +11064,25 @@ mod tests {
             (1, StopInside::SaveWrite(Panics), false, End::Delete, false),
             (1, StopInside::SaveDebounce, false, End::Unshare, true),
             (1, StopInside::SaveDebounce, false, End::Delete, true),
-            (1, StopInside::KickDial, false, End::Stop, false),
-            (1, StopInside::KickDial, false, End::Unshare, false),
-            (1, StopInside::KickDial, false, End::Delete, false),
             (1, StopInside::UnservedDial, false, End::Stop, false),
             (1, StopInside::UnservedDial, false, End::Unshare, false),
             (1, StopInside::UnservedDial, false, End::Delete, false),
         ]
         .into_iter()
+        .chain(
+            [
+                StopInside::KickDial { panics: false },
+                StopInside::KickDial { panics: true },
+                StopInside::DialWaitsForClose {
+                    other_panics: false,
+                },
+                StopInside::DialWaitsForClose { other_panics: true },
+            ]
+            .into_iter()
+            .flat_map(|at| {
+                [End::Stop, End::Unshare, End::Delete].map(|end| (1, at, false, end, false))
+            }),
+        )
         .map(|(commits, at, unreachable_peer, end, admission)| {
             (commits, at, unreachable_peer, end, admission, false)
         })
@@ -10957,8 +11136,11 @@ mod tests {
                         Just(StopInside::AfterSave(FailsLasting)),
                         Just(StopInside::SaveWrite(Panics)),
                         Just(StopInside::SyncDebounce),
-                        Just(StopInside::KickDial),
-                        Just(StopInside::UnservedDial)
+                        any::<bool>().prop_map(|panics| StopInside::KickDial { panics }),
+                        Just(StopInside::UnservedDial),
+                        any::<bool>().prop_map(|other_panics| StopInside::DialWaitsForClose {
+                            other_panics
+                        })
                     ],
                     any::<bool>(),
                     prop_oneof![Just(End::Stop), Just(End::Unshare), Just(End::Delete)],

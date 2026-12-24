@@ -16,6 +16,7 @@ use std::sync::Weak;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use futures::future::join_all;
 use holon_api::sharing::Capabilities;
 use holon_conditions::condition_bus::Condition;
 use holon_conditions::condition_bus::ConditionBus;
@@ -34,6 +35,7 @@ use tokio::task::JoinError;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tracing::debug;
+use tracing::error;
 use tracing::warn;
 
 use crate::iroh_sync_adapter::connection_remote_addr;
@@ -155,16 +157,50 @@ struct CalledDial {
     ended: Closed,
 }
 
-/// `Closed` is set when the endpoint before has closed. A binder waits for it,
-/// so two endpoints with the device key never exist at once.
+/// A binder waits for the close of the endpoint before, so two endpoints with
+/// the device key never exist at once.
 enum Phase {
-    Unbound(Closed),
+    Unbound(Closing),
     Bound(Box<Bound>),
-    Stopped(Closed),
+    Stopped(Closing),
 }
 
 type CloseResult = Option<std::result::Result<(), String>>;
 type Closed = watch::Receiver<CloseResult>;
+
+/// The close of an endpoint, from its begin on.
+#[derive(Clone)]
+struct Closing {
+    /// Set when the endpoint has closed and all its work has ended.
+    closed: Closed,
+    /// The end of the work of each share, so the end of one share does not
+    /// wait for the others.
+    shares: HashMap<String, Closed>,
+    draining: Vec<Drain>,
+}
+
+impl Closing {
+    fn ended() -> Self {
+        Self {
+            closed: watch::channel(Some(Ok(()))).1,
+            shares: HashMap::new(),
+            draining: Vec::new(),
+        }
+    }
+
+    /// The end of the work of `id`, while the close runs. After it the
+    /// failures are with whoever closed.
+    fn work_of(&self, id: &str) -> Option<Closed> {
+        let runs = self.closed.borrow().is_none();
+        self.shares.get(id).filter(|_| runs).cloned()
+    }
+}
+
+/// Sets what a `Closing` shows.
+struct CloseSignals {
+    closed: CloseSignal,
+    shares: HashMap<String, CloseSignal>,
+}
 
 struct Bound {
     life: u64,
@@ -197,6 +233,25 @@ impl Bound {
                 .work
                 .values()
                 .all(|w| w.dials.iter().all(|d| d.ended()))
+    }
+
+    fn begin_close(&self) -> (CloseSignals, Closing) {
+        let (signal, closed) = CloseSignal::new();
+        let mut signals = CloseSignals {
+            closed: signal,
+            shares: HashMap::new(),
+        };
+        let mut closing = Closing {
+            closed,
+            shares: HashMap::new(),
+            draining: self.draining.clone(),
+        };
+        for id in self.work.keys() {
+            let (signal, ended) = CloseSignal::new();
+            signals.shares.insert(id.clone(), signal);
+            closing.shares.insert(id.clone(), ended);
+        }
+        (signals, closing)
     }
 
     fn work(&mut self, id: &str) -> &mut Work {
@@ -258,6 +313,10 @@ impl Work {
     }
 }
 
+fn drains_of(drains: &[Drain], id: &str) -> Vec<Drain> {
+    drains.iter().filter(|d| d.id == id).cloned().collect()
+}
+
 fn reap(tasks: &mut JoinSet<()>, failures: &mut Vec<String>) {
     while let Some(r) = tasks.try_join_next() {
         record(r, failures);
@@ -311,10 +370,6 @@ impl Drop for CloseSignal {
             }
         });
     }
-}
-
-fn closed_now() -> Closed {
-    watch::channel(Some(Ok(()))).1
 }
 
 async fn wait_closed(mut closed: Closed) -> Result<()> {
@@ -425,21 +480,14 @@ impl Drop for DialEnd {
         if bound.life != self.life || !bound.idle() {
             return;
         }
-        let (signal, closed) = CloseSignal::new();
-        let Phase::Bound(bound) = std::mem::replace(&mut device.phase, Phase::Unbound(closed))
+        let (signals, closing) = bound.begin_close();
+        let Phase::Bound(bound) = std::mem::replace(&mut device.phase, Phase::Unbound(closing))
         else {
             unreachable!("matched Bound above")
         };
         drop(device);
         let closer = inner.clone();
-        let closed = signal.0.subscribe();
-        tokio::spawn(async move {
-            closer.close_bound(*bound, signal).await;
-            // No caller waits for this close.
-            if let Err(e) = wait_closed(closed).await {
-                warn!("[advertiser] the close after the last dial failed: {e:#}");
-            }
-        });
+        tokio::spawn(async move { closer.close_and_log(*bound, signals).await });
     }
 }
 
@@ -552,7 +600,7 @@ impl IrohAdvertiser {
                 degraded_bus: None,
                 bind_gate: tokio::sync::Mutex::new(()),
                 device: Mutex::new(Device {
-                    phase: Phase::Unbound(closed_now()),
+                    phase: Phase::Unbound(Closing::ended()),
                     epoch: 0,
                     next_life: 0,
                     called: Vec::new(),
@@ -701,8 +749,9 @@ impl IrohAdvertiser {
     /// began before runs: no connection, no dial called before (also before
     /// the start, or one that still waits) and no task of an earlier drop. The
     /// endpoint closes if it then serves nothing and no dial runs. A panic of a
-    /// task of the share is returned as an error. For a share that nobody
-    /// serves its dials end too, and the result is an error.
+    /// task of the share is returned as an error, one of another share that
+    /// this close meets goes to the log. For a share that nobody serves its
+    /// dials end too, and the result is an error.
     pub async fn drop_share(&self, shared_tree_id: &str) -> Result<()> {
         anyhow::ensure!(
             self.end_work_of(shared_tree_id).await?,
@@ -759,12 +808,18 @@ impl IrohAdvertiser {
         }
     }
 
+    /// A stop of the endpoint took effect; it can still wait for the close.
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(self.inner.device().phase, Phase::Stopped(_))
+    }
+
     /// Wait until the endpoint closed when nothing is bound; Err while bound.
     #[cfg(test)]
     pub(crate) async fn closed(&self) -> Result<()> {
         let closed = match &self.inner.device().phase {
             Phase::Bound(_) => anyhow::bail!("the device endpoint is bound"),
-            Phase::Unbound(c) | Phase::Stopped(c) => c.clone(),
+            Phase::Unbound(c) | Phase::Stopped(c) => c.closed.clone(),
         };
         wait_closed(closed).await
     }
@@ -921,11 +976,11 @@ impl Inner {
                 let epoch = device.epoch;
                 match &mut device.phase {
                     Phase::Bound(bound) => return register(bound),
-                    Phase::Unbound(closed) | Phase::Stopped(closed) => {
-                        if closed.borrow().is_some() {
+                    Phase::Unbound(closing) | Phase::Stopped(closing) => {
+                        if closing.closed.borrow().is_some() {
                             break epoch;
                         }
-                        closed.clone()
+                        closing.closed.clone()
                     }
                 }
             };
@@ -992,21 +1047,22 @@ impl Inner {
     /// Ends the serve, if there is one, and all work of the share. True if the
     /// share was served.
     async fn drop_share(self: &Arc<Self>, shared_tree_id: &str) -> Result<bool> {
-        let mut dials = Vec::new();
-        let (served, work, earlier, closing, closed, done) = {
+        let mut ends = Vec::new();
+        let (served, work, earlier, close, done) = {
             let mut guard = self.device();
             let device = &mut *guard;
             for dial in device.called.iter().filter(|d| d.id == shared_tree_id) {
                 dial.ctl.stop();
-                dials.push(dial.ended.clone());
+                ends.push(dial.ended.clone());
             }
             match &mut device.phase {
-                Phase::Unbound(closed) | Phase::Stopped(closed) => {
-                    // A close under way took the tasks of these dials, and
-                    // has their panics.
-                    let closing = !dials.is_empty() && closed.borrow().is_none();
-                    let closed = closing.then(|| closed.clone());
-                    (false, Work::default(), Vec::new(), None, closed, None)
+                Phase::Unbound(closing) | Phase::Stopped(closing) => {
+                    // A dial that this endpoint had is in the work that the
+                    // close took. One that waits for the close is only in
+                    // `called`.
+                    ends.extend(closing.work_of(shared_tree_id));
+                    let earlier = drains_of(&closing.draining, shared_tree_id);
+                    (false, Work::default(), earlier, None, None)
                 }
                 Phase::Bound(bound) => {
                     let served = bound.shares.remove(shared_tree_id).is_some();
@@ -1016,29 +1072,24 @@ impl Inner {
                     let work = bound.work.remove(shared_tree_id).unwrap_or_default();
                     work.stop();
                     bound.draining.retain(|d| !*d.done.borrow());
-                    let earlier: Vec<Drain> = bound
-                        .draining
-                        .iter()
-                        .filter(|d| d.id == shared_tree_id)
-                        .cloned()
-                        .collect();
-                    if bound.idle() {
-                        let (signal, closed) = CloseSignal::new();
+                    let earlier = drains_of(&bound.draining, shared_tree_id);
+                    let (done, rx) = watch::channel(false);
+                    bound.draining.push(Drain {
+                        id: shared_tree_id.to_owned(),
+                        done: rx,
+                    });
+                    let close = if bound.idle() {
+                        let (signals, closing) = bound.begin_close();
                         let Phase::Bound(bound) =
-                            std::mem::replace(&mut device.phase, Phase::Unbound(closed.clone()))
+                            std::mem::replace(&mut device.phase, Phase::Unbound(closing))
                         else {
                             unreachable!("matched Bound above")
                         };
-                        let closing = Some((bound, signal));
-                        (served, work, earlier, closing, Some(closed), None)
+                        Some((bound, signals))
                     } else {
-                        let (done, rx) = watch::channel(false);
-                        bound.draining.push(Drain {
-                            id: shared_tree_id.to_owned(),
-                            done: rx,
-                        });
-                        (served, work, earlier, None, None, Some(done))
-                    }
+                        None
+                    };
+                    (served, work, earlier, close, Some(done))
                 }
             }
         };
@@ -1049,19 +1100,14 @@ impl Inner {
         if let Some(done) = done {
             done.send_replace(true);
         }
-        if let Some((bound, signal)) = closing {
-            self.close_bound(*bound, signal).await;
+        if let Some((bound, signals)) = close {
+            self.close_and_log(*bound, signals).await;
         }
-        if let Some(closed) = closed
-            && let Err(e) = wait_closed(closed).await
-        {
-            failures.push(format!("{e:#}"));
-        }
-        for mut ended in dials {
+        for mut ended in ends {
             let ended = ended
                 .wait_for(Option::is_some)
                 .await
-                .map_err(|_| anyhow!("the end signal of a dial ended unset"))?;
+                .map_err(|_| anyhow!("the end signal of the share's work ended unset"))?;
             if let Some(Err(e)) = &*ended {
                 failures.push(e.clone());
             }
@@ -1072,22 +1118,24 @@ impl Inner {
     }
 
     async fn close_all(self: &Arc<Self>) -> Result<()> {
-        let (to_close, closed) = {
+        let (close, closed) = {
             let mut device = self.device();
             device.epoch += 1;
             match &device.phase {
-                Phase::Bound(_) => {
-                    let (signal, closed) = CloseSignal::new();
+                Phase::Bound(bound) => {
+                    let (signals, closing) = bound.begin_close();
+                    let closed = closing.closed.clone();
                     let Phase::Bound(bound) =
-                        std::mem::replace(&mut device.phase, Phase::Stopped(closed.clone()))
+                        std::mem::replace(&mut device.phase, Phase::Stopped(closing))
                     else {
                         unreachable!("matched Bound above")
                     };
-                    (Some((bound, signal)), closed)
+                    (Some((bound, signals)), closed)
                 }
-                Phase::Unbound(closed) | Phase::Stopped(closed) => {
-                    let closed = closed.clone();
-                    device.phase = Phase::Stopped(closed.clone());
+                Phase::Unbound(closing) | Phase::Stopped(closing) => {
+                    let closing = closing.clone();
+                    let closed = closing.closed.clone();
+                    device.phase = Phase::Stopped(closing);
                     if closed.borrow().is_some() {
                         return Ok(());
                     }
@@ -1095,8 +1143,8 @@ impl Inner {
                 }
             }
         };
-        if let Some((bound, signal)) = to_close {
-            self.close_bound(*bound, signal).await;
+        if let Some((bound, signals)) = close {
+            self.close_bound(*bound, signals).await;
         }
         wait_closed(closed).await
     }
@@ -1118,7 +1166,16 @@ impl Inner {
         failures
     }
 
-    async fn close_bound(&self, mut bound: Bound, signal: CloseSignal) {
+    /// A close that no caller asked for: its failures belong to no result.
+    async fn close_and_log(&self, bound: Bound, signals: CloseSignals) {
+        let closed = signals.closed.0.subscribe();
+        self.close_bound(bound, signals).await;
+        if let Err(e) = wait_closed(closed).await {
+            error!("[advertiser] {e:#}");
+        }
+    }
+
+    async fn close_bound(&self, mut bound: Bound, mut signals: CloseSignals) {
         for work in bound.work.values() {
             work.stop();
         }
@@ -1130,12 +1187,21 @@ impl Inner {
         while let Some(r) = bound.handshakes.join_next().await {
             record(r, &mut failures);
         }
-        for (_, work) in bound.work.drain() {
-            failures.extend(work.join().await);
-        }
+        let works = bound.work.drain().map(|(id, work)| {
+            let signal = signals
+                .shares
+                .remove(&id)
+                .expect("the close has a signal for the work of each share");
+            async move {
+                let result = failures_result(work.join().await);
+                signal.set(result.clone());
+                result.err().map(|e| format!("share {id}: {e}"))
+            }
+        });
+        failures.extend(join_all(works).await.into_iter().flatten());
         failures.extend(self.drained(std::mem::take(&mut bound.draining)).await);
         release(bound.endpoint);
-        signal.set(failures_result(failures));
+        signals.closed.set(failures_result(failures));
     }
 }
 

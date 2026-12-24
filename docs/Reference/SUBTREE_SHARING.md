@@ -277,6 +277,9 @@ from the same endpoint, so a peer always sees the device key.
   when no share is served and no dial for an unserved share runs.
 - A drop of one share ends only the connections of that share, and returns
   after the tasks of that share have ended.
+  The drop of the last share closes the endpoint, so it also waits for work of
+  other shares that still ends. An error of that work is not an error of the
+  drop: the log names it with its share.
 - After `close_all` a dial fails with "endpoint stopped"; only a new start
   binds again.
 - The device port is in the file `.device.port` of the shares directory. The

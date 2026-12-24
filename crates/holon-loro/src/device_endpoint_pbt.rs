@@ -381,6 +381,11 @@ enum DialStep {
     /// It binds the endpoint itself.
     Binding,
     Import,
+    /// It waits for the close of an endpoint that still runs an import of
+    /// another share, whose task then panics or not.
+    Close {
+        other_panics: bool,
+    },
 }
 
 /// The endpoint when a share ends. A dial inside its import holds the close,
@@ -402,6 +407,16 @@ fn share_ends(s: usize) -> Vec<Op> {
         (false, Unbound, &[NoDial, TaskStart, Gate, Binding, Import]),
         (false, Bound, &[NoDial, TaskStart, Import]),
         (false, Stopped, &[NoDial, TaskStart, Gate, Import]),
+        (
+            false,
+            Unbound,
+            &[
+                Close {
+                    other_panics: false,
+                },
+                Close { other_panics: true },
+            ],
+        ),
     ] {
         for &dial in dials {
             for panics in [false, true] {
@@ -512,6 +527,7 @@ enum Op {
         by: End,
     },
     UnservedDialPanics,
+    LastDropAfterPanic,
     EndShare {
         share: usize,
         served: bool,
@@ -1015,7 +1031,8 @@ impl Rig {
                 cancel,
             } => Box::pin(self.end_beside_held_drop(by, inbound, panic, cancel)).await,
             Op::EndBesideHeldHandshake { by } => Box::pin(self.end_beside_held_handshake(by)).await,
-            Op::UnservedDialPanics => self.unserved_dial_panics().await,
+            Op::UnservedDialPanics => self.unserved_dial_panics(false).await,
+            Op::LastDropAfterPanic => self.unserved_dial_panics(true).await,
             Op::EndShare {
                 share,
                 served,
@@ -1588,7 +1605,7 @@ impl Rig {
                     .expect("dial task");
                 assert!(
                     started.elapsed() < STOP_BOUND,
-                    "the stop took {:?}",
+                    "the stop did not end the dial within {STOP_BOUND:?}: {:?}",
                     started.elapsed()
                 );
                 let e = result.expect_err("a stopped dial");
@@ -2712,7 +2729,8 @@ impl Rig {
 
     /// S ends, served or not, while a dial of it is at `step`: when the end
     /// returns, the task of the dial has ended and its panic is in the error.
-    /// Without a dial the end is Ok. A dial of another share goes on.
+    /// Without a dial the end is Ok. A dial of another share goes on, and its
+    /// panic is no error of S or of the last drop that closes the endpoint.
     async fn end_share(
         &mut self,
         a: usize,
@@ -2729,6 +2747,7 @@ impl Rig {
         self.count(format!(
             "EndShare/served={served}/{endpoint:?}/{step:?}/panics={panics}"
         ));
+        let (log, _subscriber) = CapturedLog::install();
         self.serve_nothing().await;
         if self.m.stopped {
             self.start(b).await;
@@ -2763,6 +2782,9 @@ impl Rig {
             },
         );
         let mut first = None;
+        let mut closing = None;
+        // The share whose import runs while the endpoint closes.
+        let mut held_in_close = None;
         let (hold, mut dial) = match step {
             DialStep::NoDial => {
                 drop(dialling);
@@ -2800,14 +2822,41 @@ impl Rig {
                 self.m.pinned_at_peer[0][a] = true;
                 (Some(hold), Some(dial))
             }
+            DialStep::Close { other_panics } => {
+                let last = (a + 2) % SHARES;
+                self.start(last).await;
+                let k = self.fresh_key("peer");
+                edit(&self.peers[1].docs[b], &k);
+                let import = arm_import(&self.shares[b].doc);
+                let other_panics_at_end = Arc::new(AtomicBool::new(false));
+                let mut other = tokio::spawn(self.dev_dial_with(
+                    b,
+                    self.peers[1].addr(),
+                    DialAlive {
+                        _alive: Arc::new(()),
+                        panics: other_panics_at_end.clone(),
+                    },
+                ));
+                import_reached(&import, &mut other).await;
+                other_panics_at_end.store(other_panics, Ordering::SeqCst);
+                self.m.pinned_at_peer[1][b] = true;
+                other.abort();
+                settle().await;
+                closing = Some(self.close_by_last_drop(last).await);
+                held_in_close = Some((b, other_panics, Some(import)));
+                let dial = tokio::spawn(dialling);
+                settle().await;
+                (None, Some(dial))
+            }
         };
 
-        let mut closing = None;
         match (endpoint, step) {
             (EndpointIs::Stopped, DialStep::Import) => {
                 let dev = self.dev.clone();
                 closing = Some(tokio::spawn(async move { dev.close_all().await }));
                 self.m.stopped = true;
+                held_in_close = Some((a, panics, None));
+                eventually("the close begins", || self.dev.endpoint_addr().is_none()).await;
             }
             (EndpointIs::Stopped, _) => self.close_all().await,
             (EndpointIs::Unbound, DialStep::Import) => {
@@ -2815,14 +2864,10 @@ impl Rig {
                 // closes the endpoint although the import still runs.
                 dial.take().expect("a dial runs").abort();
                 settle().await;
-                let (dev, id) = (self.dev.clone(), self.shares[b].id.clone());
-                closing = Some(tokio::spawn(async move { dev.drop_share(&id).await }));
-                self.m.served.remove(&b);
+                closing = Some(self.close_by_last_drop(b).await);
+                held_in_close = Some((a, panics, None));
             }
             _ => {}
-        }
-        if closing.is_some() {
-            eventually("the close begins", || self.dev.endpoint_addr().is_none()).await;
         }
 
         let (dev, id) = (self.dev.clone(), self.shares[a].id.clone());
@@ -2831,7 +2876,13 @@ impl Rig {
             assert!(!returned_early(&mut ending).await, "{RAN}");
             hold.as_ref().expect("the dial is held").release();
         }
-        let ended = bounded("the teardown", ending).await.expect("task");
+        let ended = if matches!(step, DialStep::Close { .. }) {
+            let what = "the end of a share beside the held import of another share";
+            within(STOP_BOUND, what, ending).await
+        } else {
+            bounded("the teardown", ending).await
+        }
+        .expect("task");
         assert_eq!(running.strong_count(), 0, "{RAN}");
         self.m.served.remove(&a);
         if panics {
@@ -2842,11 +2893,22 @@ impl Rig {
         }
 
         if let Some(closing) = closing {
+            let (held, panicked, import) = held_in_close.expect("the close waits for an import");
+            if let Some(import) = import {
+                import.release();
+            }
             let closed = bounded("the close beside the teardown", closing)
                 .await
                 .expect("task");
-            assert_eq!(closed.is_err(), panics, "{closed:?}");
-            self.m.close_panicked = panics;
+            if endpoint == EndpointIs::Stopped {
+                assert_eq!(closed.is_err(), panicked, "{closed:?}");
+            } else {
+                closed.unwrap_or_else(|e| {
+                    panic!("the last drop failed for the work of another share: {e:#}")
+                });
+                self.assert_logged(&log, held, PLANTED_AT_END, panicked);
+            }
+            self.m.close_panicked = panicked;
         }
         if let Some(dial) = dial {
             let result = bounded("the ended dial", dial).await.expect("dial task");
@@ -2878,18 +2940,55 @@ impl Rig {
         }
     }
 
-    /// The task of a dial for a share that is not served panics; the end of
-    /// that dial closes the endpoint, and the panic reaches the log.
-    async fn unserved_dial_panics(&mut self) {
+    /// The drop of `last`, the only served share, on its way to the close of
+    /// the endpoint, which an import still holds.
+    async fn close_by_last_drop(&mut self, last: usize) -> tokio::task::JoinHandle<Result<()>> {
+        let (dev, id) = (self.dev.clone(), self.shares[last].id.clone());
+        let closing = tokio::spawn(async move { dev.drop_share(&id).await });
+        self.m.served.remove(&last);
+        eventually("the close begins", || self.dev.endpoint_addr().is_none()).await;
+        closing
+    }
+
+    /// The log has an error with the panic and the share it came from, or
+    /// no line with the panic.
+    fn assert_logged(&self, log: &CapturedLog, s: usize, panic: &str, panicked: bool) {
+        let log = log.take();
+        let errors = log
+            .lines()
+            .filter(|l| l.contains("ERROR") && l.contains(panic))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            !errors.is_empty(),
+            panicked,
+            "the log has a panic of a share as an error exactly when one happened: {log}"
+        );
+        assert!(
+            errors.iter().all(|l| l.contains(&self.shares[s].id)),
+            "the logged panic does not name its share {}: {errors:?}",
+            self.shares[s].id
+        );
+    }
+
+    /// The task of a dial for a share that is not served panics. The endpoint
+    /// closes at the end of that dial, or later at the drop of the last served
+    /// share, which does not fail for it. The panic reaches the log.
+    async fn unserved_dial_panics(&mut self, beside_served: bool) {
         let (b, q) = (1, 1);
         if !self.peer_admits(b, q) {
             return;
         }
-        self.count("UnservedDialPanics");
+        self.count(if beside_served {
+            "LastDropAfterPanic"
+        } else {
+            "UnservedDialPanics"
+        });
         self.serve_nothing().await;
-        if self.m.stopped {
+        if self.m.stopped || beside_served {
             self.start(0).await;
-            self.drop_share(0).await;
+        }
+        if !beside_served {
+            self.serve_nothing().await;
         }
         let (log, _subscriber) = CapturedLog::install();
         let planted = "planted panic in an unserved dial";
@@ -2909,16 +3008,20 @@ impl Rig {
         )
         .await;
         dialed.expect_err("a dial whose task panicked is Ok");
+        if beside_served {
+            bounded("the last drop", self.dev.drop_share(&self.shares[0].id))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("the last drop failed for the work of another share: {e:#}")
+                });
+            self.m.served.remove(&0);
+        }
         self.m.close_panicked = true;
         bounded("the close after the panicked dial", self.dev.closed())
             .await
             .expect_err("the close keeps the panic of the dial");
         settle().await;
-        let log = log.take();
-        assert!(
-            log.lines().any(|l| l.contains(planted)),
-            "the panic of an unserved dial that closed the endpoint was lost: {log}"
-        );
+        self.assert_logged(&log, b, planted, true);
     }
 }
 
@@ -3310,6 +3413,7 @@ fn fixed_sequences() -> Vec<Vec<Op>> {
         seqs.push(vec![Overlap(pair)]);
     }
     seqs.extend(share_ends(0).into_iter().map(|op| vec![op]));
+    seqs.push(vec![LastDropAfterPanic, Dial { share: 0, peer: 0 }]);
     seqs
 }
 
@@ -3383,6 +3487,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => (end.clone(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(by, inbound, panic, cancel)| Op::EndBesideHeldDrop { by, inbound, panic, cancel }),
         1 => end.prop_map(|by| Op::EndBesideHeldHandshake { by }),
         1 => Just(Op::UnservedDialPanics),
+        1 => Just(Op::LastDropAfterPanic),
         2 => (0..SHARES).prop_flat_map(|s| proptest::sample::select(share_ends(s))),
     ]
 }
@@ -3399,12 +3504,17 @@ fn is_stop_wait(ops: &[Op]) -> bool {
             Op::EndBesideHeldDrop { .. }
                 | Op::EndBesideHeldHandshake { .. }
                 | Op::UnservedDialPanics
-                | Op::EndShare { .. }
-                | Op::Overlap(
-                    Pair::DropStartDropHeld(_)
-                        | Pair::DialStartDrop(..)
-                        | Pair::WaitingDialStop { .. }
-                )
+                | Op::LastDropAfterPanic
+                | Op::Overlap(Pair::DropStartDropHeld(_) | Pair::DialStartDrop(..))
+        )
+    })
+}
+
+fn is_called_dial_stop(ops: &[Op]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::EndShare { .. } | Op::Overlap(Pair::WaitingDialStop { .. })
         )
     })
 }
@@ -3471,6 +3581,43 @@ fn device_endpoint_stop_waits_for_earlier_work() {
         "DialStartDrop/other_served=true".to_owned(),
     ];
     required.push("UnservedDialPanics".to_owned());
+    required.push("LastDropAfterPanic".to_owned());
+    for by in ["CloseAll", "LastDrop", "LastUnservedDial"] {
+        for inbound in [true, false] {
+            for panic in [false, true] {
+                required.push(format!(
+                    "EndBesideHeldDrop/{by}/inbound={inbound}/panic={panic}/cancel=false"
+                ));
+            }
+        }
+        required.push(format!(
+            "EndBesideHeldDrop/{by}/inbound=true/panic=true/cancel=true"
+        ));
+        required.push(format!("EndBesideHeldHandshake/{by}"));
+    }
+    assert_drawn(&counts, &required);
+}
+
+fn assert_drawn(counts: &BTreeMap<String, usize>, required: &[String]) {
+    for required in required {
+        assert!(
+            counts.get(required).copied().unwrap_or(0) > 0,
+            "draw {required} never ran"
+        );
+    }
+}
+
+/// A stop of the endpoint or the end of a share ends every dial called
+/// before it, at each step of the dial: the fixed sequences with
+/// `WaitingDialStop` and `EndShare`.
+#[test]
+#[serial]
+fn device_endpoint_stop_ends_called_dials() {
+    let Some(counts) = run_fixed(is_called_dial_stop) else {
+        return;
+    };
+    let counts = counts.lock().unwrap();
+    let mut required = Vec::new();
     for waits in DialWaits::ALL {
         for start_first in waits.orders() {
             for by_close_all in [false, true] {
@@ -3495,25 +3642,7 @@ fn device_endpoint_stop_waits_for_earlier_work() {
             "EndShare/served={served}/{endpoint:?}/{dial:?}/panics={panics}"
         ));
     }
-    for by in ["CloseAll", "LastDrop", "LastUnservedDial"] {
-        for inbound in [true, false] {
-            for panic in [false, true] {
-                required.push(format!(
-                    "EndBesideHeldDrop/{by}/inbound={inbound}/panic={panic}/cancel=false"
-                ));
-            }
-        }
-        required.push(format!(
-            "EndBesideHeldDrop/{by}/inbound=true/panic=true/cancel=true"
-        ));
-        required.push(format!("EndBesideHeldHandshake/{by}"));
-    }
-    for required in required {
-        assert!(
-            counts.get(&required).copied().unwrap_or(0) > 0,
-            "draw {required} never ran"
-        );
-    }
+    assert_drawn(&counts, &required);
 }
 
 /// A dial task that the runtime refuses at its shutdown is dropped where it
@@ -3565,7 +3694,9 @@ fn a_dial_task_refused_at_shutdown_leaves_the_device_lock_free() {
 #[test]
 #[serial]
 fn device_endpoint_fixed_sequences() {
-    let Some(counts) = run_fixed(|ops| !is_dial_no_handshake(ops) && !is_stop_wait(ops)) else {
+    let Some(counts) = run_fixed(|ops| {
+        !is_dial_no_handshake(ops) && !is_stop_wait(ops) && !is_called_dial_stop(ops)
+    }) else {
         return;
     };
     let counts = counts.lock().unwrap();
@@ -3938,4 +4069,55 @@ fn a_drop_ends_a_dial_that_waits_for_the_bind_gate() {
         late.is_empty(),
         "a dial that began before the drop wrote into the share after the drop returned, gate held before it by: {late:?}"
     );
+}
+
+#[test]
+#[serial]
+fn a_teardown_reports_no_panic_of_another_share() {
+    let mut out = Vec::new();
+    for dial_waits in [false, true] {
+        let out = &mut out;
+        on_a_rig(|mut rig| async move {
+            rig.start_owned(2).await.expect("start");
+            let k = rig.fresh_key("peer");
+            edit(&rig.peers[1].docs[1], &k);
+            let import = arm_import(&rig.shares[1].doc);
+            let panics = Arc::new(AtomicBool::new(false));
+            let mut other = tokio::spawn(rig.dev_dial_with(
+                1,
+                rig.peers[1].addr(),
+                DialAlive {
+                    _alive: Arc::new(()),
+                    panics: panics.clone(),
+                },
+            ));
+            import_reached(&import, &mut other).await;
+            panics.store(true, Ordering::SeqCst);
+            other.abort();
+            settle().await;
+            let (dev, id) = (rig.dev.clone(), rig.shares[2].id.clone());
+            let closing = tokio::spawn(async move { dev.drop_share(&id).await });
+            eventually("closing", || rig.dev.endpoint_addr().is_none()).await;
+            let dial = dial_waits.then(|| tokio::spawn(rig.dev_dial(0, rig.peers[0].addr())));
+            settle().await;
+            let (dev, id) = (rig.dev.clone(), rig.shares[0].id.clone());
+            let mut ending = tokio::spawn(async move { dev.end_share(&id).await });
+            let early = tokio::time::timeout(Duration::from_secs(2), &mut ending).await;
+            import.release();
+            let (early, ended) = match early {
+                Ok(r) => (true, r),
+                Err(_) => (false, bounded("end", ending).await),
+            };
+            out.push(format!(
+                "dial of S waits={dial_waits}: end of S before the other import ended={early}, result {:?}",
+                ended.unwrap().map_err(|e| format!("{e:#}"))
+            ));
+            let _ = closing.await;
+            if let Some(dial) = dial {
+                let _ = dial.await;
+            }
+        });
+    }
+    eprintln!("the ends of S: {out:#?}");
+    assert!(out.iter().all(|o| o.contains("result Ok")), "{out:#?}");
 }
