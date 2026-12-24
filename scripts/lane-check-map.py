@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Whether a lane diff reaches a path-scoped lane check.
 
     scripts/select-tests.py --changed-paths <base> | scripts/lane-check-map.py <check>

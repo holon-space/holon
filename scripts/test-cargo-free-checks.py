@@ -2,7 +2,8 @@
 """Property check of `just cargo-free-checks`, the gate checks that build nothing.
 
 Run: `scripts/python311 scripts/test-cargo-free-checks.py` (CASES=<n> draws n rows, default 2).
-It works in a copy of this tree whose `cargo` is a stub that records each call:
+It works in a copy of this tree, a git repository without jj, whose `cargo` is a stub that records each call. The first
+run holds every check; the other ones skip the checks that their one changed thing does not reach, as `just lane-checks` does:
 - the unchanged tree passes the recipe, which prints one PASS line per script and calls no cargo
   subcommand but `fmt` (it reads the tree and builds nothing), and the known-reds property check's
   output names its seed and its classifier draw count;
@@ -40,6 +41,7 @@ REGISTRY = Path("docs/Testing/KeystoneKnownReds.md")
 COMPANIONS_HEADER = re.compile(r"^\| Key \|.*\| Companions \|$")
 DRIFT = "docs/Architecture/FeatureMap.md has drifted"
 DRIFT_SCRIPT = "featuremap"
+RECIPE = "cargo-free-checks"
 VERDICT = re.compile(r"(?:PASS (\S+)|FAIL (\S+) \(exit \d+\))")
 # The one cargo subcommand the recipe may call: it reads the tree and builds nothing.
 ALLOWED_CARGO = "fmt"
@@ -52,18 +54,20 @@ EXAMPLES = [("a-new-known-red", 0, 0)]
 OLD_PYTHON3 = {"python3": (3, 9), "python3.14": (3, 9), "python3.13": (3, 9), "python3.12": (3, 12)}
 PICKED_CHECK = "archlint-baseline"
 TRIGGER_TESTS = "model-checking-trigger"
+REGISTRY_READERS = ("known-reds-fixture", "known-reds-property-checks")
 RUN_PY = Path("docs/Testing/ModelChecking/run.py")
 ALWAYS_SKIP = ("def touch_reason(changed_file: Path) -> str:\n",
                "def touch_reason(changed_file: Path) -> str:\n    return SKIP_MESSAGE\n")
 
 
 def copy_tree(dest):
-    """The files of this tree, in a git top level of their own (check-known-red-evidence.py and check-nextest-no-tests.py ask git)."""
+    """The files of this tree, committed in a git repository of their own (check-known-red-evidence.py and check-nextest-no-tests.py ask git)."""
     for rel in tree_files(REPO):
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, dest / rel, follow_symlinks=False)
-    subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
-    subprocess.run(["git", "add", "-A", "-f"], cwd=dest, check=True)
+    for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"],
+                 ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tree"]):
+        subprocess.run(["git", *args], cwd=dest, check=True)
 
 
 def cargo_stub(stubs, calls):
@@ -84,10 +88,18 @@ def verdicts(out):
     return [p for p, _ in found if p], [f for _, f in found if f]
 
 
-def run(tree, env, calls, recipe):
-    """(exit code, combined output, the cargo calls) of `just <recipe>` in `tree`."""
+def all_but(tree, *kept):
+    """The names of the checks that a caller may skip, without `kept`."""
+    recipe = subprocess.run(["just", "--show", RECIPE], cwd=tree, check=True, capture_output=True, text=True).stdout
+    names = re.findall(r"^ *check (?:scoped|script) ([\w-]+) ", recipe, re.M)
+    assert set(kept) <= set(names), f"no check that can be skipped: {set(kept) - set(names)}"
+    return [name for name in names if name not in kept]
+
+
+def run(tree, env, calls, skip=()):
+    """(exit code, combined output, the cargo calls) of the recipe in `tree`."""
     calls.write_text("")
-    r = subprocess.run(["just", recipe], cwd=tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r = subprocess.run(["just", RECIPE, *skip], cwd=tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return r.returncode, r.stdout, calls.read_text().splitlines()
 
 
@@ -144,7 +156,8 @@ def main():
         cargo_stub(scratch / "stubs", calls)
         untouched = scratch / "changed-paths"
         untouched.write_text("README.md\n")
-        env = {**os.environ, "PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}", "MODEL_CHECK_CHANGED": str(untouched)}
+        # CASES and SEED are this test's own; the tests in the recipe read variables of the same names.
+        env = {k: v for k, v in os.environ.items() if k not in ("CASES", "SEED")} | {"PATH": f"{scratch / 'stubs'}:{os.environ['PATH']}", "MODEL_CHECK_CHANGED": str(untouched)}
 
         for _ in range(cases):
             subs = [rng.choice(CARGO_SUBCOMMANDS) for _ in range(rng.randrange(1, 5))]
@@ -152,7 +165,7 @@ def main():
             if got != [f"cargo {sub}".strip() for sub in subs if sub != ALLOWED_CARGO]:
                 failures.append(f"forbidden_cargo of subcommands {subs} is {got}")
 
-        rc, out, called = run(tree, env, calls, "cargo-free-checks")
+        rc, out, called = run(tree, env, calls)
         passed, failed = verdicts(out)
         print(f"unchanged tree: exit {rc}, cargo calls {called}, {len(passed)} scripts passed")
         scripts = passed
@@ -170,7 +183,7 @@ def main():
 
         write_stubs(scratch / "pystubs", OLD_PYTHON3, scratch / "python-record")
         old_env = {**env, "PATH": f"{scratch / 'pystubs'}:{env['PATH']}"}
-        rc, out, called = run(tree, old_env, calls, "cargo-free-checks")
+        rc, out, called = run(tree, old_env, calls, all_but(tree, PICKED_CHECK))
         passed, failed = verdicts(out)
         print(f"old first python3: exit {rc}, failed {failed}")
         if PICKED_CHECK not in passed:
@@ -180,7 +193,7 @@ def main():
         run_text = run_py.read_text()
         assert run_text.count(ALWAYS_SKIP[0]) == 1, f"{RUN_PY}: no single `{ALWAYS_SKIP[0].strip()}`"
         run_py.write_text(run_text.replace(*ALWAYS_SKIP))
-        rc, out, called = run(tree, env, calls, "cargo-free-checks")
+        rc, out, called = run(tree, env, calls, all_but(tree, TRIGGER_TESTS))
         passed, failed = verdicts(out)
         print(f"always-skip trigger: exit {rc}, cargo calls {called}, failed {failed}")
         if rc == 0 or forbidden_cargo(called) or failed != [TRIGGER_TESTS] or "model-checking" not in passed:
@@ -193,12 +206,13 @@ def main():
         drawn = [draw(rng, lines) for _ in range(cases)]
         print(f"drawn with seed {seed}: {drawn}")
         for case in EXAMPLES + drawn:
+            skip = all_but(tree, *(REGISTRY_READERS if case in EXAMPLES else ()))
             registry.write_text("\n".join(with_row(lines, *case)) + "\n")
-            rc, out, called = run(tree, env, calls, "cargo-free-checks")
+            rc, out, called = run(tree, env, calls, skip)
             passed, failed = verdicts(out)
             print(f"{case}: exit {rc}, cargo calls {called}, failed {failed}")
             if (rc == 0 or forbidden_cargo(called) or DRIFT not in out or failed != [DRIFT_SCRIPT]
-                    or sorted(passed + failed) != sorted(scripts)):
+                    or sorted(passed + failed + skip) != sorted(scripts)):
                 failures.append(f"EXAMPLES entry {case}: exit {rc}, cargo calls {called}, "
                                 f"drift named: {DRIFT in out}, failed {failed}, passed {passed}\n{tail(out)}")
             registry.write_text(original)
