@@ -65,7 +65,9 @@ behind `#[cfg(feature = "test-helpers")]`. The module `api_suite` of the same
 binary has no feature gate, by design.
 
 The `test-helpers` feature contract remains: empty feature `[]`, zero default
-dependencies, purely compile-time, never enabled by production crates. Cargo
+dependencies, purely compile-time, never enabled by production crates. The code
+differs today: in `holon` the feature is not empty, it turns on `testing`,
+`test-yield`, `dispatch-hold` and the optional `tempfile` dependency. Cargo
 feature unification means `cargo check --workspace` still compiles the module
 (because `holon-integration-tests` enables the feature workspace-wide). The
 boundary win is for production dependents built standalone
@@ -83,7 +85,10 @@ The drop-timeout env var (`crates/holon-frontend/src/user_driver.rs`)
 and `HOLON_PBT_SUPERHUMAN_INPUT` (`frontends/gpui/src/user_driver.rs`) are
 self-contained, default-off pacing knobs. They have no effect unless explicitly
 set by a test harness. They are test seams in an
-otherwise production type — not a boundary violation that needs gating.
+otherwise production type — not a boundary violation that needs gating. The same
+holds for the default-off test seams `HOLON_LORO_WIDEN_BIRTH_MS` (`crates/holon-loro/src/loro_backend.rs`)
+and `HOLON_MEMO_POISON` and `HOLON_MEMO_DUAL_READ` (`MemoSeam` in
+`crates/holon-filesystem/src/sync_ports.rs`).
 
 ### Harness configuration (category 4)
 
@@ -94,7 +99,9 @@ not a boundary issue. That crate IS the test harness.
 
 When a fourth env seam appears in a production path, migrate the env seams to
 `HolonConfig` (holon.toml layering) as a proper configuration surface. Until then,
-three env vars is not enough surface to justify the migration.
+three env vars is not enough surface to justify the migration. The code differs
+today: the seams that this section names are more than three, and they are still
+environment variables.
 
 ## Consequences
 

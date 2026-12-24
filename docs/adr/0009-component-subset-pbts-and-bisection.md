@@ -11,7 +11,7 @@
 
 # ADR 0009: Component-subset PBTs and component bisection
 
-**Status:** Accepted (2026-06-09; revised after senior review + headless-engine landing)
+**Status:** Partially superseded by the composed keystone (see the banner); the status notes in the text say what is built
 **Deciders:** Martin
 **Context:** PBT feedback-cycle speed, GPUI↔headless unification, bug localization
 **Supersedes/extends:** ADR 0007 (Wiring manifest for PBT subsets)

@@ -79,8 +79,11 @@ block" policy does **not** avoid it: visibility is UI state and cannot be filter
 the DB.
 
 **The feared GPUI collision was checked and REFUTED.** `EntityCache` is
-**parent-owned** (`frontends/gpui/src/entity_view_registry.rs`); two anchors' `LiveQuery` shells
-have **disjoint caches**, so two advice occurrences of one lesson do not collide there.
+**parent-owned** (`frontends/gpui/src/entity_view_registry.rs`); two `LiveQuery` shells with
+different contexts have **disjoint caches**. The advice rows use no such shell: they are
+children of the anchor item, each with an `Occurrence::Placed` key
+(`weave_advice_into_item`), and mount no `render_entity`. So two advice occurrences of
+one lesson do not collide there.
 Increment B's GPUI-identity-key work is therefore **off the advice critical path**
 (it remains correct for the separable general-transclusion track).
 
@@ -88,7 +91,7 @@ Increment B's GPUI-identity-key work is therefore **off the advice critical path
 mounted editors with the same URI both grab window focus
 (`spawn_focus_binding` and `EditorView::new` in
 `frontends/gpui/src/views/editor_view.rs`) → nondeterministic focus ping-pong, and the
-**loser's Blur commits its buffer**. This is the ADR 0016 "multiple
+**loser's Blur commits its buffer** when its text changed. This is the ADR 0016 "multiple
 cursors" hazard, reached via advice rather than transclusion.
 
 **Decision:** advice v1 children mount **NO editor** — read-only rendering plus a

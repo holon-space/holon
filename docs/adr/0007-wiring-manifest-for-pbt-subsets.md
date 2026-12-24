@@ -18,7 +18,7 @@
 
 # ADR 0007: Wiring manifest for PBT subsets
 
-**Status:** Proposed (2026-05-27)
+**Status:** Superseded by [ADR 0019](0019-capmap-dependency-injection.md) §5 and the composed keystone (see the banner)
 **Deciders:** Martin
 **Context:** PBT subset selection + production DI subset declaration
 

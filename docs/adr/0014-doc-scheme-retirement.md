@@ -57,7 +57,10 @@ None needed. Verified before the cut:
 
 - `EntityUri` schemes in the tree: `block:`, `file:` (transient, parse-time
   only), `sentinel:no_parent`, schemes of other entity types (such as `person:`
-  and `integration:`), plus external URL schemes. Exactly one way to
+  and `integration:`), plus external URL schemes. The code
+  differs today: `file:` ids are also stored, as the keys of the `file` table
+  (`File`, `crates/holon-filesystem/src/file.rs`) and of the sync state that
+  `OrgModeSyncProvider` saves. Exactly one way to
   encode page-ness: the `Page` tag.
 - `doc:` ids stand only in tests and in the turso repros under
   `crates/holon/examples/` and `crates/holon/tests/turso_storage_repros/` (kept

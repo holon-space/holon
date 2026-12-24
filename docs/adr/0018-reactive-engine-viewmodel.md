@@ -106,7 +106,9 @@ node identity (hence editor/caret/scroll state) is preserved across data edits.
 interpreter, the row-provider cache, the keybinding registry, the `UiState`, and
 the session/runtime handles. Frontends never see it directly — they interpret
 through the narrow `BuilderServices` trait (`reactive.rs`), of which
-`ReactiveEngine` is the real implementation. `watch_signal` /
+`ReactiveEngine` is the real implementation. The code differs today: the render
+builders use the trait, but the app code of a frontend holds the engine itself
+(`Arc<ReactiveEngine>`), for example to watch the root block. `watch_signal` /
 `watch_data_signal` hand a frontend a
 `Pin<Box<dyn Signal<Item = ReactiveViewModel>>>` it polls directly from a GPUI
 `cx.spawn` — CDC writes from the tokio side wake the signal cross-thread, with no
@@ -128,22 +130,26 @@ evaluation. Two deliberate design choices are recorded in-code:
   Focus is pure UI state GPUI handles via `window.focus()`; bumping a generation would make live-query shells replace
   their entire tree — re-creating editors for every row and spawning multiple
   cursors. So focus mutates its own signal and *only* that.
-- **`UiState::set_focus` is crate-private.** The visibility narrowing was an
-  explicit door-closing so test/frontend code can't reopen the direct-mutation
-  path. To change the page, external callers must go through the
-  `navigation.focus` intent: `NavigationProvider` writes the SQL nav-history
-  table, and `seat_caret_for_navigation` (`reactive.rs`) names the page in which
-  the engine then seats the caret. To move the caret inside a page, frontends
-  call `BuilderServices::set_focus`, which also marks the caret as placed by the
-  user.
-- A `pending_caret_seed` `Mutable` carries the initial caret offset to the next
-  editor that mounts for a block, replacing the old
+- **`UiState::set_focus` is crate-private.** Frontends move the caret
+  through `BuilderServices::set_focus` or `set_focus_with_caret`, which also mark
+  the caret as placed by the user and remove an untouched new block that the
+  caret leaves. The code differs today: when a click finds no target,
+  `GpuiUserDriver` clears the focus directly, through `focused_block_mutable()`.
+  A move of the caret inside a page needs no navigation intent,
+  because the focus is not persisted (ADR 0010). To change the page, external
+  callers must go through the `navigation.focus` intent: `NavigationProvider`
+  writes the SQL nav-history table, and `seat_caret_for_navigation`
+  (`reactive.rs`) names the page in which the engine then seats the caret. The
+  code differs today: `go_back`, `go_forward` and `go_home` of the same provider
+  also change the page.
+- A `pending_caret_seed` `Mutable` carries the caret offset to the editor of a
+  block, when that editor mounts or when the focus arrives at it, replacing the old
   `editor_cursor` round-trip — the in-process way a focus move positions a caret.
 
 `focused_occurrence` is an *additive spike* for
 display-placement (relates to ADR 0010 / ADR 0016 occurrence-keyed focus): it
 proves the focus authority can carry `(id, occurrence)` without widening
-`focused_block`'s type across its ~10 readers and all four frontends.
+`focused_block`'s type across its readers and the frontends.
 
 ## Consequences
 

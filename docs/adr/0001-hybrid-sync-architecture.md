@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Partially superseded; see [Superseded By](#superseded-by)
 
 ## Context
 

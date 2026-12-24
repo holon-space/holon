@@ -126,8 +126,11 @@ trait bound on parameter types and derives membership; the field goes away with 
 Macro derivation satisfies unification guard (2) by construction for signatures and
 preconditions. It cannot satisfy it for effects below the declaration boundary. So the
 standing gate on catalog truthfulness is the **mutation-proven marking-equality oracle**
-— for each declared op, simulated marking ≡ real post-op state, with an intentionally
-mutated declaration required to red. Prose review is not the gate. The corollary is
+— for each declared op, every place that the real op writes is inside the declared
+places, with a mutated declaration that omits a written place required to red. The law
+is containment, not equality
+(`crates/holon-integration-tests/tests/catalog_suite/arc_marking_equality.rs`): a
+declaration is static, and one op can write different places for different parameters. Prose review is not the gate. The corollary is
 operational: **do not expand the exhaustiveness set faster than the oracle covers it.**
 
 ### Scope of "transition"

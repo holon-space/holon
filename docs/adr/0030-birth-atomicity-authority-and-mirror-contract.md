@@ -103,9 +103,10 @@ a read plus a pure decision, `IdentityMinting::mint` in `sql_operation_provider.
 generation), so the window currently leaks nothing at all; the ordering rule exists
 so that if minting ever becomes a durable registration, the leak stays a harmless
 unused id. Same-title convergence is carried by derived-id determinism plus
-recognition (`bless_carried`, `identity_minting.rs`), NOT by mint-side
-reservation — the mint arbitrates nothing; collisions are settled at the INSERT
-(`ON CONFLICT`) and by CRDT merge in the Loro arm. The current create paths already
+recognition (`recognize_derived_id`, called by `SqlOperationProvider::recognize_create`
+before the write), NOT by mint-side reservation — the mint arbitrates nothing. A create
+whose title differs from the title of the row at its id is refused before the INSERT; a
+create with the same title lands through `ON CONFLICT`. The Loro arm settles by CRDT merge. The current create paths already
 order this way (`SqlOperationProvider::create_row` mints before its transaction;
 `create_page_from_link` and `convert_block_to_page` take their page ids from the
 read-only planners `page_chain_plan` and `block_to_page_plan`; template instantiation
@@ -116,10 +117,11 @@ minted identity — is a defect, and reordering that way is forbidden.
 **D5 — Authority is per (entity type, mode, facet); the declaration is owed, not yet
 written.** Not per type alone:
 the block authority flips between Loro and SQL by mode, and — decisively — org
-files carry authored facets the store cannot represent (file-level property
+files carry facets that the user writes in the file (file-level property
 drawers, non-Holon drawer keys, preserved verbatim per
-`file_level_property_drawer.rs`). For those facets the FILE is the authority and
-the store is not involved. Consequently repair-by-re-derivation (D2/D3.2) is scoped:
+`file_level_property_drawer.rs`). For those facets the FILE is the authority. The
+store holds a copy that ingest takes from the file, because write-back renders the
+stored page and a drawer without a copy would be deleted. Consequently repair-by-re-derivation (D2/D3.2) is scoped:
 it may regenerate only store-owned facets and must preserve file-authoritative
 ones. A "mirror" is a mirror only facet-wise; blind full-file regeneration from the
 store is a data-loss bug, not a repair. Today the split exists only as
@@ -250,7 +252,9 @@ proof-gated paths may land.
   transition catalog, which also brings the macro enforcement. This ADR is enforced
   manually while `create` declares no guard there.
 - Ingest currently records file ownership AFTER accepting a file
-  (`FileSyncController::note_doc_home`) and gates only on echo-suppression/hash — with
+  (`FileSyncController::note_doc_home`) and gates on echo-suppression/hash, an
+  empty file, a refusal by the format adapter and an id that another file claims
+  (`IngestOutcome`, `AdapterRefusal`) — with
   D3.1's atomic writes this is acceptable (nothing torn can come from our writer;
   what remains on disk is user intent by definition), but the ownership-before-
   ingest question stays open alongside the reunification residual (#34).

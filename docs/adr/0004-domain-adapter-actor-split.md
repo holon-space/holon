@@ -98,7 +98,7 @@ A subset is declared as `Wiring { storage_adapters, sync_adapters, actors }`. Th
 A component that **reads one adapter and writes to another** (e.g., the Loro→Turso write-through) is neither a storage adapter nor an actor. Call it a **bridge**. Bridges:
 
 - Are wired only when *both* underlying adapters are wired.
-- Are pure functions of one adapter's state into another adapter's mutations — they own no state of their own beyond a cursor.
+- Are pure functions of one adapter's state into another adapter's mutations — they own no state of their own beyond a cursor. The code differs today: `LoroProjection` (`crates/holon-loro/src/loro_sync_controller.rs`) also keeps the last projected snapshot, so that it writes only what changed. It can rebuild that snapshot from the source.
 - Have their own round-trip invariant: `read_via_target(domain) ≅ read_via_source(domain)` post-quiescence.
 
 The Loro→Turso write-through, the Org→Block parse, and the Markdown→Block parse are bridges. (`crates/holon-markdown` implements the Markdown parse read-only, for Obsidian and LogSeq files. The app does not register its adapters: see the format list in `crates/holon-app/src/wiring.rs`.)

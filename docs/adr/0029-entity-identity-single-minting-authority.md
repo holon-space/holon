@@ -19,8 +19,8 @@ now stand as **decided**, not proposed. D1/D2 may be cited as settled.
 ADR is the general rule it was a special case of, and it amends the ruling's §5.1
 claim that `PageId::for_path` is "the ONE sanctioned way" (a second sanctioned
 constructor, `for_page_under`, landed afterwards without amending the doc).
-**Relates to:** ADR 0014 (`doc:` scheme retirement — `block:` is the only entity
-scheme; page-ness is the `Page` tag), ADR 0015 §1a (entity identity vs element
+**Relates to:** ADR 0014 (`doc:` scheme retirement — pages use `block:` as every block
+does; page-ness is the `Page` tag), ADR 0015 §1a (entity identity vs element
 identity), ADR 0016 (occurrence-keyed focus identity — still **Proposed**),
 `docs/Architecture/Model.md` invariants 2/10/11,
 `docs/Architecture/Replication.md` §2, row "ID policy",
@@ -177,10 +177,12 @@ minting happens. Everywhere else, ids are only carried.**
 The model to generalize already exists in the tree:
 `crates/holon-api/src/effect_id.rs`. Four id families (rule effect, template
 instance, trust proposal, connector intent key), each with a fixed checked-in
-UUIDv5 namespace, each derived from typed newtype inputs (`RuleId`, `FiringKey`,
-`OutputSlot`), each with exactly one minting function and **no fallback arm** —
+UUIDv5 namespace, each with exactly one minting function and **no fallback arm** —
 `deterministic_block_id`, `deterministic_instance_id`,
 `deterministic_proposal_id`, `deterministic_intent_key`.
+`deterministic_block_id` takes typed newtype inputs (`RuleId`, `FiringKey`,
+`OutputSlot`); the proposal id and the intent key mix a `FiringKey` with string
+inputs, and the instance id takes strings.
 `FiringKey::from_row` even excludes `_`-prefixed CDC columns because
 their `Value` type differs between the Created and Updated paths and would
 otherwise "mint path-dependent ids and break cross-replica convergence". That is
@@ -197,11 +199,11 @@ construction-witness note below.)
 
 | Derivation class | Owning constructor | Current users | Notes |
 |---|---|---|---|
-| **(a) convergent-by-path** | `PageId::for_path`, `PageId::for_page_under` (`crates/holon-api/src/link_parser.rs`) | pages, journals | Same inputs → same id on every peer. Both funnel through the single canonicalization `segments` → `from_segments`. `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `LinkTargetClassifier::classify`'s direct call is a violation to burn down (see OQ2). |
+| **(a) convergent-by-path** | `PageId::for_path`, `PageId::for_page_under`, and `PageId::for_path_beside` for a held id (D1b) (`crates/holon-api/src/link_parser.rs`) | pages, journals | Same inputs → same id on every peer. All funnel through the single canonicalization `segments` → `from_segments`; `for_path_beside` then hashes that id with the held one. `for_page_under` is hereby **ratified** as a sanctioned sibling of `for_path` (it treats the leaf as one segment because it comes from block *content*, a title, not a path). **The property belongs to the derivation, not to page-ness** — any name-addressable entity minted this way converges; today's users happen to be pages and journals. `from_segments` stays private-in-effect: `LinkTargetClassifier::classify`'s direct call is a violation to burn down (see OQ2). |
 | **(b) unique-random** | `EntityUri::block_random()` (`crates/holon-api/src/entity_uri.rs`) | non-page blocks | Uniqueness by construction, no convergence. Hand-formatted `format!("block:{…}")` / `format!("{}:{}", entity_name, uuid)` are forbidden — go through the primitive. Which *component* is the minting boundary is settled by D1c (mode-selected executor, OQ1 resolved). |
 | **(c) deterministic-by-typed-inputs** | `crates/holon-api/src/effect_id.rs` (the four functions) | rule effect, template instance, trust proposal, connector intent key | Already exemplary; unchanged. Cited as the pattern for the whole ADR. |
 | **(d) positional** | — (no sanctioned owner) | `emit_section_children` in `crates/holon-org-format/src/parser.rs` (`::src::`, `::img::`), `crates/holon-markdown/src/logseq.rs` / `obsidian.rs` (`::b::`) | **Reclassified as a DEFECT CLASS to burn down, not a family.** Deriving identity from ordinal position means reordering re-assigns identity. No sanctioned constructor exists or will; every site is debt (burn-down sequencing in OQ4). |
-| **(e) doc / file id** | `generate_file_id` (`crates/holon-org-format/src/parser.rs`) | transient parse-time only | Unchanged. `generate_file_id`, `generate_file_id_from_relative_path`. `file:` is **transient, parse-time only** (ADR 0014): a `file:` id that reaches the DB is a defect. |
+| **(e) doc / file id** | `generate_file_id` (`crates/holon-org-format/src/parser.rs`) | parse time; the `file` table and the sync state of `OrgModeSyncProvider` | Unchanged. `generate_file_id`, `generate_file_id_from_relative_path`. `file:` is **transient, parse-time only** (ADR 0014): a `file:` id that reaches the DB is a defect. The code differs today: the `file` table keys its rows by a `file:` id (`File`, `crates/holon-filesystem/src/file.rs`). |
 
 **`PageId` is a construction-witness, not a second id type.** `PageId` is a
 newtype *witness* over the single `block:` id space that records **how** an id
@@ -238,27 +240,23 @@ watcher skips that firing. For a path-derived page id, org ingest and a link
 click do not refuse: `holon_api::page_slot` gives the new page the next free id
 along the `PageId::for_path_beside` chain.
 
-**End-state (RULED 2026-07-26):** the **first** creation of a name-addressable
-entity stays **convergent-by-path**. A **recreate at a freed/collided path mints
-UNIQUE-RANDOM** and binds the name to that id through the existing name→id
-resolution machinery (`resolve_page_name` / the junction `resolved_id`) — so the
-*binding* converges by CRDT merge instead of the *id* converging by
-construction. Cross-peer concurrent recreate-at-the-same-freed-path then yields
-two random ids, the rare shape the existing `(name, parent)` repair already
-covers, confined to that corner instead of being the general regime.
+**End-state:** the **first** creation of a name-addressable entity is
+**convergent-by-path**. A page that is made at a path whose id another page
+holds, for example after a rename, gets a **derived** id too:
+`PageId::for_path_beside` makes it from the path and the id already held
+(`docs/Plans/PageIdentityDeterminism.md` §5.3; the test
+`page_slot_follows_the_id_chain_model` in
+`crates/holon/tests/create_page_from_link.rs` pins it). Peers
+whose stores agree on the pages at these ids therefore mint the same id. Random
+ids would give them two pages, and nothing merges those by itself: somebody must
+run `merge_blocks`, which is offered through MCP and refuses to merge away a
+shared page or a page that is bound to a file. When no page holds the id of the
+path, the new page gets that id.
 
-This is the target. Today `PageId::for_path_beside` derives the second id from
-the path and the id already held, and no code repairs a duplicate `(name, parent)`
-pair.
-
-**The prior open question — a "convergent disambiguation input" (a suffix such
-that every peer disambiguates a collision identically) — is RESOLVED AS
-DISSOLVED.** It is structurally unanswerable for independent creations on
-different peers: the creation events differ, so any provenance / generation-count
-/ rename-tombstone key necessarily diverges (it asks for consensus without
-coordination); and for the *same* event re-entering it is a **recognition**
-failure that must never reach disambiguation at all. Full analysis:
-`~/.claude/plans/holon-identity-fable-review-2026-07-26.md` (F1, §5).
+Peers whose stores differ there can make two ids. No input makes independent
+creations on different peers always converge: that asks for consensus without
+coordination. For the *same* event re-entering, a collision is a **recognition**
+failure that must never reach this derivation.
 
 ### D1c — Minting topology (resolves OQ1)
 
@@ -523,8 +521,9 @@ happening, and the patches are individually correct. The redo re-mint fix at
 forward op lacks it, so redo would re-mint and dangle every reference — the fix
 grafts the minted id off the *inverse* op onto the redo op. It works. It is also
 gated on `op_name == "create"` and fires only on the single-op branch,
-so it does not compose: `split_block` (`traits.rs`) also mints and returns
-its id in the op *response* rather than in params, and is not covered. Every such
+so it does not compose: `split_block` (`traits.rs`) also mints an id
+and names it in the op *response* rather than in params (a split at the start of
+the block names the old block there), and is not covered. Every such
 patch reconstructs, after the fact, an id that a single minting boundary would
 never have lost. Rejected: it treats the symptom, does not shrink the surface,
 and — as the 5,787 duplicate rows show — loses the race against the pump.

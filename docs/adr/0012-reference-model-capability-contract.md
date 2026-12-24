@@ -79,9 +79,9 @@ abstracted system COMPONENTS, never to individual invariants"):
 
 | Cluster | Traits | Component observed/driven |
 |---|---|---|
-| Tree/editor/focus writes | `SutBlockTreeWrite`, `SutEditorMirrorWrite`, `SutFocusWrite` | the seven T0 structural/editing transitions |
-| Editor reads | `SutEditorMirrorRead` | live `InputState` text + tracked caret |
-| Quiescence | `SutQuiesce` | CDC drain / reactive flush / Loro sync barrier |
+| Tree/editor/focus writes | `SutBlockTreeWrite`, `SutEditorMirrorWrite`, `SutFocusWrite` | the structural, editing and focus transitions |
+| Editor reads | `SutEditorMirrorRead` | live editor text (headless: the buffer of `HeadlessEditorMirror`) + tracked caret |
+| Quiescence | `SutQuiesce` | wait until the app is quiet (`LiveMcp`; the composed runner settles outside the capability, §5.2) |
 | Storage projections | `SutSqlProjection`, `SutBackend`, `SutLoroLog`, `SutLoroTaskState`, `SutOrgRender`, `SutOrgRead` | Turso matview/base table, CDC `LiveData` mirrors, Loro tree, org files on disk |
 | Loro peers | `SutLoro` | real LoroDoc import/export peers |
 | ViewModel / renderer / geometry | `SutViewSelection`, `SutRenderer`, `SutLayout` | ReactiveEngine VM, widget tree (`WidgetSnapshot`), window geometry (`RenderedElement`) |
@@ -98,7 +98,7 @@ Two mechanisms keep dispatch ergonomic without re-monolithizing:
   type.
 
 `SutTransitionTarget: SutBlockTreeWrite + SutEditorMirrorWrite + SutFocusWrite +
-SutQuiesce`, with a blanket impl, bundles the target of the seven T0 transitions;
+SutQuiesce`, with a blanket impl, bundles the three write capabilities and `SutQuiesce`;
 no transition binds on it.
 
 ### 2. Transitions and invariants *declare required* capabilities
@@ -219,7 +219,7 @@ section makes them citable.
 - **After join: caret sits at the join boundary.**
   `RefBlockTreeMut::join_block` returns "the cursor position of the join point
   in the merged block's content" (capabilities.rs). The prod mirror
-  arms the same seed ("split → 0, join → boundary",
+  adopts the same seed, which the focus change of the operation armed ("split → 0, join → boundary",
   `crates/holon-frontend/src/headless_editor_mirror.rs`).
 - **Click seeds the caret to end-of-text — unless that block has
   global focus or its editor is already active, in which case the click is a no-op
@@ -271,8 +271,8 @@ section makes them citable.
 - **Blur is a flush *hint*, not the commit mechanism** (UI.md, "Field authority and
   intent capture").
 - **Invariants read only quiesced state.** `SutQuiesce::quiesce`
-  (capabilities.rs) is the uniform barrier (pure slice: no-op; wide
-  PBT: drain CDC + flush reactive engine + await Loro sync). All of
+  (capabilities.rs) is the barrier as a capability: `LiveMcp` waits there until
+  the app is quiet. The composed runner does not use it. All of
   `SutSqlProjection` reflects Turso "AFTER CDC quiescence — invariants must
   call `quiesce()` first" (capabilities.rs). The composed runner
   settles after each apply (`settle_within`, `composed/wide_e2e.rs`): it
@@ -309,9 +309,9 @@ section makes them citable.
   sibling order of a file round trip (`parse_order_rank`:
   `Source < Image < Text`).
 - **Seed blocks are outside the comparison universe.**
-  `RefBlockTree::all_non_seed_block_ids` (capabilities.rs): blocks
-  with sentinel/no-parent docs are inserted via direct SQL, never
-  reverse-synced to Loro, and don't appear in the compared matview.
+  `RefBlockTree::all_non_seed_block_ids` (capabilities.rs) leaves out each block
+  whose document is the sentinel or no-parent, for example the page that the
+  harness seeds. The stores can hold such a block.
   `RefBackend::seed_block_ids` filters them out of the SUT-side block
   snapshots; `RefBackend::org_blocks` additionally drops page
   blocks (org files hold none) and blocks that live only in Holon's storage.
@@ -328,9 +328,12 @@ section makes them citable.
   window is exactly the steal-back/zombie-editor bug family." Input-bearing
   transitions must gate on `SutLayout::wait_for_window_focused_editor`
   — keystrokes dispatched before window focus lands are consumed
-  by the previously-focused editor. Post-click,
-  `SutDriver::wait_for_engine_focus` is the explicit barrier
-  because GPUI clicks go through fire-and-forget `dispatch_intent`.
+  by the previously-focused editor. The code differs today: only
+  `apply_split_block_input_pipeline_to_sut` (`split_block.rs`) waits there, and
+  nothing calls that function. Post-click, a wait for the engine focus is the
+  explicit barrier (`poll_engine_focus` in `DriverInputComponent::click_block`,
+  also behind `SutDriver::wait_for_engine_focus`), because GPUI clicks go through
+  fire-and-forget `dispatch_intent`.
 
 ### 6. Relationship to ADR 0007 and ADR 0009
 

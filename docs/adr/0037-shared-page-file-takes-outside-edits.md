@@ -89,6 +89,8 @@ in, writes nothing, raises `share-file-held`) only:
   render (byte-equal, the same render function as the write) is adopted as
   its Base instead;
 - at boot, when the user edited a block that an open write changed (D8);
+- at boot, when the temp path of an open write holds a file that D3 does not
+  accept (D8);
 - when the file declares a block id that belongs to another document.
 
 The exits: discard my file edit; keep a copy in `<vault>/.holon/kept/`; and,
@@ -130,8 +132,11 @@ Holon then keeps its version: the user sees it in Holon, not in the file.
 The boot reads the temp path before it ends the Intent, with the rule of D4.
 It removes a temp file only when its text is the Base, the Intent, the text of
 the page, or in a kept copy. When the copy fails, the file is held. A file at
-the temp path that the rule of D3 does not accept stays where it is, and the
-file sync does not start: the error names the path.
+the temp path that the rule of D3 does not accept stays where it is. The file
+sync starts and holds only that page, with a condition that names the path: one
+refused file must not stop the sync of the other pages
+(`another_file_at_the_slot_stops_only_its_page` in
+`crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs`).
 
 **D9 — The model.** `ShareFileBase.tla` checks D2-D6 with the invariants
 `NoUserEditLost` (every user edit is in the document, the file, the temp

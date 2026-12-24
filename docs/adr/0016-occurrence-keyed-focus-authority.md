@@ -16,9 +16,11 @@ identity-owner), the Phase 1b spike (`docs/Proposals/display-placement-implement
 
 **Focus is a render-slot property, keyed today by bare entity id.** It lives in a
 single global `UiState.focused_block: Mutable<Option<EntityUri>>`
-(`reactive.rs`); every frontend mounts an editor / swaps the `text` variant
-for `editable_text` **iff `focused_block == its row`** (`render_entity_view.rs`,
-GPUI `editor_view.rs`; the same predicate in dioxus-web, tui, worker).
+(`reactive.rs`). The `editing` variant of the block profile swaps
+`rendered_text` for `editable_text` when `is_focused` holds, which is
+**`focused_block == its row`** (`UiState::context_for`, shared by the frontends).
+A variant with a higher priority, such as the rule card, wins over it. GPUI
+compares the same signal again in `render_entity_view.rs` and `editor_view.rs`.
 
 This is a concrete instance of the **entity-identity vs element-identity**
 conflation named in ADR 0015 §1a: focus is an *element* (render-slot) concern that
@@ -38,7 +40,7 @@ and only one knows a render slot:
 | Writer / consumer | Names an | Source |
 |---|---|---|
 | click-to-focus (`click_to_focus` in `frontends/gpui/src/render/builders/prelude.rs`) | **element** | the clicked row's `el_id` is in scope (discarded today) |
-| `apply_structural_focus` (`reactive.rs`) | entity | backend op response (`split_block` returns a new **block id** — a backend cannot name a slot) |
+| `apply_structural_focus` (`reactive.rs`) | entity | backend op response (`split_block` returns a **block id**: the new block, or the same block after a split at its start — a backend cannot name a slot) |
 | `seat_caret_for_navigation`, then `spawn_caret_seat` (`reactive.rs`) | entity | the first editable row under the `block_id` from intent params |
 | delete-clear (`clear_focus_after_delete` in `reactive.rs`) | entity | entity event |
 | MCP `InputAction::Focus{block_id, placement}` (`send_navigation` in `frontends/mcp/src/tools.rs`) | entity | agents address entities |

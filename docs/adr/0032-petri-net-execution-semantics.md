@@ -674,8 +674,11 @@ automatic.
   inputs.
 - **A record never clobbers.** It has two parts. **Facts** about the outside
   world (what the file now holds = the persisted base; the occurrence is done)
-  commit unconditionally. **Writes to authority rows** are a compare-and-set
-  of each (place, subject) version in the firing's read trace. On a mismatch a pure step rolls
+  commit also when another input of the effectful firing is stale. A fact into a
+  row that its own firing read is a compare-and-set against that row
+  (322/E3.c, §9.6): when the row moved, the newer token wins, so no update is
+  lost. **Writes to authority rows** are a compare-and-set of each (place,
+  subject) version in the firing's read trace. On a mismatch a pure step rolls
   back and re-fires against the new rows. An effectful step's row outputs
   follow the stale-record rule.
 - **An effect's record is never refused.** Stale inputs at record: on a place
@@ -763,7 +766,7 @@ rest on the failure mark stay:
 
 **REV11-devstore.a.** Device-class tokens live in a device-local, never-synced
 Loro document, written only under the vault writer lock. This is modelled as
-places: `AcquireWriterLock` (effectful, retry timer) → `WriterLock` token →
+places: `AcquireWriterLock` (effectful, once at the start) → `WriterLock` token →
 `OpenDeviceStore` → `Store<Device>` token. Without a `Store<Device>` token
 device class is unavailable, disclosed from the empty place.
 
@@ -865,9 +868,13 @@ on other devices.
   executor's `retry(backoff, attempts)` attribute and a mark, which §9.1
   retires; moving it onto the token is the subnet's migration.
 
-**REV11-lockless.a.** A process without the vault writer lock is read-only for
-stored state: no ingest, no write-back, no bases, no device tokens. It is
-disclosed as "read-only: another Holon process holds the vault".
+**REV11-lockless.a.** One process per vault. A process that does not get the
+vault writer lock refuses to start, and the error names the holder (the test
+`a_held_vault_refuses_a_second_lock_and_names_the_holder` in
+`crates/holon-app/src/vault_lock.rs`). It is Model.md invariant 4, one writer per
+store, applied to the processes on a vault. Reason: each
+session saves its whole Loro document, so the last one to save would drop the
+edits of the other.
 
 **REV11-xfile.a.** Org ingest is batched per watcher burst (one transaction). An
 id that leaves one file and appears in another within a batch is a move. An id
@@ -942,8 +949,7 @@ is enabled only while `Storage` is empty, no holder of the store is in flight
 (inhibitor arcs on `Storage` and on the holders' `Running` places,
 REV11-running.a) and a `StorageRequest` waits. It discloses "serving
 `<standby>` because `<fallback>` could not open: `<cause>`". What a
-projection-only store may serve is the adapter's question (cf.
-REV11-lockless.a).
+projection-only store may serve is the adapter's question.
 
 **REV2-cand.a.** `Storage` declares an apply transition
 (`place_with_candidate`, NET-cand.a). Every store output whose firing settles
@@ -957,8 +963,8 @@ branch), keep it as the standby for the swap path, or retire it.
 put into an occupied capacity-1 `SecondaryStorage` overwrote a waiting standby.
 A silent overwrite of a token is an executor defect in its own right: a put into
 an occupied `Single` place refuses, it never replaces. The refusal covers every
-put that **bypasses** the compare-and-set: a fact, which commits
-unconditionally. A put behind the compare-and-set has seen the held token, so
+put that **bypasses** the compare-and-set: a fact into a row that 322/E3.c
+exempts, such as one that its firing did not read. A put behind the compare-and-set has seen the held token, so
 its rewrite is intended and stays allowed. A data-class place is exempt because
 its outputs merge rather than replace a token (NET-fire.a).
 
