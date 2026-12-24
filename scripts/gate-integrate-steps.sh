@@ -8,6 +8,7 @@
 # A red step writes its failed test ids to $GATE_IDS_FILE (scripts/gate-failed-ids.py names
 # their grammar); with GATE_ONLY_IDS set (a rerun, one id per line) a step runs exactly those
 # tests, through the same known-reds classifier. An id the step cannot run ends it with exit 2.
+# extra-nextest also takes `<binary id> <module>::`, each test of that module; a module without a test is an error.
 set -euo pipefail
 
 here=$(dirname "$0")
@@ -65,7 +66,13 @@ hand_authored() {
 extra_nextest() {
   local log=target/gate-logs/$GATE-extra.log classified=target/gate-logs/$GATE-extra-classify.txt
   local rc=0 filter=() id set=""
+  local modules=()
   for id in ${only[@]+"${only[@]}"}; do
+    if [[ $id =~ ^([^\ (),]+)\ ([A-Za-z0-9_:]+::)$ ]]; then
+      modules+=("$id")
+      set+="${set:+ | }(binary_id(=${BASH_REMATCH[1]}) & test(/^${BASH_REMATCH[2]}/))"
+      continue
+    fi
     [[ $id =~ ^([^\ (),]+)\ ([^\ (),]+)$ ]] || cannot_rerun extra-nextest "$id"
     set+="${set:+ | }(binary_id(=${BASH_REMATCH[1]}) & test(=${BASH_REMATCH[2]}))"
   done
@@ -89,6 +96,9 @@ extra_nextest() {
     grep -q 'PASS-WITH-NOTE' "$classified" || rc=12
     [ $rc -ne 0 ] || echo "extra nextest: pass-with-note (known reds only)"
   fi
+  for id in ${modules[@]+"${modules[@]}"}; do
+    grep -qF -- ") $id" "$log" || { echo "extra-nextest: no test ran in the module '$id'"; rc=2; }
+  done
   ./scripts/check-target-leftovers.sh "$mark" 2>&1 | tee "target/gate-logs/$GATE-leftovers.log" || { echo "TARGET LEFTOVERS"; rc=13; }
   [ $rc != 12 ] || record_failed extra-nextest "${CARGO_TARGET_DIR:-target}/nextest/load-tolerant/junit.xml" "$mark"
   return $rc

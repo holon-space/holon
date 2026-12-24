@@ -9,6 +9,7 @@
 #   GATE_DISK_FLOOR_GIB  free disk the gate needs (default: the justfile's).
 #
 #   scripts/gate-integrate.sh --steps   prints the step names, for the selection
+#   scripts/gate-integrate.sh --decide <gate-id> <tip> <jobs folder>   prints how each track step would run, runs none
 #   scripts/gate-integrate.sh rerun <gate-id> <tip> <red gate job id>
 #     reruns every red step of that gate job on exactly the failed test ids its
 #     row names, as a `step` of this job, in the gate's shape env, and appends
@@ -34,6 +35,10 @@
 # (known reds only exit 0 too) does not run again; its log names that job and
 # its job log (`reused <job> <log>`) and its row is skipped with `reused_from`.
 # A red test step with failed ids runs on exactly those ids.
+# A row of the same gate on an ancestor counts as well when only register files
+# (reuse() names them) differ. A step that reads one of these runs again, or a
+# test step only its failed ids and the test modules that read it; the log and
+# a skipped row (`reused` or `narrowed`) name the old tip, the row as `from_tip`.
 # Exit 0: every step green. A red step before gate-compile stops the run with
 # its exit code; 9 = the checkout is not <tip>, 8 = free disk below the floor,
 # 2 = usage or a <tip> that is no full commit id.
@@ -66,7 +71,7 @@ step_command() {
   STEP_CMD=("$@")
 }
 if [ "${1:-}" = --steps ]; then step_names; exit; fi
-if [ -z "${GATE_RECORD:-}" ] && [ "${1:-}" != --track ] && [ "${1:-}" != rerun ]; then
+if [ -z "${GATE_RECORD:-}" ] && [ "${1:-}" != --track ] && [ "${1:-}" != --decide ] && [ "${1:-}" != rerun ]; then
   if [ -n "${GATE_FULL:-}${GATE_SELECT:-}" ]; then export GATE_REUSE=; else export GATE_REUSE=1; fi
   [ "${GATE_SELECT:-}" = 1 ] || export GATE_FULL=1
   exec bash ~/.claude/skills/orchestrator/scripts/gate-step.sh run "$0" "$@"
@@ -99,7 +104,7 @@ track_selected() {
   local entry
   for entry in ${TRACKS[$1]}; do
     selected "${entry#*:}" || continue
-    [ "${GATE_REUSE:-}" = 1 ] && [ "$(reuse "${entry%%:*}" "${entry#*:}" peek)" = reused ] || return 0
+    [ "${GATE_REUSE:-}" = 1 ] && [[ "$(reuse "${entry%%:*}" "${entry#*:}" peek)" == "reused "* ]] || return 0
   done
   return 1
 }
@@ -109,23 +114,28 @@ track_selected() {
 # The step writes its attestation records (GATE_ATTEST_DIR) into a folder of its own; they are
 # stored under the step's job and name, and a reused or narrowed step copies its stored records in.
 gate_step() {
-  local n=$1 name=$2 how=run from="" log="" verdict rc=0
+  local n=$1 name=$2 how=run from="" log="" old="" modules="" verdict rc=0
   local -x GATE_ATTEST_DIR=$GATE_ATTEST_ROOT/steps/$name
   mkdir -p "$GATE_ATTEST_DIR"
   shift 2
   if [ "${GATE_REUSE:-}" = 1 ]; then
     verdict=$(reuse "$n" "$name") || return
-    read -r how from log <<<"$verdict"
+    { read -r how from log old; modules=$(cat); } <<<"$verdict"
   fi
   case $how in
     reused) cp -R "$ATTEST_STORE/$from/$name/." "$GATE_ATTEST_DIR/"
-      printf '== landing [%s]: %s reused ==\nreused %s %s\n' "$n" "$name" "$from" "$log"; return 0 ;;
+      printf '== landing [%s]: %s reused ==\nreused %s %s\n' "$n" "$name" "$from" "$log"
+      [ -z "$old" ] || echo "from tip $old, which differs from $GATE_TIP in register files only"
+      return 0 ;;
     gone) echo "reuse: the job log or attestation record $log of $from is gone, so $name runs" ;;
     narrow)
       cp -R "$ATTEST_STORE/$from/$name/." "$GATE_ATTEST_DIR/"
       local -x GATE_ONLY_IDS
       GATE_ONLY_IDS=$(python3 ~/.claude/skills/orchestrator/scripts/gate-rerun.py "$ROWS" "$from" "$name") || return
-      echo "reuse: $name runs only the failed tests of $from"
+      GATE_ONLY_IDS=$(printf '%s\n' "$GATE_ONLY_IDS" "$modules" | sed '/^$/d')
+      # Without ids the step would run in full and its row would say that it ran in part, or the reverse.
+      [ -n "$GATE_ONLY_IDS" ] || { echo "reuse: no test ids for the narrowed step $name of $from"; return 2; }
+      echo "reuse: $name runs only the failed tests of $from${old:+ on tip $old}${modules:+ and the modules that read a changed register file: ${modules//$'\n'/, }}"
       [ "$name" != windowed-gate ] || set -- env WINDOWED_GATE_UNITS="$GATE_ONLY_IDS" "$@" ;;
   esac
   FLOW_JOB_ID=${GATE_JOB_ID:-${FLOW_JOB_ID:-}} step "$n" "$name" env -u GATE_RECORD -u GATE_SELECTED -u GATE_CHANGED HOLON_JUST_RECORD_ARMED=1 TMPDIR="$GATE_STEP_TMP" "$@" || rc=$?
@@ -135,37 +145,127 @@ gate_step() {
   [ "$rc" = 0 ] || return "$rc"
   [ -z "${GATE_RECORD:-}" ] || return "$(awk -v l="red [$n] $name (exit " 'index($0, l) == 1 { rc = substr($0, length(l) + 1) + 0 } END { print rc + 0 }' "$GATE_RECORD")"
 }
-# How step $1 ($2) runs, from its last row on this tip that ran in full and was not skipped:
-# `reused <job> <log>` (and its reuse row written; with $3 = peek only `reused`), `gone <job> <log>`, `narrow <job>` or `run`.
+# How step $1 ($2) runs, from its last row that ran in full and was not skipped, on this tip or
+# on an ancestor of the same gate from which only register files differ. The first line is
+# `reused <job> <log> [<old tip>]`, `gone <job> <log>`, `narrow <job> - [<old tip>]` or `run`; after `narrow` come
+# the reader modules to run, one `<binary id> <module>::` per line. With $3 = peek it writes no skipped row.
 # Only a full commit id equals GATE_TIP, so rows of `@` or a change id never count.
 reuse() {
   python3 - "$ROWS" "$GATE_TIP" "$1" "$2" "${GATE_JOB_LOG%/*}" "$GATE" "$GATE_CARDS" "$GATE_JOB_ID" "${3:-}" "$ATTEST_STORE" <<'PY'
-import datetime, json, os, sys
+import datetime, json, os, re, subprocess, sys
 rows_path, tip, n, name, jobs, gate, cards, job, peek, store = sys.argv[1:]
+
+LIST, EVIDENCE, MAP = "docs/Testing/KeystoneKnownReds.md", "docs/Testing/known-red-evidence/", "docs/Architecture/FeatureMap.md"
+COMMIT = "commit id"
+REGISTER = {LIST, EVIDENCE, MAP}
+# What each step reads of the register files and of the commit id. A step that is missing here runs on each new tip.
+READS = {
+    "hand-authored": {LIST}, "timing-gate-build": {COMMIT}, "gate-arch": REGISTER, "projector-lag-lock": set(),
+    "check-dioxus-web-wasm": set(), "check-worker-wasm": set(), "arch-validate": set(), "featuremap": REGISTER,
+    "guests-verify": set(), "extra-nextest": REGISTER, "windowed-gate": {LIST}, "keystone-smoke": {LIST},
+    "check-release-shape": set(), "check-frontend-wasm": set(), "loro-suite": set(), "analyze-arch": set(),
+    "keystone-tour": {LIST}, "test-blit-linuxfb-armv7": set(),
+}
+# The steps where the list only judges the reds after the run, except in these test modules.
+INTEGRATION = "holon-integration-tests::integration"
+READER_MODULES = {
+    "hand-authored": {},
+    "windowed-gate": {},
+    "extra-nextest": {
+        "holon-integration-tests pbt::known_reds::": {LIST},
+        f"{INTEGRATION} dense_patch_engine_exact::": {LIST},
+        f"{INTEGRATION} slot_convergence_pbt::": {LIST},
+        f"{INTEGRATION} boot_suite::share_mount_boot_writeback::": {LIST},
+        f"{INTEGRATION} keystone_tour::": {LIST},
+        f"{INTEGRATION} catalog_suite::invariant_doc_links::": REGISTER,
+    },
+}
+
+
+def git(*args, ok=(0,), **kw):
+    if "dir" not in git.__dict__:
+        git.dir = subprocess.run(["jj", "--ignore-working-copy", "git", "root"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    r = subprocess.run(["git", "--git-dir", git.dir, *args], stdout=subprocess.PIPE, text=True, **kw)
+    if r.returncode not in ok:
+        sys.exit(f"reuse: git {' '.join(args)}: exit {r.returncode}")
+    return r
+
+
+def register_diff(old):
+    """The register files that differ between `old` and the tip, or None when `old` is no known ancestor or another path differs."""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", old or ""):
+        return None
+    if git("cat-file", "--batch-check=%(objecttype)", input=old + "\n").stdout.strip() != "commit":
+        return None
+    if git("merge-base", "--is-ancestor", old, tip, ok=(0, 1)).returncode:
+        return None
+    paths = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", old, tip).stdout.split("\0")[:-1]
+    found = {EVIDENCE if p.startswith(EVIDENCE) else p for p in paths}
+    return found if found <= REGISTER else None
+
+
+def judged_without_known_reds(log):
+    """Whether the step's part of the job log shows that no red was excused by the list."""
+    lines = [re.sub(r"^\d{4}-\d\d-\d\dT[\d:]+Z ", "", l.rstrip("\n")) for l in open(log, errors="replace")]
+    heads = [i for i, l in enumerate(lines) if re.fullmatch(rf"== landing \[\d+\]: {re.escape(name)} ==", l)]
+    if len(heads) != 1:
+        return False
+    end = next((i for i in range(heads[0] + 1, len(lines)) if lines[i].startswith("== landing [")), len(lines))
+    part = "\n".join(lines[heads[0]:end])
+    if name == "windowed-gate":
+        return re.findall(r"\bKNOWN-RED=(\d+)", part) == ["0"]
+    return "pass-with-note" not in part.lower()
+
+
 rows = [json.loads(l) for l in open(rows_path) if l.strip()] if os.path.exists(rows_path) else []
-full = [r for r in rows if r.get("tip") == tip and r["name"] == name and r.get("full") and not r.get("skipped") and "only" not in r]
-last = full[-1] if full else {}
-if not last.get("job"):
+last, differ, known = {}, set(), {tip: set()}
+for r in reversed(rows):
+    if r["name"] != name or not r.get("full") or r.get("skipped") or "only" in r:
+        continue
+    at = r.get("tip")
+    if at != tip and r.get("gate") != gate:
+        continue
+    if at not in known:
+        known[at] = register_diff(at)
+    if known[at] is not None:
+        last, differ = r, known[at]
+        break
+if not last.get("job") or "exit" not in last:
     print("run")
-elif last["exit"] == 0:
-    log = f"{jobs}/{last['job']}.log"
-    if not os.path.exists(log):
-        print("gone", last["job"], log)
-        sys.exit()
-    kept = f"{store}/{last['job']}/{name}"
-    if not os.path.isdir(kept):
-        print("gone", last["job"], kept)
-        sys.exit()
+    sys.exit()
+old = "" if last["tip"] == tip else last["tip"]
+seen = (differ | {COMMIT}) & READS.get(name, {COMMIT}) if old else set()
+log = f"{jobs}/{last['job']}.log"
+kept = f"{store}/{last['job']}/{name}"
+green = last["exit"] == 0
+if green:
+    for needed in (log, kept):
+        if not os.path.exists(needed):
+            print("gone", last["job"], needed)
+            sys.exit()
+if seen and (name not in READER_MODULES or green and not judged_without_known_reds(log)):
+    print("run")
+    sys.exit()
+modules = [m for m, reads in READER_MODULES.get(name, {}).items() if reads & seen]
+
+
+def skipped_row(reason):
     if peek:
-        print("reused")
-        sys.exit()
+        return
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     row = {"gate": gate, "cards": cards, "step": int(n), "name": name, "start": now, "end": now, "skipped": True,
-           "reason": "reused", "reused_from": last["job"], "log": log, "job": job, "tip": tip}
+           "reason": reason, "reused_from": last["job"], "log": log, "job": job, "tip": tip, **({"from_tip": old} if old else {})}
     open(rows_path, "a").write(json.dumps(row) + "\n")
-    print("reused", last["job"], log)
-elif last.get("failed") and os.path.isdir(f"{store}/{last['job']}/{name}") and name in ("keystone-smoke", "hand-authored", "extra-nextest", "keystone-tour", "windowed-gate"):
-    print("narrow", last["job"])
+
+
+if green and not modules:
+    skipped_row("reused")
+    print("reused", last["job"], log, old)
+elif green or last.get("failed") and os.path.isdir(kept) and name in ("keystone-smoke", "hand-authored", "extra-nextest", "keystone-tour", "windowed-gate"):
+    if old:
+        # The row of the run itself comes from gate-step.sh, which has no field for the old tip.
+        skipped_row("narrowed")
+    print("\n".join([f"narrow {last['job']} - {old}", *modules]))
 else:
     print("run")
 PY
@@ -191,6 +291,14 @@ track() {
 source ~/.claude/skills/orchestrator/scripts/gate-step.sh
 ROWS="$(dirname "${HOLON_BUILD_HOLD_LOG:-$HOME/.cache/holon-build/holds.jsonl}")/gate-steps.jsonl"
 ATTEST_STORE="$(dirname "$ROWS")/gate-attest"
+if [ "${1:-}" = --decide ]; then
+  GATE=$2 GATE_TIP=$3 GATE_JOB_LOG=$4/. GATE_CARDS="" GATE_JOB_ID=""
+  for entry in "${STEPS[@]}"; do
+    verdict=$(reuse "${entry%%:*}" "${entry#*:}" peek) || exit
+    echo "${entry#*:}: $verdict"
+  done
+  exit
+fi
 # shellcheck disable=SC2046
 gate_steps $(step_names)
 [ "${1:-}" != --track ] || { track "$2"; exit; }
@@ -265,7 +373,7 @@ DISK_FLOOR_GIB=$(just --justfile "$(dirname "$0")/../justfile" --evaluate GATE_D
 : >"$HOLON_JUST_RECORD"
 echo "gate-integrate.sh: $GATE (pid $$), tip $tip, cards: $GATE_CARDS"
 shape_env_header
-if [ "${GATE_REUSE:-}" = 1 ]; then echo "step reuse: on, from the rows of tip $tip in $ROWS"
+if [ "${GATE_REUSE:-}" = 1 ]; then echo "step reuse: on, from the rows of tip $tip in $ROWS and of its ancestors in $GATE that differ in register files only"
 else echo "step reuse: off (GATE_FULL=1, GATE_SELECT=1 or no flow job log)"; fi
 
 python3 "$(dirname "$0")/target-gc.py" target --mark

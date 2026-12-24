@@ -1819,6 +1819,7 @@ gate-arch:
     check tree planted-faults-off target/gate-logs/gate-arch-planted-faults-off.log cargo test -p planted-faults --no-default-features
     # Each case is a whole integrate run under the real build slot script: too slow for the cargo-free checks.
     check script gate-integrate-tmpdir target/gate-logs/gate-arch-gate-integrate-tmpdir.log ./scripts/test-gate-integrate-tmpdir.py
+    check script gate-integrate-reuse target/gate-logs/gate-arch-gate-integrate-reuse.log ./scripts/test-gate-integrate-reuse.py
     # Asks jj for the tree id, so it cannot run in the cargo-free checks' copied tree.
     check script windowed-gate-logs target/gate-logs/gate-arch-windowed-gate-logs.log ./scripts/flow-checks/test-windowed-gate-logs.py
     check script windowed-gate-unit-logs target/gate-logs/gate-arch-windowed-gate-unit-logs.log ./scripts/test-windowed-gate-unit-logs.py

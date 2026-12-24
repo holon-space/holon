@@ -31,6 +31,7 @@ CHECKS = [
      "gate-arch-release-shape-shipped-shapes.log"),
     ("planted-faults-off", "cargo planted-faults", "gate-arch-planted-faults-off.log"),
     ("gate-integrate-tmpdir", "scripts/test-gate-integrate-tmpdir.py", "gate-arch-gate-integrate-tmpdir.log"),
+    ("gate-integrate-reuse", "scripts/test-gate-integrate-reuse.py", "gate-arch-gate-integrate-reuse.log"),
     ("windowed-gate-logs", "scripts/flow-checks/test-windowed-gate-logs.py", "gate-arch-windowed-gate-logs.log"),
     ("windowed-gate-unit-logs", "scripts/test-windowed-gate-unit-logs.py", "gate-arch-windowed-gate-unit-logs.log"),
     ("lane-nextest", "scripts/test-lane-nextest.py", "gate-arch-lane-nextest.log"),

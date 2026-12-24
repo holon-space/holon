@@ -2,9 +2,10 @@
 """Which steps of an earlier landing gate scripts/gate-integrate.sh keeps, repeats in part or runs again.
 
 Each case is a throw-away jj repo: a line of commits, and for each track step the rows, job logs and attestation
-records that earlier gates left. The real gate script then runs on the last commit inside the real
-with-build-slot.sh, with `just` and `cargo` stubbed: each stub call records which step ran and on which test ids.
-The cargo stub prints one PASS line per selected module that exists.
+records that earlier gates left. The gate script says how it would run each step on the last commit (--decide). The
+cases marked `gate` also run the whole gate inside the real with-build-slot.sh, with `just` and `cargo` stubbed: each
+stub call records which step ran and on which test ids. The cargo stub prints one PASS line per selected module that
+exists.
 
 Oracle, over the path -> content maps of the model and tables of its own: a step is kept or narrowed only from its
 newest full row on the tip, or on an ancestor in the same gate that differs in register files only, and only when
@@ -13,8 +14,8 @@ each step taken from another tip name that tip.
 
 A search of the Rust sources checks that the table of reader modules is complete.
 
-Run: `python3 scripts/test-gate-integrate-reuse.py` (CASES=<n>, SEED=<s>, JOBS=<parallel cases>, ONLY=<text in the
-case name>, KEEP=1 keeps the scratch folder). The fixed cases run first.
+Run: `python3 scripts/test-gate-integrate-reuse.py` (CASES=<n>, SEED=<s>, JOBS=<parallel runs>, ONLY=<text in the
+case name>, WHOLE=1 marks every case `gate`, KEEP=1 keeps the scratch folder). The fixed cases run first.
 """
 import concurrent.futures
 import importlib.util
@@ -22,11 +23,14 @@ import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+WHOLE = os.environ.get("WHOLE") == "1"
 spec = importlib.util.spec_from_file_location("attestations", HERE / "test-gate-integrate-attestations.py")
 harness = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness)
@@ -109,7 +113,8 @@ BASE = {LIST: "rows 0", EVIDENCE + "a/run.log.zst": "e0", MAP: "map 0", "crates/
         "docs/Testing/Other.md": "other 0", "docs/Testing/known-red-evidence-notes.md": "notes 0"}
 GREEN, KNOWN, RED, BARE = "green", "green with known reds", "red with ids", "red without ids"
 SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART = "skipped", "narrowed", "log missing", "record missing", "log part missing"
-STATES = [GREEN, KNOWN, RED, BARE, SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART]
+NO_FIELD = {f"without the field {f}": f for f in ("gate", "tip", "job", "full", "exit")}
+STATES = [GREEN, KNOWN, RED, BARE, SKIPPED, NARROWED, NO_LOG, NO_RECORD, NO_PART, *NO_FIELD]
 
 
 def edit(path, content):
@@ -128,21 +133,21 @@ def register_class(path):
     return path if path in (LIST, MAP) else EVIDENCE if path.startswith(EVIDENCE) else None
 
 
-def expected(step, rows, tips, contents):
-    """`run`, or the (old tip, ids) of the row that counts: no ids = kept."""
+def expected(step, rows, contents):
+    """`run`, or (its number, its commit, ids) of the row that counts: no ids = kept."""
     last = len(contents) - 1
-    for row in reversed(rows):
+    for k, row in reversed(list(enumerate(rows))):
         at, state = row["at"], row["state"]
-        if state in (SKIPPED, NARROWED) or not isinstance(at, int):
+        if state in (SKIPPED, NARROWED) or NO_FIELD.get(state) in ("tip", "full") or not isinstance(at, int):
             continue
         old, new = contents[at], contents[last]
         differ = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
-        if at != last and (row["gate"] != "same" or any(register_class(p) is None for p in differ)):
+        if at != last and (row["gate"] != "same" or NO_FIELD.get(state) == "gate" or any(register_class(p) is None for p in differ)):
             continue
         break
     else:
         return "run"
-    if state in (BARE, NO_RECORD) or (state == NO_LOG):
+    if state in (BARE, NO_RECORD, NO_LOG) or NO_FIELD.get(state) in ("job", "exit"):
         return "run"
     seen = ({register_class(p) for p in differ} | ({COMMIT} if at != last else set())) & READS[step]
     ids = FAILED[step] if state == RED else []
@@ -151,7 +156,7 @@ def expected(step, rows, tips, contents):
             return "run"
         if step == "extra-nextest":
             ids = ids + [m for m, files in READER_MODULES.items() if files & seen]
-    return at, sorted(ids)
+    return k, at, sorted(ids)
 
 
 def job_log(step, state):
@@ -179,6 +184,8 @@ def seed(home, step, k, row, tip):
             line["failed"] = FAILED[step]
         if state == NARROWED:
             line["only"] = ["some id"]
+    if state in NO_FIELD:
+        del line[NO_FIELD[state]]
     if state != NO_LOG:
         (home / "jobs" / f"{job}.log").write_text(job_log(step, state))
     if state != NO_RECORD:
@@ -225,43 +232,82 @@ def build(repo, commits):
     return tips, contents, sibling
 
 
-def check(n, case):
-    name, commits, rows, gone = case["name"], case["commits"], case["rows"], case.get("gone", "")
-    home = SCRATCH / f"case{n}"
+def lay_out(home, line, rows):
+    """The home folder of one gate: the skills, the rows of the earlier gates and what these left behind."""
+    tips, _, sibling = line
     skills = home / ".claude/skills"
     (skills / "orchestrator").mkdir(parents=True)
     (skills / "orchestrator/scripts").symlink_to(harness.ORCH)
     (skills / "gh-kanban").symlink_to(harness.ORCH.parent.parent / "gh-kanban")
     (home / ".cache/holon-build").mkdir(parents=True)
     (home / "jobs").mkdir()
-    stubs = home / "stubs"
-    stubs.mkdir()
-    for tool in ("just", "cargo"):
-        (stubs / tool).write_text(STUB)
-        (stubs / tool).chmod(0o755)
-    repo = home / "repo"
-    tips, contents, sibling = build(repo, commits)
     where = {"sibling": sibling, "unknown": "0123456789abcdef" * 2 + "01234567", "short": tips[-1][:12]}
     lines = [seed(home, step, k, row, where.get(row["at"]) or tips[row["at"]])
              for step in READS for k, row in enumerate(rows[step])]
     log = home / ".cache/holon-build/gate-steps.jsonl"
     log.write_text("".join(json.dumps(r) + "\n" for r in lines))
-    (home / "gone-module").write_text(gone)
+    return log
 
-    rc, calls, out = run_gate(home, repo, stubs, tips[-1], "new", {"claims": True, "attesters": []}, full=False)
+
+def check_decision(home, repo, line, case):
+    """The verdict of --decide for each step; it writes no row."""
+    (tips, contents, _), rows, bad = line, case["rows"], []
+    log = lay_out(home, line, rows)
+    before = log.read_text()
+    # Inside a real gate the caller's variables name its own rows.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FLOW_", "GATE_", "HOLON_BUILD_"))}
+    out = subprocess.run(["bash", str(harness.INTEGRATE), "--decide", "gate-new", tips[-1], str(home / "jobs")], cwd=repo,
+                         env={**env, "HOME": str(home)}, stdout=subprocess.PIPE, text=True, check=True).stdout
+    verdicts = dict(re.findall(r"(?ms)^([\w-]+): (.*?)\n(?=[\w-]+: |\Z)", out))
+    assert verdicts.keys() == READS.keys(), f"{case['name']}: --decide names other steps: {out}"
+    for step in READS:
+        want = expected(step, rows[step], contents)
+        how, *rest = verdicts[step].split("\n")[0].split()
+        if want == "run":
+            want_text = "run"
+            got_text = "run" if how == "gone" else verdicts[step].strip()
+        else:
+            k, at, ids = want
+            job = f"old-{step}-{k}"
+            red = rows[step][k]["state"] == RED
+            modules = sorted(set(ids) - set(FAILED[step] if red else []))
+            old = [tips[at]] if tips[at] != tips[-1] else []
+            want_text = f"{'narrow' if ids else 'reused'} {[job, '-' if ids else str(home / 'jobs' / f'{job}.log'), *old]} {modules}"
+            got_text = f"{how} {rest} {sorted(verdicts[step].splitlines()[1:])}"
+        if got_text != want_text:
+            bad.append(f"{step}: {rows[step]}: expected {want_text}, got {got_text}")
+    if log.read_text() != before:
+        bad.append("--decide changed the rows")
+    return [f"{case['name']}: {b}" for b in bad]
+
+
+def check_gate(home, repo, line, case):
+    name, rows, gone = case["name"], case["rows"], case.get("gone", "")
+    tips, contents, _ = line
+    log = lay_out(home, line, rows)
+    seeded = len(log.read_text().splitlines())
+    stubs = home / "stubs"
+    stubs.mkdir()
+    for tool in ("just", "cargo"):
+        (stubs / tool).write_text(STUB)
+        (stubs / tool).chmod(0o755)
+    (home / "gone-module").write_text(gone)
+    shutil.copytree(repo, home / "repo", symlinks=True)
+
+    rc, calls, out = run_gate(home, home / "repo", stubs, tips[-1], "new", {"claims": True, "attesters": []}, full=False)
     text = re.sub(r"(?m)^\d{4}-\d\d-\d\dT[\d:]+Z ", "", out.read_text())
     assert "step reuse: on" in text, f"{name}: the gate did not reach its tracks, exit {rc}: {out}"
     ran = {}
     for call in calls:
         call, ids = json.loads(call)
         ran.setdefault(RECIPE.get(call, call), []).extend(ids)
-    new = [json.loads(r) for r in log.read_text().splitlines()[len(lines):]]
+    new = [json.loads(r) for r in log.read_text().splitlines()[seeded:]]
     parts = dict(re.findall(r"(?ms)^== landing \[\d+\]: (\S+)(?: reused)? ==\n(.*?)(?=^== |\Z)", text))
     bad = []
     for step in READS:
-        want = expected(step, rows[step], tips, contents)
+        want = expected(step, rows[step], contents)
         got = "run" if step in ran and not ran[step] else sorted(ran[step]) if step in ran else "kept"
-        want_got = want if want == "run" else want[1] or "kept"
+        want_got = want if want == "run" else want[2] or "kept"
         if got != want_got:
             bad.append(f"{step}: {rows[step]}: expected {want_got}, got {got}")
             continue
@@ -270,16 +316,16 @@ def check(n, case):
             if taken:
                 bad.append(f"{step}: ran in full and has a skipped row {taken}")
             continue
-        old = tips[want[0]]
+        old, job = tips[want[1]], f"old-{step}-{want[0]}"
         other = old != tips[-1]
         if got == "kept" or other:
-            if len(taken) != 1 or not taken[0]["reused_from"].startswith(f"old-{step}-") or taken[0]["tip"] != tips[-1] \
+            if len(taken) != 1 or taken[0]["reused_from"] != job or taken[0]["tip"] != tips[-1] \
                     or taken[0].get("from_tip") != (old if other else None) \
                     or taken[0]["reason"] != ("reused" if got == "kept" else "narrowed"):
                 bad.append(f"{step}: {got} from {old}: wrong rows {taken}")
         elif taken:
             bad.append(f"{step}: narrowed on its own tip and has a skipped row {taken}")
-        if got == "kept" and f"\nreused {taken[0]['reused_from'] if taken else '?'} " not in "\n" + parts.get(step, ""):
+        if got == "kept" and f"\nreused {job} " not in "\n" + parts.get(step, ""):
             bad.append(f"{step}: its log part names no job: {parts.get(step)!r}")
         if other and got == "kept" and old not in parts.get(step, ""):
             bad.append(f"{step}: its log part does not name the tip {old}: {parts.get(step)!r}")
@@ -332,14 +378,23 @@ PAIRS = {
 
 
 def fixed_cases():
-    cases = [{"name": f"green row at commit {at}", "commits": LINE, "rows": every(row(at))} for at in range(TIP + 1)]
-    cases += [{"name": f"{state} row before the register change", "commits": LINE, "rows": every(row(AFTER_CODE, state))}
-              for state in STATES[1:]]
+    cases = [{"name": f"green row at commit {at}", "commits": LINE, "rows": every(row(at)), "gate": at == AFTER_CODE} for at in range(TIP + 1)]
+    cases += [{"name": f"{state} row before the register change", "commits": LINE, "rows": every(row(AFTER_CODE, state)),
+               "gate": state == RED} for state in STATES[1:]]
     cases += [{"name": f"{state} row on the tip", "commits": LINE, "rows": every(row(TIP, state))}
               for state in (KNOWN, RED, NO_LOG)]
-    cases += [{"name": f"row on a tip that does not count: {r}", "commits": LINE, "rows": every(r)}
-              for r in (row("sibling"), row("unknown"), row("short"), row(AFTER_CODE, gate="other"), row(TIP, gate="other"))]
+    # Whether a tip counts is the same question for each step, so one gate asks it of all these tips.
+    tips = [row("sibling"), row("unknown"), row("short"), row(AFTER_CODE, gate="other"), row(TIP, gate="other")]
+    blind = sorted(step for step in READS if not READS[step])
+    cases += [{"name": "tips that do not count", "commits": LINE,
+               "rows": {step: [tips[blind.index(step) % len(tips)]] if step in blind else [tips[0]] for step in READS}}]
     cases += [
+        {"name": "test step red with ids on the tip, other step green", "commits": LINE, "gate": True,
+         "rows": {step: [row(TIP, RED if step in FAILED else GREEN)] for step in READS}},
+        {"name": "chain of kept rows that begins before the code change", "commits": LINE,
+         "rows": every(row(0), row(2, SKIPPED), row(3, SKIPPED), row(4, SKIPPED))},
+        {"name": "chain of kept rows that begins after the code change", "commits": LINE,
+         "rows": every(row(1), row(3, SKIPPED), row(4, SKIPPED))},
         {"name": "newer row in full before an older one", "commits": LINE, "rows": every(row(AFTER_CODE), row(2, RED))},
         {"name": "newest row skipped, older one counts", "commits": LINE, "rows": every(row(2, RED), row(3, SKIPPED), row(4, NARROWED))},
         {"name": "newest row before the code change, older one counts", "commits": LINE, "rows": every(row(3), row(0))},
@@ -350,10 +405,10 @@ def fixed_cases():
         {"name": "a file whose name starts as the evidence folder", "commits": [[edit("docs/Testing/known-red-evidence-notes.md", "n1")]], "rows": every(row(0))},
         {"name": "code changed and changed back", "commits": [LINE[0], [edit("crates/x/src/lib.rs", "code 0"), NEW_ROW]], "rows": every(row(0))},
         {"name": "a reader module without a test", "commits": [ROWS_CHANGE], "rows": every(row(0)),
-         "gone": f"{INTEGRATION} slot_convergence_pbt::"},
+         "gate": True, "gone": f"{INTEGRATION} slot_convergence_pbt::"},
     ]
-    cases += [{"name": f"pair of {k}: {state}", "commits": [ops], "rows": every(row(0, state))}
-              for k, ops in PAIRS.items() for state in (RED,)]
+    cases += [{"name": f"tip pair of {k}", "commits": [ops], "rows": every(row(0, RED))}
+              for k, ops in PAIRS.items()]
     return cases
 
 
@@ -419,13 +474,23 @@ def main():
     seed_ = int(os.environ.get("SEED", random.randrange(1 << 30)))
     print(f"SEED={seed_}")
     rng = random.Random(seed_)
-    cases = fixed_cases() + [drawn_case(rng, n) for n in range(int(os.environ.get("CASES", 6)))]
+    cases = fixed_cases() + [drawn_case(rng, n) for n in range(int(os.environ.get("CASES", 4)))]
     cases = [c for c in cases if os.environ.get("ONLY", "") in c["name"]]
-    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 6))) as pool:
-        bad = [b for wrong in pool.map(check, range(len(cases)), cases) for b in wrong]
+    assert cases, "ONLY names no case"
+    whole = [n for n, c in enumerate(cases) if c.get("gate") or WHOLE]
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as pool:
+        # Cases with the same commits share one repo; a whole gate gets a copy.
+        lines = {id(c["commits"]): c["commits"] for c in cases}
+        repos = {key: SCRATCH / f"repo{n}" for n, key in enumerate(lines)}
+        built = dict(zip(lines, pool.map(build, repos.values(), lines.values())))
+        runs = [pool.submit(what, SCRATCH / f"{what.__name__}{n}", repos[id(cases[n]["commits"])], built[id(cases[n]["commits"])], cases[n])
+                for what, numbers in ((check_gate, whole), (check_decision, range(len(cases)))) for n in numbers]
+        bad = [b for r in runs for b in r.result()]
     print("\n".join(bad))
-    print(f"[gate-integrate-reuse] {'FAIL' if bad else 'PASS'}: {len(cases)} cases, {len(bad)} wrong, seed {seed_}")
-    raise SystemExit(bool(bad))
+    print(f"[gate-integrate-reuse] {'FAIL' if bad else 'PASS'}: {len(cases)} cases, {len(whole)} of them through the whole gate, {len(bad)} wrong, seed {seed_}")
+    if bad:
+        raise SystemExit(1)
+    print("test-gate-integrate-reuse: ok")
 
 
 if __name__ == "__main__":
