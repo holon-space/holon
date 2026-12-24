@@ -488,13 +488,15 @@ fn an_old_page_file_that_reads_again_after_a_restart_stops_no_other_page() {
 
 #[test]
 fn an_old_page_file_that_reads_again_after_a_restart_is_read_once() {
-    check(&[
+    let steps = [
         Step::MakeLine(0),
         Step::Save(0, Text::Unreadable),
         Step::Restart,
         Step::Save(0, Text::Line(1)),
         Step::Save(0, Text::Unreadable),
-    ]);
+    ];
+    check(&steps[..4]);
+    check(&steps);
 }
 
 #[test]
