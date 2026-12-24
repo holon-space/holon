@@ -103,6 +103,8 @@ We adopt a **three-layer trait-based architecture** that preserves native type r
 
 ### Layer 1: Native Types (Foundation)
 
+Today no Rust type exists per external item: the YAML sidecar of the provider or a resource template of the MCP server declares its fields, and its rows are `DynamicEntity` values.
+
 Each integration defines its own rich type with system-native field types:
 
 ```rust
@@ -144,6 +146,8 @@ struct JiraIssue {
 - ✅ Each type is independently versioned and evolved
 
 ### Layer 2: Capability Traits (Composition)
+
+Today the entity traits are `BlockEntity` and `TaskEntity` in `crates/holon-core/src/traits.rs`; `TaskEntity` covers completion, priority and due date together. The capability traits below do not exist.
 
 Traits define common capabilities with **associated types** to preserve native semantics:
 
@@ -294,6 +298,8 @@ How could the UI layer check if it implements Completable or Estimatable?
 - ✅ One-way lossy mapping (Native → Normalized) for display only
 
 ### Layer 3: Projection Layer (UI)
+
+Today `BlockContent` in `crates/holon-api/src/block.rs` has no variant for an external item, and the UI renders `ReactiveViewModel` from `crates/holon-frontend` instead of a `BlockView`.
 
 #### 3a. BlockContent (Stored Data)
 
@@ -744,8 +750,6 @@ This ADR builds on ADR 0001 (Hybrid Sync Architecture):
 ## References
 
 - [ADR 0001: Hybrid Sync Architecture](/docs/adr/0001-hybrid-sync-architecture.md)
-- [Architecture Document](/docs/architecture.md) - Original hybrid storage model
-- [Architecture v2](/docs/architecture2.md) - Type-safe generic data management
 - [Rust Trait Objects](https://doc.rust-lang.org/book/ch17-02-trait-objects.html)
 - [Associated Types in Rust](https://doc.rust-lang.org/book/ch19-03-advanced-traits.html)
 - [Projection Pattern](https://martinfowler.com/eaaDev/Projection.html)

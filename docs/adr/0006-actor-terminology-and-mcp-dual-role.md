@@ -43,7 +43,7 @@ The third tier is called **Actors**. An actor is a component that interacts with
 | MCP server (Holon serves AI agents) | Actor | Receives input from an AI, drives the domain — same shape as a UI driving the domain on behalf of a human |
 | MCP client (Holon connects to GCal/GMail/…) | Tier 2b sync adapter | Two-way sync of the Holon domain with an external system; the *external system* is the "storage" being synced with |
 
-Concretely:
+Concretely (today these names are `Actor::MCPServer`, `SyncAdapter::GCal` and `SyncAdapter::GMail` in `crates/holon-pbt-core/src/wiring.rs`):
 
 - `MCPServerActor` lives in Tier 3, owns subscription/emission state.
 - `GCalSyncAdapter`, `GMailSyncAdapter` (each using MCP-client transport) live in Tier 2b, own per-integration cursor + remote-id-to-domain-id mappings.
@@ -56,7 +56,7 @@ This means swapping `{MCP server}` in or out of the wiring manifest controls "is
 - `MCPServerActorState`
 - `ActionActorState`
 
-Plain `Actor` is the umbrella term; concrete types carry the qualifier. The trailing `State` mirrors the existing `ReferenceState` / `*BackendState` convention.
+Plain `Actor` is the umbrella term; concrete types carry the qualifier. The trailing `State` mirrors the existing `ReferenceState` convention.
 
 ## Consequences
 

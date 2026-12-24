@@ -10,8 +10,9 @@
 > **The `Wiring` manifest concept itself is SUPERSEDED (2026-07-07).** The owner
 > decided feature-reduction is a runtime-config concern, not separate production
 > binaries, so the "production binaries accept a `Wiring`" premise below does not
-> hold. The live mechanism is the ONE composed keystone + `cfg(test)` lib slices;
-> there is no `Wiring` type. See ADR 0019 §5.
+> hold. The live mechanism is the ONE composed keystone + `cfg(test)` lib slices.
+> The type `Wiring` exists in `crates/holon-pbt-core/src/wiring.rs`. Only the PBT
+> stack uses it. See ADR 0019 §5.
 
 ---
 
@@ -23,7 +24,7 @@
 
 ## Problem
 
-Today's PBT slice declarations (`general_e2e_pbt_full`, `general_e2e_pbt_sql_only`, `org_create_ordering_pbt_full`, `loro_backend_pbt`) use ad-hoc constructs: a `VariantMarker` type, a few `enable_loro` / `enable_todoist` booleans on `TestContext`, and capability traits as the implicit gating mechanism. Symptoms:
+Without a manifest, the PBT slice declarations (`general_e2e_pbt_full`, `general_e2e_pbt_sql_only`, `org_create_ordering_pbt_full`, `loro_backend_pbt`) use ad-hoc constructs: a `VariantMarker` type, a few `enable_loro` / `enable_todoist` booleans on `TestContext`, and capability traits as the implicit gating mechanism. Symptoms:
 
 - New subsets ("Loro + MCP only", "Turso-less Holon", "GCal-sync-only smoke test") cannot be added without rewriting the slice machinery.
 - The transition alphabet for each subset is implicit — derived from generator `weighted_generator` returning `Fail(...)` reasons.
@@ -64,6 +65,8 @@ From a `Wiring`, the framework mechanically derives:
 1. **Reference fragments to construct.** `WiredReferenceState` builds a `ReferenceState` with each adapter/actor fragment as `Some(_)` if and only if it appears in the manifest.
 2. **Active transition alphabet.** Every transition declares its dependencies as a `RequiredWiring`. The generator only includes transitions whose requirements are satisfied by the active manifest. `RequiredWiring` is *necessary, not sufficient* — generators retain dynamic preconditions (e.g., "a block exists to edit"); the manifest gates structurally, the generator gates dynamically.
 3. **Active invariant set.** Every invariant declares its `RequiredWiring`. The registry runner skips invariants whose requirements aren't met (with the gate visible, not silent).
+
+Today the generator applies `RequiredWiring` together with `required_caps`. The invariants declare `Needs` over capabilities instead of a `RequiredWiring` (ADR 0012 §4), and there is no `WiredReferenceState`: `ReferenceState` holds the drawn `Wiring`.
 
 #### `RequiredWiring` expressiveness
 
@@ -125,6 +128,8 @@ A *valid* manifest passes `validate()`. A *blessed* manifest is one CI runs PBT 
 | `{Org} + {} + {}` | Blessed | Replaces `org_create_ordering_pbt_full` |
 | Other valid manifests | Unblessed | Smoke-tested only when added |
 
+Today the keystone draws its wiring from `any_valid_wiring()`; only unit tests read the blessed list (`Wiring::blessed_manifests`).
+
 Adding a new blessed manifest is a deliberate decision, not an automatic consequence of validity.
 
 ### Storage vs sync — sharpened distinction
@@ -143,9 +148,9 @@ This ADR is realized by **Phase 7** of the componentization migration (after eac
 ## Known weaknesses / open questions
 
 1. **Closed enums lock out plugins.** `StorageAdapter`/`SyncAdapter`/`Actor` as flat enums means every new adapter is a core-enum bump. Acceptable if "all adapters live in-tree" is an explicit non-goal-of-extensibility commitment; otherwise needs a `&'static str` tag or trait-object identity.
-2. **Validity grammar is unenumerated.** The ADR commits to validation rules without writing them. **Required follow-up:** a complete table of validity rules + a PBT generator over `Wiring` that exercises `validate()` (positive: blessed manifests valid; negative: rule-violating manifests rejected). Without this, the manifest concept is a vibe, not a contract.
-3. **Authoritative-for-ordering is not in the type.** ADR 0005 says the manifest declares which adapter is authoritative for ordering when multiple are wired. The current `Wiring` sketch has no field for this. Either add `pub ordering_authority: StorageAdapter`, or derive it deterministically from a fixed priority (Loro > Org > Markdown > Turso) and document the rule.
-4. **Combinatorial test surface.** 4×3×3 storage/sync/actor with subset semantics yields a large valid-manifest space. CI cost is bounded by the blessed list; an unenumerated tail of "valid but never tested" manifests is a footgun. Mitigation: add `#[must_bless]` annotation on `Wiring` literals constructed outside test helpers — refuse to compile binaries that construct an unblessed wiring without an explicit override.
+2. **Validity grammar is unenumerated.** The ADR commits to validation rules without writing them. **Required follow-up:** a complete table of validity rules + a PBT generator over `Wiring` that exercises `validate()` (positive: blessed manifests valid; negative: rule-violating manifests rejected). Without this, the manifest concept is a vibe, not a contract. Today `Wiring::validate` holds the rules, and the test `validate_agrees_with_rule_table` in `wiring.rs` checks them over generated wirings.
+3. **Authoritative-for-ordering is not in the type.** ADR 0005 says the manifest declares which adapter is authoritative for ordering when multiple are wired. The `Wiring` sketch has no field for this. Either add `pub ordering_authority: StorageAdapter`, or derive it deterministically from a fixed priority (Loro > Org > Markdown > Turso) and document the rule. Today `Wiring::ordering_authority` derives it from that fixed priority.
+4. **Combinatorial test surface.** 4×3×3 storage/sync/actor with subset semantics yields a large valid-manifest space. CI cost is bounded by the blessed list; an unenumerated tail of "valid but never tested" manifests is a footgun. Mitigation: add `#[must_bless]` annotation on `Wiring` literals constructed outside test helpers — refuse to compile binaries that construct an unblessed wiring without an explicit override. Today there is no such annotation: `Wiring::custom` can build an unblessed wiring, and `is_blessed` reports it.
 
 ## References
 

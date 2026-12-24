@@ -80,6 +80,8 @@ We adopt a **Hybrid Architecture** that uses different data models for different
 
 ### Core Abstraction: DataSource<T>
 
+Today `DataSource<T>` in `crates/holon-core/src/traits.rs` only reads. Create, update and delete are in `CrudOperations<T>` in the same file, and its `set_field` takes the field name as a string.
+
 Both layers implement a common `DataSource<T>` interface, providing uniform access patterns:
 
 ```rust
@@ -104,6 +106,8 @@ where
 - Composable with QueryableCacheSource wrapper
 
 ### Layer 1: Owned Data (Loro CRDT)
+
+Today `LoroBlockOperations` in `crates/holon-loro/src/loro_block_operations.rs` implements `DataSource<Block>`, and blocks are nodes of a Loro tree.
 
 **What lives here**:
 - User-created blocks
@@ -146,6 +150,8 @@ impl DataSource<Block> for LoroDocument {
 
 ### Layer 2: Third-Party Shadow Layer
 
+Today the store is the `turso` database engine, opened as a local file by `crates/holon-turso`; it holds owned data too. That crate uses no `libsql` and has no remote replica.
+
 **What lives here**:
 - Cached representations of third-party items
 - Metadata (last synced, ETag, server URL)
@@ -179,6 +185,8 @@ For this local-first application, we use **embedded mode** by default, with **re
 
 #### 2a. DataSources
 
+Today no type per provider exists. A YAML sidecar declares the provider (the bundled ones are in `assets/integrations/`), and `McpSyncEngine` in `crates/holon-mcp-client` fetches its records.
+
 External APIs implement the same `DataSource<T>` interface:
 
 ```rust
@@ -203,6 +211,8 @@ impl DataSource<TodoistTask> for TodoistTaskSource {
 ```
 
 #### 2b. QueryableCacheSource Wrapper
+
+Today `QueryableCache<T>` in `crates/holon/src/core/queryable_cache.rs` does the caching. It wraps no source and has no operation log: change streams fill it.
 
 The **key architectural component** that makes any `DataSource<T>` queryable and cacheable:
 
@@ -294,6 +304,8 @@ where
 
 #### 2c. Local Cache Storage
 
+Today the `sync_states` table keeps sync tokens, one per entity of a provider that has a cursor, and `#[derive(Entity)]` replaces `HasSchema`.
+
 **Metadata Table**:
 ```sql
 CREATE TABLE cache_metadata (
@@ -345,6 +357,8 @@ struct TodoistTask {
 ```
 
 #### 2d. Operation Log (Write Path)
+
+Today `OperationLogStore` in `crates/holon/src/core/operation_log.rs` appends executed operations with their inverse to the `operation` table. It is no queue: it has no retry count and no data source.
 
 Queued operations for offline changes to external systems:
 
@@ -439,6 +453,8 @@ impl OperationLog {
 
 #### 2e. Reconciliation Engine
 
+Today no worker processes a queue of external writes. `McpOperationProvider` in `crates/holon-mcp-client/src/mcp_provider.rs` sends the write when the operation runs, or holds it until the user confirms it. A connection that mirrors a remote list sends its changes with the operation `remote_list_sync` (`crates/holon-connections`).
+
 Background worker that processes the operation queue:
 
 ```rust
@@ -481,6 +497,8 @@ async fn reconcile_operations() {
 ```
 
 #### 2f. Sync Strategies
+
+Today `SyncStrategy` in `crates/holon-mcp-client/src/mcp_sync_strategy.rs` fetches records, through `ToolSync` or `ResourceSync`. A fetch runs at start, at a poll interval, or when an MCP server reports a resource update. There are no webhooks and no ETags.
 
 Multiple sync approaches based on data_source capabilities and data characteristics:
 
@@ -672,6 +690,8 @@ UI component for handling irreconcilable conflicts:
 5. **Create New** - Keep both versions (create new item with local changes)
 
 ### Layer 3: Unified View Layer
+
+Today the UI renders `ReactiveViewModel` from `crates/holon-frontend/src/reactive_view_model.rs`; there is no `UnifiedBlock`.
 
 The UI merges both layers:
 
@@ -1052,8 +1072,6 @@ From both documents:
 - [Operation-Based CRDTs vs State-Based CRDTs](https://hal.inria.fr/hal-00932836)
 - [Offline-First Design Patterns](https://offlinefirst.org/)
 - [Event Sourcing vs CQRS](https://martinfowler.com/bliki/CQRS.html)
-- Related: `docs/architecture.md` - Original hybrid storage model concept
-- Related: `docs/architecture2.md` - Type-safe generic data management design
 
 ## Decision Makers
 

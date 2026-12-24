@@ -18,7 +18,7 @@ A reader on the new code hitting *old* bytes must not panic on an unexpected fie
 The encoding is **retained internally per adapter; only the domain field is removed.** No on-disk or DB schema migration is performed.
 
 1. **Loro adapter — authority is the fractional index, not any serialized domain string.** Children order is read from the Loro tree's fractional index (`LoroBackend`), which the adapter has always stored independently of the domain field. Any `sort_key` value that happens to sit in a legacy snapshot's block metadata is **ignored** — it was never the source of truth.
-2. **Turso adapter — `sort_key` column retained.** It is an adapter-internal detail (ADR 0005). Reads sort on it (`ORDER BY sort_key, id`); the wrapper sort in `QueryableCache::query_ordered` absorbs the Turso-IVM "can't ORDER BY in a matview" limitation. **No DB migration.**
+2. **Turso adapter — `sort_key` column retained.** It is an adapter-internal detail (ADR 0005). Reads sort on it (`ORDER BY sort_key, id`); the sort in `SqlBlockOperations::sibling_keys` absorbs the Turso-IVM "can't ORDER BY in a matview" limitation. **No DB migration.**
 3. **Block deserializer drops the unknown field.** `Block`'s `TryFrom`/serde path does not carry `sort_key`, so a legacy row/map that still contains one deserializes cleanly (the extra field is dropped, not an error). Order for that block is recovered from the adapter's own encoding (1 or 2), never from the dropped string.
 
 This is a pure *read-compatibility* decision: new code reads old persisted state correctly because the order authority (Loro fi / Turso column) was always separate from the domain `sort_key` field that ADR 0005 removed.
@@ -31,9 +31,10 @@ This is a pure *read-compatibility* decision: new code reads old persisted state
 
 ## Verification
 
-`crates/holon/src/api/loro_backend.rs` test
-`legacy_snapshot_orders_from_fractional_index_not_domain_sort_key`: build a Loro
-doc whose block metadata carries a stale/misleading `sort_key` string while the
-tree fractional index encodes a *different* sibling order; assert
-`children_ordered` returns the **fractional-index** order, proving the domain
-string is ignored and order is recovered from the adapter encoding.
+`children_order_follows_loro_tree_not_insertion_order` in
+`crates/holon-loro-wiring/src/loro_block_query_source.rs` moves a block in the
+Loro tree and asserts that `children_ordered` returns the tree order.
+`reserved_column_keys_are_stripped_from_properties` in
+`crates/holon-loro/src/loro_backend.rs` asserts that a stored `sort_key`
+property does not reach the block's properties. No test joins the two: a document with a
+stale `sort_key` and a different sibling order.

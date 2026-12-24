@@ -6,13 +6,13 @@
 
 ## Problem
 
-The current architecture has no explicit, committed boundary between:
+Without this decision, the architecture has no explicit, committed boundary between:
 
 - The **block knowledge graph** itself (what blocks exist, how they're shaped, how they're related).
 - The **SerDe mechanisms** that store the block graph (Loro CRDT, Org files, Markdown files, Turso matviews).
 - The **observers and drivers** that read/mutate the graph (UI, MCP server, autonomous action engine, MCP-client integrations like GCal).
 <!-- MCP-client integrations don't modifiy the blocks domain, they have their own domain -->
-Today's symptoms:
+The symptoms without it:
 
 - `holon-integration-tests::pbt::reference_state::ReferenceState` is a god-struct mixing block data with focus/nav/expanded-toggles (UI), peer state (Loro), file content (Org), CDC watermarks (Turso), MCP emissions, and harness flags.
 - Turso is treated as the substrate (global schemas, hardcoded matview names in non-Turso modules), making "Turso-less Holon" architecturally impossible to express.
@@ -29,8 +29,8 @@ Storage-agnostic, viewer-agnostic. The **logical canonical projection** of the k
 
 "Canonical" means: *for every wired adapter pair, after quiescence (defined below), their projections to the domain are equal modulo each adapter's declared loss relation.* When adapters disagree before quiescence, no in-memory struct "holds" the truth — disagreement is a transient state the PBT must observe and let settle.
 
-- Lives in: `crates/holon-api::block::Block` (already exists; treat as canonical), plus `crates/holon/src/api/pbt_infrastructure` (`MemoryBackend`, `BlockTransition`) as the reference implementation.
-- Contains: block identity / parent / content / content_type / source_language / task_state / tags / properties / marks / render config / default-collapsed.
+- Lives in: `crates/holon-api::block::Block` (already exists; treat as canonical), plus `crates/holon-loro-wiring/src/memory_backend.rs` (`MemoryBackend`) and `crates/holon-loro-wiring/src/pbt_infrastructure.rs` (`BlockTransition`) as the reference implementation.
+- Contains: block identity / parent / content / content_type / source_language / task_state / tags / properties / marks / render config / collapsed.
 - Excludes: `sort_key` (see ADR 0005), `focus`, `navigation_history`, peer state, file content, CDC watermarks.
 - Domain transitions are the CRUD vocabulary of the graph; they are routed *through* adapters and actors but the domain-level effect is the same regardless of route.
 - Domain invariants (always checked): no parent cycles, all references resolve, children-of-parent forms a valid ordered list, `source_language` iff `content_type == Source`, etc.
@@ -61,7 +61,7 @@ Cross-adapter convergence invariant: when ≥2 adapters wired, after quiescence 
 A wired system is *quiescent* iff **all** of:
 - No in-flight Turso CDC batches (`cdc_emitted_watermark` stable across two reads ≥ ε ms apart).
 - No pending file-watcher events for any wired Org/Markdown adapter (watcher queue empty AND last debounce window elapsed).
-- No unflushed Loro ops (`primary_oplog_frontiers == last_synced_frontiers`).
+- No unflushed Loro ops (the projection has reached the heads of the Loro documents and owes the sink nothing: `LoroProjection::is_settled`).
 - No scheduled actor work (action engine watcher queue drained, MCP server emission queue drained).
 
 Any invariant that depends on cross-adapter agreement MUST first wait for quiescence with a typed budget (see `transition_budgets.rs`). Invariants that fire pre-quiescence are bugs in the invariant, not the system.
@@ -101,7 +101,7 @@ A component that **reads one adapter and writes to another** (e.g., the Loro→T
 - Are pure functions of one adapter's state into another adapter's mutations — they own no state of their own beyond a cursor.
 - Have their own round-trip invariant: `read_via_target(domain) ≅ read_via_source(domain)` post-quiescence.
 
-The Loro→Turso write-through, the Org→Block parse, and the Markdown→Block parse are bridges. (a `crates/holon-markdown/` implemented the Markdown side — parser, frontmatter, renderer, wikilink — but was removed 2026-07-06 as unwired dead code with zero prod dependents; the Markdown bridge is future work again, re-addable from git history.)
+The Loro→Turso write-through, the Org→Block parse, and the Markdown→Block parse are bridges. (`crates/holon-markdown` implements the Markdown parse read-only, for Obsidian and LogSeq files. The app does not register its adapters: see the format list in `crates/holon-app/src/wiring.rs`.)
 <!--
 We're just trying to get rid of direct coupling between Loro and Turso.
 We previously had an event bus to do this but the ergonomics were suboptimal.
@@ -115,8 +115,8 @@ subscribes to and through which it can get the latest data stream-like.
 |---|---|---|
 | `Document.filename` | **OPEN — see below** | Title-derived has collision / FS-portability / external-rename problems unresolved; needs its own ADR before commit |
 | Pin-set per region | UI actor | Per-viewer bookkeeping, like focus |
-| Initial collapse state | Domain (`Block.default_collapsed`) | Persistent, part of the block |
-| Per-viewer collapse override | Device layer of the layered field `collapsed: [base, device]` (FOLD-scope.a, [Overlay §5a](../Proposals/Overlay-2026-09-23.md)) | A per-device value must persist and must merge with the base by one declared rule; UI actor state does neither |
+| Initial collapse state | Domain (`Block.collapsed`) | Persistent, part of the block |
+| Per-viewer collapse override | Device layer of the layered field `collapsed: [base, device]` (ruled, not yet built: FOLD-scope.a, [Overlay §5a](../Proposals/Overlay-2026-09-23.md)) | A per-device value must persist and must merge with the base by one declared rule; UI actor state does neither |
 | Tags | Domain | Knowledge metadata; Turso storage detail does not leak |
 | Render config on blocks (author intent: table layout, default chart type) | Domain | Authored once, shared across viewers |
 | Render config (viewer preference: this column hidden on my screen) | UI actor | Per-viewer flip on top of author intent. Not yet declared as a layered field (Overlay §5a); that choice is open |
@@ -135,7 +135,7 @@ subscribes to and through which it can get the latest data stream-like.
 ## Known weaknesses / open questions
 
 1. **`Document.filename` derivation.** Title-derived filenames must answer: collisions across docs, illegal FS chars (`/`, `\0`, `:`, leading `.`, length caps), macOS case-insensitivity vs Linux case-sensitivity, external renames (`git mv`). **Required follow-up ADR before Phase 6.**
-2. **Serialization compatibility.** On-disk Loro blocks today carry `sort_key`. Removal (ADR 0005) requires either a one-shot migration on load or a backward-compat reader that drops the field. **Required: migration strategy doc before Phase 8 lands.**
+2. **Serialization compatibility.** Loro blocks written before ADR 0005 can carry a `sort_key`. ADR 0008 decides how the readers handle it: they ignore it, and there is no migration.
 3. **Indirection cost on hot paths.** Typing/scrolling cannot afford per-keystroke `Vec<EntityUri>` allocation through the adapter layer. Decision needed: do hot paths get a typed fast-path bypass, or is the adapter layer required to expose an `Iterator`-shaped API?
 4. **Phases 2–11 ordering.** The migration phases are referenced by number throughout these ADRs but no dependency DAG is committed. Suspected partial order: 8 (sort_key) and 5 (filename) can precede 2–6 (state split) to reduce churn. **Required: phase DAG in the plan file.**
 5. **Test green-line commitment.** The plan must commit to "e2e suite green at every phase boundary" (no multi-week red windows), or explicitly accept a red window with a planned re-green date.

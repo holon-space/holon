@@ -49,13 +49,14 @@ concrete SUTs. This ADR documents that layer.
 
 ### 1. Capability traits are the contract surface
 
-`crates/holon-pbt-core/src/capabilities.rs` (~1500 lines) defines **39 traits
-plus ~13 supporting value types** (≈52 public types total). They split along
-two axes:
+`crates/holon-pbt-core/src/capabilities.rs` defines the traits and
+their supporting value types. The tables below name the core traits, not every
+trait of the file. They split along two axes:
 
 - **Side**: `Ref*` traits are queries/mutations of the *reference model*
   (pure, synchronous); `Sut*` traits are observations/drives of the *system
-  under test* (native `async fn`, no `#[async_trait]` boxing).
+  under test* (mostly `async fn`; `#[capmap_adapter]` boxes the futures so that a
+  `CapMap` can host the trait).
 - **Access mode**: read traits (`RefBlockTree`, `RefEditorMirror`, `RefFocus`,
   …) are separated from write traits (`RefBlockTreeMut: RefBlockTree`, …), so
   invariants — which only read — never carry write bounds.
@@ -64,13 +65,13 @@ The reference side (capabilities.rs):
 
 | Cluster | Traits | Owns |
 |---|---|---|
-| Block tree | `RefBlockTree` (L71), `RefBlockTreeMut` (L152) | structure, content, sibling order, layout/seed/page predicates |
-| Editor mirror | `RefEditorMirror` (L190), `RefEditorMirrorMut` (L217) | active editor text + caret + dirty flag |
-| Focus | `RefFocus` (L230), `RefFocusMut` (L255), `RefFocusRoots` (L1219), `RefGlobalFocus` (L1389) | per-region nav focus, focus roots, engine-global focus |
-| Lifecycle | `RefLifecycle` (L285) | `app_started`, `enable_loro`, `renders_block_interactively`, Markov history |
-| Peers | `RefPeers` (L397), `RefPeersMut` (L411) | modeled peer-Loro replicas |
-| Layout/render | `RefLayout` (L1226), `RefViewSelection` (L1271) | layout-block sets, render-expr metadata, visible columns |
-| Watches / tasks / backend | `RefWatches` (L1332), `RefTaskState` (L1397), `RefBackend` (L1412) | expected watch rows, task states, typed `Block` snapshots |
+| Block tree | `RefBlockTree`, `RefBlockTreeMut` | structure, content, sibling order, layout/seed/page predicates |
+| Editor mirror | `RefEditorMirror`, `RefEditorMirrorMut` | active editor text + caret |
+| Focus | `RefFocus`, `RefFocusMut`, `RefFocusRoots`, `RefGlobalFocus` | per-region nav focus, focus roots, engine-global focus |
+| Lifecycle | `RefLifecycle` | `app_started`, `enable_loro`, `renders_block_interactively`, Markov history |
+| Peers | `RefPeers`, `RefPeersMut` | modeled peer-Loro replicas |
+| Layout/render | `RefLayout`, `RefViewSelection` | layout-block sets, render-expr metadata, visible columns |
+| Watches / tasks / backend | `RefWatch`, `RefTaskState`, `RefBackend` | expected watch rows, task states, typed `Block` snapshots |
 
 The SUT side mirrors it per *observable component*, not per invariant
 (`docs/Testing/PbtSlicing.md` §2's load-bearing rule: "caps correspond to
@@ -78,77 +79,78 @@ abstracted system COMPONENTS, never to individual invariants"):
 
 | Cluster | Traits | Component observed/driven |
 |---|---|---|
-| Tree/editor/focus writes | `SutBlockTreeWrite` (L328), `SutEditorMirrorWrite` (L338), `SutFocusWrite` (L363) | the seven T0 structural/editing transitions |
-| Editor reads | `SutEditorMirrorRead` (L349) | live `InputState` text + tracked caret |
-| Quiescence | `SutQuiesce` (L371) | CDC drain / reactive flush / Loro sync barrier |
-| Storage projections | `SutSqlProjection` (L584), `SutBackend` (L649), `SutLoroLog` (L559), `SutLoroTaskState` (L676), `SutOrgRender` (L1151), `SutOrgRead` (L1170) | Turso matview/base table, CDC `LiveData` mirrors, Loro tree, org files on disk |
-| Loro peers | `SutLoro` (L488) | real LoroDoc import/export peers |
-| ViewModel / renderer / geometry | `SutViewSelection` (L765), `SutRenderer` (L909), `SutLayout` (L1028) | ReactiveEngine VM, widget tree (`WidgetSnapshot`), window geometry (`RenderedElement`) |
-| Driver / lifecycle / misc | `SutDriver` (L1113), `SutLifecycle` (L1204), `SutCdc` (L697), `SutErrorLog` (L546), `SutOrgFileWrite` (L689), `SutWatchRows` (L1362), `SutQueryCompile` (L1190) | input synthesis, app start/restart, CDC state, error logs, org-file writes, watch rows, query compilation |
+| Tree/editor/focus writes | `SutBlockTreeWrite`, `SutEditorMirrorWrite`, `SutFocusWrite` | the seven T0 structural/editing transitions |
+| Editor reads | `SutEditorMirrorRead` | live `InputState` text + tracked caret |
+| Quiescence | `SutQuiesce` | CDC drain / reactive flush / Loro sync barrier |
+| Storage projections | `SutSqlProjection`, `SutBackend`, `SutLoroLog`, `SutLoroTaskState`, `SutOrgRender`, `SutOrgRead` | Turso matview/base table, CDC `LiveData` mirrors, Loro tree, org files on disk |
+| Loro peers | `SutLoro` | real LoroDoc import/export peers |
+| ViewModel / renderer / geometry | `SutViewSelection`, `SutRenderer`, `SutLayout` | ReactiveEngine VM, widget tree (`WidgetSnapshot`), window geometry (`RenderedElement`) |
+| Driver / lifecycle / misc | `SutDriver`, `SutAppLifecycle`, `SutErrorLog`, `SutWatch` | input synthesis, app start/restart, error logs, watch rows |
 
-Two umbrella bounds keep dispatch ergonomic without re-monolithizing:
+Two mechanisms keep dispatch ergonomic without re-monolithizing:
 
-- `SutTransitionTarget: SutBlockTreeWrite + SutEditorMirrorWrite +
-  SutFocusWrite + SutQuiesce` with a blanket impl (capabilities.rs:378-386) —
-  the seven T0 transitions' target.
-- `SutHandle` (`crates/holon-integration-tests/src/pbt/transition_dispatch.rs:158`),
-  the wide-E2E coarse bundle, declared as a supertrait of
-  `SutEditorMirrorWrite + SutBlockTreeWrite + SutLoro`. Transitions are
-  dispatched generically over a concrete `S: SutHandle` (no `dyn`), which is
-  what lets each transition's impl narrow to fine-grained capability bounds
-  while the transition enum still dispatches uniformly.
+- The transition enum (`transition_dispatch.rs`) is generic over a concrete `S`
+  (no `dyn`), bound on the union of the variants' capabilities. This lets each
+  transition's impl narrow to fine-grained capability bounds while the enum still
+  dispatches uniformly.
+- The composed runner hosts the SUT capabilities on one `CapMap`
+  (`crates/holon-pbt-core/src/composition.rs`, ADR 0019), so there is no wide SUT
+  type.
+
+`SutTransitionTarget: SutBlockTreeWrite + SutEditorMirrorWrite + SutFocusWrite +
+SutQuiesce`, with a blanket impl, bundles the target of the seven T0 transitions;
+no transition binds on it.
 
 ### 2. Transitions and invariants *declare required* capabilities
 
 The binding points live in `crates/holon-pbt-core/src/lib.rs`:
 
-- `TransitionFactory<Ref>` (L51) — generator: `weighted_generator(&Ref)`
+- `TransitionFactory<Ref>` — generator: `weighted_generator(&Ref)`
   returns `Validated<(weight, strategy), Reason>` (a rejected variant reports
   *why*), plus `required_wiring() -> RequiredWiring` (default
   `Any`) for the structural manifest gate.
-- `TransitionRef<Ref>` (L115) — `preconditions` + `apply_to_ref`, generic over
+- `TransitionRef<Ref>` — `preconditions` + `apply_to_ref`, generic over
   `Ref` only and **independent of any SUT type**, so S-less contexts (the
   proptest state-machine driver, generators) can run reference logic alone.
-- `TransitionImpl<Ref, Sut: ?Sized>` (L128) — `apply_to_sut`. The `Sut` bound
+- `TransitionImpl<Ref, Sut: ?Sized>` — `apply_to_sut`. The `Sut` bound
   is *where a transition declares which SUT capabilities it needs*.
 
 Example (`crates/holon-integration-tests/src/pbt/transitions/split_block.rs`):
 `SplitBlock` implements `TransitionFactory<R>` for any
-`R: RefBlockTree + RefLifecycle`, `TransitionRef<R>` for any
-`R: RefBlockTree + RefBlockTreeMut + RefFocusMut + RefEditorMirrorMut +
-RefFocus + RefLifecycle`, and `TransitionImpl<ReferenceState, S>` for any
-`S: SutBlockTreeWrite` (L275). A separate capability-bound free function
-`apply_split_block_input_pipeline_to_sut<S: SutLayout + SutDriver>` (L51)
-drives the *physical* GPUI path (wait-for-widget-kind → click-to-focus with
-re-click → `home` + N×`right` → `Enter`).
+`R: RefBlockTree + RefEditorMirror + RefLifecycle + RefReadOnlyHomes`,
+`TransitionRef<R>` for any `R: RefBlockTree + RefBlockTreeMut + RefFocusMut +
+RefEditorMirrorMut + RefFocus + RefLifecycle + RefReadOnlyHomes`, and, through
+`cap_transition!`, `TransitionImpl<R, S>` for any `S: SutBlockTreeWrite`. The same
+macro feeds `required_caps()`, so the bound and the alphabet gate name one
+capability. The *physical* path (focus the editor → `home` + N×`right` → `Enter`)
+is one provider of that capability, `KeystrokeBlockTreeWriter` (`op_write_cap.rs`).
 
 Invariants do the same. `Invariant<R, S>`
-(`crates/holon-pbt-core/src/invariant.rs:62`) is deliberately bare —
+(`crates/holon-pbt-core/src/invariant.rs`) is deliberately bare —
 `id()` + `async check(&R, &S) -> InvariantResult` — and **capability bounds go
 on each impl block**, not on the trait, so one registry holds heterogeneous
-requirements. E.g. `InvBlocksMatchRefMatview` is
-`impl<R: RefBackend, S: SutBackend + SutSqlProjection> Invariant<R, S>`
-(`invariants/bodies/blocks_match_ref.rs:58-62`).
+requirements. E.g. `InvLiveChildrenMatchRef` is
+`impl<R: RefBlockTree, S: SutSqlProjection + SutLoroLog> Invariant<R, S>`
+(`invariants/bodies/live_children_match_ref.rs`).
 
 ### 3. Concrete models *provide* capabilities via blanket forwarding impls
 
-- `crates/holon-integration-tests/src/pbt/reference_capabilities.rs` — blanket
-  impls of every `Ref*` trait on the wide `ReferenceState`. Pure forwarding;
-  "zero behaviour change: every method delegates to an existing
-  `ReferenceState` field or method" (module header).
-- `crates/holon-integration-tests/src/pbt/sut_capabilities.rs` — the same for
-  `E2ESut` (thin forwards over inherent/`SutHandle` methods; e.g. the
-  `SutLoro` impl forwards to the owned `LoroSut` and *panics loud* if Loro is
-  not wired, because peer transitions gate on `enable_loro` first).
+- `crates/holon-integration-tests/src/pbt/ref_caps/` — the impls of the `Ref*`
+  traits on the wide `ReferenceState`. They are adapters: "every method delegates to
+  an existing `ReferenceState` field or method" (module header).
+- The SUT side is a set of components (for example `HeadlessFrontendComponent`,
+  `LoroBackendComponent`, `GpuiWindowComponent`). Each component inserts the
+  capabilities that it provides into the `CapMap`. Access to a capability that is
+  not in the map *panics loud* (`CapMap::expect`); the gates of §4 keep such
+  transitions and invariants out of the run first.
 - Pure slices implement only the traits they have state for; defaults encode
-  the degenerate answer (`is_layout_block` → `false`, `RefPeers::peers_len` →
-  `0`, `open_active_editor` → no-op for editor-less refs). A slice's `Sut` is
+  the degenerate answer (`is_source_block` → `false`,
+  `open_active_editor` → no-op for editor-less refs). The `Sut` of such a slice is
   a plain product struct of capability impls (`PbtSlicing.md` §4).
 
 Capability methods deliberately do **not** take `ref_state`: the SUT keeps any
 ref→SUT translation (e.g. synthetic-doc-URI → real UUID `doc_uri_map`) in
-interior state (capabilities.rs:324-327, `SutDriver::resolve_ref_block_id`
-L1139-1143).
+interior state (capabilities.rs, `SutDriver::resolve_ref_block_id`).
 
 ### 4. Eligibility = compiler × manifest × registry; bisection derives from the lattice
 
@@ -156,39 +158,40 @@ Three independent gates, each visible:
 
 1. **Compile-time**: a transition or invariant simply cannot be instantiated
    against a slice missing its capability bounds. The compiler computes the
-   slice's alphabet.
-2. **Manifest (ADR 0007)**: `Wiring` (`wiring.rs:85`) declares provided
-   storage/sync/actor adapters; `RequiredWiring` (`wiring.rs:257`, with
+   slice's alphabet. A `CapMap` implements every hosted capability trait, so for
+   a composed SUT the same requirement is checked at run time:
+   `TransitionFactory::required_caps` against the capabilities in the map.
+2. **Manifest (ADR 0007)**: `Wiring` (`wiring.rs`) declares provided
+   storage/sync/actor adapters; `RequiredWiring` (`wiring.rs`, with
    disjunction via `AnyStorageOf`/`AnyOf`) declares needs. *Necessary, not
    sufficient* — `weighted_generator` still gates dynamically.
-   `Wiring::validate()` (`wiring.rs:226-244`) enforces the three validity
+   `Wiring::validate()` (`wiring.rs`) enforces the validity
    rules; `blessed_manifests()` pins the four CI sets.
-3. **Registry**: each invariant's `InvariantSpec`
-   (`invariants/registry.rs:290-302`) carries `min_sut: BTreeSet<Subsystem>`,
-   a `RunMode` (`Strict`/`Warn`/`SkipOnCdcLag`), and a `TickGate`. The runner
-   (`invariant_runner.rs::run_one`, L595) executes a body iff subsystem
-   selection ∧ tick gate ∧ `required_wiring_for_subsystems(min_sut)` all hold;
-   metadata lives only in the registry, dispatch tables carry bodies only, and
-   the oracle test `native_runner_dispatches_exactly_the_registry`
-   (`invariant_runner.rs:1044`) proves the disjoint union covers the registry.
+3. **Registry**: the composed catalog
+   (`crates/holon-integration-tests/src/pbt/composed/catalog.rs`) lists the
+   invariants. Each one carries a `RunMode` and declares `Needs`: the capabilities
+   that must be present on the reference, and present or absent on the SUT.
+   `run_selected` (`composition.rs`) dispatches the invariants whose `Needs` hold
+   and lists the others as deselected.
 
-`ComponentSet` (`component_set.rs:67`) = `Wiring` + toggleable observable
+`ComponentSet` (`component_set.rs`) = `Wiring` + toggleable observable
 projections (`ViewModel`, `EditorState`). Its `valid_children()` /
-`valid_parents_within()` (L243-312) define the bisection lattice;
-`bisect_downward` / `bisect_upward` / `bisect` (`bisect.rs:39-98`) walk it and
+`valid_parents_within()` define the bisection lattice;
+`bisect_downward` / `bisect_upward` / `bisect` (`bisect.rs`) walk it and
 report `DownwardMinimal` / `UpwardMinimal` / `NotReproduced` honestly
 (absent-component bugs invert the direction — ADR 0009 §3). The `Stepper` seam
-(`stepper.rs:62`) plus `ReplayMode::SkipGated` (`stepper.rs:37-46`) make a
+(`stepper.rs`) plus `ReplayMode::SkipGated` (`stepper.rs`) make a
 recorded concrete sequence replayable across lattice nodes, with gated-out
 transitions becoming `StepOutcome::SkippedByGating` instead of desyncs.
 
-`CachingProxy<'a, S>` (`caching_proxy.rs:47`) is the per-tick read view: it
-implements the read-side `Sut*` traits over a borrowed SUT and memoizes the
+`CachingProxy<'a, S>` (`caching_proxy.rs`) is a per-tick read view: it
+implements read-side `Sut*` traits over a borrowed SUT and memoizes the
 expensive component snapshots (`rendered_elements`, `live_block_snapshot`,
-`frontend_root_vm`, `all_block_ids`, …) so the ~40 invariant bodies that run
-per tick share one observation instead of re-querying. It intentionally does
-**not** implement `SutCdc::drain_cdc` — draining inside a tick would let two
-invariants see different generations.
+`frontend_root_vm`, `all_block_ids`, …) so that the invariant bodies of one
+tick share one observation instead of re-querying. It drains the ViewModel
+emissions once, at construction (`cached_with_drain`): draining inside a tick would
+let two invariants see different generations. The composed runner does not
+build it: `run_selected` passes the `CapMap` to the bodies directly.
 
 ### 5. The key behavioral contracts (formerly folklore)
 
@@ -199,53 +202,61 @@ section makes them citable.
 
 #### 5.1 Editor-mirror caret conventions
 
-- **After split: focus and active editor move to the NEW block at caret 0.**
-  `RefFocusMut::open_active_editor` (capabilities.rs:262-272): "`split_block`
+- **After split: focus and active editor move to the LOWER block, which holds
+  the tail text, at content offset 0.** For a position above 0 this is the new
+  block. At position 0 the split block keeps its id and its text, and the new
+  block is the empty one above it.
+  `RefFocusMut::open_active_editor` (capabilities.rs): "`split_block`
   returns the freshly-created block as the focus target at position 0 (op
   response, applied in-process)" per ADR 0010 — so a *subsequent* Enter splits
-  the NEW block, not the prior `FocusEditableText` target. The ref-side apply
-  (`split_block.rs::split_block_apply_to_ref`, L211-247) sets both
-  `set_focus(..)` and `open_active_editor(new_block, new_content, 0)`; leaving
+  the lower block, not the prior `FocusEditableText` target. The ref-side apply
+  (`split_block.rs::split_block_apply_to_ref`) sets both
+  `set_focus(..)` and `open_active_editor(focus_target, new_content, caret)`, where
+  `caret` is the surface length minus the content length (the task keyword, for a
+  block without markup); leaving
   `active_editor` stale was the root of the settled-consistent
   `inv-blocks-match-ref` content-divergence family.
 - **After join: caret sits at the join boundary.**
   `RefBlockTreeMut::join_block` returns "the cursor position of the join point
-  in the merged block's content" (capabilities.rs:165-168). The prod mirror
+  in the merged block's content" (capabilities.rs). The prod mirror
   arms the same seed ("split → 0, join → boundary",
-  `crates/holon-frontend/src/headless_editor_mirror.rs:74-77`).
-- **Click seeds the caret to end-of-text — unless that block's editor is
-  already active, in which case the click is a no-op on the caret.**
+  `crates/holon-frontend/src/headless_editor_mirror.rs`).
+- **Click seeds the caret to end-of-text — unless that block has
+  global focus or its editor is already active, in which case the click is a no-op
+  on the caret.**
   `model_chord_click_focus`
-  (`crates/holon-integration-tests/src/pbt/transitions/mod.rs:51-78`): early
-  return when `active_editor_block() == Some(block_id)`; otherwise blur-commit
-  the previous editor (dirty-gated, §5.2), then
-  `open_active_editor(id, content, content.len())`. Production equivalent:
+  (`crates/holon-integration-tests/src/pbt/transitions/mod.rs`): early
+  return when the block has global focus or its editor is active; otherwise
+  `set_focus`, then `open_active_editor(id, content, content.len())`, where
+  `content` is the editor surface text. It commits nothing (§5.2). Production
+  equivalent:
   `HeadlessEditorMirror::seed_for_click`
-  (`headless_editor_mirror.rs:70-92`) — a click *overrides* any armed
+  (`headless_editor_mirror.rs`) — a click *overrides* any armed
   op-followup seed, "just like a real mouse click re-places a GPUI caret".
 - **Split positions are byte offsets and MUST sit on a char boundary.** Prod
   positions come from an editor caret (always boundary-aligned); the
   generator enumerates `char_indices`, and a mid-codepoint byte (possible only
   via hand-edited captures) must *reject in preconditions*, not panic
-  (`split_block.rs:157-165`).
+  (`split_block.rs`).
 - **Caret/live-text are observable-or-disclosed.** `SutEditorMirrorRead`
-  (capabilities.rs:349-360) distinguishes `Err(reason)` = "caret unobservable
+  (capabilities.rs) distinguishes `Err(reason)` = "caret unobservable
   in this SUT/driver medium" (invariant reports a disclosed Skip) from
   `Ok(None)` = "observable medium, no caret tracked yet". No silent green.
 
 #### 5.2 Commit-point and settle semantics
 
-- **Every keystroke is its own commit point.** Prod routes each keystroke —
+- **Every keystroke is its own commit point.** Prod writes each keystroke —
   `TypeChars`, `DeleteBackward`, and a mid-line `PressKey(Backspace)` alike —
-  through `MutableText` → Loro → SQL, so the block's content column has already
+  to the authority at once, through the text cell (`MutableText` → Loro → SQL,
+  `EditorLeg::Cell`) or as a `set_field` intent (`EditorLeg::Dispatch`), so the block's content column has already
   moved by the time the next transition reads it. Each keystroke transition's
   `apply_to_ref` therefore ends in `commit_active_editor_if_changed`
   (`type_chars.rs`, `delete_backward.rs`, `press_key.rs`'s `cursor > 0`
-  Backspace arm). Structural ops stay commit points too (UI.md L67: pending
+  Backspace arm). Structural ops stay commit points too (UI.md, "Field authority and intent capture": pending
   editor state flushes *before* the op executes), but after the keystroke
-  commits there is nothing left for them to flush — `PressKey(Enter)` commits
-  before it crosses the surface→content seam, and `split_block_apply_to_ref`
-  splits the content column the precondition measured. Canonical violation it
+  commits there is nothing left for them to flush — `PressKey(Enter)` maps the
+  caret across the surface→content seam, commits, and then
+  `split_block_apply_to_ref` splits the content column. Canonical violation it
   prevents: "`Split position 8 exceeds content length 3`".
 - **There is no pending-editor state at a transition boundary.** The model
   therefore carries no dirty flag: `RefEditorMirror::active_editor_dirty` and
@@ -257,66 +268,68 @@ section makes them citable.
   and the authority-move sites commit nothing. An unconditional commit at those
   sites produced the Full/Loro divergence of 2026-06-11; dropping the call
   instead of ungating it is what keeps that fixed.
-- **Blur is a flush *hint*, not the commit mechanism** (UI.md L69).
+- **Blur is a flush *hint*, not the commit mechanism** (UI.md, "Field authority and
+  intent capture").
 - **Invariants read only quiesced state.** `SutQuiesce::quiesce`
-  (capabilities.rs:371-373) is the uniform barrier (pure slice: no-op; wide
+  (capabilities.rs) is the uniform barrier (pure slice: no-op; wide
   PBT: drain CDC + flush reactive engine + await Loro sync). All of
   `SutSqlProjection` reflects Turso "AFTER CDC quiescence — invariants must
-  call `quiesce()` first" (capabilities.rs:583-584). The wide runner
-  additionally runs `settle_before_invariants` / `settle_on_snapshot`
-  (`invariant_runner.rs:164-252`): poll the convergent snapshot until the
-  non-seed id set AND per-block normalized content match the reference —
-  content is part of the barrier because some prod writes detach from the
-  request path. CDC mirrors drain to a quiet-window watermark
-  (`sut_cdc_mirrors.rs::wait_quiescent`, L139-166).
-- **Eventual-consistency downgrades are classified, not assumed.** Matview
-  invariants carry `RunMode::SkipOnCdcLag` plus a `block_raw` truth-check
-  (`SutSqlProjection::nav_history_open_rows` doc, capabilities.rs:631-638;
-  `SutWatchRows::block_raw_query_ids`, L1372-1378) so a divergence is
-  attributed to CDC delivery lag *only when the write side has already
-  converged* — otherwise it fails as a real write-pipeline bug.
+  call `quiesce()` first" (capabilities.rs). The composed runner
+  settles after each apply (`settle_within`, `composed/wide_e2e.rs`): it
+  drains the dispatched intents, because some prod writes detach from the request
+  path, then `converge_signals` (`convergence.rs`)
+  waits until Loro is synced, each CDC batch up to the emitted watermark is
+  applied, and org ingest and write-back have caught up. Settled means two
+  consecutive reads with nothing owed and nothing moved. When the wait gives
+  up, the run fails and names the stages that are short.
+- **Eventual-consistency downgrades are classified, not assumed.** A divergence
+  is attributed to CDC delivery lag *only when the side that the mirror is fed from
+  already matches the reference* — otherwise it fails as a real bug.
+  `inv-focus-roots` returns `Skipped` when only the `LiveData` mirror lags the
+  `focus_roots` matview; `SutFocus::nav_history_open_rows` separates a matview
+  drift from a close-path bug. `inv-watch-rows-match-ref` has no such downgrade:
+  the settle covers it, so a divergence fails.
 
 #### 5.3 Ordering: what `RefBlockTree` promises vs Loro/SQL authority
 
 - **Canonical sibling order has exactly one owner per wiring.**
-  `Wiring::ordering_authority()` (`wiring.rs:215-220`): fixed priority
-  `Loro > Org > Markdown > Turso` (`ORDERING_PRIORITY`, `wiring.rs:76-81`) —
+  `Wiring::ordering_authority()` (`wiring.rs`): fixed priority
+  `Loro > Org > Markdown > Turso` (`ORDERING_PRIORITY`, `wiring.rs`) —
   "Turso never decides sibling order on its own"; the org re-ingest place-loop
   has the SQL owner *adopt* org line order. This resolves ADR 0007 open
   question #3 and implements ADR 0005's authority rule.
 - **The SQL projection orders by `sort_key`; the reference orders by
   `(sequence, id)`.** `SutSqlProjection::sorted_children`
-  (capabilities.rs:593-598) returns children "ordered by `sort_key` (the
+  (capabilities.rs) returns children "ordered by `sort_key` (the
   authoritative fractional index)"; `inv-live-children-match-ref` compares it
-  against `RefBlockTree::sorted_children` (capabilities.rs:99-102, "sorted by
+  against `RefBlockTree::sorted_children` (capabilities.rs, "sorted by
   sort_key" on the ref's own bookkeeping).
-- **Source/render artifacts are order-exempt, membership-enforced.**
-  `RefBlockTree::is_order_exempt_sibling` (capabilities.rs:135-146): `::src::`
-  / `::render::` artifacts' relative order legitimately differs between the
-  two orderings after a file-sync round trip reassigns sort_keys — the
-  invariant relaxes intra-group *reordering* only, never membership.
+- **Source and image children are not order-exempt.** `compare_sibling_order`
+  (`sibling_order.rs`) compares the order exactly. The reference reproduces the
+  sibling order of a file round trip (`parse_order_rank`:
+  `Source < Image < Text`).
 - **Seed blocks are outside the comparison universe.**
-  `RefBlockTree::all_non_seed_block_ids` (capabilities.rs:124-133): blocks
+  `RefBlockTree::all_non_seed_block_ids` (capabilities.rs): blocks
   with sentinel/no-parent docs are inserted via direct SQL, never
   reverse-synced to Loro, and don't appear in the compared matview.
-  `RefBackend::seed_block_ids` (L1418-1422) filters them out of the CDC-lag
-  truth check; `RefBackend::org_blocks` (L1423-1431) additionally drops page
-  blocks (org files hold none).
+  `RefBackend::seed_block_ids` filters them out of the SUT-side block
+  snapshots; `RefBackend::org_blocks` additionally drops page
+  blocks (org files hold none) and blocks that live only in Holon's storage.
 
 #### 5.4 Focus observability
 
 - **"No engine" ≠ "no focus".** `EngineFocus`
-  (capabilities.rs:1096-1110) is a three-state enum
+  (capabilities.rs) is a three-state enum
   (`NoEngine`/`Unfocused`/`Focused(id)`) precisely because conflating the two
   in an `Option` "made the focus steal-back bug family read as green: a lost
   focus looked identical to SqlOnly mode and was skipped instead of failed."
 - **Engine focus moves synchronously; window focus follows asynchronously.**
-  `RenderedElement::focused` (capabilities.rs:1019-1024): "the divergence
+  `RenderedElement::focused` (capabilities.rs): "the divergence
   window is exactly the steal-back/zombie-editor bug family." Input-bearing
   transitions must gate on `SutLayout::wait_for_window_focused_editor`
-  (L1077-1088) — keystrokes dispatched before window focus lands are consumed
+  — keystrokes dispatched before window focus lands are consumed
   by the previously-focused editor. Post-click,
-  `SutDriver::wait_for_engine_focus` (L1122-1126) is the explicit barrier
+  `SutDriver::wait_for_engine_focus` is the explicit barrier
   because GPUI clicks go through fire-and-forget `dispatch_intent`.
 
 ### 6. Relationship to ADR 0007 and ADR 0009
@@ -352,15 +365,17 @@ consumed only by the PBT stack today.
   transition against `Ref*` bounds and runs unchanged under the proptest
   headless engine, the GPUI windowed runner, the TUI runner, fixture replay,
   and every bisection node (`run_sequence` over the `Stepper` seam,
-  `stepper.rs:97`).
+  `stepper.rs`).
 - **Slice-based localization with/without Turso/Loro/Org.** A capture from a
   full run replays down the lattice; the failing frontier names the component.
-  The cross-layer report (`invariant_runner.rs::format_layer_report`) sorts
-  findings by deepest subsystem ("trouble begins at: …") for single-run
-  triage; bisection isolates by actually removing components.
+  The cross-layer verdict (`first_divergent_verdict`,
+  `composed/first_divergent.rs`) names the most upstream layer that diverged and
+  the layers below it without evidence, for single-run triage; bisection isolates by
+  actually removing components.
 - **No silent coverage loss.** Skips are disclosed (`InvariantResult::Skipped`
-  with reason; `Err(reason)` observability results), the registry oracle test
-  fails when an invariant is registered but dispatched nowhere, and rejected
+  with reason; `Err(reason)` observability results), `run_selected` lists each
+  deselected invariant, a run fails when a required invariant was not selected
+  (`required_invariants`, `composed/harness.rs`), and rejected
   generator variants report `Reason`s instead of vanishing.
 - **The behavioral spec is executable and cited.** Every §5 convention is a
   trait method; a convention change is a compile-visible diff plus a failing
@@ -368,10 +383,9 @@ consumed only by the PBT stack today.
 
 ### Cost
 
-- **Capability sprawl.** ~52 public types / 39 traits in one 1500-line module,
-  plus two forwarding files (`reference_capabilities.rs`,
-  `sut_capabilities.rs`) that are almost pure boilerplate. Each new observable
-  component adds a trait, a forward, a registry entry. Accepted: the
+- **Capability sprawl.** All capability traits sit in one large module, plus
+  the forwarding impls in `ref_caps/` that are mostly boilerplate. Each new
+  observable component adds a trait, a forward, a catalog entry. Accepted: the
   forwarding is mechanical, and the alternative (god-traits) is what this
   design replaced. The discipline that keeps sprawl bounded is the
   "caps = components, never invariants" rule.
@@ -383,26 +397,23 @@ consumed only by the PBT stack today.
   showed.)
 - **Where-clause weight.** Transition impls carry 4–6 trait bounds; adding a
   capability to a shared helper ripples through every caller's bounds.
-  Mitigated by umbrella traits (`SutTransitionTarget`, `SutHandle`) at the
-  dispatch boundary only.
-- **Partial implementations exist.** `SutLoroTaskState::loro_task_states` is
-  declared but `unimplemented!()` on `E2ESut` pending the LoroSyncController
-  tag-projection plumbing (capabilities.rs:676-683) — the trait surface runs
-  ahead of providers by design, but each such gap is a latent
-  panic-on-first-use.
+  Mitigated on the SUT side by `cap_transition!`, which binds one capability per
+  transition; the union bound stays at the dispatch boundary only.
+- **Partial implementations exist.** `SutLoro::apply_create_stale_peer` is
+  declared but `unimplemented!()` on `LoroSut` — the trait surface runs ahead of
+  providers by design, but each such gap is a latent panic-on-first-use.
 
 ## Known weaknesses / open questions
 
-1. **Stale module header.** capabilities.rs:1-12 still reads "Status — DRAFT
-   (Phase 1) … not wired into any consumer". It is wired into every consumer
-   (`SutHandle` supertraits it, the invariant registry binds on it, the
-   caching proxy implements it). Should be updated to point here.
+1. **Stale module header.** The header of capabilities.rs places the reference
+   impls in `reference_capabilities.rs`; they are in
+   `crates/holon-integration-tests/src/pbt/ref_caps/`. It does not point here.
 2. **`Localization::Combination` never landed.** ADR 0009 §3 specifies a
-   `Combination{a, b}` verdict; `bisect.rs:17-29` has only `NotReproduced` /
+   `Combination{a, b}` verdict; `bisect.rs` has only `NotReproduced` /
    `DownwardMinimal` / `UpwardMinimal`. Combination bugs currently surface as
    a `DownwardMinimal` two-element set, which is adequate but unlabeled.
 3. **`CapCursor` is structurally line/column but conventionally byte-offset.**
-   `CapCursor` (capabilities.rs:61-65) carries `line`+`column` "to mirror
+   `CapCursor` (capabilities.rs) carries `line`+`column` "to mirror
    GPUI", yet the caret contracts in §5.1 are byte-based and
    `open_active_editor` takes a separate `cursor_byte`. Call sites mostly pass
    `CapCursor::default()`. Candidate for collapse to a byte newtype.
@@ -415,8 +426,8 @@ consumed only by the PBT stack today.
 ## References
 
 - `crates/holon-pbt-core/src/capabilities.rs` — the contract surface.
-- `crates/holon-pbt-core/src/{lib.rs, wiring.rs, component_set.rs, bisect.rs, invariant.rs, caching_proxy.rs}`.
-- `crates/holon-integration-tests/src/pbt/{reference_capabilities.rs, sut_capabilities.rs, transition_dispatch.rs, invariant_runner.rs, invariants/registry.rs, stepper.rs, sut_cdc_mirrors.rs}`.
+- `crates/holon-pbt-core/src/{lib.rs, wiring.rs, component_set.rs, bisect.rs, invariant.rs, composition.rs, caching_proxy.rs}`.
+- `crates/holon-integration-tests/src/pbt/{ref_caps/, transition_dispatch.rs, composed/catalog.rs, composed/harness.rs, convergence.rs, stepper.rs}`.
 - `docs/Testing/PbtSlicing.md` — the how-to companion (slice construction, anti-patterns).
 - `docs/Architecture/UI.md` §"Field authority and intent capture" — the production contract §5.2 models.
 - ADR 0005 (children as ordered list), ADR 0007 (Wiring manifest), ADR 0009 (component subsets + bisection), ADR 0010 (in-memory focus authority).

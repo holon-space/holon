@@ -10,7 +10,8 @@
 > [ADR 0003](0003-all-in-lorotree-architecture.md) was Accepted with the simpler
 > *all-in-one-`LoroTree`* design (block content lives in each node's meta `LoroMap`,
 > no per-block content docs), and that is what the code implements. Read ADR 0003
-> for the current architecture; read this file only to understand which trade-offs
+> for the current architecture. The "current architecture" and the "current" Loro
+> version below are those before ADR 0003. Read this file only to understand which trade-offs
 > were weighed and why the two-layer split was dropped.
 
 ## Problem

@@ -18,7 +18,7 @@
 
 ## Problem
 
-Two goals are currently under-served:
+Without this decision, two goals are under-served:
 
 1. **Fast, scoped feedback.** When working on functionality that touches a specific
    pair of components (e.g. Loro + ReactiveViewModel), there is no cheap PBT that
@@ -30,30 +30,24 @@ Two goals are currently under-served:
 
 2. **Bug localization from a GPUI observation.** When a bug is observed in the
    GPUI app, the path from "I see it" to "the PBT reproduces it, in component X,
-   at line Y" is manual. The cross-layer report (`invariant_runner.rs`, "trouble
-   begins at: <lowest layer>") helps, but it *infers* a frontier from a single run
+   at line Y" is manual. The cross-layer verdict (`composed/first_divergent.rs`)
+   helps, but it *infers* a frontier from a single run
    rather than *isolating* by toggling components in and out.
 
 ADR 0007 introduced the `Wiring` manifest and got us most of the conceptual way
 there: transitions declare `RequiredWiring`, and a manifest selects the active
-alphabet + reference fragments. But three things diverged from that vision in
-practice, and they block both goals:
+alphabet + reference fragments. Without this decision, three things diverge from
+that vision in practice, and they block both goals:
 
 - **Invariants are gated by a *separate* axis (`Subsystem` / `min_sut`), not by
   `Wiring`.** `Subsystem` (`BlockTree`, `Loro`, `TursoProjection`, `Cdc`,
-  `ViewModel`, `Renderer`, `EditorState`, `FrontendBounds`, `Driver` — 9 variants,
-  `registry.rs:11-33`) and `Wiring` (storage/sync/actor adapters) are two
-  independent knobs kept consistent by hand. Selection today is the *intersection*
-  of `min_sut ⊆ suite.subsystems` (`registry.rs:341`) **and**
-  `required_wiring_for_subsystems(min_sut).satisfied_by(wiring)`
-  (`invariant_runner.rs:318,532`).
+  `ViewModel`, `Renderer`, `EditorState`, `FrontendBounds`, `Driver`,
+  `invariants/registry.rs`) and `Wiring` (storage/sync/actor adapters) are two
+  independent knobs kept consistent by hand.
 - **UI is not in the wiring at all.** Whether the UI component is checked is
-  inferred at *runtime* from `frontend_geometry.is_some()`
-  (`invariant_runner.rs:254`, selecting `Subsystem::all()` vs
-  `Subsystem::headless_wide()`), and whether the UI is *driven* is a runner choice
-  (proptest-macro headless vs. the phased GPUI loop in
-  `frontends/gpui/tests/gpui_ui_pbt.rs` + `pbt_harness/mod.rs`). The component set
-  is therefore implicit and split across three mechanisms.
+  inferred at *runtime* from `frontend_geometry.is_some()`, and whether the UI is
+  *driven* is a runner choice (proptest-macro headless vs. a phased GPUI loop). The
+  component set is therefore implicit and split across three mechanisms.
 - **There is no way to hold a *sequence* fixed and vary the component set.** That
   operation is precisely what bug localization (goal 2) and "widen the set"
   (goal 1) both need — and, crucially, it is **not** what replaying a proptest RNG
@@ -135,6 +129,10 @@ impl ComponentSet {
 }
 ```
 
+> Today there is no `subsystems()`. An invariant declares `Needs` over capabilities,
+> and `run_selected` compares them with the `CapMap` of the run (ADR 0012 §4).
+> `Subsystem` only seeds the reference (`composed/subsystem_seed.rs`).
+
 > Note vs first draft: `ViewModel` and `EditorState` are **gated by membership**, not
 > hardcoded always-on. This resolves the contradiction where the flagship bisection
 > example (§3) drops `ViewModel` while §1 asserted it was always present. The exact
@@ -158,10 +156,9 @@ fn run_component_pbt(set: ComponentSet, src: SeedSource) -> TestOutcome
 ```
 
 `SeedSource` is an explicit enum, because the first draft left it undefined exactly
-where the design's correctness lives. It builds on the **JSON capture/replay system
-that already exists** (`tests/.captures/*.captured.json`; `Fixture`/`replay_steps`,
-`fixtures/mod.rs:153`; concrete `serde`-tagged `Vec<E2ETransition>`,
-`transition_dispatch.rs:386`):
+where the design's correctness lives. It builds on the **JSON fixture/replay system
+that already exists** (`Fixture`/`replay_steps`, `fixtures/mod.rs`; concrete
+`serde`-tagged `Vec<E2ETransition>`, `transition_dispatch.rs`):
 
 ```rust
 enum SeedSource {
@@ -184,11 +181,18 @@ This is **not** combinatorial in source: the per-combo declaration is one line, 
 we only *name* the combos worth blessing — not all 2ⁿ. Arbitrary unblessed subsets
 remain runnable at runtime for ad-hoc work, without a `#[test]` each.
 
+Today `run_component_pbt`, `SeedSource` and `component_pbt!` do not exist. The
+composed keystone (`general_e2e_composed_pbt.rs`) draws its wiring per case from
+`any_valid_wiring()`, and the presets (`ComponentSet::full_gpui`, `full_headless`,
+`loro_vm_fast`, `sql_only`) name the ceilings of a bisection.
+
 > **Caveat (per-set regression files):** only `SeedSource::Generate` sets own a
-> `.proptest-regressions` file. UI-on sets run the phased GPUI loop, which uses no
-> proptest macro and produces **no** regression file (§5, open q 1). Their
-> reproducibility comes from `ReplayTrace` of a recorded sequence, not from a seed
-> file. The declaration macro must not promise a regression file for UI sets.
+> `.proptest-regressions` file. The reproducibility of a UI set comes from the
+> replay of a recorded sequence, not from a seed file. The declaration macro must
+> not promise a regression file for UI sets.
+>
+> Today no runner writes one: the keystone sets `failure_persistence: None`, and the
+> windowed loop gives proptest no source file.
 
 ### 3. Component bisection (the headline new capability)
 
@@ -232,6 +236,12 @@ the result:
   (a missing-fallback bug: "bug enters when component X is removed").
 - `Combination{a, b}` — present iff both present; minimal reproducer `{a, b}`.
 
+Today only the storage adapters decide what the SUT of a node contains.
+`set_for_wiring` (`composed/wide_e2e.rs`) removes `Actor::UI`, adds Loro when Turso is
+absent, and derives the projections from the storage: `ViewModel` from Turso,
+`EditorState` from Loro. So a walk cannot isolate `UI` or `ViewModel`, although its
+result names a set with or without them.
+
 ### 4. Concrete-sequence portability is the load-bearing invariant (NOT seed portability)
 
 For bisection and cross-runner replay to be meaningful, **a recorded concrete
@@ -240,23 +250,20 @@ subset** — a transition the subset gates out becomes a deterministic skip/no-o
 replay, never a desync that produces a *different* failure.
 
 This must be built on **the existing JSON capture system, not proptest RNG seeds** —
-and the existing system already gives us most of it. What it does *not* yet give us
-is cross-set skip semantics; that is the actual net-new work.
+and the existing system already gives us most of it. What it does *not* give us by
+itself is cross-set skip semantics; that is the actual net-new work.
 
-**What already exists (verified):**
+**What exists:**
 
 - `E2ETransition` derives `serde::Serialize/Deserialize`; the JSON is
   variant-name-tagged, capturing **concrete values** (block IDs, text, URIs), not an
-  RNG seed (`transition_dispatch.rs:386`).
-- On a panicking proptest case, the SUT `Drop` impl writes the concrete
-  `Vec<E2ETransition>` to `tests/.captures/<test>.captured.json` (`slice.rs:680`,
-  idempotent first-writer-wins).
+  RNG seed (`transition_dispatch.rs`).
 - `replay_steps()` re-applies that concrete sequence step-by-step, **independent of
-  proptest's RNG** (`fixtures/mod.rs:153`): ref `apply` → SUT `apply` → invariants.
+  proptest's RNG** (`fixtures/mod.rs`): ref `apply` → SUT `apply` → invariants.
 - Transition gating is *structural* — a gated variant is simply absent from the
-  alphabet, and variant identity is **not renumbered** (`transition_dispatch.rs:478`).
+  alphabet, and variant identity is **not renumbered** (`transition_dispatch.rs`).
 - The reference model applies the same delta regardless of components (`apply` is
-  pure/wiring-independent, `state_machine.rs:235`).
+  pure/wiring-independent, `state_machine.rs`).
 
 > Why **not** proptest RNG seeds (the trap the first draft fell into): a
 > `.proptest-regressions` entry is an **RNG seed**, and proptest regenerates the
@@ -265,23 +272,24 @@ is cross-set skip semantics; that is the actual net-new work.
 > transitions** — a different run, not the same run with skips. Use the JSON
 > capture, never the regression seed, for anything cross-set.
 
-**What is net-new (the actual gap for bisection):**
+**What is net-new for bisection:**
 
-1. **Cross-set skip semantics.** Today `replay_steps()` is **strict**: a transition
-   inapplicable under the replay's wiring is a **hard panic** ("fixture encodes a
-   stale assumption", `fixtures/mod.rs:167`). That is correct for same-set fixture
+1. **Cross-set skip semantics.** `replay_steps()` is **strict**: a transition
+   inapplicable under the replay's wiring is a **hard panic** ("the fixture encodes
+   a stale assumption"). That is correct for same-set fixture
    regression testing, but **wrong for bisection** — replaying a superset capture
    against a subset *must* turn a gated-out transition into a deterministic
-   `SkippedByGating`, recorded per step, not a panic. Bisection needs a replay mode
-   (`ReplayMode::SkipGated` vs the existing `ReplayMode::Strict`) that distinguishes
-   a gating-skip from a genuine divergence. **This is the core of step 3.**
-2. **Wiring is not in the capture.** The JSON omits wiring (it lives on the test
-   declaration). For bisection that is a *feature*: the bisector supplies the wiring
-   per lattice node and replays the same capture against each.
-3. **GPUI capture.** The auto-capture `Drop` path is on the `declare_pbt_slice!`
-   (headless) wrapper. The phased GPUI loop does not write captures; it must, so a
-   UI-observed failure becomes a `tests/.captures/*.json` the headless lattice can
-   replay.
+   `SkippedByGating`, recorded per step, not a panic. The replay mode
+   (`ReplayMode::SkipGated` vs `ReplayMode::Strict`, `stepper::run_sequence`)
+   distinguishes a gating-skip from a genuine divergence. **This is the core of
+   step 3.**
+2. **The wiring of the capture does not bind the replay.** The bisector supplies the
+   wiring per lattice node and replays the same capture against each. A fixture can
+   record the wiring of its run (`environment.wiring`); the bisector takes only its
+   default ceiling from it.
+3. **Capture on failure.** Each runner must write a capture when it fails, so
+   that a UI-observed failure becomes a JSON file the headless lattice can
+   replay. Today no runner writes one: a capture is supplied by hand.
 - proptest RNG seeds remain useful **only for replay against the identical set**
   (`SeedSource::ReplayRegressionFile`) — never across the lattice.
 
@@ -291,18 +299,22 @@ is cross-set skip semantics; that is the actual net-new work.
 
 - **No UI** → the proptest `state_machine!` runner: shrinking, `cases: N`,
   `.proptest-regressions` replay. Cheap, CI-default, the fast inner loop.
-- **UI** → the phased GPUI loop (`harness = false`, window on the main thread,
-  driver on a background thread; `frontends/gpui/tests/pbt_harness/mod.rs`).
-  Expensive, **display-bound** (needs a real DISPLAY; ~hundreds of seconds per run —
-  may not be a CI default), no proptest shrinker. It **replays headless-found
-  failures as `ReplayCapture(Fixture)`** (the existing `tests/.captures/*.json`) so
+- **UI** → the phased GPUI loop (window on the main thread, driver on a background
+  thread). Expensive, **display-bound** (may not be a CI default), no proptest
+  shrinker. It **replays headless-found failures as `ReplayCapture(Fixture)`** so
   every headless bug is re-checked on a real window, and it **writes its own
   captures** on failure (§4, net-new item 3). It does *not* replay headless *RNG
   seeds* (§4).
 
+Today no runner reads `needs_real_window()`; the test that you start is the choice.
+The UI runner is the proptest loop `general_e2e_composed_pbt_windowed`
+(`frontends/gpui/tests/gpui_composed_windowed_loop.rs`), with a fresh window per case.
+The replay of a headless capture on a window is a separate opt-in test
+(`gpui_capture_replay.rs`, `HOLON_CAPTURE`).
+
 Both runner backends sit behind the one engine signature — and the unification can
 go **deeper than signature**, because `proptest-state-machine` has no thread
-affinity. Its `test_sequential` (`test_runner.rs:75`) is a plain synchronous
+affinity. Its `test_sequential` is a plain synchronous
 `for`-loop (`init_test` → for each transition: `ref.apply`, `sut.apply`,
 `check_invariants` → `teardown`); the crate spawns nothing and runs nothing in
 parallel. The main-thread constraint is **entirely GPUI's** (macOS window event
@@ -310,38 +322,37 @@ loop), not proptest's. Therefore:
 
 - **The loop body is shared for the headless runner and for all replay.** Extract
   `test_sequential`'s body into `run_sequence(.., stepper, mode)` parametrized over a
-  `Stepper` seam. Headless generation routes through it (via `SmtStepper<T>`), as does
+  `Stepper` seam. Headless generation routes through it, as does
   every replay/bisection run on either runner. **The live GPUI *generator* is a
-  deliberate exception** (see GPUI finding in §"Migration" 2): mid-sequence window
-  launch, seed-reproducible incremental generation, and per-step
+  deliberate exception**: mid-sequence window launch, seed-reproducible incremental
+  generation (a pre-built `Vec` would change the seed→sequence mapping), and per-step
   gesture/screenshot/`catch_unwind` wrappers keep its loop shell hand-rolled. It still
-  shares the per-step *primitives* (`drive_transition`/`apply_transition_async`/
-  `run_invariant_registry`) with the engine. GPUI *replay* uses `GpuiReplayStepper`,
-  which borrows the live SUT + driver — no main-thread bridge needed (the driver
-  inside the SUT already owns the window round-trip).
+  shares the per-step *primitives* with the engine. GPUI *replay* has none of these
+  obstacles: it uses a `Stepper` that borrows the live SUT + driver. No main-thread
+  bridge is needed, because the driver inside the SUT already owns the window
+  round-trip.
+  - Today the shared part is the step: the keystone, the GPUI loop and the TUI runner
+    all apply and check through `ComposedSut::<WideE2E>` (`composed/harness.rs`).
+    `run_sequence` (`stepper.rs`) serves the bisection, with `BisectionStepper`. There
+    is no GPUI `Stepper`: the GPUI replay drives `replay_steps` over the same
+    `ComposedSut`. The GPUI loop shell (`drive_windowed_case`) stays hand-rolled, but
+    it opens the window before the sequence and gets the whole sequence from proptest.
 - **The only genuine divergence is the shrinker, and the cause is SUT
   re-instantiation cost, not threading.** proptest shrinks by re-running
   `test_sequential` (hence `init_test`) many times; for GPUI `init_test` builds a
   fresh window/`Application`, which is expensive and effectively process-singleton on
   macOS. UI sets therefore forgo the proptest shrinker and rely on
   component/sequence bisection plus replayed headless captures — already the plan.
-  - **SUPERSEDED for the GPUI path (2026-06).** `RebindHandle`
-    (`frontends/gpui/src/lib.rs`) re-points ONE window at a fresh `E2ESut` per
-    candidate, so the fresh-`Application`-per-shrink cost that forced "forgo the
-    proptest shrinker" is gone. `gpui_ui_pbt` now runs a real
-    `proptest-state-machine` runner (`WindowedRefMachine::sequential_strategy`)
-    that shrinks the failing `Vec<E2ETransition>` in-process through the shared
-    `pbt_harness::windowed_replay` service, with signature pinning so shrinking
-    can't drift to a different failure. The hand-rolled incremental *generator*
-    (`phased::run_pbt_with_driver_sync_callback`) is retained only because the
-    **TUI** PBT (`frontends/tui/tests/tui_ui_pbt.rs`) still uses it.
+  - Today this does not hold for the GPUI path: `general_e2e_composed_pbt_windowed`
+    runs a real proptest `TestRunner` that shrinks the failing sequence. It opens a
+    fresh window per candidate, so `max_shrink_iters` is low. The **TUI** runner
+    (`frontends/tui/tests/common/pbt_main.rs`) draws one sequence and does not
+    shrink.
 - **Generation can move to the GPUI driver thread too.** Strategy sampling
   (`transitions(ref_state)`) is pure CPU with no main-thread need, so `full_gpui` can
   *generate* fresh sequences (not only replay) on its background driver, writing a
-  JSON capture on failure (§4). It loses nothing it has today.
-
-The shared `ReactiveEngine` is already unified to one instance
-(`sut_check_invariants.rs` `ensure_reactive_engine`), so §"Asymmetries" 2 is narrow.
+  JSON capture on failure (§4). Today the windowed loop generates its sequences on
+  the test thread and writes no capture.
 
 ## Consequences
 
@@ -361,26 +372,26 @@ The shared `ReactiveEngine` is already unified to one instance
 - ADR 0007 open question #4 (combinatorial test surface) is answered: bounded by the
   blessed list for CI, with the *valid* tail reachable on demand.
 
+Today a scoped run is the keystone with `HOLON_PBT_WIRING_AXES="storage;sync;actors"`,
+which limits the components that it draws. Goal 2 is met in part: a capture is
+supplied by hand (§4), and a bisection separates only the storage adapters (§3).
+
 ## Asymmetries to resolve as part of this work
 
-These exist today and would corrupt bisection/portability if left:
+These would corrupt bisection/portability if left:
 
-1. **No-Loro editor-transition gating.** Atomic-editor transitions declare
-   `RequiredWiring = HasStorage(Loro)`, so under `sql_only` wiring they are filtered
-   from the alphabet *before* their `real_editor_enabled()` precondition can apply
-   (`type_chars.rs:105`, `press_key.rs:33`). Decide: should "edit content" require
-   `AnyStorageOf({Loro, Turso})` (ADR 0007 §disjunction; the disjunction variant
-   exists, `wiring.rs:255`) so the on-blur `set_field` path is exercised as a
-   *transition* under Turso-only, not only via raw driver keystrokes? If yes, a
-   `required_wiring()` change makes the editor path bisectable across the storage
-   axis.
+1. **No-Loro editor-transition gating.** A gate of `HasStorage(Loro)` filters the
+   atomic-editor transitions out of the alphabet under `sql_only` wiring, before
+   their editor precondition can apply. Then only raw driver keystrokes exercise the
+   on-blur `set_field` path. Decision: "edit content" requires
+   `AnyStorageOf({Loro, Turso})` (ADR 0007 §disjunction), which makes the editor path
+   bisectable across the storage axis. Today `TypeChars` and `PressKey` have this gate
+   (`type_chars.rs`, `press_key.rs`).
 
-2. **Which `ReactiveEngine` the shared invariants observe.** Already largely
-   resolved — there is one shared engine instance (`ensure_reactive_engine`). The
-   remaining decision: when `Actor::UI` is present, the GPUI window's engine must be
-   the *same instance* the ViewModel invariants observe (not a parallel one), so
-   `full_gpui ⊋ full_headless` is a genuine strengthening. Document and assert
-   instance identity.
+2. **Which `ReactiveEngine` the shared invariants observe.** When `Actor::UI` is
+   present, the GPUI window's engine must be the *same instance* the ViewModel
+   invariants observe (not a parallel one), so `full_gpui ⊋ full_headless` is a
+   genuine strengthening. Document and assert instance identity.
 
 ## Migration / build sequence
 
@@ -394,184 +405,74 @@ Incremental; each step is independently valuable and leaves the suite green.
      before and after, and assert they are **identical**. This is the only proof
      that the total `subsystems()` mapping is behaviour-preserving — the first draft
      asserted "no behaviour change" while silently dropping four subsystems.
-   - **Status (2026-06-09): LANDED.** The total `subsystems(&ComponentSet)` mapping
-     lives in `invariants/registry.rs` (9-variant complete). The runner rewire is done:
-     `run_invariant_registry` (`invariant_runner.rs`) now builds a `ComponentSet` from
-     `ref_state.wiring` (with `Actor::UI` set from the *runtime* `frontend_geometry`
-     fact, since today's `Wiring::full()` carries UI even headless) + the always-present
-     ViewModel/EditorState projections, then selects via `subsystems(&set)` — replacing
-     the `frontend_geometry.is_some()` branch. 1a met at two levels: the unit anchor
-     (`subsystems_reproduce_blessed_slice_selection`: `full_headless == headless_wide`,
-     `full_gpui == all`) **and** runtime — `loro_backend_pbt`, `org_create_ordering_pbt_full`,
-     `general_e2e_pbt_sql_only` all green through the rewired selection (the `full`
-     slice exceeded nextest's 600s terminate-after and is being re-confirmed under a
-     plain `cargo test` with no per-test timeout). The behaviour-preservation argument
-     for scoped headless sets (loro/org dropping Turso/Cdc subsystems) holds because
-     those invariants are wiring-gated out anyway — the gate is *derived* from `min_sut`
-     (`required_wiring_for_subsystems`), so a dropped subsystem can never drop an
-     invariant that would otherwise have run.
+   - **Status:** not built. `Needs` over the `CapMap` replaced this derivation (§1).
 2. **Lift the engine signature.** Extract `run_component_pbt(set, src)` from the
    current slice macro + phased loop; route runner choice through
    `needs_real_window()`; define `SeedSource` (§2). Express today's blessed slices as
    one-line `component_pbt!` declarations.
-   - **Status (2026-06-09): headless landed; GPUI scope corrected.** `pbt/stepper.rs`
-     provides the shared `run_sequence` engine (`proptest-state-machine`'s
-     `test_sequential` factored over a `Stepper` seam) + `ReplayMode`/`StepOutcome`.
-     Both slice macros (`__declare_pbt_slice_wrapper!`, `__declare_pbt_full_slice!`)
-     override `StateMachineTest::test_sequential` to route their per-case loop through
-     it via the generic `SmtStepper<T>` adapter — every blessed headless slice now
-     shares one loop body with no behaviour change (`loro_backend_pbt`,
-     `org_create_ordering_pbt_full` green). Added a value-level
-     `E2ETransition::required_wiring()` for replay-time gating.
-   - **Status (2026-06-09): one-line `component_pbt!` LANDED.** `slice.rs` now exports
-     `component_pbt!`, a thin sugar that lowers a `ComponentSet` to its `.wiring` and
-     delegates to `declare_pbt_slice!` (native full-coverage *and* explicit-slice
-     forms). `loro_backend_pbt` is now expressed as the one-liner
-     `component_pbt! { set: ComponentSet::loro_vm_fast(), … }` (behaviour-identical —
-     `loro_vm_fast().wiring == Wiring::loro_backend()`; re-run green 13s). The
-     projection axis is intentionally not threaded into a single slice's selection
-     (the runner observes both projections at runtime); it matters only to which
-     lattice node a *bisection* oracle builds — so `set → set.wiring` loses nothing a
-     standalone slice could express.
-   - **GPUI finding (corrected from the first draft).** Reading the real harness
-     (`phased.rs::run_pbt_with_driver_sync_callback`) overturned the assumption that
-     the live GPUI *generator* should collapse into `run_sequence`. It should not:
-     (a) the window is launched *mid-sequence* (between the pre- and post-startup
-     loops); (b) generation is incremental and `PROPTEST_SEED`-reproducible —
-     pre-building a `Vec` would change the seed→sequence mapping; (c) each
-     post-startup step wraps apply+check in real-input gestures
-     (`driver.try_ui_interaction`), a CDC sync wait, per-step screenshots, and a
-     `catch_unwind`-with-screenshot. The sketched "`MainThreadBridge`" was also wrong:
-     the driver lives *inside* the SUT and already owns the window round-trip. The
-     live generator already shares the per-step *primitives* with headless
-     (`drive_transition`/`apply_transition_async`/`run_invariant_registry`); its loop
-     shell stays GPUI-specific by design.
-   - **Where the seam DOES fit GPUI: replay.** A fixed `Vec` (a JSON capture or a
-     bisection candidate) driven through an *already-launched* window has none of the
-     above obstacles. `GpuiReplayStepper<'a>` (borrows the live SUT + driver) makes
-     `run_sequence(.., SkipGated)` the GPUI replay/bisection path — the same capture
-     replays across a `ComponentSet` lattice (headless nodes via `SmtStepper`, the UI
-     node via `GpuiReplayStepper`). Verified: GPUI binary builds + runs here (real
-     window; reaches StartApp, launches, drives post-startup steps); the headless
-     refactor is non-regressive to it (the seed-12345 failure is the pre-existing
-     click-to-focus stealback, not this change).
-3. **Cross-set replay semantics (the load-bearing step).** The JSON capture
-   artifact already exists (`tests/.captures/*.captured.json`, `replay_steps`); the
+   - **Status:** `pbt/stepper.rs` provides `run_sequence` over the `Stepper` seam,
+     `ReplayMode` and `StepOutcome`, and `E2ETransition::required_wiring()` gates a
+     replay. `run_component_pbt`, `SeedSource` and `component_pbt!` do not exist (§2).
+3. **Cross-set replay semantics (the load-bearing step).** The JSON fixture
+   format already exists (`Fixture`, `replay_steps`); the
    work is making it portable across `ComponentSet`s.
    - Add a `ReplayMode::SkipGated` to `replay_steps()` alongside today's strict mode:
      a transition gated out by the node's wiring becomes a recorded
-     `SkippedByGating` step instead of the current hard panic (`fixtures/mod.rs:167`).
+     `SkippedByGating` step instead of a hard panic.
      Assert a `SkippedByGating` step never changes ref state.
    - Extend GPUI failure handling to write `tests/.captures/*.json` (net-new item 3).
    - **3a (spike, blocks bisection):** take an existing headless capture, replay it
      under `SkipGated` against every valid subset of its set, and assert only skips
      appear — never a *new* failure class. This is the §4 property; verify it
      empirically before building step 4.
-   - **Status (2026-06-09): SkipGated path + §3a spike LANDED.** `stepper::run_sequence`
-     already routes `SkipGated` (a gated transition `continue`s without advancing the
-     reference state); the spike now *proves* it empirically. `tests/bisection_pbt.rs`
-     (always-on, no SUT via the new `stepper::NullStepper`):
-     `skip_gated_replay_is_portable_for_committed_capture` replays the committed
-     `loro-content-drop-set-field` capture across `full_headless` ∪ `valid_children()`
-     and asserts the engine's applied sequence equals exactly each node's *applicable*
-     subsequence (computed independently — applicability is a pure function of
-     `(transition, fixed wiring)`); `editor_transition_skips_purely_under_storeless_node`
-     drives an editor `PressKey` against an Org-only node (neither Loro nor Turso) and
-     asserts it is `SkippedByGating` and never reaches `apply`. Equality is over the
-     *applied transition sequence* (logical, order-stable), **not** a whole-`ReferenceState`
-     `Debug` — the latter embeds the interpreter's hash-ordered builder list and is
-     unstable across instances; since reference `apply` is pure, an identical applied
-     sequence implies an identical resulting state.
-   - **Status (2026-06-09): GPUI capture-write LANDED (net-new item 3 — step 3
-     complete).** `run_pbt_with_driver_sync_callback` now arms the slice wrapper's
-     thread-local capture (`reset_capture`) and a `CaptureOnPanic` `Drop` guard that
-     writes `tests/.captures/<name>.captured.json` (name via `HOLON_PBT_CAPTURE_NAME`,
-     default `gpui_ui_pbt`) when the phased GPUI loop unwinds; the pre/post loops call
-     `record_transition` before each apply. A UI-observed failure is now a capture the
-     headless lattice bisects. Verified: a forced fault (`HOLON_PBT_FORCE_FAIL_AT_STEP`,
-     a deterministic on-demand capture generator) panicked the GPUI run at step 7 and
-     wrote a valid 7-transition `Fixture` JSON.
+   - **Status:** `stepper::run_sequence` does `SkipGated`: a gated transition does not
+     advance the reference state. `tests/bisection_pbt.rs` checks it without a SUT
+     (`NullStepper`): `skip_gated_replay_is_portable_for_committed_capture` compares
+     the applied sequence of `full_headless` and of each of its valid children with the
+     applicable subsequence, and `editor_transition_skips_purely_under_storeless_node`
+     sends a `PressKey` to an Org-only node. Equality is over the *applied transition
+     sequence*, **not** a whole-`ReferenceState` `Debug`, which is unstable across
+     instances. `replay_steps` stays strict. No runner writes a capture on failure (§4).
 4. **Bisection driver.** Thin lattice walk over the engine, **bidirectional**
    (§3: `DownwardMinimal` / `UpwardMinimal` / `Combination`). CLI/env entry to bisect
    a given `RecordedSequence`. Wire GPUI-failure capture → headless lattice replay.
-   - **Status (2026-06-09): pure lattice search landed.** `holon_pbt_core::bisect`
-     (`bisect.rs`): `Localization{NotReproduced, DownwardMinimal, UpwardMinimal}` +
-     `bisect_downward` (greedy ddmin over `valid_children`), `bisect_upward` (greedy
-     over `valid_parents_within` — the absent-component direction), and `bisect`
-     (routes downward if the ceiling reproduces, else upward). The node-oracle is a
-     `FnMut(&ComponentSet) -> bool` closure, so the search is fully unit-tested
-     against synthetic oracles (combination bug → downward minimal; absent-component
-     bug → upward minimal) with **no SUT**.
-   - **Status (2026-06-09): SUT-backed oracle + CLI/env entry LANDED.** The thin
-     adapter is `stepper::BisectionStepper` (builds an `E2ESut` per node via
-     `E2ESut::new_with_backend(storage_selector_for_wiring(node.wiring))` — unlike
-     `SmtStepper<E2ESut>`, which is Turso-only because `E2ESut::init_test` hard-wires
-     `StorageSelector::Turso`) plus `pbt::bisect_driver`: `reproduces_under(set, caps)`
-     replays the capture through `run_sequence(.., SkipGated)` inside a
-     `catch_unwind` (panic hook muted/restored) and reports whether it still fails;
-     `bisect_capture(ceiling, caps)` computes the floor as the ceiling's minimal valid
-     descendant and calls `holon_pbt_core::bisect`. The CLI/env entry is the
-     `bisect_capture_from_env` test (`HOLON_BISECT_CAPTURE` + optional
-     `HOLON_BISECT_CEILING`; no-op when unset, since each node builds a real SUT).
-     Verified end-to-end: bisecting the committed `loro-content-drop-set-field` capture
-     under `full_headless` builds the ceiling + floor SUTs, replays, and reports
-     `NotReproduced` in ~22s (correct — that bug is fixed).
-   - **Status (2026-06-09): CI triage entry LANDED; oracle hardened against
-     replay-infidelity false positives.** New env affordances on
-     `bisect_capture_from_env`: `HOLON_BISECT_PROBE=1` (cheap single-node "does the
-     ceiling reproduce?"), `HOLON_BISECT_SLICE=<slice>` (resolve the capture from a
-     slice name — the CI triage entry), `HOLON_BISECT_SIGNATURE` (pin the exact
-     failure message), `HOLON_BISECT_REPEAT` (flakiness), `HOLON_BISECT_VERBOSE`
-     (print the panic). `scripts/pbt-bisect.sh <slice> [--probe]` wraps it.
-   - **CORRECTION + oracle fix (2026-06-09).** An earlier note here claimed
-     `general_e2e_pbt.captured.json` localized to `DownwardMinimal({Loro})` — **that
-     was an artifact** of an `any-panic ⇒ reproduces` oracle. The capture does **not**
-     replay faithfully headlessly: a Turso-generated sequence aborts at *every* node
-     with **harness/settle errors, not invariant divergences** — `SplitBlock`'s
-     Turso-only `probe_block_sql_state` diagnostic crashing `test_ctx()` ("App not
-     started") on a no-Turso node, and a `send_raw_keystroke` settle-timing abort
-     ("create intent hasn't landed in the Loro tree") even at `full_headless`. Counting
-     those as reproduction made *any* no-Turso node "reproduce" and the walk descend
-     spuriously to `{Loro}`. **Fix:** `reproduces_under` now counts a panic as a
-     reproduction **iff its message contains the reproduction signature** — by default
-     the cross-layer `trouble begins at:` marker (`format_layer_report`, present iff an
-     invariant actually diverged), overridable via `HOLON_BISECT_SIGNATURE`. Anything
-     else is logged as an *inconclusive node* (replay-infidelity), not a reproduction —
-     so the downward walk never localizes into a node it cannot faithfully replay.
-     Verified: `general_e2e` now reports `reproduces = false` at both `loro_vm_fast`
-     (App-not-started abort) and `full_headless` (send_raw_keystroke abort), each
-     logged as inconclusive. **Net:** the oracle is honest; a confirmed end-to-end
-     `DownwardMinimal` on a *faithfully-replayable* failing capture is still pending
-     (the captures on hand either replay-abort or are fixed bugs — and gpui captures
-     are "runner-coupled", reproducing only on the real window).
+   - **Status:** `holon_pbt_core::bisect` (`bisect.rs`) holds the pure lattice search:
+     `Localization{NotReproduced, DownwardMinimal, UpwardMinimal}`, `bisect_downward`
+     (greedy over `valid_children`), `bisect_upward` (greedy over
+     `valid_parents_within`) and `bisect` (downward if the ceiling reproduces, else
+     upward). There is no `Combination` verdict. The node oracle is a
+     `FnMut(&ComponentSet) -> bool` closure.
+   - **Status:** `pbt::bisect_driver` is the SUT-backed oracle. `reproduces_under(set,
+     transitions)` replays the capture with `BisectionStepper`, which builds a
+     `ComposedSut::<WideE2E>` per node. `bisect_capture` takes a minimal valid
+     descendant of the ceiling as the floor. The entry is the ignored test
+     `bisect_capture_from_env` (`HOLON_BISECT_CAPTURE` or `HOLON_BISECT_SLICE`,
+     optional `HOLON_BISECT_CEILING` and `HOLON_BISECT_PROBE`);
+     `scripts/pbt-bisect.sh` wraps it.
+   - **Oracle rule:** a panic counts as a reproduction **iff its message contains the
+     reproduction signature** — by default the divergence message of the composed
+     harness, overridable via `HOLON_BISECT_SIGNATURE`. An `any-panic ⇒ reproduces`
+     oracle localizes wrongly: a sequence generated with Turso can abort on a node
+     without Turso with a harness error. Each other panic is logged as an
+     *inconclusive node*, so the downward walk never localizes into a node it cannot
+     faithfully replay. The cost: a genuine SUT crash without the signature does not
+     count either.
+   - A GPUI failure can be runner-coupled: it reproduces only on a real window, which
+     no bisection node opens.
 5. **Resolve the two asymmetries** (editor `required_wiring`, ViewModel engine
    instance identity) with their own focused PBTs.
-   - **Status (2026-06-09): asymmetry #1 (editor `required_wiring`) RESOLVED.**
-     `TypeChars` and `PressKey` now gate on `RequiredWiring::any_storage_of([Loro,
-     Turso])` instead of `HasStorage(Loro)`, so "edit content" is structurally
-     available under Turso-only wiring (where the on-blur `set_field` path persists it)
-     — making the editor path bisectable across the storage axis. **Behaviour-preserving
-     for headless:** the transitions' `preconditions` still require `enable_loro() ||
-     real_editor_enabled()`, so a headless Turso-only slice (no real editor) rejects
-     them dynamically exactly as the old structural gate did; the change only *adds*
-     them to the alphabet of the real-editor GPUI no-Loro path. Focused test
-     `editor_transitions_gate_on_any_of_loro_or_turso` pins the new gate; registry
-     self-tests + the headless slices stay green. Asymmetry #2 (ViewModel engine
-     instance identity under UI) is still open — already narrowed by the single shared
-     `ReactiveEngine` (`ensure_reactive_engine`); wants an explicit instance-identity
-     assertion when `Actor::UI` is present.
+   - **Status:** asymmetry #1 is resolved; the test
+     `editor_transitions_gate_on_any_of_loro_or_turso` pins the gate. The
+     `preconditions` still ask for an editor buffer, so the gate alone does not make
+     the transition applicable. Asymmetry #2 is open: no test asserts instance identity.
 6. **`ComponentSet::validate()`** extends ADR 0007's `Wiring::validate()` with the
    UI rule (`UI ⟹ ≥1 storage + ViewModel`) and the validity-lattice PBT (ADR 0007
    open question #2): blessed sets valid; rule-violating sets rejected. The bisector
    walks only valid nodes (§3).
-   - **Status (2026-06-09): landed.** `holon_pbt_core::ComponentSet` (`component_set.rs`):
-     `{wiring: Wiring, projections: BTreeSet<Projection>}`, the typed `Component` enum
-     + `of()` lowering (ADR §0), blessed presets (`full_gpui`/`full_headless`/
-     `loro_vm_fast` + slice equivalents), `validate()` (+ `ComponentSetError`),
-     `needs_real_window()`, `is_subset_of()`, and the `valid_children()` lattice walk
-     (validity-pruned — dropping `ViewModel` under `UI` is not offered). 7 unit tests
-     green. **Remaining for bisection:** `valid_parents()` for the upward (absent-
-     component) direction (§3), and the lattice-walk driver itself.
+   - **Status:** `component_set.rs` holds `ComponentSet`, the `Component` enum with
+     `of()`, the presets, `validate()` (`ComponentSetError`), `needs_real_window()`,
+     `is_subset_of()`, `valid_children()` and `valid_parents_within()`. Dropping
+     `ViewModel` under `UI` is not offered.
 
 ## Known weaknesses / open questions
 
@@ -584,7 +485,8 @@ Incremental; each step is independently valuable and leaves the suite green.
    relies on replaying captures shrunk by the headless runner plus component
    bisection. UI sets have no `.proptest-regressions` file — their reproducibility is
    `ReplayCapture`. *Possible future:* a window pool / reset-between-cases could make
-   even shrinking viable on UI, but that is out of scope here.
+   even shrinking viable on UI, but that is out of scope here. Today the GPUI loop
+   shrinks with a fresh window per candidate and a low limit (§5).
 2. **Display / CI feasibility of UI bisection.** Each UI lattice node needs a real
    DISPLAY and runs for hundreds of seconds; a multi-UI-node walk may exceed CI
    budget or not run headless-CI at all. Mitigation: bisect the *cheapest* axis first

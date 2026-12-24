@@ -19,7 +19,7 @@ correct as the *intra-container* substrate decision; only its
 
 ADR 0003 chose **one global LoroTree in a single LoroDoc**, and explicitly
 listed `LoroDocumentStore` per-file HashMap as *eliminated* — "replaced by
-single global LoroDoc" (ADR 0003:74).
+single global LoroDoc" (ADR 0003, "What's eliminated").
 
 ADR 0028 §5 (S6 ruling) reintroduces the multi-doc shape: **per-container
 LoroTrees plus our stitching layer replace the single global tree.** This is a
@@ -31,10 +31,13 @@ reopening, not a repudiation:
   the routine device-sync workload (concurrent moves within one container), and
   they remain LoroTree's job.
 - **Only the *global* scope is superseded.** Where ADR 0003 had one tree for the
-  whole vault, there are now many trees — one per container — knitted by a
+  whole vault, the target is many trees — one per container — knitted by a
   stitching layer. Crossings between containers are **delete-in-source +
   create-in-target pairs bracketed by the H2 crossing log** (ADR 0028 §5); a
   LoroTree `mov` never spans containers, so doc-scoped `TreeID`s stay harmless.
+  Today the vault is one global tree, a device-local layout tree and one tree
+  per share, and the product does not use the crossing log
+  (`crates/holon-sharing`).
 
 Net: ADR 0003's mechanism is intact *inside* a container; the boundary between
 containers is new machinery that ADR 0003 did not contemplate.
@@ -42,13 +45,14 @@ containers is new machinery that ADR 0003 did not contemplate.
 ## Casualty 1 — unified undo narrows
 
 ADR 0003 sold "unified undo across structure + content" as a headline benefit
-(ADR 0003:31, "Unified undo … is more intuitive — validated by spike"; ADR
-0003:84, "Unified undo across structure + content"). Loro's UndoManager is
+(ADR 0003, "Unified undo … is more intuitive — validated by spike" and
+"Unified undo across structure + content"). Loro's UndoManager is
 **per-doc**, so once the vault is many docs, a single undo can no longer span
 the whole vault (ADR 0028 §7):
 
 - **Within-container undo is unchanged** — still native Loro undo, and it is the
-  **90% case** (ADR 0028 §7).
+  **90% case** (ADR 0028 §7). Today one undo stack replays inverse
+  operations and hands only typed text to Loro's undo manager.
 - **Cross-container undo becomes our stitched abstraction.** Undoing a crossing
   is the **inverse crossing routed back through the same H2 log** (see the ADR
   0028 core-machinery plan, Increment 4). It is "best feasible," not free: the
@@ -57,8 +61,10 @@ the whole vault (ADR 0028 §7):
 **Concrete demonstration this is real, not theoretical.** The 2026-07-21
 sharing-track dogfood found that a per-doc undo of a crossing move reverts a
 *concurrent peer's unrelated reparent* on merge — the CRDT stays convergent, yet
-a concurrent structural edit is silently lost (BugFunnel.md, 2026-07-21 ORACLE
-row; canary-pinned as `move_storm_convergence::undo_across_crossing`, verified on
+a concurrent structural edit is silently lost
+(`docs/Testing/bugfunnel/entries/2026-07-21-per-doc-undo-crossing-move-reverts.md`;
+canary-pinned as
+`move_storm_convergence::undo_across_crossing_then_merge_converges`, verified on
 loro 1.11.1 and inherited by fork 1.13.7). This is the empirical proof that
 cross-container inverse-crossings must be an explicit, oracle-guarded design and
 cannot be assumed to fall out of Loro's per-doc undo.
@@ -90,6 +96,6 @@ work does not treat them as removable:
 - ADR 0003 — All-in-LoroTree Architecture (the decision this note amends)
 - ADR 0028 — Sharing as Policy Overlay over Aligned Containers (§5 substrate
   ruling, §7 costs accepted; §Amends reopens ADR 0003)
-- `docs/Testing/BugFunnel.md` — 2026-07-21 ORACLE row (F-undo /
-  `move_storm_convergence::undo_across_crossing` canary): the landed evidence for
-  Casualty 1
+- `docs/Testing/bugfunnel/entries/2026-07-21-per-doc-undo-crossing-move-reverts.md`
+  (canary `move_storm_convergence::undo_across_crossing_then_merge_converges`):
+  the evidence for Casualty 1

@@ -3,7 +3,7 @@
 Status: Accepted (with review amendments, see "Resolved design decisions")
 Date: 2026-06-10
 
-**Implementation note (2026-06):** The ports were implemented in `crates/holon-filesystem/` (see `src/fs_port.rs` for `FileSystem` / `RealFileSystem`, `src/change_source.rs` for `FileChangeSource` / `NotifyWatcher`, `src/in_memory.rs` for `InMemoryFileSystem`) rather than inside `holon-orgmode` as the original ADR text implied. `holon-orgmode` depends on `holon-filesystem` and wires the adapters via DI. The legacy `directory.rs` `DataSource` still lives in `holon-filesystem` and drags a `holon` dependency — cleanup pending.
+**Implementation note (2026-06):** The ports were implemented in `crates/holon-filesystem/` (see `src/fs_port.rs` for `FileSystem` / `RealFileSystem`, `src/change_source.rs` for `FileChangeSource` / `NotifyWatcher`, `src/in_memory.rs` for `InMemoryFileSystem`) rather than inside `holon-orgmode` as the original ADR text implied. `holon-orgmode` depends on `holon-filesystem` and wires the adapters via DI.
 
 > This ADR is self-contained: it records every fact an implementer needs
 > (motivation, the exact call-site inventory, trait surface, phasing, and
@@ -33,7 +33,12 @@ already in this codebase (ADR 0004 domain-adapter/actor split, the
 
 ### How an org-file change reaches storage today
 
-The org-file → storage sync path is:
+Today `NotifyWatcher` (`crates/holon-filesystem/src/change_source.rs`) sends each
+`FileChange` to `VaultFileWatcher` (`crates/holon-orgmode/src/file_watcher.rs`),
+which filters it for `FileSyncController::on_file_changed`
+(`crates/holon-filesystem/src/file_sync_controller.rs`). The controller reads the
+file through the `FileSystem` port. The rest of this Context section describes the
+path without the two ports, which is the reason for this decision:
 
 ```
 write .org file
@@ -140,6 +145,11 @@ pub trait FileChangeSource: Send + Sync {
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<FileChange>;
 }
 ```
+
+The present traits are in `crates/holon-filesystem/src/fs_port.rs` and
+`change_source.rs`. `FileSystem` there names the delete `remove` and also has a
+rename, stamped reads and conditional writes (`read_stamped`, `write_if_unchanged`,
+`write_swapping`, `write_new`). `FileChangeKind` also has `Rename`.
 
 Keep them separate: `FileSystem` is about bytes; `FileChangeSource` is about
 notifications. The real adapters are independent (`tokio::fs` vs `notify`); the
@@ -322,9 +332,9 @@ All three phases landed. Deviations / discoveries vs the plan above:
   `new_unarmed → into_parts` and discarded the hash map;
   `content_changed`/`update_hash` had no callers. The real echo suppression is
   `FileSyncController::last_projection`. Decision 4's "keep the hash gate" was
-  therefore moot — the gate was deleted and `OrgFileWatcher` is now a thin
-  filter bridge (`.org` extension + gitignore) from `FileChangeSource` to the
-  sync loop's mpsc channel.
+  therefore moot — there is no gate, and `VaultFileWatcher` is a thin
+  filter bridge (extensions of the registered file formats + gitignore) from
+  `FileChangeSource` to the sync loop's mpsc channel.
 - **Pre-existing bug fixed:** the watcher's gitignore filter used
   `Gitignore::matched`, which never consults parent dirs — a `vendor/` pattern
   did not ignore `vendor/dep.org` (test `test_file_watcher_respects_gitignore`
@@ -343,17 +353,15 @@ All three phases landed. Deviations / discoveries vs the plan above:
   dir once (`TestEnvironment::org_root`) and builds every in-memory org path
   from it, so fallback keys strip_prefix cleanly against the controller root.
 - **Waits:** `wait_for_org_file_sync` (the false-5s content-hash heuristic) is
-  deleted; `await_org_file_convergence` now waits only on the event-driven
-  `OrgSyncIdleSignal` quiescence (+ logical-mtime sanity poll). The 100 ms
+  deleted; the harness waits on the event-driven
+  `OrgSyncIdleSignal` quiescence. The 100 ms
   post-write watcher-detection sleep in `TestEnvironment::write_org_file` is
-  gone. `debounce_ms` turned out to have no consumer (dead config).
+  gone. There is no `debounce_ms` setting.
 - **Retained real-watcher coverage:** `holon-filesystem` change_source test +
-  the three `OrgFileWatcher` tests drive the real `NotifyWatcher` (fsevents)
+  the `VaultFileWatcher` tests drive the real `NotifyWatcher` (fsevents)
   end to end.
-- Known follow-up: the MCP `read_org_file` / debug tools still read the real
-  disk directly (`frontends/mcp/src/tools.rs`); unused by PBT, but live
-  inspection of an in-memory-fs session would need them routed through the
-  port.
+- The MCP tool `read_org_file` (`frontends/mcp/src/tools.rs`) reads through the
+  port, so it also works on an in-memory session.
 
 ## Implementation notes (for the executing session)
 

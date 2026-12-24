@@ -18,13 +18,16 @@ The word "focus" names two unrelated subsystems. This ADR decides only the secon
    `navigation_history`. **Has history** (back/forward are cursor moves). Out of
    scope here.
 2. **Editor focus (active editor + caret)** — *which editor inside the displayed
-   collection holds the caret, and at what offset*. Backed by
-   `current_editor_focus`, a pass-through matview over `editor_cursor`
-   (`region TEXT PRIMARY KEY → block_id, cursor_offset`). **No history.** Mirrored
-   in memory as `UiState.focused_block: Mutable<Option<EntityUri>>`. **This is the
+   collection holds the caret, and at what offset*. Held in memory only:
+   `UiState.focused_block: Mutable<Option<EntityUri>>` names the block, and the
+   editor's own state holds the caret offset. **No history.** **This is the
    subject of this ADR.**
 
 ## Problem
+
+This section describes the SQL-backed editor focus that the decision removed:
+the `editor_cursor` table (`region TEXT PRIMARY KEY → block_id, cursor_offset`)
+and its pass-through matview `current_editor_focus`.
 
 Clicking a non-focused block in the gpui app intermittently fails to move keyboard
 focus: focus lands on the clicked block, then is *stolen back* to the previously
@@ -97,16 +100,15 @@ read back, a late CDC delivery has nothing to steal.
 
 ### Editor focus is single-region today
 
-`editor_cursor` is keyed by region, but only `'main'` is ever written (the live
-bridge hardcodes `WHERE region = 'main'`). `focused_block` is therefore a single
-global `Mutable`, not a per-region map, and that is correct. If multi-region
-editor focus ever becomes real, the signal graduates to
+`focused_block` is a single global `Mutable`, not a per-region map, and that is
+correct. If multi-region editor focus ever becomes real, the signal graduates to
 `MutableBTreeMap<Region, Option<EntityUri>>` — a separate ADR.
 
 ## Design constraints (decision-level)
 
 These are the non-obvious obligations the decision creates; the plan turns each
-into concrete edits.
+into concrete edits. `editor_cursor`, `current_editor_focus`, the bridges and the
+`editor_focus` operation below are parts that the change removed.
 
 1. **Window focus follows the signal.** Generalize the existing first-mount grab
    (which already reads `focused_block` synchronously) into a live subscription on
@@ -143,11 +145,13 @@ into concrete edits.
    symmetrically or its focus silently relies on a removed write.
 
 5. **Clear-on-delete becomes the signal owner's job.** IVM recomputation kept
-   focus consistent implicitly; prod does not clear `focused_block` on delete today
-   (only the PBT reference model does). A dangling in-memory focus is still wrong
+   focus consistent implicitly; the signal has no such step. A dangling in-memory
+   focus is still wrong
    (chord routing / variant switch would target a deleted block), so clearing — or
    moving to a sibling — is net-new prod code with enumerable edge cases (last
-   child, only block, focus in a non-active region).
+   child, only block, focus in a non-active region). Today `ReactiveEngine` clears
+   `focused_block` after a dispatched delete of the focused block itself succeeds
+   (`clear_focus_after_delete`).
 
 6. **MCP/debug reads must read the signal.** Surfaces that read
    `current_editor_focus` (`describe_ui`, raw-SQL helpers) must read editor focus
