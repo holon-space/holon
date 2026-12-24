@@ -13506,6 +13506,105 @@ fn a_line_pasted_into_a_refused_page_file_comes_in_with_a_restart() {
     a_line_pasted_into_a_refused_page_file_comes_in(ThenComes::Restart);
 }
 
+/// Why the old file of e does not hold a line that Holon has below e.
+#[derive(Debug, Clone, Copy)]
+enum NotInTheOldFile {
+    /// Holon added the line when e was no page any more.
+    NeverWasThere,
+    /// Holon wrote the line into the file, and wrote the file without it when
+    /// it moved the line out. The line came back when e was no page any more.
+    WrittenOutByHolon,
+}
+
+/// e is a page with its file, and Holon makes e a line. The user saves another
+/// line of the old file, Holon refuses the save, and e is a page again. The
+/// line that the file misses for the reason `why` is in Holon and in the file.
+fn a_line_the_user_did_not_delete_stays(why: NotInTheOldFile, restart: bool) {
+    on_a_fresh_rig_running(move |errors| async move {
+        let mut vault = Vault::boot(&errors).await;
+        vault.settle().await;
+        let (e, f) = (EntityUri::block("e"), EntityUri::block("f"));
+        let toggle_e = |vault: &Vault| {
+            let blocks = vault.store.blocks();
+            let toggle = |block| Edit::TogglePage { block };
+            let block = nth_for(&blocks, &e, |n| picked(&blocks, &toggle(n)));
+            assert_eq!(vault.store.edit(&toggle(block)), 1);
+            vault.store.deliver();
+        };
+        let add_below_e = |vault: &Vault| {
+            let blocks = vault.store.blocks();
+            let parent = nth_for(&blocks, &e, |n| nth_fitting(&blocks, n, &|_| true));
+            assert_eq!(vault.store.edit(&Edit::Add { parent, at: 0 }), 1);
+            vault.store.deliver();
+            vault.store.adds.lock().unwrap().last().unwrap().clone()
+        };
+        let holds = |file: &Path, line: &EntityUri| {
+            ids_in(&std::fs::read_to_string(file).unwrap()).contains(line)
+        };
+        let from = vault.store.world.block(&f).unwrap().parent_id;
+        toggle_e(&vault);
+        let saved = add_below_e(&vault);
+        vault.settle().await;
+        let e_org = vault.files()[&e].clone();
+        if matches!(why, NotInTheOldFile::WrittenOutByHolon) {
+            vault.store.move_as_holon(&f, &e);
+            vault.settle().await;
+            assert!(holds(&e_org, &f), "RIG: Holon did not write f into e.org");
+            vault.store.move_as_holon(&f, &from);
+            vault.settle().await;
+        }
+        toggle_e(&vault);
+        vault.settle().await;
+        let line = match why {
+            NotInTheOldFile::NeverWasThere => add_below_e(&vault),
+            NotInTheOldFile::WrittenOutByHolon => {
+                vault.store.move_as_holon(&f, &e);
+                f.clone()
+            }
+        };
+        vault.settle().await;
+        assert!(!holds(&e_org, &line), "RIG: the old file holds the line");
+        vault
+            .save_on_disk(&e_org, |text| by_the_user(text, saved.id()), None)
+            .await;
+        vault
+            .until(|| {
+                let overrules = vault.conditions.overrules.lock().unwrap();
+                overrules.iter().any(|o| o.as_line && o.id == e)
+            })
+            .await;
+        vault.settle().await;
+        if restart {
+            stop(&vault).await;
+            vault = start_again(&errors, &vault).await;
+            vault.settle().await;
+        }
+        toggle_e(&vault);
+        vault.settle().await;
+        vault.rest_after_scans().await;
+        report(&vault, &format!("{why:?}, restart {restart}"));
+        let below = vault.store.world.block(&line).map(|line| line.parent_id);
+        assert_eq!(below, Some(e.clone()), "the store holds the line below e");
+        assert!(holds(&e_org, &line), "the file of e does not hold the line");
+        let (wrong, stale, _) = vault.wrong_files(&vault.kept_copies());
+        assert!(wrong.is_empty() && stale.is_empty(), "{wrong:?} {stale:?}");
+    });
+}
+
+// Fixed cases, not PBTs: each needs one order of moves, page toggles and the
+// user's save.
+#[test]
+fn a_line_the_old_file_never_had_stays_when_the_line_is_a_page_again() {
+    a_line_the_user_did_not_delete_stays(NotInTheOldFile::NeverWasThere, false);
+    a_line_the_user_did_not_delete_stays(NotInTheOldFile::NeverWasThere, true);
+}
+
+#[test]
+fn a_line_holon_wrote_out_of_the_old_file_stays_when_the_line_is_a_page_again() {
+    a_line_the_user_did_not_delete_stays(NotInTheOldFile::WrittenOutByHolon, false);
+    a_line_the_user_did_not_delete_stays(NotInTheOldFile::WrittenOutByHolon, true);
+}
+
 /// The user deletes d from a text that still holds it, so Holon's write finds a
 /// changed file and writes nothing. No text without d was ever Holon's.
 #[test]
