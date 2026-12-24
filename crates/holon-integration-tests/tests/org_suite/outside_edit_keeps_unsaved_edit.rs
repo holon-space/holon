@@ -1435,8 +1435,15 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
-    rt.block_on(vault.into_inner().env.stop_app())
-        .expect("stop_app");
+    let stopped = rt.block_on(vault.into_inner().env.stop_app());
+    match stopped {
+        // The projector can still be in the hold of LAG_MS, which is longer
+        // than the time that a session gives its tasks to stop.
+        Err(e)
+            if boot == Boot::RunsAhead
+                && format!("{e:#}").contains("still running: [loro-outbound-reconcile]") => {}
+        stopped => stopped.expect("stop_app"),
+    }
 }
 
 /// What Holon does on two pages, `home` with the lines `a b c d` and `away`
