@@ -25,6 +25,7 @@ use fluxdi::Provider;
 use fluxdi::Shared;
 use holon::api::BackendEngine;
 use holon::api::net_guard::NetGuard;
+use holon::api::operation_dispatcher::OperationDispatcher;
 use holon::di::DatabasePathConfig;
 use holon::storage::turso::ConnectOpts;
 use holon::storage::turso::DbHandle;
@@ -271,7 +272,10 @@ impl Witness {
                 address,
             ),
         ];
-        for provider in injector.resolve_all_async::<dyn OperationProvider>().await {
+        // The dispatcher and not the container's set: a type can add a provider
+        // of its own to the dispatcher.
+        let dispatcher = injector.resolve_async::<OperationDispatcher>().await;
+        for provider in dispatcher.providers() {
             let operations: Vec<String> = provider
                 .operations()
                 .iter()
@@ -310,7 +314,7 @@ impl Witness {
         let kept_by = match (self.container.upgrade(), holders.as_slice()) {
             (None, _) => "its container is gone, so the owner is outside of it".to_string(),
             (Some(_), []) => "its container is alive, and none of the watched services holds it \
-                              in a field: look for a stored closure or a path of two steps"
+                              in a field: look for a stored closure or another service"
                 .to_string(),
             (Some(_), holders) => {
                 format!("its container is alive, held by {}", holders.join(", "))
