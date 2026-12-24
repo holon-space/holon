@@ -43,6 +43,7 @@ use holon_api::types::Timestamp;
 use holon_engine::Marking;
 use holon_engine::NetDef;
 use holon_engine::ObjectiveTerm;
+use holon_engine::PostcondExpr;
 use holon_engine::PrecondSpec;
 use holon_engine::TokenState;
 use holon_engine::TransitionDef;
@@ -1070,6 +1071,8 @@ pub fn materialize_at(
     let max_position = active.len();
 
     let mut open_in_list: HashMap<&str, usize> = HashMap::new();
+    // One for all tasks: a new engine costs more than the rest of a task.
+    let rhai_engine = RhaiEngine::new();
     let mut objective_terms = Vec::with_capacity(active.len());
     let mut refused = Vec::new();
     let mut without_end = 0;
@@ -1080,8 +1083,13 @@ pub fn materialize_at(
         *next_position += 1;
         let instance_props = task_to_instance_props_from_info(task);
         let context = build_context_props(task, position, now, max_position);
-        let steps = resolve_prototype(prototype_props, &instance_props, &context)
-            .and_then(|resolved| Ok((build_task_transitions(task, &resolved)?, resolved)));
+        let steps =
+            resolve_prototype(prototype_props, &instance_props, &context).and_then(|resolved| {
+                Ok((
+                    build_task_transitions(&rhai_engine, task, &resolved)?,
+                    resolved,
+                ))
+            });
         match steps {
             Ok((steps, resolved)) => {
                 transitions.extend(steps);
@@ -1192,6 +1200,12 @@ pub fn rhai_ident_fragment(id: &str) -> String {
         .collect()
 }
 
+/// `id` holds only characters of [`rhai_ident_fragment`].
+fn token_id_expr(engine: &RhaiEngine, id: &str) -> PostcondExpr {
+    let literal = CompiledExpr::compile(engine, format!("\"{id}\""));
+    PostcondExpr::Expr(literal.expect("a Rhai string literal compiles"))
+}
+
 fn completion_token_id(block_id: &str) -> String {
     format!("completed_{}", rhai_ident_fragment(block_id))
 }
@@ -1283,12 +1297,14 @@ fn dependency_arcs(task: &TaskInfo) -> (Vec<InputArc>, Vec<OutputArc>) {
 /// tasks, 2 for delegated tasks (delegate sub-transition + main transition).
 /// `resolved` holds the prototype's values for this task.
 fn build_task_transitions(
+    engine: &RhaiEngine,
     task: &TaskInfo,
     resolved: &BTreeMap<String, f64>,
 ) -> Result<Vec<TaskTransition>, PetriError> {
     let default_minutes =
         |name: &str| prototype_minutes(name, prototype_value(resolved, name), &task.block_id);
     let mut transitions = Vec::new();
+    let fragment = rhai_ident_fragment(&task.block_id);
     let mut creates = Vec::new();
     // Arcs with an exact condition come first: when one of them has no token,
     // the search ends before it tries tokens for the arcs that take any.
@@ -1331,9 +1347,7 @@ fn build_task_transitions(
                 inputs: delegate_inputs,
                 outputs: delegate_outputs,
                 creates: vec![CreateArc {
-                    id_expr: format!("\"waiting_for_{}\"", rhai_ident_fragment(&task.block_id))
-                        .parse()
-                        .expect("waiting_for id_expr is a Rhai string literal and must compile"),
+                    id_expr: token_id_expr(engine, &format!("waiting_for_{fragment}")),
                     token_type: "waiting".to_string(),
                     attrs: {
                         let mut a = BTreeMap::new();
@@ -1400,9 +1414,7 @@ fn build_task_transitions(
     }
 
     creates.push(CreateArc {
-        id_expr: format!("\"{}\"", completion_token_id(&task.block_id))
-            .parse()
-            .expect("completed id_expr is a Rhai string literal and must compile"),
+        id_expr: token_id_expr(engine, &completion_token_id(&task.block_id)),
         token_type: "completion".to_string(),
         attrs: {
             let mut a = BTreeMap::new();
@@ -1420,9 +1432,7 @@ fn build_task_transitions(
 
     if task.is_question {
         creates.push(CreateArc {
-            id_expr: format!("\"knowledge_{}\"", rhai_ident_fragment(&task.block_id))
-                .parse()
-                .expect("knowledge id_expr is a Rhai string literal and must compile"),
+            id_expr: token_id_expr(engine, &format!("knowledge_{fragment}")),
             token_type: "knowledge".to_string(),
             attrs: {
                 let mut a = BTreeMap::new();
