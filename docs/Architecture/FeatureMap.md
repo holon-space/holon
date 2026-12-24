@@ -394,7 +394,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `fs-watcher-stall`
 - `fts-query-block-watch-view-create-fails`
 - `hand-authored-renamed-recipe-refusal-not-disclosed-load`
-- `harness-poll-charged-to-window-under-load`
 - `identity-transfer-in-place-edit-misbound-load`
 - `indent-writes-no-loro-op`
 - `integration-toggle-load`
@@ -461,7 +460,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `slot-withdrawn-last-claim-no-retraction`
 - `snapshot-boot-restored-boot-timeout-under-load`
 - `snapshot-boot-template-of-another-key-refusal`
-- `span-probe-budget-count-off-by-one-load`
 - `split-doc-root-setup-org-sync-under-load`
 - `split-on-decision-without-options-swallowed-dc1`
 - `split-overtakes-held-set-field`

@@ -235,9 +235,17 @@ fn one_plan_per_member() -> Vec<Plan> {
 }
 
 #[test]
-fn a_statement_counts_only_in_the_window_that_issued_it() {
+fn a_read_issued_before_the_window_is_not_counted_when_it_ends_inside() {
     check(&start_read_ends_inside_the_window());
+}
+
+#[test]
+fn a_read_issued_inside_the_window_is_counted_while_it_is_open() {
     check(&own_read_ends_after_the_count());
+}
+
+#[test]
+fn a_statement_counts_only_in_the_window_that_issued_it() {
     for plan in one_plan_per_member() {
         check(&plan);
     }
