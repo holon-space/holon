@@ -105,7 +105,8 @@ struct Device {
     engine: Arc<dyn OperationEngine>,
     doc: Arc<LoroDocument>,
     vm: EditorViewModel,
-    /// Byte offset in the editor's text.
+    kind: Kind,
+    /// Byte offset in [`Self::body`].
     caret: usize,
     typed: usize,
     // Holds the documents' files for as long as the device lives.
@@ -203,6 +204,7 @@ impl Device {
             engine: store.engine,
             doc: store.doc,
             vm,
+            kind,
             caret: 0,
             typed: 0,
             _dir: store.dir,
@@ -225,9 +227,9 @@ impl Device {
     }
 
     /// The text of the editor without the keyword of a task.
-    fn body(&self, kind: Kind) -> String {
+    fn body(&self) -> String {
         let line = self.vm.buffer();
-        match kind {
+        match self.kind {
             // An emptied task shows no space behind its keyword.
             Kind::Task => line
                 .split_once(' ')
@@ -237,8 +239,8 @@ impl Device {
     }
 
     /// The person's text behind the keyword becomes `body`.
-    async fn types(&mut self, kind: Kind, body: &str) {
-        let line = match kind {
+    async fn types(&mut self, body: &str) {
+        let line = match self.kind {
             Kind::Task => {
                 let keyword = self.vm.buffer().split(' ').next().expect("a keyword");
                 format!("{keyword} {body}")
@@ -259,7 +261,7 @@ impl Device {
     }
 
     async fn press(&mut self, key: Key, device: usize) {
-        let mut text = self.vm.buffer().to_string();
+        let mut text = self.body();
         match key {
             Key::Letter => {
                 let letter = typed_letter(device, self.typed);
@@ -273,12 +275,12 @@ impl Device {
                 text.remove(self.caret);
             }
         }
-        self.types_line(&text).await;
+        self.types(&text).await;
     }
 
     /// The letter of the word left of the caret.
     fn letter_before_caret(&self, word_start: usize) -> Option<char> {
-        self.vm.buffer()[word_start..self.caret].chars().next_back()
+        self.body()[word_start..self.caret].chars().next_back()
     }
 }
 
@@ -337,7 +339,7 @@ async fn two_devices(kind: Kind, content: &str) -> [Device; 2] {
 async fn type_on_two_devices(case: &Case) -> TestCaseResult {
     let mut devices = two_devices(case.kind, &case.content()).await;
     let keyword = if case.kind == Kind::Task { "TODO " } else { "" };
-    let word_start = keyword.len() + case.before.len();
+    let word_start = case.before.len();
     let mut left: Vec<char> = case.word.chars().collect();
     for (device, caret) in devices.iter_mut().zip(case.carets) {
         prop_assert_eq!(
@@ -372,7 +374,7 @@ async fn type_on_two_devices(case: &Case) -> TestCaseResult {
                 // The caret stays behind the letter it stood behind; when the
                 // other device erased that letter, at the start of the word.
                 device.caret = anchor
-                    .and_then(|c| device.vm.buffer()[word_start..].rfind(c).map(|at| (c, at)))
+                    .and_then(|c| device.body()[word_start..].rfind(c).map(|at| (c, at)))
                     .map_or(word_start, |(c, at)| word_start + at + c.len_utf8());
             }
         }
@@ -466,12 +468,16 @@ fn a_case() -> impl Strategy<Value = Case> {
             |((kind, editor), before, word, after, carets, rounds)| Case {
                 kind,
                 editor,
-                // An emptied task shows no space behind its keyword, so the
-                // word would have no fixed start there.
-                before: if kind == Kind::Task { "say " } else { before },
+                before,
                 carets: carets.map(|at| at.index(word.len() + 1)),
                 word: word.into_iter().collect(),
-                after,
+                // Space directly behind a keyword belongs to the keyword, so
+                // a word erased there takes the space behind it along.
+                after: if kind == Kind::Task && before.is_empty() {
+                    after.trim_start()
+                } else {
+                    after
+                },
                 rounds,
             },
         )
@@ -543,11 +549,11 @@ async fn play(kind: Kind, content: &str, steps: &[Step]) -> Result<(), String> {
     for (n, step) in steps.iter().enumerate() {
         let mine = &mut devices[0];
         match step {
-            Types(body) => mine.types(kind, body).await,
+            Types(body) => mine.types(body).await,
             TypesLine(line) => mine.types_line(line).await,
             PeerTypes(body) => {
                 devices[1].show_stored();
-                devices[1].types(kind, body).await;
+                devices[1].types(body).await;
             }
             PeerTypesLine(line) => {
                 devices[1].show_stored();
@@ -860,6 +866,21 @@ fn scenes() -> Vec<Scene> {
             ],
         ),
         (
+            "the word directly behind the keyword is erased, and one is typed",
+            TASK,
+            HELP,
+            vec![
+                Types(" help now"),
+                Stored("help now"),
+                PeerTypes("say help nowZ"),
+                Sync,
+                Stored("help nowZ"),
+                Types("a help now"),
+                Stored("a help nowZ"),
+                State(Some("TODO")),
+            ],
+        ),
+        (
             "undo of a changed keyword and letter",
             TASK,
             HELP,
@@ -1014,13 +1035,13 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
     let mut synced_state = peer_state.clone();
     for draw in draws {
         let [mine, peer] = &mut devices;
-        let mut body: Vec<char> = mine.body(kind).chars().collect();
+        let mut body: Vec<char> = mine.body().chars().collect();
         match draw {
             Draw::Letter(at) => {
                 let letter = typed_letter(0, touched.typed.len());
                 body.insert(at.index(body.len() + 1), letter);
                 touched.typed.push(letter);
-                mine.types(kind, &String::from_iter(body)).await;
+                mine.types(&String::from_iter(body)).await;
             }
             Draw::Erase(at, len, typed) if !body.is_empty() => {
                 let start = at.index(body.len());
@@ -1028,24 +1049,24 @@ async fn undo_among(kind: Kind, draws: &[Draw]) -> Result<(), String> {
                 let letter = typed.then(|| typed_letter(0, touched.typed.len()));
                 touched.erased.extend(body.splice(start..end, letter));
                 touched.typed.extend(letter);
-                mine.types(kind, &String::from_iter(body)).await;
+                mine.types(&String::from_iter(body)).await;
             }
             Draw::PeerLetter(at) => {
                 peer.show_stored();
-                let mut body: Vec<char> = peer.body(kind).chars().collect();
+                let mut body: Vec<char> = peer.body().chars().collect();
                 body.insert(
                     at.index(body.len() + 1),
                     typed_letter(1, touched.peer_typed),
                 );
                 touched.peer_typed += 1;
-                peer.types(kind, &String::from_iter(body)).await;
+                peer.types(&String::from_iter(body)).await;
             }
             Draw::PeerErase(at) => {
                 peer.show_stored();
-                let mut body: Vec<char> = peer.body(kind).chars().collect();
+                let mut body: Vec<char> = peer.body().chars().collect();
                 if !body.is_empty() {
                     touched.peer_erased.push(body.remove(at.index(body.len())));
-                    peer.types(kind, &String::from_iter(body)).await;
+                    peer.types(&String::from_iter(body)).await;
                 }
             }
             Draw::PeerState(state) if kind == Kind::Task => {
