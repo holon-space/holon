@@ -473,6 +473,8 @@ WORK_RUNTIME = {
                              "lands after the stop returned"),
         "NoAcceptedEditLostAtStop": ("INVARIANT", True, "planted bug: the abort drops a pending "
                                      "commit"),
+        "PortFreeAtBoot": ("INVARIANT", True, "planted bug: a dial after the stop binds the "
+                           "device port"),
     },
     "ShareStopWorkers_fixed": {
         "NoWriteAfterStop": ("INVARIANT", False, "property"),
@@ -488,6 +490,7 @@ WORK_RUNTIME = {
         "NeverKickWrite": ("INVARIANT", True, "witness of NoWriteAfterStop for the kick-sync"),
         "NeverAdmitted": ("INVARIANT", True, "witness of NoWriteAfterStop for the advertiser"),
         "NeverRebooted": ("INVARIANT", True, "witness of PortFreeAtBoot"),
+        "NeverDialAfterStop": ("INVARIANT", True, "witness of PortFreeAtBoot for a late dial"),
     },
 }
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
