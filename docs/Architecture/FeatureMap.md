@@ -485,6 +485,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `typechars-no-focused-block`
 - `typechars-sql-reads-budget`
 - `typed-link-in-pasted-decision-block-file-disagrees`
+- `typed-text-gone-after-focus-move-under-load`
 - `undo-concurrent-keystrokes-tail-lost-load`
 - `undo-create-sibling-order`
 - `undo-prod-session-did-not-revert`
