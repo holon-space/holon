@@ -1510,6 +1510,58 @@ fn hold_exits_of_a_retitled_page(exit: Exit) -> Vec<(Case, Habits)> {
     cases
 }
 
+/// The user's save lands in a write of Holon and is read in; then the page's
+/// event comes with the rows from before that save.
+fn events_with_rows_from_before_a_save() -> Vec<(Case, Habits)> {
+    let mut cases = Vec::new();
+    for save in [
+        OutsideEdit::Move { pick: 0 },
+        OutsideEdit::Content { pick: 1 },
+    ] {
+        for at_the_name in [AtTheName::AFile, AtTheName::Nothing] {
+            for sorts_first in [false, true] {
+                for write in [
+                    ExitWrite::Lands,
+                    ExitWrite::SwapBackFails(SwapBackFault::NoExchange),
+                ] {
+                    let steps = vec![
+                        Step::Foreign {
+                            at_boot: false,
+                            exit: Exit::TakeOut,
+                        },
+                        Step::HolonRaced {
+                            edit: Edit::Content { pick: 0 },
+                            save: save.clone(),
+                            again: None,
+                        },
+                        match write {
+                            ExitWrite::Lands => Step::Foreign {
+                                at_boot: false,
+                                exit: Exit::Discard,
+                            },
+                            write => Step::ForeignExitCut {
+                                at_boot: false,
+                                exit: Exit::Discard,
+                                write,
+                            },
+                        },
+                    ];
+                    let habits = Habits {
+                        retitled: Some(Retitled {
+                            at_the_name,
+                            sorts_first,
+                        }),
+                        render: RenderAfter::NoStep,
+                        ..Habits::default()
+                    };
+                    cases.push((page_share(steps), habits));
+                }
+            }
+        }
+    }
+    cases
+}
+
 /// Whether Holon boots between the new title and the end of the hold.
 fn boots_in_the_hold(hold: &Step) -> bool {
     let boots = |write: &ExitWrite| write.stops() || *write == ExitWrite::RacedThenRestarts;
@@ -5539,6 +5591,7 @@ fn a_registered_mount_file_takes_edits_after_boot() {
         static_cases()
             .into_iter()
             .map(|case| (case, Habits::default()))
+            .chain(events_with_rows_from_before_a_save())
             // Found by the generator: with its cut read in, the publish of a
             // paste writes no file, so the page keeps its second name.
             .chain([

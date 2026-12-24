@@ -371,6 +371,17 @@ impl FileSyncController {
         .then(|| doc.clone())
     }
 
+    /// Whether the holder renders `doc` as the last time although a read of the
+    /// file moved `Authority` since. The holder may lag that read, and its
+    /// render would then take the user's save out of the file.
+    pub(super) fn repeats_a_replaced_render(&mut self, doc: &EntityUri, rendered: &str) -> bool {
+        let hash = BaseSidecars::hash(rendered);
+        let replaced = self
+            .net_token(wn::AUTHORITY, doc, "hash")
+            .is_some_and(|authority| authority != hash);
+        self.holder_renders.insert(doc.clone(), hash.clone()) == Some(hash) && replaced
+    }
+
     /// The store rendered `doc` as `rendered`: the net's `Authority` moves to
     /// it and the next `CatchUpWrite` writes it.
     pub(super) fn owe_render(

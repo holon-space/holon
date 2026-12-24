@@ -1234,6 +1234,8 @@ pub struct FileSyncController {
     net: writeback::Net,
     /// Renders the next `CatchUpWrite` of a document writes.
     owed: HashMap<EntityUri, writeback::Owed>,
+    /// The hash of each document's last render from its holder.
+    holder_renders: HashMap<EntityUri, String>,
     /// Documents whose ingest owes a normalization write: their next `Base`
     /// records the `INGESTED` authority.
     write_owed: HashSet<EntityUri>,
@@ -1487,6 +1489,7 @@ impl FileSyncController {
                     .expect("the write-back net loads"),
             ),
             owed: HashMap::new(),
+            holder_renders: HashMap::new(),
             write_owed: HashSet::new(),
             ingest_results: HashMap::new(),
             disk_generations: Default::default(),
@@ -3915,6 +3918,7 @@ impl FileSyncController {
         }
         for doc in &gone {
             self.owed.remove(doc);
+            self.holder_renders.remove(doc);
             let authority = self
                 .net
                 .read(|exec| {
@@ -11639,7 +11643,10 @@ impl FileSyncController {
 
         #[cfg(feature = "crash-injection")]
         crate::crash_injection::render_reached(&path).await;
-        let rendered = self.render_doc_from_holder(doc_id, &path).await?;
+        let mut rendered = self.render_doc_from_holder(doc_id, &path).await?;
+        if self.repeats_a_replaced_render(doc_id, &rendered) {
+            rendered = self.render_file_by_doc_id(doc_id, &path).await?;
+        }
         // Only an image block's upsert pays for the second full read that
         // `materialize_images` makes.
         let images = matches!(delta, BlockDelta::Upsert { block, .. } if block.is_image_block());
