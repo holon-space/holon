@@ -171,7 +171,7 @@ def main():
         print(f"unchanged tree: exit {rc}, cargo calls {called}, {len(passed)} scripts passed")
         scripts = [*passed, TRIGGER_TESTS]
         if rc != 0 or failed or not passed:
-            failures.append(f"the unchanged tree fails the recipe:\n{tail(out)}")
+            failures.append(f"the unchanged tree fails the recipe:\n{out}")
         if forbidden_cargo(called):
             failures.append(f"the recipe calls cargo: {called}")
         if "model-checking" not in passed or "SKIP: no modelled file touched" not in out:
