@@ -1231,7 +1231,7 @@ pub struct FileSyncController {
 
     /// The per-file write-back net: it owns each file's write-back state and
     /// decides when to read the disk and when to write it.
-    net: holon_net_shell::Shell,
+    net: writeback::Net,
     /// Renders the next `CatchUpWrite` of a document writes.
     owed: HashMap<EntityUri, writeback::Owed>,
     /// Documents whose ingest owes a normalization write: their next `Base`
@@ -1482,8 +1482,10 @@ impl FileSyncController {
             boot_seeding: true,
             seed_pristine: HashMap::new(),
             writeback_readonly: HashSet::new(),
-            net: holon_net_shell::Shell::new(crate::writeback_net::net())
-                .expect("the write-back net loads"),
+            net: writeback::Net::new(
+                holon_net_shell::Shell::new(crate::writeback_net::net())
+                    .expect("the write-back net loads"),
+            ),
             owed: HashMap::new(),
             write_owed: HashSet::new(),
             ingest_results: HashMap::new(),
@@ -1519,8 +1521,10 @@ impl FileSyncController {
     #[cfg(feature = "crash-injection")]
     pub fn try_at_most(&mut self, attempts: u32) {
         use crate::writeback_net as wn;
-        self.net = holon_net_shell::Shell::new(wn::net_with_retry(wn::CATCH_UP_BACKOFF, attempts))
-            .expect("the write-back net loads");
+        self.net = writeback::Net::new(
+            holon_net_shell::Shell::new(wn::net_with_retry(wn::CATCH_UP_BACKOFF, attempts))
+                .expect("the write-back net loads"),
+        );
     }
 
     /// Enter initial-scan mode: the per-file feed barriers (sites A and C in
@@ -1992,7 +1996,7 @@ impl FileSyncController {
     /// Share the write-back net with whoever must read its marking (idle
     /// probe, shutdown).
     pub fn with_writeback_net(mut self, net: holon_net_shell::Shell) -> Self {
-        self.net = net;
+        self.net = writeback::Net::new(net);
         self
     }
 

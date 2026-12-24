@@ -609,9 +609,15 @@ pub const SET_ASIDE_NOTICE: &str = "Holon cannot finish ";
 /// Each document that waits for a change of its file, a change in Holon or an
 /// answer of the user, because its catch-up would only repeat itself.
 pub fn set_aside_docs(exec: &Executor) -> Vec<(String, SetAside)> {
-    exec.tokens()
-        .subjects(TRIED)
-        .into_iter()
+    set_aside_among(exec, exec.tokens().subjects(TRIED))
+}
+
+/// [`set_aside_docs`] of `docs` alone.
+pub fn set_aside_among(
+    exec: &Executor,
+    docs: impl IntoIterator<Item = Subject>,
+) -> Vec<(String, SetAside)> {
+    docs.into_iter()
         .filter_map(|doc| {
             let row = exec
                 .derive(SET_ASIDE, &doc)

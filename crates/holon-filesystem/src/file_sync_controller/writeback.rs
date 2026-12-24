@@ -8,7 +8,9 @@
 //! firing over changed inputs, and the newer `Authority` makes the file
 //! `Behind` again, so the next `CatchUpWrite` writes it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use holon_api::EntityUri;
@@ -18,6 +20,7 @@ use holon_net::exec::Cause;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
+use holon_net::exec::ExecError;
 use holon_net::exec::Output;
 use holon_net::exec::Subject;
 use holon_net::exec::WhyNot;
@@ -36,6 +39,46 @@ use crate::writeback_net::field;
 use crate::writeback_net::output;
 
 const BACK_AT_BASE: &str = "the file is back at its Base";
+
+/// The write-back net, with the documents whose tokens changed since the last
+/// look at the pages that are set aside: a look at every page after each change
+/// costs time for each page of the vault.
+pub(super) struct Net {
+    shell: holon_net_shell::Shell,
+    touched: Mutex<BTreeSet<Subject>>,
+}
+
+impl Net {
+    pub(super) fn new(shell: holon_net_shell::Shell) -> Self {
+        let touched = Mutex::default();
+        Self { shell, touched }
+    }
+
+    pub(super) fn write(&self, place: &str, doc: &str, content: Content) {
+        self.touch(Subject::new(doc));
+        self.shell.write(place, doc, content);
+    }
+
+    fn complete(&self, request: &EffectRequest, result: EffectResult) -> Result<(), ExecError> {
+        self.touch(request.subject.clone());
+        self.shell.complete(request, result)
+    }
+
+    fn touch(&self, doc: Subject) {
+        self.touched.lock().unwrap().insert(doc);
+    }
+
+    fn take_touched(&self) -> BTreeSet<Subject> {
+        std::mem::take(&mut *self.touched.lock().unwrap())
+    }
+}
+
+impl std::ops::Deref for Net {
+    type Target = holon_net_shell::Shell;
+    fn deref(&self) -> &Self::Target {
+        &self.shell
+    }
+}
 
 /// A render of the store the next `CatchUpWrite` writes to `home` instead of
 /// rendering again.
@@ -1078,8 +1121,13 @@ impl FileSyncController {
     /// discloses its own cause at its next try.
     pub(super) fn lift_stall(&mut self, path: &Path) {
         let shown = self.stall_disclosed.len();
-        self.stall_disclosed
-            .retain(|_, (stalled, _)| stalled != path);
+        self.stall_disclosed.retain(|doc, (stalled, _)| {
+            let keep = stalled != path;
+            if !keep {
+                self.net.touch(Subject::new(doc.as_str()));
+            }
+            keep
+        });
         if let (true, Some(disclosure)) = (
             self.stall_disclosed.len() < shown,
             &self.writeback_disclosure,
@@ -1107,9 +1155,12 @@ impl FileSyncController {
     /// condition is lifted, unless a save of the user still waits at the
     /// exchange temp path.
     fn reconcile_stalls(&mut self) {
+        let mut looked_at = self.net.take_touched();
+        let shown = self.stall_disclosed.keys();
+        looked_at.extend(shown.map(|doc| Subject::new(doc.as_str())));
         let set_aside: Vec<(EntityUri, wn::SetAside)> = self
             .net
-            .read(wn::set_aside_docs)
+            .read(|exec| wn::set_aside_among(exec, looked_at))
             .into_iter()
             .map(|(doc, why)| (doc_of(&Subject::new(&doc)), why))
             .collect();
