@@ -21,10 +21,13 @@ use holon_core::storage::types::StorageEntity;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
+use holon_orgmode::VaultBacklogDrained;
 use proptest::prelude::*;
 use tokio_stream::StreamExt;
 
 const DEADLINE: Duration = Duration::from_secs(20);
+/// Long enough for a watch that does not wait for the import to raise a notice.
+const HOLD: Duration = Duration::from_millis(500);
 const FILES: usize = 2;
 const TASKS_PER_FILE: usize = 3;
 const TASKS: usize = FILES * TASKS_PER_FILE;
@@ -73,6 +76,8 @@ struct Case {
     /// In the vault before Holon starts.
     before: Vec<Write>,
     writes: Vec<Write>,
+    /// The import ends after that many of `writes`; 0: when it really ends.
+    held_writes: usize,
 }
 
 fn write_to(files: &mut [File], write: &Write) {
@@ -374,6 +379,9 @@ async fn check(case: &Case) {
     }
     let bus = Arc::new(ConditionBus::new());
     let mut changes = bus.subscribe().changes;
+    let (import_ends, import) = VaultBacklogDrained::new();
+    let mut import_ends = Some(import_ends);
+    let held_writes = case.held_writes;
     let (_session, engine, ()) = crate::isolated_boot::new_from_config_with_di(
         HolonConfig {
             db_path: Some(dir.path().join("waiting-notices.db")),
@@ -389,7 +397,14 @@ async fn check(case: &Case) {
         dir.path().to_path_buf(),
         HashSet::new(),
         Arc::clone(&bus),
-        |_| Ok(()),
+        move |injector| {
+            if held_writes > 0 {
+                injector.override_provider::<VaultBacklogDrained>(fluxdi::Provider::root(
+                    move |_| Arc::new(import.clone()),
+                ));
+            }
+            Ok(())
+        },
         |_| (),
     )
     .await
@@ -418,6 +433,16 @@ async fn check(case: &Case) {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        }
+        if version < held_writes {
+            tokio::time::sleep(HOLD).await;
+            assert_true_notices(&mut changes, &[Notices::new()]);
+            continue;
+        }
+        if held_writes > 0 && version == held_writes {
+            Commits::of(&engine).await.until(&files).await;
+            assert_true_notices(&mut changes, &[Notices::new()]);
+            import_ends.take().unwrap().signal_ready();
         }
         while shown(&bus) != new {
             assert!(
@@ -478,6 +503,7 @@ fn a_missing_target_has_a_notice_until_it_comes() {
             write(1, vec![Change::Remove { slot: 0 }]),
             write(0, vec![put(0, State::Done, &[3])]),
         ],
+        held_writes: 0,
     });
 }
 
@@ -494,6 +520,7 @@ fn a_task_and_its_target_in_one_write() {
     run(&Case {
         before: vec![write(0, vec![put(0, State::Todo, &[3])])],
         writes: std::iter::repeat_n(round, 5).flatten().collect(),
+        held_writes: 0,
     });
 }
 
@@ -506,6 +533,7 @@ fn a_task_and_its_target_in_two_writes() {
     run(&Case {
         before: vec![],
         writes: vec![task(), target(), no_target(), no_task(), target(), task()],
+        held_writes: 0,
     });
 }
 
@@ -518,6 +546,7 @@ fn a_target_without_a_state_has_a_notice_until_it_is_a_task() {
             write(0, vec![put(0, State::Todo, &[3])]),
             write(1, vec![put(0, State::Todo, &[])]),
         ],
+        held_writes: 0,
     });
 }
 
@@ -539,6 +568,7 @@ fn a_circle_has_a_notice_on_each_member_until_it_opens() {
             write(1, vec![put(0, State::Todo, &[0])]),
             write(1, vec![put(0, State::Done, &[0])]),
         ],
+        held_writes: 0,
     });
 }
 
@@ -550,6 +580,7 @@ fn an_open_target_and_an_open_question_have_no_notice() {
             0,
             vec![put(1, State::Todo, &[]), put(2, State::Question, &[])],
         )],
+        held_writes: 0,
     });
 }
 
@@ -568,19 +599,28 @@ fn a_target_comes_in_front_of_its_waiter() {
     run(&Case {
         before: vec![write(0, vec![put(0, State::Todo, &[2])])],
         writes: vec![write(0, vec![target])],
+        held_writes: 0,
     });
 }
 
-/// Each file has a task that requires a task of the other one, so the first
-/// file that is imported has a target that is not there yet.
+#[test]
+fn a_notice_names_only_the_targets_that_are_missing_now() {
+    run(&Case {
+        before: vec![write(0, vec![put(0, State::Todo, &[3, 4])])],
+        writes: vec![
+            write(1, vec![put(0, State::Todo, &[])]),
+            write(1, vec![Change::Remove { slot: 0 }]),
+        ],
+        held_writes: 0,
+    });
+}
+
 #[test]
 fn a_target_in_a_file_that_is_imported_later_has_no_notice() {
     run(&Case {
-        before: vec![
-            write(0, vec![put(0, State::Todo, &[3]), put(1, State::Todo, &[])]),
-            write(1, vec![put(0, State::Todo, &[]), put(1, State::Todo, &[1])]),
-        ],
-        writes: vec![],
+        before: vec![write(0, vec![put(0, State::Todo, &[3])])],
+        writes: vec![write(1, vec![put(0, State::Todo, &[])])],
+        held_writes: 1,
     });
 }
 
@@ -627,7 +667,8 @@ proptest! {
     fn the_notices_follow_the_org_text(
         before in prop::collection::vec(a_write(), 0..4),
         writes in prop::collection::vec(a_write(), 1..6),
+        held in prop::bool::weighted(0.3),
     ) {
-        run(&Case { before, writes });
+        run(&Case { before, writes, held_writes: held.into() });
     }
 }
