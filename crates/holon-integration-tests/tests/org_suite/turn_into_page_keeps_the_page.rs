@@ -1,10 +1,11 @@
 //! "Turn into page" on a line whose title belongs to a page that exists: a
-//! page with content stays as it is and the command refuses, an empty page is
-//! filled, and one undo takes each success back.
+//! page of that title with content stays as it is and the command refuses, an
+//! empty page is filled, and one undo takes each success back.
 //!
 //! @pbt kind harness
 //! @pbt covers turn-into-page-keeps-the-page — convert_block_to_page never
-//!   writes over a page that has content, with and without Loro
+//!   writes over the page of the line's title that has content, with and
+//!   without Loro (pages of a destination path are not checked)
 
 #![cfg(feature = "pbt")]
 
