@@ -4601,7 +4601,9 @@ impl FileSyncController {
                 }
             }
         }
-        match self.ingest_file(path).await {
+        // Boxed: the future of an ingest is large, and unboxed each caller up
+        // to the test holds a copy of it on a 2 MiB stack.
+        match Box::pin(self.ingest_file(path)).await {
             Ok(outcome) => {
                 self.settle_quarantine(path, &outcome).await?;
                 Ok(outcome)
