@@ -26,15 +26,19 @@ OLD_FILE_KEEPS = "the old file of a Holon move keeps lines of the moved subtree"
 COPY_CLASS = "fault of the test: names a line that the store holds as no page"
 STOPPED_CLASS = "fault of the test: does not settle"
 AFTER_ITSELF_CLASS = "the ingest asks to put a line after itself"
-INGEST_FAILED, INGEST_WHOLE = "ingest-failed-partway", "ingest failed partway, and the case is whole at rest"
+INGEST_FAILED = "ingest-failed-partway"
+NO_PATH, NO_PAGE_FILE, CLAIM_HELD = "edit-not-written", "page-file-not-made-ready", "claim-of-an-unreadable-file"
+# Reports that are no damage when store and files agree at rest, and each page has its file.
+WHOLE = {name: name.replace("-", " ") + ", and the case is whole at rest"
+         for name in (INGEST_FAILED, NO_PATH, NO_PAGE_FILE, CLAIM_HELD)}
 WHOLE_AT_REST = "beside it: nothing at rest, no loss class"
 MOVES = r'Holon moves whose block the store lost or put elsewhere: \[(?:"(?:[^"\\]|\\.)*", )*"[^"\\]*, the store has '
 MOVED_OUT_CLASS = "reported copy in the old file of a put-back line that Holon moved"
 # (class, level, what its texts hold, a text that fits, a near text that does not).
 CLASSES = [
-    # `known_ends` writes the texts of these, and `classes_of` the class INGEST_WHOLE.
+    # `known_ends` writes the texts of these, and `classes_of` the classes of WHOLE.
     *((name, REST, f"^{name}: ", f"{name}: sent 13", f"{name} sent 13")
-      for name in (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, INGEST_WHOLE)),
+      for name in (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, *WHOLE.values())),
     # Its text can stand behind others.
     (MOVED_OUT_CLASS, REST, f"{MOVED_OUT_CLASS}: ", f"{MOVED_OUT_CLASS}: ", MOVED_OUT_CLASS),
     ("never-at-rest", DAMAGE, r"the write-back does not settle: |the write-back works at rest: ",
@@ -97,6 +101,14 @@ CLASSES = [
     (INGEST_FAILED, DAMAGE,
      r"ingest FAILED partway|doc walk \(`get_blocks`\)|ordering\.place_all failed: place: block \S+ not found",
      "[on_file_changed] doc walk (`get_blocks`) returned 3 of 4 expected blocks", "[on_file_changed] ingest done"),
+    (NO_PATH, DAMAGE, "this block's edit is NOT written to disk", "on_block_changed: this block's edit is NOT written to "
+     "disk", "on_block_changed: this block's edit is written to disk"),
+    (NO_PAGE_FILE, DAMAGE, "page identity-file pre-flight failed", "[FileSyncController] page identity-file pre-flight "
+     "failed — continuing with this document's normal write-back path", "[FileSyncController] page identity-file "
+     "pre-flight done"),
+    (CLAIM_HELD, DAMAGE, "until it can be read, the claim it holds cannot be released",
+     "re-parse the current claimant of block slug block:d at Other.org — until it can be read, the claim it holds cannot "
+     "be released", "re-parse the current claimant of block slug block:d at Other.org — the claim it holds is released"),
     ("typed-word-lost", DAMAGE, r"a typed word is in no file and in no line of the store: \[",
      'a typed word is in no file and in no line of the store: ["user1 in a"]',
      'a typed word is in no line of the store: ["user1 in a"]'),
@@ -159,6 +171,7 @@ CLASSES = [
      "no file states a block the store does not hold: block:b below block:other-page", "a store block of b"),
 ]
 IN_NO_STORE = ("moved-line-in-no-store", "line-deleted-by-no-save", "line-the-user-moved-lost")
+ENOUGH = 640
 KNOWN_ENDS = (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, MOVED_OUT_CLASS)
 BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
@@ -245,8 +258,8 @@ def classes_of(red, log=""):
     text = kept.sub("", text)
     parts = list(parts_of(text))
     found |= fits(text).union(*map(fits, parts)) | {no_class(part) for part in parts if not fits(part)}
-    if INGEST_FAILED in found and WHOLE_AT_REST in text:
-        found = found - {INGEST_FAILED} | {INGEST_WHOLE}
+    if WHOLE_AT_REST in text:
+        found = {WHOLE.get(name, name) for name in found}
     return found or {no_class(text)}
 
 
@@ -300,6 +313,12 @@ def compare(lane, base, cases):
     return findings
 
 
+def sure(findings, lane, base, cases):
+    """The findings that need no large number of cases."""
+    return [name for name in findings
+            if name in IN_NO_STORE or chance(len(lane[name]), len(base.get(name, [])), cases) < 0.05]
+
+
 def self_check():
     for name, _, words, fit, near in CLASSES:
         for text in (fit, f'Case failed: 0 orders that nobody made: [] at rest: ["{quote(fit)}"] reported: []'):
@@ -318,8 +337,8 @@ def self_check():
         beside = draw.choice([WHOLE_AT_REST, "beside it, at rest: [] [] classes: []"])
         got = classes_of(f"Case failed: {head}[{inside}] reported: [] {beside}")
         want = {name for name, _ in drawn} | {no_class(part) for part in unknown}
-        if INGEST_FAILED in want and beside == WHOLE_AT_REST:
-            want = want - {INGEST_FAILED} | {INGEST_WHOLE}
+        if beside == WHOLE_AT_REST:
+            want = {WHOLE.get(name, name) for name in want}
         assert got == want, (seed, got ^ want)
     known_ends_check()
     verdicts_check()
@@ -332,6 +351,8 @@ def self_check():
     for name in IN_NO_STORE:
         assert compare({name: ["x"]}, {name: ["x"] * 40}, 640) == [name] and compare({}, {name: ["x"]}, 640) == []
     assert compare({"NO CLASS: z": ["x"]}, {}, 640) == ["NO CLASS: z"]
+    sides = {"never-at-rest": ["x"], "text-differs": ["x"] * 8, "line-deleted-by-no-save": ["x"]}, {}
+    assert sure(compare(*sides, 64), *sides, 64) == ["line-deleted-by-no-save", "text-differs"]
     print("org-sync-series: self-check ok")
 
 
@@ -369,6 +390,10 @@ def verdicts_check():
          '\\"/tmp/.tmpA/Notes.org\\"] but no refusal is live"]', 1),
         (failed + "beside it, at rest: [] [] classes: []", 1),
         (failed + WHOLE_AT_REST, None),
+        *((f'the write-back reports ["{words}"] {beside}', code)
+          for words in ("this block's edit is NOT written to disk", "page identity-file pre-flight failed",
+                        "until it can be read, the claim it holds cannot be released")
+          for beside, code in ((WHOLE_AT_REST, None), ('beside it, at rest: [] ["d has no file"] classes: []', 1))),
     ]:
         with tempfile.TemporaryDirectory() as folder:
             sides = [pathlib.Path(folder, side) for side in ("lane", "base")]
@@ -452,6 +477,9 @@ def main(argv):
     if findings:
         print(f"\norg-sync-series: FINDING, more damage than the base: {', '.join(findings)}")
         print(f"By chance: {BY_CHANCE}")
+        if cases < ENOUGH:
+            print(f"Only {cases} cases, fewer than {ENOUGH}: the findings that say something are "
+                  f"{', '.join(sure(findings, lane, base, cases)) or 'none'}")
         return 1
     print("\norg-sync-series: no more damage than the base")
 

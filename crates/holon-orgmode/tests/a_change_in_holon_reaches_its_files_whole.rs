@@ -2456,12 +2456,29 @@ fn net_reads_the_disk() -> bool {
 }
 
 /// `path` with its folder resolved, so the paths the write-back logs and the
-/// rig's paths compare equal. The folder exists.
+/// rig's paths compare equal. Holon can remove the folder of its last page at
+/// any time, then the folder above it is resolved.
 fn canonical(path: &Path) -> PathBuf {
     let folder = path.parent().expect("a vault file has a folder");
-    std::fs::canonicalize(folder)
-        .unwrap_or_else(|e| panic!("RIG: resolve the folder of {}: {e}", path.display()))
-        .join(path.file_name().expect("a vault file has a name"))
+    match std::fs::canonicalize(folder) {
+        Ok(folder) => folder,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => canonical(folder),
+        Err(e) => panic!("RIG: resolve the folder of {}: {e}", path.display()),
+    }
+    .join(path.file_name().expect("a vault file has a name"))
+}
+
+/// The same path before and after its folders go. One input, so not a PBT.
+#[test]
+fn a_path_is_the_same_when_its_folder_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("Notes/Sub/d.org");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let there = canonical(&file);
+    std::fs::remove_dir(root.path().join("Notes/Sub")).unwrap();
+    assert_eq!(canonical(&file), there);
+    std::fs::remove_dir(root.path().join("Notes")).unwrap();
+    assert_eq!(canonical(&file), there);
 }
 
 /// The blocks the file text states: its page and its lines.
@@ -5976,6 +5993,19 @@ struct Heard {
     at: Instant,
 }
 
+/// The notices that say an earlier one is over: they tell of no loss.
+const ENDS: [&str; 3] = [
+    "block_in_one_file_again",
+    "deleted_block_gone_from_file",
+    "undone_deletion_resolved",
+];
+
+impl Heard {
+    fn tells_of(&self, line: &str, since: Instant) -> bool {
+        self.at >= since && !ENDS.contains(&self.notice) && self.blocks.iter().any(|id| id == line)
+    }
+}
+
 /// A notice of an overruled edit.
 #[derive(Debug, Clone)]
 struct Overrule {
@@ -6850,21 +6880,30 @@ fn lost_moves(
 }
 
 /// Takes out of `lost`, entries of [`lost_moves`], each one whose line is in
-/// the store and is named by a notice since the move.
+/// the store and is named by a notice since the move, and adds these notices.
 fn told_of(
     lost: &mut Vec<String>,
     moved: &HashMap<EntityUri, Moved>,
     heard: &[Heard],
 ) -> Vec<String> {
-    lost.extract_if(.., |entry| {
+    let mut told = Vec::new();
+    lost.retain(|entry| {
         let (line, _) = entry.split_once(" moved from ").expect("a lost move");
         let m = &moved[&EntityUri::block(line)];
-        !entry.ends_with(", the store has None")
-            && heard
-                .iter()
-                .any(|h| h.at >= m.at && h.blocks.iter().any(|id| id == line))
-    })
-    .collect()
+        let mut by: Vec<&str> = heard
+            .iter()
+            .filter(|h| h.tells_of(line, m.at))
+            .map(|h| h.notice)
+            .collect();
+        by.sort();
+        by.dedup();
+        let is_told = !entry.ends_with(", the store has None") && !by.is_empty();
+        if is_told {
+            told.push(format!("{entry}, told by {}", by.join(" ")));
+        }
+        !is_told
+    });
+    told
 }
 
 /// Every combination of the inputs, so not a PBT.
@@ -6876,10 +6915,18 @@ fn a_lost_move_is_told_only_by_a_notice_since_the_move_that_names_its_line() {
     m.at = at(2);
     let moved = HashMap::from([(EntityUri::block("a"), m)]);
     for now in ["None", r#"Some("b")"#, r#"Some("c")"#] {
-        for notice in [None, Some(("a", 1)), Some(("a", 3)), Some(("b", 3))] {
+        for (notice, kind) in [
+            (None, ""),
+            (Some(("a", 1)), "overruled"),
+            (Some(("a", 3)), "overruled"),
+            (Some(("a", 3)), ENDS[0]),
+            (Some(("a", 3)), ENDS[1]),
+            (Some(("a", 3)), ENDS[2]),
+            (Some(("b", 3)), "overruled"),
+        ] {
             let entry = format!("a moved from below b to below d, the store has {now}");
             let heard = notice.map(|(block, s)| Heard {
-                notice: "overruled",
+                notice: kind,
                 files: vec![],
                 blocks: vec![block.into()],
                 detail: String::new(),
@@ -6888,12 +6935,16 @@ fn a_lost_move_is_told_only_by_a_notice_since_the_move_that_names_its_line() {
             });
             let mut lost = vec![entry.clone()];
             let told = told_of(&mut lost, &moved, heard.as_slice());
-            let is_told = now != "None" && notice == Some(("a", 3));
+            let is_told = now != "None" && notice == Some(("a", 3)) && kind == "overruled";
             let (want_told, want_lost) = match is_told {
-                true => (vec![entry], vec![]),
+                true => (vec![format!("{entry}, told by overruled")], vec![]),
                 false => (vec![], vec![entry]),
             };
-            assert_eq!((told, lost), (want_told, want_lost), "{now} {notice:?}");
+            assert_eq!(
+                (told, lost),
+                (want_told, want_lost),
+                "{now} {notice:?} {kind}"
+            );
         }
     }
 }
@@ -9732,9 +9783,7 @@ fn gone_by_the_user(
             let read = |word: &String| cut.read.split_whitespace().any(|w| w == word);
             *id == line && !word.as_ref().is_some_and(read)
         });
-        let told = heard
-            .iter()
-            .any(|h| h.at >= cut.at && h.blocks.iter().any(|id| id == line.id()));
+        let told = heard.iter().any(|h| h.tells_of(line.id(), cut.at));
         let entry = format!("{entry}, a save of {} by the user took it out", cut.file);
         if unread && !told {
             others.push(format!(
