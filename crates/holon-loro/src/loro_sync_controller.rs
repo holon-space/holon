@@ -499,6 +499,9 @@ pub struct LoroSyncController {
     /// is behind Loro, and the only alternative to disclosing it is showing
     /// stale rows as if they were current.
     degraded: Arc<holon_conditions::condition_bus::ConditionBus>,
+    /// See [`LoroSyncControllerHandle::hold_outbound`].
+    #[cfg(feature = "test-helpers")]
+    outbound_hold: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Lifetime handle returned by `start()`. It owns no lifetime of its own: the
@@ -519,9 +522,19 @@ pub struct LoroSyncControllerHandle {
     /// enter `run_loop`. Observable because "is the projector reconciling yet?"
     /// is a boot-ordering fact with no other witness.
     run_loop_started: Arc<AtomicBool>,
+    #[cfg(feature = "test-helpers")]
+    outbound_hold: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LoroSyncControllerHandle {
+    /// Waits for the pass in flight, then keeps the reconcile loop from
+    /// projecting until the guard is dropped. A flush of the projection by
+    /// another caller still runs.
+    #[cfg(feature = "test-helpers")]
+    pub async fn hold_outbound(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.outbound_hold.clone().lock_owned().await
+    }
+
     /// Current watermark. May lag `oplog_frontiers()` briefly during
     /// reconciliation; tests should call `wait_for_quiescence` before
     /// asserting on downstream state.
@@ -576,6 +589,8 @@ impl LoroSyncController {
             timings,
             error_count: Arc::new(AtomicUsize::new(0)),
             degraded,
+            #[cfg(feature = "test-helpers")]
+            outbound_hold: Arc::default(),
         }
     }
 
@@ -635,6 +650,8 @@ impl LoroSyncController {
         let projection = self.projection.clone();
         let error_count = self.error_count.clone();
         let wake = self.wake.clone();
+        #[cfg(feature = "test-helpers")]
+        let outbound_hold = self.outbound_hold.clone();
 
         // (3) There is NO SQL→Loro mirror. Loro is the authority, seeded from
         // the bundled Org assets via intents (`BlockOrdering::create_in_tree`);
@@ -683,6 +700,8 @@ impl LoroSyncController {
             error_count,
             wake,
             run_loop_started,
+            #[cfg(feature = "test-helpers")]
+            outbound_hold,
         })
     }
 
@@ -731,6 +750,8 @@ impl LoroSyncController {
         {
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         }
+        #[cfg(feature = "test-helpers")]
+        let _held = self.outbound_hold.lock().await;
         self.projection.project().await
     }
 }

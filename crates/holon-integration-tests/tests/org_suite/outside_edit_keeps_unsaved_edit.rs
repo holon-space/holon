@@ -770,13 +770,29 @@ impl Vault {
             self.save(*at, &render(*at, &Fields::default())).await;
         }
         self.saved().await;
+        let held = match boot {
+            Boot::RunsAhead => {
+                let projector = self.env.loro_sync_handle().expect("the projector");
+                Some(projector.hold_outbound().await)
+            }
+            _ => None,
+        };
         for (at, case) in &numbered {
             // The disk refuses Holon's write until the editor has saved, so the
             // change stays off disk for as long as the case needs it.
             self.env.org_fs.arm_write_failure(&self.path(*at));
             self.change_in_holon(*at, case).await;
         }
-        if boot != Boot::RunsAhead {
+        if boot == Boot::RunsAhead {
+            for (at, case) in &numbered {
+                let row = self.row(*at, "probe").await.expect("the probe's row");
+                assert!(
+                    row.task.as_deref() == Fields::default().task
+                        || case.holon.task == Fields::default().task,
+                    "RIG: case {at}: the table has Holon's change before the save: {row:?}"
+                );
+            }
+        } else {
             self.wait_for_holon(&numbered).await;
         }
         if boot == Boot::Restarts
@@ -794,19 +810,16 @@ impl Vault {
             self.save(*at, &render_outside(*at, &case.outside)).await;
             self.env.org_fs.clear_write_faults(&self.path(*at));
         }
-        if boot == Boot::RunsAhead {
-            for (at, case) in &numbered {
-                let row = self.row(*at, "probe").await.expect("the probe's row");
-                assert!(
-                    row.task.as_deref() == Fields::default().task
-                        || case.holon.task == Fields::default().task,
-                    "RIG: case {at}: the table has Holon's change before the save: {row:?}"
-                );
-            }
-        }
         if boot == Boot::Restarts {
             self.env.start_app(true).await.expect("restart");
         }
+        if held.is_some() {
+            let saves = self.env.org_fs.last_change_seq();
+            self.env
+                .wait_for_org_change_processed(saves, Duration::from_secs(60))
+                .await;
+        }
+        drop(held);
         self.saved().await;
         let mut wrong = Vec::new();
         for (at, case) in &numbered {
@@ -1435,15 +1448,8 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));
-    let stopped = rt.block_on(vault.into_inner().env.stop_app());
-    match stopped {
-        // The projector can still be in the hold of LAG_MS, which is longer
-        // than the time that a session gives its tasks to stop.
-        Err(e)
-            if boot == Boot::RunsAhead
-                && format!("{e:#}").contains("still running: [loro-outbound-reconcile]") => {}
-        stopped => stopped.expect("stop_app"),
-    }
+    rt.block_on(vault.into_inner().env.stop_app())
+        .expect("stop_app");
 }
 
 /// What Holon does on two pages, `home` with the lines `a b c d` and `away`
@@ -2766,14 +2772,8 @@ fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
     );
 }
 
-/// Longer than the changes of Holon and the saves of one batch take.
-const LAG_MS: &str = "10000";
-
 #[test]
 fn an_outside_save_keeps_an_edit_the_table_lacks_loro() {
-    // SAFETY: single-threaded test entry, before any engine, runtime or
-    // projector task exists; nextest gives each test its own process.
-    unsafe { std::env::set_var("HOLON_TEST_PROJECTOR_LAG_MS", LAG_MS) };
     keeps_both(true, Boot::RunsAhead, 0, 1);
 }
 
