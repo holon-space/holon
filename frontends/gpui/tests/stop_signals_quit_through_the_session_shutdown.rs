@@ -26,7 +26,7 @@ const VAULT_ORG: &str = "\
 
 const BOOTING: &str = "Starting GPUI frontend...";
 const BOOTED: &str = "Session ready";
-const SHUT_DOWN: &str = "session shut down";
+const SHUT_DOWN: &str = "the session's database is free";
 
 struct Gui {
     child: Child,

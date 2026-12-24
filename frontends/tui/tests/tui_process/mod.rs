@@ -24,7 +24,7 @@ mod isolation;
 
 pub const BOOTING: &str = "Starting TUI frontend...";
 pub const BOOTED: &str = "Session ready";
-pub const SHUT_DOWN: &str = "session shut down";
+pub const SHUT_DOWN: &str = "the session's database is free";
 
 pub const PAGE_ORG: &str = "\
 * Stop page

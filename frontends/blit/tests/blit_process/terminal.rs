@@ -15,7 +15,7 @@ use std::time::Instant;
 
 pub const BOOTING: &str = "Starting blit frontend...";
 pub const BOOTED: &str = "Session ready";
-pub const SHUT_DOWN: &str = "session shut down";
+pub const SHUT_DOWN: &str = "the session's database is free";
 
 /// The keyboard protocol query `holon-blit` sends before its first frame.
 pub const PROTOCOL_QUERY: &str = "\x1b[?u\x1b[c";

@@ -444,7 +444,8 @@ async fn run() -> Result<()> {
     let injector = app.injector();
     if let Some(signal) = stop.arrived() {
         tracing::info!("Received {signal} during boot, shutting the session down unserved");
-        return holon_app::shutdown_session(&injector).await;
+        drop(injector);
+        return holon_app::quit_session(app).await;
     }
     // Resolve the BackendEngine directly — `FrontendSession` no longer exposes
     // `engine()` (ADR 0004 Phase 9). The MCP binary is a Turso wiring, so the
@@ -483,7 +484,8 @@ async fn run() -> Result<()> {
     {
         backend.flush_all().await;
     }
-    let shut_down = holon_app::shutdown_session(&injector).await;
+    drop(injector);
+    let shut_down = holon_app::quit_session(app).await;
     holon_app::session::first_then(served, shut_down)
 }
 

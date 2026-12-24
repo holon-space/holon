@@ -24,7 +24,7 @@ const VAULT_ORG: &str = "\
 
 const BOOTED: &str = "holon-mcp: session booted, serving stdio";
 const BOOTING: &str = "holon-mcp: booting the session";
-const SHUT_DOWN: &str = "session shut down";
+const SHUT_DOWN: &str = "the session's database is free";
 
 fn spawn_on(vault: &std::path::Path, state: &std::path::Path) -> std::process::Child {
     // HOME points into the state dir, so the config dir the binary resolves is
@@ -118,7 +118,7 @@ fn sigterm_during_boot_ends_the_boot_through_the_session_shutdown() {
 
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
-        status.success(),
+        status.success() && text.contains(SHUT_DOWN),
         "SIGTERM during boot must end holon-mcp through the session shutdown with status 0, \
          got {status}; log:\n{text}"
     );
@@ -146,7 +146,7 @@ fn sigterm_ends_the_server_through_the_session_shutdown() {
 
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
-        status.success(),
+        status.success() && text.contains(SHUT_DOWN),
         "SIGTERM must end holon-mcp through the session shutdown with status 0, got {status}; \
          log:\n{text}"
     );

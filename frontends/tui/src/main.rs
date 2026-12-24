@@ -84,13 +84,12 @@ async fn run_session(module: TuiModule, mut stop: StopSignals) -> anyhow::Result
         .map_err(|e| anyhow::anyhow!("Bootstrap failed: {e}"))?;
     tracing::info!("Session ready");
 
-    let injector = app.injector();
     if let Some(signal) = stop.arrived() {
         tracing::info!("Received {signal} during boot, shutting the session down");
         return shut_down(app).await;
     }
-    let session = injector.resolve::<FrontendSession>();
-    let engine = injector.resolve::<ReactiveEngine>();
+    let session = app.injector().resolve::<FrontendSession>();
+    let engine = app.injector().resolve::<ReactiveEngine>();
     let rt_handle = tokio::runtime::Handle::current();
 
     let initial_state = TuiState {
@@ -148,21 +147,10 @@ async fn run_session(module: TuiModule, mut stop: StopSignals) -> anyhow::Result
     first_then(ran, session_shut_down)
 }
 
-/// Stop the session's watchers, then close the store, then tear the container
-/// down. The session shutdown's error is the process's exit status, returned
-/// after the teardown has still run.
-async fn shut_down(mut app: fluxdi::Application) -> anyhow::Result<()> {
-    let session_shutdown = holon_app::shutdown_session(&app.injector()).await;
-
-    // Container teardown — fires TuiModule::on_stop (MCP server stop, etc.)
-    let timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(timeout, app.shutdown()).await {
-        Ok(Ok(())) => tracing::info!("Shutdown complete"),
-        Ok(Err(e)) => tracing::warn!("Shutdown error: {e}"),
-        Err(_) => tracing::warn!("Shutdown timed out after {timeout:?}"),
-    }
-
-    session_shutdown.map_err(|e| anyhow::anyhow!("Session shutdown failed: {e:#}"))
+async fn shut_down(app: fluxdi::Application) -> anyhow::Result<()> {
+    holon_app::quit_session(app)
+        .await
+        .map_err(|e| anyhow::anyhow!("Session shutdown failed: {e:#}"))
 }
 
 fn tui_log_path() -> anyhow::Result<PathBuf> {

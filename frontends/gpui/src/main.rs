@@ -211,7 +211,7 @@ fn main() -> Result<()> {
     #[cfg(feature = "desktop")]
     {
         let quit_rt = runtime.handle().clone();
-        let mut quit_state = Some((app, injector.clone(), log_guard));
+        let mut quit_state = Some((app, injector, log_guard));
         let gpui_app = Application::with_platform(gpui_platform::current_platform(false));
         gpui_app.run(move |cx| {
             // macOS ends the process right after the quit observers return, so
@@ -346,31 +346,13 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Stop the session's watchers, then close the store, then tear the
-/// container down. The session shutdown's error is the process's exit
-/// status, returned after the teardown has still run.
-async fn quit(
-    mut app: fluxdi::Application,
-    injector: fluxdi::Shared<fluxdi::Injector>,
-) -> Result<()> {
+async fn quit(app: fluxdi::Application, injector: fluxdi::Shared<fluxdi::Injector>) -> Result<()> {
     // `SaveWorker` debounces shared-doc saves by 150 ms.
     if let Ok(backend) =
         injector.try_resolve::<std::sync::Arc<holon_loro::loro_share_backend::LoroShareBackend>>()
     {
         backend.flush_all().await;
     }
-    let session_shutdown = holon_app::shutdown_session(&injector).await;
-    if let Err(e) = &session_shutdown {
-        tracing::error!("Session shutdown failed: {e:#}");
-    }
-
-    // Fires GpuiModule::on_stop (MCP server stop, etc.).
-    let timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(timeout, app.shutdown()).await {
-        Ok(Ok(())) => tracing::info!("Shutdown complete"),
-        Ok(Err(e)) => tracing::warn!("Shutdown error: {e}"),
-        Err(_) => tracing::warn!("Shutdown timed out after {timeout:?}"),
-    }
-
-    session_shutdown
+    drop(injector);
+    holon_app::quit_session(app).await
 }

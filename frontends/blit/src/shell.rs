@@ -71,20 +71,8 @@ pub fn state(app: &fluxdi::Application) -> TuiState {
     }
 }
 
-/// Stop the session's watchers, then close the store, then tear the container
-/// down. The session shutdown's error is the process's exit status, returned
-/// after the teardown has still run.
-pub async fn shut_down(mut app: fluxdi::Application) -> anyhow::Result<()> {
-    let session_shutdown = holon_app::shutdown_session(&app.injector()).await;
-
-    // Container teardown — fires TuiModule::on_stop (MCP server stop, etc.)
-    let timeout = std::time::Duration::from_secs(10);
-    // ALLOW(physical_time): a hang guard on process exit, logged loud
-    match tokio::time::timeout(timeout, app.shutdown()).await {
-        Ok(Ok(())) => tracing::info!("Shutdown complete"),
-        Ok(Err(e)) => tracing::warn!("Shutdown error: {e}"),
-        Err(_) => tracing::warn!("Shutdown timed out after {timeout:?}"),
-    }
-
-    session_shutdown.map_err(|e| anyhow::anyhow!("Session shutdown failed: {e:#}"))
+pub async fn shut_down(app: fluxdi::Application) -> anyhow::Result<()> {
+    holon_app::quit_session(app)
+        .await
+        .map_err(|e| anyhow::anyhow!("Session shutdown failed: {e:#}"))
 }
