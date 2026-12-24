@@ -83,6 +83,8 @@ impl Power {
 #[derive(Clone, Default)]
 struct ApplyingOrdering {
     store: Store,
+    /// The rows of the pages, the same rows as in `store` in the product.
+    docs: PageStore,
     children: Children,
     refuses_ingests: Arc<AtomicBool>,
     refuses_after_the_page: Arc<AtomicBool>,
@@ -186,6 +188,9 @@ impl BlockOrdering for ApplyingOrdering {
         if let Some(existing) = store.get_mut(&id) {
             if let Some(text) = params.get("content").and_then(|v| v.as_string()) {
                 existing.content = text.to_string();
+                if let Some(page) = self.docs.by_id.lock().unwrap().get_mut(&id) {
+                    page.content = text.to_string();
+                }
             }
             if let Some(parent) = params.get("parent_id").and_then(|v| v.as_string()) {
                 let parent = EntityUri::parse(parent)?;
@@ -705,6 +710,7 @@ impl Vault {
     pub fn restart_over(&self, fs: Arc<dyn FileSystem>) -> holon_filesystem::FileSyncController {
         let ordering = ApplyingOrdering {
             store: self.store.clone(),
+            docs: self.docs.clone(),
             children: self.children.clone(),
             refuses_ingests: self.refuses_ingests.clone(),
             refuses_after_the_page: self.refuses_after_the_page.clone(),
@@ -798,7 +804,10 @@ fn parts_at(
     Arc<Disclosures>,
     holon_net_shell::Shell,
 ) {
-    let ordering = ApplyingOrdering::default();
+    let ordering = ApplyingOrdering {
+        docs: docs.clone(),
+        ..Default::default()
+    };
     let store = ordering.store.clone();
     let children = ordering.children.clone();
     let rows = Rows::default();

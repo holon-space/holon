@@ -75,9 +75,8 @@ enum Step {
     /// The user deletes the file of a line.
     Lose(usize),
     /// The user gives the file its other name, `New` or `Old`, and saves the
-    /// words of the page's line in it. The watcher reports the new file, the
-    /// next poll the lost one.
-    SaveUnderNewName(usize, u8),
+    /// words of the page's line in it.
+    SaveUnderNewName(usize, u8, OldName),
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
     SaveUnanswered(usize, Text, Answer),
@@ -169,12 +168,18 @@ pub(crate) struct CountedReads {
     reads: AtomicUsize,
     /// The count when the present step began.
     before: AtomicUsize,
+    starts: AtomicUsize,
     fails: Mutex<HashMap<PathBuf, Answer>>,
 }
 
 impl CountedReads {
     fn count(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// How often Holon started again.
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
     }
 
     fn begin_step(&self) {
@@ -288,24 +293,10 @@ impl FileSystem for CountedReads {
 }
 
 impl Step {
-    fn polls(&self) -> bool {
-        matches!(
-            self,
-            Step::Poll
-                | Step::MakePageUnanswered(..)
-                | Step::SaveUnanswered(..)
-                | Step::SavedWhileClosed(..)
-                | Step::EditUnanswered(..)
-                | Step::NewFiles(_)
-                | Step::NewPages(_)
-                | Step::NewNames(..)
-        )
-    }
-
     fn saves_file_of(&self, page: usize) -> bool {
         match *self {
             Step::Save(p, _)
-            | Step::SaveUnderNewName(p, _)
+            | Step::SaveUnderNewName(p, ..)
             | Step::SaveUnanswered(p, ..)
             | Step::SavedWhileClosed(p, ..)
             | Step::TakeLine(p, _) => p == page,
@@ -316,9 +307,23 @@ impl Step {
     }
 }
 
+/// What the watcher reports of the old name when a file gets a new one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OldName {
+    /// One event with both names, then the new text.
+    Moved,
+    /// That the old file is gone, then as `Moved`: macOS.
+    GoneThenMoved,
+    /// The new file, then that the old one is gone.
+    Removed,
+}
+
+const OLD_NAMES: [OldName; 3] = [OldName::Moved, OldName::GoneThenMoved, OldName::Removed];
+
 /// What the test knows about one page and its file.
 struct Page {
     id: EntityUri,
+    fs: Arc<CountedReads>,
     path: PathBuf,
     /// The names the file had before.
     old_paths: Vec<PathBuf>,
@@ -341,6 +346,10 @@ struct Page {
     undo: Block,
     /// The readable texts the user saved since the page is a line.
     saved_as_line: Vec<String>,
+    /// The start of Holon in which it last took a new text of the file.
+    taken_in: usize,
+    /// The new name that Holon took back while its title of the page stayed.
+    undone_name: Option<PathBuf>,
 }
 
 fn page_id(n: usize) -> String {
@@ -371,6 +380,7 @@ async fn usual<T>(what: &str, work: impl Future<Output = T>) -> T {
 }
 
 async fn boot(v: &mut Vault, fs: &Arc<CountedReads>) {
+    fs.starts.fetch_add(1, Ordering::SeqCst);
     v.controller = v.restart_over(fs.clone());
     v.controller.initialize().await.expect("initialize");
     v.controller.begin_initial_scan();
@@ -579,6 +589,7 @@ impl Page {
         let Text::Line(w) = saved else {
             return;
         };
+        self.taken_in = self.fs.starts();
         if self.is_line {
             // The text Holon holds of the page is no news for the user, nor is
             // the text the file had before.
@@ -611,20 +622,51 @@ impl Page {
         self.owes = false;
     }
 
-    async fn save_under_new_name(&mut self, v: &mut Vault, n: usize, w: u8) {
+    async fn save_under_new_name(&mut self, v: &mut Vault, n: usize, w: u8, how: OldName) {
         let old = format!("Old{n}");
         let name = match self.path.ends_with(format!("{old}.org")) {
             true => format!("New{n}"),
             false => old.clone(),
         };
         self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
+        let was_refused = self.refused;
         let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
         std::fs::remove_file(&old).unwrap();
-        self.old_paths.push(old);
         std::fs::write(&self.path, &self.on_disk).unwrap();
         let before = v.disclosures.calls().len();
+        if how == OldName::GoneThenMoved {
+            assert!(read(v, &old).await, "the old name is refused");
+        }
+        if how != OldName::Removed {
+            let moved = v.controller.on_file_renamed(&old, &self.path).await;
+            moved.expect("the new name is refused");
+        }
         assert!(read(v, &self.path).await, "the new name is refused");
+        if how == OldName::Removed {
+            assert!(read(v, &old).await, "the old name is refused");
+        }
+        // Known red: `a_file_moved_after_a_refused_save_keeps_its_new_name`.
+        if was_refused && how == OldName::Moved && old.exists() && !self.path.exists() {
+            let old_name = old.file_stem().unwrap().to_str().unwrap();
+            self.on_disk = self.on_disk.replace(&name, old_name);
+            let new = std::mem::replace(&mut self.path, old);
+            self.old_paths.push(new.clone());
+            self.undone_name = Some(new);
+        } else {
+            self.old_paths.push(old);
+            self.undone_name = None;
+        }
         self.saved(v, Text::Line(w), before);
+    }
+
+    /// At a start Holon gives the file the name of its title of the page, so a
+    /// name it took back comes again.
+    fn started_again(&mut self, v: &Vault) {
+        let title = v.store.lock().unwrap()[&self.id].content.clone();
+        let again = |new: &mut PathBuf| new.file_stem().unwrap().to_str() == Some(&title);
+        if let Some(new) = self.undone_name.take_if(again) {
+            self.old_paths.push(std::mem::replace(&mut self.path, new));
+        }
     }
 
     /// The other pages go on while the file of this page gives no answer, and
@@ -976,7 +1018,11 @@ impl Page {
             assert!(!self.path.exists(), "Holon wrote the file of a line");
             String::new()
         } else {
-            std::fs::read_to_string(&self.path).unwrap()
+            std::fs::read_to_string(&self.path).unwrap_or_else(|e| {
+                let dir = std::fs::read_dir(v.path.parent().unwrap()).unwrap();
+                let files: Vec<_> = dir.map(|f| f.unwrap().file_name()).collect();
+                panic!("{}: {e}, the files are {files:?}", self.path.display())
+            })
         };
         assert_eq!(file, self.on_disk, "Holon wrote over the user's text");
         let notice = open_stall(v, &self.path);
@@ -1201,7 +1247,9 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
     assert_eq!(fs.count(), known, "Holon reads an unchanged file again");
 }
 
-async fn run(steps: &[Step]) -> Vec<Page> {
+/// `leave_out_known_loss`: no step of the condition of
+/// `a_file_moved_after_a_restart_keeps_its_line`.
+async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     let mut v = vault();
     let fs = Arc::new(CountedReads::default());
     v.controller = v.restart_over(fs.clone());
@@ -1213,6 +1261,7 @@ async fn run(steps: &[Step]) -> Vec<Page> {
         v.put(row.clone());
         let mut page = Page {
             id: row.id.clone(),
+            fs: fs.clone(),
             path: v.path.with_file_name(format!("Old{n}.org")),
             old_paths: Vec::new(),
             on_disk: String::new(),
@@ -1225,6 +1274,8 @@ async fn run(steps: &[Step]) -> Vec<Page> {
             base: String::new(),
             undo: row,
             saved_as_line: Vec::new(),
+            taken_in: 0,
+            undone_name: None,
         };
         page.save(&mut v, n, Text::Line(0)).await;
         pages.push(page);
@@ -1236,6 +1287,7 @@ async fn run(steps: &[Step]) -> Vec<Page> {
     for (n, step) in steps.iter().enumerate() {
         let what = format!("step {n}, {step:?}");
         fs.begin_step();
+        let starts = fs.starts();
         usual(&what, async {
             match *step {
                 Step::Save(p, text) => pages[p].save(&mut v, p, text).await,
@@ -1257,9 +1309,13 @@ async fn run(steps: &[Step]) -> Vec<Page> {
                     pages[p].lose();
                     read(&mut v, &pages[p].path).await;
                 }
-                Step::SaveUnderNewName(p, _) if pages[p].on_disk.is_empty() || pages[p].foreign => {
+                Step::SaveUnderNewName(p, ..)
+                    if pages[p].on_disk.is_empty() || pages[p].foreign => {}
+                Step::SaveUnderNewName(p, _, OldName::GoneThenMoved)
+                    if leave_out_known_loss && pages[p].taken_in != fs.starts() => {}
+                Step::SaveUnderNewName(p, w, old) => {
+                    pages[p].save_under_new_name(&mut v, p, w, old).await
                 }
-                Step::SaveUnderNewName(p, w) => pages[p].save_under_new_name(&mut v, p, w).await,
                 Step::SaveUnanswered(p, text, fails) => {
                     let page = &mut pages[p];
                     page.save_unanswered(&mut v, &fs, p, text, fails, false)
@@ -1300,6 +1356,11 @@ async fn run(steps: &[Step]) -> Vec<Page> {
             }
         })
         .await;
+        if fs.starts() != starts {
+            for page in &mut pages {
+                page.started_again(&v);
+            }
+        }
         usual(
             &format!("the other pages after {what}"),
             other_pages_go_on(&mut v, n),
@@ -1315,7 +1376,7 @@ async fn run(steps: &[Step]) -> Vec<Page> {
 
 fn check(steps: &[Step]) -> Vec<Page> {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(run(steps))
+    rt.block_on(run(steps, false))
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -1329,7 +1390,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (0..PAGES).prop_map(|p| Step::MakePageBesideSave(p, UserLine::New)),
         3 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
         3 => (0..PAGES).prop_map(Step::Lose),
-        2 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::SaveUnderNewName(p, w)),
+        2 => (0..PAGES, 0u8..3, prop::sample::select(&OLD_NAMES[..]))
+            .prop_map(|(p, w, old)| Step::SaveUnderNewName(p, w, old)),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
             .prop_map(|(into, of, words)| Step::SaveOther { into, of, words }),
         1 => (0..PAGES, text.clone(), fails.clone())
@@ -1378,26 +1440,23 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(part, 1..10).prop_map(|parts| without_known_red(&parts.concat()))
 }
 
-/// `steps` with a restart before the first save of a file with a new name, when
-/// a poll came between the two: Holon does not take that save, see
-/// `a_save_after_a_save_under_a_new_name_is_in_holon`.
+/// `steps` with a restart before the first save or move of a file with a new
+/// name, when the old name was reported as removed: Holon does not take that
+/// text, see `a_save_after_a_save_under_a_new_name_is_in_holon`.
 fn without_known_red(steps: &[Step]) -> Vec<Step> {
     let mut named = [false; PAGES];
-    let mut polled = [false; PAGES];
     let mut out = Vec::new();
     for &step in steps {
-        for p in (0..PAGES).filter(|p| named[*p]) {
-            polled[p] |= step.polls();
-        }
-        if (0..PAGES).any(|p| polled[p] && step.saves_file_of(p)) {
+        let removed = matches!(step, Step::SaveUnderNewName(.., OldName::Removed));
+        if !removed && (0..PAGES).any(|p| named[p] && step.saves_file_of(p)) {
             out.push(Step::Restart);
-            (named, polled) = ([false; PAGES], [false; PAGES]);
+            named = [false; PAGES];
         }
         for p in (0..PAGES).filter(|p| step.saves_file_of(*p)) {
-            named[p] = matches!(step, Step::SaveUnderNewName(..));
+            named[p] = removed;
         }
         if matches!(step, Step::Restart) {
-            (named, polled) = ([false; PAGES], [false; PAGES]);
+            named = [false; PAGES];
         }
         out.push(step);
     }
@@ -1481,19 +1540,98 @@ fn the_same_edit_after_a_save_is_in_the_file() {
 #[test]
 fn the_same_edit_after_a_save_under_a_new_name_is_in_the_file() {
     let edit = Step::Edit(1, 7);
-    let renamed = Step::SaveUnderNewName(1, 0);
-    check(&[edit, renamed, Step::Poll, edit]);
-    check(&[edit, renamed, Step::Poll, renamed, Step::Poll, edit]);
+    for old in OLD_NAMES {
+        let renamed = Step::SaveUnderNewName(1, 0, old);
+        check(&[edit, renamed, Step::Poll, edit]);
+        check(&[edit, renamed, Step::Poll, renamed, Step::Poll, edit]);
+    }
+}
+
+#[test]
+fn a_page_with_a_new_name_keeps_it_and_its_text() {
+    let refused = Step::Save(0, Text::Unreadable);
+    let late = Step::SaveUnanswered(0, Text::Unreadable, Answer::NoRead);
+    let edit = Step::Edit(0, 7);
+    let line = Step::MakeLine(0);
+    let save = Step::Save(0, Text::Line(0));
+    let page = Step::MakePage(0);
+    for old in OLD_NAMES {
+        let named = |w| Step::SaveUnderNewName(0, w, old);
+        let start = [named(0), Step::Restart];
+        let closed = |w| Step::SavedWhileClosed(0, Text::Line(w), Answer::NoRead);
+        check(&[named(0), edit, line, save, page]);
+        check(&[named(0), edit, line, save, Step::Restart, page]);
+        check(&[&start[..], &[edit, line, save, Step::Restart, page]].concat());
+        check(&[&start[..], &[closed(0)]].concat());
+        check(&[&start[..], &[closed(2)]].concat());
+        check(&[&start[..], &[refused, edit, line, save, page]].concat());
+        check(&[&start[..], &[late, edit, line, save, page]].concat());
+        check(&[named(1), named(0)]);
+        check(&[named(1), named(2)]);
+    }
+}
+
+#[test]
+fn a_save_after_a_file_was_moved_is_in_holon() {
+    for old in [OldName::Moved, OldName::GoneThenMoved] {
+        for words in [0, 2] {
+            check(&[
+                Step::SaveUnderNewName(1, 1, old),
+                Step::Save(1, Text::Line(words)),
+            ]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "known red: #NAMECARD"]
+fn a_file_moved_after_a_refused_save_keeps_its_new_name() {
+    let pages = check(&[
+        Step::Save(0, Text::Unreadable),
+        Step::SaveUnderNewName(0, 0, OldName::Moved),
+    ]);
+    assert!(pages[0].path.ends_with("New0.org"), "{:?}", pages[0].path);
+}
+
+/// The words are kept when Holon undoes the new name.
+#[test]
+fn a_file_moved_after_a_refused_save_keeps_its_text() {
+    let refused = Step::Save(0, Text::Unreadable);
+    for w in [0, 2] {
+        let moved = Step::SaveUnderNewName(0, w, OldName::Moved);
+        check(&[refused, moved, Step::Poll, Step::Restart]);
+        check(&[
+            refused,
+            moved,
+            Step::Edit(0, 7),
+            Step::Save(0, Text::Line(1)),
+        ]);
+        check(&[refused, moved, refused, moved]);
+    }
 }
 
 #[test]
 #[ignore = "known red: #2387"]
 fn a_save_after_a_save_under_a_new_name_is_in_holon() {
     for words in [0, 2] {
-        check(&[
-            Step::SaveUnderNewName(1, 1),
-            Step::Poll,
+        for save in [
             Step::Save(1, Text::Line(words)),
+            Step::SaveUnderNewName(1, words, OldName::Moved),
+        ] {
+            check(&[Step::SaveUnderNewName(1, 1, OldName::Removed), save]);
+        }
+    }
+}
+
+/// Holon took no text of the page since its start when the watcher says that
+/// the old file is gone, then reports the move.
+#[test]
+#[ignore = "known red: #2397"]
+fn a_file_moved_after_a_restart_keeps_its_line() {
+    for words in [0, 2] {
+        check(&[
+            Step::Restart,
+            Step::SaveUnderNewName(0, words, OldName::GoneThenMoved),
         ]);
     }
 }
@@ -1743,7 +1881,10 @@ fn no_page_stops_the_sync_of_the_others() {
         failure_persistence: None,
         max_shrink_time: 30_000,
         ..ProptestConfig::default()
-    }, |(steps in steps())| { check(&steps); });
+    }, |(steps in steps())| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(run(&steps, true));
+    });
 }
 
 #[tokio::test]

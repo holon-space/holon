@@ -6103,6 +6103,15 @@ mod a_file_without_an_id_takes_no_claimed_page {
                 && !self.new_files.contains(&NewId::Own)
         }
 
+        /// The title of the page: it follows a new file name that Holon sees.
+        fn title(&self) -> &'static str {
+            let file = match self.respelled {
+                Respelled::No | Respelled::WhileClosed => PAGE_FILE,
+                Respelled::WhileRunning => RESPELLED_FILE,
+            };
+            file.strip_suffix(".org").unwrap()
+        }
+
         /// The free names that name the page, the page's own title first.
         fn names(&self) -> Vec<&'static str> {
             let mut names = match self.page_file {
@@ -6556,7 +6565,7 @@ mod a_file_without_an_id_takes_no_claimed_page {
                 );
             }
             if undecided {
-                check_choice_notice(notice.unwrap(), page_id, files)?;
+                check_choice_notice(case, notice.unwrap(), page_id, files)?;
             }
             if !ambiguous {
                 prop_assert!(
@@ -6593,7 +6602,7 @@ mod a_file_without_an_id_takes_no_claimed_page {
                     let notice = notices.iter().rev().find(|n| n.starts_with(&refused));
                     prop_assert!(notice.is_some(), "no notice for {}", page.display());
                     if undecided {
-                        check_choice_notice(notice.unwrap(), page_id, files)?;
+                        check_choice_notice(case, notice.unwrap(), page_id, files)?;
                     }
                     prop_assert!(
                         named
@@ -6627,6 +6636,7 @@ mod a_file_without_an_id_takes_no_claimed_page {
     /// The user reads in the notice which files wait, for which page, and what
     /// ends the wait.
     fn check_choice_notice(
+        case: &Case,
         notice: &str,
         page_id: &EntityUri,
         files: &Files,
@@ -6641,7 +6651,8 @@ mod a_file_without_an_id_takes_no_claimed_page {
             );
         }
         let id_line = format!("#+ID: {}", page_id.id());
-        for part in ["\"My notes\"", id_line.as_str(), "rename the others"] {
+        let title = format!("{:?}", case.title());
+        for part in [title.as_str(), id_line.as_str(), "rename the others"] {
             prop_assert!(reason.contains(part), "{part} is not in: {reason}");
         }
         Ok(())
@@ -6816,7 +6827,7 @@ mod a_file_without_an_id_takes_no_claimed_page {
         for notice in overruled {
             let about = notice.split(" overrules ").nth(1).unwrap();
             let (about, copy) = about.split_once(", kept in ").unwrap();
-            prop_assert!(about.contains("My notes"), "{about} names the page");
+            prop_assert!(about.contains(case.title()), "{about} names the page");
             prop_assert_eq!(Path::new(copy), &copies[0]);
         }
 
@@ -6854,7 +6865,7 @@ mod a_file_without_an_id_takes_no_claimed_page {
             );
         }
         let title = v.docs.by_id.lock().unwrap()[page_id].title();
-        prop_assert_eq!(title, "My notes", "the page keeps its title");
+        prop_assert_eq!(title, case.title(), "the page keeps its title");
         prop_assert_eq!(rows_of(v, page_id), 1, "one row records the page");
         let edit = HolonEdit::ChangeLine;
         check_edit(
