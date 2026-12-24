@@ -589,7 +589,7 @@ impl Page {
         let Text::Line(w) = saved else {
             return;
         };
-        self.taken_in = self.fs.starts();
+        self.follow_undone_name(v);
         if self.is_line {
             // The text Holon holds of the page is no news for the user, nor is
             // the text the file had before.
@@ -603,6 +603,7 @@ impl Page {
             }
             return;
         }
+        self.taken_in = self.fs.starts();
         let in_holon = v.store.lock().unwrap()[&self.child()].content.clone();
         if self.words == self.base {
             self.words = words(w);
@@ -659,14 +660,49 @@ impl Page {
         self.saved(v, Text::Line(w), before);
     }
 
-    /// At a start Holon gives the file the name of its title of the page, so a
-    /// name it took back comes again.
-    fn started_again(&mut self, v: &Vault) {
+    /// At a start and after a save Holon may give the file the name of its
+    /// title of the page, so a name it took back comes again.
+    fn follow_undone_name(&mut self, v: &Vault) {
         let title = v.store.lock().unwrap()[&self.id].content.clone();
-        let again = |new: &mut PathBuf| new.file_stem().unwrap().to_str() == Some(&title);
-        if let Some(new) = self.undone_name.take_if(again) {
-            self.old_paths.push(std::mem::replace(&mut self.path, new));
+        let again =
+            |new: &mut PathBuf| new.file_stem().unwrap().to_str() == Some(&title) && new.exists();
+        let Some(new) = self.undone_name.take_if(again) else {
+            return;
+        };
+        assert!(!self.path.exists(), "the page has two files");
+        let old = std::mem::replace(&mut self.path, new);
+        let retitled = self
+            .on_disk
+            .replace(old.file_stem().unwrap().to_str().unwrap(), &title);
+        self.old_paths.push(old);
+        let file = std::fs::read_to_string(&self.path).unwrap();
+        assert!(
+            [&self.on_disk, &retitled].contains(&&file),
+            "the new name has another text: {file:?}, the user saved {:?}",
+            self.on_disk
+        );
+        self.on_disk = file;
+    }
+
+    /// Holon writes a page that was a line to the file its title names. A file
+    /// that the user gave another name in the meantime stays as it is.
+    fn follow_title(&mut self, v: &Vault) {
+        let named = v.path.with_file_name(format!("{}.org", self.undo.content));
+        if named == self.path || !named.exists() {
+            return;
         }
+        let left = std::mem::replace(&mut self.path, named);
+        if left.exists() {
+            let file = std::fs::read_to_string(&left).unwrap();
+            assert_eq!(file, self.on_disk, "Holon wrote over the user's text");
+            assert!(
+                !self.refused || open_refusal(v, &left).is_some(),
+                "no notice for the refused text in {left:?}"
+            );
+            self.refused = false;
+        }
+        self.old_paths.push(left);
+        self.undone_name = None;
     }
 
     /// The other pages go on while the file of this page gives no answer, and
@@ -916,6 +952,7 @@ impl Page {
     }
 
     fn is_page_again(&mut self, v: &Vault, before: usize) {
+        self.follow_title(v);
         if self.refused {
             self.owes = true;
             return;
@@ -1286,6 +1323,7 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     read(&mut v, &other).await;
     for (n, step) in steps.iter().enumerate() {
         let what = format!("step {n}, {step:?}");
+        println!("{what}");
         fs.begin_step();
         let starts = fs.starts();
         usual(&what, async {
@@ -1356,16 +1394,16 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
             }
         })
         .await;
-        if fs.starts() != starts {
-            for page in &mut pages {
-                page.started_again(&v);
-            }
-        }
         usual(
             &format!("the other pages after {what}"),
             other_pages_go_on(&mut v, n),
         )
         .await;
+        if fs.starts() != starts {
+            for page in &mut pages {
+                page.follow_undone_name(&v);
+            }
+        }
         for page in &pages {
             page.check(&v);
         }
@@ -1605,8 +1643,18 @@ fn a_file_moved_after_a_refused_save_keeps_its_text() {
             moved,
             Step::Edit(0, 7),
             Step::Save(0, Text::Line(1)),
+            Step::Restart,
         ]);
         check(&[refused, moved, refused, moved]);
+        check(&[
+            refused,
+            moved,
+            Step::Edit(0, 7),
+            Step::MakeLine(0),
+            Step::Save(0, Text::Line(0)),
+            Step::MakePage(0),
+            Step::Restart,
+        ]);
     }
 }
 
@@ -1633,6 +1681,43 @@ fn a_file_moved_after_a_restart_keeps_its_line() {
             Step::Restart,
             Step::SaveUnderNewName(0, words, OldName::GoneThenMoved),
         ]);
+    }
+}
+
+/// The same when the page was a line since the start, and its file was saved.
+#[test]
+#[ignore = "known red: #2397"]
+fn a_file_moved_after_a_restart_and_a_line_keeps_its_line() {
+    for words in [0, 2] {
+        check(&[
+            Step::Restart,
+            Step::MakeLine(0),
+            Step::Save(0, Text::Line(words)),
+            Step::MakePage(0),
+            Step::SaveUnderNewName(0, 0, OldName::GoneThenMoved),
+        ]);
+    }
+}
+
+/// The user gives the file of a line another name, then the line is a page
+/// again.
+#[test]
+fn a_line_with_a_renamed_file_that_is_a_page_again_keeps_both_texts() {
+    let line = Step::MakeLine(0);
+    let page = Step::MakePage(0);
+    for old in OLD_NAMES {
+        for w in [0, 2] {
+            let named = Step::SaveUnderNewName(0, w, old);
+            let edit = Step::Edit(0, 7);
+            let save = Step::Save(0, Text::Line(0));
+            let refused = Step::Save(0, Text::Unreadable);
+            let unanswered = Step::MakePageUnanswered(0, Answer::NoRead);
+            check(&[line, named, page, Step::Restart]);
+            check(&[line, named, unanswered, Step::Restart]);
+            check(&[line, named, edit, page, Step::Restart]);
+            check(&[line, named, Step::Restart, edit, save, page, Step::Restart]);
+            check(&[line, named, refused, page, Step::Restart]);
+        }
     }
 }
 
