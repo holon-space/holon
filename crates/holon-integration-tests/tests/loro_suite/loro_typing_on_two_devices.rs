@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::task::Poll;
 
 use holon_api::EntityName;
 use holon_api::EntityUri;
@@ -106,6 +107,7 @@ fn typed_letter(device: usize, n: usize) -> char {
 struct Device {
     engine: Arc<dyn OperationEngine>,
     doc: Arc<LoroDocument>,
+    documents: Arc<RwLock<LoroDocumentStore>>,
     vm: EditorViewModel,
     kind: Kind,
     /// Byte offset in [`Self::body`].
@@ -151,6 +153,7 @@ async fn run_op(engine: &dyn OperationEngine, op: &str, params: &[(&str, &str)])
 struct Store {
     engine: Arc<dyn OperationEngine>,
     doc: Arc<LoroDocument>,
+    documents: Arc<RwLock<LoroDocumentStore>>,
     registry: BlockCellRegistry,
     dir: tempfile::TempDir,
 }
@@ -166,8 +169,9 @@ async fn open_store() -> Store {
         Arc::new(holon_core::NoReadOnlyDocuments),
         Arc::new(SystemClock),
     );
+    let documents = Arc::new(RwLock::new(documents));
     let engine = loro_operation_engine(
-        LoroBlockOperations::new(Arc::new(RwLock::new(documents)), Arc::new(SystemClock)),
+        LoroBlockOperations::new(documents.clone(), Arc::new(SystemClock)),
         doc.clone(),
         Arc::new(holon_conditions::ConditionBus::new()),
         Arc::new(SystemClock),
@@ -175,6 +179,7 @@ async fn open_store() -> Store {
     Store {
         engine,
         doc,
+        documents,
         registry,
         dir,
     }
@@ -205,6 +210,7 @@ impl Device {
         let mut device = Self {
             engine: store.engine,
             doc: store.doc,
+            documents: store.documents,
             vm,
             kind,
             caret: 0,
@@ -260,6 +266,14 @@ impl Device {
                 .project_authority(&block.block.content, &marks, task_state(&block).as_deref());
         let seq = self.vm.last_local_seq();
         self.vm.set_buffer_from_authority(&text, seq);
+    }
+
+    /// The editor has drawn only `part` of the stored text.
+    fn show_part(&mut self, part: &str) {
+        self.show_stored();
+        let line = self.vm.buffer().replace(&source(&stored(&self.doc)), part);
+        let seq = self.vm.last_local_seq();
+        self.vm.set_buffer_from_authority(&line, seq);
     }
 
     async fn press(&mut self, key: Key, device: usize) {
@@ -533,8 +547,14 @@ enum Step {
     Sync,
     /// The editor takes over the stored text.
     Shows,
+    /// The editor has drawn only this much of the stored text.
+    ShowsPart(&'static str),
     Undo(UndoOutcome),
     Redo(UndoOutcome),
+    /// The store holds the first text, a part of the undo; the line shows it,
+    /// and the person makes it the second text before the rest comes.
+    TypesAmidUndo(&'static str, &'static str),
+    TypesAmidRedo(&'static str, &'static str),
     /// What the person's device holds now.
     Stored(&'static str),
     State(Option<&'static str>),
@@ -550,6 +570,7 @@ fn source(block: &SnapshotBlock) -> String {
 
 async fn play(devices: &mut [Device; 2], steps: &[Step]) -> Result<(), String> {
     use Step::*;
+    use UndoOutcome::Applied;
     for (n, step) in steps.iter().enumerate() {
         let mine = &mut devices[0];
         match step {
@@ -581,6 +602,44 @@ async fn play(devices: &mut [Device; 2], steps: &[Step]) -> Result<(), String> {
             }
             Sync => sync(devices),
             Shows => mine.show_stored(),
+            ShowsPart(body) => mine.show_part(body),
+            TypesAmidUndo(part, typed) | TypesAmidRedo(part, typed) => {
+                let engine = mine.engine.clone();
+                let mut replay = match step {
+                    TypesAmidUndo(..) => engine.undo(),
+                    _ => engine.redo(),
+                };
+                // Each write of the replay reads the documents, and a waiting
+                // writer lets it do so one time only.
+                let documents = mine.documents.clone();
+                let mut hold = documents.clone().write_owned().await;
+                let mut step_on = futures::poll!(replay.as_mut());
+                while source(&stored(&mine.doc)) != *part {
+                    if let Poll::Ready(outcome) = step_on {
+                        return Err(format!("step {n} {step:?}: {outcome:?}, never {part:?}"));
+                    }
+                    let mut next = Box::pin(documents.clone().write_owned());
+                    assert!(futures::poll!(next.as_mut()).is_pending());
+                    drop(hold);
+                    step_on = futures::poll!(replay.as_mut());
+                    hold = next.await;
+                }
+                assert!(step_on.is_pending(), "the replay has more to write");
+                drop(hold);
+                mine.show_part(part);
+                let mut key = Box::pin(mine.types(typed));
+                // The key goes as far as it can before the replay goes on.
+                let outcome = match futures::poll!(key.as_mut()) {
+                    Poll::Ready(()) => replay.await,
+                    Poll::Pending => futures::join!(replay, key.as_mut()).0,
+                };
+                drop(key);
+                mine.show_stored();
+                match outcome {
+                    Ok(Applied) => {}
+                    other => return Err(format!("step {n} {step:?}: {other:?}")),
+                }
+            }
             Undo(expected) | Redo(expected) => {
                 let outcome = match step {
                     Undo(_) => mine.engine.undo().await,
@@ -639,6 +698,53 @@ fn scenes() -> Vec<Scene> {
                 Stored("say Zhelp now"),
                 Redo(Applied),
                 Stored("say Zhelpa now"),
+            ],
+        ),
+        (
+            "a key while half of the redone word is drawn",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpone now"),
+                Undo(Applied),
+                Stored("say help now"),
+                Redo(Applied),
+                Stored("say helpone now"),
+                ShowsPart("say helpo now"),
+                Types("say helpox now"),
+                Stored("say helpoxne now"),
+            ],
+        ),
+        (
+            "a key while half of the redone word is stored",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpo now"),
+                Types("say helpon now"),
+                Types("say helpone now"),
+                Undo(Applied),
+                Stored("say help now"),
+                TypesAmidRedo("say helpo now", "say helpox now"),
+                Stored("say helpoxne now"),
+                Undo(Applied),
+                Stored("say helpone now"),
+                Undo(Applied),
+                Stored("say help now"),
+            ],
+        ),
+        (
+            "a key while half of the undone word is stored",
+            ALL,
+            HELP,
+            vec![
+                Types("say helpo now"),
+                Types("say helpon now"),
+                Types("say helpone now"),
+                TypesAmidUndo("say helpo now", "say helpox now"),
+                Stored("say helpx now"),
+                Undo(Applied),
+                Stored("say help now"),
             ],
         ),
         (
