@@ -3712,7 +3712,49 @@ impl ReferenceState {
         let entry = self.history_entry();
         self.action.undo_stack.push(entry);
         self.action.redo_stack.clear();
+        self.action.open_run = None;
         self.undo_pushed_this_transition = true;
+    }
+
+    /// The undo step of an editor write that puts `text` into `id`, recorded
+    /// before the write. `keyword_changes`: the same write changes the task
+    /// state, which makes it a step of its own.
+    ///
+    /// Only for the editor that sends each keystroke as an operation: the text
+    /// cell leaves the grouping to the document, which goes by the clock.
+    pub(crate) fn record_typed_step(&mut self, id: &EntityUri, text: &str, keyword_changes: bool) {
+        if self.harness.wiring.editor_leg != holon_pbt_core::EditorLeg::Dispatch {
+            return;
+        }
+        let Some(block) = self.domain.block_state.blocks.get(id) else {
+            return;
+        };
+        let stored =
+            |t: &str| super::types::normalize_content_for_org_roundtrip(t, block.content_type).0;
+        let before = match self.action.held_texts.get(id) {
+            Some(held) if stored(held) == block.content => held.clone(),
+            _ => block.content.clone(),
+        };
+        let after = if self.enable_loro() {
+            text.to_string()
+        } else {
+            stored(text)
+        };
+        if after == before && !keyword_changes {
+            return;
+        }
+        let open = match &self.action.open_run {
+            Some((block, run)) if block == id => Some(*run),
+            _ => None,
+        };
+        let (joins, run) = super::action_actor_state::typed_step(open, &before, text);
+        if keyword_changes || !joins {
+            self.push_undo_snapshot();
+        }
+        self.action.open_run = run
+            .filter(|_| !keyword_changes)
+            .map(|run| (id.clone(), run));
+        self.action.held_texts.insert(id.clone(), after);
     }
 
     /// Close the transition `kind` the reference just applied. The only
@@ -3730,6 +3772,7 @@ impl ReferenceState {
         super::action_actor_state::HistoryEntry {
             blocks: self.domain.block_state.clone(),
             typed: self.typed_entities.rows_snapshot(),
+            held_texts: self.action.held_texts.clone(),
         }
     }
 
@@ -3738,6 +3781,8 @@ impl ReferenceState {
         restored.next_id = restored.next_id.max(self.domain.block_state.next_id);
         self.domain.block_state = restored;
         self.typed_entities.restore_rows(entry.typed);
+        self.action.held_texts = entry.held_texts;
+        self.action.open_run = None;
     }
 
     /// `id`'s text and task state as they are now, in every undo and redo
