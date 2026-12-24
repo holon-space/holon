@@ -993,17 +993,6 @@ pub trait RefLifecycle {
         0
     }
 
-    /// Whether codepoint-level peer text edits are enabled (`PBT_MUTABLE_TEXT`
-    /// process env gate). Read by `PeerCharEdit`'s precondition. This is a
-    /// process-global gate, not per-ref state; the default reads the env var so
-    /// every reference agrees without pinning a concrete state type.
-    fn mutable_text_enabled(&self) -> bool {
-        std::env::var("PBT_MUTABLE_TEXT")
-            .ok()
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
-    }
-
     /// Whether the undo stack is non-empty (`UndoLastMutation` precondition).
     /// Defaults to `false`: a slice with no undo stack never generates undo.
     fn has_undo_history(&self) -> bool {

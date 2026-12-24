@@ -59,6 +59,7 @@ const PREDICTORS: &[(&str, Delta)] = &[
     ("WheelScroll", Delta::Constant(0)),
     ("AddPeer", Delta::Constant(0)),
     ("PeerEdit", Delta::Constant(0)),
+    ("PeerCharEdit", Delta::Constant(0)),
 ];
 
 /// Measured with one-, two- and four-column types.

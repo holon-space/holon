@@ -64,6 +64,7 @@
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"NavigateForward":{"region":"main"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"ToggleState":{"block_id":"block:archive-50","new_state":"DOING"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"PeerEdit":{"peer_idx":0,"op":{"Update":{"stable_id":"kd-1-b","content":"jqwn"}}}}}
+{"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"PeerCharEdit":{"peer_idx":0,"block_id":"kd-1-b","op":{"Delete":{"pos_codepoint":1,"len_codepoint":2}}}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"PinBlock":{"region":"right_sidebar","block_id":"block:archive-105"}}}
 {"engages":["inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"UnpinBlock":{"history_id":7}}}
 {"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"AuthorRenderOnlyBlock":{"filename":"render_panel_1731.org","block_id":"render-panel-1731","dsl":"column(text(\"render panel 1731\"))"}}}

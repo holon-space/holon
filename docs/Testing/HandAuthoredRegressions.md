@@ -111,21 +111,20 @@ separate capture gaps ("generated `initial_state`" and "random wiring draw")
 into one field.
 
 `wide_e2e_ref_for` is **not** a pure function of that manifest, so the manifest
-alone is not the whole starting state. Two process-env reads change what it
+alone is not the whole starting state. One process-env read changes what it
 builds from byte-identical input:
 
 | env flag | effect on the starting `ReferenceState` |
 |---|---|
 | `HOLON_FOLDER_COMPANION_SEED` | `wide_e2e.rs::folder_companion_enabled` → `seed_folder_companion` **inserts blocks** into the ref |
-| `PBT_MUTABLE_TEXT` | `reference_state.rs::mutable_text_enabled` → different editor semantics |
 
-Both are listed in `holon_pbt_core::fixture::CAPTURE_ENV_FLAGS`, and
-`Fixture::environment` is the field that records them. The driver compares the
+It is listed in `holon_pbt_core::fixture::CAPTURE_ENV_FLAGS`, and
+`Fixture::environment` is the field that records it. The driver compares the
 recorded `environment` against the live env (and against the effective replay
 wiring) via `CaptureEnvironment::mismatch_report`, and **panics** on any
 difference — so a case captured under one flag set can never silently replay as
 something else. Leave `environment` off when you author under the default flags
-(the common case: both unset, so the recording and the live env agree).
+(the common case: unset, so the recording and the live env agree).
 
 ```json
 "initial_state": {"wiring": {"storage_adapters": ["Turso"], "sync_adapters": [], "actors": []}}
