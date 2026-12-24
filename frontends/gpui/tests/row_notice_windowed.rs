@@ -30,6 +30,7 @@ use holon_pbt_core::capabilities::SutFocusWrite;
 
 use crate::pbt_harness::capture::FrameSink;
 use crate::pbt_harness::settle::settle_window_until;
+use crate::pbt_harness::settle::wait_until;
 use crate::pbt_harness::windowed_wide::SETTLE_DEADLINE;
 use crate::pbt_harness::windowed_wide::real_text_system;
 
@@ -99,6 +100,23 @@ fn a_notice_comes_and_goes_on_an_open_page() {
             .unwrap_or_else(|e| panic!("{what}: {e}"));
         sink.capture_action(what);
     };
+    // No settle here: its poke draws a frame, which would hide a notice that
+    // does not ask for one.
+    let painted = |what: &str, holds: &dyn Fn(&BoundsRegistry) -> bool| {
+        let mut pump = || {
+            app.run_until_parked();
+            bounds.flush();
+        };
+        let shown = wait_until(
+            &app,
+            engine.ui_watermark(),
+            &mut pump,
+            &mut || holds(&bounds),
+            SETTLE_DEADLINE,
+        );
+        assert!(shown, "{what}: the window did not paint the change");
+        sink.capture_action(what);
+    };
     let below = || text(&bounds, "the row below").unwrap().y;
 
     let condition = Condition {
@@ -110,14 +128,16 @@ fn a_notice_comes_and_goes_on_an_open_page() {
     let words = condition.reason.profile().label();
     settle("before", &|b| text(b, "the row below").is_some());
     let without = (text(&bounds, words).is_some(), below());
+    let pitch = without.1 - text(&bounds, "the waiting row").unwrap().y;
 
     bus.emit(condition.clone());
-    settle("with the notice", &|b| text(b, words).is_some());
+    painted("with the notice", &|b| text(b, words).is_some());
     let notice = text(&bounds, words).unwrap();
+    let title = text(&bounds, "the waiting row").unwrap();
     let with = below();
 
     bus.clear(&condition.condition_key());
-    settle("after", &|b| text(b, words).is_none());
+    painted("after", &|b| text(b, words).is_none());
     let after = below();
 
     // Teardown before the assertions, so a red does not also trip the gpui leak
@@ -132,12 +152,9 @@ fn a_notice_comes_and_goes_on_an_open_page() {
     assert_eq!(notice.entity_id.as_deref(), Some(WAITER));
     assert!(notice.has_visible_area(), "{notice:?}");
     assert!(
-        with >= without.1 + notice.height && notice.y + notice.height <= with,
-        "the notice has its own line: next row at {} before and {with} with it, {notice:?}",
-        without.1
+        title.y + title.height <= notice.y && notice.y + notice.height <= with,
+        "the notice has its own line between {title:?} and the next row at {with}: {notice:?}"
     );
-    assert_eq!(
-        after, without.1,
-        "a row without a notice has no gap for one"
-    );
+    assert_eq!(pitch, 42.0, "an empty notice takes no space");
+    assert_eq!(after, without.1, "the row is as high as before the notice");
 }
