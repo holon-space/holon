@@ -1587,46 +1587,13 @@ cargo-free-checks *skip:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p target/gate-logs
-    failed=""
+    source scripts/side-by-side.sh
+    skip="{{skip}}"
     steps=$(grep -E '^ *check ' "$0")
-    if bad=$(grep -vE '^ *check (tree|scoped|script) [a-z0-9_-]+ target/' <<<"$steps"); then
-        echo "cargo-free-checks: a step needs a kind, tree, scoped or script: $bad"
-        exit 1
-    fi
     for step in {{skip}}; do
         grep -qE "^ *check (scoped|script) $step target/" <<<"$steps" \
             || { echo "cargo-free-checks: $step is no step that a caller may skip"; exit 1; }
     done
-    # check <kind> <name> <log> <command...>: the exit is the command's, or tee's when only tee failed.
-    # tree: reads the tree, or tests the list of changed paths; always runs. scoped: reads files of the tree that
-    # scripts/lane-check-map.py lists. script: tests a script with made input; its files stand in that map too.
-    check() {
-        case ${1:-} in
-        tree | scoped | script) ;;
-        *) echo "cargo-free-checks: a step needs a kind, tree, scoped or script: check $*"; exit 1 ;;
-        esac
-        local name=$2 log=$3 st rc
-        shift 3
-        case " {{skip}} " in *" $name "*)
-            # An empty diff gives the skip line. The log gets it too, so no earlier PASS stays there.
-            ./scripts/lane-check-map.py "$name" </dev/null | tee "$log" | grep "^$name skipped: " \
-                || { echo "cargo-free-checks: lane-check-map.py printed no skip line for $name"; exit 1; }
-            return
-            ;;
-        esac
-        set +e
-        "$@" 2>&1 | tee "$log"
-        st=("${PIPESTATUS[@]}")
-        set -e
-        rc=${st[0]}
-        [ "$rc" -ne 0 ] || rc=${st[1]}
-        if [ "$rc" -eq 0 ]; then
-            echo "PASS $name"
-        else
-            echo "FAIL $name (exit $rc)"
-            failed+=" $name"
-        fi
-    }
     with_self_check() { "$@" && "$1" --self-check; }
     known_reds_property_checks() {
         ./scripts/known-reds-property-checks.py && ./scripts/test-known-reds-property-checks.py
@@ -1634,6 +1601,7 @@ cargo-free-checks *skip:
     nextest_no_tests() {
         ./scripts/check-nextest-no-tests.py && ./scripts/test-no-tests-check-reach.py
     }
+    fmt_check() { cargo fmt --all -- --check && echo "fmt-check: PASS"; }
     # Runs the TLA+ configs that the diff reaches (run.py `select`), else logs the skip.
     # MODEL_CHECK_CHANGED names a file of changed paths; without it they are the diff from the fork point of
     # MODEL_CHECK_BASE (default main).
@@ -1642,26 +1610,28 @@ cargo-free-checks *skip:
         [ -n "${MODEL_CHECK_CHANGED:-}" ] || python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}" >"$changed" || return
         python3 docs/Testing/ModelChecking/run.py --out target/model-checking/logs --if-touched "$changed"
     }
-    check tree model-checking target/gate-logs/gate-arch-model-checking.log model_checking
+    # Both judge what happens within a time.
+    row model-checking known-red-gate-load
+    check tree model-checking target/gate-logs/gate-arch-model-checking.log 'numbers: *|SKIP: no modelled file touched*' model_checking
     # The trigger's own tests run on every gate, also when model-checking skips.
-    check scoped model-checking-trigger target/gate-logs/gate-arch-model-checking-trigger.log python3 docs/Testing/ModelChecking/test_run_exit_codes.py
-    check script model-checking-cache target/gate-logs/gate-arch-model-checking-cache.log python3 docs/Testing/ModelChecking/test_tlc_cache.py
-    check scoped model-checking-keystroke-rows target/gate-logs/gate-arch-model-checking-keystroke-rows.log python3 docs/Testing/ModelChecking/test_keystroke_rows.py
-    check script admission-sites-count target/gate-logs/gate-arch-admission-sites-count.log ./scripts/test-admission-sites-count.sh
-    check script check-target-leftovers target/gate-logs/gate-arch-check-target-leftovers.log ./scripts/test-check-target-leftovers.sh
-    check tree admission-sites target/gate-logs/gate-arch-admission-sites.log ./scripts/check-admission-sites.sh
-    check tree regression-descriptions target/gate-logs/gate-arch-regression-descriptions.log ./scripts/check-regression-descriptions.sh
+    check scoped model-checking-trigger target/gate-logs/gate-arch-model-checking-trigger.log 'PASS' python3 docs/Testing/ModelChecking/test_run_exit_codes.py
+    check script model-checking-cache target/gate-logs/gate-arch-model-checking-cache.log 'PASS' python3 docs/Testing/ModelChecking/test_tlc_cache.py
+    check scoped model-checking-keystroke-rows target/gate-logs/gate-arch-model-checking-keystroke-rows.log 'PASS' python3 docs/Testing/ModelChecking/test_keystroke_rows.py
+    check script admission-sites-count target/gate-logs/gate-arch-admission-sites-count.log 'test-admission-sites-count: OK*' ./scripts/test-admission-sites-count.sh
+    check script check-target-leftovers target/gate-logs/gate-arch-check-target-leftovers.log 'test-check-target-leftovers: PASS' ./scripts/test-check-target-leftovers.sh
+    check tree admission-sites target/gate-logs/gate-arch-admission-sites.log 'check-admission-sites: OK*' ./scripts/check-admission-sites.sh
+    check tree regression-descriptions target/gate-logs/gate-arch-regression-descriptions.log 'regression descriptions and comments: no ticket numbers' ./scripts/check-regression-descriptions.sh
     # The duration-assertion ratchet, the generated nextest split, the timing
     # gate's verdict pin and the long tests' timeout margins. All read the tree
     # only, so they belong here rather than past the build.
-    check tree timing-assertions target/gate-logs/gate-arch-timing-assertions.log ./scripts/check-timing-assertions.sh
-    check script timing-gate-verdict target/gate-logs/gate-arch-timing-gate-verdict.log ./scripts/check-timing-gate-verdict.sh
-    check tree timeout-margins target/gate-logs/gate-arch-timeout-margins.log with_self_check ./scripts/check-timeout-margins.py
-    check script windowed-gate-proof target/gate-logs/gate-arch-windowed-gate-proof.log ./scripts/python311 scripts/test-windowed-gate-proof.py
-    check tree known-red-evidence target/gate-logs/gate-arch-known-red-evidence.log with_self_check ./scripts/check-known-red-evidence.py
-    check scoped known-reds-fixture target/gate-logs/gate-arch-known-reds-fixture.log ./scripts/keystone-known-reds-fixture.sh
-    check script known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log known_reds_property_checks
-    check tree adr-net-names target/gate-logs/gate-arch-adr-net-names.log with_self_check ./scripts/check-adr-net-names.py
+    check tree timing-assertions target/gate-logs/gate-arch-timing-assertions.log 'timing-split: assertions PASS*' ./scripts/check-timing-assertions.sh
+    check script timing-gate-verdict target/gate-logs/gate-arch-timing-gate-verdict.log 'check-timing-gate-verdict: PASS' ./scripts/check-timing-gate-verdict.sh
+    check tree timeout-margins target/gate-logs/gate-arch-timeout-margins.log '[timeout-margins] self-check passed' with_self_check ./scripts/check-timeout-margins.py
+    check script windowed-gate-proof target/gate-logs/gate-arch-windowed-gate-proof.log '[windowed-gate proof] * planted faults caught: PASS' ./scripts/python311 scripts/test-windowed-gate-proof.py
+    check tree known-red-evidence target/gate-logs/gate-arch-known-red-evidence.log '[known-red-evidence] self-check PASS' with_self_check ./scripts/check-known-red-evidence.py
+    check scoped known-reds-fixture target/gate-logs/gate-arch-known-reds-fixture.log '[fixture] PASS*' ./scripts/keystone-known-reds-fixture.sh
+    check script known-reds-property-checks target/gate-logs/gate-arch-known-reds-property-checks.log '[known-reds-property-checks] PASS*' known_reds_property_checks
+    check tree adr-net-names target/gate-logs/gate-arch-adr-net-names.log '[adr-net-names] self-check PASS' with_self_check ./scripts/check-adr-net-names.py
     # A changed doc must not state the share rule that ADR 0037 replaced; tr joins a phrase that wraps.
     share_sink_docs() {
         local f changed hit=0
@@ -1671,39 +1641,36 @@ cargo-free-checks *skip:
             [ -f "$f" ] || continue
             if tr -s '[:space:]' ' ' <"$f" | grep -q -i 'one-way projection sink'; then echo "$f: one-way projection sink"; hit=1; fi
         done <<<"$changed"
-        return $hit
+        [ "$hit" -eq 0 ] && echo "share-sink-docs: PASS"
     }
-    check tree share-sink-docs target/gate-logs/gate-arch-share-sink-docs.log share_sink_docs
-    check tree red-logs target/gate-logs/gate-arch-red-logs.log with_self_check ./scripts/check-red-logs.py
-    check script compile-shape target/gate-logs/gate-arch-compile-shape.log ./scripts/test-check-compile-shape.py
-    check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log nextest_no_tests
-    check script nextest-no-tests-cases target/gate-logs/gate-arch-nextest-no-tests-cases.log ./scripts/test-check-nextest-no-tests.py
-    check tree org-sync-series target/gate-logs/gate-arch-org-sync-series.log ./scripts/org-sync-series.py --self-check
-    check script count-hash-folders target/gate-logs/gate-arch-count-hash-folders.log ./scripts/test-count-hash-folders.py
-    check script integrate-track-walls target/gate-logs/gate-arch-integrate-track-walls.log ./scripts/test-integrate-track-walls.py
-    check script known-red-evidence-row-key target/gate-logs/gate-arch-known-red-evidence-row-key.log ./scripts/test-known-red-evidence-row-key.py
-    check script known-red-gate-load target/gate-logs/gate-arch-known-red-gate-load.log ./scripts/test-known-red-gate-load.py
-    check tree known-red-sites target/gate-logs/gate-arch-known-red-sites.log ./scripts/flow-checks/test-known-red-sites.py
-    check script python311 target/gate-logs/gate-arch-python311.log ./scripts/python311 scripts/test-python311.py
-    check script archlint-baseline target/gate-logs/gate-arch-archlint-baseline.log ./scripts/python311 scripts/test-archlint-baseline.py
-    check script archlint-test-modules target/gate-logs/gate-arch-archlint-test-modules.log ./scripts/python311 scripts/test-archlint-test-modules.py
-    check script twin-own-red-names target/gate-logs/gate-arch-twin-own-red-names.log ./scripts/python311 scripts/test-twin-own-red.py
-    check script planted-fault-verdict target/gate-logs/gate-arch-planted-fault-verdict.log ./scripts/python311 scripts/test-planted-fault.py
-    check tree featuremap target/gate-logs/landing-featuremap.log /usr/bin/python3 scripts/featuremap.py check
-    check script bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
-    check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log uv run --no-project --with hypothesis python scripts/test_wait_profile.py
-    check script just-calls-once target/gate-logs/gate-arch-just-calls-once.log ./scripts/test-just-calls-once.py
-    check script lane-check-map target/gate-logs/gate-arch-lane-check-map.log ./scripts/python311 scripts/test-lane-check-map.py
+    check tree share-sink-docs target/gate-logs/gate-arch-share-sink-docs.log 'share-sink-docs: PASS' share_sink_docs
+    check tree red-logs target/gate-logs/gate-arch-red-logs.log '[red-logs] self-check PASS' with_self_check ./scripts/check-red-logs.py
+    check script compile-shape target/gate-logs/gate-arch-compile-shape.log 'ok' ./scripts/test-check-compile-shape.py
+    check tree nextest-no-tests target/gate-logs/gate-arch-nextest-no-tests.log 'ok' nextest_no_tests
+    check script nextest-no-tests-cases target/gate-logs/gate-arch-nextest-no-tests-cases.log 'ok: *' ./scripts/test-check-nextest-no-tests.py
+    check tree org-sync-series target/gate-logs/gate-arch-org-sync-series.log 'org-sync-series: self-check ok' ./scripts/org-sync-series.py --self-check
+    check script count-hash-folders target/gate-logs/gate-arch-count-hash-folders.log 'test-count-hash-folders: * ok' ./scripts/test-count-hash-folders.py
+    check script integrate-track-walls target/gate-logs/gate-arch-integrate-track-walls.log 'ok: *' ./scripts/test-integrate-track-walls.py
+    check script known-red-evidence-row-key target/gate-logs/gate-arch-known-red-evidence-row-key.log 'test-known-red-evidence-row-key: 0 failure(s)' ./scripts/test-known-red-evidence-row-key.py
+    check script known-red-gate-load target/gate-logs/gate-arch-known-red-gate-load.log 'known-red-gate-load self-check: OK *' ./scripts/test-known-red-gate-load.py
+    check tree known-red-sites target/gate-logs/gate-arch-known-red-sites.log 'every pinned site holds a panic site' ./scripts/flow-checks/test-known-red-sites.py
+    check script python311 target/gate-logs/gate-arch-python311.log 'test-python311: 0 failure(s)' ./scripts/python311 scripts/test-python311.py
+    check script archlint-baseline target/gate-logs/gate-arch-archlint-baseline.log '[archlint baseline] * drawn runs PASS *' ./scripts/python311 scripts/test-archlint-baseline.py
+    check script archlint-test-modules target/gate-logs/gate-arch-archlint-test-modules.log 'test-archlint-test-modules: 0 failure(s)' ./scripts/python311 scripts/test-archlint-test-modules.py
+    check script twin-own-red-names target/gate-logs/gate-arch-twin-own-red-names.log 'PASS *' ./scripts/python311 scripts/test-twin-own-red.py
+    check script planted-fault-verdict target/gate-logs/gate-arch-planted-fault-verdict.log 'PASS *' ./scripts/python311 scripts/test-planted-fault.py
+    check tree featuremap target/gate-logs/landing-featuremap.log 'docs/Architecture/FeatureMap.md is up to date' /usr/bin/python3 scripts/featuremap.py check
+    check script bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log 'OK' uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
+    check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log 'OK' uv run --no-project --with hypothesis python scripts/test_wait_profile.py
+    check script just-calls-once target/gate-logs/gate-arch-just-calls-once.log 'ok: *' ./scripts/test-just-calls-once.py
+    check script lane-check-map target/gate-logs/gate-arch-lane-check-map.log 'test-lane-check-map: 0 failure(s) *' ./scripts/python311 scripts/test-lane-check-map.py
     # Tests the program that lists the changed paths, so that list must not decide whether it runs.
-    check tree select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log ./scripts/test-select-tests-fork-point.py
+    check tree select-tests-fork-point target/gate-logs/gate-arch-select-tests-fork-point.log 'seed *; PASS' ./scripts/test-select-tests-fork-point.py
     # Keeps the deny.toml ignore of RUSTSEC-2026-0514 true.
-    check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log \
+    check tree hickory-dnssec-off target/gate-logs/gate-arch-hickory-dnssec-off.log '[hickory-dnssec] self-check: * lock files, 0 wrong' \
         with_self_check ./scripts/check-hickory-dnssec-off.py . {{DENY_OWN_LOCKS}}
-    check tree fmt-check target/gate-logs/gate-fmt-check.log cargo fmt --all -- --check
-    if [ -n "$failed" ]; then
-        echo "cargo-free-checks: red scripts:$failed"
-        exit 1
-    fi
+    check tree fmt-check target/gate-logs/gate-fmt-check.log 'fmt-check: PASS' fmt_check
+    run_checks "red scripts"
 
 # The fast checks a lane runs before verify. The cargo-free checks of the kind tree, machete and arch-validate run
 # always; deny, archlint and the other cargo-free checks run only when the diff from the fork point of `base` reaches
@@ -1780,56 +1747,29 @@ gate-arch:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p target/gate-logs
-    failed=""
-    if bad=$(grep -E '^ *check ' "$0" | grep -vE '^ *check (tree|scoped|script) [a-z0-9_-]+ target/'); then
-        echo "gate-arch: a step needs a kind, tree, scoped or script: $bad"
-        exit 1
-    fi
-    # check <kind> <name> <log> <command...>: the kinds are those of cargo-free-checks. Runs every check to the end
-    # and names each one's verdict, so a red log cites every red check. The exit is the command's, or tee's when only
-    # tee failed.
-    check() {
-        case ${1:-} in
-        tree | scoped | script) ;;
-        *) echo "gate-arch: a step needs a kind, tree, scoped or script: check $*"; exit 1 ;;
-        esac
-        local name=$2 log=$3 st rc
-        shift 3
-        set +e
-        "$@" 2>&1 | tee "$log"
-        st=("${PIPESTATUS[@]}")
-        set -e
-        rc=${st[0]}
-        [ "$rc" -ne 0 ] || rc=${st[1]}
-        if [ "$rc" -eq 0 ]; then
-            echo "PASS $name"
-        else
-            echo "FAIL $name (exit $rc)"
-            failed+=" $name"
-        fi
-    }
-    check script gate-arch-verdicts target/gate-logs/gate-arch-verdicts.log ./scripts/test-gate-arch-verdicts.py
+    source scripts/side-by-side.sh
+    # The tests build in the same target folder; the others set time limits on what they start.
+    row planted-faults-off architecture_rules
+    row gate-integrate-tmpdir lane-nextest
+    check script gate-arch-verdicts target/gate-logs/gate-arch-verdicts.log 'test-gate-arch-verdicts: 0 failure(s)' ./scripts/test-gate-arch-verdicts.py
     # Calls `cargo nextest --help`, so it cannot sit among the cargo-free checks.
-    check script run-step-header target/gate-logs/gate-arch-run-step-header.log ./scripts/flow-checks/test-run-step-header.py
+    check script run-step-header target/gate-logs/gate-arch-run-step-header.log 'ok' ./scripts/flow-checks/test-run-step-header.py
     # Reads `cargo metadata`, so it cannot sit among the cargo-free checks.
-    check tree select-tests-registry-data target/gate-logs/gate-arch-select-tests-registry-data.log ./scripts/test-select-tests-registry-data.py
-    check tree select-tests-dev-edges target/gate-logs/gate-arch-select-tests-dev-edges.log ./scripts/test-select-tests-dev-edges.py
-    check tree light-paths-gate target/gate-logs/gate-arch-light-paths-gate.log ./scripts/test-light-paths-gate.py
-    check tree release-shape-shipped-shapes target/gate-logs/gate-arch-release-shape-shipped-shapes.log ./scripts/test-release-shape-shipped-shapes.py
-    check tree planted-faults-off target/gate-logs/gate-arch-planted-faults-off.log cargo test -p planted-faults --no-default-features
+    check tree select-tests-registry-data target/gate-logs/gate-arch-select-tests-registry-data.log 'test-select-tests-registry-data: 0 failure(s)' ./scripts/test-select-tests-registry-data.py
+    check tree select-tests-dev-edges target/gate-logs/gate-arch-select-tests-dev-edges.log 'test-select-tests-dev-edges: 0 failure(s)' ./scripts/test-select-tests-dev-edges.py
+    check tree light-paths-gate target/gate-logs/gate-arch-light-paths-gate.log 'test-light-paths-gate: 0 failure(s)' ./scripts/test-light-paths-gate.py
+    check tree release-shape-shipped-shapes target/gate-logs/gate-arch-release-shape-shipped-shapes.log 'PASS * shipped shapes' ./scripts/test-release-shape-shipped-shapes.py
+    check tree planted-faults-off target/gate-logs/gate-arch-planted-faults-off.log 'test result: ok.*' cargo test -p planted-faults --no-default-features
     # Each case is a whole integrate run under the real build slot script: too slow for the cargo-free checks.
-    check script gate-integrate-tmpdir target/gate-logs/gate-arch-gate-integrate-tmpdir.log ./scripts/test-gate-integrate-tmpdir.py
-    check script gate-integrate-reuse target/gate-logs/gate-arch-gate-integrate-reuse.log ./scripts/test-gate-integrate-reuse.py
+    check script gate-integrate-tmpdir target/gate-logs/gate-arch-gate-integrate-tmpdir.log 'ok: *' ./scripts/test-gate-integrate-tmpdir.py
+    check script gate-integrate-reuse target/gate-logs/gate-arch-gate-integrate-reuse.log 'test-gate-integrate-reuse: ok' ./scripts/test-gate-integrate-reuse.py
     # Asks jj for the tree id, so it cannot run in the cargo-free checks' copied tree.
-    check script windowed-gate-logs target/gate-logs/gate-arch-windowed-gate-logs.log ./scripts/flow-checks/test-windowed-gate-logs.py
-    check script windowed-gate-unit-logs target/gate-logs/gate-arch-windowed-gate-unit-logs.log ./scripts/test-windowed-gate-unit-logs.py
+    check script windowed-gate-logs target/gate-logs/gate-arch-windowed-gate-logs.log '[windowed-gate logs] a missing or malformed --tree exits 2 *: PASS' ./scripts/flow-checks/test-windowed-gate-logs.py
+    check script windowed-gate-unit-logs target/gate-logs/gate-arch-windowed-gate-unit-logs.log '[windowed-gate unit-log] * drawn runs PASS *' ./scripts/test-windowed-gate-unit-logs.py
     # Builds a fixture crate with cargo.
-    check script lane-nextest target/gate-logs/gate-arch-lane-nextest.log python3 scripts/test-lane-nextest.py
-    check tree architecture_rules target/gate-logs/gate-arch.log cargo nextest run {{CANON}} --test architecture_rules --no-tests=fail
-    if [ -n "$failed" ]; then
-        echo "gate-arch: red checks:$failed"
-        exit 1
-    fi
+    check script lane-nextest target/gate-logs/gate-arch-lane-nextest.log 'ok' python3 scripts/test-lane-nextest.py
+    check tree architecture_rules target/gate-logs/gate-arch.log 'Summary [*' cargo nextest run {{CANON}} --test architecture_rules --no-tests=fail
+    run_checks "red checks"
 
 # Tier 1 pre-commit gate: gate-integrity lints, defensive-code ratchet, typecheck.
 # The justfile guard runs FIRST and costs ~10ms: a never-fail recipe invalidates

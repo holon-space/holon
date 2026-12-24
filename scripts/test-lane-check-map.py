@@ -38,6 +38,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -97,16 +98,29 @@ FREE, ARCH = "cargo-free-checks", "gate-arch"
 RECIPES = {name: subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--show", name],
                                 capture_output=True, text=True, check=True).stdout for name in (FREE, ARCH)}
 KINDS = ("tree", "scoped", "script")
-# (indent, kind, step, command) of each step line
-STEP_LINE = re.compile(rf"^( *)check (?:({'|'.join(KINDS)}) )?([\w-]+) target/\S+ (?:\\\n *)?(.*)$", re.M)
-STEPS = {name: {step: (kind, command) for _, kind, step, command in STEP_LINE.findall(text)} for name, text in RECIPES.items()}
+# (indent, kind, step, green last line, command) of each step line
+STEP_LINE = re.compile(rf"^( *)check (?:({'|'.join(KINDS)}) )?([\w-]+) target/\S+ '([^']+)' (?:\\\n *)?(.*)$", re.M)
+STEPS = {name: {step: (kind, command) for _, kind, step, _, command in STEP_LINE.findall(text)} for name, text in RECIPES.items()}
+# step -> a last line that its recipe takes for green
+GREEN = {step: last.split("|")[0].replace("*", "0") for text in RECIPES.values() for _, _, step, last, _ in STEP_LINE.findall(text)}
+
+
+def body(recipe, step):
+    """The step's command, or the body of the function that is its command."""
+    command = STEPS[recipe].get(step, ("", ""))[1]
+    function = re.search(rf"^    {re.escape(command)}\(\) \{{\n(.*?)^    \}}$", RECIPES[recipe], re.M | re.S)
+    return function.group(1) if function else command
+
+
+def green_line(script):
+    """What the stub of `script` prints last: the green line of the step that runs it."""
+    lines = [GREEN[step] for recipe, steps in STEPS.items() for step in steps if re.search(rf"{re.escape(script)}(?![\w-])", body(recipe, step))]
+    return lines[0] if lines else ""
 
 
 def starts(step):
     """What the step starts in the scratch repo: each script with its arguments, a function's body included."""
-    command = STEPS[FREE].get(step, ("", ""))[1]
-    if function := re.search(rf"^    {re.escape(command)}\(\) \{{\n(.*?)^    \}}$", RECIPES[FREE], re.M | re.S):
-        command = function.group(1)
+    command = body(FREE, step)
     return [" ".join(part.split()) for part in re.findall(rf"(?:scripts|{re.escape(SPECS)})/[^&\n]+\.(?:py|sh)\b[^&\n]*",
                                                          command.replace("./scripts/python311 ", ""))]
 
@@ -251,11 +265,12 @@ def cli(check, paths):
 
 
 STUB_BODY = {
-    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen(os.environ['RAN'], 'a').write(start + '\\n')\n"
+    ".py": "#!/usr/bin/env python3\nimport json, os, sys\nstart = ' '.join([{rel!r}, *sys.argv[1:]])\nopen(os.environ['RAN'], 'a').write(start + '\\n')\nprint({last!r})\n"
            "sys.exit(json.loads(os.environ['RED']).get(start, 0))\n",
-    ".sh": "#!/bin/sh\nstart=\"{rel}${{*:+ $*}}\"\necho \"$start\" >>\"$RAN\"\ncase $RED in *'\"'\"$start\"'\": '*) exit 3 ;; esac\n",
+    ".sh": "#!/bin/sh\nstart=\"{rel}${{*:+ $*}}\"\necho \"$start\" >>\"$RAN\"\necho {quoted}\ncase $RED in *'\"'\"$start\"'\": '*) exit 3 ;; esac\n",
 }
-LIVE_SCRIPTS = ("scripts/lane-check-map.py", "scripts/select-tests.py", "scripts/jj_read.py")
+LIVE_SCRIPTS = ("scripts/lane-check-map.py", "scripts/select-tests.py", "scripts/jj_read.py", "scripts/side-by-side.sh",
+                "scripts/side-by-side.py")
 RED_EXIT = 3
 # Files of the base commit that no recipe starts, so a drawn diff may delete or rename them.
 DATA_FILES = [HOME_BY, BOOT_FAULT, CORPUS, REGISTRY, "Cargo.toml", "crates/a/src/lib.rs", "docs/notes.md"]
@@ -276,7 +291,8 @@ class ScratchRepo:
                    if p.suffix in STUB_BODY]
         for path in scripts:
             rel = path.relative_to(REPO).as_posix()
-            text = path.read_text() if rel in LIVE_SCRIPTS else STUB_BODY[path.suffix].format(rel=rel)
+            text = path.read_text() if rel in LIVE_SCRIPTS else STUB_BODY[path.suffix].format(
+                rel=rel, last=green_line(rel), quoted=shlex.quote(green_line(rel)))
             self.write(rel, text, 0o755)
         for rel in DATA_FILES:
             self.write(rel, f"{rel}\n" * 8)

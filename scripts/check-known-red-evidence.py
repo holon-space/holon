@@ -512,6 +512,7 @@ def main(argv):
         if wrong:
             print(f"[known-red-evidence] SELF-CHECK FAILED: {', '.join(wrong)}", file=sys.stderr)
             return 1
+        print("[known-red-evidence] self-check PASS")
         return 0
     failures = []
     for registry in [Path(a) for a in argv] or DEFAULT_REGISTRIES:
