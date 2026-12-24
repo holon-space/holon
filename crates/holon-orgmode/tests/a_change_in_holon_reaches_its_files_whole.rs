@@ -13440,6 +13440,25 @@ fn a_readable_save_after_an_unreadable_one_in_an_old_page_file_comes_to_rest() {
     on_a_fresh_rig(&steps).unwrap();
 }
 
+/// The user saves a file that Holon cannot read, and does each [`Then`] after
+/// it: a refused file stands beside its notice. One case for each member, so
+/// not a PBT.
+#[test]
+fn a_save_that_holon_cannot_read_stands_beside_its_notice() {
+    let mut reds = Reds::default();
+    for then in [Then::Nothing, Then::SavesReadable, Then::Cuts(0)] {
+        reds.case(&format!("{then:?}"), || {
+            on_a_fresh_rig(&[Step::Unreadable {
+                file: 0,
+                then,
+                wait: 100,
+            }])
+            .unwrap();
+        });
+    }
+    reds.judge();
+}
+
 /// Prints one line per case, which `scripts/org-sync-series.py` reads.
 #[test]
 #[ignore = "red in most runs: `just org-sync-series <base>` compares its red cases with the ones of a base"]
