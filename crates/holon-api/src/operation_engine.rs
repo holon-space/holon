@@ -110,6 +110,18 @@ impl OpOutcome {
     }
 }
 
+/// The context of an error that came after a writer had started: the write may
+/// be in the store, whole or in part. An error of a typed write without it
+/// wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayBeWritten;
+
+impl std::fmt::Display for MayBeWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the write may be in the store in part")
+    }
+}
+
 /// One commit of the editor's source channel: the block's whole vault source
 /// line as the user typed it. It has no operation name, so no caller that
 /// dispatches operations by name (MCP, a rule, a remote peer) can produce one.
