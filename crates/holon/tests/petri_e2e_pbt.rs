@@ -55,10 +55,11 @@ type StoredState = (&'static str, Option<&'static str>);
 
 const TODO: StoredState = ("TODO", None);
 const DONE: StoredState = ("DONE", None);
+const CANCELLED: StoredState = ("CANCELLED", None);
 const TASK_STATES: [StoredState; 9] = [
     TODO,
     DONE,
-    ("CANCELLED", None),
+    CANCELLED,
     ("DOING", None),
     ("NOW", None),
     ("STARTED", None),
@@ -379,6 +380,13 @@ impl PetriRefState {
             .collect()
     }
 
+    /// The canaries stay as they are, so they are not in this list.
+    fn open_drawn_ids(&self) -> Vec<String> {
+        let mut ids = self.active_block_ids();
+        ids.retain(|id| !id.starts_with("canary_"));
+        ids
+    }
+
     fn completed_block_ids(&self) -> Vec<String> {
         self.blocks
             .values()
@@ -421,15 +429,23 @@ impl PetriRefState {
             _ if target == NOTE => TARGET_NOTE,
             _ if target == OPEN_QUESTION => TARGET_QUESTION,
             None => TARGET_MISSING,
-            Some(block) if block.is_completed() => TARGET_DONE,
-            Some(_) => TARGET_OPEN,
+            Some(block) if !block.is_completed() => TARGET_OPEN,
+            Some(block) if block.task_state == DONE => TARGET_DONE,
+            Some(_) => TARGET_DONE_BY_ANOTHER_KEYWORD,
         }
+    }
+
+    /// The open tasks whose requirements are as the org text gives them.
+    fn tasks_that_require(&self) -> impl Iterator<Item = &RefBlock> {
+        self.blocks
+            .values()
+            .filter(|b| !b.is_completed())
+            .filter(|b| !b.requires.targets.is_empty() && !b.requires.doubled_by_the_view)
     }
 
     /// What the requirements of the open tasks decide in this vault.
     fn requirement_effects(&self) -> Vec<&'static str> {
-        let open = self.blocks.values().filter(|b| !b.is_completed());
-        open.filter(|b| !b.requires.targets.is_empty())
+        self.tasks_that_require()
             .filter(|b| self.awaited_sibling(b).is_none_or(|id| self.is_done(&id)))
             .map(|b| {
                 if b.requires.targets.iter().all(|id| self.is_done(id)) {
@@ -437,6 +453,20 @@ impl PetriRefState {
                 } else {
                     BLOCKED_BY_REQUIREMENT_ONLY
                 }
+            })
+            .collect()
+    }
+
+    /// How the ranking of the tasks that require `target` differs from the one
+    /// in the vault `before`.
+    fn moves_of_waiting_tasks(&self, before: &Self, target: &str) -> Vec<&'static str> {
+        let ready_in = |vault: &Self, id: &str| vault.ready_blocks().iter().any(|b| b.id == id);
+        self.tasks_that_require()
+            .filter(|b| b.id != target && b.requires.targets.iter().any(|id| id == target))
+            .filter_map(|b| match (ready_in(before, &b.id), ready_in(self, &b.id)) {
+                (false, true) => Some(COMES_IN),
+                (true, false) => Some(GOES_OUT),
+                _ => None,
             })
             .collect()
     }
@@ -604,8 +634,8 @@ impl PetriRefState {
             .boxed()
     }
 
-    /// Up to three targets of each kind, one target written twice, or done
-    /// tasks only.
+    /// Up to three targets of each kind, one target written twice, done tasks
+    /// only, or one open task.
     fn gen_requires(&self) -> BoxedStrategy<Requires> {
         let itself = format!("blk-{}", self.counter);
         let made_next = format!("blk-{}", self.counter + 1);
@@ -625,6 +655,8 @@ impl PetriRefState {
             (1, target.prop_map(|id| vec![id.clone(), id]).boxed()),
         ];
         targets.extend(gen_id_from(&done).map(|id| (2, prop::collection::vec(id, 1..=3).boxed())));
+        let open = gen_id_from(&self.open_drawn_ids());
+        targets.extend(open.map(|id| (2, id.prop_map(|id| vec![id]).boxed())));
         (
             prop::sample::select(REQUIRES_KEYS.to_vec()),
             prop::strategy::Union::new_weighted(targets),
@@ -658,6 +690,48 @@ impl PetriRefState {
                 )
                 .boxed(),
         )
+    }
+
+    /// An open target of an open task becomes done, or a done one open again.
+    fn gen_switch_target(&self) -> Option<BoxedStrategy<PetriTransition>> {
+        let targets: BTreeSet<&String> = self
+            .tasks_that_require()
+            .flat_map(|b| b.requires.targets.iter().filter(move |id| **id != b.id))
+            .filter(|id| self.blocks.contains_key(*id) && !id.starts_with("canary_"))
+            .collect();
+        let switches: Vec<(String, StoredState)> = targets
+            .into_iter()
+            .flat_map(|id| {
+                let states = if self.is_done(id) {
+                    vec![TODO]
+                } else {
+                    vec![DONE, CANCELLED]
+                };
+                states.into_iter().map(move |state| (id.clone(), state))
+            })
+            .collect();
+        (!switches.is_empty()).then(|| {
+            prop::sample::select(switches)
+                .prop_map(|(id, state)| PetriTransition::UpdateBlock {
+                    id,
+                    new_priority: None,
+                    new_deadline: None,
+                    new_state: Some(state),
+                })
+                .boxed()
+        })
+    }
+
+    fn gen_require_each_other(&self) -> Option<BoxedStrategy<PetriTransition>> {
+        let open = self.open_drawn_ids();
+        (open.len() >= 2).then(|| {
+            prop::sample::subsequence(open, 2)
+                .prop_map(|pair| PetriTransition::RequireEachOther {
+                    a: pair[0].clone(),
+                    b: pair[1].clone(),
+                })
+                .boxed()
+        })
     }
 
     fn gen_delete_block(&self) -> Option<BoxedStrategy<PetriTransition>> {
@@ -756,6 +830,11 @@ enum PetriTransition {
         new_deadline: Option<String>,
         new_state: Option<StoredState>,
     },
+    /// Two open tasks get each other as their only requirement.
+    RequireEachOther {
+        a: String,
+        b: String,
+    },
     DeleteBlock {
         id: String,
     },
@@ -788,16 +867,18 @@ impl ReferenceStateMachine for PetriRefState {
     }
 
     fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
-        let mut strategies: Vec<BoxedStrategy<PetriTransition>> = vec![
-            state.gen_create_block(),
-            PetriRefState::gen_set_self_block(),
-            PetriRefState::gen_set_prototype(),
+        let mut strategies: Vec<(u32, BoxedStrategy<PetriTransition>)> = vec![
+            (2, state.gen_create_block()),
+            (1, PetriRefState::gen_set_self_block()),
+            (1, PetriRefState::gen_set_prototype()),
         ];
-        strategies.extend(state.gen_update_block());
-        strategies.extend(state.gen_delete_block());
-        strategies.extend(state.gen_fire_transition());
+        strategies.extend(state.gen_update_block().map(|s| (1, s)));
+        strategies.extend(state.gen_switch_target().map(|s| (2, s)));
+        strategies.extend(state.gen_require_each_other().map(|s| (1, s)));
+        strategies.extend(state.gen_delete_block().map(|s| (1, s)));
+        strategies.extend(state.gen_fire_transition().map(|s| (1, s)));
 
-        prop::strategy::Union::new(strategies).boxed()
+        prop::strategy::Union::new_weighted(strategies).boxed()
     }
 
     fn apply(state: Self::State, transition: &Self::Transition) -> Self::State {
@@ -858,6 +939,15 @@ impl ReferenceStateMachine for PetriRefState {
                     }
                 }
             }
+            PetriTransition::RequireEachOther { a, b } => {
+                for (task, target) in [(a, b), (b, a)] {
+                    let block = state.blocks.get_mut(task).expect("a precondition");
+                    block.requires = Requires {
+                        targets: vec![target.clone()],
+                        ..Requires::default()
+                    };
+                }
+            }
             PetriTransition::DeleteBlock { id } => {
                 state.blocks.remove(id);
             }
@@ -881,6 +971,10 @@ impl ReferenceStateMachine for PetriRefState {
             PetriTransition::CreateBlock { .. } => true,
             PetriTransition::UpdateBlock { id, .. } => {
                 state.blocks.contains_key(id) && !id.starts_with("canary_")
+            }
+            PetriTransition::RequireEachOther { a, b } => {
+                let open = state.open_drawn_ids();
+                open.contains(a) && open.contains(b)
             }
             PetriTransition::DeleteBlock { id } => {
                 state.blocks.contains_key(id) && !id.starts_with("canary_")
@@ -2331,6 +2425,8 @@ fn check_fixed_vault(tasks: &[RefBlock], ranked: &[&str]) {
 }
 
 /// The kinds of input that an operation brings into the vault `before` it.
+/// Requirements that the view doubles have their own kind only: they are not
+/// what the org text says.
 fn drawn_kinds(before: &PetriRefState, operation: &PetriTransition) -> Vec<&'static str> {
     if let PetriTransition::SetPrototype(prototype) = operation {
         let mut kinds = vec![];
@@ -2344,6 +2440,9 @@ fn drawn_kinds(before: &PetriRefState, operation: &PetriTransition) -> Vec<&'sta
             kinds.push(COMPUTED_DELEGATE);
         }
         return kinds;
+    }
+    if let PetriTransition::RequireEachOther { .. } = operation {
+        return vec![CIRCLE];
     }
     let PetriTransition::CreateBlock {
         id,
@@ -2367,13 +2466,15 @@ fn drawn_kinds(before: &PetriRefState, operation: &PetriTransition) -> Vec<&'sta
         }
     }
     let targets = &requires.targets;
-    kinds.extend(targets.iter().map(|target| before.target_kind(id, target)));
-    if !targets.is_empty() {
-        kinds.push(requires.key);
-        if requires.doubled_by_the_view {
-            kinds.push(DOUBLED_BY_THE_VIEW);
-        }
+    if targets.is_empty() {
+        return kinds;
     }
+    if requires.doubled_by_the_view {
+        kinds.push(DOUBLED_BY_THE_VIEW);
+        return kinds;
+    }
+    kinds.push(requires.key);
+    kinds.extend(targets.iter().map(|target| before.target_kind(id, target)));
     match targets.iter().collect::<BTreeSet<_>>().len() {
         different if different < targets.len() => kinds.push(SAME_TARGET),
         2 => kinds.push(TWO_TARGETS),
@@ -2389,12 +2490,16 @@ const TARGET_ITSELF: &str = "requires itself";
 const TARGET_NOTE: &str = "requires a block that is no task";
 const TARGET_QUESTION: &str = "requires an open question";
 const TARGET_MISSING: &str = "requires a missing block";
-const TARGET_DONE: &str = "requires a done task";
+const TARGET_DONE: &str = "requires a DONE task";
+const TARGET_DONE_BY_ANOTHER_KEYWORD: &str = "requires a task with another done keyword";
 const TARGET_OPEN: &str = "requires an open task";
 const SAME_TARGET: &str = "one target twice";
 const TWO_TARGETS: &str = "two different targets";
 const THREE_TARGETS: &str = "three different targets";
 const DOUBLED_BY_THE_VIEW: &str = "targets doubled by the view";
+const CIRCLE: &str = "two open tasks require each other";
+const COMES_IN: &str = "comes in when its target is done";
+const GOES_OUT: &str = "goes out when its target is open again";
 const BLOCKED_BY_REQUIREMENT_ONLY: &str = "blocked by a requirement only";
 const FREED_BY_REQUIREMENTS: &str = "each requirement is done";
 const COMPUTED_DEFAULT: &str = "computed default duration";
@@ -2550,7 +2655,11 @@ fn check_half_of_the_drawn_vaults() {
                 let mut vault = state.clone();
                 for operation in &operations {
                     let mut kinds = drawn_kinds(&vault, operation);
-                    vault = PetriRefState::apply(vault, operation);
+                    let after = PetriRefState::apply(vault.clone(), operation);
+                    if let PetriTransition::UpdateBlock { id, .. } = operation {
+                        kinds.extend(after.moves_of_waiting_tasks(&vault, id));
+                    }
+                    vault = after;
                     kinds.extend(vault.requirement_effects());
                     for kind in kinds {
                         *drawn.borrow_mut().entry(kind).or_default() += 1;
@@ -2569,6 +2678,7 @@ fn check_half_of_the_drawn_vaults() {
         .chain(REQUIRES_KEYS)
         .chain([TARGET_ITSELF, TARGET_NOTE, TARGET_QUESTION])
         .chain([TARGET_MISSING, TARGET_DONE, TARGET_OPEN])
+        .chain([TARGET_DONE_BY_ANOTHER_KEYWORD, CIRCLE, COMES_IN, GOES_OUT])
         .chain([SAME_TARGET, TWO_TARGETS, THREE_TARGETS, DOUBLED_BY_THE_VIEW])
         .chain([BLOCKED_BY_REQUIREMENT_ONLY, FREED_BY_REQUIREMENTS])
         .chain([COMPUTED_DEFAULT, DEFAULT_BY_PRIORITY])
@@ -2694,8 +2804,8 @@ fn stored_durations_are_whole_minutes_in_range() {
     );
 }
 
-/// One example: it checks the wiring from the `requires` column to the ranking,
-/// the drawn vaults check the rule.
+/// One example: it checks the wiring from the store to the ranking, the drawn
+/// vaults check the rule.
 #[cfg(feature = "test-helpers")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
@@ -2706,16 +2816,20 @@ async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
     use holon::di::test_helpers::create_test_engine;
     use holon::storage::BLOCK_WRITE_TABLE;
     use holon_api::EntityName;
+    use holon_api::TaskState;
+    use holon_api::TaskStateWrite;
     use holon_core::OperationProvider;
     use holon_turso::schema_module::SchemaModule;
     use holon_turso::schema_modules::BlockSchemaModule;
 
     let parsed = parse_org_file(
         Path::new("/vault/tasks.org"),
-        "* TODO open\n:PROPERTIES:\n:ID: open\n:END:\n\
+        "#+TODO: TODO | DONE CANCELLED\n\
+         * TODO open\n:PROPERTIES:\n:ID: open\n:END:\n\
+         * CANCELLED dropped\n:PROPERTIES:\n:ID: dropped\n:END:\n\
          * DONE done\n:PROPERTIES:\n:ID: done\n:END:\n\
          * TODO waits\n:PROPERTIES:\n:ID: waits\n:REQUIRES: done open\n:END:\n\
-         * TODO free\n:PROPERTIES:\n:ID: free\n:REQUIRES: done\n:END:\n",
+         * TODO free\n:PROPERTIES:\n:ID: free\n:REQUIRES: done dropped\n:END:\n",
         &EntityUri::no_parent(),
         Path::new("/vault"),
     )
@@ -2741,7 +2855,28 @@ async fn a_requirement_in_an_org_file_blocks_its_task_through_the_store() {
             .unwrap();
     }
 
-    let result = HolonService::new(engine).rank_tasks().await.unwrap();
-    let ranked: BTreeSet<&str> = result.ranked.iter().map(|t| &*t.block_id).collect();
-    assert_eq!(ranked, BTreeSet::from(["block:free", "block:open"]));
+    let service = HolonService::new(engine);
+    let targets_open = BTreeSet::from(["block:free", "block:open"]);
+    let targets_done = BTreeSet::from(["block:free", "block:waits"]);
+    for (change, demanded) in [
+        (None, &targets_open),
+        (Some(TaskState::done("DONE")), &targets_done),
+        (Some(TaskState::active("TODO")), &targets_open),
+    ] {
+        let step = format!("the target gets {change:?}");
+        if let Some(state) = change {
+            let params = holon_api::StorageEntity::from([
+                ("id".into(), HValue::String("block:open".into())),
+                ("field".into(), HValue::String("task_state".into())),
+                ("value".into(), TaskStateWrite::Set(state).to_value()),
+            ]);
+            writer
+                .execute_operation(&EntityName::new("block"), "set_field", params)
+                .await
+                .unwrap();
+        }
+        let result = service.rank_tasks().await.unwrap();
+        let ranked: BTreeSet<&str> = result.ranked.iter().map(|t| &*t.block_id).collect();
+        assert_eq!(&ranked, demanded, "{step}");
+    }
 }

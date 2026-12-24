@@ -42,6 +42,7 @@ rankable at all.
   is no task blocks, as in the now-query.
 - `petri_e2e_pbt` writes the edges as org drawers and reads them with the
   parser. It draws open, done, missing, non-task and self targets, doubles, and
-  both keys `:REQUIRES:` and `:BLOCKED-BY:`.
+  both keys `:REQUIRES:` and `:BLOCKED-BY:`. It makes two tasks require each
+  other, and it turns a target done and open again.
 - `a_requirement_in_an_org_file_blocks_its_task_through_the_store` shows the
   edge from org text through the store to `HolonService::rank_tasks`.
