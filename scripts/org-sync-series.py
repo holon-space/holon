@@ -177,6 +177,10 @@ CLASSES = [
      "no file states a block the store does not hold: block:b below block:other-page", "a store block of b"),
 ]
 IN_NO_STORE = ("moved-line-in-no-store", "line-deleted-by-no-save", "line-the-user-moved-lost")
+IN_NO_STORE_ON_MAIN = (
+    "main has cases of moved-line-in-no-store and line-deleted-by-no-save itself until #2243 has landed, so main against "
+    "main ends red by them too"
+)
 KNOWN_ENDS = (COPY_CLASS, STOPPED_CLASS, AFTER_ITSELF_CLASS, MOVED_OUT_CLASS)
 BY_CHANCE = (
     "a class that both sides have in 2 of 640 cases is missing on the base in about 1 of 8 series, so a class that the "
@@ -497,6 +501,8 @@ def main(argv):
     if beyond:
         print(f"\norg-sync-series: FINDING: {', '.join(beyond)}")
         print(f"The test: one-sided Fisher exact test, p below 0.05; one case is enough for {', '.join(IN_NO_STORE)}")
+        if any(name in IN_NO_STORE for name in beyond):
+            print(f"In no store: {IN_NO_STORE_ON_MAIN}")
         return 1
     print("\norg-sync-series: no more damage than the base beyond chance")
 
