@@ -1635,12 +1635,14 @@ cargo-free-checks *skip:
     check tree adr-net-names target/gate-logs/gate-arch-adr-net-names.log '[adr-net-names] self-check PASS' with_self_check ./scripts/check-adr-net-names.py
     # A changed doc must not state the share rule that ADR 0037 replaced; tr joins a phrase that wraps.
     share_sink_docs() {
-        local f changed hit=0
+        local f changed text hit=0
         changed=$(python3 scripts/select-tests.py --changed-paths "${MODEL_CHECK_BASE:-main}") || return
         while read -r f; do
             case $f in docs/Testing/bugfunnel/entries/*) continue ;; docs/*) ;; *) continue ;; esac
             [ -f "$f" ] || continue
-            if tr -s '[:space:]' ' ' <"$f" | grep -q -i 'one-way projection sink'; then echo "$f: one-way projection sink"; hit=1; fi
+            # In another locale tr and grep stop at a byte that is no character.
+            text=$(LC_ALL=C tr -s '[:space:]' ' ' <"$f") || return
+            if LC_ALL=C grep -q -i 'one-way projection sink' <<<"$text"; then echo "$f: one-way projection sink"; hit=1; fi
         done <<<"$changed"
         [ "$hit" -eq 0 ] && echo "share-sink-docs: PASS"
     }

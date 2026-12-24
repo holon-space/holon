@@ -32,6 +32,7 @@ Run: `scripts/python311 scripts/test-lane-check-map.py` (SEED=<n>, CASES=<n>, de
 - P15 `just lane-checks` runs the test of select-tests.py whatever a broken select-tests.py lists.
 - P16 `just lane-checks` is red, and names the step, when a recipe that it calls exits non-zero, or exits 0 without the
   last line that its step waits for.
+- P17 the step share-sink-docs names exactly the changed documents that hold its phrase, whatever bytes stand around it.
 PBT fit (property-based-testing/reference/when-to-use-pbt.md): the input is a set of paths with a crisp oracle (the
 scope's membership, and archlint's own file list for P1), so it fits. Fixed near misses run first through P2.
 """
@@ -533,6 +534,34 @@ def called_recipe_problems(repo):
     return problems
 
 
+PHRASE = b"one-way projection sink"
+AROUND = [b"", b"a word ", "\u00fc \u2192 ".encode(), b"\xff ", b"line\n" * 60000]
+GAPS = [b" ", b"\n", b" \n\t"]
+
+
+def draw_document(rng):
+    """(the bytes of a document, whether it holds the phrase)"""
+    held = rng.random() < 0.6
+    text = PHRASE if held else rng.choice([b"", b"one-way projection, sink", b"projection sink", b"one-way \xc3\xbc projection sink"])
+    text = rng.choice(GAPS).join((text.upper() if rng.random() < 0.3 else text).split(b" "))
+    return rng.choice(AROUND) + text + b"\n" + rng.choice(AROUND), held
+
+
+def share_sink_problems(repo, rng):
+    """P17: the phrase between each pair of surroundings, then drawn documents."""
+    documents = [(before + PHRASE + b"\n" + after, True) for before in AROUND for after in AROUND]
+    documents += [draw_document(rng) for _ in range(40)]
+    repo.change([])
+    for i, (text, _) in enumerate(documents):
+        (repo.repo / f"docs/share-{i}.md").write_bytes(text)
+    want = {f"docs/share-{i}.md" for i, (_, held) in enumerate(documents) if held}
+    rc, out, _ = repo.run("bash", "-uo", "pipefail", "-c", body(FREE, "share-sink-docs"))
+    got = {line.split(": ")[0] for line in out if line.startswith("docs/")}
+    wrong = sorted(want ^ got)
+    return [f"P17 {len(wrong)} of {len(want)} documents: {[documents[int(re.search(r'[0-9]+', name).group())][0][:40] for name in wrong[:4]]}, "
+            f"exit {rc}, last {out[-1:]}"] if wrong or rc == 0 else []
+
+
 def other_steps():
     return set(STEPS[FREE]) - set(STEP_SCRIPTS)
 
@@ -696,6 +725,7 @@ def main():
         repo = ScratchRepo(Path(scratch))
         failures += gate_problems(repo)
         failures += called_recipe_problems(repo)
+        failures += share_sink_problems(repo, rng)
         for check, output, code in broken_check_cases():
             failures += broken_check_problems(repo, check, output, code)
 
