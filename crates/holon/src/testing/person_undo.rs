@@ -3,10 +3,10 @@
 //! run over one block of a [`BackendEngine`]; each block store runs it with its
 //! own engine and its own read of the block.
 //!
-//! The model is the block's two fields plus the list of the person's steps,
-//! each with the value before and after it. A step whose value was changed by
-//! another writer since is dropped with `StaleDropped`; the block stays as the
-//! other writer left it.
+//! The model is the block's text, state and one property plus the list of the
+//! person's steps, each with the value before and after it. A step whose value
+//! was changed by another writer since is dropped with `StaleDropped`; the
+//! block stays as the other writer left it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -43,13 +43,66 @@ pub enum Step {
     Type(char),
     /// The person replaces the whole text.
     Paste(&'static str),
-    /// An agent's dense edit writes a title, a state, or both.
+    /// The person gives the property a value of any kind, or removes it.
+    Note(Value),
+    /// An agent's edit writes a title, a state, the property, or several of
+    /// them.
     AgentEdit {
         title: Option<&'static str>,
         state: Option<&'static str>,
+        note: Option<Value>,
     },
     Undo,
     Redo,
+}
+
+fn note() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        3 => proptest::sample::select(notes()),
+        1 => any::<i64>().prop_map(Value::Integer),
+        1 => (proptest::num::f64::NORMAL | proptest::num::f64::ZERO).prop_map(Value::Float),
+        1 => "\\PC{0,8}".prop_map(Value::String),
+    ]
+}
+
+/// One value of each kind that a property holds, and `REMOVED` for no property.
+fn notes() -> Vec<Value> {
+    vec![
+        Value::REMOVED,
+        Value::Null,
+        Value::Boolean(true),
+        Value::Boolean(false),
+        Value::Integer(3),
+        Value::Float(2.0),
+        Value::Float(2.5),
+        Value::String(String::new()),
+        Value::String("3".into()),
+        Value::String("it's \"so\"\nand so".into()),
+        Value::DateTime("2026-12-24T08:00:00+01:00".into()),
+        Value::Json(r#"{ "b": 1, "a": [2.0, null] }"#.into()),
+        Value::Array(vec![Value::Integer(1), Value::Float(4.0), Value::Null]),
+        Value::Object(HashMap::from([
+            ("a".into(), Value::Boolean(true)),
+            ("b".into(), Value::Array(vec![Value::String("x".into())])),
+        ])),
+    ]
+}
+
+/// The value without the differences in spelling that a store may drop:
+/// `2.0` is `2`, and a JSON document has no blanks between its parts.
+fn shown(value: Value) -> Value {
+    match value {
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e15 => Value::Integer(f as i64),
+        Value::Json(text) => Value::Array(vec![
+            Value::String("a JSON document".into()),
+            shown(Value::from_json_value(
+                serde_json::from_str(&text).expect("a JSON document"),
+            )),
+        ]),
+        Value::Array(items) => Value::Array(items.into_iter().map(shown).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, shown(v))).collect()),
+        other => other,
+    }
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -60,8 +113,13 @@ fn step() -> impl Strategy<Value = Step> {
         3 => keyword().prop_map(Step::Pick),
         4 => proptest::sample::select(&['a', 'b', '.'][..]).prop_map(Step::Type),
         1 => text().prop_map(Step::Paste),
-        3 => (proptest::option::of(text()), proptest::option::of(keyword()))
-            .prop_map(|(title, state)| Step::AgentEdit { title, state }),
+        4 => note().prop_map(Step::Note),
+        3 => (
+            proptest::option::of(text()),
+            proptest::option::of(keyword()),
+            proptest::option::of(note()),
+        )
+            .prop_map(|(title, state, note)| Step::AgentEdit { title, state, note }),
         5 => Just(Step::Undo),
         2 => Just(Step::Redo),
     ]
@@ -71,6 +129,7 @@ fn step() -> impl Strategy<Value = Step> {
 enum Field {
     Content,
     State,
+    Note,
 }
 
 impl Field {
@@ -78,21 +137,37 @@ impl Field {
         match self {
             Field::Content => "content",
             Field::State => "task_state",
+            Field::Note => "Probe",
         }
     }
 }
 
+/// `Value::REMOVED` stands for a property that the block does not have.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Doc {
-    pub content: Option<String>,
-    pub state: Option<String>,
+    content: Value,
+    state: Value,
+    note: Value,
 }
 
 impl Doc {
-    fn at(&mut self, field: Field) -> &mut Option<String> {
+    pub fn new(content: String, properties: &HashMap<String, Value>) -> Self {
+        let property = |field: Field| {
+            let value = properties.get(field.name()).cloned();
+            shown(value.unwrap_or(Value::REMOVED))
+        };
+        Self {
+            content: Value::String(content),
+            state: property(Field::State),
+            note: property(Field::Note),
+        }
+    }
+
+    fn at(&mut self, field: Field) -> &mut Value {
         match field {
             Field::Content => &mut self.content,
             Field::State => &mut self.state,
+            Field::Note => &mut self.note,
         }
     }
 }
@@ -100,8 +175,8 @@ impl Doc {
 #[derive(Clone, Debug)]
 struct Own {
     field: Field,
-    before: Option<String>,
-    after: Option<String>,
+    before: Value,
+    after: Value,
 }
 
 struct Model {
@@ -113,7 +188,8 @@ struct Model {
 }
 
 impl Model {
-    fn person_writes(&mut self, field: Field, after: Option<String>, typed: Option<char>) {
+    fn person_writes(&mut self, field: Field, after: Value, typed: Option<char>) {
+        let after = shown(after);
         let before = std::mem::replace(self.doc.at(field), after.clone());
         if before == after {
             return;
@@ -194,11 +270,11 @@ fn next_keyword(state: Option<&str>) -> &'static str {
     }
 }
 
-async fn write(engine: &BackendEngine, op: &str, extra: &[(&str, &str)], origin: OpOrigin) {
+async fn write(engine: &BackendEngine, op: &str, extra: &[(&str, Value)], origin: OpOrigin) {
     let mut params: StorageEntity = HashMap::new();
     params.insert("id".into(), Value::String(BLOCK.into()));
     for (key, value) in extra {
-        params.insert((*key).into(), Value::String((*value).into()));
+        params.insert((*key).into(), value.clone());
     }
     engine
         .execute_operation(&EntityName::new("block"), op, params, origin)
@@ -206,16 +282,15 @@ async fn write(engine: &BackendEngine, op: &str, extra: &[(&str, &str)], origin:
         .unwrap_or_else(|e| panic!("{op} {extra:?}: {e:#}"));
 }
 
-async fn set(engine: &BackendEngine, field: Field, value: &str, origin: OpOrigin) {
-    let params = [("field", field.name()), ("value", value)];
+async fn set(engine: &BackendEngine, field: Field, value: Value, origin: OpOrigin) {
+    let params = [("field", field.name().into()), ("value", value)];
     write(engine, "set_field", &params, origin).await;
 }
 
 /// The block as its SQL row holds it, `None` before the row exists.
 pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
     let sql = format!(
-        "SELECT content, json_extract(properties, '$.task_state') AS state \
-         FROM {BLOCK_WRITE_TABLE} WHERE id = '{BLOCK}'"
+        "SELECT content, properties, property_kinds FROM {BLOCK_WRITE_TABLE} WHERE id = '{BLOCK}'"
     );
     let rows = engine
         .db_handle()
@@ -223,11 +298,11 @@ pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
         .await
         .expect("read the block");
     let row = rows.first()?;
-    let text = |key: &str| row.get(key).and_then(Value::as_string_owned);
-    Some(Doc {
-        content: text("content"),
-        state: text("state"),
-    })
+    let content = row.get("content").and_then(Value::as_string_owned);
+    let Some(Value::Object(properties)) = row.get("properties") else {
+        panic!("the row's properties are no object: {row:?}");
+    };
+    Some(Doc::new(content.expect("text"), properties))
 }
 
 /// A person clicks the state they see, and the screen shows the SQL row.
@@ -259,36 +334,45 @@ pub async fn undo_takes_back_own_steps(
         let outcomes = match step {
             Step::Click => {
                 until_the_person_sees(engine, &model.doc).await;
-                let next = next_keyword(model.doc.state.as_deref());
+                let next = next_keyword(model.doc.state.as_string());
                 write(engine, "cycle_task_state", &[], OpOrigin::User).await;
-                model.person_writes(Field::State, Some(next.into()), None);
+                model.person_writes(Field::State, next.into(), None);
                 None
             }
             Step::Pick(keyword) => {
-                set(engine, Field::State, keyword, OpOrigin::User).await;
-                model.person_writes(Field::State, Some((*keyword).into()), None);
+                set(engine, Field::State, (*keyword).into(), OpOrigin::User).await;
+                model.person_writes(Field::State, (*keyword).into(), None);
                 None
             }
             Step::Type(c) => {
-                let text = format!("{}{c}", model.doc.content.as_deref().expect("text"));
-                set(engine, Field::Content, &text, OpOrigin::User).await;
-                model.person_writes(Field::Content, Some(text), Some(*c));
+                let text = format!("{}{c}", model.doc.content.as_string().expect("text"));
+                set(engine, Field::Content, text.clone().into(), OpOrigin::User).await;
+                model.person_writes(Field::Content, text.into(), Some(*c));
                 None
             }
             Step::Paste(text) => {
-                set(engine, Field::Content, text, OpOrigin::User).await;
-                model.person_writes(Field::Content, Some((*text).into()), None);
+                set(engine, Field::Content, (*text).into(), OpOrigin::User).await;
+                model.person_writes(Field::Content, (*text).into(), None);
                 None
             }
-            Step::AgentEdit { title, state } => {
-                for (field, value) in [(Field::Content, title), (Field::State, state)] {
+            Step::Note(value) => {
+                set(engine, Field::Note, value.clone(), OpOrigin::User).await;
+                model.person_writes(Field::Note, value.clone(), None);
+                None
+            }
+            Step::AgentEdit { title, state, note } => {
+                for (field, value) in [
+                    (Field::Content, title.map(Value::from)),
+                    (Field::State, state.map(Value::from)),
+                    (Field::Note, note.clone()),
+                ] {
                     if let Some(value) = value {
                         let agent = OpOrigin::Agent {
                             session_id: "s".into(),
                             tool_call_id: "t".into(),
                         };
-                        set(engine, field, value, agent).await;
-                        *model.doc.at(field) = Some((*value).into());
+                        set(engine, field, value.clone(), agent).await;
+                        *model.doc.at(field) = shown(value);
                     }
                 }
                 None
@@ -323,26 +407,27 @@ pub fn steps() -> impl Strategy<Value = Vec<Step>> {
 }
 
 /// The cases that every store runs before the drawn ones.
-pub fn examples() -> Vec<(&'static str, Vec<Step>)> {
+pub fn examples() -> Vec<(String, Vec<Step>)> {
     let agent_state = |state| Step::AgentEdit {
         title: None,
         state: Some(state),
+        note: None,
     };
     let mut examples = vec![
         (
-            "an agent closes the task after the click",
+            "an agent closes the task after the click".into(),
             vec![Step::Click, agent_state("CLOSED"), Step::Undo],
         ),
         (
-            "an agent closes the task after the undo",
+            "an agent closes the task after the undo".into(),
             vec![Step::Click, Step::Undo, agent_state("CLOSED"), Step::Redo],
         ),
         (
-            "a pick of the present keyword is no step",
+            "a pick of the present keyword is no step".into(),
             vec![Step::Click, Step::Pick("TODO"), Step::Undo],
         ),
         (
-            "three clicks after an agent's edit are three steps",
+            "three clicks after an agent's edit are three steps".into(),
             vec![
                 agent_state("CLOSED"),
                 Step::Click,
@@ -355,14 +440,26 @@ pub fn examples() -> Vec<(&'static str, Vec<Step>)> {
             ],
         ),
     ];
+    for value in notes() {
+        for writes in [
+            ["first".into(), value.clone()],
+            [value.clone(), "last".into()],
+        ] {
+            let name = format!("the property gets {writes:?}");
+            let there_and_back = [Step::Undo, Step::Redo, Step::Undo, Step::Undo];
+            let steps = writes.map(Step::Note).into_iter().chain(there_and_back);
+            examples.push((name, steps.collect()));
+        }
+    }
     if OTHER_TEXT_CLOSES_THE_WORD {
         examples.push((
-            "an agent replaces the text inside a typed word",
+            "an agent replaces the text inside a typed word".into(),
             vec![
                 Step::Type('a'),
                 Step::AgentEdit {
                     title: Some("water"),
                     state: None,
+                    note: None,
                 },
                 Step::Type('b'),
                 Step::Undo,

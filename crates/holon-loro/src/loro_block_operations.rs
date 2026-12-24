@@ -684,11 +684,11 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 params.insert("id".to_string(), Value::String(id.to_string()));
                 params.insert("field".to_string(), Value::String("content".to_string()));
                 params.insert("value".to_string(), old);
-                // `content` is a projected column the `SqlUndoStateReader` can
-                // read, so a real fingerprint arms the stale-guard: an undo
-                // that runs after the block was deleted/edited reads a
-                // divergent (or absent) value and is dropped loudly instead of
-                // replaying a stale inverse.
+                // The `SqlUndoStateReader` can read `content`, so a real
+                // fingerprint arms the stale-guard: an undo that runs after
+                // the block was deleted/edited reads a divergent (or absent)
+                // value and is dropped loudly instead of replaying a stale
+                // inverse.
                 (
                     Some(block_op("set_field", params)),
                     vec![FieldDelta::new(
@@ -812,7 +812,11 @@ impl CrudOperations<Block> for LoroBlockOperations {
                 let changes = if holon_api::schema::BLOCK.columns().contains(&field) {
                     Vec::new()
                 } else {
-                    vec![FieldDelta::new(id, field, old, value.clone())]
+                    let new = value
+                        .clone()
+                        .with_canonical_json()
+                        .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?;
+                    vec![FieldDelta::new(id, field, old, new)]
                 };
                 (Some(block_op("set_field", params)), changes)
             }
