@@ -205,7 +205,7 @@ def test_a_broken_download_starts_again_from_nothing_two_times(broken, tmp_path)
         "sdk/cmdline-tools/latest/bin/sdkmanager": BROKEN_DOWNLOADS.replace("BROKEN", str(broken)),
         "sdk/cmdline-tools/latest/bin/avdmanager": "exit 1",
         "sdk/platform-tools/adb": "",
-        "bin/sudo": "",
+        "bin/sudo": 'if [ "$1" = tee ]; then cat >/dev/null; fi',  # else the echo before `| sudo tee` can hit a closed pipe
         "bin/nproc": "echo 4",
         "bin/lscpu": "",
     }
