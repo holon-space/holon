@@ -178,6 +178,8 @@ READER_MODULES = {
         f"{INTEGRATION} boot_suite::share_mount_boot_writeback::": {LIST},
         f"{INTEGRATION} keystone_tour::": {LIST},
         f"{INTEGRATION} catalog_suite::invariant_doc_links::": REGISTER,
+        # Walks the whole repository for seed files.
+        f"{INTEGRATION} catalog_suite::no_tracked_proptest_regressions::": {EVIDENCE},
     },
 }
 
@@ -205,7 +207,9 @@ def register_diff(old):
 
 
 def judged_without_known_reds(log):
-    """Whether the step's part of the job log shows that no red was excused by the list."""
+    """Whether the step's part of the job log shows no red excused by the list; windowed-gate leaves such a red out of its failed ids."""
+    if not os.path.exists(log):
+        return False
     lines = [re.sub(r"^\d{4}-\d\d-\d\dT[\d:]+Z ", "", l.rstrip("\n")) for l in open(log, errors="replace")]
     heads = [i for i, l in enumerate(lines) if re.fullmatch(rf"== landing \[\d+\]: {re.escape(name)} ==", l)]
     if len(heads) != 1:
@@ -243,7 +247,7 @@ if green:
         if not os.path.exists(needed):
             print("gone", last["job"], needed)
             sys.exit()
-if seen and (name not in READER_MODULES or green and not judged_without_known_reds(log)):
+if seen and (name not in READER_MODULES or not judged_without_known_reds(log)):
     print("run")
     sys.exit()
 modules = [m for m, reads in READER_MODULES.get(name, {}).items() if reads & seen]
