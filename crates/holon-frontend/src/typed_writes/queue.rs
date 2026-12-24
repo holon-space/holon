@@ -17,6 +17,7 @@ use futures::future::Either;
 use futures::future::Shared;
 use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityName;
+use holon_api::MayBeWritten;
 use holon_api::OpOrigin;
 use holon_api::OpOutcome;
 use holon_api::OperationEngine;
@@ -44,6 +45,8 @@ type OnNotice = Box<dyn Fn(&TypedNotice) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedNotice {
     Lost(UnsavedText),
+    /// The store failed after it had started to write.
+    MayBeLost(UnsavedText),
     /// The store has not answered; the text still waits for it.
     Unanswered(UnsavedText),
 }
@@ -54,6 +57,12 @@ impl std::fmt::Display for TypedNotice {
             Self::Lost(text) => write!(
                 f,
                 "This text was not saved. Copy it if you need it: {}",
+                text.value
+            ),
+            Self::MayBeLost(text) => write!(
+                f,
+                "This text may not be saved. Look at the block, and copy the text if it is not \
+                 there: {}",
                 text.value
             ),
             Self::Unanswered(text) => write!(
@@ -136,13 +145,19 @@ impl WriteQueue {
         if *entity_name == "navigation" {
             return execute_operation(self.engine.as_ref(), entity_name, op_name, params, origin);
         }
-        let mut mentioned = HashSet::new();
-        for value in params.values() {
-            collect_strings(value, &mut mentioned);
-        }
+        let touches = if *entity_name == "block" && op_name == "join_block" {
+            // It writes the block above, which its parameters do not name.
+            Touches::All
+        } else {
+            let mut mentioned = HashSet::new();
+            for value in params.values() {
+                collect_strings(value, &mut mentioned);
+            }
+            Touches::Blocks(mentioned)
+        };
         let entity_name = entity_name.clone();
         let op_name = op_name.to_string();
-        self.op(Touches::Blocks(mentioned), move |engine| {
+        self.op(touches, move |engine| {
             execute_operation(engine.as_ref(), &entity_name, &op_name, params, origin)
         })
     }
@@ -161,8 +176,24 @@ impl WriteQueue {
         self.drive(answered).boxed()
     }
 
+    /// An undo or a redo, which comes after all typed text.
+    pub(crate) fn step_through_history<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(Arc<dyn OperationEngine>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    ) -> BoxFuture<'static, Result<T>> {
+        self.op(Touches::All, |engine| {
+            // The engine admits the step at its first poll, and the next key
+            // at its call.
+            let mut run = step(engine);
+            match (&mut run).now_or_never() {
+                Some(done) => std::future::ready(done).boxed(),
+                None => run,
+            }
+        })
+    }
+
     /// Start an operation once the typed text it touches is in the store.
-    pub(crate) fn op<T: Send + 'static>(
+    fn op<T: Send + 'static>(
         &self,
         touches: Touches,
         start: impl FnOnce(Arc<dyn OperationEngine>) -> BoxFuture<'static, Result<T>> + Send + 'static,
@@ -190,14 +221,14 @@ impl WriteQueue {
         .boxed()
     }
 
-    /// The person left `block`: what the store refused is tried a last time.
-    pub(crate) fn leave(&self, block: &str) -> BoxFuture<'static, ()> {
-        self.apply(None, |writes| writes.leave(block));
+    /// The person left every block but `focused`: what the store refused is
+    /// tried a last time.
+    pub(crate) fn leave(&self, focused: Option<&str>) -> BoxFuture<'static, ()> {
+        self.apply(None, |writes| writes.leave(focused));
         let queue = self.shared();
-        let block = block.to_string();
         async move {
-            while let Some(flight) = queue.flight(&block) {
-                flight.await;
+            while let Some(flights) = queue.flights() {
+                flights.await;
             }
         }
         .boxed()
@@ -235,10 +266,6 @@ impl WriteQueue {
         self.me.upgrade().expect("`self` is alive")
     }
 
-    fn flight(&self, block: &str) -> Option<Flight> {
-        self.lock().flights.get(block).cloned()
-    }
-
     /// The writes on the way: done as soon as one of them has its answer.
     fn flights(&self) -> Option<BoxFuture<'static, ()>> {
         let flights: Vec<Flight> = self.lock().flights.values().cloned().collect();
@@ -273,6 +300,7 @@ impl WriteQueue {
         event: impl FnOnce(&mut TypedWrites<Key, Params, Op>) -> Steps<Key, Params, Op>,
     ) {
         let mut lost = Vec::new();
+        let mut notices = Vec::new();
         {
             let mut state = self.lock();
             let mut answer = landed.map(|(block, answer)| {
@@ -299,15 +327,22 @@ impl WriteQueue {
                             let _ = key.send(std::mem::replace(&mut answer, copy));
                         }
                     }
-                    Step::GiveUp(text) => lost.push(text),
+                    Step::GiveUp(text) => {
+                        lost.push(text.clone());
+                        notices.push(TypedNotice::Lost(text));
+                    }
+                    Step::Doubt(text) => {
+                        lost.push(text.clone());
+                        notices.push(TypedNotice::MayBeLost(text));
+                    }
                 }
             }
             if let Some(at_close) = &mut state.lost_at_close {
-                at_close.extend(lost.iter().cloned());
+                at_close.extend(lost);
             }
         }
-        for text in lost {
-            self.notify(TypedNotice::Lost(text));
+        for notice in notices {
+            self.notify(notice);
         }
     }
 
@@ -332,19 +367,16 @@ impl WriteQueue {
                     }
                 },
             };
-            // A panic counts as refused: a letter that the store has two times
-            // is seen, a lost one is not.
-            let answer =
-                answer.unwrap_or_else(|_| Err(anyhow::anyhow!("the store panicked at typed text")));
+            let answer = answer.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("the store panicked at typed text").context(MayBeWritten))
+            });
             if let Some(queue) = me.upgrade() {
-                let accepted = answer.is_ok();
-                queue.apply(Some((&block, answer)), |writes| {
-                    if accepted {
-                        writes.accepted(&block)
-                    } else {
-                        writes.refused(&block)
-                    }
-                });
+                let event = match &answer {
+                    Ok(_) => TypedWrites::accepted,
+                    Err(e) if e.downcast_ref::<MayBeWritten>().is_some() => TypedWrites::uncertain,
+                    Err(_) => TypedWrites::refused,
+                };
+                queue.apply(Some((&block, answer)), |writes| event(writes, &block));
             }
         }
         .boxed()

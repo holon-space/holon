@@ -50,7 +50,8 @@ impl Touches {
 #[derive(Debug)]
 pub enum Step<K, P, O> {
     /// Send this write; its answer comes back through
-    /// [`TypedWrites::accepted`] or [`TypedWrites::refused`].
+    /// [`TypedWrites::accepted`], [`TypedWrites::refused`] or
+    /// [`TypedWrites::uncertain`].
     Send(Typed<(), P>),
     /// Start the operation now, before any later step.
     Run(O),
@@ -60,6 +61,8 @@ pub enum Step<K, P, O> {
     Answer(Vec<K>),
     /// Tell the person that this text is lost.
     GiveUp(UnsavedText),
+    /// Tell the person that this text may be lost.
+    Doubt(UnsavedText),
 }
 
 pub type Steps<K, P, O> = Vec<Step<K, P, O>>;
@@ -164,9 +167,9 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
         self.advance(Vec::new())
     }
 
-    /// The person left the block.
-    pub fn leave(&mut self, block: &str) -> Steps<K, P, O> {
-        self.press(|b| b == block);
+    /// The caret is in `focused` now, so the person left every other block.
+    pub fn leave(&mut self, focused: Option<&str>) -> Steps<K, P, O> {
+        self.press(|block| Some(block) != focused);
         self.advance(Vec::new())
     }
 
@@ -202,9 +205,7 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
         }
         if next.is_some() || last_try {
             let unsaved = typed.unsaved();
-            let mut steps = vec![Step::Answer(typed.keys), Step::GiveUp(unsaved.clone())];
-            steps.extend(self.fail_ops_on(&unsaved));
-            return self.advance(steps);
+            return self.end(typed.keys, unsaved.clone(), Step::GiveUp(unsaved));
         }
         let steps = if pressed {
             Vec::new()
@@ -216,6 +217,21 @@ impl<K, P: Clone, O> TypedWrites<K, P, O> {
             held: !pressed,
             pressed,
         }));
+        self.advance(steps)
+    }
+
+    /// Nobody knows if the store wrote. Sending the text again could put its
+    /// letters in two times.
+    pub fn uncertain(&mut self, block: &str) -> Steps<K, P, O> {
+        let typed = self.landed(block).typed;
+        let unsaved = typed.unsaved();
+        self.end(typed.keys, unsaved.clone(), Step::Doubt(unsaved))
+    }
+
+    /// The keys get their answer, and no operation runs on the missing text.
+    fn end(&mut self, keys: Vec<K>, unsaved: UnsavedText, told: Step<K, P, O>) -> Steps<K, P, O> {
+        let mut steps = vec![Step::Answer(keys), told];
+        steps.extend(self.fail_ops_on(&unsaved));
         self.advance(steps)
     }
 

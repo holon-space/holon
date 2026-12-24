@@ -44,6 +44,7 @@ mod stored_secret_row;
 mod sync_wait_frees_its_worker;
 mod text_color_token;
 mod text_style_kwarg;
+mod typed_writes_session;
 mod ui_watermark_schedule;
 mod unknown_function_call_is_an_error_node;
 mod untrusted_entity_names_in_frontend_are_parsed;
