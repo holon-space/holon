@@ -448,6 +448,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `ref-diverge-content-text-drift`
 - `ref-diverge-parent-reparent`
 - `refused-file-corrected-line-lost-load`
+- `refused-file-corrected-line-lost-with-loro`
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
 - `shadow-clock-ahead-of-fed-height`
@@ -464,6 +465,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `snapshot-boot-template-of-another-key-refusal`
 - `span-probe-budget-count-off-by-one-load`
 - `split-doc-root-setup-org-sync-under-load`
+- `split-on-decision-without-options-swallowed-dc1`
 - `split-overtakes-held-set-field`
 - `splitblock-caret-past-dense-projection-content`
 - `stale-editor-buffer-drops-synced-edit`
