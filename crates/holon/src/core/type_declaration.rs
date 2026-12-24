@@ -575,8 +575,8 @@ mod tests {
             .expect("in-memory backend");
         let registry = TypeRegistry::new();
         let dispatcher = OperationDispatcher::new(vec![]);
-        let mut type_def = declared("gen_bad_services");
-        type_def.services = Some(holon_api::TypeServices {
+        let mut bad_services = declared("gen_bad_services");
+        bad_services.services = Some(holon_api::TypeServices {
             title: holon_api::computation::FieldIdent::parse("no_such_field").unwrap(),
             searchable: vec![],
             linkable: false,
@@ -586,31 +586,58 @@ mod tests {
             rich_text: vec![],
         });
 
-        let err = declare_type(
-            &type_def,
-            &SqlTypeWriteAuthority(
-                db_handle.clone(),
-                std::sync::Arc::new(holon_api::SystemClock),
-            ),
-            &db_handle,
-            &registry,
-            &dispatcher,
-        )
-        .await
-        .expect_err("a services block naming a missing field must be refused")
-        .to_string();
-        assert!(err.contains("no_such_field"), "got: {err}");
+        let mut circle = declared("gen_circle");
+        for (name, expr) in [("a_flag", "b_flag"), ("b_flag", "a_flag")] {
+            let spec = holon_api::ComputedSpec::parse(
+                name,
+                expr,
+                holon_api::ComputedTier::ComputedLive,
+                &circle.field_types(),
+                &rhai::Engine::new(),
+            )
+            .expect("the field compiles");
+            circle.fields.push(FieldSchema {
+                name: name.to_string(),
+                sql_type: "BOOLEAN".to_string(),
+                lifetime: holon_api::FieldLifetime::Computed {
+                    spec: Box::new(spec),
+                },
+                ..Default::default()
+            });
+        }
 
-        let created = db_handle
-            .query(
-                "SELECT name FROM sqlite_master WHERE name IN ('gen_bad_services', \
-                 'gen_bad_services_raw')",
-                std::collections::HashMap::new(),
+        for (type_def, reason) in [
+            (bad_services, "no_such_field"),
+            (circle, "a_flag -> b_flag -> a_flag"),
+        ] {
+            let err = declare_type(
+                &type_def,
+                &SqlTypeWriteAuthority(
+                    db_handle.clone(),
+                    std::sync::Arc::new(holon_api::SystemClock),
+                ),
+                &db_handle,
+                &registry,
+                &dispatcher,
             )
             .await
-            .expect("query sqlite_master");
-        assert!(created.is_empty(), "a refused declaration left {created:?}");
-        assert!(!registry.contains("gen_bad_services"));
+            .expect_err("the registry refuses the definition")
+            .to_string();
+            assert!(err.contains(reason), "got: {err}");
+
+            let created = db_handle
+                .query(
+                    &format!(
+                        "SELECT name FROM sqlite_master WHERE name IN ('{0}', '{0}_raw')",
+                        type_def.name
+                    ),
+                    std::collections::HashMap::new(),
+                )
+                .await
+                .expect("query sqlite_master");
+            assert!(created.is_empty(), "a refused declaration left {created:?}");
+            assert!(!registry.contains(&type_def.name));
+        }
     }
 
     /// Declaration is ONE-WAY in this increment, and the error says so. This

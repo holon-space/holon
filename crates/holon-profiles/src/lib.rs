@@ -2400,74 +2400,129 @@ mod tests {
         assert!(expr_references("a + is_task + b", "is_task"));
     }
 
-    /// DAG node `i` references a random subset of the nodes before it, so every
-    /// set is acyclic; nodes get randomly permuted names, so name order says
-    /// nothing about dependency order, and the order handed in is shuffled.
-    fn acyclic_computed_fields() -> impl proptest::strategy::Strategy<Value = Vec<(String, String)>>
-    {
+    /// `(count, reads)`: the fields `f0..f<count>` and the pairs `(i, j)` for
+    /// "field `i` reads field `j`", any pair allowed.
+    type DrawnFields = (usize, Vec<(usize, usize)>);
+
+    fn computed_fields() -> impl proptest::strategy::Strategy<Value = DrawnFields> {
         use proptest::prelude::*;
-        (
-            proptest::collection::vec(proptest::collection::vec(any::<bool>(), 8), 0..8),
-            Just((0..8usize).collect::<Vec<_>>()).prop_shuffle(),
-        )
-            .prop_map(|(edges, names)| {
-                edges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        let deps: Vec<String> = (0..i)
-                            .filter(|&j| row[j])
-                            .map(|j| format!("f{}", names[j]))
-                            .collect();
-                        let source = if deps.is_empty() {
-                            "1".to_string()
-                        } else {
-                            deps.join(" + ")
-                        };
-                        (format!("f{}", names[i]), source)
-                    })
-                    .collect()
-            })
-            .prop_shuffle()
+        (0..=8usize).prop_flat_map(|count| {
+            let field = 0..count.max(1);
+            let most = if count == 0 { 0 } else { 12 };
+            (
+                Just(count),
+                proptest::collection::vec((field.clone(), field), 0..=most),
+            )
+        })
     }
 
-    fn assert_dependency_order(fields: &[(String, String)]) {
-        let order = computed_dependency_order(fields.iter().map(|(n, s)| (n.as_str(), s.as_str())));
-        let mut ordered = order.clone();
-        ordered.sort();
-        let mut names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
-        names.sort();
-        assert_eq!(ordered, names, "each field exactly once");
-        let position = |name: &str| order.iter().position(|n| n == name).unwrap();
-        for (name, source) in fields {
-            for (other, _) in fields {
-                if other != name && holon_core::util::expr_references(source, other) {
+    /// Sorts the drawn fields and compares with a reachability table over the
+    /// drawn edges. Returns the text of the refusal, if there was one.
+    fn assert_sorted_or_refused((count, reads): &DrawnFields) -> Option<String> {
+        let read_by = |i: usize| reads.iter().filter(move |(from, _)| *from == i);
+        let raw: BTreeMap<String, String> = (0..*count)
+            .map(|i| {
+                let source: String = read_by(i).map(|(_, j)| format!(" + f{j}")).collect();
+                (format!("f{i}"), format!("1{source}"))
+            })
+            .collect();
+
+        let mut reaches = [[false; 8]; 8];
+        for &(i, j) in reads.iter().filter(|(i, j)| i != j) {
+            reaches[i][j] = true;
+        }
+        for via in 0..8 {
+            for i in 0..8 {
+                for j in 0..8 {
+                    reaches[i][j] |= reaches[i][via] && reaches[via][j];
+                }
+            }
+        }
+        let circular = (0..8).any(|i| reaches[i][i]);
+
+        match parse_and_sort_computed_fields(&RhaiEngine::new(), &raw) {
+            Ok(fields) => {
+                assert!(!circular, "accepted a cycle: {raw:?}");
+                let order: Vec<&str> = fields.iter().map(|f| f.name()).collect();
+                let mut names = order.clone();
+                names.sort();
+                assert_eq!(
+                    names,
+                    raw.keys().map(String::as_str).collect::<Vec<_>>(),
+                    "each field exactly once"
+                );
+                let position = |i: usize| {
+                    let name = format!("f{i}");
+                    order.iter().position(|n| *n == name).unwrap()
+                };
+                for &(i, j) in reads.iter().filter(|(i, j)| i != j) {
                     assert!(
-                        position(other) < position(name),
-                        "`{other}` must precede `{name}`: {order:?}"
+                        position(j) < position(i),
+                        "f{j} must precede f{i}: {order:?}"
                     );
                 }
+                None
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                assert!(circular, "refused fields without a cycle: {text}");
+                let cycle: Vec<usize> = text
+                    .rsplit(": ")
+                    .next()
+                    .unwrap()
+                    .split(" -> ")
+                    .map(|name| {
+                        name.strip_prefix('f')
+                            .and_then(|i| i.parse().ok())
+                            .unwrap_or_else(|| panic!("`{name}` is no field: {text}"))
+                    })
+                    .collect();
+                assert!(cycle.len() > 2, "a cycle has two fields or more: {text}");
+                assert_eq!(cycle.first(), cycle.last(), "the text is a circle: {text}");
+                for step in cycle.windows(2) {
+                    assert!(
+                        reads.contains(&(step[0], step[1])),
+                        "f{} does not read f{}: {text}",
+                        step[0],
+                        step[1]
+                    );
+                }
+                Some(text)
             }
         }
     }
 
     #[test]
-    fn computed_fields_follow_their_dependencies() {
-        let fixed: [&[(&str, &str)]; 3] = [
-            &[],
-            &[("b", "a + 1"), ("a", "42")],
-            &[("a", "b + 1"), ("b", "42")],
+    fn computed_fields_are_sorted_or_refused_with_their_cycle() {
+        let accepted: [DrawnFields; 5] = [
+            (0, vec![]),
+            (1, vec![]),
+            (1, vec![(0, 0)]),
+            (2, vec![(1, 0)]),
+            (2, vec![(0, 1)]),
         ];
-        for fields in fixed {
-            let fields: Vec<(String, String)> = fields
-                .iter()
-                .map(|(n, s)| (n.to_string(), s.to_string()))
-                .collect();
-            assert_dependency_order(&fields);
+        for fields in &accepted {
+            assert_eq!(assert_sorted_or_refused(fields), None);
         }
-        proptest::proptest!(|(fields in acyclic_computed_fields())| {
-            assert_dependency_order(&fields);
+        let refused: [DrawnFields; 3] = [
+            (2, vec![(0, 1), (1, 0)]),
+            (3, vec![(0, 1), (1, 0), (2, 0)]),
+            (3, vec![(0, 1), (1, 2), (2, 1)]),
+        ];
+        for fields in &refused {
+            assert!(assert_sorted_or_refused(fields).is_some(), "{fields:?}");
+        }
+
+        let (sorted, circular) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        proptest::proptest!(|(fields in computed_fields())| {
+            let count = match assert_sorted_or_refused(&fields) {
+                None => &sorted,
+                Some(_) => &circular,
+            };
+            count.set(count.get() + 1);
         });
+        println!("sorted {}, refused {}", sorted.get(), circular.get());
+        assert!(sorted.get() > 0 && circular.get() > 0);
     }
 
     #[test]

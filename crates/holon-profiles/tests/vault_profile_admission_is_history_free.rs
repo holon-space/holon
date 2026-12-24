@@ -18,7 +18,10 @@ use holon_profiles::vault_profiles::VaultProfileDerivation;
 use proptest::prelude::*;
 
 const IDS: [&str; 4] = ["block:a", "block:b", "block:c", "block:d"];
+/// The contents from here on are refused whatever else is loaded.
 const BROKEN: usize = 4;
+const CYCLE: usize = 5;
+const CONDITIONAL_ONLY: usize = 6;
 
 fn invariant(name: &str, open_state: &str) -> String {
     format!(
@@ -37,6 +40,10 @@ fn content(index: usize) -> String {
         2 => profile(&[invariant("inv_x", "TODO"), invariant("inv_y", "TODO")]),
         3 => profile(&[invariant("inv_y", "DOING")]),
         BROKEN => "entity_name: [".to_string(),
+        CYCLE => "entity_name: block\ncomputed:\n  a_flag: b_flag\n  b_flag: a_flag\n".to_string(),
+        CONDITIONAL_ONLY => "entity_name: block\nvariants:\n  - name: done\n    \
+             condition: 'content == \"x\"'\n    render: 'text(col(\"id\"))'\n"
+            .to_string(),
         _ => unreachable!("content index {index}"),
     }
 }
@@ -49,7 +56,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        3 => (0..IDS.len(), 0..=BROKEN).prop_map(|(id, c)| Op::Set(id, c)),
+        3 => (0..IDS.len(), 0..=CONDITIONAL_ONLY).prop_map(|(id, c)| Op::Set(id, c)),
         1 => (0..IDS.len()).prop_map(Op::Delete),
     ]
 }
@@ -147,6 +154,9 @@ proptest! {
                 "profiles in effect after step {} {:?}", step, op
             );
             let live_refusals = live.refusals();
+            for (id, c) in &rows {
+                prop_assert!(*c < BROKEN || live_refusals.contains_key(id), "content {} of {} is in effect", c, id);
+            }
             prop_assert_eq!(&live_refusals, &fresh.refusals(), "refusals after step {} {:?}", step, op);
             for (id, error) in &live_refusals {
                 if let Some(winner) = error
@@ -158,6 +168,47 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// Each content that is always refused, with the text the user reads, beside a
+/// good profile whose block id sorts after it; then the author repairs it.
+#[test]
+fn a_refused_profile_names_its_fault_and_leaves_the_others_in_effect() {
+    for (faulty, reason) in [
+        (BROKEN, "entity_name"),
+        (CYCLE, "a_flag -> b_flag -> a_flag"),
+        (
+            CONDITIONAL_ONLY,
+            "profile for 'block' has no variant without a condition; add one, so that every row \
+             can be drawn",
+        ),
+    ] {
+        let mut session = Session::boot();
+        let rows = |a: String| {
+            BTreeMap::from([
+                ("block:a".to_string(), a),
+                ("block:b".to_string(), content(1)),
+            ])
+        };
+        session.feed(&rows(content(faulty)));
+        assert_eq!(session.in_effect.keys().collect::<Vec<_>>(), ["block:b"]);
+        let refusals = session.refusals();
+        assert_eq!(refusals.keys().collect::<Vec<_>>(), ["block:a"]);
+        assert!(refusals["block:a"].contains(reason), "{refusals:?}");
+
+        let repaired = match faulty {
+            CONDITIONAL_ONLY => {
+                content(faulty) + "  - name: any\n    render: 'text(col(\"id\"))'\n"
+            }
+            _ => content(0),
+        };
+        session.feed(&rows(repaired));
+        assert_eq!(
+            session.in_effect.keys().collect::<Vec<_>>(),
+            ["block:a", "block:b"]
+        );
+        assert_eq!(session.refusals(), BTreeMap::new());
     }
 }
 

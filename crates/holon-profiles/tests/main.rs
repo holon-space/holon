@@ -1,9 +1,11 @@
 mod common;
+mod computed_field_cycle_refusal;
 mod computed_null_round_trip;
 mod computed_tier_declaration;
 mod decision_profile_conditions;
 mod declared_invariant_policy;
 mod malformed_type_profile_refusal;
+mod profile_is_refused_or_renders_every_row;
 mod profile_scope_refusal;
 mod profile_typed_computed_override_refusal;
 mod profile_write_target_refusal;

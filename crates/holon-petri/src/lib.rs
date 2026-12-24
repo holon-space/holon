@@ -1613,6 +1613,26 @@ mod tests {
         );
     }
 
+    /// An example, not a property: the order itself is covered where it is
+    /// computed; this assures that its refusal arrives as an error.
+    #[test]
+    fn a_prototype_whose_properties_read_each_other_is_refused_with_the_cycle() {
+        let engine = holon_expr::bounded_engine();
+        let prototype = BTreeMap::from([
+            (
+                "a".to_string(),
+                PrototypeValue::parse(&engine, "=b + 1").unwrap(),
+            ),
+            (
+                "b".to_string(),
+                PrototypeValue::parse(&engine, "=a + 1").unwrap(),
+            ),
+        ]);
+        let err = resolve_prototype(&prototype, &BTreeMap::new(), &BTreeMap::new())
+            .expect_err("a cycle has no value");
+        assert!(err.to_string().contains("a -> b -> a"), "{err}");
+    }
+
     #[test]
     fn a_non_finite_computed_value_is_refused() {
         let engine = holon_expr::bounded_engine();
