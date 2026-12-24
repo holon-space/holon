@@ -4,7 +4,6 @@
 use std::path::Path;
 
 use holon_api::EntityUri;
-use holon_api::Value;
 use holon_api::block::Block;
 use holon_org_format::parse_org_file;
 use holon_petri::rank_tasks;
@@ -32,7 +31,7 @@ fn ranked_ids(source: &str) -> (Vec<String>, String) {
     let blocks = parse(source);
     let question = block_titled(&blocks, "pick a storage engine");
     let mut dependent = block_titled(&blocks, "migrate the store");
-    dependent.set_property("depends_on", Value::String(question.id.to_string()));
+    dependent.requires = vec![question.id.clone()];
     let result = rank_tasks(&[question, dependent.clone()]).expect("rank_tasks must succeed");
     (
         result.ranked.into_iter().map(|r| r.block_id).collect(),

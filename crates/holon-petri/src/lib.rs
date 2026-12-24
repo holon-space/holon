@@ -2070,10 +2070,7 @@ mod tests {
         let question_id = EntityUri::block_random();
         let dependent_id = EntityUri::block_random();
         let mut dependent = task_block(&dependent_id, "migrate the store", "TODO");
-        dependent.set_property(
-            "depends_on",
-            holon_api::Value::String(question_id.to_string()),
-        );
+        dependent.requires = vec![question_id.clone()];
 
         let open = task_block(&question_id, "pick a storage engine", "?");
         let result = rank_tasks(&[open, dependent.clone()]).expect("rank_tasks must succeed");
