@@ -3595,7 +3595,7 @@ impl Vault {
     /// The user types a word at the end of the `nth` line of the files, if the
     /// file still holds it at the save, and Holon types in it too.
     async fn type_on_disk(&self, nth: usize, waits: bool, holon: HolonTypes) {
-        let Some((path, line)) = self.line_on_disk(nth) else {
+        let Some((path, line)) = self.line_on_disk(nth, &|_| true) else {
             return;
         };
         let holon_types = |now: bool| {
@@ -3613,12 +3613,16 @@ impl Vault {
         holon_types(holon == HolonTypes::After);
     }
 
-    /// The `nth` line of all files, with its file.
-    fn line_on_disk(&self, nth: usize) -> Option<(PathBuf, EntityUri)> {
+    /// The `nth` line of all files that `fits`, with its file.
+    fn line_on_disk(
+        &self,
+        nth: usize,
+        fits: &dyn Fn(&EntityUri) -> bool,
+    ) -> Option<(PathBuf, EntityUri)> {
         let mut lines: Vec<(PathBuf, EntityUri)> = Vec::new();
         for path in self.files().into_values() {
             let text = std::fs::read_to_string(&path).unwrap();
-            let held = ids_in(&text).into_iter().skip(1);
+            let held = ids_in(&text).into_iter().skip(1).filter(fits);
             lines.extend(held.map(|line| (path.clone(), line)));
         }
         lines.sort();
@@ -3651,7 +3655,15 @@ impl Vault {
         wait: u64,
         renames: Option<u64>,
     ) -> Option<(PathBuf, PathBuf)> {
-        let (path, line) = self.line_on_disk(nth)?;
+        // Few lines have no line below them, and Holon deletes only these.
+        let blocks = self.store.blocks();
+        let fits = |line: &EntityUri| {
+            !matches!(edit, Edit::Delete { .. })
+                || blocks
+                    .iter()
+                    .any(|b| b.id == *line && deletable(b, &blocks))
+        };
+        let (path, line) = self.line_on_disk(nth, &fits)?;
         if types {
             self.type_word(&path, &line).await;
         }
@@ -9496,9 +9508,9 @@ const MOVED_LOST: &str = "Holon moves lost by an overruled file edit that did no
 const OLD_FILE_KEEPS: &str = "the old file of a Holon move keeps lines of the moved subtree";
 /// The line that the old file of `a_move_out_of_a_file_the_user_edits` keeps.
 const NEW132_KEPT: &str = r#"Notes.org holds [] below new100, and the store Some("[new132]")"#;
-/// The move that the store undoes in `a_move_while_the_user_deletes_lines`.
-const B_MOVED_BACK: &str =
-    r#"b moved from below notes-page to below c, the store has Some("notes-page")"#;
+/// The move that the store undoes in `a_move_while_the_user_deletes_lines`. The
+/// notice names the files of c and of notes-page.
+const B_MOVED_BACK: &str = r#"b moved from below notes-page to below c, the store has Some("notes-page"), told by block_in_two_files"#;
 const COPY_KEPT: &str =
     "a file Holon did not write since the user's save keeps blocks of another page's file";
 
@@ -13447,7 +13459,7 @@ fn a_move_beside_a_deletion_of_the_user_is_undone_in_its_known_form_only() {
     reds.case("a_move_while_the_user_deletes_lines", || {
         known_red(
             "change-after-the-read",
-            &class_red(MOVED_BACK, &[B_MOVED_BACK]).unwrap(),
+            &class_red(MOVE_LOST_AND_TOLD, &[B_MOVED_BACK]).unwrap(),
             on_a_fresh_rig(&a_move_while_the_user_deletes_lines()),
         );
     });
