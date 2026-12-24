@@ -94,6 +94,8 @@ mod turso_storage_pbt;
 #[cfg(feature = "test-helpers")]
 mod turso_storage_repros;
 #[cfg(feature = "test-helpers")]
+mod typed_write_error_mark;
+#[cfg(feature = "test-helpers")]
 mod typing_channel_claims;
 #[cfg(feature = "test-helpers")]
 mod undo_at_the_top_level;
