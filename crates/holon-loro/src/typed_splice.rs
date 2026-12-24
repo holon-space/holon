@@ -142,6 +142,8 @@ pub(crate) fn typed_marks(
         let shown = mark_row(before, key)?;
         let wanted = mark_row(typed, key)?;
         let mut held = mark_row(new, key)?;
+        // Per stored letter that the person wrote on: was its mark changed?
+        let mut written = vec![None; held.len()];
         for (i, &mark) in wanted.iter().enumerate() {
             let Some(at) = to[i] else { continue };
             let of_the_person = match from[i] {
@@ -152,11 +154,37 @@ pub(crate) fn typed_marks(
                     let left = from[..i].iter().flatten().next_back().copied();
                     let right = from[i..].iter().flatten().next().copied();
                     let beside = left.unwrap_or(0)..right.map_or(shown.len(), |r| r + 1);
+                    let kept = |j: &usize| from[*j].is_some() && to[*j].is_some();
+                    let near = (0..i).rev().find(kept).or((i..to.len()).find(kept));
+                    if let Some(near) = near
+                        && wanted[near] == mark
+                        && shown[beside.clone()].iter().all(|m| *m == mark)
+                    {
+                        // Typed with the mark around it: with the one stored
+                        // there.
+                        held[at] = held[to[near].expect("a kept letter")];
+                        written[at] = Some(false);
+                        continue;
+                    }
                     mark.is_some() || shown[beside].contains(&held[at])
                 }
             };
             if of_the_person {
                 held[at] = mark;
+                written[at] = Some(from[i].is_some());
+            }
+        }
+        // A letter of the other device inside a range whose mark the person
+        // changed goes with that range.
+        let shown_there: Vec<usize> = to.iter().flatten().copied().collect();
+        for pair in shown_there.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            if let (Some(a), Some(b)) = (written[left], written[right])
+                && (a || b)
+                && held[left] == held[right]
+            {
+                let mark = held[left];
+                held[left..right].fill(mark);
             }
         }
         let mut at = 0;
