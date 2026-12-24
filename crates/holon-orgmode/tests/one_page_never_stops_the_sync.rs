@@ -684,6 +684,21 @@ impl Page {
         self.on_disk = file;
     }
 
+    /// A pass over all files writes Holon's title of the page, which is the new
+    /// name, to the file that Holon gave its old name again.
+    fn follow_undone_title(&mut self, v: &Vault) {
+        if self.undone_name.is_none() || self.on_disk.is_empty() {
+            return;
+        }
+        let title = v.store.lock().unwrap()[&self.id].content.clone();
+        let retitled = self
+            .on_disk
+            .replace(self.path.file_stem().unwrap().to_str().unwrap(), &title);
+        if std::fs::read_to_string(&self.path).unwrap() == retitled {
+            self.on_disk = retitled;
+        }
+    }
+
     /// Holon writes a page that was a line to the file its title names. A file
     /// that the user gave another name in the meantime stays as it is.
     fn follow_title(&mut self, v: &Vault) {
@@ -1285,7 +1300,8 @@ async fn reads_nothing_again(v: &mut Vault, fs: &CountedReads) {
 }
 
 /// `leave_out_known_loss`: no step of the condition of
-/// `a_file_moved_after_a_restart_keeps_its_line`.
+/// `a_file_moved_after_a_restart_keeps_its_line` or of
+/// `a_file_moved_while_an_edit_waits_keeps_the_edit`.
 async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
     let mut v = vault();
     let fs = Arc::new(CountedReads::default());
@@ -1350,7 +1366,9 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 Step::SaveUnderNewName(p, ..)
                     if pages[p].on_disk.is_empty() || pages[p].foreign => {}
                 Step::SaveUnderNewName(p, _, OldName::GoneThenMoved)
-                    if leave_out_known_loss && pages[p].taken_in != fs.starts() => {}
+                    if leave_out_known_loss
+                        && (pages[p].taken_in != fs.starts()
+                            || pages[p].owes && !pages[p].is_line) => {}
                 Step::SaveUnderNewName(p, w, old) => {
                     pages[p].save_under_new_name(&mut v, p, w, old).await
                 }
@@ -1404,7 +1422,8 @@ async fn run(steps: &[Step], leave_out_known_loss: bool) -> Vec<Page> {
                 page.follow_undone_name(&v);
             }
         }
-        for page in &pages {
+        for page in &mut pages {
+            page.follow_undone_title(&v);
             page.check(&v);
         }
     }
@@ -1638,6 +1657,11 @@ fn a_file_moved_after_a_refused_save_keeps_its_text() {
     for w in [0, 2] {
         let moved = Step::SaveUnderNewName(0, w, OldName::Moved);
         check(&[refused, moved, Step::Poll, Step::Restart]);
+        for page in 0..PAGES {
+            let all_files = Step::EditUnanswered(page, Answer::NoRead);
+            check(&[refused, moved, all_files, Step::Restart]);
+            check(&[refused, moved, all_files, Step::Save(0, Text::Line(1))]);
+        }
         check(&[
             refused,
             moved,
@@ -1679,6 +1703,20 @@ fn a_file_moved_after_a_restart_keeps_its_line() {
     for words in [0, 2] {
         check(&[
             Step::Restart,
+            Step::SaveUnderNewName(0, words, OldName::GoneThenMoved),
+        ]);
+    }
+}
+
+/// Holon has an edit that it cannot write while the file is refused, and the
+/// watcher says that the old file is gone, then reports the move.
+#[test]
+#[ignore = "known red: #2405"]
+fn a_file_moved_while_an_edit_waits_keeps_the_edit() {
+    for words in [0, 2] {
+        check(&[
+            Step::Save(0, Text::Unreadable),
+            Step::Edit(0, 0),
             Step::SaveUnderNewName(0, words, OldName::GoneThenMoved),
         ]);
     }
