@@ -5631,6 +5631,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "holon-file-sync"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "holon-api",
+ "holon-net",
+ "holon-org-format",
+ "planted-faults",
+ "proptest 1.11.0",
+ "similar",
+ "thiserror 2.0.21",
+ "workspace-hack 0.1.0",
+]
+
+[[package]]
+name = "holon-file-sync-ports"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "branches",
+ "hex",
+ "holon-api",
+ "holon-core",
+ "holon-file-sync",
+ "holon-file-sync-ports",
+ "holon-filesystem",
+ "holon-turso",
+ "libc",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "planted-faults",
+ "proptest 1.11.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "turso",
+ "turso_core",
+ "uuid",
+ "workspace-hack 0.1.0",
+]
+
+[[package]]
 name = "holon-filesystem"
 version = "0.1.0"
 dependencies = [
@@ -6589,6 +6639,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "branches",
  "chrono",
  "futures",
  "gql-parser",
@@ -6597,6 +6648,7 @@ dependencies = [
  "holon-conditions",
  "holon-core",
  "holon-turso",
+ "planted-faults",
  "proptest 1.11.0",
  "serde_json",
  "sqlparser 0.61.0",

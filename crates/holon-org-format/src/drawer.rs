@@ -61,10 +61,10 @@ impl fmt::Display for UnrepresentableKey {
 
 impl std::error::Error for UnrepresentableKey {}
 
-/// A property key as a file wrote it. A block's property bag keeps the keys
-/// that start with `_` for Holon's own (the parser's carriers, `_provenance`),
-/// and `org_properties` for the drawer carrier, so there an authored key that
-/// starts with `_` or `\`, or is `org_properties`, is stored behind a `\`.
+/// A property key as a file wrote it. A block's property bag keeps the names
+/// of the block's fields, the hidden drawer keys and all that starts with `_`
+/// for Holon's own, so there an authored key with such a name, or one that
+/// starts with `\`, is stored behind a `\`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthoredKey(String);
 
@@ -84,7 +84,11 @@ impl AuthoredKey {
     }
 
     fn is_reserved(key: &str) -> bool {
-        key.starts_with('_') || key == crate::models::org_props::ORG_PROPERTIES
+        crate::models::is_hidden_drawer_key(key)
+            || holon_api::schema::BLOCK
+                .fields
+                .iter()
+                .any(|field| field.name == key)
     }
 
     /// The key in a block's property bag.

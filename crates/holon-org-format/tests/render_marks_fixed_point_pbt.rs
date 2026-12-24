@@ -455,7 +455,7 @@ fn nested_emphasis_text_strategy() -> impl Strategy<Value = String> {
             prop_oneof![Just('*'), Just('/'), Just('_'), Just('+')],
             2..4,
         ),
-        "[a-z][a-z0-9]{0,4}",
+        "[a-z][a-z0-9]{0,4}(_\\{\\}|\\^\\{\\})?",
     )
         .prop_map(|(delims, core)| {
             delims
@@ -465,34 +465,38 @@ fn nested_emphasis_text_strategy() -> impl Strategy<Value = String> {
         })
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// Authored nesting is a byte contract, not just a settling one: the
+/// delimiters the user typed must come back, all of them, in the order
+/// they were typed. The mark set behind them must also be storable — a
+/// chain that round-trips only because it minted two marks the store will
+/// merge is corrupt one save later.
+fn authored_text_round_trips_byte_identically(text: &str) {
+    let (content, marks) = extract_inline_marks(text);
+    assert_store_representable(&marks, &format!("parsing {text:?}"));
+    let emitted = render_lossless(&content, &marks)
+        .unwrap_or_else(|e| panic!("render_lossless({text:?}) bailed: {e}"));
+    assert_eq!(
+        emitted, text,
+        "{text:?} parsed to content {content:?} + marks {marks:?}"
+    );
+    assert_fixed_point(&content, &marks, 3);
+}
+
+#[test]
+fn nested_emphasis_text_round_trips_byte_identically() {
+    for text in ["a_{} b", "a^{} b", "*a_{}*", "a_{b} c_{}"] {
+        authored_text_round_trips_byte_identically(text);
+    }
+    proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 512,
         failure_persistence: None,
         ..ProptestConfig::default()
-    })]
-
-    /// Authored nesting is a byte contract, not just a settling one: the
-    /// delimiters the user typed must come back, all of them, in the order
-    /// they were typed. The mark set behind them must also be storable — a
-    /// chain that round-trips only because it minted two marks the store will
-    /// merge is corrupt one save later.
-    #[test]
-    fn nested_emphasis_text_round_trips_byte_identically(text in nested_emphasis_text_strategy()) {
-        let (content, marks) = extract_inline_marks(&text);
-        assert_store_representable(&marks, &format!("parsing {text:?}"));
-        let emitted = render_lossless(&content, &marks)
-            .unwrap_or_else(|e| panic!("render_lossless({text:?}) bailed: {e}"));
-        prop_assert_eq!(
-            &emitted,
-            &text,
-            "{:?} parsed to content {:?} + marks {:?}",
-            text,
-            content,
-            marks
-        );
-        assert_fixed_point(&content, &marks, 3);
-    }
+    })
+    .run(&nested_emphasis_text_strategy(), |text| {
+        authored_text_round_trips_byte_identically(&text);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// The chains above with a word of slack before a level's inner emphasis

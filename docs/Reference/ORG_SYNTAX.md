@@ -208,6 +208,12 @@ write-back raises `WritebackLossy` for that file
 (`models.rs`, `check_block_reads_back`). The keywords are the ones the file
 declares in `#+TODO:`, else the defaults.
 
+A render loss names the block, the property or block field, the exact stored
+value and what the file does with it (`RenderLoss`, `LossKind` in
+`crates/holon-api/src/file_render.rs`). A write raises no `WritebackLossy` for
+the kinds that `LossKind::told_by_a_write` answers with false, such as a
+number property. An edit through MCP passes such a loss too.
+
 ### Emphasis borders
 
 Holon reads bold, italic, underline, strike-through, verbatim and code where

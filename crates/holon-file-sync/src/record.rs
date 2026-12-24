@@ -1,0 +1,615 @@
+//! What the last sync left, and the store that keeps it over a restart.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use holon_api::BlockWriteField;
+use holon_api::RenderLoss;
+use holon_api::Value;
+
+use crate::file_port::DiskSeen;
+use crate::file_port::FileChange;
+use crate::file_port::SlotName;
+use crate::format::FormatVersion;
+use crate::store_port::MovedFrom;
+use crate::store_port::StoreVersion;
+use crate::store_port::StoredBlock;
+use crate::types::ChangeNo;
+use crate::types::FileKey;
+use crate::types::LineId;
+use crate::types::PageId;
+use crate::types::Reason;
+use crate::types::Stamp;
+use crate::types::TextHash;
+use crate::types::WallTime;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRecord {
+    pub file: FileKey,
+    /// The page that the file names. Two files can name one page; one of them
+    /// has a [`Refusal`] then.
+    pub page: PageId,
+    pub base: Base,
+    /// The path at which `base` was the text of the file, when it is another
+    /// one: a person renamed the file, and no take-in has seen the new name.
+    pub base_file: Option<FileKey>,
+    /// The version of the store that this record was made with. `None`: not
+    /// known, so no line counts as deleted in the store.
+    pub store: Option<StoreVersion>,
+    /// All values that the store had for the page at the last sync, hashed as
+    /// [`crate::notice::Versions::page`]. Read only when `format` is another
+    /// version; `None`: each line counts as edited in Holon.
+    pub stored: Option<TextHash>,
+    /// False for a record from before this sync: its base does not show that
+    /// the two sides ever agreed, so the file is taken in before a write.
+    pub paired: bool,
+    /// `None`: not known.
+    pub format: Option<FormatVersion>,
+    /// The last save of the page that Holon did not write, also one of the text
+    /// that both sides had. `None`: none is known.
+    pub saved: Option<Stamp>,
+    /// The lines of `base` whose word a slot text replaced in the store without
+    /// a copy, with the time of the save of that slot. A later save of the page
+    /// that still shows such a word chose it.
+    pub over: BTreeMap<LineId, i128>,
+    /// The store can already hold this text of the file, which is newer than
+    /// the base. While the file shows another one, no line of it is deleted,
+    /// and a text that it replaces is kept. Only a take-in or a write that
+    /// ended well takes the mark away.
+    pub being_taken_in: Option<TakenText>,
+    /// The title that this take-in takes from the page and that no file shows.
+    /// The user learns it when the store does not have it any more.
+    pub old_title: Option<String>,
+    pub open_write: Option<OpenWrite>,
+    /// Only the lines that are not plain.
+    pub lines: BTreeMap<LineId, LineMark>,
+    /// Ids that were given to lines and are not in the file yet.
+    pub new_ids: Vec<NewId>,
+    pub refusal: Option<Refusal>,
+    /// Refused as a second file while the other one could not be read, and
+    /// never beside a text of it: the file can be the renamed one, so its text
+    /// is no old copy.
+    pub home_unread: bool,
+    pub waits: Vec<Wait>,
+    pub owes: BTreeSet<Owed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakenText {
+    Known(TextHash),
+    /// Also when it can be more than one text.
+    NotKnown,
+}
+
+/// `certain`: no take-in and no write was open as the file went. Else a line
+/// that the store lacks can be one that a stopped take-in deleted, and a new
+/// file that shows it keeps it.
+pub(crate) fn version_of_row(store: Option<StoreVersion>, certain: bool) -> Option<StoreVersion> {
+    planted_faults::fault!(
+        "holon-file-sync::a-line-that-a-stopped-take-in-deleted-goes-from-the-new-file-of-its-page",
+        store.filter(|_| certain),
+        store
+    )
+}
+
+impl FileRecord {
+    /// The version of the store for the row of a page that loses its file.
+    pub(crate) fn store_without_file(&self) -> Option<StoreVersion> {
+        let certain = self.being_taken_in.is_none() && self.open_write.is_none();
+        planted_faults::fault!(
+            "holon-file-sync::a-page-without-a-file-forgets-the-version-of-the-store",
+            version_of_row(self.store.clone(), certain),
+            None
+        )
+    }
+
+    /// No sync had the file: its page can be made from the path and is no fact.
+    pub(crate) fn only_refused(&self) -> bool {
+        matches!(self.base, Base::None) && self.open_write.is_none()
+    }
+
+    /// What a [`Wait`] for this record holds: the text of the last sync and the
+    /// marks. Not the time that a pasted line has left, which
+    /// each save can change.
+    pub(crate) fn synced(&self) -> Option<TextHash> {
+        let Base::Known { text, .. } = &self.base else {
+            return None;
+        };
+        let mark = |(id, mark): (&LineId, &LineMark)| {
+            let kind = match mark {
+                LineMark::Copy => "copy",
+                LineMark::Waits { was: Some(_), .. } => "gone",
+                LineMark::Waits { was: None, .. } => "new",
+                LineMark::ReadOnly => "readonly",
+                LineMark::NotOut => "notout",
+            };
+            format!("{kind} {}\n", id.as_str())
+        };
+        let marks = planted_faults::fault!(
+            "holon-file-sync::a-wait-for-a-page-does-not-see-its-marks",
+            self.lines.iter().map(mark).collect(),
+            String::new()
+        );
+        Some(TextHash::of(&format!("{:?}\n{marks}", TextHash::of(text))))
+    }
+
+    /// The page of a text at this path that names none. Only the id in its text
+    /// made a refused copy one of its page.
+    pub(crate) fn page_without_id(&self) -> PageId {
+        let was_copy = self.only_refused()
+            && (self.refusal.as_ref())
+                .is_some_and(|refusal| matches!(refusal.cause, Cause::SecondFile { .. }));
+        if planted_faults::fault!(
+            "holon-file-sync::a-text-without-an-id-at-the-path-of-a-refused-copy-is-that-copy",
+            was_copy,
+            false
+        ) {
+            crate::lines::page_of_file(&self.file)
+        } else {
+            self.page.clone()
+        }
+    }
+}
+
+impl TakenText {
+    /// The mark when a take-in of this text begins and `before` still stands.
+    pub(crate) fn over(self, before: Option<TakenText>) -> TakenText {
+        let mark = match before {
+            Some(before) if before != self => planted_faults::fault!(
+                "holon-file-sync::a-second-text-replaces-the-one-that-the-mark-names",
+                TakenText::NotKnown,
+                self
+            ),
+            _ => self,
+        };
+        planted_faults::fault!(
+            "holon-file-sync::the-mark-does-not-know-its-text",
+            mark,
+            TakenText::NotKnown
+        )
+    }
+}
+
+/// The text that both sides had at the last sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    Known {
+        text: Arc<str>,
+        /// Of the file that held the text. `None`: not known, so the file is
+        /// read.
+        stamp: Option<Stamp>,
+    },
+    /// There was no sync yet.
+    None,
+    /// There was one, and its text cannot be read. No side wins in silence.
+    NotKnown(Reason),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineMark {
+    /// The file holds the line as a copy. Its text is no base of the line.
+    Copy,
+    /// Read, but not taken in: it waits for another file. The line can be gone
+    /// from this file; `was` is then its base.
+    Waits {
+        /// The line at the last sync; `None`: it is new in this file.
+        was: Option<Box<StoredBlock>>,
+        /// The time awake after which a pasted line becomes a line of its own.
+        left: Option<Duration>,
+        /// The file of the page went with the line, and Holon wrote the next
+        /// one without it. So the user did not cut it there.
+        with_file: bool,
+        /// For a pasted line: the line in its old file when it was pasted.
+        /// `None`: not known, as in a record without this value.
+        original: Option<Box<StoredBlock>>,
+    },
+    ReadOnly,
+    /// Holon deleted it, and no write has shown yet that the file lacks it. A
+    /// file without the line says nothing about the user until then.
+    NotOut,
+}
+
+/// The line had no id in the file at this place of its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewId {
+    /// The id that [`crate::format::Parsed`] gave it.
+    pub place: LineId,
+    pub id: LineId,
+    /// Its text, so that a file that changed in the meantime gives the id to no
+    /// other line.
+    pub text: TextHash,
+}
+
+/// Work that follows from a text and is not done yet. Doing it two times is
+/// harmless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Owed {
+    Rows,
+    Images,
+    HistoryEntry(ChangeNo),
+    Command(Wrote),
+}
+
+/// What the command of the user is told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wrote {
+    File,
+    Removal,
+}
+
+/// Saved before the first step on the disk, also for a new file and a removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWrite {
+    pub change: FileChange,
+    /// The lines whose text in the file this write changes.
+    pub lines: BTreeSet<LineId>,
+    pub slot: SlotName,
+}
+
+/// A file that came off a page. Another program can still have it open, so it
+/// lives longer than its write and longer than the record of its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotRow {
+    pub name: SlotName,
+    pub page: PageId,
+    pub file: FileKey,
+    /// The next take-in compares with this text: what came off, and after a
+    /// take-in the text that was taken in with the lines that it lacked.
+    pub old: Base,
+    /// The ids of the lines that have none in `old`. The page can have newer
+    /// lines with the same text, so its base does not tell which ones they are.
+    pub new_ids: Vec<NewId>,
+    /// The text that was decided last. Another text in the slot is news.
+    pub decided: (Stamp, TextHash),
+    pub came_off: WallTime,
+    pub changed: Option<WallTime>,
+    /// The lines whose text of `old` the page brought back as an edit. `old`
+    /// proves nothing for them: an edit in this slot is a conflict. A line goes
+    /// when a take-in of this slot changes its text of `old`.
+    pub back: BTreeSet<LineId>,
+    /// The lines that somebody pasted into this slot while they lived on
+    /// another page. `old` does not prove that this page had them.
+    pub pasted: BTreeSet<LineId>,
+    /// The version of the store that has the text that was taken in last, as
+    /// for [`FileRecord::store`]. `None` before the first take-in.
+    pub store: Option<StoreVersion>,
+    /// For how long this file was the page.
+    pub was_page_for: Duration,
+    /// The page of the text in the slot.
+    pub holds: Holds,
+}
+
+/// A person can put the file of another page at the path just before Holon
+/// writes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holds {
+    /// The page of the row, or a text that names no page.
+    Own,
+    Other(PageId),
+    /// The text was cut or cannot be parsed, so it can be of any page.
+    NotKnown,
+}
+
+/// Why a page of the store has no file, though it had one. Nothing else shows
+/// this at a start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoFile {
+    pub page: PageId,
+    pub why: WhyNoFile,
+    pub base: Base,
+    /// The path at which `base` was the text of the file: a person can rename a
+    /// file two times before a take-in sees it.
+    pub base_file: FileKey,
+    /// Those of the record that ended: a line that waits is in no base.
+    pub lines: BTreeMap<LineId, LineMark>,
+    /// As [`FileRecord::store`]. `None` too when the store could hold a text
+    /// newer than `base` as the record ended.
+    pub store: Option<StoreVersion>,
+    /// The state of the page in the store that the user is asked about. `None`:
+    /// the user is not asked.
+    pub state: Option<TextHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhyNoFile {
+    /// The file went, and Holon has a text of the page that was in no file.
+    GoneWithNews,
+    /// The file of another page took its place.
+    Replaced { by: PageId, at: FileKey },
+    /// The user removed the file `at`, and the page still has to leave the
+    /// store.
+    Going { at: FileKey },
+}
+
+/// The values of a deleted line that its file did not show, and all values when
+/// Holon wrote them over an older text a short time before; none when Holon
+/// deleted it, because its values went with it. The line can come
+/// back in another file, so no record of a file holds them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hidden {
+    pub line: LineId,
+    pub fields: Vec<(BlockWriteField, Value)>,
+    /// Only for a page that went with its file: the lines of its last sync that
+    /// it lacked then. One that Holon had moved to another page is no paste when
+    /// the file comes back.
+    pub moved_off: Vec<StoredBlock>,
+    pub at: WallTime,
+}
+
+impl Hidden {
+    /// The save of a row without values can land after a newer row of its line.
+    pub fn replaces(&self, old: &Self) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::a-late-row-without-values-replaces-the-newer-values",
+            old.at <= self.at || old.fields.is_empty() && !self.fields.is_empty(),
+            true
+        )
+    }
+}
+
+/// The values that the text of a kept copy does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptRow {
+    pub at: FileKey,
+    pub lost: Vec<RenderLoss>,
+    pub saved: WallTime,
+}
+
+impl KeptRow {
+    /// The row of the copy after this one lands on `old`. The same text of a
+    /// page makes no second copy, so one copy can stand for values that went at
+    /// two times.
+    pub fn over(mut self, old: Option<&Self>) -> Self {
+        let old = old.map(|old| old.lost.clone()).unwrap_or_default();
+        let mut lost = planted_faults::fault!(
+            "holon-file-sync::a-second-copy-with-the-same-text-takes-the-earlier-values-away",
+            old,
+            Vec::new()
+        );
+        for loss in self.lost {
+            if !lost.contains(&loss) {
+                lost.push(loss);
+            }
+        }
+        self.lost = lost;
+        self
+    }
+}
+
+/// One entry for a line, over all files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineNote {
+    /// The user deleted it in the file while Holon had changed it.
+    PutBack { line: LineId, seen: TextHash },
+    /// Holon's side stood over what the file said.
+    Overruled { line: LineId, what: Overruled },
+    /// The page lost this name: a new name of its file took the place of the
+    /// title, or the file could not stay at the path where a person put it.
+    OldTitle { page: PageId, title: String },
+    /// A saved text lacks these lines, and nothing says whether its user
+    /// deleted them or never saw them: they stay. One entry for each text: of
+    /// the page (`by` is `None`) and of each slot.
+    Lacking {
+        page: PageId,
+        by: Option<SlotName>,
+        lines: BTreeSet<LineId>,
+    },
+    /// It lives in another document now, with a new id. `told`: the late texts
+    /// of the old line that are in a kept copy.
+    MovedTo {
+        new: LineId,
+        from: MovedFrom,
+        source: SourceLeft,
+        told: BTreeSet<TextHash>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overruled {
+    /// Both sides moved it; Holon's place stood.
+    Place,
+    /// It was deleted, and it lives on from a copy in a file. Values that the
+    /// file does not show can be missing.
+    Life,
+    /// The pasted text is an older text of the line; Holon's text stood.
+    OldText,
+}
+
+/// How far the second half of a move between two documents is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceLeft {
+    /// The old line still lives.
+    NotYet,
+    Yes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub cause: Cause,
+    /// The text that was refused; `None` when the cause is not in the text.
+    pub saw: Option<TextHash>,
+    /// The ids that stand in that text, see [`crate::format::Format::ids_in`].
+    pub names: BTreeSet<LineId>,
+    /// The state of the page in the store that was refused.
+    pub page: Option<TextHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// Another file is the home of the page.
+    SecondFile { home: FileKey },
+    /// The file was emptied.
+    Emptied,
+    /// The text of the file is no page of this format.
+    NoPage(Reason),
+    /// The text ends in the middle of a letter and stays so.
+    CutInLetter,
+    /// The format cannot hold a line of Holon; the reason names it. Only an
+    /// edit of this line helps.
+    CannotWrite(Reason),
+    /// The file of a shared page has no base, and the store does not hold the
+    /// page: the file can be the only copy.
+    ShareNotHere,
+    /// The title of the page gives no path.
+    NoPath(Reason),
+    /// Another page has this path.
+    PathTaken { by: PageId },
+    /// The disk will not take this change before the user changes something.
+    DiskRefuses(Reason),
+    /// The text that Holon wants to write lacks a line that is on the page.
+    WouldLose { line: LineId },
+    /// A file that came off has a second name.
+    SecondNameOfSlot { slot: SlotName },
+}
+
+/// A decision that waits for a row of the net. It is made again when the row
+/// does not hold this any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub row: Row,
+    pub held: Held,
+}
+
+/// What a row held when a decision was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Text(TextHash),
+    /// A file is there, or its folder, and it cannot be read.
+    Unreadable,
+    /// The row or its file was not there.
+    Nothing,
+}
+
+impl Held {
+    pub fn on_disk(seen: &DiskSeen) -> Self {
+        match seen {
+            DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) => {
+                Self::Text(TextHash::of(&shown.text))
+            }
+            DiskSeen::Unreadable(_) | DiskSeen::FolderNotPresent => Self::Unreadable,
+            DiskSeen::Gone(_) => Self::Nothing,
+        }
+    }
+}
+
+impl From<Option<TextHash>> for Held {
+    fn from(hash: Option<TextHash>) -> Self {
+        hash.map_or(Self::Nothing, Self::Text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Row {
+    Record(FileKey),
+    OnDisk(FileKey),
+    Page(PageId),
+    Slot(SlotName),
+    /// The file waits until no other file has this path, the one of its page.
+    FreePath(FileKey),
+}
+
+/// Its row went with the last commits of the records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostSlot {
+    pub name: SlotName,
+    /// Read as [`crate::file_port::FilePort::read_slot`] does.
+    pub now: DiskSeen,
+}
+
+/// All that a start finds. A part that cannot be read says so in its own row
+/// and stops no other row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Loaded {
+    pub files: Vec<FileRecord>,
+    pub slots: Vec<SlotRow>,
+    pub no_file: Vec<NoFile>,
+    pub hidden: Vec<Hidden>,
+    pub kept: Vec<KeptRow>,
+    pub notes: Vec<LineNote>,
+    /// Files in a slot folder that no row names.
+    pub lost_slots: Vec<LostSlot>,
+    /// The saved notes were damaged and are moved aside.
+    pub notes_lost: Option<Reason>,
+    /// One for each saved row that cannot be read and that no record stands
+    /// for. The core shows each as a notice of the vault.
+    pub damaged: Vec<Reason>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordChange {
+    /// Sets only [`FileRecord::being_taken_in`] in the saved row, and
+    /// [`FileRecord::old_title`] when it has one. A file
+    /// without a record gets a row that a later load leaves out: without a base
+    /// no line is deleted and each replaced text is kept, with the mark or
+    /// without it. The sender has compared `text` with the mark that is saved.
+    Mark {
+        file: FileKey,
+        text: TakenText,
+        old_title: Option<String>,
+    },
+    /// The whole record.
+    Record(Arc<FileRecord>),
+    /// The same commit takes away the rows of typed tables that came from the
+    /// text of this file. Only when the saved record of the file belongs to
+    /// this page: a job saves the record of its own page itself, and the sender
+    /// does not know yet that it stands there.
+    End {
+        file: FileKey,
+        page: PageId,
+    },
+    Slot(SlotRow),
+    EndSlot(SlotName),
+    NoFile(NoFile),
+    EndNoFile(PageId),
+    /// In the same save as the mark of the take-in that deletes the line, or as
+    /// the first record after Holon deleted it (then without values). Goes in
+    /// only when it [`Hidden::replaces`] the row of the line.
+    Hidden(Hidden),
+    /// The line is back and saved, or its time is over. Ends only the row of
+    /// this time: this save can land after a newer row of the line.
+    EndHidden {
+        line: LineId,
+        at: WallTime,
+    },
+    /// In the same save as the mark of the take-in that makes the copy. Goes in
+    /// [`KeptRow::over`] the row of the copy.
+    Kept(KeptRow),
+    /// The copy is gone. Ends only the row of this time, as
+    /// [`RecordChange::EndHidden`].
+    EndKept {
+        copy: FileKey,
+        saved: WallTime,
+    },
+    Notes(Vec<LineNote>),
+    /// The history entry of a page that a file brought in.
+    History {
+        page: PageId,
+        no: ChangeNo,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct RecordError(pub Reason);
+
+#[async_trait]
+pub trait RecordPort: Send + Sync {
+    /// An error means that the sync cannot start.
+    async fn load(&self) -> Result<Loaded, RecordError>;
+
+    /// One commit for all of them. A base text is on the disk before the row
+    /// that names it. The notes are on the disk before the commit: a note that
+    /// is there twice is harmless, one that is lost is not. All saves land in
+    /// the order of their starts. One that ended with an error can have landed.
+    async fn save(&self, changes: &[RecordChange]) -> Result<(), RecordError>;
+}
+
+/// Does what [`Owed`] names. The history entry is no part of it: that one goes
+/// into the commit of its record.
+#[async_trait]
+pub trait FollowPort: Send + Sync {
+    async fn follow(&self, file: &FileKey, text: &str, what: Owed) -> Result<(), Reason>;
+}

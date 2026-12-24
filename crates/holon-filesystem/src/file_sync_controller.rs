@@ -12794,7 +12794,11 @@ impl FileSyncController {
         let Some(disclosure) = &self.writeback_disclosure else {
             return rendered.map(|r| r.text);
         };
-        match rendered {
+        let told = |mut r: Rendered| {
+            r.losses.retain(|l| l.kind.told_by_a_write());
+            r
+        };
+        match rendered.map(told) {
             Ok(Rendered { text, losses }) if losses.is_empty() => {
                 disclosure.writeback_faithful(path);
                 Ok(text)

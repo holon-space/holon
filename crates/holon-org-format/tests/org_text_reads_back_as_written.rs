@@ -177,8 +177,24 @@ fn a_title_the_headline_reads_differently_is_a_loss() {
     let mut silent = Vec::new();
     for (page, title) in rows {
         let (text, losses, back) = round_trip(page, kid(title));
-        if losses.len() != 1 {
-            let read = back.iter().find(|b| b.id.id() == "kid");
+        let read = back.iter().find(|b| b.id.id() == "kid");
+        let fields: Vec<&str> = [
+            ("task_state", read.is_some_and(|b| b.task_state().is_some())),
+            ("priority", read.is_some_and(|b| b.priority().is_some())),
+            ("tags", read.is_some_and(|b| !b.tags().to_vec().is_empty())),
+            ("content", true),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect();
+        let named: Vec<bool> = fields
+            .iter()
+            .map(|field| {
+                let of_field = format!("block block:kid: {field} ");
+                losses.iter().any(|l| l.starts_with(&of_field))
+            })
+            .collect();
+        if losses.len() != fields.len() || named.contains(&false) {
             silent.push(format!(
                 "{title:?} reads back as {:?}, losses {losses:?}\n{text}",
                 read.map(|b| (
@@ -652,7 +668,14 @@ fn a_header_value_the_file_cannot_hold_is_a_loss() {
     ));
     document.set_file_title(Some("two\nlines".to_string()));
     let (text, losses) = render(&document, &blocks);
-    assert_eq!(losses.len(), 1, "{text}");
+    let title = format!(
+        r#" {} "two\nlines" reads back from the file as "two""#,
+        holon_org_format::models::org_props::TITLE
+    );
+    assert!(
+        losses.iter().any(|l| l.contains(&title)),
+        "{losses:?}\n{text}"
+    );
 }
 
 /// A keyword line written in Emacs in a block's text is not block text: it is

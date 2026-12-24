@@ -1,0 +1,1016 @@
+//! The lines of the net: which work goes first, and what one step costs.
+
+use std::fmt::Debug;
+
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
+
+use super::*;
+
+fn is_change(transition: &str) -> bool {
+    pool_of(transition) == Some(ONE_CHANGE)
+}
+
+/// Longer than a slot must hold still, shorter than the time limit of a job.
+const ROUND_S: u64 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Start {
+    transition: String,
+    subject: String,
+    /// The number of jobs that had started when its subject began to wait.
+    since: Option<usize>,
+}
+
+/// A vault and a store in which each call works. Only the job that changes
+/// something waits until the test ends it.
+struct World {
+    hand: Hand,
+    disk: BTreeMap<FileKey, Shown>,
+    slots: BTreeMap<SlotName, (SlotRow, Shown)>,
+    store: u64,
+    /// While `false` the save of the store runs on.
+    store_saves: bool,
+    /// Each job in the order of the starts.
+    jobs: Vec<Start>,
+    /// Per subject: as [`Start::since`].
+    waits: BTreeMap<String, usize>,
+}
+
+fn name(n: usize) -> String {
+    format!("p{n:05}")
+}
+
+fn file_of(n: usize) -> FileKey {
+    FileKey::parse(&format!("{}.org", name(n))).expect("a path")
+}
+
+fn page_of(n: usize) -> PageId {
+    PageId::parse(&format!("block:{}", name(n))).expect("an id")
+}
+
+fn page_record(n: usize, on_disk: &Shown) -> FileRecord {
+    FileRecord {
+        file: file_of(n),
+        page: page_of(n),
+        ..record(on_disk)
+    }
+}
+
+/// `slot` is the name of the slot, `n` its page.
+fn slot_of(slot: &str, n: usize) -> SlotRow {
+    SlotRow {
+        file: file_of(n),
+        page: page_of(n),
+        ..slot_row(slot, 0)
+    }
+}
+
+impl World {
+    /// Pages with a file; the first `edited` files changed while Holon was off.
+    /// Each start writes each other page once.
+    fn start(pages: usize, edited: usize, slots: Vec<SlotRow>) -> Self {
+        let before = shown("A", 1);
+        let files = (0..pages).map(|n| page_record(n, &before)).collect();
+        let hand = Hand::start(Loaded {
+            files,
+            slots: slots.clone(),
+            ..Loaded::default()
+        });
+        let text = |n| {
+            if n < edited {
+                shown("E", 9)
+            } else {
+                before.clone()
+            }
+        };
+        let mut world = Self {
+            hand,
+            disk: (0..pages).map(|n| (file_of(n), text(n))).collect(),
+            slots: slots
+                .into_iter()
+                .map(|row| (row.name.clone(), (row, shown("B", 2))))
+                .collect(),
+            store: 0,
+            store_saves: true,
+            jobs: Vec::new(),
+            waits: (edited..pages)
+                .map(|n| (page_of(n).as_str().to_string(), 0))
+                .collect(),
+        };
+        world.settle();
+        world
+    }
+
+    /// The jobs of the start ended.
+    fn rested(mut self) -> Self {
+        self.until_no_job_runs();
+        assert!(self.waits.is_empty(), "{:?}", self.waits);
+        self.jobs.clear();
+        self
+    }
+
+    fn waits_from_now(&mut self, subject: &str) {
+        self.waits
+            .entry(subject.to_string())
+            .or_insert(self.jobs.len());
+    }
+
+    fn event(&mut self, event: Event) {
+        let from = self.hand.open.len();
+        self.hand.event(event);
+        LONGEST.with_borrow_mut(|longest| {
+            if let Some(longest) = longest {
+                self.count_the_lines(longest);
+            }
+        });
+        for effect in &self.hand.open[from..] {
+            let run = &self.hand.sync.running[&effect.id];
+            if is_change(&run.transition) {
+                let subject = run.subject.to_string();
+                self.jobs.push(Start {
+                    transition: run.transition.to_string(),
+                    since: self.waits.remove(&subject),
+                    subject,
+                });
+            }
+        }
+    }
+
+    /// Keeps the most entries that each class of a line had after an event.
+    fn count_the_lines(&self, longest: &mut BTreeMap<String, usize>) {
+        let sync = &self.hand.sync;
+        for line in LINES {
+            for class in sync.subjects(line) {
+                let entries = sync.exec.tokens().row(line, &class).count();
+                let most = longest.entry(format!("{line} {class:?}")).or_default();
+                *most = entries.max(*most);
+            }
+        }
+    }
+
+    fn pages_change(&mut self, pages: Vec<PageId>) {
+        self.store += 1;
+        for page in &pages {
+            self.waits_from_now(page.as_str());
+        }
+        self.event(Event::StoreChanged {
+            doc: StoreDoc::Global,
+            no: ChangeNo(self.store),
+            pages,
+            from_device: false,
+        });
+    }
+
+    fn slot_changes_beside_its_job(&mut self, n: usize, new: Shown) {
+        let slot = format!("s{n}");
+        let i = self.running_job();
+        if i.is_some_and(|i| *self.hand.sync.running[&self.hand.open[i].id].subject == *slot) {
+            self.slots.get_mut(&SlotName(slot)).expect("a slot").1 = new;
+        }
+    }
+
+    fn edit_file(&mut self, n: usize, new: Shown) {
+        self.disk.insert(file_of(n), new);
+        self.waits_from_now(file_of(n).as_str());
+        self.event(Event::FileTouched(file_of(n)));
+    }
+
+    /// Ends all calls but the one job.
+    fn settle(&mut self) {
+        self.settle_with(|_, _| {});
+    }
+
+    fn settle_with(&mut self, mut before_look: impl FnMut(&SlotName, &mut Shown)) {
+        loop {
+            let running = &self.hand.sync.running;
+            let saves = self.store_saves;
+            let ends = |e: &Effect| {
+                !is_change(&running[&e.id].transition)
+                    && (saves || !matches!(e.work, Work::SaveStore(_)))
+            };
+            let Some(i) = self.hand.open.iter().position(ends) else {
+                return;
+            };
+            if let Work::LookSlot { slot, .. } = &self.hand.open[i].work {
+                let (_, text) = self.slots.get_mut(slot).expect("a slot of this vault");
+                before_look(slot, text);
+            }
+            self.end(i);
+        }
+    }
+
+    fn running_job(&self) -> Option<usize> {
+        let running = &self.hand.sync.running;
+        self.hand
+            .open
+            .iter()
+            .position(|e| is_change(&running[&e.id].transition))
+    }
+
+    fn end_job(&mut self) -> bool {
+        let job = self.running_job();
+        if let Some(i) = job {
+            self.end(i);
+        }
+        job.is_some()
+    }
+
+    fn end(&mut self, i: usize) {
+        let effect = self.hand.open.remove(i);
+        let end = match &effect.work {
+            Work::Scan { .. } => End::Scan(Ok(Listing {
+                files: self
+                    .disk
+                    .iter()
+                    .map(|(file, text)| Listed {
+                        file: file.clone(),
+                        stamp: text.stamp,
+                        kind: ListedKind::Page,
+                    })
+                    .collect(),
+                still: true,
+                unreadable: Vec::new(),
+            })),
+            Work::Look(file) => sees_page(DiskSeen::Text(self.disk[file].clone())),
+            Work::LookSlot { slot, text: false } => {
+                End::LookSlot(SlotSeen::Stamp(self.slots[slot].1.stamp))
+            }
+            Work::LookSlot { slot, text: true } => {
+                End::SlotText(DiskSeen::Text(self.slots[slot].1.clone()))
+            }
+            Work::Job(Job::TakeIn(file)) => self.synced(file.clone()),
+            Work::Job(Job::WriteOut(page)) => {
+                let name = page.as_str().strip_prefix("block:").expect("a page");
+                self.synced(FileKey::parse(&format!("{name}.org")).expect("a path"))
+            }
+            Work::Job(Job::TakeSlot(slot)) => {
+                // It reads the last text of the slot.
+                self.waits.remove(&slot.0);
+                let (row, text) = self.slots.get_mut(slot).expect("a slot of this vault");
+                row.decided = (text.stamp, TextHash::of(&text.text));
+                row.old = Base::Known {
+                    text: text.text.clone(),
+                    stamp: Some(text.stamp),
+                };
+                End::Job(Box::new(JobEnd {
+                    after: Some(After {
+                        changes: vec![RecordChange::Slot(row.clone())],
+                        ..After::default()
+                    }),
+                    ..JobEnd::default()
+                }))
+            }
+            Work::RemoveSlot(slot) => {
+                self.slots.remove(slot).expect("a slot of this vault");
+                End::RemoveSlot(SlotEnd::Removed)
+            }
+            Work::SaveStore(_) => End::SaveStore(Ok(ChangeNo(self.store))),
+            Work::SaveRecords(_) => End::SaveRecords(Ok(())),
+            other => panic!("not in this vault: {other:?}"),
+        };
+        self.event(Event::Ended(effect.id, Ended(end)));
+    }
+
+    /// The last text of the file is the base now, so no take-in is owed.
+    fn synced(&mut self, file: FileKey) -> End {
+        self.waits.remove(file.as_str());
+        let n = file.as_str()[1..6].parse().expect("the number of a page");
+        // The first write of a page opens its record, then makes its file.
+        let opened = (!self.disk.contains_key(&file)).then(|| FileRecord {
+            base: Base::None,
+            open_write: Some(crate::record::OpenWrite {
+                change: crate::file_port::FileChange::New {
+                    path: file.clone(),
+                    text: "A".into(),
+                },
+                slot: SlotName("first".into()),
+                lines: BTreeSet::new(),
+            }),
+            ..page_record(n, &shown("A", 1))
+        });
+        let on_disk = self
+            .disk
+            .entry(file.clone())
+            .or_insert_with(|| shown("A", 1));
+        End::Job(Box::new(JobEnd {
+            opened,
+            seen: Some(DiskSeen::Text(on_disk.clone())),
+            path: Some(file),
+            after: Some(After {
+                changes: vec![RecordChange::Record(Arc::new(page_record(n, on_disk)))],
+                ..After::default()
+            }),
+            ..JobEnd::default()
+        }))
+    }
+
+    /// The slots with a text that no job took in, wait.
+    fn slots_with_news_wait(&mut self) {
+        let news: Vec<String> = self
+            .slots
+            .iter()
+            .filter(|(_, (row, text))| row.decided != (text.stamp, TextHash::of(&text.text)))
+            .map(|(slot, _)| slot.0.clone())
+            .collect();
+        for slot in news {
+            self.waits_from_now(&slot);
+        }
+    }
+
+    fn time_goes_on(&mut self) {
+        self.hand.clock += ROUND_S;
+        self.event(Event::Due);
+    }
+
+    fn until_no_job_runs(&mut self) {
+        while self.end_job() {
+            self.settle();
+        }
+    }
+}
+
+/// The fixed cases first, then `cases` drawn ones.
+fn for_each_case<C: Clone + Debug>(
+    cases: u32,
+    fixed: Vec<C>,
+    drawn: impl Strategy<Value = C>,
+    check: impl Fn(C),
+) {
+    for case in fixed {
+        println!("fixed case {case:?}");
+        check(case);
+    }
+    let cases = ProptestConfig::default().cases.min(cases);
+    TestRunner::new(ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })
+    .run(&drawn, |case| {
+        check(case);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn bit(mask: u8, n: usize) -> bool {
+    mask >> n & 1 == 1
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Writes,
+    TakeIns,
+    Slots,
+}
+
+/// In each round some subjects change, also those that wait already, while one
+/// job runs; then this job ends.
+fn goes_after_at_most_one_job_of_each_other(kind: Kind, subjects: usize, rounds: &[u8]) {
+    let slots = match kind {
+        Kind::Slots => (0..subjects)
+            .map(|n| slot_of(&format!("s{n}"), n))
+            .collect(),
+        Kind::Writes | Kind::TakeIns => Vec::new(),
+    };
+    let mut world = World::start(subjects, 0, slots).rested();
+    let mut version = 10;
+    let mut next_text = || {
+        version += 1;
+        shown(&format!("C{version}"), version)
+    };
+    let quiet = std::iter::repeat_n(0, subjects + 3);
+    for mask in rounds.iter().copied().chain(quiet) {
+        world.slots_with_news_wait();
+        world.time_goes_on();
+        world.settle_with(|slot, text| {
+            let n = slot.0[1..].parse().expect("the number of a slot");
+            if bit(mask, n) {
+                *text = next_text();
+            }
+        });
+        for n in (0..subjects).filter(|n| bit(mask, *n)) {
+            match kind {
+                Kind::Writes => world.pages_change(vec![page_of(n)]),
+                Kind::TakeIns => world.edit_file(n, next_text()),
+                // The job reads a newer text than the last look.
+                Kind::Slots => world.slot_changes_beside_its_job(n, next_text()),
+            }
+            world.settle();
+        }
+        world.end_job();
+        world.settle();
+    }
+    let table = || format!("{:?}\n{}", world.jobs, world.hand.table());
+    assert!(
+        world.waits.is_empty(),
+        "{:?} wait\n{}",
+        world.waits,
+        table()
+    );
+    for (at, job) in world.jobs.iter().enumerate() {
+        let before = &world.jobs[job.since.unwrap_or(at)..at];
+        let others: BTreeSet<_> = before.iter().map(|j| (&j.transition, &j.subject)).collect();
+        assert_eq!(others.len(), before.len(), "{job:?}\n{}", table());
+    }
+}
+
+// With two subjects the save after a job lets the other one go first in any
+// order.
+#[test]
+fn work_that_waits_goes_after_at_most_one_job_of_each_other_subject() {
+    let all_the_time = |kind| (kind, 3, vec![0xff; 12]);
+    for_each_case(
+        32,
+        vec![
+            all_the_time(Kind::Writes),
+            all_the_time(Kind::TakeIns),
+            all_the_time(Kind::Slots),
+            // The first slot has a new text again before the last one had its
+            // turn.
+            (Kind::Slots, 5, vec![0xff; 12]),
+        ],
+        (
+            prop_oneof![Just(Kind::Writes), Just(Kind::TakeIns), Just(Kind::Slots)],
+            3..=5_usize,
+            prop::collection::vec(prop_oneof![Just(0xff), any::<u8>()], 1..16),
+        ),
+        |(kind, subjects, rounds)| {
+            goes_after_at_most_one_job_of_each_other(kind, subjects, &rounds)
+        },
+    );
+}
+
+/// The first `backlog` files changed while Holon was off; `writes` other pages
+/// change while Holon runs. The first of these has `compared` slots that each
+/// start compares with the store.
+fn backlog_and_writes_take_turns(
+    backlog: usize,
+    compared: usize,
+    writes: usize,
+    rounds: &[u8],
+    stop: bool,
+) {
+    let slots = (0..compared).map(|n| SlotRow {
+        changed: Some(WallTime(0)),
+        ..slot_of(&format!("s{n:03}"), backlog)
+    });
+    let mut world = World::start(backlog + writes, backlog, slots.collect());
+    let first_write = backlog;
+    let backlog = backlog + compared;
+    let mut stopped_at = usize::MAX;
+    for mask in rounds {
+        world.time_goes_on();
+        world.settle();
+        for n in (0..writes).filter(|n| bit(*mask, *n)) {
+            world.pages_change(vec![page_of(first_write + n)]);
+            world.settle();
+        }
+        world.end_job();
+        world.settle();
+    }
+    if stop {
+        stopped_at = world.jobs.len();
+        world.event(Event::Stop);
+        world.settle();
+    }
+    world.until_no_job_runs();
+
+    let table = || format!("{:?}\n{}", world.jobs, world.hand.table());
+    let of_backlog = |j: &Start| [TAKE_IN, TAKE_SLOT].contains(&&*j.transition);
+    let taken = |jobs: &[Start]| jobs.iter().filter(|j| of_backlog(j)).count();
+    assert!(
+        world.waits.is_empty(),
+        "{:?} wait\n{}",
+        world.waits,
+        table()
+    );
+    assert!(stop || taken(&world.jobs) == backlog, "{}", table());
+    let is_write = |(_, job): &(usize, &Start)| job.transition == WRITE_OUT;
+    for (at, write) in world.jobs.iter().enumerate().filter(is_write) {
+        let before = &world.jobs[..at];
+        let files = before.iter().filter(|j| j.transition == TAKE_IN).count();
+        // The slots of a page wait while the record of its write is saved.
+        let written = before.last().map(|j| &*j.subject);
+        let can_go = files < first_write || written != Some(page_of(first_write).as_str());
+        if at < stopped_at && taken(before) < backlog && can_go {
+            // The backlog waits for the first looks; one write can start
+            // before.
+            let Some(last) = before.last() else { continue };
+            assert!(
+                of_backlog(last),
+                "two writes before the backlog: {}",
+                table()
+            );
+        }
+        // The page is compared with its file after the take-in of the file.
+        let since = write.since.or_else(|| {
+            let taken_in = |j: &Start| {
+                j.transition == TAKE_IN && write.subject == format!("block:{}", &j.subject[..6])
+            };
+            Some(before.iter().rposition(taken_in)? + 1)
+        });
+        let waited = &before[since.expect("only a page that changed")..];
+        // The write waits while the record of its own slot is saved.
+        let own_slot =
+            |j: &Start| j.transition == TAKE_SLOT && write.subject == page_of(first_write).as_str();
+        for two in waited.windows(2) {
+            assert!(
+                !of_backlog(&two[0]) || own_slot(&two[0]) || !of_backlog(&two[1]),
+                "{write:?} waited for two jobs of the backlog in a row: {}",
+                table()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_backlog_of_the_start_and_the_writes_take_turns() {
+    for_each_case(
+        32,
+        vec![
+            (4, 0, 3, vec![0xff; 10], false),
+            (6, 0, 3, vec![0xff; 3], true),
+            (1, 20, 3, vec![0xff; 6], false),
+        ],
+        (
+            1..=6_usize,
+            0..=6_usize,
+            1..=4_usize,
+            prop::collection::vec(prop_oneof![Just(0xff), any::<u8>()], 1..12),
+            any::<bool>(),
+        ),
+        |(backlog, compared, writes, rounds, stop)| {
+            backlog_and_writes_take_turns(backlog, compared, writes, &rounds, stop);
+        },
+    );
+}
+
+/// While `writes` other pages change all the time, the user edits page `edited`
+/// of the backlog after `rounds` jobs. The feed names all pages at the start:
+/// this is no edit.
+fn an_edited_page_leaves_the_backlog(backlog: usize, edited: usize, writes: usize, rounds: usize) {
+    let mut world = World::start(backlog + writes, backlog, Vec::new());
+    world.event(Event::FeedRestarted { pages: Vec::new() });
+    world.settle();
+    let others: Vec<PageId> = (backlog..backlog + writes).map(page_of).collect();
+    let mut edit_at = None;
+    for round in 0..rounds + 2 * (backlog + writes) + 4 {
+        if round == rounds {
+            edit_at = Some(world.jobs.len());
+            world.pages_change(vec![page_of(edited)]);
+        }
+        world.pages_change(others.clone());
+        world.settle();
+        world.end_job();
+        world.settle();
+    }
+    let edit_at = edit_at.expect("a round of the edit");
+    let table = || {
+        format!(
+            "edit at {edit_at}: {:?}\n{}",
+            world.jobs,
+            world.hand.table()
+        )
+    };
+    let take_in = |j: &Start| j.subject == file_of(edited).as_str();
+    let write = |j: &Start| j.subject == page_of(edited).as_str();
+    let after = &world.jobs[edit_at..];
+    if !world.jobs[..edit_at].iter().any(take_in) {
+        assert!(take_in(&after[0]), "{}", table());
+    }
+    let jobs = after.iter().position(write);
+    let jobs = jobs.unwrap_or_else(|| panic!("no write: {}", table()));
+    let subjects = |transition| {
+        let of_it = after[..jobs].iter().filter(|j| j.transition == transition);
+        of_it.map(|j| &j.subject).collect::<Vec<_>>()
+    };
+    let written = subjects(WRITE_OUT);
+    let once: BTreeSet<_> = written.iter().collect();
+    assert_eq!(once.len(), written.len(), "a page went twice: {}", table());
+    // One for each write, the one that ran, and its own.
+    assert!(subjects(TAKE_IN).len() <= written.len() + 2, "{}", table());
+}
+
+#[test]
+fn a_page_that_the_user_edits_takes_its_file_out_of_the_backlog() {
+    for_each_case(
+        32,
+        vec![(10, 9, 3, 1)],
+        (2..=8_usize, 1..=4_usize, 0..=10_usize).prop_flat_map(|(backlog, writes, rounds)| {
+            (Just(backlog), 0..backlog, Just(writes), Just(rounds))
+        }),
+        |(backlog, edited, writes, rounds)| {
+            an_edited_page_leaves_the_backlog(backlog, edited, writes, rounds);
+        },
+    );
+}
+
+/// Page 0 has `over` slots more than its limit; page 0 and `others` more pages
+/// change while Holon runs. The write of the start goes before the first looks
+/// at the slots; after them each slot can go.
+fn no_write_while_the_page_has_too_many_slots(over: usize, others: usize, rounds: &[u8]) {
+    let slots = (0..SLOTS_OF_PAGE + over)
+        .map(|n| slot_of(&format!("s{n:03}"), 0))
+        .collect();
+    let mut world = World::start(1 + others, 0, slots);
+    let of_start = world.jobs.len();
+    let quiet = std::iter::repeat_n(0, over + others + 3);
+    for mask in rounds.iter().copied().chain(quiet) {
+        world.time_goes_on();
+        world.settle();
+        for n in (0..=others).filter(|n| bit(mask, *n)) {
+            world.pages_change(vec![page_of(n)]);
+            world.settle();
+        }
+        world.end_job();
+        world.settle();
+    }
+    for (at, job) in world.jobs.iter().enumerate().skip(of_start) {
+        if job.transition == WRITE_OUT && job.subject == page_of(0).as_str() {
+            let before = &world.jobs[..at];
+            let removed = before
+                .iter()
+                .filter(|j| j.transition == REMOVE_SLOT)
+                .count();
+            assert_eq!(removed, over, "{:?}\n{}", world.jobs, world.hand.table());
+        }
+    }
+    assert_eq!(world.slots.len(), SLOTS_OF_PAGE, "{:?}", world.jobs);
+}
+
+#[test]
+fn a_slot_over_the_limit_goes_before_the_next_write_of_its_page() {
+    for_each_case(
+        8,
+        vec![(3, 1, vec![0xff; 6])],
+        (
+            1..=4_usize,
+            0..=2_usize,
+            prop::collection::vec(prop_oneof![Just(0xff), any::<u8>()], 1..8),
+        ),
+        |(over, others, rounds)| no_write_while_the_page_has_too_many_slots(over, others, &rounds),
+    );
+}
+
+/// The pages that were written, in the order of the starts.
+fn started(world: &World) -> Vec<PageId> {
+    let page = |job: &Start| {
+        assert_eq!(job.transition, WRITE_OUT);
+        PageId::parse(&job.subject).expect("a write is of a page")
+    };
+    world.jobs.iter().map(page).collect()
+}
+
+#[test]
+fn a_start_writes_each_page_without_a_file_once() {
+    for_each_case(8, vec![40], 1..=12_usize, |pages| {
+        let mut world = World::start(0, 0, Vec::new());
+        world.event(Event::FeedRestarted {
+            pages: (0..pages).map(page_of).collect(),
+        });
+        world.settle();
+        assert_eq!(started(&world), [page_of(0)]);
+        world.until_no_job_runs();
+        assert_eq!(started(&world), (0..pages).map(page_of).collect::<Vec<_>>());
+    });
+}
+
+// Example, not a PBT: the number of entries is the whole input, more than the
+// executor fires in one step. The first of the line loses its work last, so all
+// of them go at once.
+#[test]
+fn many_entries_that_lose_their_work_hold_nothing_back() {
+    const MANY: usize = 1_100;
+    let mut world = World::start(MANY, 0, Vec::new());
+    assert_eq!(started(&world), [page_of(0)]);
+    for n in (1..MANY - 1).rev() {
+        world.event(Event::FileTouched(file_of(n)));
+        let i = world.hand.position(LOOK);
+        let id = world.hand.open.remove(i).id;
+        let seen = sees_page(DiskSeen::Unreadable(Reason("no".into())));
+        world.event(Event::Ended(id, Ended(seen)));
+    }
+    world.end_job();
+    assert_eq!(started(&world), [page_of(0), page_of(MANY - 1)]);
+}
+
+type Guards = BTreeMap<String, u64>;
+
+fn guards() -> Guards {
+    def::GUARDS.with_borrow_mut(std::mem::take)
+}
+
+/// The guards of a start and of one edit in Holon after it.
+fn guards_of_one_edit(pages: usize) -> [Guards; 2] {
+    guards();
+    let mut world = World::start(pages, 0, Vec::new()).rested();
+    let start = guards();
+    world.pages_change(vec![page_of(pages / 2)]);
+    world.settle();
+    world.until_no_job_runs();
+    assert_eq!(world.jobs.len(), 1);
+    [start, guards()]
+}
+
+// Example, not a PBT: the number of pages is the whole input, and the count
+// must not depend on it.
+#[test]
+fn one_edit_costs_the_same_guards_with_10_and_with_200_pages() {
+    assert_eq!(guards_of_one_edit(10)[1], guards_of_one_edit(200)[1]);
+}
+
+// Example, not a PBT: as above, for the records that wait.
+#[test]
+fn a_save_of_the_store_costs_the_same_guards_with_10_and_with_200_records_that_wait() {
+    assert_eq!(guards_of_one_save(10), guards_of_one_save(200));
+}
+
+/// All files change at once while Holon runs, as after a `git checkout`.
+fn guards_of_a_bulk_take_in(files: usize) -> Guards {
+    let mut world = World::start(files, 0, Vec::new()).rested();
+    guards();
+    for n in 0..files {
+        world.edit_file(n, shown("C", 20));
+    }
+    world.settle();
+    world.until_no_job_runs();
+    // Each take-in is followed by one write of its page.
+    assert_eq!(world.jobs.len(), 2 * files);
+    guards()
+}
+
+/// Each page has one slot, and each slot has a new text.
+fn guards_of_slots(slots: usize) -> Guards {
+    let rows = (0..slots).map(|n| slot_of(&format!("s{n}"), n)).collect();
+    let mut world = World::start(slots, 0, rows).rested();
+    guards();
+    world.time_goes_on();
+    world.settle_with(|_, text| *text = shown("C", 20));
+    world.time_goes_on();
+    world.settle();
+    world.until_no_job_runs();
+    let taken = world.jobs.iter().filter(|j| j.transition == TAKE_SLOT);
+    assert_eq!(taken.count(), slots);
+    guards()
+}
+
+/// Records wait, each for another number of the store; then the first number
+/// is saved. The guards of that save and of the one record that goes.
+fn guards_of_one_save(waiting: usize) -> Guards {
+    let mut world = World::start(waiting, 0, Vec::new()).rested();
+    world.store_saves = false;
+    for n in 0..waiting {
+        world.pages_change(vec![page_of(n)]);
+        world.settle();
+        assert!(world.end_job());
+        world.settle();
+    }
+    let before = world.hand.started(SAVE_RECORDS);
+    guards();
+    let i = world.hand.position(SAVE_STORE);
+    let id = world.hand.open.remove(i).id;
+    world.event(Event::Ended(id, Ended(End::SaveStore(Ok(ChangeNo(1))))));
+    world.settle();
+    assert_eq!(world.hand.started(SAVE_RECORDS), before + 1);
+    guards()
+}
+
+#[test]
+#[ignore = "a measurement: it prints"]
+fn counts_of_guards() {
+    let show = |what: &str, n: usize, guards: &Guards| {
+        let sum: u64 = guards.values().sum();
+        println!("{what}, {n}: {sum} guards\n    {guards:?}");
+    };
+    for n in [10, 100, 300] {
+        let [start, edit] = guards_of_one_edit(n);
+        show("start with pages", n, &start);
+        show("one edit with pages", n, &edit);
+        show("files that change at once", n, &guards_of_a_bulk_take_in(n));
+        show("slots with a new text", n, &guards_of_slots(n));
+    }
+    let [start, edit] = guards_of_one_edit(1_000);
+    show("start with pages", 1_000, &start);
+    show("one edit with pages", 1_000, &edit);
+    for n in [10, 200] {
+        show("one save, records that wait", n, &guards_of_one_save(n));
+    }
+}
+
+const LINES: [&str; 14] = [
+    "LookLine",
+    "LookSlotLine",
+    "TakeLine",
+    "BacklogLine",
+    "SlotLine",
+    "CompareLine",
+    "WriteLine",
+    "SaveWait",
+    "SaveLine",
+    "FollowLine",
+    "AnswerLine",
+    "RemoveWait",
+    "OverLine",
+    "RemoveLine",
+];
+
+thread_local! {
+    static LONGEST: std::cell::RefCell<Option<BTreeMap<String, usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+#[ignore = "a measurement: it prints"]
+fn longest_lines() {
+    let show = |what: &str, n: usize, work: &dyn Fn()| {
+        LONGEST.set(Some(BTreeMap::new()));
+        work();
+        let longest = LONGEST.take().expect("set above");
+        println!("longest lines, {what}, {n}: {longest:?}");
+    };
+    for n in [100, 300] {
+        show("files that change at once", n, &|| {
+            guards_of_a_bulk_take_in(n);
+        });
+        show("files that changed while Holon was off", n, &|| {
+            World::start(n, n, Vec::new()).until_no_job_runs();
+        });
+        show("slots with a new text", n, &|| {
+            guards_of_slots(n);
+        });
+        show("records that wait for one save of the store", n, &|| {
+            guards_of_one_save(n);
+        });
+    }
+}
+
+struct Counting;
+
+thread_local! {
+    /// The allocations of this thread, their bytes, and the bytes given back.
+    static ALLOCATED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+// SAFETY: each call goes to the allocator of the system as it is.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let [calls, bytes, freed] = ALLOCATED.get();
+        ALLOCATED.set([calls + 1, bytes + layout.size() as u64, freed]);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        let [calls, bytes, freed] = ALLOCATED.get();
+        ALLOCATED.set([calls, bytes, freed + layout.size() as u64]);
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// The guards, the allocations (each decision of the executor makes some,
+/// also one that ends before its guard), their bytes, and the time.
+struct Cost {
+    guards: u64,
+    allocations: u64,
+    bytes: u64,
+    ms: u128,
+}
+
+impl std::fmt::Display for Cost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            guards,
+            allocations,
+            bytes,
+            ms,
+        } = self;
+        write!(
+            f,
+            "{guards} guards, {allocations} allocations, {bytes} bytes, {ms} ms"
+        )
+    }
+}
+
+type NamedCost = (&'static str, fn(usize) -> Cost);
+
+fn cost_of(work: impl FnOnce()) -> Cost {
+    guards();
+    let before = ALLOCATED.get();
+    let start = std::time::Instant::now();
+    work();
+    let ms = start.elapsed().as_millis();
+    let after = ALLOCATED.get();
+    Cost {
+        guards: guards().values().sum(),
+        allocations: after[0] - before[0],
+        bytes: after[1] - before[1],
+        ms,
+    }
+}
+
+/// `records` wait for a store that saves nothing, each for its own number or
+/// all for the same one; then the store saves all, and each record is saved.
+fn cost_of_the_records_that_wait(records: usize, own_number: bool) -> Cost {
+    let mut world = World::start(records, 0, Vec::new()).rested();
+    world.store_saves = false;
+    if own_number {
+        for n in 0..records {
+            world.pages_change(vec![page_of(n)]);
+            world.settle();
+            assert!(world.end_job());
+            world.settle();
+        }
+    } else {
+        world.pages_change((0..records).map(page_of).collect());
+        world.settle();
+        world.until_no_job_runs();
+    }
+    let before = world.hand.started(SAVE_RECORDS);
+    world.store_saves = true;
+    let cost = cost_of(|| world.settle());
+    assert_eq!(world.hand.started(SAVE_RECORDS), before + records);
+    cost
+}
+
+/// `slots` slots go at the same time, each after another number of the store.
+fn cost_of_the_slots_that_go(slots: usize) -> Cost {
+    let rows = (0..slots).map(|n| slot_of(&format!("s{n}"), n)).collect();
+    let mut world = World::start(slots, 0, rows).rested();
+    world.time_goes_on();
+    world.settle_with(|_, text| *text = shown("C", 20));
+    world.time_goes_on();
+    world.settle();
+    for _ in 0..slots {
+        world.pages_change(Vec::new());
+        world.settle();
+        assert!(world.end_job());
+        world.settle();
+    }
+    assert!(world.running_job().is_none());
+    world.hand.clock += SLOT_KEPT_MS.unsigned_abs() / 1_000 + 1;
+    world.event(Event::Due);
+    world.settle();
+    let cost = cost_of(|| world.until_no_job_runs());
+    assert!(world.slots.is_empty(), "{:?}", world.slots);
+    cost
+}
+
+// Example, not a PBT: the number of entries is the whole input. The end of one
+// job must not make the executor decide each entry again, also not without a
+// guard.
+#[test]
+fn twice_the_entries_that_wait_for_the_store_cost_twice() {
+    let costs: [NamedCost; 3] = [
+        ("numbers", |n| cost_of_the_records_that_wait(n, true)),
+        ("one number", |n| cost_of_the_records_that_wait(n, false)),
+        ("slots", cost_of_the_slots_that_go),
+    ];
+    for (what, cost) in costs {
+        let [once, twice] = [25, 50].map(|n| cost(n).allocations);
+        assert!(twice * 10 < once * 23, "{what}: {once}, then {twice}");
+    }
+}
+
+// Alone, so it can also run in the release profile.
+#[test]
+#[ignore = "a measurement: it prints"]
+fn the_cost_of_1000_records_that_wait() {
+    let cost = cost_of_the_records_that_wait(1_000, true);
+    println!("records, each its own number, 1000: {cost}");
+}
+
+#[test]
+#[ignore = "a measurement: it prints"]
+fn costs_of_the_lines() {
+    for n in [100, 200, 300] {
+        let cost = cost_of_the_records_that_wait(n, true);
+        println!("records, each its own number, {n}: {cost}");
+        let cost = cost_of_the_records_that_wait(n, false);
+        println!("records, one number, {n}: {cost}");
+        println!("slots that go, {n}: {}", cost_of_the_slots_that_go(n));
+    }
+    let mut world = World::start(1, 0, Vec::new()).rested();
+    let kept = |world: &World| {
+        let [_, bytes, freed] = ALLOCATED.get();
+        [
+            world.hand.sync.exec.occurrences().count() as u64,
+            bytes - freed,
+        ]
+    };
+    for _ in 0..3 {
+        let before = kept(&world);
+        for _ in 0..200 {
+            world.pages_change(vec![page_of(0)]);
+            world.settle();
+            world.until_no_job_runs();
+            world.jobs.clear();
+        }
+        let after = kept(&world);
+        let [entries, bytes] = [after[0] - before[0], after[1] - before[1]];
+        println!("200 edits of one page keep {entries} occurrences, {bytes} bytes");
+    }
+}

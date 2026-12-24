@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 // Import Block for use in extension traits (not re-exported to avoid FRB
 // issues)
+use holon_api::LossKind;
 use holon_api::MarkClass;
 use holon_api::MarkSpan;
 use holon_api::RenderLoss;
@@ -26,6 +27,7 @@ use crate::comma_escape::CommaEscape;
 use crate::drawer::DrawerId;
 use crate::drawer::TypedDrawerKey;
 use crate::drawer::UnrepresentableId;
+use crate::drawer::UnrepresentableKey;
 use crate::drawer::ValueCarrier;
 use crate::parser::BlockReading;
 use crate::parser::HeadlineReading;
@@ -421,7 +423,6 @@ fn with_authored_drawer(
 ) -> String {
     let Some(authored) = carrier_or_loss(
         read_carrier::<String>(block, org_props::DRAWER_TEXT),
-        &block.id,
         losses,
     ) else {
         losses.extend(canonical_losses);
@@ -438,31 +439,30 @@ fn with_authored_drawer(
         .collect();
     let unedited = reading.id.as_deref() == Some(id.as_str()) && reading.values() == values;
     let id_lines = reading.id_lines();
-    let (text, details) = match (&reading.unread, unedited) {
-        (Some(reason), true) => (
+    let loss = |field: &str, value: &str, kind| RenderLoss {
+        block: block.id.clone(),
+        field: field.to_string(),
+        value: value.to_string(),
+        kind,
+    };
+    let (text, own) = match (reading.unread, unedited) {
+        (Some(fault), true) => (
             authored.clone(),
-            vec![format!(
-                "org reads no property drawer under this headline ({reason}); the drawer is \
-                 written as authored, and org finds no id {} there",
-                id.as_str()
-            )],
+            vec![loss("id", id.as_str(), LossKind::IdInUnreadDrawer(fault))],
         ),
         (None, true) if id_lines.len() > 1 => (
             authored.clone(),
-            vec![format!(
-                "the property drawer has the id lines {id_lines:?}; Holon and org-entry-get \
-                 read the last, {}",
-                id.as_str()
-            )],
+            vec![loss("id", id.as_str(), LossKind::SeveralIdLines(id_lines))],
         ),
         (None, true) => (authored.clone(), Vec::new()),
-        (Some(reason), false) => {
+        (Some(fault), false) => {
             losses.extend(canonical_losses);
             (
                 format!("{canonical}\n{authored}"),
-                vec![format!(
-                    "org reads no property drawer in {authored:?} ({reason}); a new property \
-                     drawer is written above it, and it stays as text"
+                vec![loss(
+                    org_props::DRAWER_TEXT,
+                    &authored,
+                    LossKind::DrawerStaysAsText(fault),
                 )],
             )
         }
@@ -474,19 +474,21 @@ fn with_authored_drawer(
                     .iter()
                     .rev()
                     .skip(1)
-                    .map(|line| format!("the property drawer line {line:?} is removed"))
+                    .map(|line| loss("id", line, LossKind::IdLineRemoved))
                     .collect(),
             )
         }
     };
-    for detail in details {
-        tracing::warn!(block = %block.id, "org render: {detail}");
-        losses.push(RenderLoss {
-            block: block.id.clone(),
-            detail,
-        });
+    for loss in own {
+        disclose(losses, loss);
     }
     text
+}
+
+/// Records `loss`, and names it in the log.
+pub(crate) fn disclose(losses: &mut Vec<RenderLoss>, loss: RenderLoss) {
+    tracing::warn!("org render: {loss}");
+    losses.push(loss);
 }
 
 /// The drawer to write for a headline whose file wrote none, its id read from
@@ -507,68 +509,403 @@ fn drawer_from_body(
         .body()
         .and_then(|body| crate::parser::id_in_body(&body))
         .is_some_and(|body_id| body_id == id.as_str());
-    let (text, detail) = if only_id && body_names_id {
-        (
-            String::new(),
-            format!(
-                "org reads no property drawer under this headline: its :PROPERTIES: drawer \
-                 follows text. Holon keeps the id {} from it, org finds none",
-                id.as_str()
-            ),
-        )
+    let (text, kind) = if only_id && body_names_id {
+        (String::new(), LossKind::IdInBody)
     } else {
         losses.extend(canonical_losses);
-        (
-            canonical,
-            format!(
-                "org reads no property drawer under this headline; a property drawer with the \
-                 id {} is written, and the :PROPERTIES: drawer in the body stays as text",
-                id.as_str()
-            ),
-        )
+        (canonical, LossKind::IdMovedFromBody)
     };
-    tracing::warn!(block = %block.id, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: block.id.clone(),
-        detail,
-    });
+    disclose(
+        losses,
+        RenderLoss {
+            block: block.id.clone(),
+            field: "id".to_string(),
+            value: id.as_str().to_string(),
+            kind,
+        },
+    );
     text
 }
+
+/// A parser-owned carrier whose stored value is no reading of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableCarrier {
+    pub block: EntityUri,
+    pub key: &'static str,
+    /// The stored value's text.
+    pub value: String,
+    pub reason: String,
+}
+
+impl UnreadableCarrier {
+    fn of(block: &Block, key: &'static str, reason: impl std::fmt::Display) -> Self {
+        Self {
+            block: block.id.clone(),
+            key,
+            value: block
+                .get_property(key)
+                .map(|v| stored_text(&v))
+                .expect("a carrier that was read is stored"),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for UnreadableCarrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            block,
+            key,
+            value,
+            reason,
+        } = self;
+        write!(
+            f,
+            "{key} {value:?} on block {block} is unreadable: {reason}"
+        )
+    }
+}
+
+impl std::error::Error for UnreadableCarrier {}
 
 /// A parser-owned carrier's stored JSON read as `T`; `None` when the block has
 /// none. The carriers reach the store from the parser, a peer merge or an older
 /// build, so an unreadable one is an error for the caller to disclose.
 pub(crate) fn read_carrier<T: serde::de::DeserializeOwned>(
     block: &Block,
-    key: &str,
-) -> anyhow::Result<Option<T>> {
+    key: &'static str,
+) -> Result<Option<T>, UnreadableCarrier> {
     let Some(value) = block.get_property(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let json = value
         .as_string()
-        .ok_or_else(|| anyhow::anyhow!("{key} on block {} is not text: {value:?}", block.id))?;
+        .ok_or_else(|| UnreadableCarrier::of(block, key, "it is not text"))?;
     serde_json::from_str(json)
         .map(Some)
-        .map_err(|e| anyhow::anyhow!("{key} {json:?} on block {} is unreadable: {e}", block.id))
+        .map_err(|e| UnreadableCarrier::of(block, key, e))
 }
 
 /// `carrier`'s value, or its default after a loss that names the unreadable
 /// carrier: the block is then written as if it had none.
 pub(crate) fn carrier_or_loss<T: Default>(
-    carrier: anyhow::Result<T>,
-    owner: &EntityUri,
+    carrier: Result<T, UnreadableCarrier>,
     losses: &mut Vec<RenderLoss>,
 ) -> T {
     carrier.unwrap_or_else(|e| {
-        let detail = format!("{e:#}; the block is written without it");
-        tracing::warn!(block = %owner, "org render: {detail}");
+        tracing::warn!("org render: {e}; the block is written without it");
         losses.push(RenderLoss {
-            block: owner.clone(),
-            detail,
+            block: e.block,
+            field: e.key.to_string(),
+            value: e.value,
+            kind: LossKind::Unreadable,
         });
         T::default()
     })
+}
+
+/// The exact text of a stored value; a list or a map as its JSON.
+fn stored_text(value: &holon_api::Value) -> String {
+    match value {
+        holon_api::Value::Array(_) | holon_api::Value::Object(_) => value
+            .to_json_string()
+            .unwrap_or_else(|e| panic!("the store holds properties as JSON: {e}")),
+        _ => value.to_display_string(),
+    }
+}
+
+/// Records a loss for each field and property of `stored` that `read`, the same
+/// block read back from the written text, does not have and `losses` does not
+/// name yet. Without a block of this id in the text, `text_is_there` says if
+/// its text stands there under another id.
+///
+/// Judged elsewhere: a headline's text and marks (`check_block_reads_back`), a
+/// page's title and task keywords (`check_header_reads_back`) and the keys of
+/// its file drawer (`document_head`). The place in the page, the times of the
+/// store row and the parser's carriers are no values of the block.
+pub(crate) fn disclose_unheld_values(
+    stored: &Block,
+    read: Option<&Block>,
+    text_is_there: bool,
+    is_page: bool,
+    losses: &mut Vec<RenderLoss>,
+) {
+    let Block {
+        id,
+        parent_id: _,
+        tags,
+        requires,
+        advice_suppressed,
+        contributes_to,
+        content,
+        content_type,
+        source_language,
+        source_name,
+        properties,
+        marks: _,
+        collapsed,
+        widget_only,
+        block_type,
+        created_at: _,
+        updated_at: _,
+    } = stored;
+    // The headline is written from the typed value, which it takes from the
+    // property of the file's name when the block has none.
+    for (typed, name, has_typed) in [
+        (org_props::TAGS, "TAGS", !tags.is_empty()),
+        (org_props::TASK_STATE, "TODO", stored.task_state().is_some()),
+    ] {
+        let Some(value) = properties.get(name).filter(|v| v.as_string().is_some()) else {
+            continue;
+        };
+        for loss in losses
+            .iter_mut()
+            .filter(|l| !has_typed && l.block == *id && l.field == typed)
+        {
+            loss.field = name.to_string();
+            loss.value = stored_text(value);
+        }
+    }
+    let without_id = Block {
+        content: match text_is_there {
+            true => content.clone(),
+            false => String::new(),
+        },
+        content_type: *content_type,
+        ..Block::default()
+    };
+    let mut unheld: Vec<(&str, String, LossKind)> = Vec::new();
+    if read.is_none() {
+        unheld.push(("id", id.id().to_string(), LossKind::NoPlace));
+    }
+    let read = read.unwrap_or(&without_id);
+
+    let other = |held: String| match held.is_empty() {
+        true => LossKind::NoPlace,
+        false => LossKind::OtherValueInFile(held),
+    };
+    // Being a page is what a file says by itself.
+    let own_tags = |tags: &Tags| -> std::collections::BTreeSet<String> {
+        let mut tags = tags.to_set();
+        if is_page {
+            tags.remove(holon_api::PAGE_TAG);
+        }
+        tags
+    };
+    if own_tags(tags) != own_tags(&read.tags) {
+        unheld.push(("tags", tags.to_csv(), other(read.tags.to_csv())));
+    }
+    for (field, ids, held) in [
+        ("requires", requires, &read.requires),
+        (
+            "advice_suppressed",
+            advice_suppressed,
+            &read.advice_suppressed,
+        ),
+        ("contributes_to", contributes_to, &read.contributes_to),
+    ] {
+        let set = |ids: &[EntityUri]| ids.iter().cloned().collect::<HashSet<_>>();
+        if set(ids) != set(held) {
+            let held = if held.is_empty() {
+                String::new()
+            } else {
+                json(held)
+            };
+            unheld.push((field, json(ids), other(held)));
+        }
+    }
+    if *content_type != ContentType::Text && *content != read.content {
+        unheld.push(("content", content.clone(), other(read.content.clone())));
+    }
+    let text = |v: Option<String>| v.unwrap_or_default();
+    let language = |b: &Block| text(b.source_language.as_ref().map(|l| l.to_string()));
+    if *source_language != read.source_language {
+        unheld.push(("source_language", language(stored), other(language(read))));
+    }
+    if *source_name != read.source_name {
+        let held = other(text(read.source_name.clone()));
+        unheld.push(("source_name", text(source_name.clone()), held));
+    }
+    for (field, value, held) in [
+        ("collapsed", *collapsed, read.collapsed),
+        ("widget_only", *widget_only, read.widget_only),
+    ] {
+        if value != held {
+            unheld.push((field, value.to_string(), LossKind::NoPlace));
+        }
+    }
+    if *block_type != read.block_type {
+        let name = |b: &Block| text(b.block_type.as_ref().map(|t| t.to_string()));
+        unheld.push(("block_type", name(stored), other(name(read))));
+    }
+
+    let drawer = stored.org_properties().map(|json| drawer_map(&json));
+    let mut keys: Vec<&String> = properties.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = &properties[key];
+        let judged_elsewhere = value.is_null()
+            || org_props::PARSER_CARRIERS.contains(&key.as_str())
+            || [
+                org_props::LEVEL,
+                org_props::SEQUENCE,
+                org_props::TASK_STATE_CATEGORY,
+                org_props::ORG_PROPERTIES,
+            ]
+            .contains(&key.as_str())
+            || (key == "ID" && value.as_string() == Some(id.id()))
+            || (is_page
+                && [
+                    org_props::TITLE,
+                    org_props::TODO_KEYWORDS,
+                    org_props::FILE_PROPERTIES,
+                ]
+                .contains(&key.as_str()));
+        // A drawer JSON writes a number as its text.
+        let as_text = drawer.as_ref().is_some_and(|d| d.contains_key(key))
+            && read.properties.get(key).and_then(|v| v.as_string())
+                == Some(stored_text(value).as_str());
+        if judged_elsewhere || as_text {
+            continue;
+        }
+        if let Err(kind) = property_held(key, value, read) {
+            unheld.push((key.as_str(), stored_text(value), kind));
+        }
+    }
+
+    for (field, value, kind) in unheld {
+        if !losses.iter().any(|l| l.block == *id && l.field == field) {
+            losses.push(RenderLoss {
+                block: id.clone(),
+                field: field.to_string(),
+                value,
+                kind,
+            });
+        }
+    }
+}
+
+/// Records a loss for the text and the marks of `stored`, a headline or a page,
+/// when `read`, the same block in the written page, has text of a block below
+/// it.
+pub(crate) fn disclose_text_taken_in(
+    stored: &Block,
+    read: &Block,
+    is_page: bool,
+    losses: &mut Vec<RenderLoss>,
+) {
+    let marks = |marks: &Option<Vec<MarkSpan>>| json(marks.as_deref().unwrap_or(&[]));
+    let (text_held, marks_held) = if is_page {
+        // The title is judged by `check_header_reads_back`.
+        let body = |b: &Block| {
+            let body = b.content.split_once('\n').map_or("", |(_, body)| body);
+            trim_blank_lines(body).to_string()
+        };
+        (body(stored) == body(read), true)
+    } else {
+        // A link typed as text is meant to read back as a mark.
+        let (emitted, _) = render_block_content_checked(stored);
+        let (title, body) = match emitted.split_once('\n') {
+            Some((title, body)) => (title, Some(body)),
+            None => (emitted.as_str(), None),
+        };
+        let alone = crate::parser::block_content(title, body, &Default::default());
+        (
+            read.content == stored.content || read.content == alone.0,
+            marks(&read.marks) == marks(&stored.marks) || marks(&read.marks) == marks(&alone.1),
+        )
+    };
+    let named = |field: &str| {
+        losses
+            .iter()
+            .any(|l| l.block == stored.id && l.field == field)
+    };
+    let fields = [
+        (
+            "content",
+            text_held || named("content"),
+            stored.content.clone(),
+            read.content.clone(),
+        ),
+        (
+            "marks",
+            marks_held || named("marks"),
+            marks(&stored.marks),
+            marks(&read.marks),
+        ),
+    ];
+    disclose_read_back(&stored.id, fields, losses);
+}
+
+/// Whether `read` has the property `key`, under its name or as the typed value
+/// the name stands for; else why the text does not hold it.
+fn property_held(key: &str, value: &holon_api::Value, read: &Block) -> Result<(), LossKind> {
+    if read.properties.get(key) == Some(value) {
+        return Ok(());
+    }
+    // ALLOW(ok): a value that is no time is reported as NoReading.
+    let time = value.as_string().and_then(|s| Timestamp::parse(s).ok());
+    let shown = |time: Option<Timestamp>| time.map(|t| t.to_string());
+    // Whether the value is usable, whether it is the file's, and the file's.
+    let (usable, held, in_file) = match key {
+        "PRIORITY" | org_props::PRIORITY => {
+            // ALLOW(ok): a value that is no priority is reported as NoReading.
+            let own = Priority::try_from(value.clone())
+                .ok()
+                .filter(|_| key == "PRIORITY" || value.as_i64().is_some());
+            let read = read.priority();
+            (
+                own.is_some(),
+                own == read,
+                read.map(|p| p.letter().to_string()),
+            )
+        }
+        "SCHEDULED" | org_props::SCHEDULED => {
+            let read = read.scheduled();
+            (time.is_some(), time == read, shown(read))
+        }
+        "DEADLINE" | org_props::DEADLINE => {
+            let read = read.deadline();
+            (time.is_some(), time == read, shown(read))
+        }
+        _ if value.as_string().is_none() => return Err(LossKind::NotText),
+        "TODO" => {
+            let read = read.get_property(org_props::TASK_STATE);
+            (
+                true,
+                read.as_ref() == Some(value),
+                read.map(|v| stored_text(&v)),
+            )
+        }
+        "TAGS" => (
+            true,
+            value.as_string().map(Tags::from_csv).as_ref() == Some(&read.tags),
+            (!read.tags.is_empty()).then(|| read.tags.to_csv()),
+        ),
+        "_source_header_args" => {
+            let args = |b: &Block| -> HashMap<String, String> {
+                let args = b.get_source_header_args().into_iter();
+                args.map(|(k, v)| (k, stored_text(&v))).collect()
+            };
+            let stored = Block {
+                properties: [(key.to_string(), value.clone())].into(),
+                ..Block::default()
+            };
+            let read_args = args(read);
+            (
+                true,
+                args(&stored) == read_args,
+                (!read_args.is_empty()).then(|| json(&read_args)),
+            )
+        }
+        _ => (true, false, read.properties.get(key).map(stored_text)),
+    };
+    match in_file {
+        _ if !usable => Err(LossKind::NoReading),
+        _ if held => Ok(()),
+        Some(text) => Err(LossKind::OtherValueInFile(text)),
+        None => Err(LossKind::NoPlace),
+    }
 }
 
 /// One `:key: value` drawer line, the value encoded by the drawer codec.
@@ -584,7 +921,7 @@ fn drawer_line(
     let key = match carrier.key(key) {
         Ok(key) => key,
         Err(e) => {
-            left_out_key(owner, &e, losses);
+            left_out_key(owner, e, &json_text(value), losses);
             return String::new();
         }
     };
@@ -593,14 +930,24 @@ fn drawer_line(
 
 fn left_out_key(
     owner: &EntityUri,
-    e: &crate::drawer::UnrepresentableKey,
+    UnrepresentableKey { key, carrier }: UnrepresentableKey,
+    value: &str,
     losses: &mut Vec<RenderLoss>,
 ) {
-    tracing::warn!(block = %owner, "org render: {e}; the property is left out of the file");
-    losses.push(RenderLoss {
-        block: owner.clone(),
-        detail: format!("{e}; the property is left out of the file"),
-    });
+    let kind = match carrier {
+        ValueCarrier::HeadlineDrawer => LossKind::NoHeadlineDrawerKey,
+        ValueCarrier::FileDrawer => LossKind::NoFileDrawerKey,
+        ValueCarrier::HeaderArg => LossKind::NoHeaderArgKey,
+    };
+    disclose(
+        losses,
+        RenderLoss {
+            block: owner.clone(),
+            field: crate::drawer::AuthoredKey::new(&key).property(),
+            value: value.to_string(),
+            kind,
+        },
+    );
 }
 
 /// The text a drawer line holds for a carrier value: a string as is, any
@@ -712,7 +1059,9 @@ pub trait OrgDocumentExt {
     /// The file-level `:PROPERTIES:` drawer, keys in the order the author
     /// wrote them and `ID` included. `None` when the file had no such drawer;
     /// an error when the carrier is not a JSON object.
-    fn file_drawer(&self) -> anyhow::Result<Option<serde_json::Map<String, serde_json::Value>>>;
+    fn file_drawer(
+        &self,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, UnreadableCarrier>;
 
     /// Set (or clear) the file-level `:PROPERTIES:` drawer.
     fn set_file_drawer(&mut self, drawer: Option<serde_json::Map<String, serde_json::Value>>);
@@ -731,23 +1080,23 @@ pub trait OrgDocumentExt {
 
     /// The file's keyword lines before its first headline, as authored; empty
     /// for a page that never came from a file.
-    fn header_lines(&self) -> anyhow::Result<Vec<String>>;
+    fn header_lines(&self) -> Result<Vec<String>, UnreadableCarrier>;
 
     fn set_header_lines(&mut self, lines: Vec<String>);
 
     /// The header lines with their places among the text before the first
     /// headline.
-    fn header_keyword_lines(&self) -> anyhow::Result<Vec<KeywordLine>>;
+    fn header_keyword_lines(&self) -> Result<Vec<KeywordLine>, UnreadableCarrier>;
 
     fn set_header_keyword_lines(&mut self, lines: Vec<KeywordLine>);
 
-    fn line_breaks(&self) -> anyhow::Result<LineBreaks>;
+    fn line_breaks(&self) -> Result<LineBreaks, UnreadableCarrier>;
 
     fn set_line_breaks(&mut self, line_breaks: LineBreaks);
 }
 
 impl OrgDocumentExt for Block {
-    fn header_lines(&self) -> anyhow::Result<Vec<String>> {
+    fn header_lines(&self) -> Result<Vec<String>, UnreadableCarrier> {
         Ok(read_carrier(self, org_props::HEADER_LINES)?.unwrap_or_default())
     }
 
@@ -762,7 +1111,7 @@ impl OrgDocumentExt for Block {
         }
     }
 
-    fn header_keyword_lines(&self) -> anyhow::Result<Vec<KeywordLine>> {
+    fn header_keyword_lines(&self) -> Result<Vec<KeywordLine>, UnreadableCarrier> {
         #[derive(serde::Deserialize)]
         struct Place {
             before_line: usize,
@@ -779,13 +1128,13 @@ impl OrgDocumentExt for Block {
                 })
                 .collect(),
         };
-        anyhow::ensure!(
-            places.len() == lines.len(),
-            "{} and {} of page {} disagree",
-            org_props::HEADER_PLACES,
-            org_props::HEADER_LINES,
-            self.id
-        );
+        if places.len() != lines.len() {
+            return Err(UnreadableCarrier::of(
+                self,
+                org_props::HEADER_PLACES,
+                format!("it has {} places for {} lines", places.len(), lines.len()),
+            ));
+        }
         Ok(lines
             .into_iter()
             .zip(places)
@@ -814,7 +1163,7 @@ impl OrgDocumentExt for Block {
         }
     }
 
-    fn line_breaks(&self) -> anyhow::Result<LineBreaks> {
+    fn line_breaks(&self) -> Result<LineBreaks, UnreadableCarrier> {
         Ok(read_carrier(self, org_props::LINE_BREAKS)?.unwrap_or_default())
     }
 
@@ -842,7 +1191,9 @@ impl OrgDocumentExt for Block {
         }
     }
 
-    fn file_drawer(&self) -> anyhow::Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    fn file_drawer(
+        &self,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, UnreadableCarrier> {
         read_carrier(self, org_props::FILE_PROPERTIES)
     }
 
@@ -993,7 +1344,7 @@ pub(crate) fn document_head(
     // org-mode (and orgize's `document_node`) only recognize it as the file's
     // own drawer when it is the first element of the file, so any other
     // placement would silently demote it to body text on the next read.
-    let file_drawer = carrier_or_loss(doc_block.file_drawer(), &doc_block.id, losses);
+    let file_drawer = carrier_or_loss(doc_block.file_drawer(), losses);
     let drawer_carries_id = match &file_drawer {
         Some(drawer) => {
             let mut carries_id = false;
@@ -1060,9 +1411,9 @@ pub(crate) fn document_head(
     // and added when the file has none. Title and task keywords follow `edits`.
     let mut id_line = Some(id.as_ref().map(|id| format!("#+ID: {}\n", id.as_str())));
     let mut header = Vec::new();
-    let header_lines = carrier_or_loss(doc_block.header_keyword_lines(), &doc_block.id, losses);
+    let header_lines = carrier_or_loss(doc_block.header_keyword_lines(), losses);
     for (i, mut line) in header_lines.into_iter().enumerate() {
-        if !writable_keyword_line(&line, &doc_block.id, losses) {
+        if !writable_keyword_line(&line, org_props::HEADER_LINES, &doc_block.id, losses) {
             continue;
         }
         if let Some(edit) = edits.lines.get(&crate::page_keywords::LineAt::Header(i)) {
@@ -1199,17 +1550,17 @@ pub trait OrgBlockExt {
 
     /// The `:PROPERTIES:` drawer keys in the order the author wrote them, as
     /// recorded by the parser. Empty for blocks that never came from a file.
-    fn authored_drawer_order(&self) -> anyhow::Result<Vec<String>>;
+    fn authored_drawer_order(&self) -> Result<Vec<String>, UnreadableCarrier>;
 
     /// The blank lines the block's file had around its text; none for a block
     /// that never came from a file.
-    fn blank_lines(&self) -> anyhow::Result<BlankLines>;
+    fn blank_lines(&self) -> Result<BlankLines, UnreadableCarrier>;
 
     fn set_blank_lines(&mut self, blank_lines: BlankLines);
 
     /// The keyword lines the block's text had in its file; none for a block
     /// that never came from a file.
-    fn keyword_lines(&self) -> anyhow::Result<Vec<KeywordLine>>;
+    fn keyword_lines(&self) -> Result<Vec<KeywordLine>, UnreadableCarrier>;
 
     fn set_keyword_lines(&mut self, lines: Vec<KeywordLine>);
 
@@ -1352,23 +1703,26 @@ impl OrgBlockExt for Block {
         }
     }
 
-    fn authored_drawer_order(&self) -> anyhow::Result<Vec<String>> {
+    fn authored_drawer_order(&self) -> Result<Vec<String>, UnreadableCarrier> {
         Ok(read_carrier(self, org_props::DRAWER_ORDER)?.unwrap_or_default())
     }
 
-    fn blank_lines(&self) -> anyhow::Result<BlankLines> {
+    fn blank_lines(&self) -> Result<BlankLines, UnreadableCarrier> {
         let blank_lines: BlankLines =
             read_carrier(self, org_props::BLANK_LINES)?.unwrap_or_default();
-        anyhow::ensure!(
-            blank_lines
-                .before_body
-                .iter()
-                .chain(&blank_lines.after)
-                .all(|line| line.trim().is_empty() && !line.contains('\n')),
-            "{} on block {} holds a line with text",
-            org_props::BLANK_LINES,
-            self.id
-        );
+        let blank = |line: &String| line.trim().is_empty() && !line.contains('\n');
+        if !blank_lines
+            .before_body
+            .iter()
+            .chain(&blank_lines.after)
+            .all(blank)
+        {
+            return Err(UnreadableCarrier::of(
+                self,
+                org_props::BLANK_LINES,
+                "it holds a line with text",
+            ));
+        }
         Ok(blank_lines)
     }
 
@@ -1385,7 +1739,7 @@ impl OrgBlockExt for Block {
         }
     }
 
-    fn keyword_lines(&self) -> anyhow::Result<Vec<KeywordLine>> {
+    fn keyword_lines(&self) -> Result<Vec<KeywordLine>, UnreadableCarrier> {
         Ok(read_carrier(self, org_props::KEYWORD_LINES)?.unwrap_or_default())
     }
 
@@ -1666,7 +2020,7 @@ pub(crate) fn block_to_org(
 
     let id = headline_drawer_id(block).map_err(refused)?;
     if let Err(e) = read_carrier::<i64>(block, org_props::STARS) {
-        carrier_or_loss::<()>(Err(e), &block.id, losses);
+        carrier_or_loss::<()>(Err(e), losses);
     }
     Ok(render_headline_block(
         block,
@@ -2003,9 +2357,8 @@ fn disclose_degraded_render(block: &Block, reason: DegradeReason, detail: std::f
     }
 }
 
-/// Records a loss when the block's written org text reads back with another
-/// id, task keyword, priority cookie, title, tag set, body, content or inline
-/// marks than the block meant, or splits into child blocks.
+/// Records a loss for each field that the block's written org text reads back
+/// with another value than the block meant.
 fn check_block_reads_back(
     block: &Block,
     meant: &BlockReading,
@@ -2020,28 +2373,88 @@ fn check_block_reads_back(
         read.body.as_deref(),
         &Default::default(),
     );
-    let tags = |reading: &BlockReading| Tags::from_tag_iter(reading.headline.tags.clone());
-    if read.id == meant.id
-        && read.headline.keyword == meant.headline.keyword
-        && read.headline.cookie == meant.headline.cookie
-        && read.headline.title == meant.headline.title
-        && tags(&read) == tags(meant)
+    let tags = |reading: &BlockReading| Tags::from_tag_iter(reading.headline.tags.clone()).to_csv();
+    let marks = |marks: &Option<Vec<MarkSpan>>| json(marks.as_deref().unwrap_or(&[]));
+    let text = |reading: &BlockReading| {
+        let title = reading.headline.title.as_str();
+        match &reading.body {
+            Some(body) => format!("{title}\n{body}"),
+            None => title.to_string(),
+        }
+    };
+    let or_none = |value: &Option<String>| value.clone().unwrap_or_default();
+    let content_reads_back = read.headline.title == meant.headline.title
         && read.body == meant.body
-        && read.keyword_lines == meant.keyword_lines
         && read.children == meant.children
-        && read_content == *meant_content
-    {
-        return;
+        && read_content.0 == meant_content.0;
+    let fields = [
+        (
+            "id",
+            read.id == meant.id,
+            or_none(&meant.id),
+            or_none(&read.id),
+        ),
+        (
+            org_props::TASK_STATE,
+            read.headline.keyword == meant.headline.keyword,
+            or_none(&meant.headline.keyword),
+            or_none(&read.headline.keyword),
+        ),
+        (
+            org_props::PRIORITY,
+            read.headline.cookie == meant.headline.cookie,
+            block
+                .get_property(org_props::PRIORITY)
+                .map(|v| v.to_display_string())
+                .unwrap_or_default(),
+            or_none(&read.headline.cookie),
+        ),
+        ("tags", tags(&read) == tags(meant), tags(meant), tags(&read)),
+        (
+            "content",
+            content_reads_back,
+            block.content.clone(),
+            text(&read),
+        ),
+        (
+            "marks",
+            // A link typed as text is meant to read back as a mark.
+            read_content.1 == meant_content.1 || marks(&read_content.1) == marks(&block.marks),
+            marks(&block.marks),
+            marks(&read_content.1),
+        ),
+        (
+            org_props::KEYWORD_LINES,
+            read.keyword_lines == meant.keyword_lines,
+            json(&meant.keyword_lines),
+            json(&read.keyword_lines),
+        ),
+    ];
+    disclose_read_back(&block.id, fields, losses);
+}
+
+pub(crate) fn json<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).expect("marks and keyword lines serialize to JSON")
+}
+
+/// A loss for each of `fields` (its name, whether it reads back, the value the
+/// block has, the value the file gives) that does not read back.
+pub(crate) fn disclose_read_back<const N: usize>(
+    block: &EntityUri,
+    fields: [(&str, bool, String, String); N],
+    losses: &mut Vec<RenderLoss>,
+) {
+    for (field, _, value, read) in fields.into_iter().filter(|(_, same, ..)| !same) {
+        disclose(
+            losses,
+            RenderLoss {
+                block: block.clone(),
+                field: field.to_string(),
+                value,
+                kind: LossKind::ReadsBackAs(read),
+            },
+        );
     }
-    let detail = format!(
-        "the org text {written:?} reads back as {read:?} with content and marks \
-         {read_content:?}, not as {meant:?} with {meant_content:?}"
-    );
-    tracing::warn!(block = %block.id, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: block.id.clone(),
-        detail,
-    });
 }
 
 /// Render a text/headline `Block` to org. `identity` selects the canonical
@@ -2049,15 +2462,16 @@ fn check_block_reads_back(
 /// have already dispatched Source/Image content types (this only handles the
 /// headline case). Free function (not an inherent method) because `Block` is
 /// defined in `holon-api`.
-fn headline_end(block: &Block) -> anyhow::Result<Option<String>> {
+fn headline_end(block: &Block) -> Result<Option<String>, UnreadableCarrier> {
     let end = read_carrier::<String>(block, org_props::HEADLINE_END)?;
     if let Some(end) = &end {
-        anyhow::ensure!(
-            !end.is_empty() && end.chars().all(|c| c == ' ' || c == '\t'),
-            "{} {end:?} on block {} is not spaces and tabs",
-            org_props::HEADLINE_END,
-            block.id
-        );
+        if end.is_empty() || !end.chars().all(|c| c == ' ' || c == '\t') {
+            return Err(UnreadableCarrier::of(
+                block,
+                org_props::HEADLINE_END,
+                "it is not spaces and tabs",
+            ));
+        }
     }
     Ok(end)
 }
@@ -2134,7 +2548,7 @@ pub(crate) fn render_headline_block(
     }
 
     if matches!(identity, HeadlineIdentity::Drawer { .. }) {
-        if let Some(end) = carrier_or_loss(headline_end(block), &block.id, losses) {
+        if let Some(end) = carrier_or_loss(headline_end(block), losses) {
             result.truncate(result.trim_end_matches(' ').len());
             // Org reads stars as a headline only before a space.
             if result.bytes().all(|b| b == b'*') && !end.starts_with(' ') {
@@ -2167,12 +2581,8 @@ pub(crate) fn render_headline_block(
                     &props_json,
                     id,
                     &block.id,
-                    &carrier_or_loss(
-                        read_carrier(block, org_props::DRAWER_RAW),
-                        &block.id,
-                        losses,
-                    )
-                    .unwrap_or_default(),
+                    &carrier_or_loss(read_carrier(block, org_props::DRAWER_RAW), losses)
+                        .unwrap_or_default(),
                     &mut canonical_losses,
                 );
                 with_authored_drawer(
@@ -2204,7 +2614,6 @@ pub(crate) fn render_headline_block(
     // `inv-org-render-fixed-point` reports forever).
     let authored = carrier_or_loss(
         read_carrier::<String>(block, org_props::AUTHORED_TEXT),
-        &block.id,
         losses,
     );
     let written_body = body_str
@@ -2218,16 +2627,16 @@ pub(crate) fn render_headline_block(
         })
         .unwrap_or_default();
     if let Err(e) = block.authored_drawer_order() {
-        carrier_or_loss::<()>(Err(e), &block.id, losses);
+        carrier_or_loss::<()>(Err(e), losses);
     }
-    let keyword_lines: Vec<KeywordLine> = carrier_or_loss(block.keyword_lines(), &block.id, losses)
+    let keyword_lines: Vec<KeywordLine> = carrier_or_loss(block.keyword_lines(), losses)
         .into_iter()
-        .filter(|k| writable_keyword_line(k, &block.id, losses))
+        .filter(|k| writable_keyword_line(k, org_props::KEYWORD_LINES, &block.id, losses))
         .collect();
     let written_body = with_keyword_lines(&written_body, &keyword_lines);
     disclose_text_after_source(block, losses);
     if !written_body.is_empty() {
-        for line in carrier_or_loss(block.blank_lines(), &block.id, losses).before_body {
+        for line in carrier_or_loss(block.blank_lines(), losses).before_body {
             result.push_str(&line);
             result.push('\n');
         }
@@ -2321,12 +2730,15 @@ pub(crate) fn disclose_text_after_source(block: &Block, losses: &mut Vec<RenderL
     if block.get_property(org_props::TEXT_AFTER_SOURCE).is_none() {
         return;
     }
-    let detail = "text that stood after a source block is written before it".to_string();
-    tracing::warn!(block = %block.id, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: block.id.clone(),
-        detail,
-    });
+    disclose(
+        losses,
+        RenderLoss {
+            block: block.id.clone(),
+            field: "content".to_string(),
+            value: block.content.clone(),
+            kind: LossKind::WrittenBeforeSource,
+        },
+    );
 }
 
 /// Whether the renderer writes `keyword_line`: one that is no single keyword
@@ -2334,28 +2746,27 @@ pub(crate) fn disclose_text_after_source(block: &Block, losses: &mut Vec<RenderL
 /// before it; both are recorded in `losses`.
 pub(crate) fn writable_keyword_line(
     keyword_line: &KeywordLine,
+    field: &str,
     owner: &EntityUri,
     losses: &mut Vec<RenderLoss>,
 ) -> bool {
     let writable = crate::parser::is_keyword_line(&keyword_line.raw);
-    let detail = if !writable {
-        format!(
-            "{:?} is no keyword line; it is not written",
-            keyword_line.raw
-        )
+    let kind = if !writable {
+        LossKind::NoKeywordLine
     } else if keyword_line.after_source {
-        format!(
-            "the keyword line {:?} stood after a source block and is written before it",
-            keyword_line.raw.trim()
-        )
+        LossKind::WrittenBeforeSource
     } else {
         return true;
     };
-    tracing::warn!(block = %owner, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: owner.clone(),
-        detail,
-    });
+    disclose(
+        losses,
+        RenderLoss {
+            block: owner.clone(),
+            field: field.to_string(),
+            value: keyword_line.raw.clone(),
+            kind,
+        },
+    );
     writable
 }
 
@@ -2467,7 +2878,7 @@ pub(crate) fn source_head(block: &Block, losses: &mut Vec<RenderLoss>) -> anyhow
         let key = match ValueCarrier::HeaderArg.key(k) {
             Ok(key) => key,
             Err(e) => {
-                left_out_key(&block.id, &e, losses);
+                left_out_key(&block.id, e, v, losses);
                 continue;
             }
         };
@@ -2496,13 +2907,12 @@ fn source_block_to_org(
     losses: &mut Vec<RenderLoss>,
 ) -> anyhow::Result<String> {
     if let Err(e) = block.blank_lines() {
-        carrier_or_loss::<()>(Err(e), &block.id, losses);
+        carrier_or_loss::<()>(Err(e), losses);
     }
     let mut head_losses = Vec::new();
     let written = source_head(block, &mut head_losses)?;
     let authored = carrier_or_loss(
         read_carrier::<SourceLines>(block, org_props::SOURCE_LINES),
-        &block.id,
         losses,
     );
     let (head, end) = match authored {
@@ -2510,20 +2920,22 @@ fn source_block_to_org(
             if lines.written == written
                 && (!lines.minted || minted_here == Some(block.id.id())) =>
         {
+            // The empty key is the only one a file's own head can hold and
+            // the renderer cannot write.
+            losses.extend(head_losses.into_iter().filter(|l| !l.field.is_empty()));
             (lines.head, lines.end)
         }
         authored => {
             if authored.is_some_and(|lines| lines.minted) {
-                let detail = format!(
-                    "the source block names no `:id` in its file; `:id {}` is written into its \
-                     `#+BEGIN_SRC` line so it keeps its identity",
-                    block.id.id()
+                disclose(
+                    losses,
+                    RenderLoss {
+                        block: block.id.clone(),
+                        field: "id".to_string(),
+                        value: block.id.id().to_string(),
+                        kind: LossKind::IdAdded,
+                    },
                 );
-                tracing::warn!(block = %block.id, "org render: {detail}");
-                losses.push(RenderLoss {
-                    block: block.id.clone(),
-                    detail,
-                });
             }
             losses.extend(head_losses);
             (written, SOURCE_END.to_string())
@@ -2532,7 +2944,6 @@ fn source_block_to_org(
 
     let authored = carrier_or_loss(
         read_carrier::<String>(block, org_props::AUTHORED_TEXT),
-        &block.id,
         losses,
     );
     let mut result = head;

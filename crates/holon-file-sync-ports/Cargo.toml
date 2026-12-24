@@ -1,0 +1,55 @@
+[package]
+name = "holon-file-sync-ports"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+autotests = false
+
+# `workspace-hack` is the cargo-hakari feature-unification crate: every
+# member depends on it and no member references it in source, by design.
+[package.metadata.cargo-machete]
+ignored = ["workspace-hack", "branches"]
+
+[features]
+# The seams of the tests.
+test-helpers = []
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+hex.workspace = true
+holon-api.workspace = true
+holon-core.workspace = true
+holon-file-sync.workspace = true
+holon-filesystem.workspace = true
+holon-turso.workspace = true
+libc = "0.2"
+planted-faults.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+turso.workspace = true
+uuid.workspace = true
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+# The tests build holon-turso without holon, and only holon turns on this feature; see crates/holon/Cargo.toml.
+branches = { version = "0.4", default-features = false, features = ["std"] }
+holon-file-sync-ports = { path = ".", features = ["test-helpers"] }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+planted-faults = { workspace = true, features = ["on"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
+turso_core.workspace = true
+
+[[test]]
+name = "main"
+path = "tests/main.rs"

@@ -8,11 +8,15 @@ use std::path::Path;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_api::block::Block;
+use holon_org_format::AuthoredKey;
 use holon_org_format::OrgDocumentExt;
 use holon_org_format::OrgRenderer;
+use holon_org_format::TypedDrawerKey;
 use holon_org_format::ValueCarrier;
 use holon_org_format::parse_org_file;
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+use proptest::test_runner::TestRunner;
 
 const FILE: &str = "/vault/p.org";
 
@@ -85,7 +89,7 @@ fn header_reader_key(k: &str) -> bool {
     !k.is_empty() && !k.chars().any(char::is_whitespace) && k != "id"
 }
 
-fn file_key() -> impl Strategy<Value = String> {
+pub(crate) fn file_key() -> impl Strategy<Value = String> {
     prop_oneof![
         2 => key(),
         2 => "[a-zA-Z0-9_+*#.,=\u{e9}\u{1b}-]{1,8}",
@@ -123,7 +127,7 @@ fn has_line_for(file: &str, k: &str) -> bool {
         .any(|l| (l == head && !delimiter) || l.starts_with(&format!("{head} ")))
 }
 
-fn value() -> impl Strategy<Value = String> {
+pub(crate) fn value() -> impl Strategy<Value = String> {
     let piece = prop_oneof![
         Just("\n"),
         Just("\r"),
@@ -156,6 +160,110 @@ fn typed_value() -> impl Strategy<Value = String> {
         .prop_filter("a drawer line holds a trimmed value", |s| {
             s.trim() == s && !s.is_empty()
         })
+}
+
+/// The names under which Holon keeps something of its own in a block or beside
+/// it.
+fn own_names() -> Vec<&'static str> {
+    holon_api::schema::BLOCK
+        .fields
+        .iter()
+        .map(|field| field.name)
+        .chain([
+            "level",
+            "sequence",
+            "scheduled",
+            "deadline",
+            "org_properties",
+            "SCHEDULED",
+            "DEADLINE",
+            "TODO",
+            "priority",
+            "task_state_category",
+        ])
+        .collect()
+}
+
+/// Those of [`own_names`] that a headline drawer can hold and gives to no typed
+/// field.
+pub(crate) fn drawer_names() -> Vec<&'static str> {
+    let mut names = own_names();
+    names.retain(|name| {
+        TypedDrawerKey::parse(name).is_none() && ValueCarrier::HeadlineDrawer.key(name).is_ok()
+    });
+    names
+}
+
+/// Those of [`own_names`] that a source block gives to no typed field.
+pub(crate) fn header_names() -> Vec<&'static str> {
+    let mut names = own_names();
+    names.retain(|name| !["id", "tags", "requires", "advice_suppressed"].contains(name));
+    names
+}
+
+/// The line `:k: t` of a headline drawer and the argument `:a v` of a source
+/// block come back as typed after an edit beside them, and take no place where
+/// Holon keeps its own.
+fn a_typed_property_stays_the_persons(
+    (k, t): (&str, &str),
+    (a, v): (&str, &str),
+) -> Result<(), TestCaseError> {
+    let page = |line: &str, arg: &str| {
+        format!(
+            "#+ID: p\n* Topic\n:PROPERTIES:\n:ID: topic\n{line}:END:\n\
+             #+BEGIN_SRC sh :id src{arg}\nx\n#+END_SRC\n"
+        )
+    };
+    let line = format!(":{k}: {t}\n");
+    let arg = format!(" :{a} {v}");
+    let source = page(&line, &arg);
+    let (document, mut blocks) = parse(&source);
+    prop_assert_eq!(render(&document, &blocks), source);
+    let (_, plain) = parse(&page("", ""));
+    for (block, plain) in blocks.iter_mut().zip(&plain) {
+        for name in own_names() {
+            prop_assert_eq!(
+                block.get_property(name),
+                plain.get_property(name),
+                "{:?} of {} is not Holon's own any more",
+                name,
+                &block.id
+            );
+        }
+        block.set_property("added", Value::String("a".to_string()));
+    }
+    let text = render(&document, &blocks);
+    prop_assert!(text.contains(&line), "{:?} was lost:\n{}", line, text);
+    prop_assert!(text.contains(&arg), "{:?} was lost:\n{}", arg, text);
+    Ok(())
+}
+
+#[test]
+fn a_typed_property_is_written_back_as_typed_under_any_name() {
+    let typed = "typed";
+    let drawer = drawer_names().into_iter().map(|k| (k, "note"));
+    let header = header_names().into_iter().map(|a| ("note", a));
+    let lost: Vec<String> = drawer
+        .chain(header)
+        .filter_map(|(k, a)| {
+            a_typed_property_stays_the_persons((k, typed), (a, typed))
+                .err()
+                .map(|e| format!("drawer {k}, header {a}: {e}"))
+        })
+        .collect();
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    let name = |names| prop_oneof![1 => Just("note"), 3 => prop::sample::select(names)];
+    let drawn = (
+        name(drawer_names()),
+        typed_value(),
+        name(header_names()),
+        "[a-z0-9]{1,8}",
+    );
+    TestRunner::new(ProptestConfig::with_cases(512))
+        .run(&drawn, |(k, t, a, v)| {
+            a_typed_property_stays_the_persons((k, &t), (a, &v))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 proptest! {
@@ -248,16 +356,17 @@ proptest! {
             "python",
             "print(1)",
         );
-        src.set_property(&k, Value::String(v.clone()));
+        let property = AuthoredKey::new(&k).property();
+        src.set_property(&property, Value::String(v.clone()));
         blocks.push(src);
         let text = render(&document, &blocks);
         let (_, back) = parse(&text);
         prop_assert_eq!(back.len(), 2, "the value grew or ate blocks:\n{}", text);
         let src = back.iter().find(|b| b.id.id() == "src");
         prop_assert!(src.is_some(), "block:src lost its id:\n{}", text);
-        if header_reader_key(&k) && k != "ID" {
+        if header_reader_key(&k) {
             prop_assert_eq!(
-                src.unwrap().get_property(&k),
+                src.unwrap().get_property(&property),
                 Some(Value::String(v)),
                 "file:\n{}", text
             );
@@ -266,15 +375,6 @@ proptest! {
             let own_id_line = usize::from(k == "id");
             prop_assert_eq!(text.matches(&head).count(), own_id_line, "key {:?} was written:\n{}", k, text);
         }
-    }
-
-    #[test]
-    fn a_typed_headline_drawer_value_is_written_back_as_typed(t in typed_value()) {
-        let source = format!("#+ID: p\n* Topic\n:PROPERTIES:\n:ID: topic\n:note: {t}\n:END:\n");
-        let (document, blocks) = parse(&source);
-        let text = render(&document, &blocks);
-        let line = format!(":note: {t}\n");
-        prop_assert!(text.contains(&line), "{:?} was rewritten:\n{}", t, text);
     }
 
     #[test]

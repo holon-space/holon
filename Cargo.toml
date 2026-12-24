@@ -30,6 +30,8 @@ members = [
   "crates/holon-kitchen",
   "crates/holon-rows",
   "crates/holon-plugin-host",
+  "crates/holon-file-sync",
+  "crates/holon-file-sync-ports",
   "crates/holon-filesystem",
   "crates/holon-frontend",
   "crates/holon-app",
@@ -341,6 +343,7 @@ holon-rows = { path = "crates/holon-rows" }
 holon-plugin-host = { path = "crates/holon-plugin-host" }
 holon-orgmode = { path = "crates/holon-orgmode", features = ["di"] }
 holon-markdown = { path = "crates/holon-markdown" }
+holon-file-sync = { path = "crates/holon-file-sync" }
 holon-filesystem = { path = "crates/holon-filesystem" }
 planted-faults = { path = "crates/planted-faults" }
 holon-block-roundtrip-testing = { path = "crates/holon-block-roundtrip-testing" }
