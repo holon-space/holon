@@ -33,11 +33,12 @@ pub(crate) async fn block_engine() -> Arc<BackendEngine> {
             .with_operation_provider_factory(|backend| {
                 let db_handle =
                     tokio::task::block_in_place(|| backend.blocking_read().handle().clone());
-                Arc::new(SqlOperationProvider::new(
+                Arc::new(SqlOperationProvider::with_edge_fields(
                     db_handle,
                     BLOCK_WRITE_TABLE.to_string(),
                     "block".to_string(),
                     "block".to_string(),
+                    BlockSchemaModule.edge_fields(),
                     std::sync::Arc::new(holon_api::SystemClock),
                 )) as Arc<dyn OperationProvider>
             })
