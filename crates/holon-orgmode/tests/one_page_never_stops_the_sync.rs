@@ -66,8 +66,19 @@ enum Step {
     MakeLine(usize),
     /// Holon turns that line into a page again, as an undo does.
     MakePage(usize),
+    /// The same while the old file of the line does not answer.
+    MakePageUnanswered(usize, Answer),
+    /// The same after the user changed the line, and wrote one that Holon does
+    /// not know, in the file of `Notes`; no watcher reports it before.
+    MakePageBesideSave(usize),
+    /// The user saves the text of each of two pages in the file of the other.
+    SwapTexts,
     /// The user deletes the file of a line.
     Lose(usize),
+    /// The user gives the file its other name, `New` or `Old`, and saves the
+    /// words of the page's line in it. The watcher reports the new file, a poll
+    /// the lost one.
+    SaveUnderNewName(usize, u8),
     /// The user saves a text that no watcher reports, and the file system does
     /// not `answer` for the file until one poll is over.
     SaveUnanswered(usize, Text, Answer),
@@ -448,6 +459,29 @@ async fn take_name(v: &mut Vault) {
     assert!(!notices.is_empty(), "no notice for a page without a file");
 }
 
+async fn swap_texts(v: &mut Vault, pages: &[Page]) {
+    let before = v.disclosures.calls().len();
+    std::fs::write(&pages[0].path, &pages[1].on_disk).unwrap();
+    std::fs::write(&pages[1].path, &pages[0].on_disk).unwrap();
+    for page in pages {
+        println!("read: {}", read(v, &page.path).await);
+    }
+    for _ in 0..POLLS {
+        poll(v).await;
+    }
+    for page in pages {
+        let child = v.store.lock().unwrap()[&page.child()].clone();
+        println!(
+            "{}: {child:?}\nfile {:?}\nstall {:?}, refusal {:?}",
+            page.id,
+            std::fs::read_to_string(&page.path),
+            open_stall(v, &page.path),
+            open_refusal(v, &page.path)
+        );
+    }
+    println!("{:#?}", v.disclosures.calls().split_off(before));
+}
+
 impl Page {
     async fn save(&mut self, v: &mut Vault, n: usize, saved: Text) {
         let known = std::mem::replace(&mut self.on_disk, text(n, saved));
@@ -499,6 +533,22 @@ impl Page {
         self.base = self.words.clone();
         self.unconfirmed = false;
         self.owes = false;
+    }
+
+    async fn save_under_new_name(&mut self, v: &mut Vault, n: usize, w: u8) {
+        let old = format!("Old{n}");
+        let name = match self.path.ends_with(format!("{old}.org")) {
+            true => format!("New{n}"),
+            false => old.clone(),
+        };
+        self.on_disk = text(n, Text::Line(w)).replace(&old, &name);
+        let old = std::mem::replace(&mut self.path, v.path.with_file_name(format!("{name}.org")));
+        std::fs::remove_file(old).unwrap();
+        std::fs::write(&self.path, &self.on_disk).unwrap();
+        let before = v.disclosures.calls().len();
+        assert!(read(v, &self.path).await, "the new name is refused");
+        poll(v).await;
+        self.saved(v, Text::Line(w), before);
     }
 
     /// The other pages go on while the file of this page gives no answer, and
@@ -653,6 +703,69 @@ impl Page {
 
     async fn make_page(&mut self, v: &mut Vault) {
         let before = v.disclosures.calls().len();
+        self.turn_into_page(v).await;
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        assert!(
+            !notes.contains(self.id.id()),
+            "the page stands in the file that held its line: {notes}"
+        );
+        self.is_page_again(v, before);
+    }
+
+    /// The write of `Notes` needs no answer of the old file.
+    async fn make_page_unanswered(&mut self, v: &mut Vault, fs: &CountedReads, fails: Answer) {
+        let before = v.disclosures.calls().len();
+        fs.fails.lock().unwrap().insert(self.path.clone(), fails);
+        self.turn_into_page(v).await;
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        assert!(
+            !notes.contains(self.id.id()),
+            "the page stands in the file that held its line: {notes}"
+        );
+        fs.fails.lock().unwrap().clear();
+        poll(v).await;
+        self.is_page_again(v, before);
+    }
+
+    /// Each line the user wrote in `Notes` is in Holon, or stands in a file
+    /// that a notice names.
+    async fn make_page_beside_save(&mut self, v: &mut Vault, n: usize) {
+        let before = v.disclosures.calls().len();
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        let changed = format!("a line of the user {n}");
+        let new = format!("a new line {n}");
+        let saved = notes.replace("* a line now\n", &format!("* {changed}\n"));
+        assert_ne!(saved, notes, "no line in {notes}");
+        std::fs::write(&v.path, format!("{saved}* {new}\n")).unwrap();
+        self.turn_into_page(v).await;
+        let path = v.path.clone();
+        read(v, &path).await;
+        let notes = std::fs::read_to_string(&v.path).unwrap();
+        let notices = v.disclosures.calls().split_off(before);
+        let in_files: Vec<(PathBuf, String)> = std::fs::read_dir(v.path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), std::fs::read_to_string(p).unwrap()))
+            .collect();
+        println!("beside a save: {notices:#?}\n{in_files:#?}");
+        for words in [&changed, &new] {
+            let in_holon = v
+                .store
+                .lock()
+                .unwrap()
+                .values()
+                .any(|b| b.content == *words);
+            let named = in_files.iter().any(|(path, text)| {
+                text.contains(words.as_str())
+                    && notices.iter().any(|n| n.contains(path.to_str().unwrap()))
+            });
+            println!("{words:?}: in Holon {in_holon}, in a named file {named}");
+            assert!(in_holon || named, "{words:?} is lost: {notes}");
+        }
+    }
+
+    async fn turn_into_page(&mut self, v: &mut Vault) {
         let row = self.undo.clone();
         v.put(row.clone());
         self.is_line = false;
@@ -671,11 +784,9 @@ impl Page {
             },
         )
         .await;
-        let notes = std::fs::read_to_string(&v.path).unwrap();
-        assert!(
-            !notes.contains(self.id.id()),
-            "the page stands in the file that held its line: {notes}"
-        );
+    }
+
+    fn is_page_again(&mut self, v: &Vault, before: usize) {
         if self.refused {
             self.owes = true;
             return;
@@ -1022,11 +1133,18 @@ async fn run(steps: &[Step]) {
                 Step::MakeLine(p) => pages[p].make_line(&mut v).await,
                 Step::MakePage(p) if !pages[p].is_line => {}
                 Step::MakePage(p) => pages[p].make_page(&mut v).await,
+                Step::MakePageUnanswered(p, _) if !pages[p].is_line => {}
+                Step::MakePageUnanswered(p, fails) => {
+                    pages[p].make_page_unanswered(&mut v, &fs, fails).await
+                }
+                Step::MakePageBesideSave(p) => pages[p].make_page_beside_save(&mut v, n).await,
+                Step::SwapTexts => swap_texts(&mut v, &pages).await,
                 Step::Lose(p) if !pages[p].is_line || pages[p].on_disk.is_empty() => {}
                 Step::Lose(p) => {
                     pages[p].lose();
                     read(&mut v, &pages[p].path).await;
                 }
+                Step::SaveUnderNewName(p, w) => pages[p].save_under_new_name(&mut v, p, w).await,
                 Step::SaveUnanswered(p, text, fails) => {
                     let page = &mut pages[p];
                     page.save_unanswered(&mut v, &fs, p, text, fails, false)
@@ -1088,6 +1206,7 @@ fn step() -> impl Strategy<Value = Step> {
         5 => (0..PAGES, text.clone()).prop_map(|(p, t)| Step::Save(p, t)),
         3 => (0..PAGES).prop_map(Step::MakeLine),
         2 => (0..PAGES).prop_map(Step::MakePage),
+        1 => (0..PAGES, fails.clone()).prop_map(|(p, f)| Step::MakePageUnanswered(p, f)),
         3 => (0..PAGES, 0u8..3).prop_map(|(p, w)| Step::Edit(p, w)),
         3 => (0..PAGES).prop_map(Step::Lose),
         3 => (0..PAGES, 0..PAGES, 0u8..3)
@@ -1211,6 +1330,15 @@ fn the_same_edit_after_a_save_is_in_the_file() {
     check(&[line, line].concat());
 }
 
+/// Holon reads a file with a new name before the write-back net owns it.
+#[test]
+fn the_same_edit_after_a_save_under_a_new_name_is_in_the_file() {
+    let edit = Step::Edit(1, 7);
+    let renamed = Step::SaveUnderNewName(1, 0);
+    check(&[edit, renamed, edit]);
+    check(&[edit, renamed, renamed, edit]);
+}
+
 #[test]
 fn a_save_after_an_edit_is_in_holon_when_the_line_is_a_page_again() {
     check(&[
@@ -1318,6 +1446,29 @@ fn a_line_that_is_a_page_again_leaves_its_page_while_its_old_file_is_refused() {
     check(&steps);
     check(&[&steps[..], &[Step::Save(0, Text::Line(1))]].concat());
     check(&[&steps[..], &[Step::Restart, Step::Save(0, Text::Line(1))]].concat());
+}
+
+#[test]
+fn a_line_that_is_a_page_again_leaves_its_page_while_its_old_file_gives_no_answer() {
+    for fails in [Answer::NoRead, Answer::NoStat] {
+        check(&[Step::MakeLine(0), Step::MakePageUnanswered(0, fails)]);
+    }
+}
+
+#[test]
+fn a_save_beside_a_line_that_is_a_page_again_is_not_lost() {
+    check(&[Step::MakeLine(0), Step::MakePageBesideSave(0)]);
+}
+
+#[test]
+fn a_save_beside_a_line_whose_old_file_is_refused_is_not_lost() {
+    let unreadable = Step::Save(0, Text::Unreadable);
+    check(&[Step::MakeLine(0), unreadable, Step::MakePageBesideSave(0)]);
+}
+
+#[test]
+fn two_pages_with_the_text_of_each_other_stop_no_other_page() {
+    check(&[Step::SwapTexts]);
 }
 
 #[test]
