@@ -802,7 +802,6 @@ Classes and pinned ends that the test names without a key:
 - "a deletion lost because Holon's write replaced the user's save": holon-work#2079
 - "page split from its file": holon-work#2095
 - "pinned loss of a line of a page that came back": holon-work#1947
-- "the pinned end of a page that came back with only its header": holon-work#2118
 - "pinned silent loss of Holon's change below a pasted copy": holon-work#2145
 - "pinned: the line goes back below e", for a line that the user put beside a copy: holon-work#2199
 - "pinned: Holon deletes the line", for a line that the user pasted beside its parent: holon-work#2200

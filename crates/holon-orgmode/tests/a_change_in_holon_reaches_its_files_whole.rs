@@ -14106,55 +14106,36 @@ fn a_start_on_a_row_with_the_hash_of_holons_text_keeps_both_changes() {
     });
 }
 
-/// Known red: a page left the store and came back as `returned`, and the store
-/// and the file hold only its header, silently without a change of b. Any other
-/// end fails, the good one too.
-fn assert_pinned_2118(vault: &Vault, returned: &str, b_changed: bool) {
-    let page_only = vec![(page("Notes"), vec![])];
-    let blocks = vault.store.blocks();
-    let held: Vec<EntityUri> = below(&blocks, &page("Notes")).into_iter().collect();
-    let on_disk = std::fs::read_to_string(vault.at("Notes.org")).unwrap();
-    let (_, copies) = files_in(vault.root.path());
-    let copy_text: Vec<String> = copies
-        .iter()
-        .map(|c| std::fs::read_to_string(c).unwrap())
-        .collect();
-    let overrules: Vec<(EntityUri, Option<holon_conditions::HolonChange>)> = vault
-        .conditions
-        .overrules
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|o| (o.id.clone(), o.change.clone()))
-        .collect();
-    let named = vault.conditions.named.lock().unwrap().len();
-    let whole: Vec<bool> = copy_text
-        .iter()
-        .map(|copy| {
-            groups_in(copy) == groups_in(returned) && copy.contains("b changed by the user")
-        })
-        .collect();
-    let (pinned_copies, pinned_overrules) = if b_changed {
-        let b_deleted = Some(holon_conditions::HolonChange::Deleted);
-        (vec![true], vec![(EntityUri::block("b"), b_deleted)])
-    } else {
-        (vec![], vec![])
+/// A page left the store and its file came back as `returned`: each line is on
+/// the page and in the file, with no copy and no notice.
+fn assert_whole_page_is_back(vault: &Vault, returned: &str, b_changed: bool) {
+    let lines = |text: &str| -> HashSet<EntityUri> {
+        let groups = groups_in(text);
+        groups.into_iter().map(|(id, _)| id).collect()
     };
+    let on_disk = std::fs::read_to_string(vault.at("Notes.org")).unwrap();
+    let held = below(&vault.store.blocks(), &page("Notes"));
     assert_eq!(
-        (held, groups_in(&on_disk), whole, overrules, named),
-        (
-            vec![page("Notes")],
-            page_only,
-            pinned_copies,
-            pinned_overrules,
-            0
-        ),
-        "the pinned end of a page that came back with only its header changed: {copy_text:?}"
+        (&held, groups_in(&on_disk)),
+        (&lines(returned), groups_in(returned)),
+        "the page that came back lost lines in Holon (left) or in its file (right)"
     );
+    let b = content_of(vault, "b").expect("b is on the page");
+    assert_eq!(b.contains("changed by the user"), b_changed, "b in Holon");
+    assert_eq!(
+        on_disk.contains("changed by the user"),
+        b_changed,
+        "b in the file"
+    );
+    let (_, copies) = files_in(vault.root.path());
+    assert!(copies.is_empty(), "a conflict copy: {copies:?}");
+    let overruled = vault.conditions.overrules.lock().unwrap().len();
+    let named = vault.conditions.named.lock().unwrap().len();
+    assert_eq!((overruled, named), (0, 0), "no notice");
 }
 
 /// The user puts `text` back as Notes.org, with b changed when `b_changed`.
-async fn notes_comes_back_pinned_2118(vault: &Vault, text: &str, b_changed: bool) {
+async fn notes_comes_back(vault: &Vault, text: &str, b_changed: bool) {
     let returned = if b_changed {
         b_changed_by_the_user(text)
     } else {
@@ -14164,12 +14145,12 @@ async fn notes_comes_back_pinned_2118(vault: &Vault, text: &str, b_changed: bool
     user_writes(vault, &notes, &returned, FileChangeKind::Create);
     vault.rest_after_scans().await;
     report(vault, "the user put Notes.org back");
-    assert_pinned_2118(vault, &returned, b_changed);
+    assert_whole_page_is_back(vault, &returned, b_changed);
 }
 
 /// The page left the store with its open write, and Holon started again.
 #[test]
-fn known_red_2118_a_page_comes_back_changed_after_a_restart() {
+fn a_page_comes_back_changed_after_a_restart() {
     on_a_fresh_rig_running(|errors| async move {
         let vault = Vault::boot(&errors).await;
         vault.store.recreate.store(true, Ordering::SeqCst);
@@ -14185,14 +14166,14 @@ fn known_red_2118_a_page_comes_back_changed_after_a_restart() {
         );
         stop(&vault).await;
         let again = start_again_with_returns(&errors, &vault).await;
-        notes_comes_back_pinned_2118(&again, &holons_text, true).await;
+        notes_comes_back(&again, &holons_text, true).await;
         stop(&again).await;
     });
 }
 
 /// Holon stops right after the page left the store.
 #[test]
-fn known_red_2118_a_page_comes_back_unchanged_after_a_restart() {
+fn a_page_comes_back_unchanged_after_a_restart() {
     on_a_fresh_rig_running(|errors| async move {
         let vault = Vault::boot(&errors).await;
         vault.store.recreate.store(true, Ordering::SeqCst);
@@ -14202,14 +14183,14 @@ fn known_red_2118_a_page_comes_back_unchanged_after_a_restart() {
         release_the_ingest(&vault);
         stop(&vault).await;
         let again = start_again_with_returns(&errors, &vault).await;
-        notes_comes_back_pinned_2118(&again, &holons_text, false).await;
+        notes_comes_back(&again, &holons_text, false).await;
         stop(&again).await;
     });
 }
 
 /// An earlier session recorded the files. In this session the user deletes
 /// Notes.org, the page leaves the store, and the file comes back.
-fn a_recorded_page_leaves_and_comes_back_pinned_2118(b_changed: bool) {
+fn a_recorded_page_leaves_and_comes_back(b_changed: bool) {
     on_a_fresh_rig_running(move |errors| async move {
         let first = Vault::boot(&errors).await;
         first.settle().await;
@@ -14219,19 +14200,19 @@ fn a_recorded_page_leaves_and_comes_back_pinned_2118(b_changed: bool) {
         let text = std::fs::read_to_string(vault.at("Notes.org")).unwrap();
         notes_leaves_the_store(&vault).await;
         vault.rest_after_scans().await;
-        notes_comes_back_pinned_2118(&vault, &text, b_changed).await;
+        notes_comes_back(&vault, &text, b_changed).await;
         stop(&vault).await;
     });
 }
 
 #[test]
-fn known_red_2118_a_page_of_an_earlier_session_comes_back_unchanged() {
-    a_recorded_page_leaves_and_comes_back_pinned_2118(false);
+fn a_page_of_an_earlier_session_comes_back_unchanged() {
+    a_recorded_page_leaves_and_comes_back(false);
 }
 
 #[test]
-fn known_red_2118_a_page_of_an_earlier_session_comes_back_changed() {
-    a_recorded_page_leaves_and_comes_back_pinned_2118(true);
+fn a_page_of_an_earlier_session_comes_back_changed() {
+    a_recorded_page_leaves_and_comes_back(true);
 }
 
 /// The user deletes d from Notes.org and renames it over Other.org, which has
@@ -15054,18 +15035,6 @@ fn message_of_a_pin_on_a_whole_page(pin: fn(&Vault)) -> String {
     })
     .join();
     message_of(failed.expect_err("the pin passed on a page that lost no line"))
-}
-
-#[test]
-fn the_pin_of_2118_fails_when_no_line_is_lost() {
-    let message = message_of_a_pin_on_a_whole_page(|vault| {
-        let text = std::fs::read_to_string(vault.at("Notes.org")).unwrap();
-        assert_pinned_2118(vault, &text, false);
-    });
-    assert!(
-        message.contains("the pinned end of a page that came back with only its header changed"),
-        "RIG: the pin failed for another reason: {message}"
-    );
 }
 
 #[test]

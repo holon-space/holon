@@ -39,6 +39,45 @@ pub type Rows = Arc<Mutex<HashMap<EntityUri, holon_filesystem::FileProjection>>>
 /// The ingest refusals the `file` rows hold, kept across a restart as `Rows`.
 pub type Refusals = Arc<Mutex<HashMap<EntityUri, holon_filesystem::sync_ports::IngestRefusal>>>;
 
+/// What still writes when Holon stops: after `left` more writes to the store,
+/// the `file` rows and the files, each write fails.
+#[derive(Clone)]
+pub struct Power {
+    pub left: Arc<AtomicUsize>,
+    /// So many of the next writes of a `file` row fail.
+    pub rows_refused: Arc<AtomicUsize>,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            left: Arc::new(AtomicUsize::new(usize::MAX)),
+            rows_refused: Arc::default(),
+        }
+    }
+}
+
+impl Power {
+    pub fn take(&self) -> std::io::Result<()> {
+        let take = |left: usize| match left {
+            usize::MAX => Some(left),
+            left => left.checked_sub(1),
+        };
+        self.left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, take)
+            .map(|_| ())
+            .map_err(|_| std::io::Error::other("[double] Holon is stopped"))
+    }
+
+    fn take_row(&self) -> anyhow::Result<()> {
+        let refused = self
+            .rows_refused
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        anyhow::ensure!(refused.is_err(), "[double] the row is not written");
+        Ok(self.take()?)
+    }
+}
+
 /// Applies creates, updates AND deletes. The delete leg is the point: it is the
 /// operation a 0-byte parse emits for every block of the document.
 #[derive(Clone, Default)]
@@ -47,6 +86,7 @@ struct ApplyingOrdering {
     children: Children,
     refuses_ingests: Arc<AtomicBool>,
     refuses_after_the_page: Arc<AtomicBool>,
+    power: Power,
 }
 
 fn params_id(params: &holon_api::StorageEntity) -> EntityUri {
@@ -165,7 +205,7 @@ impl ApplyingOrdering {
     fn takes_ingests(&self) -> OrderingResult<()> {
         match self.refuses_ingests.load(Ordering::SeqCst) {
             true => Err("[double] the store refuses the write".into()),
-            false => Ok(()),
+            false => Ok(self.power.take()?),
         }
     }
 
@@ -183,7 +223,7 @@ impl ApplyingOrdering {
     }
 }
 
-struct StoreReader(Store, Children, Rows, Refusals, Arc<AtomicBool>);
+struct StoreReader(Store, Children, Rows, Refusals, Arc<AtomicBool>, Power);
 
 impl StoreReader {
     /// Fails while [`Vault::keeps_records`] is set.
@@ -259,6 +299,7 @@ impl BlockReader for StoreReader {
         _: &str,
         projection: &holon_filesystem::FileProjection,
     ) -> anyhow::Result<()> {
+        self.5.take_row()?;
         let mut rows = self.2.lock().unwrap();
         if projection.exchange_inode.is_none() {
             self.clears_record_of(rows.get(file))?;
@@ -273,6 +314,7 @@ impl BlockReader for StoreReader {
         hash: &str,
         base_hash: &str,
     ) -> anyhow::Result<()> {
+        self.5.take_row()?;
         let mut rows = self.2.lock().unwrap();
         self.clears_record_of(rows.get(file))?;
         let row = rows
@@ -587,6 +629,8 @@ pub struct Vault {
     /// While it is set, the store fails each write that would clear the
     /// exchange record of a `file` row.
     pub keeps_records: Arc<AtomicBool>,
+    /// The writes of a controller from [`restart_over`](Self::restart_over).
+    pub power: Power,
     _tmp: tempfile::TempDir,
 }
 
@@ -651,6 +695,7 @@ impl Vault {
             children: self.children.clone(),
             refuses_ingests: self.refuses_ingests.clone(),
             refuses_after_the_page: self.refuses_after_the_page.clone(),
+            power: self.power.clone(),
         };
         let root = self
             .path
@@ -708,6 +753,7 @@ pub fn vault() -> Vault {
         refuses_ingests: Arc::default(),
         refuses_after_the_page: Arc::default(),
         keeps_records,
+        power: Power::default(),
         _tmp: tmp,
     }
 }
@@ -788,6 +834,7 @@ fn controller_over(
             rows,
             refusals,
             keeps_records,
+            ordering.power.clone(),
         )),
         Arc::new(docs.clone()),
         root,

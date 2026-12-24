@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -71,26 +72,31 @@ enum Step {
 
 /// The real files, with a count of the page texts Holon read.
 #[derive(Default)]
-struct CountedReads(AtomicUsize);
+pub(crate) struct CountedReads {
+    texts: AtomicUsize,
+    pub(crate) power: org_vault_double::Power,
+    /// No file can be removed.
+    pub(crate) keeps_files: AtomicBool,
+}
 
 impl CountedReads {
     fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.texts.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl FileSystem for CountedReads {
     async fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.texts.fetch_add(1, Ordering::SeqCst);
         RealFileSystem.read_to_string(path).await
     }
     async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.texts.fetch_add(1, Ordering::SeqCst);
         RealFileSystem.read(path).await
     }
     async fn read_stamped(&self, path: &Path) -> std::io::Result<StampedRead> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.texts.fetch_add(1, Ordering::SeqCst);
         RealFileSystem.read_stamped(path).await
     }
     async fn write_if_unchanged(
@@ -99,6 +105,7 @@ impl FileSystem for CountedReads {
         expected: &FileStamp,
         contents: &[u8],
     ) -> std::io::Result<WriteBack> {
+        self.power.take()?;
         RealFileSystem
             .write_if_unchanged(path, expected, contents)
             .await
@@ -109,21 +116,30 @@ impl FileSystem for CountedReads {
         contents: &[u8],
         slot: SlotBefore,
     ) -> std::io::Result<Option<String>> {
+        self.power.take()?;
         RealFileSystem.write_swapping(path, contents, slot).await
     }
     async fn write_new(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        self.power.take()?;
         RealFileSystem.write_new(path, contents).await
     }
     async fn write(&self, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        self.power.take()?;
         RealFileSystem.write(path, contents).await
     }
     async fn remove(&self, path: &Path) -> std::io::Result<()> {
+        if self.keeps_files.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("[double] the file is not removed"));
+        }
+        self.power.take()?;
         RealFileSystem.remove(path).await
     }
     async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.power.take()?;
         RealFileSystem.rename(from, to).await
     }
     async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        self.power.take()?;
         RealFileSystem.create_dir_all(path).await
     }
     fn entry_at(&self, path: &Path) -> std::io::Result<Option<EntryKind>> {
