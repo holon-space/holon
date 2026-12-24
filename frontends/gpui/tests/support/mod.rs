@@ -250,6 +250,8 @@ pub struct TestServices {
     caret_seed: std::sync::Mutex<Option<(EntityUri, usize)>>,
     /// Last block handed to `set_focus` / `set_focus_with_caret`.
     focused: std::sync::Mutex<Option<EntityUri>>,
+    /// The block an undo or redo armed a re-seed for, as `UiState` keeps it.
+    reseed: std::sync::Mutex<Option<EntityUri>>,
     /// Every intent handed to `dispatch_intent`, in order. Lets a windowed
     /// click test assert WHICH operation a click chose (or that it chose none)
     /// — the stub's own `dispatch_intent` only logs.
@@ -298,6 +300,7 @@ impl TestServices {
             quiescent_runtime: false,
             caret_seed: std::sync::Mutex::new(None),
             focused: std::sync::Mutex::new(None),
+            reseed: std::sync::Mutex::new(None),
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
@@ -331,6 +334,7 @@ impl TestServices {
             quiescent_runtime: false,
             caret_seed: std::sync::Mutex::new(None),
             focused: std::sync::Mutex::new(None),
+            reseed: std::sync::Mutex::new(None),
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: Some(cell),
             live_query_rows: std::sync::Mutex::new(None),
@@ -361,6 +365,7 @@ impl TestServices {
             quiescent_runtime: true,
             caret_seed: std::sync::Mutex::new(None),
             focused: std::sync::Mutex::new(None),
+            reseed: std::sync::Mutex::new(None),
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
@@ -383,6 +388,7 @@ impl TestServices {
             quiescent_runtime: false,
             caret_seed: std::sync::Mutex::new(None),
             focused: std::sync::Mutex::new(None),
+            reseed: std::sync::Mutex::new(None),
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
@@ -418,6 +424,11 @@ impl TestServices {
         let new_state = !current;
         states.insert(block_id.to_string(), new_state);
         new_state
+    }
+
+    /// What an applied undo or redo of `block` does in production.
+    pub fn arm_authority_reseed(&self, block: EntityUri) {
+        *self.reseed.lock().unwrap() = Some(block);
     }
 
     /// The `(block, offset)` caret seed a click armed via
@@ -767,6 +778,14 @@ impl BuilderServices for TestServices {
             Some((seed_block, offset)) if seed_block == block => Some(*offset),
             _ => None,
         }
+    }
+
+    fn authority_reseed_armed(&self, block: &EntityUri) -> bool {
+        self.reseed.lock().unwrap().as_ref() == Some(block)
+    }
+
+    fn consume_authority_reseed(&self, block: &EntityUri) {
+        self.reseed.lock().unwrap().take_if(|armed| armed == block);
     }
 
     fn consume_caret_seed(&self, block: &EntityUri) {

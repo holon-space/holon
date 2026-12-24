@@ -574,7 +574,7 @@ pub trait BuilderServices: Send + Sync {
     /// different block. Headless/stub services have no seed to consume.
     fn consume_caret_seed(&self, _: &EntityUri) {}
 
-    /// Whether an undo/redo armed a one-shot authority re-seed for `block`.
+    /// Whether an undo/redo armed an authority re-seed for `block`.
     /// A FOCUSED editor is skipped by the render backstop, so this is its only
     /// way to learn that the store changed under it. Headless/stub services
     /// never arm one.
@@ -582,8 +582,8 @@ pub trait BuilderServices: Send + Sync {
         false
     }
 
-    /// Clear the armed authority re-seed for `block` — after the render
-    /// applied it, or when a local keystroke makes the editor the authority.
+    /// Clear the armed authority re-seed for `block` when the person changes
+    /// the text, which makes the editor the authority.
     fn consume_authority_reseed(&self, _: &EntityUri) {}
 
     /// Get a [`Cell<String>`] handle for collaborative editing of a block
@@ -2126,7 +2126,7 @@ pub struct UiState {
     /// is how the initial caret reaches a backend-driven mount in-process,
     /// replacing the old `editor_cursor` round-trip.
     pending_caret_seed: Mutable<Option<(EntityUri, usize)>>,
-    /// One-shot "re-seed this row's open editor from the store" request.
+    /// "Re-seed this row's open editor from the store" permission.
     ///
     /// A FOCUSED SqlOnly editor has no other convergence channel: its per-row
     /// data subscription is orphaned by any row-set rebuild, and the render
@@ -2134,9 +2134,9 @@ pub struct UiState {
     /// never yanked. An undo therefore restores the store while the visible
     /// buffer keeps the pre-undo text — and the next keystroke commits that
     /// stale buffer over the restored content. Armed by the undo/redo
-    /// dispatch, applied and cleared by the next render of that row, and
-    /// cleared by a local keystroke (which makes the editor the authority
-    /// again).
+    /// dispatch and applied by each render of that row, because the restored
+    /// text can arrive in several pieces. Cleared when the person changes the
+    /// text (which makes the editor the authority again).
     pending_authority_reseed: Mutable<Option<EntityUri>>,
     /// SPIKE (Phase 1b — display-placement de-risk): which *occurrence* of
     /// `focused_block` holds focus. `None` = the block's canonical occurrence
@@ -2499,10 +2499,9 @@ impl UiState {
         self.pending_authority_reseed.get_cloned().as_ref() == Some(block)
     }
 
-    /// Clear the armed authority re-seed if it targets `block`. Called both by
-    /// the render that applied it and by the row's next local keystroke — a
-    /// keystroke makes the editor the authority again, so a still-armed
-    /// re-seed must never reach it.
+    /// Clear the armed authority re-seed if it targets `block`. Called before
+    /// the row's next local edit is sent: that edit makes the editor the
+    /// authority again, so a still-armed re-seed must never reach it.
     pub fn consume_authority_reseed(&self, block: &EntityUri) {
         if self.authority_reseed_armed(block) {
             self.pending_authority_reseed.set(None);

@@ -88,6 +88,7 @@ mod plain_path_scroll;
 mod popup_row_click_windowed;
 mod quick_open_returns_focus_windowed;
 mod quick_open_selected_row_contrast_windowed;
+mod redo_draws_in_the_focused_row;
 mod refusal_toasts_reach_the_user_windowed;
 mod reload_keeps_focus_windowed_pbt;
 mod render_spec_row_id_windowed;

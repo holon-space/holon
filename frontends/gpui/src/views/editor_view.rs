@@ -147,6 +147,9 @@ fn menu_item_label(
     }
 }
 
+/// The `source` of a converge onto the person's own undo or redo.
+pub(crate) const UNDO_RESEED: &str = "undo_reseed";
+
 impl EditorView {
     // Renders from many independently-owned pieces of view state; grouping them
     // is a view refactor, not a lint fix.
@@ -522,6 +525,23 @@ impl EditorView {
                     _ => {}
                 },
             )
+            .detach();
+        }
+
+        // Letters of an input method emit no `InputEvent::Change` until they
+        // are final, and they too make the person the author of the text.
+        {
+            let services = services.clone();
+            let row_uri = row_uri.clone();
+            let mut composed = None;
+            cx.observe(&input, move |_, input, cx| {
+                let input = input.read(cx);
+                let now = input.ime_marked_range().map(|_| input.value());
+                if now.is_some() && now != composed {
+                    services.consume_authority_reseed(&row_uri);
+                }
+                composed = now;
+            })
             .detach();
         }
 
@@ -1091,6 +1111,9 @@ impl EditorView {
                 Some(new_codepoint) => state
                     .text()
                     .char_index_to_offset(new_codepoint + anchor_prefix_chars),
+                None if source == UNDO_RESEED => {
+                    caret_after_own_replay(prior_cursor, &current, &target)
+                }
                 None => caret_after_converge(prior_cursor, &current, &target),
             };
             // `set_cursor_position` would also take the window focus.
@@ -1118,6 +1141,23 @@ fn caret_after_converge(prior: usize, old: &str, new: &str) -> usize {
         return preserved_caret(prior + (new.len() - old.len()), new);
     }
     preserved_caret(prior, new)
+}
+
+/// Carry a caret across a piece of the person's own undo or redo: it stays
+/// before the text that followed it, so the next key lands behind letters that
+/// came back. When the piece changed that text, the caret stays with the text
+/// in front of it.
+fn caret_after_own_replay(prior: usize, old: &str, new: &str) -> usize {
+    let behind = &old[prior..];
+    if new.ends_with(behind) {
+        return new.len() - behind.len();
+    }
+    let unchanged = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    preserved_caret(prior.min(unchanged), new)
 }
 
 /// How many CHARACTERS `new` prepends to `old`, `0` when it does not simply
