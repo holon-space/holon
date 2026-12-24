@@ -127,6 +127,7 @@ pub use identity_recognition::sanitize_page_title;
 pub use link_parser::PageTitleKey;
 pub use link_parser::SpellingDifference;
 pub use operation_engine::Delivery;
+pub use operation_engine::MayBeWritten;
 pub use operation_engine::OpOrigin;
 pub use operation_engine::OpOutcome;
 pub use operation_engine::OperationEngine;
