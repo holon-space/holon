@@ -133,8 +133,8 @@ pub(super) fn place(job: &Job, facts: &Facts<'_>) -> Result<Option<Place>, FileK
                 r.base.clone(),
                 Base::None
             ),
-            store: r.store_without_file(),
             lines: r.lines.clone(),
+            store: r.store_without_file(),
             state: None,
         }),
         refused: None,

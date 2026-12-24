@@ -13,9 +13,11 @@ use super::page_for;
 use super::parse_shown;
 use super::take::new_text;
 use super::takes_in;
+use super::write::new_record;
 use crate::file_port::DiskSeen;
 use crate::lines;
 use crate::lines::Side;
+use crate::moves;
 use crate::moves::Between;
 use crate::moves::Copied;
 use crate::moves::Fate;
@@ -34,6 +36,7 @@ use crate::record::Held;
 use crate::record::LineMark;
 use crate::record::LineNote;
 use crate::record::NewId;
+use crate::record::NoFile;
 use crate::record::Overruled;
 use crate::record::Row;
 use crate::record::Wait;
@@ -85,6 +88,20 @@ pub(super) fn files_to_read(job: &Job, wants: &Wants, facts: &Facts<'_>) -> BTre
             }
         }
     }
+    // A new file of such a page can lack the lines below one that moves.
+    let new_files = facts.view.pages.iter().skip(1).filter_map(loaded);
+    let new_files = new_files
+        .map(|blocks| &blocks[0].block.id)
+        .filter(|page| facts.without_file.contains_key(*page));
+    lines.extend(
+        planted_faults::fault!(
+            "holon-file-sync::a-line-goes-along-without-a-look-at-the-new-file-of-its-page",
+            Some(new_files),
+            None
+        )
+        .into_iter()
+        .flatten(),
+    );
     let rows = (lines.into_iter())
         .chain(
             planted_faults::fault!(
@@ -302,6 +319,54 @@ pub(super) fn other_files<'a>(own: Option<&PageId>, facts: &Facts<'a>) -> Vec<Ot
             .then_some(read)
         })
         .collect()
+}
+
+/// The files with a pasted copy that waits, of the lines that the job names.
+pub(super) fn files_with_pastes(facts: &Facts<'_>) -> BTreeSet<FileKey> {
+    let waits = |file: &FileKey, id: &LineId| {
+        (facts.records.get(file))
+            .is_some_and(|r| matches!(r.lines.get(id), Some(LineMark::Waits { was: None, .. })))
+    };
+    (facts.holders.iter())
+        .flat_map(|(id, rows)| rows.iter().map(move |row| (id, row)))
+        .filter_map(|(id, row)| match row {
+            Row::OnDisk(file) | Row::Record(file) => waits(file, id).then(|| file.clone()),
+            Row::Page(_) | Row::Slot(_) | Row::FreePath(_) => None,
+        })
+        .collect()
+}
+
+/// [`moves::gone_to_pastes`] for the first record of a page that lost its
+/// file, with the waits for the files that have the pastes.
+pub(super) fn gone_to_pastes(
+    file: &FileKey,
+    page: &PageId,
+    blocks: &[StoredBlock],
+    facts: &Facts<'_>,
+) -> (Marks, Vec<Wait>) {
+    let Some(row) = facts.no_file.filter(|row| row.page == *page) else {
+        return Default::default();
+    };
+    let ended = FileRecord {
+        base: row.base.clone(),
+        ..new_record(file, page.clone())
+    };
+    let base = base_ids(file, page, Some(&ended), Vec::new, None, facts.format)
+        // A base that is no page shows no line.
+        .unwrap_or_default()
+        .blocks;
+    let base = moves::last_sync(&base, &row.lines);
+    let pastes = files_with_pastes(facts);
+    let others: Vec<_> = (other_files(Some(page), facts).into_iter())
+        .filter(|other| pastes.contains(other.file))
+        .collect();
+    let holders: Vec<Holder<'_>> = others.iter().map(OtherFile::holder).collect();
+    let marks = moves::gone_to_pastes(blocks, &Side::new(&base), &row.lines, &holders);
+    let waits = (holders.iter())
+        .filter(|h| marks.keys().any(|id| h.waits_for(id)))
+        .flat_map(|h| waits_on(h.file, facts))
+        .collect();
+    (marks, waits)
 }
 
 /// The old texts of the slots that name a line, the first one that came off at
@@ -794,6 +859,52 @@ pub(super) fn waits_on(file: &FileKey, facts: &Facts<'_>) -> [Wait; 2] {
             held: base.into(),
         },
     ]
+}
+
+/// The last sync of each other page without a file.
+pub(super) fn rows<'a>(
+    file: &FileKey,
+    page: &PageId,
+    facts: &Facts<'a>,
+) -> Vec<(&'a NoFile, Vec<StoredBlock>)> {
+    (facts.without_file.values())
+        .filter(|row| row.page != *page)
+        .map(|row| {
+            let ended = FileRecord {
+                base: row.base.clone(),
+                ..new_record(file, row.page.clone())
+            };
+            let base = base_ids(file, &row.page, Some(&ended), Vec::new, None, facts.format)
+                // A base that is no page shows no line.
+                .unwrap_or_default()
+                .blocks;
+            (row, moves::last_sync(&base, &row.lines))
+        })
+        .collect()
+}
+
+/// What `marks` gives for each page without a file, as for a record.
+pub(super) fn rows_learn(
+    b: &moves::Between<'_>,
+    marks: impl Fn(&Holder<'_>) -> Marks,
+) -> BTreeMap<PageId, Marks> {
+    (b.rows.iter())
+        .map(|row| (row.page.clone(), marks(row)))
+        .filter(|(_, marks)| !marks.is_empty())
+        .collect()
+}
+
+/// [`moves::forgotten`] as marks.
+pub(super) fn forgotten<'a>(
+    deleted: &BTreeSet<LineId>,
+    holders: &[Holder<'a>],
+) -> BTreeMap<&'a FileKey, Marks> {
+    (moves::forgotten(deleted, holders).into_iter())
+        .map(|(file, ids)| {
+            let marks = ids.into_iter().map(|id| (id, LineMark::Copy));
+            (file, marks.collect())
+        })
+        .collect()
 }
 
 /// The records of other files with these marks.

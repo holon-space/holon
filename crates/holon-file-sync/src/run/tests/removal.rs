@@ -648,6 +648,7 @@ fn the_last_sync_of_a_page_is_unwanted_only_after_its_deletion_in_holon() {
     let waits = LineMark::Waits {
         was: None,
         left: None,
+        with_file: false,
     };
     for store in [
         Store::Deleted,

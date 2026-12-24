@@ -113,6 +113,7 @@ fn cut(id: &str, base: &str) -> LineMark {
     LineMark::Waits {
         was: Some(Box::new(was.expect("a line of the last sync"))),
         left: None,
+        with_file: false,
     }
 }
 
@@ -120,6 +121,7 @@ fn waiting() -> LineMark {
     LineMark::Waits {
         was: None,
         left: Some(Duration::from_secs(30)),
+        with_file: false,
     }
 }
 
@@ -348,6 +350,7 @@ fn a_write_keeps_to_the_marks_of_the_record() {
         Some(LineMark::Waits {
             was: Some(Box::new(was)),
             left: None,
+            with_file: false,
         }),
     ];
     let q_text = "page block:q\none {l}";
@@ -1154,7 +1157,14 @@ fn a_note_that_a_line_was_put_back_ends_when_the_user_pastes_it() {
     let (q_shows, q_lacks) = (on_q(ON_Q[1]), on_q("page block:q"));
     for (name, store, shows, write, other, ends) in [
         ("edited", &HERE[..], "two {m}\nmine {l}", None, None, true),
-        ("as Holon has it", &HERE, "new {l}\ntwo {m}", None, None, true),
+        (
+            "as Holon has it",
+            &HERE,
+            "new {l}\ntwo {m}",
+            None,
+            None,
+            true,
+        ),
         ("not pasted", &HERE, "two {m}\n3 {n}", None, None, false),
         (
             "Holon wrote it, and the user edits beside it",
@@ -1211,6 +1221,34 @@ fn a_note_that_a_line_was_put_back_ends_when_the_user_pastes_it() {
         let stands = after.unwrap_or(&pages.notes).contains(&note);
         assert_eq!(stands, !ends, "{name}: {changes:?}");
     }
+}
+
+/// The user puts a text of another page, with the line `m`, over the file of q.
+#[test]
+fn a_replaced_page_hears_that_its_line_went_to_the_new_page_of_its_file() {
+    let of_q = "page block:q\nunder {n}\ntwo {m}";
+    let pages = Pages::new(
+        text("page block:p1\none {l}\ntwo {m}"),
+        &["page block:p1\none {l}", of_q],
+    );
+    let record = FileRecord {
+        page: q(),
+        ..synced(of_q, None)
+    };
+    let end = pages.run_with(Job::TakeIn(file()), &record, None);
+    let applied = pages.world.applied.lock().expect("no panic");
+    let m = EntityUri::block("m");
+    let moved = (applied.iter().flat_map(|c| &c.writes)).any(
+        |w| matches!(w, BlockWrite::Move { block, place } if *block == m && place.parent == p1()),
+    );
+    assert!(moved, "{applied:?}");
+    let changes = end.after.expect("no failure").changes;
+    let row = changes.iter().find_map(|c| match c {
+        RecordChange::NoFile(row) => Some((&row.page, &row.lines)),
+        _ => None,
+    });
+    let marks = BTreeMap::from([(m, LineMark::Copy)]);
+    assert_eq!(row, Some((&q(), &marks)));
 }
 
 /// The user drops lines of a page and orders the others anew, and Holon changed
@@ -1458,4 +1496,56 @@ fn an_edited_copy_in_a_slot_leaves_its_line_as_it_is() {
 fn writes_of(pages: &Pages) -> Vec<BlockWrite> {
     let applied = pages.world.applied.lock().expect("no panic");
     applied.iter().flat_map(|c| c.writes.clone()).collect()
+}
+
+/// The user cut `m` alone from q, and the file of q went with its record. `n`
+/// stood below `m`: it goes only when q has a new file that lacks it.
+#[test]
+fn a_line_below_a_pasted_one_goes_when_a_new_file_of_its_page_lacks_it() {
+    const OF_Q: &str = "page block:q\ntwo {m}\n>under {n}";
+    let n = EntityUri::block("n");
+    for (name, new, wanted) in [
+        ("no new file", None, None),
+        (
+            "it lacks n",
+            Some("page block:q\nother {w}"),
+            Some("deleted"),
+        ),
+        ("it has n", Some("page block:q\nunder {n}"), Some("on q")),
+    ] {
+        let of_p1 = "page block:p1\none {l}";
+        let disk = text("page block:p1\none {l}\ntwo {m}");
+        let pages = Pages::new(disk, &[of_p1, OF_Q]);
+        let own = synced(of_p1, None);
+        let mut run = pages.world.job(Job::TakeIn(file()), Some(&own));
+        run.ports.store = &pages;
+        run.given.without_file = Arc::new(BTreeMap::from([(
+            q(),
+            NoFile {
+                page: q(),
+                why: WhyNoFile::GoneWithNews,
+                base: synced(OF_Q, None).base,
+                lines: BTreeMap::new(),
+                store: None,
+                state: None,
+            },
+        )]));
+        if let Some(new) = new {
+            let files = &pages.world.other_files;
+            (files.lock().expect("no panic")).insert(q_file(), text(new));
+            let rows = BTreeSet::from([Row::OnDisk(q_file())]);
+            // The net names the lines of the job and the pages without a file.
+            let named = MarkedLines.ids_in(new).into_iter();
+            let named = named.filter(|id| *id == q() || *id == n);
+            run.given.holders = Arc::new(named.map(|id| (id, rows.clone())).collect());
+        }
+        now(run.finish()).after.expect("no failure");
+        let applied = pages.world.applied.lock().expect("no panic");
+        let mut of_n = (applied.iter().flat_map(|c| &c.writes)).filter_map(|w| match w {
+            BlockWrite::Delete(id) if *id == n => Some("deleted"),
+            BlockWrite::Move { block, place } if *block == n && place.parent == q() => Some("on q"),
+            _ => None,
+        });
+        assert_eq!(of_n.next(), wanted, "{name}: {applied:?}");
+    }
 }

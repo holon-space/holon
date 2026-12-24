@@ -112,8 +112,8 @@ pub enum Event {
     },
     Answer(Asked, Answer),
     /// The user read this notice about this line. It ends only a note that
-    /// lives by itself (`PutBack`, `Overruled`, `OldTitle`, `LinesStay`); a notice
-    /// with a standing cause stays until its cause goes.
+    /// lives by itself (`PutBack`, `Overruled`, `OldTitle`, `LinesStay`); a
+    /// notice with a standing cause stays until its cause goes.
     Close(LineId, What),
     Ended(EffectId, Ended),
     /// The time of [`FileSync::next_due`] came.
@@ -243,6 +243,8 @@ impl Saved {
 struct Reached {
     taken: Option<String>,
     refused: Option<String>,
+    /// The take-in knew that no other file of the page is left.
+    alone: bool,
 }
 
 impl Reached {
@@ -250,6 +252,7 @@ impl Reached {
         Self {
             taken: self.taken.or(before.taken),
             refused: self.refused.or(before.refused),
+            alone: self.alone,
         }
     }
 }
@@ -379,7 +382,7 @@ pub struct FileSync {
     /// Each time that a row holds, with the subject whose guards wait for it.
     /// A time whose row changed since costs one decision.
     times: BTreeSet<(i64, String)>,
-    no_file: BTreeMap<PageId, NoFile>,
+    no_file: Arc<BTreeMap<PageId, NoFile>>,
     /// See [`Given::hidden`].
     hidden: Arc<BTreeMap<LineId, Hidden>>,
     /// The saved rows of the kept copies.
@@ -633,11 +636,11 @@ impl FileSync {
             slots_of: BTreeMap::new(),
             started: ms(now.awake),
             times: BTreeSet::new(),
-            no_file: loaded
-                .no_file
-                .into_iter()
-                .map(|n| (n.page.clone(), n))
-                .collect(),
+            no_file: Arc::new(
+                (loaded.no_file.into_iter())
+                    .map(|n| (n.page.clone(), n))
+                    .collect(),
+            ),
             hidden: Arc::new(
                 loaded
                     .hidden
@@ -1097,8 +1100,8 @@ impl FileSync {
     }
 
     /// The file that the copy was refused beside went, and the listing or the
-    /// take-in that gives the copy the page did not end yet. Counts only for 5 s
-    /// after the last file went, so that a listing that never ends is told.
+    /// take-in that gives the copy the page did not end yet. Counts only for 5
+    /// s after the last file went, so that a listing that never ends is told.
     fn can_be_the_only_file(&self, copy: &FileRecord, home: &FileKey) -> bool {
         let home = home.as_str();
         // A file that had another page keeps the record of that one.
@@ -1628,6 +1631,30 @@ impl FileSync {
             .iter()
             .filter_map(|row| self.named_in.get(row))
             .flatten();
+        // The lines of a page whose record ended: no text of the page has to
+        // name them.
+        let of_row = planted_faults::fault!(
+            "holon-file-sync::a-job-does-not-hear-of-the-pastes-of-a-page-that-lost-its-file",
+            given.no_file.as_ref(),
+            None
+        );
+        let of_row: BTreeSet<LineId> = (of_row.into_iter())
+            .flat_map(|row| {
+                let marked = row.lines.keys().cloned();
+                self.lines_of_base(&row.base).into_iter().chain(marked)
+            })
+            .filter(|line| self.holders.contains_key(line))
+            .collect();
+        // A new file of such a page can name no line of the job.
+        let without_file = planted_faults::fault!(
+            "holon-file-sync::a-job-does-not-hear-of-the-new-file-of-a-page-without-one",
+            file,
+            None
+        );
+        let without_file = (without_file.into_iter())
+            .flat_map(|_| self.no_file.keys())
+            .filter(|page| self.holders.contains_key(page));
+        let lines = lines.chain(&of_row).chain(without_file);
         let holders: BTreeMap<LineId, BTreeSet<Holder>> = lines
             .map(|line| {
                 (
@@ -1899,6 +1926,7 @@ impl FileSync {
                 Self::record_content(record, taken, refused_page),
                 [
                     ("again", flag(before)),
+                    ("refused_alone", flag(false)),
                     ("waits_since", since),
                     ("waits_until", until),
                 ],
@@ -2331,13 +2359,19 @@ impl FileSync {
                     Asked::File(file) => self.given_for_text(file, &request.input),
                     Asked::Page(page) => {
                         let asked_path = self.asked_paths.get(page).cloned();
-                        Given {
+                        let mut given = Given {
                             no_file: Some(self.no_file[page].clone()),
                             path_owner: (asked_path.as_ref())
                                 .and_then(|path| self.path_owner(path)),
                             asked_path,
                             ..self.given(None, None)
-                        }
+                        };
+                        planted_faults::fault!(
+                            "holon-file-sync::an-answer-about-a-page-does-not-hear-of-the-pastes-of-its-lines",
+                            self.give_holders(None, None, &mut given),
+                            ()
+                        );
+                        given
                     }
                 };
                 let answer = self.answers[&asked][0].clone();
@@ -2466,6 +2500,7 @@ impl FileSync {
             }),
             no_file: None,
             unwanted: self.unwanted.clone(),
+            without_file: self.no_file.clone(),
             home: None,
             look_named: None,
             look_without_id: false,
@@ -2547,7 +2582,7 @@ impl FileSync {
             .map(|home| file_key(&home))
             .filter(|home| home != file)
             .or_else(|| beside.cloned());
-        Given {
+        let mut given = Given {
             no_file: self.no_file.get(&page).cloned(),
             home: home.map(|file| Home {
                 record: self.records.get(&file).cloned(),
@@ -2557,7 +2592,17 @@ impl FileSync {
             alone: field(input, "alone") == "1",
             slots: self.slots_of_page(&page).into(),
             ..given
-        }
+        };
+        planted_faults::fault!(
+            "holon-file-sync::a-new-text-of-a-page-does-not-hear-of-the-pastes-of-its-lines",
+            self.give_holders(Some(file), None, &mut given),
+            {
+                let row = given.no_file.take();
+                self.give_holders(Some(file), None, &mut given);
+                given.no_file = row;
+            }
+        );
+        given
     }
 
     /// The page that a text without an id gets from its path. A file that was
@@ -6573,11 +6618,12 @@ mod tests {
         let mut marked = old.clone();
         (marked.lines).insert(cut.clone(), crate::record::LineMark::Copy);
         for now in [Some(&old), Some(&newer), None] {
-            for [before_the_change, with_the_record, fails] in [
-                [true, false, true],
-                [true, false, false],
-                [false, true, false],
-                [true, true, false],
+            for [before_the_change, with_the_record, fails, refused] in [
+                [true, false, true, false],
+                [true, false, true, true],
+                [true, false, false, false],
+                [false, true, false, false],
+                [true, true, false, false],
             ] {
                 let mut hand = Hand::start(Loaded {
                     files: vec![record(&shown("0", 0)), old.clone()],
@@ -6615,7 +6661,7 @@ mod tests {
                 let mut disk: BTreeMap<FileKey, FileRecord> = BTreeMap::new();
                 match now {
                     Some(now) => {
-                        (hand.sync.records).insert(now.file.clone(), Arc::new(now.clone()));
+                        hand.sync.record_in(Arc::new(now.clone()));
                         disk.insert(now.file.clone(), now.clone());
                     }
                     None => {
@@ -6633,7 +6679,10 @@ mod tests {
                 }
                 let end = JobEnd {
                     seen: Some(DiskSeen::Text(text.clone())),
-                    forgot: Vec::from_iter(before_the_change.then(|| marked.clone())),
+                    forgot: Vec::from_iter((before_the_change && !refused).then(|| marked.clone())),
+                    take_back: BTreeMap::from_iter(
+                        refused.then(|| (marked.file.clone(), marked.page.clone())),
+                    ),
                     failed: fails.then(|| Reason("the store refuses".into())),
                     after: (!fails).then(|| After {
                         changes,
@@ -6662,17 +6711,88 @@ mod tests {
                     hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
                 }
                 let case = format!(
-                    "{:?}, {before_the_change} {with_the_record} {fails}",
+                    "{:?}, {before_the_change} {with_the_record} {fails} {refused}",
                     now.map(|r| &r.base)
                 );
                 let memory = hand.sync.records.get(&old.file).map(|r| (**r).clone());
+                let of_wished = if refused { &old } else { &marked };
                 let wished = now.map(|now| FileRecord {
-                    lines: marked.lines.clone(),
+                    lines: of_wished.lines.clone(),
                     ..now.clone()
                 });
                 assert_eq!(memory, wished, "the memory: {case}");
                 assert_eq!(disk.get(&old.file), wished.as_ref(), "the disk: {case}");
             }
+        }
+    }
+
+    // Example, not a PBT: what the page has as the job ends, what it had as the
+    // job began, and when the mark was saved are the whole input.
+    #[test]
+    fn a_page_that_loses_or_gets_its_file_during_a_job_has_the_marks_of_the_job() {
+        use crate::record::LineMark;
+        let cut: LineId = holon_api::EntityUri::block("cut");
+        let other: LineId = holon_api::EntityUri::block("other");
+        let mark = |id: &LineId| BTreeMap::from([(id.clone(), LineMark::Copy)]);
+        let of_page = FileRecord {
+            file: FileKey::parse("b.org").expect("a path"),
+            page: PageId::parse("block:b").expect("an id"),
+            lines: mark(&other),
+            ..record(&shown("B", 2))
+        };
+        let row = NoFile {
+            page: of_page.page.clone(),
+            why: WhyNoFile::GoneWithNews,
+            base: of_page.base.clone(),
+            lines: mark(&other),
+            store: None,
+            state: None,
+        };
+        let both: BTreeMap<_, _> = [mark(&other), mark(&cut)].into_iter().flatten().collect();
+        for (had_row, has_row, saved) in [false, true]
+            .into_iter()
+            .flat_map(|a| [false, true].map(|b| (a, b)))
+            .flat_map(|(a, b)| [false, true].map(|c| (a, b, c)))
+        {
+            let case = format!("had a row {had_row}, has one {has_row}, saved {saved}");
+            let mut hand = Hand::start(Loaded {
+                files: Vec::from_iter((!has_row).then(|| of_page.clone())),
+                no_file: Vec::from_iter(has_row.then(|| row.clone())),
+                ..Loaded::default()
+            });
+            let marked = FileRecord {
+                lines: mark(&cut),
+                ..of_page.clone()
+            };
+            let marked_row = NoFile {
+                lines: mark(&cut),
+                ..row.clone()
+            };
+            let records = Vec::from_iter((!had_row).then(|| marked.clone()));
+            let mut after = After::default();
+            if saved {
+                let rows = Vec::from_iter(had_row.then(|| marked_row.clone()));
+                hand.sync.forgot(records, rows);
+                let of_row = hand.sync.no_file.get(&of_page.page).map(|r| &r.lines);
+                let of_record = hand.sync.records.get(&of_page.file).map(|r| &r.lines);
+                assert_eq!(of_row, has_row.then_some(&both), "{case}");
+                assert_eq!(of_record, (!has_row).then_some(&both), "{case}");
+                continue;
+            }
+            if had_row {
+                after.rows_learn.insert(row.page.clone(), mark(&cut));
+            }
+            let given_back = hand.sync.rows_learn(&records, &mut after);
+            let of_row = after.changes.iter().map(|c| match c {
+                RecordChange::NoFile(row) => &row.lines,
+                other => panic!("{case}: {other:?}"),
+            });
+            let wished = Vec::from_iter(has_row.then_some(&both));
+            assert_eq!(of_row.collect::<Vec<_>>(), wished, "{case}");
+            // A record that is still there learns its marks by itself.
+            let wished = Vec::from_iter((had_row && !has_row).then_some(&both));
+            let of_record = given_back.iter().map(|r| &r.lines);
+            assert_eq!(of_record.collect::<Vec<_>>(), wished, "{case}");
         }
     }
 
@@ -9751,8 +9871,8 @@ mod tests {
         assert_eq!(hand.started(TAKE_IN), tries, "{}", hand.table());
     }
 
-    // Example, not a PBT: the ways of a page out of the store are a closed list;
-    // proof.rs has the causes that let the job not start.
+    // Example, not a PBT: the ways of a page out of the store are a closed
+    // list; proof.rs has the causes that let the job not start.
     #[test]
     fn a_page_that_goes_is_told_only_while_something_holds_it() {
         #[derive(Debug, Clone, Copy, PartialEq)]

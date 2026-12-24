@@ -18,6 +18,7 @@ use super::base_and_text;
 use super::base_ids;
 use super::file_of_page;
 use super::moved::OtherFile;
+use super::moved::gone_to_pastes;
 use super::moved::other_files;
 use super::moved::waits_on;
 use super::name::NameCase;
@@ -88,7 +89,7 @@ pub(super) enum WriteCase<'a> {
     TakeFirst,
     /// The user cut a line, which Holon had moved away from here, from its new
     /// file: the take-in of this text, the last one with the line, brings it
-    /// back.
+    /// back. Or the user moved it away and back again.
     TakeBack(TextHash),
     /// The file already shows the store.
     Settle(&'a Shown, Rest),
@@ -253,6 +254,26 @@ fn files_beside<'a>(facts: &Facts<'a>) -> impl Iterator<Item = FileKey> + 'a {
         })
         .filter(move |file| Some(*file) != own)
         .cloned()
+}
+
+/// The user moved a line away, and moved it back before this write: the text is
+/// the one of the last sync again. Only the mark tells, and the write drops it.
+fn moved_back(shown: &str, facts: &Facts<'_>) -> bool {
+    let left =
+        |id: &LineId| (facts.record).is_some_and(|r| r.lines.get(id) == Some(&LineMark::Copy));
+    let away: Vec<_> = (facts.view.lines.iter())
+        .filter_map(|(id, line)| match line {
+            LineNow::Elsewhere { page, .. } if left(id) => Some((id, page)),
+            _ => None,
+        })
+        .collect();
+    if away.is_empty() {
+        return false;
+    }
+    let others = other_files(facts.record.map(|r| &r.page), facts);
+    let holders: Vec<_> = others.iter().map(OtherFile::holder).collect();
+    let named = facts.format.ids_in(shown);
+    (away.into_iter()).any(|(id, page)| named.contains(id) && moves::cut_there(&holders, id, page))
 }
 
 /// `None`: a line waits in its new file for this one alone. Else the waits for
@@ -436,6 +457,13 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     }
     let third = match facts.disk {
         DiskSeen::Text(shown) if !rewrite && shows_base(facts, shown) => {
+            if planted_faults::fault!(
+                "holon-file-sync::a-write-forgets-that-the-user-moved-a-line-back",
+                moved_back(&shown.text, facts),
+                false
+            ) {
+                return WriteCase::TakeBack(TextHash::of(&shown.text));
+            }
             let Some(waits) = waits_for_third_files(&shown.text, facts) else {
                 return WriteCase::TakeBack(TextHash::of(&shown.text));
             };
@@ -448,7 +476,10 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
     let mut kept: Vec<StoredBlock> = Vec::new();
     let mut away = Away::new(facts);
     let base_side = lines::Side::new(&base_blocks);
-    let marks = facts.record.map(|r| r.lines.clone()).unwrap_or_default();
+    let (marks, for_pastes) = match facts.record {
+        Some(r) => (r.lines.clone(), Vec::new()),
+        None => gone_to_pastes(&file, page, blocks, facts),
+    };
     let written = planted_faults::fault!(
         "holon-file-sync::a-line-that-waits-for-another-file-is-written-again",
         moves::without_waiting(blocks, &base_side, &marks),
@@ -548,7 +579,7 @@ fn write_case_with<'a>(facts: &Facts<'a>, rewrite: bool) -> WriteCase<'a> {
             new_ids,
             Vec::new()
         ),
-        waits: away.waits(third),
+        waits: away.waits([third, for_pastes].concat()),
         take_back: planted_faults::fault!(
             "holon-file-sync::a-line-that-a-rewrite-keeps-is-not-taken-back",
             take_back,
@@ -1132,18 +1163,26 @@ fn record_of_write(file: &FileKey, facts: &Facts<'_>) -> FileRecord {
     if let Some(r) = facts.record {
         return r.clone();
     }
-    let page = match store_page(facts.view) {
-        StorePage::Here { blocks, .. } => blocks[0].block.id.clone(),
-        _ => unreachable!("a write has its page"),
+    let StorePage::Here { blocks, .. } = store_page(facts.view) else {
+        unreachable!("a write has its page")
     };
+    let page = &blocks[0].block.id;
+    // The row of the page ends in the save of this record.
+    let (lines, waits) = planted_faults::fault!(
+        "holon-file-sync::a-stop-in-the-first-write-forgets-the-lines-that-a-paste-waits-for",
+        gone_to_pastes(file, page, blocks, facts),
+        Default::default()
+    );
     FileRecord {
+        lines,
+        waits,
         store: planted_faults::fault!(
             "holon-file-sync::a-first-write-that-gets-no-slot-names-a-version-of-the-store",
             None,
             Some(facts.view.version.clone())
         ),
         format: Some(facts.format.version()),
-        ..new_record(file, page)
+        ..new_record(file, page.clone())
     }
 }
 

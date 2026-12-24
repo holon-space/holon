@@ -177,6 +177,7 @@ impl table::World {
                 .collect(),
             removed: Arc::default(),
             no_file: None,
+            without_file: Arc::default(),
             home: None,
             look_named: None,
             look_without_id: false,
@@ -522,6 +523,41 @@ fn a_line_in_two_files_ends_as_the_user_expects_after_whole_jobs() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The net until nothing is due. `written`: the pages that need no write.
+/// `asked`: the texts of which a write asked for a take-in, each one once.
+fn rest(
+    world: &mut table::World,
+    order: [usize; 3],
+    written: &mut [Option<Text>; 3],
+    asked: &mut BTreeSet<(usize, String)>,
+    name: &str,
+) {
+    for _ in 0..12 {
+        let mut started = false;
+        for f in order {
+            let owed = written[f].as_ref() != Some(&world.store[f]);
+            let Some(job) = world.due(f, owed) else {
+                continue;
+            };
+            started = true;
+            let writes = matches!(job, Job::WriteOut(_));
+            world.run_job(f, job, None, false);
+            if writes && world.disks[f].rest.taken.is_none() {
+                written[f] = Some(world.store[f].clone());
+            } else if !writes {
+                // The net compares the page after each take-in.
+                written[f] = None;
+            } else {
+                assert!(asked.insert((f, world.text_now(f))), "{name}: asks again");
+            }
+        }
+        if !started {
+            return;
+        }
+    }
+    panic!("{name}: no rest");
+}
+
 /// Holon moved x from A to B and wrote B. The user cuts x from B while the
 /// write of A is owed. Not drawn: the cases are few and each runs in all orders
 /// of the three files.
@@ -618,40 +654,11 @@ fn a_line_cut_from_its_new_file_goes_back_to_the_old_one_that_shows_it() {
                 world.run_job(0, Job::TakeIn(world.keys[0].clone()), None, false);
             }
             let mut written: [Option<Text>; 3] = [None, Some(world.store[1].clone()), None];
-            // The texts of which a write asked for a take-in: each one once.
             let mut asked = BTreeSet::new();
-            let rest = |world: &mut table::World,
-                        written: &mut [Option<Text>; 3],
-                        asked: &mut BTreeSet<(usize, String)>| {
-                for _ in 0..12 {
-                    let mut started = false;
-                    for f in order {
-                        let owed = written[f].as_ref() != Some(&world.store[f]);
-                        let Some(job) = world.due(f, owed) else {
-                            continue;
-                        };
-                        started = true;
-                        let writes = matches!(job, Job::WriteOut(_));
-                        world.run_job(f, job, None, false);
-                        if writes && world.disks[f].rest.taken.is_none() {
-                            written[f] = Some(world.store[f].clone());
-                        } else if !writes {
-                            // The net compares the page after each take-in.
-                            written[f] = None;
-                        } else {
-                            assert!(asked.insert((f, world.text_now(f))), "{name}: asks again");
-                        }
-                    }
-                    if !started {
-                        return;
-                    }
-                }
-                panic!("{name}: no rest");
-            };
-            rest(&mut world, &mut written, &mut asked);
+            rest(&mut world, order, &mut written, &mut asked, &name);
             if let Some((_, now)) = case.third {
                 world.save(2, now, false);
-                rest(&mut world, &mut written, &mut asked);
+                rest(&mut world, order, &mut written, &mut asked, &name);
             }
             if case.rewritten {
                 let refusal = world.disks[0].rest.refusal.clone().expect("a refused text");
@@ -671,7 +678,7 @@ fn a_line_cut_from_its_new_file_goes_back_to_the_old_one_that_shows_it() {
                 } else {
                     written[0] = Some(world.store[0].clone());
                 }
-                rest(&mut world, &mut written, &mut asked);
+                rest(&mut world, order, &mut written, &mut asked, &name);
             }
             let also = case.also.iter().map(|s| s.to_string()).collect();
             let (ends, notes) = world.seen();
@@ -685,6 +692,38 @@ fn a_line_cut_from_its_new_file_goes_back_to_the_old_one_that_shows_it() {
                 let page = page_text(f, &table::split(&world.store[f]).0);
                 assert_eq!(page_text(f, &disk.text), page, "{name}");
             }
+        }
+    }
+}
+
+/// The user moves x from A to B, and back before Holon writes A: then A has the
+/// text of its last sync again. Not drawn: only the order of the files is open.
+#[test]
+fn a_line_that_the_user_moves_back_stands_there_without_a_note() {
+    let start = ["x=one y", "z", ""];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let name = format!("{order:?}");
+        let mut world = table::World::new(start);
+        world.save(0, "y", false);
+        world.save(1, "z x=one", false);
+        world.run_job(1, Job::TakeIn(world.keys[1].clone()), None, false);
+        world.save(1, "z", false);
+        world.save(0, start[0], false);
+        let mut written = [None, Some(world.store[1].clone()), None];
+        rest(&mut world, order, &mut written, &mut BTreeSet::new(), &name);
+        let (ends, notes) = world.seen();
+        assert_eq!(ends, start, "{name}");
+        assert_eq!(notes, BTreeSet::new(), "{name}");
+        for (f, disk) in world.disks.iter().enumerate() {
+            let page = page_text(f, &table::split(&world.store[f]).0);
+            assert_eq!(page_text(f, &disk.text), page, "{name}");
         }
     }
 }

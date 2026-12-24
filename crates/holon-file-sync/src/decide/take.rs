@@ -58,6 +58,7 @@ use crate::record::FileRecord;
 use crate::record::Holds;
 use crate::record::LineMark;
 use crate::record::LineNote;
+use crate::record::NoFile;
 use crate::record::OpenWrite;
 use crate::record::Overruled;
 use crate::record::Owed;
@@ -1129,6 +1130,13 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         ),
     };
     let holders: Vec<moves::Holder<'_>> = others.iter().map(|other| other.holder()).collect();
+    let rows = match of_slot {
+        true => Vec::new(),
+        false => moved::rows(file, &page, facts),
+    };
+    let rows: Vec<moves::Holder<'_>> = (rows.iter())
+        .map(|(row, base)| moves::Holder::without_file(file, &row.page, base, &row.lines))
+        .collect();
     let slots: Vec<lines::Side<'_>> = slots.iter().map(|text| lines::Side::new(text)).collect();
     let landed = (facts.record.filter(|_| !of_slot))
         .and_then(|r| r.open_write.as_ref())
@@ -1172,6 +1180,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         open: lines::Side::new(&open),
         marks: line_marks,
         holders: &holders,
+        rows: &rows,
         slots: &slots,
         view: facts.view,
         waited: facts.waited,
@@ -1266,7 +1275,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
     // What waits for another file is on its way out: the places of the other
     // lines are the ones without it.
     let new_marks: moves::Marks = (fates.iter())
-        .filter_map(|(id, fate)| Some((id.clone(), fate.mark()?)))
+        .filter_map(|(id, fate)| Some((id.clone(), fate.mark(between.marks.get(id))?)))
         .collect();
     let page_input =
         store_blocks.map(|blocks| moves::without_waiting(blocks, &between.text, &new_marks));
@@ -1679,16 +1688,44 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         _ => &[],
     };
     let gone = moved::deleted(facts.view, writes);
-    let mut told: BTreeMap<&FileKey, moves::Marks> = (moves::forgotten(&gone, &holders))
-        .into_iter()
-        .map(|(file, ids)| {
-            let marks = ids.into_iter().map(|id| (id, LineMark::Copy));
-            (file, marks.collect())
+    let mut told = moved::forgotten(&gone, &holders);
+    let forget = moved::marked(told.clone(), facts);
+    for (file, marks) in moves::told_others(&between, &holders, &fates, &along) {
+        told.entry(file).or_default().extend(marks);
+    }
+    let rows_learn = planted_faults::fault!(
+        "holon-file-sync::a-page-without-a-file-does-not-hear-that-its-line-went-to-another-file",
+        moved::rows_learn(&between, |row| {
+            let holder = std::slice::from_ref(row);
+            let told = moves::told_others(&between, holder, &fates, &along);
+            told.into_values().flatten().collect()
+        }),
+        BTreeMap::new()
+    );
+    let forget_rows = planted_faults::fault!(
+        "holon-file-sync::a-page-without-a-file-does-not-hear-that-its-line-was-deleted",
+        moved::rows_learn(&between, |row| {
+            let forgotten = moved::forgotten(&gone, std::slice::from_ref(row));
+            forgotten.into_values().flatten().collect()
+        }),
+        BTreeMap::new()
+    );
+    let mut forget_rows: Vec<NoFile> = (forget_rows.into_iter())
+        .map(|(page, marks)| {
+            let mut row = facts.without_file[&page].clone();
+            row.lines.extend(marks);
+            row
         })
         .collect();
-    let forget = moved::marked(told.clone(), facts);
-    for (file, marks) in moves::told_others(&between, &fates, &along) {
-        told.entry(file).or_default().extend(marks);
+    if let Some(row) = facts.no_file.filter(|row| !of_slot && row.page == page) {
+        let holder = moves::Holder::without_file(file, &page, &last_sync, line_marks);
+        let lines = moves::forgotten_by_own_row(&gone, &holder);
+        let lines: Vec<LineId> = lines.into_values().flatten().collect();
+        if !lines.is_empty() {
+            let mut row = row.clone();
+            (row.lines).extend(lines.into_iter().map(|id| (id, LineMark::Copy)));
+            forget_rows.push(row);
+        }
     }
     let follows = facts.format.follows(file, &shown.text);
     let mut owes = facts.record.map(|r| r.owes.clone()).unwrap_or_default();
@@ -1755,11 +1792,13 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
             refusal,
             waits: [waits, moved::waits(&fates, &holders, facts)].concat(),
             forget,
+            forget_rows,
             others: planted_faults::fault!(
                 "holon-file-sync::the-marks-in-the-records-of-other-files-are-not-saved",
                 moved::marked(told, facts),
                 Vec::new()
             ),
+            rows_learn,
             owes,
             base: Some(Base::Known {
                 text: base_text,
@@ -2136,8 +2175,7 @@ pub(super) fn conclude_take(job: &Job, plan: Plan, end: ActEnd, facts: &Facts<'_
             store,
             seen: Vec::new(),
             over: plan.marks.over,
-            unwanted: None,
-            name_goes: None,
+            ..After::default()
         };
     }
     if plan.marks.ends {
@@ -2244,8 +2282,7 @@ pub(super) fn conclude_take(job: &Job, plan: Plan, end: ActEnd, facts: &Facts<'_
         store,
         seen: vec![(file, facts.disk.clone())],
         over: BTreeMap::new(),
-        unwanted: None,
-        name_goes: None,
+        ..After::default()
     }
 }
 

@@ -6546,7 +6546,14 @@ pub(crate) mod tests {
             let lives = |up: &LineId| file.has(up) || marks.contains_key(up);
             if in_file == InFile::Waits && in_store(in_holon) && above.all(lives) {
                 let was = Some(Box::new(whole.by_id[&b].clone()));
-                marks.insert(b, LineMark::Waits { was, left: None });
+                marks.insert(
+                    b,
+                    LineMark::Waits {
+                        was,
+                        left: None,
+                        with_file: false,
+                    },
+                );
             }
         }
         let seen = crate::moves::without_waiting(&store, &file, &marks);

@@ -45,7 +45,8 @@ enum Step {
     /// Holon stops after the store change, before the record is saved.
     ReadStopped(usize),
     /// Holon stops after the marks of the other files are saved, before the
-    /// store change.
+    /// store change. The marks stay: a line that the person cut can come back
+    /// without a notice, and nothing is lost.
     ReadMarked(usize),
     /// The store changes to these pages after the decision.
     ReadBeside(usize, Pages),
@@ -1247,6 +1248,13 @@ const CASES: &[Case] = &[
 fn a_line_in_two_files_ends_as_the_user_expects() {
     let wrong = wrong_ends(World::read_with_plan, &[]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let limit = |case: &&Case| {
+        let marked = case.steps.iter().any(|step| matches!(step, ReadMarked(_)));
+        marked && case.name.starts_with("after a stop: a cut line comes back")
+    };
+    let n = CASES.iter().filter(limit).count();
+    println!("SHOWN by {n} fixed cases: a stop after the marks, and a cut line comes back");
+    assert_ne!(n, 0);
 }
 
 /// `more`: a case, and a note that only this reader can give, in each order.
@@ -1764,6 +1772,7 @@ impl World {
             open: Side::new(disk.open.as_deref().unwrap_or_default()),
             marks: &disk.marks,
             holders: &holders,
+            rows: &[],
             slots: &slots,
             view: &view,
             waited: self.now - disk.marked,
@@ -1781,7 +1790,7 @@ impl World {
         let stored = Side::new(&stored);
         let marks: Marks = (fates.iter())
             .filter(|(_, fate)| !matches!(fate, Fate::OwnLine { .. }))
-            .filter_map(|(id, fate)| Some((id.clone(), fate.mark()?)))
+            .filter_map(|(id, fate)| Some((id.clone(), fate.mark(b.marks.get(id))?)))
             .collect();
         // A line that waits is on its way out: what counts is where the lines
         // below it stand without it.
@@ -1992,7 +2001,7 @@ impl World {
         }
 
         let file = |key: &FileKey| self.keys.iter().position(|k| k == key).unwrap();
-        let told_others = (told_others(&b, &fates, &around.along).into_iter())
+        let told_others = (told_others(&b, b.holders, &fates, &around.along).into_iter())
             .map(|(key, marks)| (file(key), marks))
             .collect();
         let change = store_change(&view, around, arrivals, expects);

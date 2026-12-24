@@ -45,6 +45,7 @@ use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Hidden;
 use crate::record::LineMark;
+use crate::record::NoFile;
 use crate::record::RecordChange;
 use crate::record::Row as Holder;
 use crate::record::SlotRow;
@@ -1582,7 +1583,11 @@ impl FileSync {
                     );
                     rows.extend(self.no_home(&record.file));
                     rows.extend(self.record_goes(&record.file, Some(&record)));
-                    rows.extend(self.record_rows(&record, &taken, &refused));
+                    let mut own = self.record_rows(&record, &taken, &refused);
+                    let alone = reached.is_some_and(|r| r.alone);
+                    let row = &mut own[0].2;
+                    *row = with(row.clone(), [("refused_alone", flag(alone))]);
+                    rows.extend(own);
                     match record.being_taken_in {
                         Some(mark) => self.marked.insert(record.file.clone(), mark),
                         None => self.marked.remove(&record.file),
@@ -1651,7 +1656,7 @@ impl FileSync {
                         let none = content([("file", String::new())]);
                         rows.push((HOME, page.as_str().to_string(), none));
                     }
-                    let before = self.no_file.insert(page.clone(), no_file);
+                    let before = Arc::make_mut(&mut self.no_file).insert(page.clone(), no_file);
                     if replaced && before.is_none_or(|before| before.why != why) {
                         self.told.replaced_unproven.insert(page);
                     }
@@ -1936,7 +1941,7 @@ impl FileSync {
     }
 
     fn no_file_ends(&mut self, page: &PageId) -> Row {
-        self.no_file.remove(page);
+        Arc::make_mut(&mut self.no_file).remove(page);
         self.page_has_file(page.as_str());
         no_file_row(page, None)
     }
@@ -1989,7 +1994,14 @@ impl FileSync {
             self.marked.insert(file_key(key), mark);
         }
         self.keep_learned(run, end);
-        rows.extend(self.other_files_learn(std::mem::take(&mut end.forgot), true, None));
+        rows.extend(self.forgot(
+            std::mem::take(&mut end.forgot),
+            std::mem::take(&mut end.forgot_rows),
+        ));
+        rows.extend(self.marks_go_back(
+            std::mem::take(&mut end.take_back),
+            std::mem::take(&mut end.take_back_rows),
+        ));
         self.keep_begun(run);
         // The record of a deleted page stands until a listing proves that its
         // file is gone, so only the open write tells that the file goes.
@@ -2085,6 +2097,7 @@ impl FileSync {
                 let reached = Reached {
                     taken: Some(taken),
                     refused: Some("-1".into()),
+                    alone: false,
                 };
                 let changes = Pending {
                     changes: vec![RecordChange::Record(record)],
@@ -2166,8 +2179,9 @@ impl FileSync {
         rows
     }
 
-    /// The end of a job that hung is no news about a line that another job found
-    /// out about since its start: such a line must not look cut from its file.
+    /// The end of a job that hung is no news about a line that another job
+    /// found out about since its start: such a line must not look cut from its
+    /// file.
     fn keep_learned(&mut self, run: &Running, end: &mut JobEnd) {
         if run.learned.is_empty() {
             return;
@@ -2262,6 +2276,110 @@ impl FileSync {
             let marks = taken.iter().map(|id| (id.clone(), LineMark::Copy));
             hung.learned.extend(marks);
         }
+    }
+
+    /// The new marks of the pages without a file, put into the rows of now. A
+    /// page can lose its file or get one while the job runs, so a mark of a
+    /// record can go into a row, and the reverse: those records are given back.
+    pub(super) fn rows_learn(&self, records: &[FileRecord], after: &mut After) -> Vec<FileRecord> {
+        // Such a row has the marks that the job of its page was given.
+        for change in &mut after.changes {
+            let RecordChange::NoFile(row) = change else {
+                continue;
+            };
+            let home = self.home_of(row.page.as_str());
+            let record = home.and_then(|home| self.records.get(&file_key(&home)));
+            let of_record = record.filter(|r| r.page == row.page).map(|r| &r.lines);
+            let of_row = self.no_file.get(&row.page).map(|r| &r.lines);
+            for lines in [of_record, of_row].into_iter().flatten() {
+                row.lines.extend(copies(lines));
+            }
+        }
+        let mut learn = std::mem::take(&mut after.rows_learn);
+        for record in records {
+            if !self.records.contains_key(&record.file) {
+                let lines = learn.entry(record.page.clone()).or_default();
+                lines.extend(copies(&record.lines));
+            }
+        }
+        let mut out = Vec::new();
+        for (page, marks) in learn {
+            if let Some(row) = self.no_file.get(&page) {
+                let mut row = row.clone();
+                row.lines.extend(planted_faults::fault!(
+                    "holon-file-sync::the-net-forgets-the-marks-that-a-job-made-for-a-page-without-a-file",
+                    marks,
+                    BTreeMap::new()
+                ));
+                after.changes.push(RecordChange::NoFile(row));
+            } else if let Some(home) = self.home_of(page.as_str())
+                && let Some(record) = self.records.get(&file_key(&home))
+                && record.page == page
+            {
+                let mut record = FileRecord::clone(record);
+                record.lines.extend(marks);
+                out.push(record);
+            }
+        }
+        out
+    }
+
+    /// The marks that a job saved before its store change.
+    pub(super) fn forgot(&mut self, records: Vec<FileRecord>, saved: Vec<NoFile>) -> Vec<Row> {
+        let mut after = After {
+            rows_learn: (saved.iter())
+                .map(|row| (row.page.clone(), copies(&row.lines).into_iter().collect()))
+                .collect(),
+            ..After::default()
+        };
+        let learn = self.rows_learn(&records, &mut after);
+        let mut rows = self.other_files_learn(records, true, None);
+        rows.extend(self.other_files_learn(learn, false, None));
+        // The job wrote the row of a page that has none any more.
+        let ended = saved.iter().map(|row| &row.page);
+        let ended = ended.filter(|page| !self.no_file.contains_key(page));
+        let ended: Vec<_> = ended.cloned().map(RecordChange::EndNoFile).collect();
+        for change in after.changes.into_iter().chain(ended) {
+            let page = match &change {
+                RecordChange::NoFile(row) => {
+                    Arc::make_mut(&mut self.no_file).insert(row.page.clone(), row.clone());
+                    if saved.contains(row) {
+                        continue;
+                    }
+                    row.page.clone()
+                }
+                RecordChange::EndNoFile(page) => page.clone(),
+                other => unreachable!("{other:?} is no row of a page"),
+            };
+            rows.extend(self.pending_rows(page.as_str(), vec![change].into(), None));
+        }
+        rows
+    }
+
+    /// The memory never had these marks, so its records and rows of now go over
+    /// the ones on the disk.
+    fn marks_go_back(
+        &mut self,
+        files: BTreeMap<FileKey, PageId>,
+        pages: BTreeSet<PageId>,
+    ) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (file, page) in files {
+            let key = file.as_str().to_string();
+            if self.records.contains_key(&file) {
+                rows.extend(self.save_again(&key));
+            } else if !self.has_record(&file) {
+                let changes = vec![RecordChange::End { file, page }];
+                rows.extend(self.pending_rows(&key, changes.into(), None));
+            }
+        }
+        for page in pages {
+            let key = page.as_str().to_string();
+            let now = self.no_file.get(&page).cloned();
+            let change = now.map_or(RecordChange::EndNoFile(page), RecordChange::NoFile);
+            rows.extend(self.pending_rows(&key, vec![change].into(), None));
+        }
+        rows
     }
 
     /// The marks that a job made in the records of other files, put into the
@@ -2803,6 +2921,7 @@ impl FileSync {
                     }
                     _ => true,
                 });
+                others.extend(self.rows_learn(&others, &mut after));
                 rows.extend(self.other_files_learn(others, false, after.store.clone()));
                 let back = self.pages_with_a_file_again(&after);
                 after.changes.extend(back);
@@ -2864,7 +2983,8 @@ impl FileSync {
                             false
                         )
                     {
-                        // The look can be older than the read of the job, or newer.
+                        // The look can be older than the read of the job, or
+                        // newer.
                         rows.push(hint(file.as_str()));
                     } else if !own || end.seen.is_none() {
                         rows.extend(self.job_saw(file.as_str(), disk, &end.names));
@@ -3007,6 +3127,7 @@ impl FileSync {
                                 .then(|| "0".to_string())
                                 .or(reached.taken),
                             refused: reached.refused,
+                            alone: reached.alone,
                         }
                     );
                     let (changes, store) = planted_faults::fault!(
@@ -3272,6 +3393,7 @@ impl Reached {
             return Self {
                 taken: None,
                 refused: Some("-1".into()),
+                alone: false,
             };
         }
         let page_no = num(page_no);
@@ -3300,6 +3422,7 @@ impl Reached {
         Self {
             taken: taken.map(|no| no.to_string()),
             refused: Some(page_no.to_string()),
+            alone: *run.transition == *TAKE_IN && field(&run.input, "alone") == "1",
         }
     }
 }
@@ -3309,4 +3432,12 @@ fn another_file_at(path: &FileKey) -> Cause {
         "the page belongs in {}, but another file is there",
         path.as_str()
     )))
+}
+
+/// The lines whose last sync does not count any more.
+fn copies(lines: &BTreeMap<LineId, LineMark>) -> Vec<(LineId, LineMark)> {
+    (lines.iter())
+        .filter(|(_, mark)| **mark == LineMark::Copy)
+        .map(|(id, mark)| (id.clone(), mark.clone()))
+        .collect()
 }

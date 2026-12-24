@@ -21,6 +21,7 @@ fn a_write_that_asks_for_a_take_in_first_sees_the_other_file_and_is_still_owed()
     let mark = LineMark::Waits {
         was: Some(Box::new(was)),
         left: None,
+        with_file: false,
     };
     let record_b = FileRecord {
         file: b_file.clone(),
@@ -283,6 +284,7 @@ fn a_line_that_waits_keeps_its_time_when_the_record_is_saved_again() {
     let mark = LineMark::Waits {
         was: None,
         left: Some(Duration::from_secs(LEFT)),
+        with_file: false,
     };
     let x = LineId::parse("block:x").expect("an id");
     let waiting = FileRecord {
@@ -313,5 +315,84 @@ fn a_line_that_waits_keeps_its_time_when_the_record_is_saved_again() {
         let given = &hand.open[hand.position(TAKE_IN)].given;
         let waited = given.as_ref().expect("a job").waited;
         assert!(waited >= Duration::from_secs(LEFT), "{write}: {waited:?}");
+    }
+}
+
+/// The record of a.org ended, and b.org has a paste of its line x. Both places
+/// that can name x: the last sync, and the mark of a line that was cut.
+#[test]
+fn a_job_of_a_page_without_a_file_gets_the_records_with_a_paste_of_its_lines() {
+    let x = LineId::parse("block:x").expect("an id");
+    let b_file = FileKey::parse("b.org").expect("a path");
+    let waits = BTreeMap::from([(
+        x.clone(),
+        LineMark::Waits {
+            was: None,
+            left: None,
+            with_file: false,
+        },
+    )]);
+    let record_b = FileRecord {
+        file: b_file.clone(),
+        page: PageId::parse("block:b").expect("an id"),
+        lines: waits.clone(),
+        ..record(&shown("B block:x", 2))
+    };
+    for (text, lines) in [("A block:x", BTreeMap::new()), ("A", waits)] {
+        let row = NoFile {
+            page: page(),
+            why: WhyNoFile::GoneWithNews,
+            base: record(&shown(text, 1)).base,
+            lines,
+            store: None,
+            state: None,
+        };
+        let hand = Hand::start(Loaded {
+            files: vec![record_b.clone()],
+            no_file: vec![row.clone()],
+            ..Loaded::default()
+        });
+        let mut given = Given {
+            no_file: Some(row),
+            ..hand.sync.given(None, None)
+        };
+        hand.sync.give_holders(None, None, &mut given);
+        assert!(
+            given.holders.contains_key(&x),
+            "{text}: {:?}",
+            given.holders
+        );
+        assert!(
+            given.records.contains_key(&b_file),
+            "{text}: {:?}",
+            given.records
+        );
+    }
+}
+
+/// Page b lost its file, and a new one names it and no line of a.org.
+#[test]
+fn a_take_in_hears_of_the_new_file_of_a_page_without_one() {
+    let of_b = PageId::parse("block:b").expect("an id");
+    let new = Holder::OnDisk(FileKey::parse("new.org").expect("a path"));
+    let mut hand = Hand::start(Loaded {
+        files: vec![record(&shown("A block:x", 1))],
+        no_file: vec![NoFile {
+            page: of_b.clone(),
+            why: WhyNoFile::GoneWithNews,
+            base: record(&shown("B block:y", 2)).base,
+            lines: BTreeMap::new(),
+            store: None,
+            state: None,
+        }],
+        ..Loaded::default()
+    });
+    for there in [false, true] {
+        if there {
+            (hand.sync).names_lines(new.clone(), BTreeSet::from([of_b.clone()]));
+        }
+        let given = hand.sync.given(Some(&file()), None);
+        let told = given.holders.get(&of_b).is_some_and(|f| f.contains(&new));
+        assert_eq!(told, there, "{:?}", given.holders);
     }
 }

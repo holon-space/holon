@@ -4762,13 +4762,10 @@ pub fn static_examples() -> Vec<(&'static str, Start, Vec<Action>, Want)> {
             [
                 fault_of(Kind::ReadSlot, Fault::Before),
                 vec![
-                    Open { buffer: 2 },
-                    Odd(super::case::Odd::SecondName),
-                    Maybe(&RunUntil(Kind::Read)),
-                    Save {
-                        buffer: 2,
-                        how: SaveHow::DeleteCreate,
-                    },
+                    Rest,
+                    typed(TextOp::Append, 1),
+                    Late { buffer: 0 },
+                    Advance { ms: 300_100 },
                     ReleaseKind {
                         kind: Kind::LookAtSlot,
                         fault: Fault::Hang,

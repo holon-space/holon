@@ -153,6 +153,7 @@ pub struct Facts<'a> {
     pub no_file: Option<&'a NoFile>,
     /// See [`crate::job::Given`].
     pub unwanted: &'a BTreeMap<PageId, (Stamp, TextHash)>,
+    pub without_file: &'a BTreeMap<PageId, NoFile>,
     pub home: Option<&'a Home>,
     pub alone: bool,
     /// See [`crate::job::Given::look_named`].
@@ -290,8 +291,12 @@ pub struct Marks {
     pub takes_over: Option<FileKey>,
     /// Saved before the store changes: other files that name a line which goes.
     pub forget: Vec<FileRecord>,
+    /// The same for the pages without a file.
+    pub forget_rows: Vec<NoFile>,
     /// Saved with the new record of this file.
     pub others: Vec<FileRecord>,
+    /// [`After::rows_learn`].
+    pub rows_learn: BTreeMap<PageId, BTreeMap<LineId, LineMark>>,
     pub no_file: Option<NoFile>,
     /// The page has a file again, or left the store.
     pub end_no_file: bool,
@@ -330,6 +335,8 @@ pub struct After {
     /// The last store change that `changes` tell about. They are saved after
     /// it.
     pub store: Option<(StoreDoc, ChangeNo)>,
+    /// New marks in the rows of pages without a file, saved with `changes`.
+    pub rows_learn: BTreeMap<PageId, BTreeMap<LineId, LineMark>>,
     /// The texts that the job read itself.
     pub seen: Vec<(FileKey, DiskSeen)>,
     /// What the take-in of a slot adds to [`FileRecord::over`]. A stop before
@@ -445,7 +452,12 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
             });
         }
     };
-    let facts = &placed(facts, place.as_ref());
+    let before = facts.record;
+    let without_file = with_replaced(facts, place.as_ref());
+    let facts = &Facts {
+        without_file: &without_file,
+        ..placed(facts, place.as_ref())
+    };
     let ended = planted_faults::fault!(
         "holon-file-sync::a-line-that-holon-deleted-after-its-file-went-comes-back-without-a-note",
         homes::ended_record(job, facts),
@@ -524,6 +536,16 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
     };
     let files = if writes {
         files_of_lines(facts)
+    } else if matches!(job, Job::Answer(Asked::Page(_), a) if a.choice == Choice::RewriteFromStore)
+    {
+        planted_faults::fault!(
+            "holon-file-sync::a-new-file-of-a-page-does-not-look-at-the-pastes-of-its-lines",
+            moved::files_with_pastes(facts),
+            BTreeSet::new()
+        )
+        .into_iter()
+        .filter(|file| !facts.others.contains_key(file))
+        .collect()
     } else {
         let file = (facts.line_of).and_then(|page| Some(&file_of_page(page, facts)?.file));
         let homes = planted_faults::fault!(
@@ -588,8 +610,37 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         plan.marks.others.retain(stays);
         plan.marks.takes_over = place.takes_over;
         plan.marks.no_file = place.replaced;
+        if let Some(row) = &mut plan.marks.no_file {
+            let rows = &mut plan.marks.forget_rows;
+            if let Some(at) = rows.iter().position(|r| r.page == row.page) {
+                row.lines = rows.remove(at).lines;
+                // Until this job ends, the page still has its record.
+                plan.marks.forget.push(FileRecord {
+                    lines: row.lines.clone(),
+                    ..before.expect("a file with a page has a record").clone()
+                });
+            }
+        }
     }
     Decision::Plan(Box::new(plan))
+}
+
+/// The pages without a file as this take-in leaves them: also the page that the
+/// file had before.
+fn with_replaced<'a>(
+    facts: &Facts<'a>,
+    place: Option<&Place>,
+) -> Cow<'a, BTreeMap<PageId, NoFile>> {
+    let mut rows = Cow::Borrowed(facts.without_file);
+    let replaced = planted_faults::fault!(
+        "holon-file-sync::a-replaced-page-does-not-hear-of-the-take-in-that-replaced-it",
+        place.and_then(|place| place.replaced.as_ref()),
+        None
+    );
+    if let Some(row) = replaced {
+        rows.to_mut().insert(row.page.clone(), row.clone());
+    }
+    rows
 }
 
 /// The store was asked with the base of a row that [`place`] then takes away:
@@ -905,6 +956,17 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
             _ => None,
         });
         after.changes.extend(saved.into_iter().flatten());
+        let taken_in = (after.changes.iter())
+            .any(|c| matches!(c, RecordChange::Record(r) if r.refusal.is_none()));
+        if taken_in {
+            let mut learn = marks.rows_learn;
+            for change in &mut after.changes {
+                if let RecordChange::NoFile(row) = change {
+                    (row.lines).extend(learn.remove(&row.page).unwrap_or_default());
+                }
+            }
+            after.rows_learn = learn;
+        }
     }
     let store = planted_faults::fault!(
         "holon-file-sync::a-record-names-a-version-of-the-store-that-is-not-on-the-disk",
@@ -915,7 +977,8 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
         store,
         unwanted: match job {
             Job::WriteOut(_) => last_sync_of_deleted(facts),
-            // The file has another name, and the look at the old one comes first.
+            // The file has another name, and the look at the old one comes
+            // first.
             Job::TakeIn(_) if matches!(facts.disk, DiskSeen::Gone(_)) => {
                 planted_faults::fault!(
                     "holon-file-sync::the-last-sync-of-a-deleted-page-is-forgotten-by-the-look-at-its-old-path",

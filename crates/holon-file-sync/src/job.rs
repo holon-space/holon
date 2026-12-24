@@ -65,6 +65,9 @@ pub(crate) struct Given {
     /// For each page that the user deleted in Holon: the stamp and the text of
     /// its last sync.
     pub unwanted: Arc<BTreeMap<PageId, (Stamp, TextHash)>>,
+    /// The row of each page without a file: a take-in marks the lines in them
+    /// that it takes over.
+    pub without_file: Arc<BTreeMap<PageId, NoFile>>,
     /// The file that the net knows as the one of the page that the last look of
     /// this file named. Never this file itself.
     pub home: Option<Home>,
@@ -234,6 +237,13 @@ pub(crate) struct JobEnd {
     /// The records of other files that were saved before the store change.
     /// Those of `after` are newer.
     pub forgot: Vec<FileRecord>,
+    /// The same for the pages without a file.
+    pub forgot_rows: Vec<NoFile>,
+    /// The saved record of these files can have a mark for a store change that
+    /// did not come.
+    pub take_back: BTreeMap<FileKey, PageId>,
+    /// The same for the pages without a file.
+    pub take_back_rows: BTreeSet<PageId>,
     pub opened_slot: Option<SlotRow>,
     /// What the file held at the exchange; it is in the slot now.
     pub came_off: Option<Shown>,

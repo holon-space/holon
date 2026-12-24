@@ -416,7 +416,16 @@ impl Vault {
         let sync = &self.hand.sync;
         let own = [Holder::Record(file.clone()), Holder::OnDisk(file.clone())];
         let is_own = |rows: &BTreeSet<Holder>| own.iter().any(|row| rows.contains(row));
-        let lines = sync.holders.iter().filter(|(_, rows)| is_own(rows));
+        let lines = sync.holders.iter();
+        let row = given.no_file.iter();
+        let of_row: BTreeSet<LineId> = row
+            .flat_map(|row| {
+                let marked = row.lines.keys().cloned();
+                sync.lines_of_base(&row.base).into_iter().chain(marked)
+            })
+            .collect();
+        let lines = lines
+            .filter(|(l, rows)| is_own(rows) || sync.no_file.contains_key(l) || of_row.contains(l));
         let lines = lines.map(|(line, rows)| {
             let others = rows.iter().filter(|row| !own.contains(row)).cloned();
             (line.clone(), others.collect())
@@ -1141,7 +1150,11 @@ impl Vault {
         let same = old.is_some_and(|r| places::base(&r.base) == places::text_seen(&text.text));
         let pasted = LineId::parse("block:line-pasted").expect("an id");
         let left = Some(Duration::from_secs(3));
-        let waits = LineMark::Waits { was: None, left };
+        let waits = LineMark::Waits {
+            was: None,
+            left,
+            with_file: false,
+        };
         let marked = *page == page_of(1) && !same;
         marked.then_some((pasted, waits)).into_iter().collect()
     }
@@ -2103,6 +2116,41 @@ const ORDERS: &[(&str, &[Step])] = &[
         &[
             Settle,
             Write(1, Holds::Page(0), true),
+            Settle,
+            Remove(0, true),
+            Settle,
+            Wait(2),
+            Settle,
+        ],
+    ),
+    // The copy is alone, but the text at its home can still be the page.
+    (
+        "a copy is refused, its page's file goes, and a damaged text of another page comes there",
+        &[
+            Settle,
+            Write(1, Holds::Page(0), true),
+            Settle,
+            Remove(0, true),
+            Settle,
+            Write(0, Holds::Damaged(1), true),
+            Settle,
+            Wait(2),
+            Settle,
+            Wait(6),
+            Settle,
+        ],
+    ),
+    (
+        "the same, and then the damaged text goes",
+        &[
+            Settle,
+            Write(1, Holds::Page(0), true),
+            Settle,
+            Remove(0, true),
+            Settle,
+            Write(0, Holds::Damaged(1), true),
+            Settle,
+            Wait(2),
             Settle,
             Remove(0, true),
             Settle,
@@ -3191,6 +3239,7 @@ fn record_with(text: u64, marks: &BTreeMap<u8, (u8, u64)>) -> FileRecord {
                 })
             }),
             left: Some(Duration::from_secs(*left)),
+            with_file: false,
         },
     };
     FileRecord {

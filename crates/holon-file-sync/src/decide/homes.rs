@@ -3,10 +3,12 @@
 //! One job does one step, and the net saves its end before the next one: the
 //! record ends, then the page goes from the store, then its row ends.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use holon_api::LossKind;
 use holon_api::RenderLoss;
-
-use std::collections::BTreeMap;
+use holon_api::Value;
 
 use super::Act;
 use super::ActEnd;
@@ -47,7 +49,6 @@ use crate::record::Base;
 use crate::record::Cause;
 use crate::record::FileRecord;
 use crate::record::Holds;
-use crate::record::LineMark;
 use crate::record::LineNote;
 use crate::record::NoFile;
 use crate::record::RecordChange;
@@ -65,11 +66,8 @@ use crate::store_port::StoreDoc;
 use crate::store_port::StoreVersion;
 use crate::store_port::StoredBlock;
 use crate::types::FileKey;
-use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::TextHash;
-use holon_api::Value;
-use std::sync::Arc;
 
 /// The page as the store has it.
 struct Here<'a> {
@@ -208,19 +206,12 @@ fn file_gone(record: &FileRecord, here: &Here<'_>, facts: &Facts<'_>) -> Plan {
                 at: record.file.clone(),
             },
             base: record.base.clone(),
-            store: record.store_without_file(),
             lines: record.lines.clone(),
+            store: record.store_without_file(),
             state: None,
         }
     } else {
-        gone_with_news(
-            &record.page,
-            &record.base,
-            &record.lines,
-            record.store_without_file(),
-            here,
-            facts,
-        )
+        gone_with_news(record, record.store_without_file(), here, facts)
     });
     plan
 }
@@ -266,14 +257,7 @@ fn page_goes(here: &Here<'_>, facts: &Facts<'_>) -> Plan {
     );
     let mut plan = nothing(facts);
     if news {
-        plan.marks.no_file = Some(gone_with_news(
-            &row.page,
-            &row.base,
-            &row.lines,
-            row.store.clone(),
-            here,
-            facts,
-        ));
+        plan.marks.no_file = Some(gone_with_news(&record, row.store.clone(), here, facts));
     } else {
         let in_unread_slot = planted_faults::fault!(
             "holon-file-sync::a-page-goes-without-a-copy-beside-a-slot-that-nobody-can-read",
@@ -317,6 +301,7 @@ fn page_goes(here: &Here<'_>, facts: &Facts<'_>) -> Plan {
 fn record_of_going(row: &NoFile, at: &FileKey) -> FileRecord {
     FileRecord {
         base: row.base.clone(),
+        lines: row.lines.clone(),
         store: row.store.clone(),
         ..new_record(at, row.page.clone())
     }
@@ -458,19 +443,21 @@ fn other_page(file: &FileKey, page: &PageId, facts: &Facts<'_>) -> Option<PageId
 }
 
 fn gone_with_news(
-    page: &PageId,
-    base: &Base,
-    lines: &BTreeMap<LineId, LineMark>,
+    record: &FileRecord,
     store: Option<StoreVersion>,
     here: &Here<'_>,
     facts: &Facts<'_>,
 ) -> NoFile {
     NoFile {
-        page: page.clone(),
+        page: record.page.clone(),
         why: WhyNoFile::GoneWithNews,
-        base: base.clone(),
+        base: record.base.clone(),
+        lines: planted_faults::fault!(
+            "holon-file-sync::the-marks-of-a-record-end-with-it",
+            record.lines.clone(),
+            BTreeMap::new()
+        ),
         store,
-        lines: lines.clone(),
         state: Some(state(here, facts)),
     }
 }

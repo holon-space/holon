@@ -74,6 +74,8 @@ pub(crate) struct Between<'a> {
     pub open: Side<'a>,
     pub marks: &'a Marks,
     pub holders: &'a [Holder<'a>],
+    /// [`Holder::without_file`] of each other page that has none.
+    pub rows: &'a [Holder<'a>],
     /// The old texts of the slots that name a line of the job, the one that
     /// came off first at the front.
     pub slots: &'a [Side<'a>],
@@ -134,11 +136,18 @@ pub(crate) enum Fate<'a> {
 
 impl Fate<'_> {
     /// The mark in the new record of this file.
-    pub fn mark(&self) -> Option<LineMark> {
+    /// `old`: the one in the record until now.
+    pub fn mark(&self, old: Option<&LineMark>) -> Option<LineMark> {
         let waits = |was: Option<&StoredBlock>, left| {
             Some(LineMark::Waits {
                 was: was.map(in_mark),
                 left,
+                with_file: was.is_some()
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-take-in-forgets-that-a-line-went-with-its-file",
+                        went_with_file(old),
+                        false
+                    ),
             })
         };
         match self {
@@ -169,6 +178,16 @@ fn in_mark(was: &StoredBlock) -> Box<StoredBlock> {
     Box::new(was)
 }
 
+fn went_with_file(mark: Option<&LineMark>) -> bool {
+    matches!(
+        mark,
+        Some(LineMark::Waits {
+            with_file: true,
+            ..
+        })
+    )
+}
+
 fn synced<'a>(base: &Side<'a>, marks: &'a Marks, id: &LineId) -> Option<&'a StoredBlock> {
     match marks.get(id) {
         Some(LineMark::Waits { was: Some(was), .. }) => Some(was),
@@ -178,6 +197,24 @@ fn synced<'a>(base: &Side<'a>, marks: &'a Marks, id: &LineId) -> Option<&'a Stor
 }
 
 impl<'a> Holder<'a> {
+    /// The row of a page without a file: a last sync, and no text. `file` is
+    /// only a name.
+    pub fn without_file(
+        file: &'a FileKey,
+        page: &'a PageId,
+        base: &'a [StoredBlock],
+        marks: &'a Marks,
+    ) -> Self {
+        Self {
+            file,
+            page,
+            now: HolderNow::Text(Side::new(&[])),
+            base: Side::new(base),
+            open: Side::new(&[]),
+            marks,
+        }
+    }
+
     fn synced(&self, id: &LineId) -> Option<&'a StoredBlock> {
         synced(&self.base, self.marks, id)
     }
@@ -194,6 +231,12 @@ impl<'a> Holder<'a> {
     /// still owes says nothing new.
     fn has_new(&self, id: &LineId) -> bool {
         self.names_unread(id) || self.shows(id) && self.synced(id).is_none()
+    }
+
+    /// It has the line as a pasted copy that waits.
+    pub fn waits_for(&self, id: &LineId) -> bool {
+        matches!(self.marks.get(id), Some(LineMark::Waits { was: None, .. }))
+            && (self.shows(id) || self.names_unread(id))
     }
 
     /// It shows the line, and not as a pasted copy.
@@ -221,6 +264,41 @@ impl<'a> Holder<'a> {
             HolderNow::Unread(_) => false,
         }
     }
+}
+
+/// The marks of the first record of a page whose file went with its record: a
+/// line that a paste waits for stays out of the new file. There it would look
+/// like the original of the paste, and stand twice. `base` and `marks`: those
+/// of the record that ended. Another line was in no file of the page.
+pub(crate) fn gone_to_pastes(
+    blocks: &[StoredBlock],
+    base: &Side<'_>,
+    marks: &Marks,
+    holders: &[Holder<'_>],
+) -> Marks {
+    (blocks[1..].iter())
+        .filter(|line| {
+            planted_faults::fault!(
+                "holon-file-sync::a-page-without-a-record-writes-a-line-that-a-paste-waits-for",
+                holders.iter().any(|h| h.waits_for(&line.block.id)),
+                false
+            )
+        })
+        .filter_map(|line| {
+            let was = synced(base, marks, &line.block.id)?;
+            let was = planted_faults::fault!(
+                "holon-file-sync::a-line-that-a-paste-waits-for-has-the-text-of-holon-as-its-last-sync",
+                was,
+                line
+            );
+            let mark = LineMark::Waits {
+                was: Some(in_mark(was)),
+                left: None,
+                with_file: true,
+            };
+            Some((line.block.id.clone(), mark))
+        })
+        .collect()
 }
 
 enum Lives<'a> {
@@ -503,7 +581,7 @@ fn shown<'a>(
                     && (b.holders.iter().any(|h| h.has_original(id, Some(page)))
                         || planted_faults::fault!(
                             "holon-file-sync::a-line-cut-from-its-new-file-and-pasted-over-its-old-text-stays-there",
-                            cut_there(b, id, page),
+                            cut_there(b.holders, id, page),
                             false
                         ))
             };
@@ -572,7 +650,7 @@ fn shown<'a>(
     // Then a file that shows it still has the text from before Holon moved it.
     let cut = planted_faults::fault!(
         "holon-file-sync::an-old-file-that-holon-has-not-written-yet-has-the-original",
-        page.is_some_and(|page| cut_there(b, id, page)),
+        page.is_some_and(|page| cut_there(b.holders, id, page)),
         false
     );
     // No news of the original can come from a file that is taken in, and that
@@ -641,8 +719,8 @@ fn shown<'a>(
 }
 
 /// The file of `page`, where the line lives, had it and lacks it now.
-fn cut_there(b: &Between<'_>, id: &LineId, page: &PageId) -> bool {
-    file_of(b, page).is_some_and(|h| {
+pub(crate) fn cut_there(holders: &[Holder<'_>], id: &LineId, page: &PageId) -> bool {
+    holders.iter().find(|h| h.page == page).is_some_and(|h| {
         matches!(&h.now, HolderNow::Text(text) if !text.has(id)) && h.synced(id).is_some()
     })
 }
@@ -679,7 +757,7 @@ pub(crate) fn cut_line_is_also_in<'a>(
 /// cut it there and pasted it nowhere, this file has the last one.
 fn moved_away<'a>(b: &Between<'a>, id: &LineId, page: &PageId) -> Fate<'a> {
     let pasted = || b.holders.iter().any(|h| h.has_new(id));
-    let last_one = cut_there(b, id, page)
+    let last_one = cut_there(b.holders, id, page)
         && planted_faults::fault!(
             "holon-file-sync::a-line-goes-back-to-its-old-file-beside-a-paste",
             !pasted(),
@@ -745,6 +823,13 @@ fn missing<'a>(b: &Between<'a>, id: &LineId, lives: &Lives<'a>) -> Option<Fate<'
         return Some(if held {
             let (was, in_doubt) = before_copy(b, was, in_store);
             Fate::NotDeleted { on, was, in_doubt }
+        } else if planted_faults::fault!(
+            "holon-file-sync::a-line-that-went-with-its-file-goes-when-its-paste-is-cut",
+            went_with_file(b.marks.get(id)),
+            false
+        ) {
+            // Only the store has it, as a line that Holon made.
+            return None;
         } else {
             Fate::OwnFile { base: Some(was) }
         });
@@ -893,6 +978,9 @@ pub(crate) struct Copied<'a> {
     /// The lines that the user cut from the file of their page while an older
     /// file shows them unchanged: that text must not go with an edit.
     still_shown: BTreeSet<&'a LineId>,
+    /// The lines that went with the file of their page: an edited paste is no
+    /// edit of them, and nobody cut them.
+    with_file: BTreeSet<&'a LineId>,
     is_layout: &'a dyn Fn(&str) -> bool,
 }
 
@@ -925,7 +1013,14 @@ pub(crate) fn copied<'a>(b: &Between<'a>) -> Copied<'a> {
             .filter_map(|id| Some((id, synced(base, marks, id)?)))
             .collect()
     };
-    let records = b.holders.iter().map(|h| record(&h.base, h.marks));
+    // The last sync of a page without a file does not say if the user cut the
+    // line there or copied it.
+    let of_rows = planted_faults::fault!(
+        "holon-file-sync::the-last-sync-of-a-page-without-a-file-is-an-old-text-of-a-pasted-line",
+        &[],
+        b.rows
+    );
+    let records = (b.holders.iter().chain(of_rows)).map(|h| record(&h.base, h.marks));
     let places = places(b.view);
     let waited = (b.marks.keys())
         .filter(|id| {
@@ -945,13 +1040,18 @@ pub(crate) fn copied<'a>(b: &Between<'a>) -> Copied<'a> {
         .filter(|id| {
             places
                 .get(id)
-                .is_some_and(|(page, _)| cut_there(b, id, page))
+                .is_some_and(|(page, _)| cut_there(b.holders, id, page))
                 && b.holders.iter().any(|h| unchanged(h, id))
         })
+        .collect();
+    let with_file = (b.holders.iter().flat_map(|h| h.marks))
+        .filter(|(_, mark)| went_with_file(Some(mark)))
+        .map(|(id, _)| id)
         .collect();
     Copied {
         is_layout: b.is_layout,
         still_shown,
+        with_file,
         waited,
         own: planted_faults::fault!(
             "holon-file-sync::the-old-text-of-a-line-that-comes-back-is-an-edit",
@@ -979,7 +1079,8 @@ pub(crate) enum Pasted<'a> {
     /// Holon changed it too: those of the store stand with
     /// [`Overruled::OldText`], and those of the file go to a kept copy.
     BothChanged,
-    /// No file showed it, or an older file still shows those of the store:
+    /// No file showed it, an older file still shows those of the store, or the
+    /// line went with its file:
     /// those of the file stand, and those of the store go to a kept copy.
     NoBase,
 }
@@ -1034,6 +1135,10 @@ pub(crate) fn pasted<'a>(
         if planted_faults::fault!(
             "holon-file-sync::a-text-that-an-older-file-still-shows-goes-with-an-edited-paste",
             copied.still_shown.contains(&line.block.id),
+            false
+        ) || planted_faults::fault!(
+            "holon-file-sync::an-edited-paste-goes-over-a-line-that-went-with-its-file",
+            copied.with_file.contains(&line.block.id),
             false
         ) {
             Pasted::NoBase
@@ -1092,7 +1197,7 @@ fn gone_back(b: &Between<'_>, fates: &BTreeMap<LineId, Fate<'_>>) -> Vec<LineNot
     let was_here = |id: &LineId| {
         let was = synced(&b.base, b.marks, id)?;
         let (page, held) = places.get(id)?;
-        let back = fates.get(id) == Some(&Fate::MovedHere) && cut_there(b, id, page);
+        let back = fates.get(id) == Some(&Fate::MovedHere) && cut_there(b.holders, id, page);
         back.then_some((was, *held))
     };
     (fates.keys())
@@ -1179,6 +1284,39 @@ fn leave_page<'a>(
             (text.by_id.get(id)).is_some_and(|now| taken_off(now, h.synced(id), line))
         })
     };
+    // The user made a new file of the page after its file went. These are the
+    // lines of the last sync before that, as far as the new file is read.
+    let new_file = file
+        .filter(|(_, text)| {
+            planted_faults::fault!(
+                "holon-file-sync::a-page-without-a-new-file-loses-the-lines-below-a-pasted-one",
+                !text.order.is_empty(),
+                true
+            )
+        })
+        .and_then(|_| b.rows.iter().find(|row| row.page == page));
+    let left_out = |id: &LineId| {
+        planted_faults::fault!(
+            "holon-file-sync::a-line-that-the-new-file-of-its-page-lacks-goes-along",
+            new_file.and_then(|row| row.synced(id)),
+            None
+        )
+    };
+    // An old text does not tell that the user kept the line and then deleted
+    // the whole file.
+    let on_disk = planted_faults::fault!(
+        "holon-file-sync::a-line-of-a-page-without-a-file-goes-with-the-cut-above-it",
+        file.is_some_and(|(_, text)| !text.order.is_empty()),
+        true
+    );
+    // The last sync of the page that the line stood on before Holon moved it.
+    let on_a_row = |id: &LineId| {
+        planted_faults::fault!(
+            "holon-file-sync::a-line-that-holon-took-off-a-page-without-a-file-goes-along-without-a-note",
+            (b.rows.iter()).any(|row| row.page != page && row.synced(id).is_some()),
+            false
+        )
+    };
     // The nearest line that moves, the line itself or one above it.
     let mut moved: BTreeMap<&LineId, &LineId> = BTreeMap::new();
     for line in &blocks[1..] {
@@ -1216,7 +1354,8 @@ fn leave_page<'a>(
                 true
             ) && {
                 let is_pasted = own_lines.take_paste(line, top);
-                was_cut(line, top, copied)
+                on_disk && was_cut(line, top, copied)
+                    || left_out(id).is_some_and(|was| same_line(was, line))
                     || planted_faults::fault!(
                         "holon-file-sync::a-cut-line-that-is-pasted-without-its-id-is-put-back",
                         is_pasted,
@@ -1302,7 +1441,10 @@ fn leave_page<'a>(
                     what: Overruled::Place,
                 });
             }
-            let deleted = !b.text.has(id) && b.holders.iter().any(|h| h.synced(id).is_some());
+            let deleted = !b.text.has(id)
+                && (left_out(id).is_some()
+                    || on_a_row(id)
+                    || b.holders.iter().any(|h| h.synced(id).is_some()));
             if planted_faults::fault!(
                 "holon-file-sync::a-deleted-line-that-goes-along-has-no-note",
                 deleted,
@@ -1380,6 +1522,15 @@ fn old_id<'a>(old: &BTreeMap<&'a LineId, &'a StoredBlock>, id: &LineId) -> &'a L
     &old[id].block.id
 }
 
+fn same_line(was: &StoredBlock, now: &StoredBlock) -> bool {
+    was.place.parent == now.place.parent
+        && planted_faults::fault!(
+            "holon-file-sync::a-cut-deletes-a-line-with-values-that-the-file-does-not-show",
+            fields(&was.block) == fields(&now.block),
+            true
+        )
+}
+
 /// The user cut the line together with `top`: each text that `top` can have
 /// been copied from has the line as the store has it.
 fn was_cut(line: &StoredBlock, top: &LineId, copied: &Copied<'_>) -> bool {
@@ -1389,16 +1540,14 @@ fn was_cut(line: &StoredBlock, top: &LineId, copied: &Copied<'_>) -> bool {
         .filter(|t| t.contains_key(top))
         .peekable();
     let as_store = |text: &BTreeMap<&LineId, &StoredBlock>| {
-        text.get(&line.block.id).is_some_and(|was| {
-            was.place.parent == line.place.parent
-                && planted_faults::fault!(
-                    "holon-file-sync::a-cut-deletes-a-line-with-values-that-the-file-does-not-show",
-                    fields(&was.block) == fields(&line.block),
-                    true
-                )
-        })
+        (text.get(&line.block.id)).is_some_and(|was| same_line(was, line))
     };
     texts.peek().is_some()
+        && planted_faults::fault!(
+            "holon-file-sync::a-line-that-went-with-its-file-goes-with-the-cut-above-it",
+            !copied.with_file.contains(&line.block.id),
+            true
+        )
         && planted_faults::fault!(
             "holon-file-sync::a-line-that-one-copied-text-lacks-goes-with-the-cut",
             texts.all(as_store),
@@ -1631,9 +1780,11 @@ pub(crate) fn in_store(
 }
 
 /// What the records of the other files must know of this take-in, saved
-/// together with the record of its file. `along`: [`Around::along`].
+/// together with the record of its file. `holders`: those of `b`, or one of
+/// [`Between::rows`]. `along`: [`Around::along`].
 pub(crate) fn told_others<'a>(
-    b: &Between<'a>,
+    b: &Between<'_>,
+    holders: &[Holder<'a>],
     fates: &BTreeMap<LineId, Fate<'_>>,
     along: &BTreeSet<LineId>,
 ) -> BTreeMap<&'a FileKey, Marks> {
@@ -1651,7 +1802,7 @@ pub(crate) fn told_others<'a>(
                 _ => false,
             }
     };
-    for h in b.holders {
+    for h in holders {
         let named = (h.base.lines().chain(h.open.lines())).map(|l| &l.block.id);
         for id in named.chain(h.marks.keys()) {
             let cut = !h.shows(id) && (h.synced(id).is_some() || h.open.has(id));
@@ -1674,11 +1825,12 @@ pub(crate) fn told_others<'a>(
     }
     // A line that waits comes up when the line above it goes.
     let places = places(b.view);
-    for h in b.holders {
+    for h in holders {
         for (id, mark) in h.marks {
             let LineMark::Waits {
                 was: Some(was),
                 left,
+                with_file,
             } = mark
             else {
                 continue;
@@ -1706,6 +1858,7 @@ pub(crate) fn told_others<'a>(
                 let mark = LineMark::Waits {
                     was: Some(was),
                     left: *left,
+                    with_file: *with_file,
                 };
                 (out.entry(h.file).or_default()).insert(id.clone(), mark);
             }
@@ -1715,10 +1868,21 @@ pub(crate) fn told_others<'a>(
         if *fate != Fate::HolonMoved || b.text.has(id) {
             continue;
         }
-        let was = synced(&b.base, b.marks, id).expect("the file had the line");
-        let h = file_of(b, places[id].0);
-        if let Some(h) = h
-            && let Some(LineMark::Waits { was: None, left }) = h.marks.get(id)
+        let was = synced(&b.base, b.marks, id);
+        // A copy that waited here and was cut: its line has no text here.
+        if planted_faults::fault!(
+            "holon-file-sync::a-cut-copy-below-another-one-has-a-last-sync",
+            was.is_none(),
+            false
+        ) {
+            continue;
+        }
+        let was = was.expect("the file had the line");
+        let page = places[id].0;
+        if let Some(h) = holders.iter().find(|h| h.page == page)
+            && let Some(LineMark::Waits {
+                was: None, left, ..
+            }) = h.marks.get(id)
             && planted_faults::fault!(
                 "holon-file-sync::a-waiting-copy-forgets-the-text-that-it-was-copied-from",
                 true,
@@ -1728,6 +1892,7 @@ pub(crate) fn told_others<'a>(
             let mark = LineMark::Waits {
                 was: Some(in_mark(&at_copy(was, h.base.by_id[id]))),
                 left: *left,
+                with_file: false,
             };
             out.entry(h.file).or_default().insert(id.clone(), mark);
         }
@@ -1735,10 +1900,33 @@ pub(crate) fn told_others<'a>(
     out
 }
 
+/// The same for the row of the page itself, while its new file has no record:
+/// after a stop the next new file can show the line, and it stays.
+pub(crate) fn forgotten_by_own_row<'a>(
+    deleted: &BTreeSet<LineId>,
+    row: &Holder<'a>,
+) -> BTreeMap<&'a FileKey, BTreeSet<LineId>> {
+    planted_faults::fault!(
+        "holon-file-sync::a-page-without-a-record-does-not-hear-that-its-new-file-deleted-a-line",
+        forgotten(deleted, std::slice::from_ref(row)),
+        BTreeMap::new()
+    )
+}
+
+/// A store change that did not come leaves no mark of [`forgotten`]: the next
+/// take-in decides anew.
+pub(crate) fn marks_of_a_refused_change_go() -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::the-marks-of-a-refused-store-change-stay",
+        true,
+        false
+    )
+}
+
 /// The files whose last sync or open write names a line that this take-in
 /// deletes. Each gets [`LineMark::Copy`] for it, saved before the store change:
-/// its text says nothing about the line any more. When the store refuses the
-/// change, the old marks come back.
+/// its text says nothing about the line any more. The mark stays when the store
+/// refuses the change: without a last sync no file can delete the line.
 pub(crate) fn forgotten<'a>(
     deleted: &BTreeSet<LineId>,
     holders: &[Holder<'a>],

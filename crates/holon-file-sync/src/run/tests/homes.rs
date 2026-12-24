@@ -4,6 +4,8 @@
 //! place of drawn ones.
 
 use super::*;
+use crate::record::LineMark;
+use crate::record::Row;
 
 const BASE: &str = "page block:p1\none {l}\ntwo {m}";
 
@@ -385,8 +387,8 @@ fn a_page_beside_an_unread_slot_goes_with_a_copy() {
     }
 }
 
-/// All cases: what the slot held before, and the text that a take-in of the slot
-/// reads now.
+/// All cases: what the slot held before, and the text that a take-in of the
+/// slot reads now.
 #[test]
 fn a_slot_knows_the_page_of_its_text() {
     let p2 = || Holds::Other(EntityUri::block("p2"));
@@ -778,5 +780,96 @@ fn a_page_that_gets_its_file_again_has_its_row_or_its_record_after_each_stop() {
             matches!(&record.base, Base::Known { text, .. } if *text == shows.text),
             "{case}"
         );
+    }
+}
+
+/// Holon changed `two` after the user copied it into q.org. All cases: the file
+/// that went had the line at its last sync, or was read after a cut of the
+/// line; and the copy waits, or is a line of q.org.
+#[test]
+fn a_new_file_of_a_page_lacks_a_line_that_a_paste_waits_for() {
+    let page = "one\nchanged";
+    let m = EntityUri::block("m");
+    let q_file = FileKey::parse("q.org").expect("a path");
+    let whole = MarkedLines.parse(&file(), BASE).expect("a page").blocks;
+    let mut two = whole.into_iter().find(|b| b.block.id == m).expect("two");
+    // A mark has no time.
+    (two.block.created_at, two.block.updated_at) = (0, 0);
+    let waits = |was: Option<StoredBlock>| {
+        let was = was.map(Box::new);
+        BTreeMap::from([(
+            m.clone(),
+            LineMark::Waits {
+                was,
+                left: None,
+                with_file: false,
+            },
+        )])
+    };
+    let ended = [
+        ("in the base", synced(BASE, None)),
+        (
+            "cut",
+            FileRecord {
+                lines: waits(Some(two)),
+                ..synced("page block:p1\none {l}", None)
+            },
+        ),
+    ];
+    for ((name, ended), pasted) in ended.iter().flat_map(|c| [(c, true), (c, false)]) {
+        let case = format!("{name}, the copy waits: {pasted}");
+        let lost_file = World {
+            older: true,
+            ..world(gone(), page)
+        };
+        let end = lost_file.run(lost(), Some(ended));
+        let row = row_of(changes(&end)).expect("a row").clone();
+        let job = answer(Choice::RewriteFromStore, By::User, row.state);
+        let world = World {
+            no_file: Some(row),
+            alone: true,
+            ..world(gone(), page)
+        };
+        let beside = "page block:q\ntwo {m}";
+        (world.other_files.lock().expect("no panic")).insert(q_file.clone(), text(beside));
+        let of_q = FileRecord {
+            file: q_file.clone(),
+            page: EntityUri::block("q"),
+            lines: if pasted { waits(None) } else { BTreeMap::new() },
+            ..synced(beside, None)
+        };
+        let rows = BTreeSet::from([Row::Record(q_file.clone())]);
+        let holders = Arc::new(BTreeMap::from([(m.clone(), rows)]));
+        let records = Arc::new(BTreeMap::from([(q_file.clone(), Arc::new(of_q))]));
+        let run = || {
+            let mut run = world.job(job.clone(), None);
+            run.given.holders = holders.clone();
+            run.given.records = records.clone();
+            now(run.finish())
+        };
+        // The first try only asks for the path of the new file.
+        let asked = run().asks_path;
+        assert!(asked.is_some(), "{case}");
+        *world.asked_path.lock().expect("no panic") = asked;
+        let end = run();
+
+        let written = shown_text(&world.disk.lock().expect("no panic")).expect("a new file");
+        assert_eq!(written.text.contains("changed"), !pasted, "{case}");
+        let done = changes(&end).iter().find_map(|c| match c {
+            RecordChange::Record(record) => Some((**record).clone()),
+            _ => None,
+        });
+        // A stop can leave the first of the two.
+        for record in [end.opened.clone(), done] {
+            let record = record.expect("a record");
+            let last_sync = match record.lines.get(&m) {
+                Some(LineMark::Waits { was: Some(was), .. }) => Some(was.block.content.as_str()),
+                None => None,
+                other => panic!("{case}: {other:?}"),
+            };
+            assert_eq!(last_sync, pasted.then_some("two"), "{case}");
+            let waits_for = |row: Row| record.waits.iter().any(|w| w.row == row);
+            assert_eq!(waits_for(Row::Record(q_file.clone())), pasted, "{case}");
+        }
     }
 }

@@ -69,9 +69,9 @@ pub struct FileRecord {
     /// Ids that were given to lines and are not in the file yet.
     pub new_ids: Vec<NewId>,
     pub refusal: Option<Refusal>,
-    /// Refused as a second file while the other one could not be read, and never
-    /// beside a text of it: the file can be the renamed one, so its text is no
-    /// old copy.
+    /// Refused as a second file while the other one could not be read, and
+    /// never beside a text of it: the file can be the renamed one, so its text
+    /// is no old copy.
     pub home_unread: bool,
     pub waits: Vec<Wait>,
     pub owes: BTreeSet<Owed>,
@@ -84,13 +84,24 @@ pub enum TakenText {
     NotKnown,
 }
 
+/// `certain`: no take-in and no write was open as the file went. Else a line
+/// that the store lacks can be one that a stopped take-in deleted, and a new
+/// file that shows it keeps it.
+pub(crate) fn version_of_row(store: Option<StoreVersion>, certain: bool) -> Option<StoreVersion> {
+    planted_faults::fault!(
+        "holon-file-sync::a-line-that-a-stopped-take-in-deleted-goes-from-the-new-file-of-its-page",
+        store.filter(|_| certain),
+        store
+    )
+}
+
 impl FileRecord {
     /// The version of the store for the row of a page that loses its file.
     pub(crate) fn store_without_file(&self) -> Option<StoreVersion> {
         let certain = self.being_taken_in.is_none() && self.open_write.is_none();
         planted_faults::fault!(
             "holon-file-sync::a-page-without-a-file-forgets-the-version-of-the-store",
-            self.store.clone().filter(|_| certain),
+            version_of_row(self.store.clone(), certain),
             None
         )
     }
@@ -188,6 +199,9 @@ pub enum LineMark {
         was: Option<Box<StoredBlock>>,
         /// The time awake after which a pasted line becomes a line of its own.
         left: Option<Duration>,
+        /// The file of the page went with the line, and Holon wrote the next
+        /// one without it. So the user did not cut it there.
+        with_file: bool,
     },
     ReadOnly,
     /// Holon deleted it, and no write has shown yet that the file lacks it. A
@@ -283,8 +297,7 @@ pub struct NoFile {
     pub page: PageId,
     pub why: WhyNoFile,
     pub base: Base,
-    /// As [`FileRecord::lines`]: without them a pasted line of `base` that
-    /// waits counts as one that both sides had.
+    /// Those of the record that ended: a line that waits is in no base.
     pub lines: BTreeMap<LineId, LineMark>,
     /// As [`FileRecord::store`]. `None` too when the store could hold a text
     /// newer than `base` as the record ended.

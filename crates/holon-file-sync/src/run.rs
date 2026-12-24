@@ -56,6 +56,7 @@ use crate::job::Given;
 use crate::job::JobEnd;
 use crate::job::Names;
 use crate::job::PageSeen;
+use crate::moves::marks_of_a_refused_change_go;
 use crate::net::Effect;
 use crate::net::Work;
 use crate::record::Base;
@@ -65,6 +66,7 @@ use crate::record::FollowPort;
 use crate::record::Hidden;
 use crate::record::KeptRow;
 use crate::record::LineNote;
+use crate::record::NoFile;
 use crate::record::Overruled;
 use crate::record::RecordChange;
 use crate::record::RecordPort;
@@ -181,6 +183,8 @@ struct JobRun<'p> {
     marked_title: Option<String>,
     /// See [`Facts::proven`].
     proven: BTreeMap<LineId, bool>,
+    /// The marks of the store change that the store has, or can have.
+    changed: Option<Marks>,
 }
 
 /// What `decide` gave under the lock, with the view it saw.
@@ -233,6 +237,7 @@ impl<'p> JobRun<'p> {
             others: BTreeMap::new(),
             name_refused: None,
             proven: BTreeMap::new(),
+            changed: None,
         }
     }
 
@@ -251,6 +256,7 @@ impl<'p> JobRun<'p> {
             Err(_) if self.end.asks_path.is_some() => {}
             Err(reason) => self.end.failed = Some(reason),
         }
+        self.take_marks_back();
         let own = self.end.seen.iter().map(|disk| {
             let file = self.end.path.as_ref();
             (file.expect("the job read the file at this path"), disk)
@@ -265,6 +271,20 @@ impl<'p> JobRun<'p> {
             })
             .collect();
         self.end
+    }
+
+    fn take_marks_back(&mut self) {
+        if !marks_of_a_refused_change_go() {
+            self.end.take_back.clear();
+            self.end.take_back_rows.clear();
+            return;
+        }
+        let changed = self.changed.take().unwrap_or_default();
+        let end = &mut self.end;
+        (end.forgot).retain(|r| changed.forget.iter().any(|c| c.file == r.file));
+        (end.forgot_rows).retain(|r| changed.forget_rows.iter().any(|c| c.page == r.page));
+        (end.take_back).retain(|file, _| !end.forgot.iter().any(|r| r.file == *file));
+        (end.take_back_rows).retain(|page| !end.forgot_rows.iter().any(|r| r.page == *page));
     }
 
     /// The net keeps the notice of a damaged page until a whole view of it.
@@ -795,6 +815,7 @@ impl<'p> JobRun<'p> {
             record,
             no_file: self.given.no_file.as_ref(),
             unwanted: &self.given.unwanted,
+            without_file: &self.given.without_file,
             home: self.given.home.as_ref(),
             alone: self.given.alone,
             look_named: self.given.look_named.as_ref(),
@@ -876,20 +897,33 @@ impl<'p> JobRun<'p> {
             .filter(|r| !self.end.forgot.contains(r))
             .cloned()
             .collect();
-        if mark.is_none() && hidden.is_empty() && forget.is_empty() && self.losses.is_empty() {
+        let forget_rows = marks.forget_rows.iter();
+        let forget_rows: Vec<NoFile> = forget_rows
+            .filter(|row| !self.end.forgot_rows.contains(row))
+            .cloned()
+            .collect();
+        let nothing = hidden.is_empty() && forget.is_empty() && forget_rows.is_empty();
+        if mark.is_none() && nothing && self.losses.is_empty() {
             return Ok(());
         }
-        let (text, mut changes) = mark.unzip();
-        let changes = changes.get_or_insert_default();
+        let (text, marks) = mark.unzip();
+        // First the records: one can be of this file, and the mark stays on it.
+        let mut changes: Vec<RecordChange> = (forget.iter().cloned())
+            .map(|r| RecordChange::Record(Arc::new(r)))
+            .collect();
+        changes.extend(marks.unwrap_or_default());
         changes.extend(hidden.iter().cloned().map(RecordChange::Hidden));
         changes.extend(planted_faults::fault!(
             "holon-file-sync::the-values-that-a-copy-lacks-are-not-saved",
             Vec::from_iter(self.losses.iter().cloned().map(RecordChange::Kept)),
             Vec::new()
         ));
-        changes.extend((forget.iter().cloned()).map(|r| RecordChange::Record(Arc::new(r))));
+        changes.extend(forget_rows.iter().cloned().map(RecordChange::NoFile));
         self.go_on()?;
-        match self.ports.records.save(changes).await {
+        // Also after a save that failed: it can be on the disk.
+        (self.end.take_back).extend(forget.iter().map(|r| (r.file.clone(), r.page.clone())));
+        (self.end.take_back_rows).extend(forget_rows.iter().map(|r| r.page.clone()));
+        match self.ports.records.save(&changes).await {
             Ok(()) => {
                 self.end.marked = text.or(self.end.marked);
                 if let Some(title) = old_title {
@@ -902,6 +936,9 @@ impl<'p> JobRun<'p> {
                 let marked = |old: &FileRecord| forget.iter().any(|r| r.file == old.file);
                 self.end.forgot.retain(|old| !marked(old));
                 self.end.forgot.extend(forget);
+                let marked = |old: &NoFile| forget_rows.iter().any(|r| r.page == old.page);
+                self.end.forgot_rows.retain(|old| !marked(old));
+                self.end.forgot_rows.extend(forget_rows);
                 Ok(())
             }
             Err(_)
@@ -910,6 +947,7 @@ impl<'p> JobRun<'p> {
                     && hidden.is_empty()
                     && self.losses.is_empty()
                     && forget.is_empty()
+                    && forget_rows.is_empty()
                     && planted_faults::fault!(
                         "holon-file-sync::f41-a-new-file-is-taken-in-before-its-mark-is-saved-while-records-cannot-be-saved",
                         false,
@@ -1031,6 +1069,9 @@ impl<'p> JobRun<'p> {
         needs: &Needs,
         view: &StoreView,
     ) -> Result<After, Reason> {
+        if !matches!(applied, Ok(Applied::Stale(_) | Applied::Never(_))) {
+            self.changed = Some(plan.marks.clone());
+        }
         if let (Job::TakeSlot(_), Ok(Applied::Never(_))) = (&self.job, &applied) {
             let plan = refused_slot(&self.facts(disk, self.given.record.as_deref(), view));
             self.keep(&plan.copies).await?;
@@ -1096,6 +1137,7 @@ impl<'p> JobRun<'p> {
                 let given = self.given.clone();
                 let kept = self.kept.clone();
                 let forgot = self.end.forgot.clone();
+                let forgot_rows = self.end.forgot_rows.clone();
                 let rows = self.end.hidden.clone();
                 let took_off = self.took_off;
                 let others = self.others.clone();
@@ -1114,6 +1156,7 @@ impl<'p> JobRun<'p> {
                         record: given.record.as_deref(),
                         no_file: given.no_file.as_ref(),
                         unwanted: &given.unwanted,
+                        without_file: &given.without_file,
                         home: given.home.as_ref(),
                         alone: given.alone,
                         look_named: given.look_named.as_ref(),
@@ -1149,6 +1192,8 @@ impl<'p> JobRun<'p> {
                                     if asks.is_empty()
                                         && plan.copies.iter().all(|c| kept.contains(c))
                                         && plan.marks.forget.iter().all(|r| forgot.contains(r))
+                                        && (plan.marks.forget_rows.iter())
+                                            .all(|r| forgot_rows.contains(r))
                                         && plan.marks.hidden.iter().all(|h| rows.contains(h)) =>
                                 {
                                     begins(&given, change, &plan);
@@ -1561,7 +1606,6 @@ fn unknown(error: EndNotKnown) -> Reason {
 
 #[cfg(test)]
 mod tests {
-    use crate::job::Unsure;
     use std::collections::BTreeSet;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
@@ -1590,6 +1634,7 @@ mod tests {
     use crate::format::Follows;
     use crate::format::FormatVersion;
     use crate::format::Parsed;
+    use crate::job::Unsure;
     use crate::lines::page_of_file;
     use crate::lines::tests::NoMerge;
     use crate::net::EffectId;
@@ -2519,8 +2564,10 @@ mod tests {
                 // A renamed file takes the version of its old record.
                 let home = self.home.as_ref().and_then(|h| h.record.as_ref());
                 let home = home.map(|r| &r.store);
+                // A new file takes over the version of the row of its page.
+                let of_row = self.no_file.as_ref().map(|row| &row.store);
                 assert!(
-                    [Some(&None), Some(&known), opened, home].contains(&Some(store))
+                    [Some(&None), Some(&known), opened, home, of_row].contains(&Some(store))
                         || store.as_ref() == slot
                         || told.is_some(),
                     "no store change goes with the new version: {end:?}"
@@ -2550,6 +2597,7 @@ mod tests {
                 removed: Arc::new(self.removed.clone()),
                 unwanted: Arc::new(self.unwanted.clone()),
                 no_file: self.no_file.clone(),
+                without_file: Arc::default(),
                 home: self.home.clone(),
                 alone: self.alone,
                 look_named,

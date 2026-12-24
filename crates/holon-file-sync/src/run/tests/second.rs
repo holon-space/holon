@@ -5,12 +5,15 @@
 
 use super::*;
 use crate::record::Held;
+use crate::record::LineMark;
 use crate::record::Refusal;
 use crate::record::Row;
 use crate::record::Wait;
 
 const BASE: &str = "page block:p1\none {l}\ntwo {m}";
 const EDITED: &str = "page block:p1\none {l}\nother {m}";
+/// Another page, and nobody can read its lines.
+const DAMAGED: &str = "page block:p2\ntorn";
 const LESS: &str = "page block:p1\none {l}";
 /// The text of the open write: Holon has one line more.
 const WRITTEN: &str = "page block:p1\none {l}\ntwo {m}\nthree {n}";
@@ -618,6 +621,32 @@ fn a_copy_that_lacks_a_line_and_is_edited_takes_the_page_without_its_loss() {
     assert_eq!(copies(&plan), [BASE]);
 }
 
+/// So the net may not ask again before one of the two rows of the waits changes.
+#[test]
+fn a_copy_that_is_alone_stays_refused_beside_a_damaged_text_at_its_home() {
+    for own in [LESS, "page block:p1\nanother one {l}"] {
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            alone: true,
+            home: Some(Home {
+                file: home(),
+                record: Some(Arc::new(record_at(home(), p1(), BASE))),
+            }),
+            other_files: Mutex::new([(home(), text(DAMAGED))].into()),
+            ..World::new(text(own), &[(p1(), "one\ntwo")])
+        };
+        let end = world.run(Job::TakeIn(file()), Some(&second_with(LESS)));
+        let [copy] = records(changes(&end))[..] else {
+            panic!("{own}: no decision is saved: {end:?}")
+        };
+        let refusal = copy.refusal.as_ref().expect("a refusal");
+        assert_eq!(refusal.cause, Cause::SecondFile { home: home() }, "{own}");
+        let rows: Vec<_> = copy.waits.iter().map(|w| w.row.clone()).collect();
+        assert_eq!(rows, [Row::OnDisk(home()), Row::Record(home())], "{own}");
+    }
+}
+
 /// The home of a refused copy went, and the net can know a third file by now.
 #[test]
 fn a_refused_copy_waits_on_the_home_of_now_and_on_what_its_job_saw() {
@@ -782,6 +811,110 @@ fn a_rename_marks_the_record_whose_base_it_uses() {
     };
     let saved = world.saved.lock().expect("no panic");
     assert_eq!(saved[..], [mark(file()), mark(home())]);
+}
+
+/// The file of p2, which Holon had not written since the line `m` went to p1,
+/// gets the text of p1 without `m`.
+#[test]
+fn a_replaced_page_forgets_a_line_that_the_same_take_in_deletes() {
+    let of_p2 = record_at(file(), p2(), "page block:p2\nq {q}\ntwo {m}");
+    let forgets = BTreeMap::from([(EntityUri::block("m"), LineMark::Copy)]);
+    let marked = FileRecord {
+        lines: forgets.clone(),
+        ..of_p2.clone()
+    };
+    for lost in [false, true] {
+        let world = World {
+            format: &MarkedLines,
+            lands: Some(0),
+            apply_is_lost: lost,
+            home: Some(Home {
+                file: home(),
+                record: Some(Arc::new(record_at(home(), p1(), BASE))),
+            }),
+            other_files: Mutex::new([(home(), gone())].into()),
+            ..World::new(text(LESS), &[(p1(), "one\ntwo")])
+        };
+        let end = world.run(Job::TakeIn(file()), Some(&of_p2));
+        let applied = world.applied.lock().expect("no panic");
+        let mut writes = applied.iter().flat_map(|c| &c.writes);
+        assert!(
+            writes.any(|w| *w == BlockWrite::Delete(EntityUri::block("m"))),
+            "{applied:?}"
+        );
+        // The mark of the text comes after the record, else it is gone.
+        let mark = |file| RecordChange::Mark {
+            file,
+            text: TakenText::Known(TextHash::of(LESS)),
+            old_title: None,
+        };
+        let wanted = [
+            RecordChange::Record(Arc::new(marked.clone())),
+            mark(file()),
+            mark(home()),
+        ];
+        assert_eq!(world.saved.lock().expect("no panic")[..], wanted, "{lost}");
+        assert_eq!(end.forgot, [marked.clone()], "{lost}");
+        if !lost {
+            let row = changes(&end).iter().find_map(|c| match c {
+                RecordChange::NoFile(row) => Some((&row.page, &row.lines)),
+                _ => None,
+            });
+            assert_eq!(row, Some((&p2(), &forgets)));
+        }
+    }
+    let refuses = World {
+        format: &MarkedLines,
+        home: Some(Home {
+            file: home(),
+            record: Some(Arc::new(record_at(home(), p1(), BASE))),
+        }),
+        other_files: Mutex::new([(home(), gone())].into()),
+        ..World::new(text(LESS), &[(p1(), "one\ntwo")])
+    };
+    let end = refuses.run(Job::TakeIn(file()), Some(&of_p2));
+    assert_eq!(end.forgot, []);
+    assert_eq!(end.take_back, BTreeMap::from([(file(), p2())]));
+}
+
+// Example, not a PBT: how the store change ends is the whole input.
+#[test]
+fn a_page_without_a_file_forgets_a_line_that_its_new_file_deletes() {
+    let of_p1 = record_at(file(), p1(), BASE);
+    let row = NoFile {
+        page: p1(),
+        why: WhyNoFile::GoneWithNews,
+        base: of_p1.base.clone(),
+        lines: BTreeMap::new(),
+        store: of_p1.store.clone(),
+        state: None,
+    };
+    let marked = NoFile {
+        lines: BTreeMap::from([(EntityUri::block("m"), LineMark::Copy)]),
+        ..row.clone()
+    };
+    for (lands, lost) in [(Some(0), false), (Some(0), true), (None, false)] {
+        let world = World {
+            format: &MarkedLines,
+            lands,
+            apply_is_lost: lost,
+            no_file: Some(row.clone()),
+            ..World::new(text(LESS), &[(p1(), "one\ntwo")])
+        };
+        let end = world.run(Job::TakeIn(file()), None);
+        let saved = world.saved.lock().expect("no panic");
+        let case = format!("{lands:?} {lost}: {saved:?}");
+        assert!(
+            saved.contains(&RecordChange::NoFile(marked.clone())),
+            "{case}"
+        );
+        let (forgot, back) = match lands {
+            Some(_) => (vec![marked.clone()], BTreeSet::new()),
+            None => (Vec::new(), BTreeSet::from([p1()])),
+        };
+        assert_eq!(end.forgot_rows, forgot, "{case}");
+        assert_eq!(end.take_back_rows, back, "{case}");
+    }
 }
 
 /// A program that saves the file all the time ends the job without a decision,

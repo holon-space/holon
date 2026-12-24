@@ -254,7 +254,10 @@ fn id_can_be_elsewhere(r: &mut Reader<'_>, file: &str, page: &str) -> bool {
 /// The file of the page went, and a text without an id came to its path: the
 /// refused copy has the page then. Only while its job can start.
 fn copy_gets_the_page(r: &mut Reader<'_>, copy: &str, file: &str) -> bool {
-    went(r, file) && text(r, RECORD, copy, "beside").as_deref() == Some(file) && copy_alone(r, copy)
+    went(r, file)
+        && text(r, RECORD, copy, "beside").as_deref() == Some(file)
+        && copy_alone(r, copy)
+        && !refused_though_alone(r, copy)
 }
 
 fn went(r: &mut Reader<'_>, file: &str) -> bool {
@@ -311,6 +314,17 @@ fn home_is_written(r: &mut Reader<'_>, page: &str, file: &str) -> bool {
     ) || planted_faults::fault!(
         "holon-file-sync::a-second-file-is-refused-before-the-slot-of-its-page-had-a-look",
         unlooked && is_there,
+        false
+    )
+}
+
+/// The last take-in knew that the copy is alone and refused it beside the text
+/// that is at the home now, for example a damaged one.
+fn refused_though_alone(r: &mut Reader<'_>, copy: &str) -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::a-copy-that-is-refused-though-it-is-alone-is-decided-without-end",
+        text(r, RECORD, copy, "refused_alone").as_deref() == Some("1")
+            && !wait_ended(|place, s, name| text(r, place, s, name), copy),
         false
     )
 }
@@ -397,7 +411,7 @@ fn take_in(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
             refused_page < num(&page_now(r, &page)),
             false
         );
-        if refused && !page_moved && !alone && !ended {
+        if refused && !page_moved && !ended && (!alone || refused_though_alone(r, file)) {
             return None;
         }
         if seen != "gone"
@@ -768,7 +782,8 @@ fn take_slot(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     ) {
         return None;
     }
-    // The take-in of the other file waits for this slot, so only its look counts.
+    // The take-in of the other file waits for this slot, so only its look
+    // counts.
     if planted_faults::fault!(
         "holon-file-sync::a-slot-text-that-lost-its-id-is-taken-in-before-a-new-file-was-read",
         text(r, SLOT, slot, "lost_id")? == "1" && new_file_comes(r),
